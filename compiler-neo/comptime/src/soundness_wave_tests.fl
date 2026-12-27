@@ -621,7 +621,7 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
             }
         } else {
             var scratch = bytecode.create(body.owner);
-            tier0.run(m0.ref, body.ref, scratch.ref, a0.as_slice(), .instance = inst_empty)# {
+            tier0.run(m0.ref, body.ref, scratch.ref, a0, .instance = inst_empty)# {
                 comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }
@@ -639,7 +639,7 @@ test m2_open_tuple_iteration_inline_control_executes_in_both_tiers {
             }
         } else {
             var scratch = bytecode.create(body.owner);
-            tier0.run(m1.ref, body.ref, scratch.ref, a1.as_slice(), .instance = inst_three)# {
+            tier0.run(m1.ref, body.ref, scratch.ref, a1, .instance = inst_three)# {
                 comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
                 comptime_side_effect(_) => error ComptimeErr.HostFailed,
             }

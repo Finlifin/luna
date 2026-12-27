@@ -637,12 +637,12 @@ pub fn eval_generator(
     let flags = body.flags.*;
     var bc = bytecode.create(body.owner.*);
     let value = if root.is_some() {
-        tier0.run(vm.ref, body, bc.ref, argv.as_slice(), .expression = root)#
+        tier0.run(vm.ref, body, bc.ref, argv, .expression = root)#
     } else if flags.has_loops or body.expr_count() > 64usize {
         bc = compile_body_to_bc(body)!;
         tier1.run(vm.ref, bc.ref, argv.as_slice())#
     } else {
-        tier0.run(vm.ref, body, bc.ref, argv.as_slice())#
+        tier0.run(vm.ref, body, bc.ref, argv)#
     }
     budget.max_steps.* -= vm.spent;
     let actual = value!;

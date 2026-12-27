@@ -145,7 +145,7 @@ impl:reflection Vm {
         *self,
         f: Frame,
         i: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let n = i.x.as(usize);
         let anon = i.op == 49u8;

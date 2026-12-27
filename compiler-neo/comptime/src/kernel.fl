@@ -74,7 +74,6 @@ struct Vm {
     staged: Vec<reflection.Staged>,
     implicit_site: ?Tuple<SymId, u32> = null,
     session: ?*meta_session.MetaSession = null,
-    saved: ?meta_session.Mark = null,
     projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),
 
     impl use receivers.receivers;
@@ -134,11 +133,11 @@ impl Vm {
         }
     }
 
-    fn attach(*self, session: ?*meta_session.MetaSession) -> !ComptimeErr void {
-        let active? = session else { return; }
+    fn attach(*self, session: ?*meta_session.MetaSession) -> !ComptimeErr ?meta_session.Mark {
+        let active? = session else { return null; }
         return error ComptimeErr.InvalidValue while active.pool.* != self.pool.*.session_id();
         self.session.* = active;
-        self.saved.* = active.mark();
+        active.mark()
     }
 
     -- Only a verified top-level Type result may nominate a staged
@@ -191,14 +190,7 @@ impl Vm {
         if workspace is cache? do {
             cache.recycle(arena);
         }
-        value! {
-            reason => {
-                if self.session is active? do {
-                    active.rollback(self.saved.unwrap());
-                }
-                return error reason;
-            },
-        }
+        value
     }
 
     fn check_phase(*self, ty: TermId, source: TermId) -> !ComptimeErr void {
@@ -1246,7 +1238,7 @@ impl Vm {
 
             20u8 => self.error_result(f, i, tail.as_slice()),
             233u8 or 234u8 => self.error_test(f, i),
-            49u8 or 50u8 => self.packet(f, i, tail.as_slice())#,
+            49u8 or 50u8 => self.packet(f, i, tail)#,
             18u8
             or 31u8
             or 45u8..=48u8

@@ -60,11 +60,14 @@ fn start(vm: *Vm, bc: *ComptimeBc, invocation: Invocation) -> !ComptimeErr Progr
     }
     return error ComptimeErr.BodyTooLarge while bc.frame_slots.*.as(usize)
         > engine.MAX_COMPTIME_FRAME_SLOTS;
+    -- Entering the frame can grow the register file backing the incoming slice.
+    var owned = Vec<ComptimeVal>.new();
+    owned.extend_from_slice(args);
     var f = vm.enter(bc.frame_slots.*.as(usize))!;
     f.instance = instance;
     f.impl_prefix = bc.impl_prefix.*;
     for j in 1usize..bc.consts.len() {
-        let val: ?ComptimeVal = if j <= args.len() { args[j - 1usize].* } else { null }
+        let val: ?ComptimeVal = owned.get(j - 1usize);
         vm.local(vm.specialize(f, bc.consts.get(j).unwrap())!, val)!;
     }
     Progress { frame: f, pc: pc, fuel: fuel }

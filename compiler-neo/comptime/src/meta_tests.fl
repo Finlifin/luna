@@ -152,7 +152,23 @@ test staged_artifact_needs_permission_and_successful_evaluation {
                 TermId.val_true,
             );
         std.panic.assert_eq(active.emitted().len(), 1usize);
+
+        -- Failure in a later evaluation must preserve the committed prefix.
+        std
+            .panic
+            .assert(
+                evaluate(pool.ref, bad.ref, active.ref, i != 0usize, .allow = true)
+                    matches error ComptimeErr.DivideByZero,
+            );
+        std.panic.assert_eq(active.emitted().len(), 1usize);
         std.panic.assert_eq(active.emitted()[0usize].content.*.raw_u32(), 9u32);
+        std
+            .panic
+            .assert_eq(
+                evaluate(pool.ref, good.ref, active.ref, i != 0usize, .allow = true).unwrap(),
+                TermId.val_true,
+            );
+        std.panic.assert_eq(active.emitted().len(), 2usize);
     }
 }
 

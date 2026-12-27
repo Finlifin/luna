@@ -66,11 +66,13 @@ struct Walk where A :- Allocator, quote a: lift *A {
     impl use decode.operands;
 }
 
+-- Each invocation owns its argument words. Entering the frame and
+-- materializing locals may reallocate the VM's backing storage.
 fn run(
     vm: ?*Vm,
     body: *BodyIr<.A = A, .allocator = a>,
     bc: *ComptimeBc,
-    args: Slice<ComptimeVal>,
+    args: Vec<ComptimeVal>,
     .expression: ?ExprId = null,
     .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
     .instance: ?TermId = null,
@@ -93,7 +95,7 @@ fn run_walk(
     vm: ?*Vm,
     body: *BodyIr<.A = A, .allocator = a>,
     bc: *ComptimeBc,
-    args: Slice<ComptimeVal>,
+    args: Vec<ComptimeVal>,
     expression: ?ExprId,
     scoped_types: Slice<luna_body_ir.ExprId>,
     instance: ?TermId,
@@ -148,7 +150,7 @@ fn run_walk(
         let ty = locals[i].ty.core.*;
 
         if vm is machine? do {
-            let init: ?ComptimeVal = if i < args.len() { args[i].* } else { null }
+            let init = args.get(i);
             machine.local(machine.specialize(f, ty)!, init)!;
         } else {
             bc.consts.push(ty);

@@ -721,10 +721,10 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
     let instance = pool.intern(RawTermTag.val_fn, 0u32, inst_words.as_slice());
     let target_term = pool.alloc_term(RawTermTag.val_fn_nullary, method.owner.raw_u32());
     let arg_x = pool.alloc_term(RawTermTag.val_int, 41u32);
-    let call_args = [val.ComptimeVal.from_term_id(positive_ty), val.ComptimeVal.from_term_id(arg_x)];
     let compiled = engine.compile_body_to_bc(body.ref).unwrap();
 
     for tier in 0usize..2usize {
+        let call_args = engine.values([positive_ty, arg_x].as_slice());
         var saw_positive = false;
         var saw_u32_iface_arg = false;
         var vm = kernel.Vm.new(pool.ref, engine.VmBudget.default_budget());
@@ -736,7 +736,7 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
                 consts: Vec<TermId>.new(),
                 cold_spans: Vec<luna_base.ItemRelSpan>.new(),
             }
-            tier0.run(vm.ref, body.ref, scratch.ref, call_args.as_slice(), .instance = instance)# {
+            tier0.run(vm.ref, body.ref, scratch.ref, call_args, .instance = instance)# {
                 engine.comptime_host_observe(req, k) => {
                     let reply = req match {
                         .associated_value(closed) => {

@@ -1322,7 +1322,7 @@ fn nested_method_operand(
         return result.as_term_id().ok_or(ComptimeErr.InvalidValue);
     }
     var scratch = bytecode.create(body.owner.*);
-    let result = tier0.run(machine.ref, body, scratch.ref, args.as_slice(), .instance = instance)#!;
+    let result = tier0.run(machine.ref, body, scratch.ref, args, .instance = instance)#!;
     result.as_term_id().ok_or(ComptimeErr.InvalidValue)
 }
 

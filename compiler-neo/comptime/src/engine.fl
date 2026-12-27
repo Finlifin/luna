@@ -187,6 +187,37 @@ pub fn scoped_scalar(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
     }
 }
 
+-- The outer evaluation owns the session transaction. Keep it open through
+-- result nomination and freezing, which may fail even after a normal return.
+fn complete(
+    session: ?*meta_session.MetaSession,
+    saved: ?meta_session.Mark,
+    result: !ComptimeErr TermId,
+) -> !ComptimeErr TermId {
+    result! {
+        reason => {
+            if session is active? do {
+                active.rollback(saved.unwrap());
+            }
+            return error reason;
+        },
+    }
+}
+
+-- Evaluation borrows the session handle. Only the mutable transaction
+-- logs can grow or be rolled back. The frozen inputs stay in place.
+spec fn session_invalidations(session: ?*meta_session.MetaSession) -> MemoryView {
+    session match {
+        active? => union_view(
+            active.artifacts.buffer(),
+            active.fragments.buffer(),
+            active.bindings.buffer(),
+            active.steps.buffer(),
+        ),
+        null => empty_view(),
+    }
+}
+
 pub fn eval_tier0(
     pool: *SemanticPool,
     body: *BodyIr<.A = A, .allocator = a>,
@@ -203,7 +234,15 @@ pub fn eval_tier0(
 ) -> #[
     comptime_host_observe,
     comptime_side_effect,
-] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+] !ComptimeErr TermId
+where
+    A :- Allocator,
+    quote a: lift *A,
+    outcomes read(body, args, scoped_types)
+        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+        and kill(session_invalidations(session))
+        and io_effect(),
+{
     let root? = (if expression.is_some() { expression } else { body.root.* }) else {
         return error ComptimeErr.InvalidBody;
     }
@@ -231,7 +270,7 @@ pub fn eval_tier0(
         }
         result_type = vm.instance_result(body.owner.*, ty.core, key, prefix)!;
     }
-    vm.attach(session)!;
+    let saved = vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
     let evaluated =
         tier0
@@ -239,13 +278,14 @@ pub fn eval_tier0(
                 vm.ref,
                 body,
                 scratch.ref,
-                mut_args.as_slice(),
+                mut_args,
                 .expression = expression,
                 .scoped_types = scoped_types,
                 .instance = instance,
             )#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, result_type, active, .generated = generated)
+    let frozen = vm.finish(evaluated, result_type, active, .generated = generated);
+    complete(session, saved, frozen)
 }
 
 pub fn eval_bytecode(
@@ -258,7 +298,13 @@ pub fn eval_bytecode(
     .generated: ?*?luna_fcu.SynthDefinition = null,
     .instance: ?TermId = null,
     .local: ?*PoolLocal = null,
-) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId
+where
+    outcomes read(bc, args)
+        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+        and kill(session_invalidations(session))
+        and io_effect(),
+{
     let mut_args = values(args);
     let ty = bc.consts.get(0usize).ok_or(ComptimeErr.InvalidBody)!;
     var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace, .local = local);
@@ -267,10 +313,11 @@ pub fn eval_bytecode(
     } else {
         ty
     }
-    vm.attach(session)!;
+    let saved = vm.attach(session)!;
     let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice(), .instance = instance)#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, result_type, workspace, .generated = generated)
+    let frozen = vm.finish(evaluated, result_type, workspace, .generated = generated);
+    complete(session, saved, frozen)
 }
 
 pub fn eval_body_comptime(
@@ -286,7 +333,15 @@ pub fn eval_body_comptime(
 ) -> #[
     comptime_host_observe,
     comptime_side_effect,
-] !ComptimeErr TermId where A :- Allocator, quote a: lift *A {
+] !ComptimeErr TermId
+where
+    A :- Allocator,
+    quote a: lift *A,
+    outcomes read(body, args)
+        and modify(pool, budget, workspace'reach, session'reach, generated'reach, local'reach)
+        and kill(session_invalidations(session))
+        and io_effect(),
+{
     let flags = body.flags.*;
     if flags.has_loops or body.expr_count() > 64usize {
         let bc = compile_body_to_bc(body)!;
@@ -328,7 +383,7 @@ pub fn compile_body_to_bc(
                 null,
                 body,
                 code.ref,
-                args.as_slice(),
+                args,
                 .expression = expression,
                 .source_slot = source_slot,
             )# {
