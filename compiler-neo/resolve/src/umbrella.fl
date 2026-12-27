@@ -197,12 +197,11 @@ impl:workspace_graph Graph {
     }
 
     fn discover(*self, input: str, member: ?str, all: bool) -> !ManifestErr usize {
-        let vfs = self.vfs.*;
-        let full = canonical(input, .vfs = vfs, .inputs = self.inputs.*)!;
+        let full = canonical(input, .vfs = self.vfs.*, .inputs = self.inputs.*)!;
         let directory = std.fs.metadata(full.as_str()) match {
             info! => info.is_dir(),
-            error (err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some()) =>
-                virtual_directory(vfs, full.as_str()),
+            error (err if err.kind() == std.io.IoErrKind.not_found and self.vfs.*.is_some()) =>
+                virtual_directory(self.vfs.*, full.as_str()),
             error _ => return error ManifestErr.IoFailed,
         }
 
@@ -211,9 +210,13 @@ impl:workspace_graph Graph {
         while true {
             let ws_file = join_paths(dir.as_str(), "umbrella.fl");
             let pkg_file = join_paths(dir.as_str(), "package.fl");
-            let path = if path_present(vfs, ws_file.as_str(), self.inputs.*) { ws_file } else { pkg_file }
+            let path = if path_present(self.vfs.*, ws_file.as_str(), self.inputs.*) {
+                ws_file
+            } else {
+                pkg_file
+            }
 
-            if path_present(vfs, path.as_str(), self.inputs.*) {
+            if path_present(self.vfs.*, path.as_str(), self.inputs.*) {
                 check_relative(dir.as_str(), path.as_path().file_name().unwrap(), .inputs = self.inputs.*)!;
                 let source = self.read_manifest(path.as_str())! {
                     _ => return error ManifestErr.IoFailed,
@@ -223,7 +226,7 @@ impl:workspace_graph Graph {
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<
                         DefaultAllocator,
-                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.*, vfs: vfs }
+                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.*, vfs: self.vfs.* }
                     let ws =
                         deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
                     self.umbrella_file.* = self.intern(path.as_str())!;
