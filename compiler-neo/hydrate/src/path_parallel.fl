@@ -78,14 +78,15 @@ pub fn compute_global_link_plan(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
+    .relocations: Slice<Slice<CompactReloc>> = Slice<Slice<CompactReloc>>.empty(),
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan
 where
     outcomes
         strings.intern_outcomes()
-            and read(headers, headers'reach, config'reach)
+            and read(relocations, relocations'reach, headers, headers'reach, config'reach)
             and write(headers, headers'reach),
 {
-    let collected = collect_link_graph(headers, strings, config)!;
+    let collected = collect_link_graph(headers, strings, config, .relocations = relocations)!;
     layout_collected_link_graph(headers, strings, config, collected)!
 }
 
@@ -233,14 +234,26 @@ fn plan_direct_products(
     config: LinkConfig,
     native_icf: bool,
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+    var normalized = Vec<Vec<CompactReloc>>.new();
+    var relocations = Vec<Slice<CompactReloc>>.try_with_capacity(order.len())!;
     var headers = Vec<*CguProductHeader>.try_with_capacity(order.len())!;
     for i in 0usize..order.len() {
-        headers.try_push(products[order[i].*].*.header)!;
+        let product = products[order[i].*].*;
+        headers.try_push(product.header)!;
+        normalized.try_push(product_format.planning_relocations(product)!)!;
+    }
+    for i in 0usize..normalized.len() {
+        relocations.try_push(normalized.get_ref(i).unwrap().as_slice())!;
     }
     var plan = if
         not native_icf or not config.enable_icf or config.fast_debug_link or config.arch != .x86_64
     {
-        compute_global_link_plan(headers.as_slice(), strings, config)!
+        compute_global_link_plan(
+            headers.as_slice(),
+            strings,
+            config,
+            .relocations = relocations.as_slice(),
+        )!
     } else {
         var no_fold = config;
         no_fold.enable_icf = false;
@@ -253,7 +266,13 @@ fn plan_direct_products(
     if config.arch == .aarch64 {
         let (first_caller, needed) = find_out_of_range_aarch64_calls(plan.ref, products, order.as_slice())!;
         if needed > 0usize {
-            let collected2 = collect_link_graph(headers.as_slice(), strings, config)!;
+            let collected2 =
+                collect_link_graph(
+                    headers.as_slice(),
+                    strings,
+                    config,
+                    .relocations = relocations.as_slice(),
+                )!;
             plan =
                 layout_collected_link_graph(
                     headers.as_slice(),

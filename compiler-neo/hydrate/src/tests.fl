@@ -3857,6 +3857,42 @@ fn direct_reloc(offset: u32, target: u32, .kind: u8 = R_X86_64_PLT32) -> Compact
     }
 }
 
+fn check_relocation_plans(products: Slice<*CguProduct>, strings: *StringPool, folds: usize) {
+    let cfg = LinkConfig.default_exec();
+    let direct = unwrap_ok(link_path_parallel_products(products, strings, cfg));
+    std.panic.assert_eq(direct.icf_folded_count, folds);
+    var records = Vec<Vec<u8>>.new();
+    for i in 0usize..products.len() {
+        records.push(encode_flprod(products[i].*, strings).unwrap());
+    }
+    var inputs = Vec<Slice<u8>>.new();
+    for i in 0usize..records.len() {
+        inputs.push(records.get_ref(i).unwrap().as_slice());
+    }
+    let parallel = unwrap_ok(link_path_parallel(inputs.as_slice(), strings, cfg));
+    let streaming =
+        unwrap_ok(
+            link_path_streaming(
+                inputs.as_slice(),
+                strings,
+                StreamingLinkConfig {
+                    link: cfg,
+                    mem_budget_bytes: 16384usize,
+                    max_chunk_bytes: 4096usize,
+                    separate_debug: true,
+                }
+            )
+        );
+    std.panic.assert_eq(parallel.icf_folded_count, folds);
+    std.panic.assert_eq(streaming.elf.icf_folded_count, folds);
+    std.panic.assert_eq(parallel.bytes.len(), direct.bytes.len());
+    std.panic.assert_eq(streaming.elf.bytes.len(), direct.bytes.len());
+    for i in 0usize..direct.bytes.len() {
+        std.panic.assert_eq(parallel.bytes.get(i), direct.bytes.get(i));
+        std.panic.assert_eq(streaming.elf.bytes.get(i), direct.bytes.get(i));
+    }
+}
+
 test direct_icf_preserves_function_addresses_and_uses_relocation_order {
     var strings = StringPool.new();
 
@@ -3921,6 +3957,7 @@ test direct_icf_preserves_function_addresses_and_uses_relocation_order {
             Slice<CompactReloc>.empty(),
         );
     let ptrs = [a.ref, h.ref, start.ref, f.ref, b.ref, g.ref];
+    check_relocation_plans(ptrs.as_slice(), strings.ref, 1usize);
     let cfg = LinkConfig.default_exec();
     let out = unwrap_ok(link_path_parallel_products(ptrs.as_slice(), strings.ref, cfg, .native_icf = true));
     std.panic.assert_eq(out.icf_folded_count, 1usize);
@@ -3936,6 +3973,16 @@ test direct_icf_preserves_function_addresses_and_uses_relocation_order {
     let reverse =
         direct_product(strings.ref, 3u32, "g", calls.as_slice(), ["a", "b"].as_slice(), ba.as_slice());
     let swapped = [a.ref, h.ref, start.ref, f.ref, b.ref, reverse.ref];
+    check_relocation_plans(swapped.as_slice(), strings.ref, 0usize);
+    var plus = ab;
+    plus[0usize].addend.* = 0i32;
+    let added =
+        direct_product(strings.ref, 3u32, "g", calls.as_slice(), ["a", "b"].as_slice(), plus.as_slice());
+    check_relocation_plans(
+        [a.ref, h.ref, start.ref, f.ref, b.ref, added.ref].as_slice(),
+        strings.ref,
+        0usize,
+    );
     let distinct =
         unwrap_ok(link_path_parallel_products(swapped.as_slice(), strings.ref, cfg, .native_icf = true));
     std.panic.assert_eq(distinct.icf_folded_count, 0usize);
@@ -4128,7 +4175,7 @@ test direct_icf_pins_dynamic_callers_but_can_share_private_leaf_functions {
     std.panic.assert(bad matches error HydrateErr.UnresolvedSymbol);
 }
 
-test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
+test flprod_v4_roundtrip_exceeds_u16_export_and_callee_limits {
     var strings = StringPool.new();
     let sec_sym = strings.intern(".text").unwrap();
     let exp_sym = strings.intern("v2_sym").unwrap();
@@ -4233,7 +4280,7 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
     let raw = encode_flprod(prod.ref, strings.ref).unwrap();
     let decoded_hdr = decode_flprod_header(raw.as_slice()).unwrap();
     std.panic.assert_eq(decoded_hdr.format_version, FLPROD_FORMAT_VERSION);
-    std.panic.assert_eq(decoded_hdr.format_version, 3u32);
+    std.panic.assert_eq(decoded_hdr.format_version, 4u32);
     std.panic.assert(decoded_hdr.is_valid_alignment());
     std.panic.assert_eq(decoded_hdr.region1_offset % FLPROD_PAGE_ALIGN, 0u64);
     std.panic.assert_eq(decoded_hdr.export_count, target_exports.as(u32));
@@ -4256,7 +4303,7 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
         _ => std.panic.panic("expected native_sections payload"),
     }
 
-    -- Legacy v1 and v2 header versions must be rejected cleanly with ProductErr.UnsupportedVersion.
+    -- Legacy v1 through v3 headers must be rejected cleanly with ProductErr.UnsupportedVersion.
     var legacy_buf = Vec<u8>.with_capacity(FLPROD_HEADER_BYTES);
     for i in 0usize..FLPROD_HEADER_BYTES {
         legacy_buf.push(raw.get(i).unwrap());
@@ -4269,6 +4316,10 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
         .panic
         .assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
     legacy_buf.set(8usize, 2u8);
+    std
+        .panic
+        .assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+    legacy_buf.set(8usize, 3u8);
     std
         .panic
         .assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);

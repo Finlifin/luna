@@ -143,7 +143,7 @@ test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
     std.panic.assert_eq(Type.size_of(IpraFnSummary), 24usize);
     std.panic.assert_eq(Type.size_of(CompactReloc), 20usize);
     std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
-    std.panic.assert_eq(FLPROD_FORMAT_VERSION, 3u32);
+    std.panic.assert_eq(FLPROD_FORMAT_VERSION, 4u32);
     std.panic.assert_eq(FLPROD_MAX_PAGE_ALIGN, 65536u64);
 
     var hdr = FlprodHeader.empty(.native_sections);

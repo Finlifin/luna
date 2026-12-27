@@ -5,7 +5,7 @@
     and consumers (`luna_hydrate`).
 
     Exact byte sizes (verified in `tests.fl`):
-    - `FlprodHeader`:     144 bytes (`^attrs.packed.byte`, 16B aligned, `.flprod` v3)
+    - `FlprodHeader`:     144 bytes (`^attrs.packed.byte`, 16B aligned, `.flprod` v4)
     - `SectionToc`:        56 bytes (`^attrs.packed.byte`, 32B content hash for zero-payload Safe ICF)
     - `BbLayoutEntry`:     20 bytes (`^attrs.packed.byte`, Propeller Ext-TSP BB summary)
     - `BbEdgeSummary`:     16 bytes (`^attrs.packed.byte`, `DiskHandle` intra/inter-CGU target)
@@ -22,7 +22,7 @@ use std.prelude.*;
 use std.sync.{Send, Sync}
 
 pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
-pub const FLPROD_FORMAT_VERSION: u32 = 3u32;
+pub const FLPROD_FORMAT_VERSION: u32 = 4u32;
 pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
 pub const FLPROD_DARWIN_PAGE_ALIGN: u64 = 16384u64;
 pub const FLPROD_MAX_PAGE_ALIGN: u64 = 65536u64;

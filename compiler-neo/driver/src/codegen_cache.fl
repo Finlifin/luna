@@ -146,7 +146,7 @@ const INC_MAGIC_0: u8 = 70u8; -- 'F'
 const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
-const INC_VERSION: u32 = 3u32;
+const INC_VERSION: u32 = 4u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -384,7 +384,8 @@ fn inc_bundle_path(
     let stamp = native_hotpatch.compiler_stamp()?;
     let abi = compiler_abi_hash(opts.target);
     var h = FastHasher128.new();
-    h.write_str("luna.flinc.path.v2");
+    h.write_str("luna.flinc.path.v3");
+    h.write_u32(luna_pipeline.FLPROD_FORMAT_VERSION);
     let sb = stamp.bytes;
     h.write_bytes(sb.as_slice());
     let ab = abi.bytes;
