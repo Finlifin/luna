@@ -145,7 +145,12 @@ pub fn rflags_live_before(row: MachInstHotRow, ops: Slice<MachOperand>, after: b
 -- Count uses of every VReg across all live block instructions and CFG edge arguments.
 pub fn count_vreg_uses(
     func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<u32> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<u32>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(func) and heap_effect(),
+{
     let vc = func.vreg_count();
     var uses = Vec<u32>.new();
     for _ in 0usize..vc {

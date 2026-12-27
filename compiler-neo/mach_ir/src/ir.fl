@@ -639,7 +639,12 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     {
         self.blocks.len()
     }
-    pub fn vreg_count(*self) -> usize = self.vreg_classes.len();
+    pub fn vreg_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.vreg_classes.len()
+    }
     pub fn spill_slot_count(*self) -> usize = self.spill_slots.len();
     pub fn spl_node_count(*self) -> usize = self.spl_nodes.len();
 
@@ -678,7 +683,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         all.slice(b.insts.start_usize(), b.insts.end_usize()).unwrap_or(Slice<MachInstId>.empty())
     }
 
-    pub fn block_param_slice(*self, id: MachBlockId) -> &self.block_params.buffer() Slice<VReg> {
+    pub fn block_param_slice(*self, id: MachBlockId) -> &self.block_params.buffer() Slice<VReg>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(id.index()) else { return Slice<VReg>.empty(); }
         let all = self.block_params.as_slice();
         all.slice(b.params.start_usize(), b.params.end_usize()).unwrap_or(Slice<VReg>.empty())
@@ -703,7 +711,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         *self,
         from: MachBlockId,
         succ_pos: usize,
-    ) -> &self.edge_args.buffer() Slice<VReg> {
+    ) -> &self.edge_args.buffer() Slice<VReg>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(from.index()) else { return Slice<VReg>.empty(); }
         let succs = self.block_succ_slice(from);
         return Slice<VReg>.empty() while succ_pos >= succs.len();
