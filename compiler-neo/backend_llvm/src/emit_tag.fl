@@ -21,12 +21,12 @@ fn discriminant_bits(domain: u32) -> u32 {
 }
 
 impl:tagged Writer {
-    fn option_helper(*self, child: TermId, observed: ?Operand) -> !LlvmBackendErr Operand {
+    fn option_helper(*self, child: TermId, observed: ?Operand, site: ?IirInstId) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..info.option_cases.len() {
             let row = info.option_cases.get(i).unwrap();
-            continue while row.subject != child;
+            continue while not row.applies(self.frame.unit.*, child, site);
             let presence = observed.is_some();
             let key = if presence { row.is_some } else { row.make_null }
             let symbol = m.symbol(key);
@@ -38,9 +38,12 @@ impl:tagged Writer {
                 args.push(emit_fn.pointer(slot));
                 reps.push(abi.direct(.pointer));
             }
-            for _ in 0u16..row.env_count {
-                args.push(self.ir.number(.pointer, 0u64));
-                reps.push(abi.direct(.pointer));
+            for j in 0usize..row.carriers.len_usize() {
+                let arg = row.carrier(self.frame.unit.*, j).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let value = self.visit(arg)!;
+                continue while kind_of(value) == .unit_type;
+                args.push(value);
+                reps.push(m.abi(self.frame.core(arg)!, kind_of(value), .flurry_fast, false)!);
             }
             let out_core = if presence { TermId.ty_bool } else { child }
             return self
@@ -61,7 +64,7 @@ impl:tagged Writer {
     fn optional(*self, id: IirInstId, payload: ?IirInstId) -> !LlvmBackendErr Operand {
         let core = self.frame.core(id)!;
         let value: ?Operand = if payload is arg? do { self.visit(arg)! } else { null }
-        self.optional_image(core, value)
+        self.optional_image(core, value, .site = id)
     }
 
     fn wide_int(*self, width: u32, raw: u128) -> !LlvmBackendErr Operand {
@@ -72,7 +75,7 @@ impl:tagged Writer {
         self.ir.put(low, high, 64u32, false)
     }
 
-    fn optional_image(*self, core: TermId, payload: ?Operand) -> !LlvmBackendErr Operand {
+    fn optional_image(*self, core: TermId, payload: ?Operand, .site: ?IirInstId = null) -> !LlvmBackendErr Operand {
         let k = self.frame.module.*.kind(core)!;
         let m = self.frame.module.*;
         let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -82,7 +85,7 @@ impl:tagged Writer {
             return self.ir.cast(value, k, false, false) while niche != .none;
             return self.ir.put(self.ir.number(k, 1u64), value, inner.align * 8u32, false);
         }
-        return self.option_helper(child, null) while niche == .option_case_custom;
+        return self.option_helper(child, null, site) while niche == .option_case_custom;
         if niche == .discrete_sentinel {
             let dn = m.world.*.discrete_niche(child).ok_or(LlvmBackendErr.VerificationFailed)!;
             let sent = self.wide_int(dn.bit_width, dn.sentinel)!;
@@ -184,7 +187,7 @@ impl:tagged Writer {
         self.ir.cast(tag, self.frame.kind(id)!, false, false)
     }
 
-    fn tag_value(*self, input: Operand, core: TermId, domain: u32) -> !LlvmBackendErr Operand {
+    fn tag_value(*self, input: Operand, core: TermId, domain: u32, .site: ?IirInstId = null) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.error_qualified {
@@ -210,13 +213,13 @@ impl:tagged Writer {
             -- bytes. Only a niche makes the payload itself the selector.
             let ptr = addr_of(input);
             return self.ir.load(.integer(8u32), ptr) while m.layout(child)!.niche == .none;
-            return self.tag_value(self.ir.load(m.kind(opt)!, ptr), opt, domain);
+            return self.tag_value(self.ir.load(m.kind(opt)!, ptr), opt, domain, .site = site);
         }
 
         if tag == RawTermTag.optional {
             let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
             let niche = m.layout(child)!.niche;
-            return self.option_helper(child, input) while niche == .option_case_custom;
+            return self.option_helper(child, input, site) while niche == .option_case_custom;
             if niche == .discrete_sentinel {
                 let dn = m.world.*.discrete_niche(child).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let leaf = self.ir.take(input, dn.bit_offset, .integer(dn.bit_width))!;

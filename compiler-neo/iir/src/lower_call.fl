@@ -4,7 +4,7 @@
     and operation handlers use disjoint packet schemas.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, SymId}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId}
 use luna_body_ir.{
     BodyExprView,
     BodyIrBuilder,
@@ -15,7 +15,6 @@ use luna_body_ir.{
     ErrorExpr,
     ExprId,
     InstanceArgs,
-    LocalMeta,
     MatchPlanIdx,
     PatId,
     RuntimeDelivery,
@@ -116,32 +115,7 @@ impl:calls Lower {
         let n = fc.pool.env_len(canonical_env);
 
         if n != 0usize {
-            for i in 0usize..self.out.*.locals.len() {
-                var t = self.out.*.locals.get(i).unwrap();
-                for j in 0usize..self.out.*.env_params.len() {
-                    let param = self.out.*.env_params.get(j).unwrap();
-                    if param.local.index() == i {
-                        t = TypeRef.pure_core(param.ty);
-                        break;
-                    }
-                }
-                let local = LocalMeta {
-                    name: SymId.empty,
-                    ty: t,
-                    is_mutable: false,
-                    is_env_param: true,
-                    is_comptime: false,
-                    is_param: false,
-                }
-                let _ = witness.push_local(local)! {
-                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
-                }
-            }
-            for i in 0usize..self.out.*.env_params.len() {
-                witness.push_env_param(self.out.*.env_params.get(i).unwrap())! {
-                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
-                }
-            }
+            lower_env.install_witness_frame(self.out.*, witness.ref)!;
             for i in 0usize..n {
                 let atom = fc.pool.env_atom(canonical_env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 let source: luna_pool.EnvDeliverySource = atom.kind match {

@@ -30,6 +30,7 @@ impl:patterns Writer {
         t: TermId,
         fail: cf_builder.BlockRef,
         depth: u32,
+        source: ?IirInstId,
     ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         return error LlvmBackendErr.VerificationFailed while depth > 256u32;
@@ -41,7 +42,7 @@ impl:patterns Writer {
         when {
             op == RawPatOp.wild or op == RawPatOp.unit => return,
             op == RawPatOp.binding or op == RawPatOp.observe => {
-                self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32)!;
+                self.pattern(self.child_pattern(hi, id)!, v, t, fail, depth + 1u32, source)!;
                 self.ir.store_slot(self.frame.slot(lo.as(usize))!, v);
                 self.set_live(lo.as(usize), true);
             },
@@ -66,7 +67,7 @@ impl:patterns Writer {
                         fail,
                     );
                 let (payload, child) = self.result_payload(v, t, hi)!;
-                self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
+                self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32, source)!;
             },
 
             op == RawPatOp.or_op => {
@@ -76,7 +77,7 @@ impl:patterns Writer {
                     let last = i + 1usize == lo.as(usize);
                     let next = if last { fail } else { self.fresh() }
                     let raw = u.pattern_word(hi.as(usize) + i).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    self.pattern(self.child_pattern(raw, id)!, v, t, next, depth + 1u32)!;
+                    self.pattern(self.child_pattern(raw, id)!, v, t, next, depth + 1u32, source)!;
                     self.jump(end);
                     if not last {
                         self.mark(next);
@@ -87,12 +88,12 @@ impl:patterns Writer {
 
             op == RawPatOp.optional_absent or op == RawPatOp.optional_present => {
                 let some = op == RawPatOp.optional_present;
-                let tag = self.tag_value(v, t, 2u32)!;
+                let tag = self.tag_value(v, t, 2u32, .site = source)!;
                 let ok = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), some.select(1u64, 0u64)));
                 self.test_pattern(ok, fail);
                 if some {
                     let (payload, inner) = self.optional_payload(v, t)!;
-                    self.pattern(self.child_pattern(lo, id)!, payload, inner, fail, depth + 1u32)!;
+                    self.pattern(self.child_pattern(lo, id)!, payload, inner, fail, depth + 1u32, source)!;
                 }
             },
 
@@ -101,7 +102,7 @@ impl:patterns Writer {
                 or op == RawPatOp.tuple
                 or op == RawPatOp.record
                 or op == RawPatOp.anon_record => {
-                self.aggregate_pattern(id, op, lo, hi, v, t, fail, depth)!;
+                self.aggregate_pattern(id, op, lo, hi, v, t, fail, depth, source)!;
             },
             else => return error LlvmBackendErr.UnsupportedIirOp,
         }
@@ -117,6 +118,7 @@ impl:patterns Writer {
         t: TermId,
         fail: cf_builder.BlockRef,
         depth: u32,
+        source: ?IirInstId,
     ) -> !LlvmBackendErr void {
         let u = self.frame.unit.*;
         let m = self.frame.module.*;
@@ -188,7 +190,7 @@ impl:patterns Writer {
             } else {
                 self.ir.take(base, self.frame.field_offset(kind, field)!, m.kind(elem)!)!
             }
-            self.pattern(child, value, elem, fail, depth + 1u32)!;
+            self.pattern(child, value, elem, fail, depth + 1u32, source)!;
         }
     }
 
@@ -200,7 +202,7 @@ impl:patterns Writer {
         let value = self.visit(source)!;
         let fail = self.fresh();
         let end = self.fresh();
-        self.pattern(b.pat, value, self.frame.core(source)!, fail, 0u32)!;
+        self.pattern(b.pat, value, self.frame.core(source)!, fail, 0u32, source)!;
         if guarded {
             let guard = u.input(b.inputs, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.test_pattern(self.visit(guard)!, fail);

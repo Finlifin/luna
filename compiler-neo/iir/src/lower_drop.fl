@@ -5,8 +5,8 @@
     remain authoritative for obligations already discharged.
 -}
 use lower.Lower;
-use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, SymId}
-use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
+use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId}
+use luna_body_ir.{BodyIrBuilder, InstanceArgs, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, select_trait_impl}
@@ -143,28 +143,7 @@ impl:drops Lower {
         let n = fc.pool.env_len(actual.env);
 
         if n != 0usize {
-            for i in 0usize..self.out.*.locals.len() {
-                let t = self.out.*.locals.get(i).unwrap();
-                let local = LocalMeta {
-                    name: SymId.empty,
-                    ty: t,
-                    is_mutable: false,
-                    is_env_param: true,
-                    is_comptime: false,
-                    is_param: false,
-                }
-
-                let _ = witness.push_local(local)! {
-                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
-                }
-            }
-
-            for i in 0usize..self.out.*.env_params.len() {
-                witness.push_env_param(self.out.*.env_params.get(i).unwrap())! {
-                    _ => return error IirVerifyErr.DanglingRuntimeEnv,
-                }
-            }
-
+            lower_env.install_witness_frame(self.out.*, witness.ref)!;
             for i in 0usize..n {
                 let atom = fc.pool.env_atom(actual.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 let source: luna_pool.EnvDeliverySource = atom.kind match {

@@ -35,7 +35,7 @@ impl:constants Writer {
         result
     }
 
-    fn frozen(*self, t: TermId, core: TermId, depth: u32) -> !LlvmBackendErr Operand {
+    fn frozen(*self, t: TermId, core: TermId, depth: u32, .site: ?luna_iir.IirInstId = null) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while not p.contains(t) or depth > 512u32;
@@ -103,7 +103,7 @@ impl:constants Writer {
                         let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                         let child = m.child(t, loc)!;
                         let ty = if direct { mut } else { self.frame.member(mut, i)! }
-                        let val = self.frozen(child, ty, depth + 1u32)!;
+                        let val = self.frozen(child, ty, depth + 1u32, .site = site)!;
                         if direct {
                             self.ir.put_at_byte(slot.ptr, total, val, base_bytes)!;
                         } else if self.frame.field_byte_offset(mut, i)! is byte_off? do {
@@ -121,25 +121,25 @@ impl:constants Writer {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                     let child = m.child(t, loc)!;
                     let ty = if direct { mut } else { self.frame.member(mut, i)! }
-                    let val = self.frozen(child, ty, depth + 1u32)!;
+                    let val = self.frozen(child, ty, depth + 1u32, .site = site)!;
                     let offset = if direct { 0u32 } else { self.frame.field_offset(mut, i)! }
                     result = self.ir.put(result, val, base + offset, false)!;
                 }
                 result
             },
 
-            .val_opt_none => self.optional_image(core, null)!,
+            .val_opt_none => self.optional_image(core, null, .site = site)!,
             .val_opt_some => {
                 let ty = TermId.from_raw(p.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let value = self.frozen(m.child(t, 1usize)!, ty, depth + 1u32)!;
-                self.optional_image(core, value)!
+                let value = self.frozen(m.child(t, 1usize)!, ty, depth + 1u32, .site = site)!;
+                self.optional_image(core, value, .site = site)!
             },
 
             .val_err_success or .val_err_label => {
                 let ok = tag == RawTermTag.val_err_success;
                 let ty = if ok { m.child(core, 0usize)! } else { m.child(t, 1usize)! }
                 let child = m.child(t, if ok { 1usize } else { 2usize })!;
-                let value = self.frozen(child, ty, depth + 1u32)!;
+                let value = self.frozen(child, ty, depth + 1u32, .site = site)!;
                 self.pack_error(core, if ok { 0u32 } else { self.frame.error_tag(core, ty)! }, value)!
             },
             _ => error LlvmBackendErr.UnsupportedIirOp,

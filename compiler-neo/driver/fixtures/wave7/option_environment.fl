@@ -1,0 +1,41 @@
+use builtin.OptionCase;
+
+struct Slot where quote sentinel: lift u32 {
+    flag: u32,
+}
+
+unsafe impl OptionCase for Slot<sentinel> where quote sentinel: lift u32 {
+    pure fn option_case_is_some(*self) -> bool {
+        self.*.flag != sentinel
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Slot<sentinel> { flag: sentinel }
+    }
+}
+
+fn hidden(value: u32) -> bool
+where quote sentinel: lift u32
+{
+    let empty: ?Slot<sentinel> = null;
+    let present: ?Slot<sentinel> = Slot<sentinel> { flag: value }
+    if empty matches _? { return false; }
+    let item? = present else { return false; }
+    item.flag == value
+}
+
+fn probe(a: u32, b: u32) -> u32 {
+    if not hidden<a>(b) or not hidden<b>(a) { return 4u32; }
+    let x: ?Slot<a> = null;
+    let y: ?Slot<b> = null;
+    let p: ?Slot<a> = Slot<a> { flag: b }
+    let q: ?Slot<b> = Slot<b> { flag: a }
+    if (x matches _?) or (y matches _?) {
+        return 1u32;
+    }
+    let left? = p else { return 2u32; }
+    let right? = q else { return 3u32; }
+    left.flag + right.flag
+}
+
+pub fn main() -> u32 = probe(19u32, 23u32);

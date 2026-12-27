@@ -2,14 +2,14 @@
     Discover the two implicit calls of an optional representation after
     substitution. Keep specialization and trait selection outside LLVM.
 -}
-use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyIrBuilder, InstanceArgs, LocalMeta, RuntimeDelivery}
+use luna_base.DeclId;
+use luna_body_ir.{BodyIrBuilder, InstanceArgs, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_iir.{CodegenOptionCase, IirInstId, IirInstView, IirUnit, MonoQueue, PhysicalCodegenKey}
 use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, select_trait_impl}
 use requests.DriverErr;
-use std.collections.HashSet;
+use std.collections.{HashMap, HashSet}
 use std.prelude.*;
 
 fn member(
@@ -71,29 +71,6 @@ fn unit_atom_carrier(fc: *Fcu, unit: *IirUnit, atom: RuntimeAtom) -> ?TypeRef {
     }
 }
 
-fn env_params_used_at_runtime(u: *IirUnit) -> bool {
-    return false while u.env_params.is_empty();
-    return true while not u.deliveries.is_empty();
-    for ii in 0usize..u.inst_count() {
-        let iid = IirInstId.new(ii.as(u32)).unwrap();
-        let view = IirInstView<.unit = u> { id: iid }
-        let referenced: ?u32 = view match {
-            .local(slot) => slot.raw_u32(),
-            .let_local(s) or .assign_local(s) or .assign_place(s) => s.target.raw_u32(),
-            .bit_assign(b) or .bit_update(b) => b.local.raw_u32(),
-            _ => null,
-        }
-        if referenced is slot? do {
-            for ei in 0usize..u.env_params.len() {
-                if u.env_params.get(ei).unwrap().local.raw_u32() == slot {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 struct Discovery {
     seen: HashSet<TermId> = HashSet<TermId>.new(),
     entries: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
@@ -128,24 +105,24 @@ impl Discovery {
                 );
         let n_env = if canon_env.is_empty() { 0usize } else { fc.pool.env_len(canon_env) }
         var deliveries = Vec<RuntimeDelivery>.with_capacity(n_env);
+        return error DriverErr.CompilationFailed while n_env > u16.MAX.as(usize);
         if n_env > 0usize {
-            let _ =
-                builder
-                    .push_local(
-                        LocalMeta {
-                            name: SymId.empty,
-                            ty: TypeRef.pure_core(TermId.ty_unit),
-                            is_mutable: false,
-                            is_comptime: false,
-                            is_param: false,
-                            is_env_param: false,
-                        },
-                    )! {
-                    _ => return error DriverErr.CompilationFailed,
-                }
+            luna_iir.install_witness_frame(unit, builder.ref)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
         }
         for di in 0usize..n_env {
-            deliveries.push(RuntimeDelivery { target_hole: di.as(u16), source: .from_local_value(0u32) });
+            let atom = fc.pool.env_atom(canon_env, di).ok_or(DriverErr.CompilationFailed)!;
+            let source: luna_pool.EnvDeliverySource = atom.kind match {
+                .rigid_param if atom.payload_b <= u16.MAX.as(u32) => .from_env_param(atom.payload_b.as(u16)),
+                .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
+                .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
+                .field_proj => .from_local_value(atom.payload_a),
+                .global_addr => .from_global_static(luna_base.GlobalRuntimeId.new(atom.payload_a).unwrap()),
+                .global_val => .from_global_val(luna_base.GlobalRuntimeId.new(atom.payload_a).unwrap()),
+                _ => return error DriverErr.CompilationFailed,
+            }
+            deliveries.push(RuntimeDelivery { target_hole: di.as(u16), source: source });
         }
         let hit =
             select_trait_impl(
@@ -212,6 +189,20 @@ impl Discovery {
                 carriers.as_slice(),
                 .bindings = bindings,
             )!;
+        var sources = luna_base.ExtraSlice.EMPTY;
+        if not seen_atoms.is_empty() {
+            return error DriverErr.CompilationFailed while seen_atoms.len() > u16.MAX.as(usize);
+            var inputs = Vec<IirInstId>.with_capacity(seen_atoms.len());
+            for j in 0usize..seen_atoms.len() {
+                let atom = seen_atoms.get(j).unwrap();
+                let input = luna_iir.append_carrier(unit, fc, atom, luna_base.ItemRelSpan.SYNTHETIC)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                inputs.push(input);
+            }
+            let data = unit.encode(inputs.as_slice(), Slice<u32>.empty());
+            sources = luna_base.ExtraSlice.new(data'bitvec[0..32].as(u32) + 1u32, inputs.len().as(u32)).unwrap();
+        }
         self
             .entries
             .push(
@@ -220,12 +211,16 @@ impl Discovery {
                     is_some: presence,
                     make_null: absent,
                     env_count: carriers.len().as(u16),
+                    subject_env: subject.env,
+                    caller: if subject.env.is_empty() { null } else { unit.physical_key.* },
+                    carriers: sources,
                 },
             );
     }
 
     fn subjects(*self, unit: *IirUnit) -> !DriverErr Vec<TypeRef> where quote fc: *Fcu {
         var result = Vec<TypeRef>.new();
+        var open = HashSet<TypeRef>.new();
         let pool = fc.pool;
         var pending = Vec<TypeRef>.new();
         pending.push(TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*));
@@ -248,10 +243,12 @@ impl Discovery {
         while pending.pop() is cur? do {
             let core = cur.core;
             let env = cur.env;
-            continue while self.seen.contains(core);
-            return error DriverErr.CompilationFailed while self.seen.len() >= 1048576usize;
-
-            let _ = self.seen.insert(core);
+            if env.is_empty() {
+                continue while not self.seen.insert(core);
+            } else {
+                continue while not open.ref.insert(cur);
+            }
+            return error DriverErr.CompilationFailed while self.seen.len() + open.len() >= 1048576usize;
             let tag = pool.tag_of(core);
             if luna_pool.data_is_term(tag) {
                 let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
@@ -290,13 +287,25 @@ impl Discovery {
 
 -- Physical evidence must agree with both signatures before the caller
 -- and either callee can be partitioned into independent modules.
-fn check_targets(fc: *Fcu, units: Slice<IirUnit>, row: CodegenOptionCase) -> !DriverErr void {
+fn target_index(units: Slice<IirUnit>) -> HashMap<PhysicalCodegenKey, usize> {
+    var by_key = HashMap<PhysicalCodegenKey, usize>.with_capacity(units.len());
+    for i in 0usize..units.len() {
+        let _ = by_key.insert(units[i].physical_key.*, i);
+    }
+    by_key
+}
+
+fn check_targets(
+    fc: *Fcu,
+    units: Slice<IirUnit>,
+    by_key: *HashMap<PhysicalCodegenKey, usize>,
+    row: CodegenOptionCase,
+) -> !DriverErr void {
     var seen_test = false;
     var seen_absent = false;
-    for i in 0usize..units.len() {
+    for key in [row.is_some, row.make_null] {
+        let i = by_key.get(key).ok_or(DriverErr.CompilationFailed)!;
         let u = units[i];
-        let key = u.physical_key.*;
-        continue while key != row.is_some and key != row.make_null;
 
         let decl = key.decl;
         let result = u.return_ty.*.term();
@@ -308,7 +317,6 @@ fn check_targets(fc: *Fcu, units: Slice<IirUnit>, row: CodegenOptionCase) -> !Dr
                 "incompatible calling convention",
             ) while u.link_attrs.call_conv.* != .flurry_fast
             or u.env_params.len() != row.env_count.as(usize)
-            or env_params_used_at_runtime(u)
             or u.error_row.*.term() != TermId.val_empty_error_row
             or u.effect_row.*.term() != TermId.val_empty_effect_row;
         if key == row.make_null {
@@ -342,4 +350,44 @@ fn check_targets(fc: *Fcu, units: Slice<IirUnit>, row: CodegenOptionCase) -> !Dr
         }
     }
     return error DriverErr.CompilationFailed while not seen_absent or not seen_test;
+}
+
+test optional_witness_frame_preserves_hidden_parameter_slots {
+    var pool = luna_pool.SemanticPool.new();
+    let owner = DeclId.new(0u32).unwrap();
+    let key = luna_iir.MonoKey {
+        decl: owner,
+        type_args: luna_base.ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let physical = PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var unit = IirUnit.new(key, physical, ty);
+    let local = TypeRef.pure_core(TermId.ty_u32);
+    unit.locals.push(local);
+    unit.locals.push(local);
+    unit.locals.push(local);
+    let hidden = luna_body_ir.LocalIdx.from_index(1usize).unwrap();
+    let param = luna_body_ir.RuntimeEnvParam {
+        local: hidden, hole_index: 0u16, by_pointer: false, ty: TermId.ty_u32,
+    }
+    unit.env_params.push(param);
+    var frame = BodyIrBuilder.new(owner);
+    luna_iir.install_witness_frame(unit.ref, frame.ref).unwrap();
+    let locals = frame.body.locals_slice();
+    std.panic.assert_eq(locals.len(), 3usize);
+    std.panic.assert(not locals[0usize].is_env_param.* and locals[1usize].is_env_param.*);
+    std.panic.assert(not locals[2usize].is_env_param.*);
+    std.panic.assert_eq(frame.body.env_params_slice()[0usize].*, param);
+
+    unit.locals.set(hidden.index(), TypeRef.pure_core(TermId.ty_bool));
+    var wrong = BodyIrBuilder.new(owner);
+    std.panic.assert(
+        luna_iir.install_witness_frame(unit.ref, wrong.ref) matches error luna_iir.IirVerifyErr.DanglingRuntimeEnv,
+    );
 }

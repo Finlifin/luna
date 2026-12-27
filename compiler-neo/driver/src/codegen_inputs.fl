@@ -150,7 +150,7 @@ fn snapshot(
     var fields = Vec<TermId>.new();
     var hash = Blake3Hasher.new();
     if compute_digest {
-        hash.write_str("luna.codegen.inputs.v9");
+        hash.write_str("luna.codegen.inputs.v10");
     }
 
     while true {
@@ -323,13 +323,39 @@ fn snapshot(
         }
     }
 
-    for i in 0usize..cases.len() {
-        let row = cases.get(i).unwrap();
-        if not skip_option_target_check {
-            option_cases.check_targets(fc, units, row)!;
+    if not skip_option_target_check and not cases.is_empty() {
+        let index = option_cases.target_index(units);
+        for i in 0usize..cases.len() {
+            option_cases.check_targets(fc, units, index.ref, cases.get(i).unwrap())!;
         }
-        if compute_digest {
+    }
+    if compute_digest {
+        hash.write_u64(cases.len().as(u64));
+        for i in 0usize..cases.len() {
+            let row = cases.get(i).unwrap();
             hash.write_u64(fc.pool.content_hash(row.subject));
+            hash.write_u32(row.env_count.as(u32));
+            let count = fc.pool.env_len(row.subject_env);
+            hash.write_u64(count.as(u64));
+            for index in 0usize..count {
+                let atom = fc.pool.env_atom(row.subject_env, index).ok_or(DriverErr.CompilationFailed)!;
+                hash.write_str(atom.kind'tag_name);
+                hash.write_u32(atom.payload_a);
+                hash.write_u32(atom.payload_b);
+            }
+            hash.write_u32(row.carriers.start());
+            hash.write_u32(row.carriers.len());
+            hash.write_u32(row.caller.is_some().select(1u32, 0u32));
+            for method in [row.is_some, row.make_null, row.caller.unwrap_or(row.is_some)] {
+                let key = fc.pool.canonical_decl_key(method.decl);
+                let name = key.bytes;
+                hash.write_bytes(name.as_slice());
+                hash.write_str(method.env_abi_kind'tag_name);
+                let abi = method.erased_abi_args.bytes;
+                hash.write_bytes(abi.as_slice());
+                let dispatch = method.dispatch_hash.bytes;
+                hash.write_bytes(dispatch.as_slice());
+            }
         }
     }
 

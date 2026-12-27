@@ -684,6 +684,7 @@ fn instances(
         }
         dispatch.discover(queue.ref, unit.ref)!;
 
+        let before_options = unit.inst_count();
         if bindings.world.lookup(.option_case) is iface? do {
             let subjects = options.subjects<fc>(unit.ref)!;
             for i in 0usize..subjects.len() {
@@ -700,6 +701,9 @@ fn instances(
             }
         }
 
+        if before_options != unit.inst_count() {
+            gate(fc, unit.ref, "optional environment verification")!;
+        }
         units.push(unit);
     }
     if skipped_out is slot? do {

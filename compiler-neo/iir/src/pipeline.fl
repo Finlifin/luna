@@ -25,7 +25,7 @@ use luna_base.{
 use luna_pool.{NominalKind, SemanticPool, TermId}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
-use unit.IirUnit;
+use unit.{IirInstId, IirUnit}
 
 pub enum IirVerifyErr {
     MalformedInstruction,
@@ -192,10 +192,39 @@ pub struct CodegenOptionCase {
     pub is_some: keys.PhysicalCodegenKey,
     pub make_null: keys.PhysicalCodegenKey,
     pub env_count: u16 = 0u16,
+    pub caller: ?keys.PhysicalCodegenKey = null,
+    pub subject_env: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    pub carriers: ExtraSlice = ExtraSlice.EMPTY,
     pub null_image: ?TermId = null,
 }
 
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;
+
+impl CodegenOptionCase {
+    pub fn applies(self, unit: *IirUnit, child: TermId, site: ?IirInstId) -> bool {
+        return false while self.subject != child;
+        return self.env_count == 0u16 while self.caller.is_none();
+        return false while self.caller != unit.physical_key.* or self.carriers.len() != self.env_count.as(u32);
+        let id? = site else { return false; }
+        let view = views.IirInstView<.unit = unit> { id: id }
+        let source = view match {
+            .match_op(sw) => sw.scrutinee,
+            .let_pattern(bind) => {
+                let input? = unit.input(bind.inputs, 0usize) else { return false; }
+                input
+            },
+            .enum_variant_index(src) => src,
+            _ => id,
+        }
+        unit.env_of(source) == self.subject_env
+    }
+
+    pub fn carrier(self, unit: *IirUnit, index: usize) -> ?IirInstId {
+        return null while self.caller != unit.physical_key.* or index >= self.carriers.len_usize();
+        unit.input(payloads.InstList { range: self.carriers }, index)
+    }
+}
+
 
 pub struct CodegenInfo {
     -- Digest snapshots use dense rows. Native snapshots keep the original

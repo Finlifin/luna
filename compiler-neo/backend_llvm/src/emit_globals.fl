@@ -256,7 +256,7 @@ impl:globals FnCtx {
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..info.option_cases.len() {
             let row = info.option_cases.get(i).unwrap();
-            continue while row.subject != inner;
+            continue while row.subject != inner or row.caller.is_some() or row.env_count != 0u16;
             if row.null_image is img? do {
                 return self.frozen_image(out, img, inner, at, depth + 1u32);
             }

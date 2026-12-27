@@ -290,7 +290,7 @@ impl:effects Writer {
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
             if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
                 let k_val = self.ir.load(.pointer, self.rt.continuation.*.unwrap());
-                self.pattern(arg, k_val, term, failed, 0u32)!;
+                self.pattern(arg, k_val, term, failed, 0u32, null)!;
                 continue;
             }
             let ty = self.frame.module.*.kind(term)!;
@@ -298,7 +298,7 @@ impl:effects Writer {
             ordinary += 1u32;
             let value_ptr = self.ir.load(.pointer, cell);
             let value = self.ir.load(ty, addr_of(value_ptr));
-            self.pattern(arg, value, term, failed, 0u32)!;
+            self.pattern(arg, value, term, failed, 0u32, null)!;
         }
     }
 

@@ -341,7 +341,7 @@ impl:aggregates FlowLowerer {
         let cases = self.info.*.option_cases;
         for i in 0usize..cases.len() {
             let row = cases.get(i).unwrap();
-            continue while row.subject != child;
+            continue while not row.applies(self.unit.*, child, origin);
             let presence = observed.is_some();
             let key = if presence { row.is_some } else { row.make_null }
             let sym = self.lookup_key_symbol(key);
@@ -358,8 +358,13 @@ impl:aggregates FlowLowerer {
                 self.emit_mem_store(rid, slot, v, child_ty, 0i32, false, span, origin);
                 args.push(slot);
             }
-            for _ in 0u16..row.env_count {
-                args.push(self.emit_const_int(rid, self.ty_u64.*, 0u64, span));
+            for j in 0usize..row.carriers.len_usize() {
+                let input = row.carrier(self.unit.*, j).ok_or(LoweringErr.InvalidLowering)!;
+                args.push(self.lower_inst(rid, input)!);
+            }
+            if self.unit_syms.*.callee_takes_ctx(key, key.decl) {
+                let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
+                args.push(ctx);
             }
             return self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
         }

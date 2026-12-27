@@ -161,7 +161,7 @@ impl:control Writer {
                 },
                 .switch_tag { implementation, domain, targets, fallback } => {
                     return error LlvmBackendErr.UnsupportedIirOp while implementation.is_some();
-                    let tag = self.tag_value(input, core, domain)!;
+                    let tag = self.tag_value(input, core, domain, .site = s.scrutinee)!;
                     let miss = if fallback is fall? do { base.offset(fall.index()) } else { self.fresh() }
                     var cases = Vec<llvm_kit.Value>.new();
                     var blocks = Vec<BlockRef>.new();

@@ -2124,6 +2124,7 @@ where
 
     -- Allow `OptionCase` rows whose `is_some`/`make_null` targets are already sealed
     -- and verified in `bundle.instances` (or both freshly compiled in `dedup_units`).
+    let target_index = option_cases.target_index(dedup_units.as_slice());
     for ci in 0usize..opt_cases.len() {
         let row = opt_cases.get(ci).unwrap();
         let cached_both =
@@ -2131,7 +2132,7 @@ where
         continue while cached_both;
         let fresh_both = seen_phys.contains(row.is_some) and seen_phys.contains(row.make_null);
         return null while not fresh_both;
-        option_cases.check_targets(fc, dedup_units.as_slice(), row)! {
+        option_cases.check_targets(fc, dedup_units.as_slice(), target_index.ref, row)! {
             _ => return null,
         }
     }

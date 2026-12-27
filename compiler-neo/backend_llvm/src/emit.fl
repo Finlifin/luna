@@ -308,10 +308,8 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
         let sym = module.symbol(item.key);
         var args = Vec<ir_helpers.Operand>.new();
         var reps = Vec<backend.CAbiParamPlan>.new();
-        for _ in 0u16..item.env_count {
-            args.push(w.ir.number(.pointer, 0u64));
-            reps.push(abi.direct(.pointer));
-        }
+        -- A module initializer has no enclosing function environment.
+        return error LlvmBackendErr.VerificationFailed while item.env_count != 0u16;
         let val =
             w
                 .invoke_abi(

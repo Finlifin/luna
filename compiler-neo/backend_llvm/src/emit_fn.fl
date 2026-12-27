@@ -947,7 +947,7 @@ impl Writer {
             or .lit_bf16(bits)
             or .lit_f32(bits)
             or .lit_f64(bits) => self.ir.number(self.frame.kind(id)!, bits),
-            .lit_term(t) => self.frozen(t, self.frame.core(id)!, 0u32)!,
+            .lit_term(t) => self.frozen(t, self.frame.core(id)!, 0u32, .site = id)!,
             .lit_str(s) or .lit_sym(s) => self.string_image(self.frame.kind(id)!, s)!,
             .optional_absent => self.optional(id, null)!,
             .optional_present(arg) => self.optional(id, arg)!,

@@ -4,11 +4,47 @@
     The source materializes independently from its canonical hole.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_body_ir.{ExprId, InstanceArgs}
+use luna_base.SymId;
+use luna_body_ir.{BodyIrBuilder, ExprId, InstanceArgs, LocalMeta}
 use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
-use unit.{IirInstId, RawIirOp}
+use std.collections.HashSet;
+use unit.{IirInstId, IirUnit, RawIirOp}
+
+-- Reconstruct the local address space of this IIR instance. Hidden
+-- parameters can be interleaved with ordinary locals. Preserve the full
+-- type and require the builder to validate each environment slot.
+pub fn install_witness_frame(unit: *IirUnit, builder: *BodyIrBuilder) -> !IirVerifyErr void
+where
+    outcomes read(unit) and modify(builder) and kill(builder.body.state_view()) and heap_effect(),
+{
+    return error IirVerifyErr.InvalidLocal while not builder.body.locals_slice().is_empty();
+    var hidden = HashSet<usize>.new();
+    for i in 0usize..unit.env_params.len() {
+        let param = unit.env_params.get(i).unwrap();
+        return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i
+            or not hidden.insert(param.local.index());
+    }
+    for i in 0usize..unit.locals.len() {
+        let local = LocalMeta {
+            name: SymId.empty,
+            ty: unit.locals.get(i).unwrap(),
+            is_mutable: false,
+            is_comptime: false,
+            is_param: false,
+            is_env_param: hidden.contains(i),
+        }
+        let _ = builder.push_local(local)! {
+            _ => return error IirVerifyErr.DanglingRuntimeEnv,
+        }
+    }
+    for i in 0usize..unit.env_params.len() {
+        builder.push_env_param(unit.env_params.get(i).unwrap())! {
+            _ => return error IirVerifyErr.DanglingRuntimeEnv,
+        }
+    }
+}
 
 impl:carriers Lower {
     fn carried_atoms(*self, arguments: InstanceArgs) -> !IirVerifyErr Vec<RuntimeAtom> {
@@ -29,54 +65,63 @@ impl:carriers Lower {
     }
 
     fn carry(*self, frame: Frame, atom: RuntimeAtom) -> !IirVerifyErr IirInstId {
-        let unit = self.out.*;
-        let fc = self.fc.*;
-        let pool = fc.pool;
-        let slot = atom.kind match {
-            .rigid_param
-                if atom.payload_a
-                    == self
-                        .body
-                        .*
-                        .owner
-                        .*
-                        .raw_u32() =>
-                unit
-                    .env_params
-                    .get(atom.payload_b.as(usize))
-                    .ok_or(IirVerifyErr.DanglingRuntimeEnv)!
-                    .local
-                    .raw_u32(),
-            .local_slot or .field_proj => atom.payload_a,
-            _ => return error IirVerifyErr.DanglingRuntimeEnv,
-        }
-
-        let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let read = unit.append(RawIirOp.local, slot.as(u64), ty, owner.env, frame.span);
-        return read while atom.kind == .rigid_param
-            or (atom.kind == .local_slot and atom.payload_b == 0u32);
-        var p = Packet.new();
-        p.push(read);
-
-        let field = atom.kind == .field_proj;
-        let item = if field {
-            p.word(atom.payload_b);
-            projection.field_type(fc, owner, atom.payload_b).ok_or(IirVerifyErr.DanglingRuntimeEnv)!
-        } else {
-            return error IirVerifyErr.DanglingRuntimeEnv while atom.payload_b != 1u32;
-            TypeRef.with_env(pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env)
-        }
-
-        var f = frame;
-        f.ty = TypeId.from_term(pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        f.env = item.env;
-
-        let op = when {
-            not field => RawIirOp.address_of,
-            pool.tag_of(owner.core) == RawTermTag.record => RawIirOp.anon_field,
-            else => RawIirOp.field,
-        }
-        self.emit(f, op, p.ref)
+        append_carrier(self.out.*, self.fc.*, atom, frame.span)
     }
+}
+
+-- Both explicit calls and protocol calls discovered after monomorphization
+-- use the caller's own locals. Only a local address forces stack storage.
+pub fn append_carrier(
+    unit: *unit.IirUnit,
+    fc: *luna_fcu.Fcu,
+    atom: RuntimeAtom,
+    span: luna_base.ItemRelSpan,
+) -> !IirVerifyErr IirInstId
+where
+    outcomes
+        unit.opt_extra_outcomes(DefaultAllocator.default)
+            and kill(unit.inst_view()) and modify(fc)
+            and fc.pool.intern_outcomes(DefaultAllocator.default) and io_effect(),
+{
+    let pool = fc.pool;
+    let slot = atom.kind match {
+        .rigid_param
+            if atom.payload_a
+                == unit.physical_key.decl.*
+                    .raw_u32() =>
+            unit
+                .env_params
+                .get(atom.payload_b.as(usize))
+                .ok_or(IirVerifyErr.DanglingRuntimeEnv)!
+                .local
+                .raw_u32(),
+        .local_slot or .field_proj => atom.payload_a,
+        _ => return error IirVerifyErr.DanglingRuntimeEnv,
+    }
+
+    let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+    let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    let read = unit.append(RawIirOp.local, slot.as(u64), ty, owner.env, span);
+    return read while atom.kind == .rigid_param
+        or (atom.kind == .local_slot and atom.payload_b == 0u32);
+    var p = Packet.new();
+    p.push(read);
+
+    let field = atom.kind == .field_proj;
+    let item = if field {
+        p.word(atom.payload_b);
+        projection.field_type(fc, owner, atom.payload_b).ok_or(IirVerifyErr.DanglingRuntimeEnv)!
+    } else {
+        return error IirVerifyErr.DanglingRuntimeEnv while atom.payload_b != 1u32;
+        TypeRef.with_env(pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env)
+    }
+
+    let result = TypeId.from_term(pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    let op = when {
+        not field => RawIirOp.address_of,
+        pool.tag_of(owner.core) == RawTermTag.record => RawIirOp.anon_field,
+        else => RawIirOp.field,
+    }
+    let data = unit.encode(p.inputs.as_slice(), p.aux.as_slice());
+    unit.append(op, data, result, item.env, span)
 }

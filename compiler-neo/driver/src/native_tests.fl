@@ -742,3 +742,12 @@ test wide_simd_masks_preserve_lane_boundaries_and_inactive_values {
 test narrow_simd_operands_keep_exact_access_bounds {
     check_simd_memory("compiler-neo/driver/fixtures/simd/narrow_memory.fl");
 }
+
+test optional_discriminators_receive_their_own_runtime_environment {
+    native(
+        "option_environment.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "library",
+    );
+}
