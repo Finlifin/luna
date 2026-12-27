@@ -16095,6 +16095,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         destination: Option<ResourceOrigin>,
         owner_arg: ExprId,
         carried: bool,
+        origins: &[ViewDep],
     ) -> bool {
         // A temporary array contributes an additional projection. A
         // named array instead records each descriptor at its original
@@ -16105,7 +16106,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             || range.nested
             || range.loaded_ptr
             || range.field_aliased
-            || range.from_connect
+            || (range.from_connect
+                && !(carried
+                    && range.indirect_deref
+                    && range.buffer_depth == 2
+                    && matches!(source, Some(ResourceOrigin::Local(_)))
+                    && matches!(destination, Some(ResourceOrigin::Local(_)))))
             || range.abstract_view.is_some()
             || range.env_witness
             || range.rebind_generation.is_some()
@@ -16176,15 +16182,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if carried {
             // The outer range stores descriptors. The carried proof must
             // concern their element storage, not the descriptor array.
-            if range.buffer_depth == 1
-                && (!range.indirect_deref
-                    || container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0))
-            {
-                return false;
+            if range.buffer_depth == 1 {
+                if !range.indirect_deref {
+                    return false;
+                }
+                // A growable array of descriptors owns its slots, not
+                // their targets. Only discharge the local slot storage if
+                // carried origins are present and checked separately.
+                if container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0) {
+                    return matches!(source, Some(ResourceOrigin::Local(_)))
+                        && has_owned_storage(self.pt.fcu, storage, 0)
+                        && origins
+                            .iter()
+                            .any(|dep| dep.from_connect && dep.node != range.node);
+                }
             }
             let Some(inner) = self.range_element(elem) else {
                 return false;
             };
+            // Following a connected origin through two successive
+            // buffers requires ownership at both levels.
+            if range.from_connect {
+                let fcu = self.pt.fcu;
+                let semantic_pool::TermData::Nominal { decl, args } = fcu.pool.view(storage) else {
+                    return false;
+                };
+                let alloc = nominal_allocator_param_indices(fcu, decl);
+                return inner != TermId::ANY_TYPE
+                    && has_owned_storage(fcu, storage, 0)
+                    && args.iter().enumerate().any(|(i, &ty)| {
+                        !alloc.contains(&(i as u32))
+                            && has_owned_storage(fcu, ty, 0)
+                            && container_owns_buffer_of_elem(fcu, ty, inner, &[], 0)
+                    });
+            }
             elem = inner;
         }
         has_owned_storage(self.pt.fcu, storage, 0)
@@ -16310,6 +16341,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             r_orig,
                             c.arg_b_expr,
                             c.carried_a,
+                            left,
                         )
                         || !c.carried_a
                             && self.disjoint_owned_range(
@@ -16320,6 +16352,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 l_orig,
                                 c.arg_a_expr,
                                 c.carried_b,
+                                right,
                             ))
                 {
                     continue;
@@ -25804,6 +25837,10 @@ fn has_owned_storage(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
                         .chunks_exact(2)
                         .any(|pair| has_owned_storage(fcu, TermId(pair[1]), depth + 1))
             })
+        }
+        TermData::NormalForm { head, args, .. } if fcu.protocols.array_nf_decl == Some(head) => {
+            semantic_pool::layout::extract_array_nf(&fcu.pool, &args)
+                .is_some_and(|(ty, n)| n != 0 && has_owned_storage(fcu, ty, depth + 1))
         }
         TermData::Optional(t) | TermData::TypeCore { body: t, .. } => {
             has_owned_storage(fcu, t, depth + 1)

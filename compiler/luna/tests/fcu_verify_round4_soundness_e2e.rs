@@ -485,6 +485,47 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn nested_owned_batches_require_every_connected_origin() {
+    let dir = fresh_temp_dir("nested-owned-batches");
+    let source = r#"use std.prelude.*;
+fn accept(rows: Slice<Slice<u32>>, dst: *Vec<u32>) -> void
+where requires separated(rows'reach, dst.buffer())
+{}
+fn batch() {
+    var dst = Vec<u32>.new();
+    var inputs = Vec<Vec<u32>>.new();
+    inputs.push(Vec<u32>.new());
+    var views = Vec<Slice<u32>>.new();
+    for i in 0usize..inputs.len() {
+        views.push(inputs.get_ref(i).unwrap().as_slice());
+    }
+    accept(views.as_slice(), dst.ref);
+    let fixed = [Vec<u32>.new(), Vec<u32>.new()];
+    let items = [fixed[0usize].as_slice(), fixed[1usize].as_slice()];
+    accept(items.as_slice(), dst.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "connected",
+            source.replace(
+                "    accept(views",
+                "    views.push(dst.as_slice());\n    accept(views",
+            ),
+        ),
+        (
+            "fixed",
+            source.replace("fixed[1usize].as_slice()", "dst.as_slice()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    }
+}
+
+#[test]
 fn nested_range_separation_checks_each_element_owner() {
     let dir = fresh_temp_dir("nested-range-owner");
     let source = r#"use std.prelude.*;
