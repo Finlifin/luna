@@ -441,7 +441,7 @@ impl:globals FnCtx {
             out.add(base, off, index.as(u64))!;
             base += off;
             core = m.member(ty, index.as(usize))!;
-            direct = p.tag_of(core) != RawTermTag.record;
+            direct = m.pool.*.tag_of(core) != RawTermTag.record;
         }
 
         for i in 0usize..count.as(usize) {

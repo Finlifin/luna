@@ -149,11 +149,10 @@ impl Writer {
     }
 
     fn allocate_locals(*self) -> !LlvmBackendErr void {
-        let unit = self.frame.unit.*;
-        let module = self.frame.module.*;
-        for i in 0usize..unit.locals.len() {
-            let t = unit.locals.get(i).unwrap().core;
-            self.frame.locals.push(self.ir.alloc_slot(module.kind(t)!));
+        for i in 0usize..self.frame.unit.*.locals.len() {
+            let t = self.frame.unit.*.locals.get(i).unwrap().core;
+            let kind = self.frame.module.*.kind(t)!;
+            self.frame.locals.push(self.ir.alloc_slot(kind));
         }
     }
 
