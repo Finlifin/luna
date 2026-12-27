@@ -197,6 +197,12 @@ test inferred_constants_use_the_same_protocols_as_explicit_ones {
     assert_instance_exit(source.as_str(), "inferred_inputs");
 }
 
+test staged_structures_preserve_their_field_types_and_identity {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/staged_inputs.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "staged_inputs");
+}
+
 test numeric_conversions_and_comparisons_consume_comptime_inputs {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/numeric_boundary.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

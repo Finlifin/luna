@@ -54,6 +54,29 @@ struct Staged {
 
 derive Clone, Copy for Staged;
 
+-- An open descriptor can reference only earlier structures in its own
+-- generation transaction. This evidence never accompanies value freezing.
+struct Predecessors {
+    entries: *Vec<Staged>,
+    owner: u32,
+    before: usize,
+}
+
+derive Clone, Copy for Predecessors;
+
+impl Predecessors {
+    fn contains(self, site: u32) -> bool {
+        return false while site.as(usize) >= self.before;
+        let entry? = self.entries.get(site.as(usize)) else { return false; }
+        let def? = entry.definition else { return false; }
+        entry.key.as_abstract_param() == site
+            and def.key.site_seq == site
+            and def.key.owner_unit_id == self.owner
+            and def.key.kind == .structure
+            and def.packet.is_some()
+    }
+}
+
 -- Deterministic structural hash over frozen descriptor terms without
 -- constructing a session-local `PoolTypeIdWorld`. Supports staged
 -- `rigid_type` placeholders (`>= 0x8000_0000`) cleanly.
@@ -158,6 +181,24 @@ impl:reflection Vm {
             let value = self.get(f, reg)!;
             self.arena.data[row.words + j].* = field;
             self.arena.replace(out, j, value)!;
+        }
+        out
+    }
+
+    -- Preserve the live type handles of staged predecessors in the
+    -- reflection list. A rigid remapping marker must never reach user code.
+    fn staged_members(*self, ty: TermId, fields: ComptimeVal, names: bool) -> !ComptimeErr ComptimeVal {
+        let row = self.arena.row(fields)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.OBJECT;
+        let out = self.arena.allocate(ArenaObjKind.LIST, ty, u32.MAX, row.count, 0usize)!;
+        for j in 0usize..row.count {
+            let item = if names {
+                let key = self.arena.data.get(row.words + j).ok_or(ComptimeErr.InvalidValue)!;
+                self.arena.allocate(ArenaObjKind.SYMBOL, TermId.ty_symbol, key, 0usize, 0usize)!
+            } else {
+                self.arena.field(fields, j)!
+            }
+            self.arena.replace(out, j, item)!;
         }
         out
     }
@@ -280,6 +321,16 @@ impl:reflection Vm {
             for j in 0usize..self.staged.len() {
                 let d = self.staged.get(j).unwrap();
                 if d.key == input {
+                    if d.definition is def? do {
+                        if i.op == RawOp.reflect_unary.code() and def.key.kind == .structure {
+                            if selector == 6u32 or selector == 7u32 {
+                                return self.staged_members(i.ty, d.payload, selector == 7u32);
+                            }
+                            if selector == 11u32 {
+                                return self.observed(.staged_type_id(def.key), i.ty)#;
+                            }
+                        }
+                    }
                     resolved = d.payload;
                     break;
                 }
@@ -839,22 +890,55 @@ impl:reflection Vm {
             let name = TermId.from_raw(pool.extra_word(view.names, 3usize + i).unwrap()).unwrap();
             self.arena.data[row.words + i].* = pool.data_of(name);
             self.arena.data[row.words + n + i].* = TermId.ty_type.raw_u32();
-            self.arena.replace(object, i, ComptimeVal.from_term_id(view.fields.get(i).unwrap()))!;
+            let ty = view.fields.get(i).unwrap();
+            let field = if pool.tag_of(ty) == RawTermTag.rigid_type and pool.data_of(ty) >= 0x8000_0000u32 {
+                let site = pool.data_of(ty) - 0x8000_0000u32;
+                self.staged.get(site.as(usize)).ok_or(ComptimeErr.EscapingReference)!.key
+            } else {
+                ComptimeVal.from_term_id(ty)
+            }
+            self.arena.replace(object, i, field)!;
         }
         object
     }
 
-    -- Normalize concatenated lists before hashing the descriptor. This
-    -- preserves field order and makes replay independent of list sharing.
-    fn structure_packet(*self, value: ComptimeVal) -> !ComptimeErr ComptimeVal {
+    fn audited_descriptor(*self, term: TermId, before: usize) -> !ComptimeErr TermId {
+        let active = Predecessors { entries: self.staged, owner: self.owner.*, before: before }
+        self.arena.audited_descriptor(self.pool.*, term, active)
+    }
+
+    -- Validate the entire type graph, including constructors and
+    -- applications containing references to already staged structures.
+    fn staged_type(*self, value: ComptimeVal) -> !ComptimeErr TermId {
+        let term = self.impl_type_term(value)!;
+        self.audited_descriptor(term, self.staged.len())
+    }
+
+    -- Flatten the lists before encoding the positional descriptor. A
+    -- generated field can mention only a predecessor in this transaction.
+    fn structure_packet(*self, value: ComptimeVal) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
         let row = self.arena.row(value)!;
         return error ComptimeErr.InvalidValue while row.count != 5usize;
-        var args = Vec<ComptimeVal>.new();
+        let ty = self.staged_type(ComptimeVal.from_term_id(row.ty))!;
+        var args = Vec<TermId>.new();
         for i in 0usize..row.count {
-            let arg = self.arena.field(value, i)!;
-            args.push(if i == 1usize or i == 2usize { self.object(arg)! } else { arg });
+            let raw = self.arena.field(value, i)!;
+            let arg = if i == 1usize or i == 2usize { self.object(raw)! } else { raw }
+            if i == 2usize {
+                let fields = self.arena.row(arg)!;
+                return error ComptimeErr.InvalidValue while fields.kind != ArenaObjKind.LIST;
+                let domain = self.staged_type(ComptimeVal.from_term_id(fields.ty))!;
+                var types = Vec<TermId>.with_capacity(fields.count);
+                for j in 0usize..fields.count {
+                    types.push(self.staged_type(self.arena.field(arg, j)!)!);
+                }
+                args.push(self.pack_term_list(types.as_slice(), .ty = domain));
+            } else {
+                args.push(self.arena.freeze_to_term(pool, arg, TermId.ty_any, .local = self.pool_local.*)!);
+            }
         }
-        self.arena.aggregate(ArenaObjKind.TUPLE, row.ty, u32.MAX, args.as_slice())
+        self.pack_term_list(args.as_slice(), .ty = ty)
     }
 
     fn build(
@@ -932,8 +1016,11 @@ impl:reflection Vm {
         }
 
         let pool = self.pool.*;
-        let descriptor = if structure { self.structure_packet(value)! } else { value }
-        let frozen = self.arena.freeze_to_term(pool, descriptor, row.ty)!;
+        let frozen = if structure {
+            self.structure_packet(value)!
+        } else {
+            self.arena.freeze_to_term(pool, value, row.ty)!
+        }
 
         var h = Blake3Hasher.new();
         h.write_str("luna.comptime.synth.v1");
@@ -1067,9 +1154,9 @@ impl:reflection Vm {
         self.impl_type_term(self.arena.field(opt, 0usize)!)
     }
 
-    fn pack_term_list(*self, items: Slice<TermId>) -> TermId {
+    fn pack_term_list(*self, items: Slice<TermId>, .ty: TermId = TermId.ty_unit) -> TermId {
         var words = Vec<u32>.with_capacity(items.len() + 3usize);
-        words.push(TermId.ty_unit.raw_u32());
+        words.push(ty.raw_u32());
         words.push(u32.MAX);
         words.push(items.len().as(u32));
         for k in 0usize..items.len() {

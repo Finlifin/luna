@@ -36,24 +36,33 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn term(*self, id: TermId, depth: usize) -> !ComptimeErr void {
+    fn term(
+        *self,
+        id: TermId,
+        depth: usize,
+        .predecessors: ?reflection.Predecessors = null,
+    ) -> !ComptimeErr void {
         return while id.raw_u32() < 64u32 or self.seen.contains(id);
         return error ComptimeErr.InvalidValue while not self.pool.*.contains(id);
         let tag = self.pool.*.tag_of(id);
         return error ComptimeErr.EscapingReference while depth > 512usize
-            or tag == RawTermTag.val_store_handle
-            or (tag == RawTermTag.rigid_type and self.pool.*.data_of(id) >= 0x8000_0000u32);
+            or tag == RawTermTag.val_store_handle;
+        if tag == RawTermTag.rigid_type and self.pool.*.data_of(id) >= 0x8000_0000u32 {
+            let active? = predecessors else { return error ComptimeErr.EscapingReference; }
+            let site = self.pool.*.data_of(id) - 0x8000_0000u32;
+            return error ComptimeErr.EscapingReference while not active.contains(site);
+        }
         if data_is_term(tag) {
             let child? = TermId.from_raw(self.pool.*.data_of(id)) else {
                 return error ComptimeErr.InvalidValue;
             }
-            self.term(child, depth + 1usize)!;
+            self.term(child, depth + 1usize, .predecessors = predecessors)!;
         }
         for j in 0usize..self.pool.*.extra_slice(id).len_usize() {
             continue while not self.pool.*.extra_is_term(id, j);
             let raw? = self.pool.*.extra_word(id, j) else { return error ComptimeErr.InvalidValue; }
             let child? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidValue; }
-            self.term(child, depth + 1usize)!;
+            self.term(child, depth + 1usize, .predecessors = predecessors)!;
         }
         let _ = self.seen.try_insert(id)! {
             _ => return error ComptimeErr.AllocationFailed,

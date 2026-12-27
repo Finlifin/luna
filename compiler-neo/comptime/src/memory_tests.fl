@@ -4,6 +4,38 @@ use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.prelude.*;
 use val.ComptimeVal;
 
+test staged_type_references_require_an_earlier_same_owner_definition {
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new();
+    let edge = pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32);
+    let wrapped = pool.alloc_term(RawTermTag.optional, edge.raw_u32());
+    let v = ComptimeVal.from_term_id(wrapped);
+    std.panic.assert(arena.freeze_to_term(pool.ref, v, TermId.ty_type) matches error .EscapingReference);
+    var entries = Vec<reflection.Staged>.new();
+    let key = luna_fcu.SynthDeclKey {
+        owner_unit_id: 7u32,
+        site_seq: 0u32,
+        kind: .structure,
+        canonical_hash: luna_base.Digest128.hash_str("field"),
+    }
+    let def = luna_fcu.SynthDefinition { key: key, packet: TermId.val_unit }
+    entries.push(
+        reflection.Staged {
+            key: ComptimeVal.from_abstract_param(0u32),
+            payload: ComptimeVal.UNIT,
+            definition: def,
+        },
+    );
+    var active = reflection.Predecessors { entries: entries.ref, owner: 7u32, before: 0usize }
+    std.panic.assert(arena.audited_descriptor(pool.ref, wrapped, active) matches error .EscapingReference);
+    active.before = 1usize;
+    active.owner = 8u32;
+    std.panic.assert(arena.audited_descriptor(pool.ref, wrapped, active) matches error .EscapingReference);
+    active.owner = 7u32;
+    std.panic.assert_eq(arena.audited_descriptor(pool.ref, wrapped, active).unwrap(), wrapped);
+    std.panic.assert(arena.freeze_to_term(pool.ref, v, TermId.ty_type) matches error .EscapingReference);
+}
+
 test slot_cow_and_budget {
     var pool = SemanticPool.new();
     var arena = ComptimeArena.new();

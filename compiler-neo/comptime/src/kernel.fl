@@ -148,18 +148,33 @@ impl Vm {
         result: !ComptimeErr ComptimeVal,
         ty: TermId,
         generated: ?*?luna_fcu.SynthDefinition,
-    ) -> !ComptimeErr ComptimeVal {
-        let sink? = generated else { return result; }
+    ) -> !ComptimeErr TermId {
+        let sink? = generated else {
+            return self.arena.freeze_result(self.pool.*, result, ty, .local = self.pool_local.*);
+        }
         sink.* = null;
         let value = result!;
-        return value while ty != TermId.ty_type or value.as_abstract_param().is_none();
+        if ty != TermId.ty_type or value.as_abstract_param().is_none() {
+            if ty == TermId.ty_type and not self.staged.is_empty() {
+                return self.staged_type(value);
+            }
+            return self.arena.freeze_to_term(self.pool.*, value, ty, .local = self.pool_local.*);
+        }
         for i in 0usize..self.staged.len() {
             let item = self.staged.get(i).unwrap();
             continue while item.key != value;
             let def = item.definition.ok_or(ComptimeErr.EscapingReference)!;
             let packet = def.packet.ok_or(ComptimeErr.EscapingReference)!;
+            -- A generated structure was frozen field by field, including
+            -- validated predecessor edges. Only its own nomination sink
+            -- may receive this packet, for remapping before publication.
+            let frozen = if def.key.kind == .structure {
+                self.audited_descriptor(packet, i)!
+            } else {
+                self.arena.freeze_to_term(self.pool.*, ComptimeVal.from_term_id(packet), ty, .local = self.pool_local.*)!
+            }
             sink.* = def;
-            return ComptimeVal.from_term_id(packet);
+            return frozen;
         }
         error ComptimeErr.EscapingReference
     }
@@ -171,9 +186,8 @@ impl Vm {
         workspace: ?*memo.ComptimeMemo,
         .generated: ?*?luna_fcu.SynthDefinition = null,
     ) -> !ComptimeErr TermId {
-        let nominated = self.ref.nominate(result, ty, generated);
+        let value = self.ref.nominate(result, ty, generated);
         var arena = self.arena;
-        let value = arena.freeze_result(self.pool, nominated, ty, .local = self.pool_local);
         if workspace is cache? do {
             cache.recycle(arena);
         }
@@ -368,7 +382,7 @@ impl Vm {
         *self,
         f: Frame,
         i: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while i.ty != TermId.ty_type or tail.len() % 2usize != 0usize;
         let head = if i.op == RawOp.apply_normal_form.code() {
@@ -380,9 +394,13 @@ impl Vm {
         let pool = self.pool.*;
         var args = Vec<TermId>.new();
         for j in 0usize..tail.len() / 2usize {
-            let v = self.get(f, tail[j * 2usize].*)!;
-            let domain = TermId.from_raw(tail[j * 2usize + 1usize].*).ok_or(ComptimeErr.InvalidBody)!;
-            let value = self.arena.freeze_to_term(pool, v, domain, .local = self.pool_local.*)!;
+            let v = self.get(f, tail.get(j * 2usize).unwrap())!;
+            let domain = TermId.from_raw(tail.get(j * 2usize + 1usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            let value = if domain == TermId.ty_type and not self.staged.is_empty() {
+                self.staged_type(v)!
+            } else {
+                self.arena.freeze_to_term(pool, v, domain, .local = self.pool_local.*)!
+            }
             return error ComptimeErr.InvalidValue while domain == TermId.ty_type
                 and pool.sort(value) != .ty;
             args.push(value);
@@ -1253,7 +1271,7 @@ impl Vm {
                 let result = self.pool.*.alloc_term(tag, data, .local = self.pool_local.*);
                 ComptimeVal.from_term_id(result)
             },
-            112u8 or 115u8 or 116u8 => self.application(f, i, tail.as_slice())#,
+            112u8 or 115u8 or 116u8 => self.application(f, i, tail)#,
             118u8..=126u8
             or 130u8..=132u8
             or 134u8

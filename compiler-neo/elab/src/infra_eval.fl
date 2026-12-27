@@ -179,6 +179,9 @@ fn publish_result(
     }
     return error ElabErr.FreezeFailed while not materialized_generated;
     if not local_map.is_empty() {
+        if returned_idx.is_none() and fc.pool.sort(value) == .ty {
+            value = synth_methods.remap_staged(fc.pool, value, local_map.as_slice(), 0u32)!;
+        }
         for i in 0usize..staged_len {
             var def = snapshot[first + i].*;
             continue while def.key.kind == .structure;
@@ -486,6 +489,40 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
     std.panic.assert_eq(first, infra_tests.registered_signature(fc.ref, input, "First"));
     std.panic.assert(first != infra_tests.registered_signature(fc.ref, input, "Second"));
     std.panic.assert_eq(fc.ref.decls.synth_count(), 2usize);
+}
+
+test staged_members_retain_predecessor_identity_until_publication {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file =
+        expr_tests
+            .frontend(
+                "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const Product: "
+                "pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; const Build: comptime "
+                "fn(Symbol, Seq<Symbol>, Seq<Type>, usize, bool) -> Type = .build_struct'builtin; "
+                "const names: comptime fn(Type) -> Seq<Symbol> = .struct_field_names'builtin; "
+                "const types: comptime fn(Type) -> Seq<Type> = .struct_field_types'builtin; "
+                "const identity: comptime fn(Type) -> u128 = .type_id'builtin; "
+                "comptime fn Make() -> Type { "
+                "let child = Build(.Child, [.key], [u32], 0usize, false); "
+                "let _ = identity(child); "
+                "let pair = Build(.Pair, [.left, .right], [child, child], 0usize, false); "
+                "Build(.Outer, names(pair), types(pair), 0usize, false) } typealias Root = Make();",
+                fc.ref.strings,
+            );
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.synth_decls = fc.ref.decls;
+    literals.prepare_literals(fc.ref, input);
+    let root = infra_tests.registered_signature(fc.ref, input, "Root");
+    std.panic.assert_eq(fc.ref.pool.tag_of(root), RawTermTag.nominal_nullary);
+    let outer = DeclId.new(fc.ref.pool.data_of(root)).unwrap();
+    let child = fc.ref.field_type(outer, 0usize).unwrap();
+    std.panic.assert_eq(fc.ref.field_type(outer, 1usize), child);
+    std.panic.assert_eq(fc.ref.field_name(outer, 1usize), fc.ref.strings.lookup("right"));
+    std.panic.assert_eq(fc.ref.pool.tag_of(child), RawTermTag.nominal_nullary);
+    let id = DeclId.new(fc.ref.pool.data_of(child)).unwrap();
+    std.panic.assert_eq(fc.ref.field_type(id, 0usize), TermId.ty_u32);
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 3usize);
 }
 
 test invalid_structure_fields_do_not_allocate_declarations {

@@ -465,6 +465,13 @@ where
             }
             .member_names(names)
         },
+        .staged_type_id(key) => {
+            return failed() while key.owner_unit_id != unit.owner.*.raw_u32();
+            let def? = unit.staged.definition(key.site_seq.as(usize)) else { return failed(); }
+            return failed() while def.key != key;
+            let value? = infra_reflect.staged_type_id(fc, def) else { return failed(); }
+            .ready(ComptimeVal.from_term_id(value))
+        },
         .reflect_type(t) => {
             return failed() while not fc.pool.contains(t);
             .ready(ComptimeVal.from_term_id(t))

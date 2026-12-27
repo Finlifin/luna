@@ -547,12 +547,25 @@ fn canonical_decl_digest(fc: *Fcu, decl: DeclId, input: ?UnitInput) -> luna_base
         return h.finish_128();
     }
     if fc.metadata(decl) is meta! do {
-        h.write_u32(meta.module);
-        let name = fc.strings.get(meta.name).unwrap_or("");
-        h.write_u64(name.len().as(u64));
-        h.write_str(name);
-        h.write_u32(nominal_kind_code(meta.kind));
+        return local_nominal_digest(fc, meta.module, meta.name, meta.kind);
     }
+    h.finish_128()
+}
+
+fn local_nominal_digest(
+    fc: *Fcu,
+    module_id: u32,
+    symbol: SymId,
+    kind: luna_pool.NominalKind,
+) -> luna_base.Digest128 {
+    var h = luna_base.Blake3Hasher.new();
+    h.write_str("luna.abi.decl.v1");
+    h.write_str("local");
+    h.write_u32(module_id);
+    let name = fc.strings.get(symbol).unwrap_or("");
+    h.write_u64(name.len().as(u64));
+    h.write_str(name);
+    h.write_u32(nominal_kind_code(kind));
     h.finish_128()
 }
 
@@ -650,6 +663,21 @@ fn type_id(fc: *Fcu, id: TermId, .input: ?UnitInput = null) -> ?TermId {
     let hash = world.try_abi_type_id(TypeRef.pure_core(id))! {
         _ => return null,
     }
+    type_id_value(fc, hash)
+}
+
+fn staged_type_id(fc: *Fcu, def: luna_fcu.SynthDefinition) -> ?TermId {
+    let owner = DeclId.new(def.key.owner_unit_id)?;
+    let meta = fc.metadata(owner)! {
+        _ => return null,
+    }
+    let descriptor = def.structure(fc.pool)?;
+    let kind: luna_pool.NominalKind = if descriptor.byte_packed { .packed_byte } else { .structure }
+    let identity = local_nominal_digest(fc, meta.module, descriptor.name, kind);
+    type_id_value(fc, luna_pool.nominal_type_id(identity))
+}
+
+fn type_id_value(fc: *Fcu, hash: luna_base.Digest128) -> ?TermId {
     var words = Vec<u32>.new();
     var bytes = hash.bytes;
     var all_zero = true;

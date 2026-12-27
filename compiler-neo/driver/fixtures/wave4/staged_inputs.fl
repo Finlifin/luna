@@ -1,0 +1,29 @@
+use std.prelude.*;
+
+pure comptime fn label(T: Type) -> Symbol {
+    meta.str_to_symbol(meta.str_concat("id_", meta.int_to_str(meta.reflection.type_id(T).as(Integer))))
+}
+
+struct View where Record, caption: str { row: Record }
+
+pure comptime fn Schema() -> Type {
+    var b = meta.StructBuilder.new(.name = .Record);
+    b.add_field(.id, i32);
+    let item = b.Build();
+    var parent = meta.StructBuilder.new(.name = .Parent);
+    parent.add_field(label(item), item);
+    parent.add_field(.next, ?item);
+    View<parent.Build(), "rows">
+}
+
+const Store = Schema();
+pure comptime fn agrees() -> bool {
+    let row = meta.reflection.struct_field_types(Store)[0];
+    let name = meta.reflection.struct_field_names(row)[0];
+    let fields = meta.reflection.struct_field_types(row);
+    label(fields[0]) == name and fields[1] == ?fields[0]
+}
+
+pub fn main() -> i32 {
+    inline if agrees() { 42i32 } else { 0i32 }
+}

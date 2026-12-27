@@ -917,6 +917,13 @@ fn materialize(
 
         return cols.signature(g.decl)?.term();
     }
+    -- Retain the same field identities in the declaration columns and
+    -- generated descriptor. Direct queries and mounted images both read
+    -- the columns, while a live generator still uses the descriptor.
+    var names = Vec<SymId>.with_capacity(descriptor.fields.len());
+    for i in 0usize..descriptor.fields.len() {
+        names.push(symbol(pool, entry(pool, descriptor.names, i)?)?);
+    }
     let _ = ExtraSlice.new(cols.fields.len().as(u32), descriptor.fields.len().as(u32))?;
     let _ = ExtraSlice.new(cols.offsets.len().as(u32), offsets.len().as(u32))?;
     let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
@@ -938,6 +945,7 @@ fn materialize(
                 .set_fields(
                     id,
                     descriptor.fields.as_slice(),
+                    .names = names.as_slice(),
                     .kind = if descriptor.byte_packed { .packed_byte } else { .structure },
                     .minimum_alignment = descriptor.alignment.max(1u32),
                 ),
@@ -1874,6 +1882,10 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
     -- Materialize all builders and verify idempotent replay returns identical DeclIds / TermIds.
     let s_ty = fc.ref.decls.publish_structure(pool, all.as_slice(), 0usize).unwrap();
     std.panic.assert_eq(fc.ref.decls.publish_structure(pool, all.as_slice(), 0usize).unwrap(), s_ty);
+    let point = DeclId.new(pool.data_of(s_ty)).unwrap();
+    std.panic.assert_eq(fc.ref.field_name(point, 0usize), f_x);
+    std.panic.assert_eq(fc.ref.field_name(point, 1usize), f_y);
+    std.panic.assert(fc.ref.field_name(point, 2usize).is_none());
     let nt_ty = fc.ref.decls.publish_newtype(pool, all.as_slice(), 1usize).unwrap();
     std.panic.assert_eq(fc.ref.decls.publish_newtype(pool, all.as_slice(), 1usize).unwrap(), nt_ty);
     let e_ty = fc.ref.decls.publish_enumeration(pool, all.as_slice(), 2usize).unwrap();
