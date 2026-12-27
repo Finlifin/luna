@@ -155,6 +155,8 @@ struct ResourceGraph {
     facts: Vec<Fact> = Vec<Fact>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     obligations: Vec<Fact> = Vec<Fact>.new(),
+    projected_bound: bool = false,
+    delegations: Vec<Tuple<ExprId, Fact>> = Vec<Tuple<ExprId, Fact>>.new(),
     explicit: bool = false,
     interface: bool = false,
     explicit_return: bool = false,
@@ -401,6 +403,56 @@ impl ResourceGraph {
     -- An empty origin set supplies no receiver coordinate in the caller.
     -- Preserve the member without exporting a callee ordinal. For known
     -- origins, record applies the ordinary frame-local storage rules.
+    -- Ground witnesses still execute their concrete effects. For trait
+    -- conformance only, retain which projection each call instantiated.
+    fn remember_delegation(*self, id: ExprId, target: Place, origins: *Vec<Place>) -> !VerifyErr void {
+        for i in 0usize..origins.len().max(1usize) {
+            let receiver = if origins.is_empty() { Place.EXTERNAL } else { origins[i].* }
+            let fact = Fact { action: .trait_effect, place: receiver, target: target }
+            var known = false;
+            for j in 0usize..self.delegations.len() {
+                let (site, prior) = self.delegations.get(j).unwrap();
+                if site == id and prior == fact {
+                    known = true;
+                    break;
+                }
+            }
+            continue while known;
+            return error VerifyErr.MemoryBudgetExceeded(id) while self.delegations.len() >= 65536usize;
+            self.delegations.push((id, fact));
+        }
+    }
+
+    fn has_delegation(*self, id: ExprId) -> bool {
+        for i in 0usize..self.delegations.len() {
+            let (site, _) = self.delegations.get(i).unwrap();
+            return true while site == id;
+        }
+        false
+    }
+
+    fn permitted_delegation(*self, id: ExprId, access: Fact, required: Slice<Fact>) -> bool {
+        return false while not (access.action matches .system_event or .read or .write);
+        var owned = false;
+        for i in 0usize..self.delegations.len() {
+            let (site, projection) = self.delegations.get(i).unwrap();
+            continue while site != id;
+            -- An imprecise origin or a single uncovered alternative
+            -- makes the entire call ineligible for symbolic coverage.
+            return false while projection.place.root != .param;
+            var found = false;
+            for j in 0usize..required.len() {
+                if required[j].* == projection {
+                    found = true;
+                    break;
+                }
+            }
+            return false while not found;
+            owned = owned or access.action == .system_event or projection.place.covers(access.place);
+        }
+        owned
+    }
+
     fn record_trait_origins(
         *self,
         member: Place,
@@ -643,7 +695,16 @@ impl ResourceGraph {
             }
         }
 
-        return while self.has_covering_fact(fact);
+        if self.has_covering_fact(fact) {
+            return while self.delegations.is_empty()
+                or not (fact.action matches .system_event or .read or .write);
+            -- A delegated effect must never mask an unrelated occurrence.
+            for i in 0usize..self.facts.len() {
+                continue while not self.facts.get(i).unwrap().covers(fact);
+                let prior = self.sites.get(i).unwrap();
+                return while prior == id or not self.has_delegation(prior);
+            }
+        }
         return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
         let idx = self.facts.len();
         self.facts.push(fact);

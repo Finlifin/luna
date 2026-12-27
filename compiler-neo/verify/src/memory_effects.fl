@@ -2224,6 +2224,12 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         let d = if calls.ground_impl_callee(fc, body, site) is concrete? do {
+            if self.output.resources.projected_bound.* {
+                if (conformance.delegated_member(fc, body, site, concrete)!) is projected? do {
+                    let origins = self.origins(graph, site, id, projected.place)!;
+                    self.output.resources.remember_delegation(id, projected.target, origins.ref)!;
+                }
+            }
             self.oracle.*.resolve(fc, body.owner.*, concrete)!
         } else if site.callee is decl? do {
             if
@@ -3644,6 +3650,7 @@ fn analyze(
                         has_system = true;
                     }
                 }
+                resources.projected_bound = has_trait_effect;
                 let open_trait_effect =
                     has_system and (conformance.has_trait_effect_contract(fc, required)!);
                 if not has_trait_effect and not open_trait_effect {
