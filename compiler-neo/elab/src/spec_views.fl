@@ -3367,6 +3367,8 @@ fn expand_body(
     .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
     .is_predicate: bool = false,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    var owned_impl_args = Vec<TypeRef>.new();
+    owned_impl_args.extend_from_slice(impl_args);
     let kind = state.value_type(original).core;
     let scalar = scalar_observation(fc.pool, kind);
     return original while not scalar and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
@@ -3431,7 +3433,7 @@ fn expand_body(
         break;
     }
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
-    let active_key = active_spec_key(call.func, state.unit.*.body.body, call, impl_args);
+    let active_key = active_spec_key(call.func, state.unit.*.body.body, call, owned_impl_args.as_slice());
     return original while spec_is_active(state, active_key);
     let checkpoint = state.unit.*.body.checkpoint();
     let before = state.unit.*.body.body.expr_count();
@@ -3452,7 +3454,7 @@ fn expand_body(
         unit.body.body.impl_frame.* = impl_frame;
         unit.spec_instance.* = null;
         unit.subst.clear();
-        unit.subst.extend_from_slice(impl_args);
+        unit.subst.extend_from_slice(owned_impl_args.as_slice());
     }
     state.input.* = file;
     state.input.default_owner.* = call.func;

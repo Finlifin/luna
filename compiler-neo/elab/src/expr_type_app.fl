@@ -173,7 +173,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let signature: ?TermId = if nominal { null } else { sigs.published_sig(fc, decl) }
         var order = calls.SourceOrder {}
         self.order_args(
-            n, params.len(), source, params.as_slice(), args.ref, collected.ref,
+            n, params.len(), source, params.ref, args.ref, collected.ref,
             .signature = signature, .order = order.ref,
         )!;
 

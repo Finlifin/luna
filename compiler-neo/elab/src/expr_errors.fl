@@ -348,7 +348,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             binder.alias_args = actuals.as_slice();
             return true while (self.guaranteed_in(binder.ref, body, recipe, member, 0u32)!);
             return false while requirements.constrained(source, owner.node);
-            let labels? = self.branch_members(recipe, decl, actuals.as_slice())! else { return false; }
+            let labels? = self.branch_members(recipe, decl, actuals.ref)! else { return false; }
             for i in 0usize..labels.len() {
                 return true while TypeRef.pure_core(labels.get(i).unwrap()) == member;
             }
@@ -488,7 +488,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         body: *luna_body_ir.BodyIr,
         id: ExprId,
         decl: DeclId,
-        actuals: Slice<TypeRef>,
+        actuals: *Vec<TypeRef>,
         where_count: usize,
         aliases: *HashMap<LocalIdx, TypeRef>,
         depth: u32,
@@ -503,7 +503,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return null while slot.index() >= body.param_count.*.as(usize);
                 return actuals.get(where_count + slot.index());
             },
-            .constant(.type_value(t)) => return self.body_subst_type(t, decl, actuals, where_count),
+            .constant(.type_value(t)) => return self.body_subst_type(t, decl, actuals.as_slice(), where_count),
             .constant(.term(t)) => {
                 return null while not luna_pool.closed_identity(fc.pool, t);
                 return ty(t);
@@ -552,7 +552,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         body: *luna_body_ir.BodyIr,
         id: ExprId,
         decl: DeclId,
-        actuals: Slice<TypeRef>,
+        actuals: *Vec<TypeRef>,
         where_count: usize,
         depth: u32,
     ) -> !ElabErr ?unit_elab.TypeTest {
@@ -634,7 +634,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         recipe: TypeRef,
         decl: DeclId,
-        actuals: Slice<TypeRef>,
+        actuals: *Vec<TypeRef>,
     ) -> !ElabErr ?Vec<TermId> {
         return null while self.unit.*.type_tests.is_empty() or self.input.probing_row.*;
         let where_count = fc.pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
@@ -680,7 +680,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn body_selected_row(
         *self,
         decl: DeclId,
-        actuals: Slice<TypeRef>,
+        actuals: *Vec<TypeRef>,
         where_count: usize,
     ) -> !ElabErr ?Vec<TermId> {
         let snap: ?luna_body_ir.BodyIr = do {
@@ -721,7 +721,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .constant(.comptime_value(t)) => t,
                             _ => return null,
                         }
-                        let sub? = self.body_subst_type(raw_t, decl, actuals, where_count)! else {
+                        let sub? = self.body_subst_type(raw_t, decl, actuals.as_slice(), where_count)! else {
                             return null;
                         }
                         return null while sub.has_runtime_env()
@@ -840,7 +840,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..actuals.len() {
             env_actuals.push(TypeRef.with_env(actuals.get(i).unwrap().core, env));
         }
-        self.body_type_comparison(pred_body, pred_root, decl, env_actuals.as_slice(), 0usize, 0u32)! {
+        self.body_type_comparison(pred_body, pred_root, decl, env_actuals.ref, 0usize, 0u32)! {
             _ => null,
         }
     }
@@ -972,7 +972,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             b.alias_args = args.as_slice();
             let row? = self.selected_row(b.ref, body, recipe)! else {
-                let exact? = self.branch_members(recipe, decl, args.as_slice())! else { return null; }
+                let exact? = self.branch_members(recipe, decl, args.ref)! else { return null; }
                 return pool.error_result(success, exact.as_slice(), .local = self.pt.*.pool_local);
             }
             let count = source.hir.node(row).unwrap().children.len_usize();
@@ -994,8 +994,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Keep the mounted body guard inside selection, so it is released
         -- before publishing the reduced row.
         let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
-        let members? = self.body_selected_row(decl, args.as_slice(), where_count)! else {
-            let exact? = self.branch_members(recipe, decl, args.as_slice())! else { return null; }
+        let members? = self.body_selected_row(decl, args.ref, where_count)! else {
+            let exact? = self.branch_members(recipe, decl, args.ref)! else { return null; }
             return pool.error_result(success, exact.as_slice(), .local = self.pt.*.pool_local);
         }
         pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local)
@@ -1824,7 +1824,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         result_ty: TypeRef,
         before: ?HirNodeId,
         post: ?HirNodeId,
-        indices: Slice<HirNodeId>,
+        indices: *Vec<HirNodeId>,
     ) -> !ElabErr ExprId {
         var bindings = Vec<?patterns.Alternatives>.new();
         for _ in 0usize..indices.len() {
@@ -1910,7 +1910,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let selected = ErrorCase { row: row, key: error_type }
             for j in 0usize..indices.len() {
-                let arm = self.node(indices[j].*);
+                let arm = self.node(indices.get(j).unwrap());
                 let root = self.child(arm, 0usize)!;
                 continue while not self.accepts_pattern(root, selected, 0u32)!;
                 let p = if self.is_per_member_binding_pattern(root) {
@@ -2090,7 +2090,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         result_ty,
                         before,
                         post,
-                        indices.as_slice(),
+                        indices.ref,
                     );
             }
         }

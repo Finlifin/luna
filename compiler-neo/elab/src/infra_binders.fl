@@ -327,6 +327,8 @@ impl:binders Binder {
         args: Slice<TermId>,
         .receiver: ?Tuple<DeclId, TypeRef> = null,
     ) -> !ElabErr TermId {
+        var owned_args = Vec<TermId>.new();
+        owned_args.extend_from_slice(args);
         let pool = self.fc.*.pool;
         let domain = pool.try_instantiate(
             TypeRef.pure_core(collection), substitutions,
@@ -337,7 +339,7 @@ impl:binders Binder {
         if pending is calls? do {
             if ingest.builtin_trait(self.fc.*, self.input.*, "VariadicCollector") is iface? do {
                 let target = [domain.core];
-                if luna_pool.all_closed(pool, target.as_slice()) and luna_pool.all_closed(pool, args) {
+                if luna_pool.all_closed(pool, target.as_slice()) and luna_pool.all_closed(pool, owned_args.as_slice()) {
                     let site = infra_invocations.Site {
                         caller: self.decl.*,
                         expression: self.owner.node.*,
@@ -345,16 +347,16 @@ impl:binders Binder {
                         domain: domain.core,
                         collector: true,
                     }
-                    return calls.demand(site, Slice<TypeRef>.empty(), args);
+                    return calls.demand(site, Slice<TypeRef>.empty(), owned_args.as_slice());
                 }
             }
         }
-        var words = Vec<u32>.with_capacity(args.len() + 3usize);
+        var words = Vec<u32>.with_capacity(owned_args.len() + 3usize);
         words.push(domain.core.raw_u32());
         words.push(u32.MAX);
-        words.push(args.len().as(u32));
-        for i in 0usize..args.len() {
-            words.push(args[i].*.raw_u32());
+        words.push(owned_args.len().as(u32));
+        for i in 0usize..owned_args.len() {
+            words.push(owned_args.as_slice()[i].*.raw_u32());
         }
         pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
@@ -374,20 +376,22 @@ impl:binders Binder {
         args: Slice<TermId>,
         values: *Vec<TypeRef>,
     ) -> !ElabErr void {
+        var owned_args = Vec<TermId>.new();
+        owned_args.extend_from_slice(args);
         let pool = self.fc.*.pool;
         let core = pool.function_core(signature).ok_or(ElabErr.InvalidDeclaration)!;
         let arity = pool.extra_word(core, 1usize).ok_or(ElabErr.InvalidDeclaration)!.as(usize);
         return error ElabErr.InvalidDeclaration while slot >= arity;
-        let end = self.collector_end(args.len(), slot, arity - slot - 1usize)!;
+        let end = self.collector_end(owned_args.len(), slot, arity - slot - 1usize)!;
         for i in 0usize..slot {
-            values.push(TypeRef.pure_core(args[i].*));
+            values.push(TypeRef.pure_core(owned_args.as_slice()[i].*));
         }
         let raw = pool.extra_word(core, 2usize + slot).ok_or(ElabErr.InvalidDeclaration)!;
         let formal = TermId.from_raw(raw).ok_or(ElabErr.InvalidDeclaration)!;
-        let items = args.slice(slot, end).ok_or(ElabErr.InvalidCall)!;
+        let items = owned_args.as_slice().slice(slot, end).ok_or(ElabErr.InvalidCall)!;
         values.push(TypeRef.pure_core(self.collected_argument(formal, values.as_slice(), items)!));
-        for i in end..args.len() {
-            values.push(TypeRef.pure_core(args[i].*));
+        for i in end..owned_args.len() {
+            values.push(TypeRef.pure_core(owned_args.as_slice()[i].*));
         }
     }
 
@@ -413,11 +417,15 @@ impl:binders Binder {
                 and kill(fcu_elab_view(self.fc.*))
                 and io_effect(),
     {
+        var owned_args = Vec<TermId>.new();
+        owned_args.extend_from_slice(args);
+        var owned_named = Vec<TermId>.new();
+        owned_named.extend_from_slice(named);
         let fc = self.fc.*;
         let scope = binder.input.*;
         var at = 0usize;
         var used = 0usize;
-        return error ElabErr.InvalidCall while names.len() != named.len();
+        return error ElabErr.InvalidCall while names.len() != owned_named.len();
 
         -- Resolve Self as a rigid declaration reference. Substitute it
         -- simultaneously with earlier parameters so their indices cannot
@@ -443,7 +451,7 @@ impl:binders Binder {
             for j in 0usize..names.len() {
                 continue while parameter.name != names[j].*;
                 return error ElabErr.InvalidCall while chosen.is_some();
-                chosen = named[j].*;
+                chosen = owned_named.as_slice()[j].*;
                 address = address_at(addresses, true, j);
                 used += 1usize;
             }
@@ -469,17 +477,17 @@ impl:binders Binder {
                                 suffix += 1usize;
                             }
                         }
-                        let end = self.collector_end(args.len(), at, suffix)!;
-                        let items = args.slice(at, end).ok_or(ElabErr.InvalidCall)!;
+                        let end = self.collector_end(owned_args.len(), at, suffix)!;
+                        let items = owned_args.as_slice().slice(at, end).ok_or(ElabErr.InvalidCall)!;
                         at = end;
                         self.collected_argument(
                             binder.parameter(edge)!, substitutions.as_slice(), items, .receiver = receiver,
                         )!
                     },
-                    not has(parameter.flags, 128u16) and at < args.len() => {
+                    not has(parameter.flags, 128u16) and at < owned_args.len() => {
                         address = address_at(addresses, false, at);
                         at += 1usize;
-                        args[at - 1usize].*
+                        owned_args.as_slice()[at - 1usize].*
                     },
 
                     has(parameter.flags, 128u16) and parameter.children.len() >= 2u32 => {
@@ -573,7 +581,7 @@ impl:binders Binder {
 
             values.push(TypeRef.pure_core(actual));
         }
-        return error ElabErr.InvalidCall while used != names.len() or at != args.len();
+        return error ElabErr.InvalidCall while used != names.len() or at != owned_args.len();
     }
 
     fn apply_terms(

@@ -258,7 +258,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         var args = Vec<Argument>.new();
         var items = Vec<HirNodeId>.new();
         args.push(Argument { source: self.child(head, 0usize)!, index: 0usize, value: receiver });
-        self.order_args(n, count, clauses.input, clauses.params.as_slice(), args.ref, items.ref)!;
+        self.order_args(n, count, clauses.input, clauses.params.ref, args.ref, items.ref)!;
 
         var words = Vec<BodyOperand>.new();
         words.push(.decl(iface));

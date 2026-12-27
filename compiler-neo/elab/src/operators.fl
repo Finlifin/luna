@@ -1077,6 +1077,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         source: ExprId,
         .fields: Slice<Field> = Slice<Field>.empty(),
     ) -> !ElabErr ExprId {
+        var owned_fields = Vec<Field>.new();
+        owned_fields.extend_from_slice(fields);
         if not self.unsafe_access() and self.expr_is_immutable_static_ptr(source) {
             return error self
                 .reject(
@@ -1087,19 +1089,19 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 );
         }
         var address = source;
-        let target = if fields.is_empty() {
+        let target = if owned_fields.is_empty() {
             self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!
         } else {
-            fields[fields.len() - 1usize].t.*
+            owned_fields.as_slice()[owned_fields.len() - 1usize].t.*
         }
         var steps = Vec<ExprId>.new();
         var prior: ?ExprId = null;
-        if tag == .assign_op or not fields.is_empty() {
+        if tag == .assign_op or not owned_fields.is_empty() {
             address = self.materialize(place, address)!.append(steps.ref);
         }
         if tag == .assign_op {
-            let read = self.read_projection(place, address, fields)!;
-            prior = if fields.is_empty() { read } else { self.materialize(place, read)!.append(steps.ref) }
+            let read = self.read_projection(place, address, owned_fields.as_slice())!;
+            prior = if owned_fields.is_empty() { read } else { self.materialize(place, read)!.append(steps.ref) }
         }
         let rhs = self.child(n, 1usize)!;
         let outer = self.inline_store.*;
@@ -1112,7 +1114,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
         }
-        if not fields.is_empty() {
+        if not owned_fields.is_empty() {
             -- Evaluate the address once. Snapshot the old field before a
             -- compound RHS, but reload its neighbors afterwards so that
             -- writes through aliases during the RHS are not overwritten.
@@ -1120,7 +1122,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let whole = self.read_projection(place, address, Slice<Field>.empty())!;
             value = self.materialize(place, whole, .mutable = true)!.append(steps.ref);
             let slot = self.root_local(value).ok_or(ElabErr.InvalidExpression)!;
-            steps.push(self.update_local_fields(n, slot, fields, stored)!);
+            steps.push(self.update_local_fields(n, slot, owned_fields.as_slice(), stored)!);
         } else if tag == .assign and self.retires_pointee(target, address) {
             -- A directly addressed local still has a tracked lifetime.
             -- Let the ordinary install event decide whether its old value

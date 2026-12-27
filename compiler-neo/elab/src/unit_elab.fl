@@ -277,7 +277,7 @@ impl UnitElab {
             self.rollback_trial(tx);
             return error ElabErr.UnresolvedMandatoryObligation;
         }
-        if commit and outcome matches .succeeded(_) {
+        if commit and outcome.ref matches .succeeded(_) {
             self.commit_trial(tx);
         } else {
             self.rollback_trial(tx);

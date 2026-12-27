@@ -62,6 +62,10 @@ impl Invocations {
     }
 
     fn demand(*self, site: Site, substitutions: Slice<TypeRef>, args: Slice<TermId>) -> !ElabErr TermId {
+        var owned_args = Vec<TermId>.new();
+        owned_args.extend_from_slice(args);
+        var owned_substitutions = Vec<TypeRef>.new();
+        owned_substitutions.extend_from_slice(substitutions);
         let i = self.cursor.*;
         self.cursor.* += 1usize;
         if self.done.get(i) is answer? do {
@@ -72,8 +76,8 @@ impl Invocations {
         self.pending.* = site;
         self.substitutions.truncate(0usize);
         self.args.truncate(0usize);
-        self.substitutions.extend_from_slice(substitutions);
-        self.args.extend_from_slice(args);
+        self.substitutions.extend_from_slice(owned_substitutions.as_slice());
+        self.args.extend_from_slice(owned_args.as_slice());
         error ElabErr.UnresolvedMandatoryObligation
     }
 

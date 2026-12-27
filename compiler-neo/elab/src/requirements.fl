@@ -749,9 +749,11 @@ impl TraitQuery<fc> where quote fc: *Fcu {
         args: Slice<TypeRef>,
         phase: StagePhase,
     ) -> !ElabErr void {
+        var owned_args = Vec<TypeRef>.new();
+        owned_args.extend_from_slice(args);
         let u = self.u.*;
         let mark = u.ptc.checkpoint();
-        let range = u.ptc.arguments(args);
+        let range = u.ptc.arguments(owned_args.as_slice());
         let prop = PtcProp.trait_sat { subject: subject, trait_decl: iface, args: range, phase: phase }
         let proof = u.ptc.prove(prop, .pool = fc.pool);
         u.ptc.rollback(mark);
@@ -777,7 +779,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
                 self.pt.*,
                 subject,
                 iface,
-                args,
+                owned_args.as_slice(),
                 phase,
                 u.overlay,
                 u.inf,
@@ -786,7 +788,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             );
         if
             (answer matches .no_matching_impl)
-                and args.is_empty()
+                and owned_args.is_empty()
                 and phase == .runtime_phase
                 and u.overlay.lookup(.resource(.linear)) == iface
         {
@@ -796,7 +798,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
                         self.pt.*,
                         subject,
                         once_id,
-                        args,
+                        owned_args.as_slice(),
                         phase,
                         u.overlay,
                         u.inf,

@@ -297,6 +297,8 @@ fn forwarding_projection(
     caller_args: Slice<Argument>,
     mapped: *Vec<Argument>,
 ) -> ?Projection where quote fc: *Fcu, Phase: Type {
+    var owned_caller_args = Vec<Argument>.new();
+    owned_caller_args.extend_from_slice(caller_args);
     return null while sigs.is_comptime_decl(fc, decl);
     let owned? = sigs.load_owned_body(fc, decl) else { return null; }
     let root? = expr_stage.query_root(owned.ref) else { return null; }
@@ -354,7 +356,7 @@ fn forwarding_projection(
         if op == .variant and param_idx == 0usize {
             continue;
         }
-        let forwarded = forward_arg(fc, dest, span, owned.ref, inner_expr, caller_args)?;
+        let forwarded = forward_arg(fc, dest, span, owned.ref, inner_expr, owned_caller_args.as_slice())?;
         mapped.push(Argument { index: param_idx, source: state.site.*, value: forwarded });
     }
     op
@@ -373,6 +375,8 @@ fn replay_projection(
     flags: ?Slice<usize>,
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    var owned_ids = Vec<ExprId>.new();
+    owned_ids.extend_from_slice(ids);
     let result? = state.value_operand(out) else { return null; }
     let tagged = fc.pool.tag_of(result.core) == RawTermTag.optional;
     return null while not tagged and fc.pool.tag_of(result.core) != RawTermTag.pointer;
@@ -387,14 +391,14 @@ fn replay_projection(
     }
     let file = state.input.*.for_decl(decl).unwrap_or(state.input.*);
     var args = Vec<Argument>.new();
-    for i in 0usize..ids.len() {
+    for i in 0usize..owned_ids.len() {
         let index = if flags is packed? do {
             return null while packed[i].* % 256usize != 0usize;
             packed[i].* / 256usize
         } else {
             i
         }
-        args.push(Argument { index: index, source: state.site.*, value: ids[i].* });
+        args.push(Argument { index: index, source: state.site.*, value: owned_ids.as_slice()[i].* });
     }
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
@@ -408,9 +412,9 @@ fn replay_projection(
     }
     let ptr = argument(mapped.as_slice(), tagged.select(1usize, 0usize))!;
     -- No other runtime argument may be discarded by the replacement.
-    for i in 0usize..ids.len() {
-        continue while ids[i].* == ptr;
-        if constant_term(fc, dest.body, ids[i].*).is_none() {
+    for i in 0usize..owned_ids.len() {
+        continue while owned_ids.as_slice()[i].* == ptr;
+        if constant_term(fc, dest.body, owned_ids.as_slice()[i].*).is_none() {
             dest.rollback(mark);
             return null;
         }

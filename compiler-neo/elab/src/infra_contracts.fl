@@ -292,21 +292,21 @@ fn conjuncts(
 fn assume_requirement_tree(
     source: UnitInput,
     unit: *UnitElab,
-    tree: Slice<luna_fcu.ImplRequirement>,
+    tree: Vec<luna_fcu.ImplRequirement>,
     phase: StagePhase,
     depth: u32,
 ) -> !ElabErr void where quote fc: *Fcu {
     var at = 0usize;
     while at < tree.len() {
-        tree[at].* match {
+        tree.as_slice()[at].* match {
             .either(left, right) => {
                 let end = at + 1usize + left.as(usize) + right.as(usize);
                 break while end > tree.len();
-                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, end).unwrap());
+                let _ = unit.ptc.assume_guard(fc.pool, tree.as_slice().slice(at, end).unwrap());
                 at = end;
             },
             .test_type(_, _) => {
-                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, at + 1usize).unwrap());
+                let _ = unit.ptc.assume_guard(fc.pool, tree.as_slice().slice(at, at + 1usize).unwrap());
                 at += 1usize;
             },
             .equal(x, y) => {
@@ -451,7 +451,7 @@ fn bind_fact(
             .BudgetExhausted => return error ElabErr.BudgetExhausted,
             _ => return,
         }
-        assume_requirement_tree<fc>(b.input.*, unit, tree.as_slice(), phase, b.depth.*)!;
+        assume_requirement_tree<fc>(b.input.*, unit, tree, phase, b.depth.*)!;
         return;
     }
     return while not is_proposition<fc>(file, id, b.decl.*);
@@ -2200,7 +2200,7 @@ fn inline_type_guard(
 
 fn check_disjunctive_inline_branch(
     state: *Expressions<fc, OwnerPhase>,
-    disjuncts: Slice<BranchDisjunct>,
+    disjuncts: *Vec<BranchDisjunct>,
     item: HirNodeId,
     want: ?TypeRef,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
@@ -2209,7 +2209,7 @@ fn check_disjunctive_inline_branch(
     -- check each alternative with its own assumptions as before.
     for i in 0usize..disjuncts.len() {
         let mark = state.unit.*.begin_trial();
-        if i == 0usize and not inline_type_guard(state, disjuncts) {
+        if i == 0usize and not inline_type_guard(state, disjuncts.as_slice()) {
             state.unit.*.rollback_trial(mark);
             continue;
         }
@@ -2247,7 +2247,7 @@ fn check_disjunctive_inline_branch(
         let probe = if i == 0usize {
             state.check(item, want)
         } else {
-            let d = disjuncts[i - 1usize].*;
+            let d = disjuncts.as_slice()[i - 1usize].*;
             check_branch(state, d.expr, d.truth, item, want)
         }
         if i == 0usize and probe matches _! {
@@ -2292,7 +2292,7 @@ fn check_disjunctive_inline_branch(
         state.issues.truncate(issues);
     }
 
-    let last = disjuncts[disjuncts.len() - 1usize].*;
+    let last = disjuncts.as_slice()[disjuncts.len() - 1usize].*;
     check_branch(state, last.expr, last.truth, item, want)
 }
 
@@ -2334,7 +2334,7 @@ fn check_branch_inner(
                         }
                     }
                     if any_positive {
-                        return check_disjunctive_inline_branch(state, disjuncts.as_slice(), item, want);
+                        return check_disjunctive_inline_branch(state, disjuncts.ref, item, want);
                     }
                 }
             }

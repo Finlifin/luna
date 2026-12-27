@@ -3757,6 +3757,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
         .arm_sources: Slice<usize> = Slice<usize>.empty(),
     ) -> !ElabErr ExprId {
+        var owned_arm_sources = Vec<usize>.new();
+        owned_arm_sources.extend_from_slice(arm_sources);
+        var owned_arms = Vec<MatchArm>.new();
+        owned_arms.extend_from_slice(arms);
         let actual = self.value_type(value);
         let shape = contract_shape.unwrap_or(self.pointee(actual).unwrap_or(actual));
         let t = self.value_operand(shape).ok_or(ElabErr.InvalidType)!;
@@ -3782,7 +3786,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .body
             .compile_match(
                 actual,
-                arms,
+                owned_arms.as_slice(),
                 .domains = domains,
                 .errors = errors.as_slice(),
                 .error_domains = error_domains,
@@ -3795,7 +3799,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if not n.children.is_empty() {
             self.site.* = self.child(n, 0usize)!;
         }
-        return error self.incomplete(t, arms, errors.as_slice()) while not plan.is_exhaustive;
+        return error self.incomplete(t, owned_arms.as_slice(), errors.as_slice()) while not plan.is_exhaustive;
 
         if warn {
             var warned_sources = Vec<usize>.new();
@@ -3803,12 +3807,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let arm = self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + i].*;
 
                 if not arm.reachable {
-                    let src_idx = if i < arm_sources.len() { arm_sources[i].* } else { i + 1usize }
-                    if not arm_sources.is_empty() {
+                    let src_idx = if i < owned_arm_sources.len() { owned_arm_sources.as_slice()[i].* } else { i + 1usize }
+                    if not owned_arm_sources.is_empty() {
                         continue while warned_sources.contains(src_idx);
                         var any_reachable = false;
                         for k in 0usize..plan.arms.len_usize() {
-                            let k_src = if k < arm_sources.len() { arm_sources[k].* } else { k + 1usize }
+                            let k_src = if k < owned_arm_sources.len() { owned_arm_sources.as_slice()[k].* } else { k + 1usize }
                             continue while k_src != src_idx;
                             if self.unit.*.body.body.arms_slice()[plan.arms.start_usize() + k].reachable.* {
                                 any_reachable = true;
@@ -3836,7 +3840,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         let covered = self.pattern_key(arm.pattern);
                         let previous = self.pattern_key(prior.pattern);
                         continue while covered.is_some() and previous.is_some() and covered != previous;
-                        let prior_src = if j < arm_sources.len() { arm_sources[j].* } else { j + 1usize }
+                        let prior_src = if j < owned_arm_sources.len() { owned_arm_sources.as_slice()[j].* } else { j + 1usize }
                         continue while prior_src == src_idx or labeled_sources.contains(prior_src);
                         labeled_sources.push(prior_src);
                         diagnostics
