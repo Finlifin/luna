@@ -20,3 +20,22 @@ test spliced_static_arguments_are_scoped_to_the_generator {
     let rejected = ~[x = item]<no>;
     std.panic.assert(rejected.is_none());
 }
+
+fn choose(.value: u32 = 0u32, comptime .enabled: bool = false) -> ?Tuple<u32> {
+    if enabled { (value,) } else { null }
+}
+
+comptime fn reorder(comptime style: str) -> < x: Screen |- ?Tuple<u32> > {
+    '(choose(.enabled = style == "ok", .value = x.value))
+}
+
+test reordered_static_input_preserves_the_physical_instance {
+    let item = Screen { value: 29u32 }
+    const yes = reorder("ok");
+    let pair? = ~[x = item]<yes> else { std.panic.panic("missing value"); }
+    let (actual,) = pair;
+    std.panic.assert_eq(actual, 29u32);
+    const no: < x: Screen |- ?Tuple<u32> > = '(choose(.value = x.value));
+    let rejected = ~[x = item]<no>;
+    std.panic.assert(rejected.is_none());
+}

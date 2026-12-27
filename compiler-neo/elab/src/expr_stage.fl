@@ -1720,7 +1720,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         target: ExprId,
         arg_ids: Slice<ExprId>,
-        arg_indices: ?Slice<usize>,
+        arg_flags: ?Slice<usize>,
     ) -> !ElabErr ExprId {
         let body = self.dest.*.body;
         let view = BodyExprView<.body = body> { id: target }
@@ -1774,14 +1774,17 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         return target while existing.len() != expected_ordinary;
+        -- General calls retain the source evaluation order. The upper
+        -- bits identify the formal while the low byte carries flags.
+        -- Decode the ordinal only for matching and keep the word intact.
         var positional = Vec<TypeRef>.new();
         for i in 0usize..params.len() {
             let param = hir.node(params.get(i).unwrap()).unwrap();
             continue while not infra_binders.has(param.flags, 2u16);
             var matched: ?ExprId = null;
-            if arg_indices is idxs? do {
-                for j in 0usize..idxs.len() {
-                    continue while idxs[j].* != i;
+            if arg_flags is packed? do {
+                for j in 0usize..packed.len() {
+                    continue while packed[j].* / 256usize != i;
                     matched = arg_ids[j].*;
                     break;
                 }
@@ -1817,9 +1820,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             continue while not need;
             var matched: ?ExprId = null;
-            if arg_indices is idxs? do {
-                for j in 0usize..idxs.len() {
-                    continue while idxs[j].* != i;
+            if arg_flags is packed? do {
+                for j in 0usize..packed.len() {
+                    continue while packed[j].* / 256usize != i;
                     matched = arg_ids[j].*;
                     break;
                 }
