@@ -84,6 +84,12 @@ impl StackSlot {
 unsafe impl Send for StackSlot {}
 
 pub unsafe trait StackPool {
+    -- Scratch storage whose entries may be retired while acquiring or
+    -- releasing a stack. This never includes outstanding rented stacks.
+    spec fn cache_view(*self) -> MemoryView {
+        empty_view()
+    }
+
     fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot;
     unsafe fn release_stack(*self, slot: StackSlot);
     fn pool_id(*self) -> u64;
@@ -106,6 +112,7 @@ pub unsafe fn stack_pool_vtable_acquire(ctx: *P, req_bytes: usize, out_bytes: *u
 where
     P,
     requires P :- StackPool,
+    outcomes modify(ctx, out_bytes, receipt) and kill(P.as(StackPool).cache_view(ctx)) and io_effect(),
 {
     let effective_req = if req_bytes == 0usize {
         ctx.as(StackPool).slot_capacity_bytes() match {
@@ -125,8 +132,8 @@ where
                 null => false,
             }
             if not valid {
-                ctx.as(StackPool).release_stack(slot);
                 out_bytes.* = 0usize;
+                ctx.as(StackPool).release_stack(slot);
                 return builtin.mem.null_ptr(u8);
             }
             let (raw_base, raw_top, raw_bytes, owner, token) = slot.into_raw_parts();
@@ -146,6 +153,7 @@ pub unsafe fn stack_pool_vtable_release(ctx: *P, base: *u8, bytes: usize, receip
 where
     P,
     requires P :- StackPool,
+    outcomes modify(ctx) and read(base, receipt) and kill(P.as(StackPool).cache_view(ctx)) and io_effect(),
 {
     let base_addr = builtin.mem.ptr_addr(base);
     return while base_addr == 0usize;
@@ -545,6 +553,9 @@ where
     default_stack_bytes: usize,
     guard_bytes: usize,
     max_cached_slots: usize,
+    -- Reuse initialized descriptor storage up to the high-water mark.
+    -- Only the prefix below free_count owns cached mappings.
+    free_count: usize,
     free_slots: Vec<CachedGuardedSlot, .A = A, .allocator = allocator>,
     active_count: usize,
 }
@@ -568,6 +579,7 @@ where
                 default_stack_bytes: aligned,
                 guard_bytes: hal.runtime_page_size(),
                 max_cached_slots: max_cached,
+                free_count: 0usize,
                 free_slots: Vec<CachedGuardedSlot, .A = A, .allocator = alloc>.new(),
                 active_count: 0,
             }
@@ -580,7 +592,17 @@ where
 
     pub fn active_slots(*self) -> usize = self.active_count.*;
 
-    pub fn cached_slots(*self) -> usize = self.free_slots.len();
+    pub fn cached_slots(*self) -> usize = self.free_count.*;
+
+    fn take_cached(*self) -> ?CachedGuardedSlot
+    where
+        outcomes modify(self.free_count) and read(self.free_slots) and system(),
+    {
+        let n = self.free_count.*;
+        return null while n == 0usize;
+        self.free_count.* = n - 1usize;
+        self.free_slots.get(n - 1usize)
+    }
 
     pub fn guard_size_bytes(*self) -> usize = self.guard_bytes.*;
 }
@@ -591,20 +613,24 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    spec fn cache_view(*self) -> MemoryView {
+        self.free_slots.storage_view()
+    }
+
     fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.free_slots.buffer(), self.free_slots.sub_view(0usize, self.free_slots.length()), .heap)
+                and kill(.heap)
                 and system(),
     {
         inline if target_supports_hardware_guard_pages() {
             let needed = if min_bytes > self.default_stack_bytes.* { min_bytes } else { self.default_stack_bytes.* }
             let guard_bytes = self.guard_bytes.*;
             let aligned? = builtin.mem.align_up_usize(needed, guard_bytes) else { return error StackPoolErr.InvalidSlotAlignment; }
-            self.free_slots.pop() match {
+            self.take_cached() match {
                 cached? => {
                     if cached.slot_bytes >= aligned {
                         self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1).unwrap_or(self.active_count.*);
@@ -649,19 +675,25 @@ where
         }
         let guard_bytes = self.guard_bytes.*;
         let cached = CachedGuardedSlot { stack_base: stack_base, stack_top: stack_top, slot_bytes: slot_bytes, token: token }
-        if self.free_slots.len() >= self.max_cached_slots.* {
+        let n = self.free_count.*;
+        if n >= self.max_cached_slots.* {
             free_cached_slot(guard_bytes, cached);
             return;
         }
         inline if linux.is_linux_native_arch() {
             let _ = linux.sys_madvise(stack_base, slot_bytes, linux.MADV_DONTNEED);
         }
-        self.free_slots.try_push(cached) match {
-            _! => {},
-            error _ => {
-                free_cached_slot(guard_bytes, cached);
-            },
+        if n < self.free_slots.len() {
+            self.free_slots[n].* = cached;
+        } else {
+            self.free_slots.try_push(cached)! {
+                _ => {
+                    free_cached_slot(guard_bytes, cached);
+                    return;
+                },
+            }
         }
+        self.free_count.* = n + 1usize;
     }
 
     fn pool_id(*self) -> u64 = self.pool_uid.*;
@@ -689,7 +721,7 @@ where
         }
         let guard_bytes = self.guard_bytes.*;
         while true {
-            let cached? = self.free_slots.pop() else { break; }
+            let cached? = self.take_cached() else { break; }
             free_cached_slot(guard_bytes, cached);
         }
     }
