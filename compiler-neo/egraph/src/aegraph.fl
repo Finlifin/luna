@@ -263,6 +263,7 @@ pub pure fn fold_integer_binary(sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64
     }
     let ty_mask? = type_all_ones_mask(ty) else { return null; }
     let bw? = bit_width_of_ty(ty) else { return null; }
+    return null while (sub matches .bit_shl or .bit_shr or .bit_sar) and raw_b >= bw.as(u64);
     let a = bit_and(raw_a, ty_mask);
     let b = bit_and(raw_b, ty_mask);
     let folded: ?u64 = sub match {
@@ -399,6 +400,14 @@ impl AeSubOp {
             .int_sdiv or .int_udiv or .int_srem or .int_urem => 24u16,
         }
     }
+}
+
+pure fn is_float_ty(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_f16.raw_u32()
+        or raw == TermId.ty_bf16.raw_u32()
+        or raw == TermId.ty_f32.raw_u32()
+        or raw == TermId.ty_f64.raw_u32()
 }
 
 pub pure fn eval_reflexive_cmp(cc_raw: u32) -> ?u64 {
@@ -1645,7 +1654,7 @@ where
             let rk? = rr.rhs else { return null; }
             let kv? = self.const_val_of(lk) else { return null; }
             let rv? = self.const_val_of(rk) else { return null; }
-            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            return null while kv == 0u64 or kv >= w64 or rv != w64 - kv;
             return self.try_append_pure_opt(.bit_rotl, ty, lx, lk);
         }
         if
@@ -1660,7 +1669,7 @@ where
             let rk? = rr.rhs else { return null; }
             let kv? = self.const_val_of(lk) else { return null; }
             let rv? = self.const_val_of(rk) else { return null; }
-            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            return null while kv == 0u64 or kv >= w64 or rv != w64 - kv;
             let res? = self.try_append_pure_opt(.bit_extr, ty, lx, lk) else { return null; }
             self.pool_rules_fired.* += 1u32;
             return res;
@@ -1687,7 +1696,7 @@ where
         return null while l_amt == 0u64 or l_amt > r_amt;
         let lsb = r_amt - l_amt;
         let width = w64 - r_amt;
-        let ctrl = bit_or(lsb, width.wrapping_shl(8u32));
+        let ctrl? = bit_extract_control(ty, lsb, width.as(u32)) else { return null; }
         let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
         let res? = self.try_append_pure_opt(.bit_sbfx, ty, inner_x, ctrl_c) else { return null; }
         self.pool_rules_fired.* += 1u32;
@@ -1781,6 +1790,13 @@ where
         var l = lhs;
         var r = rhs;
         var eff_data = data;
+        let ordered_domain = if sub == .scalar_cmp {
+            let left = self.row(lhs).ok_or(EGraphErr.InvalidNodeId)!;
+            let right = self.row(rhs).ok_or(EGraphErr.InvalidNodeId)!;
+            left.ty == right.ty and not is_float_ty(left.ty)
+        } else {
+            false
+        }
         if sub.is_commutative() {
             let l_is_c = self.const_val_of(l).is_some();
             let r_is_c = self.const_val_of(r).is_some();
@@ -1788,7 +1804,7 @@ where
                 l = rhs;
                 r = lhs;
             }
-        } else if sub.code() == AeSubOp.scalar_cmp.code() {
+        } else if ordered_domain {
             if FlowCmpKind.from_code(eff_data.as(u32)) is cc? do {
                 let is_eq_ne = cc == .eq or cc == .ne;
                 let is_ord =
@@ -1825,6 +1841,7 @@ where
 
         -- 1B. scalar_cmp 规则：自反恒等式 (`x == x -> 1`, `x != x -> 0`, `x < x -> 0`) + 同宽常量折叠
         if sub.code() == AeSubOp.scalar_cmp.code() {
+            return cur while not ordered_domain;
             let l_rep = self.best_of(l).unwrap_or(l);
             let r_rep = self.best_of(r).unwrap_or(r);
             if l_rep.raw_u32() == r_rep.raw_u32() {

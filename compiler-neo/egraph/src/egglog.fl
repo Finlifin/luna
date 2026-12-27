@@ -1385,7 +1385,7 @@ where
         continue while l_amt == 0u64 or l_amt > r_amt;
         let lsb = r_amt - l_amt;
         let width = w64 - r_amt;
-        let ctrl = bit_or(lsb, width.wrapping_shl(8u32));
+        let ctrl? = aegraph.bit_extract_control(ty, lsb, width.as(u32)) else { continue; }
         let ctrl_app = eg.try_add_const(ty, ctrl)!;
         let ix_app = AppliedId { class_id: eg.find(ix_c), slots: lnr.lhs_slots }
         let sbfx_app = try_add_pure_bin(eg, .bit_sbfx, ty, ix_app, ctrl_app)!;
@@ -1433,7 +1433,7 @@ where
             let rk_c? = rnr.rhs_class else { continue; }
             continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32();
             let rv? = class_const_val(eg, rk_c) else { continue; }
-            continue while kv + rv != w64;
+            continue while rv != w64 - kv;
             let lx_app = AppliedId { class_id: lx_root, slots: lnr.lhs_slots }
             let lk_app = AppliedId { class_id: eg.find(lk_c), slots: lnr.rhs_slots }
             let extr_app = try_add_pure_bin(eg, .bit_extr, ty, lx_app, lk_app)!;
@@ -1482,7 +1482,7 @@ where
             let rk_c? = rnr.rhs_class else { continue; }
             continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32();
             let rv? = class_const_val(eg, rk_c) else { continue; }
-            continue while kv + rv != w64;
+            continue while rv != w64 - kv;
             let lx_app = AppliedId { class_id: lx_root, slots: lnr.lhs_slots }
             let lk_app = AppliedId { class_id: eg.find(lk_c), slots: lnr.rhs_slots }
             let rot_app = try_add_pure_bin(eg, .bit_rotl, ty, lx_app, lk_app)!;
@@ -1940,6 +1940,9 @@ where
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     let cc_raw = row.imm.as(u32);
+    let lhs_ty? = class_type_of(eg, l_root) else { return 0u32; }
+    let rhs_ty? = class_type_of(eg, r_root) else { return 0u32; }
+    return 0u32 while lhs_ty != rhs_ty or aegraph.is_float_ty(lhs_ty);
     if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
         if eval_reflexive_cmp(cc_raw) is fv? do {
             let c_app = eg.try_add_const(row.ty, fv)!;

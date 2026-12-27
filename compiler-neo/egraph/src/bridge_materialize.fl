@@ -174,6 +174,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- The shift count has its own type (normally u32). Never truncate
+    -- it to the width of the shifted value before checking its range.
+    if sub matches .bit_shl or .bit_shr or .bit_sar {
+        let count? = rhs_const else { return false; }
+        let bits? = aegraph.bit_width_of_ty(hot.result_ty) else { return false; }
+        return false while count >= bits.as(u64);
+    }
     -- A no-trap annotation cannot prove a division safe. Check the
     -- divisor in the actual operand width before an annihilating
     -- rewrite is allowed to discard its evaluation.
@@ -200,7 +207,7 @@ where
 {
     let a? = graph.value_type(left) else { return false; }
     let b? = graph.value_type(right) else { return false; }
-    a == b and not is_float_ty(a)
+    a == b and not aegraph.is_float_ty(a)
 }
 
 pure fn hash_u32_key(k: u32) -> usize {
@@ -842,14 +849,6 @@ where
         self.entries.try_push(U32ToAppEntry { key: key, val: val, prev: prev })!;
         self.buckets.set(b, (idx + 1usize).as(u32));
     }
-}
-
-pure fn is_float_ty(ty: TypeId) -> bool {
-    let raw = ty.term().raw_u32();
-    raw == TermId.ty_f16.raw_u32()
-        or raw == TermId.ty_bf16.raw_u32()
-        or raw == TermId.ty_f32.raw_u32()
-        or raw == TermId.ty_f64.raw_u32()
 }
 
 fn pack_simd_aux_u64(graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket) -> ?u64

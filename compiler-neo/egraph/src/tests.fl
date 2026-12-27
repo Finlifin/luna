@@ -2939,7 +2939,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                 RuntimeEnvId.empty,
             );
 
-    -- 1. 已符号扩展值 x_sext = xs >>s 32，再做 x_sext % 3 -> 必跳过冗余 (x << 32) >>s 32，直接复用 x_sext 作 int_sub 左操作数！
+    -- 1. 已符号扩展值 x_sext = mulhi_s32(xs, 32)，再做 x_sext % 3 -> 必跳过冗余 (x << 32) >>s 32，直接复用 x_sext 作 int_sub 左操作数！
     let n_x_sext =
         g
             .append_node(
@@ -2954,7 +2954,7 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
                             Slice<StateChainId>.empty(),
                             [i32_ty].as_slice(),
                             Slice<StateChainId>.empty(),
-                            [8u32, OverflowMode.wrapping.code()].as_slice(),
+                            [luna_flow_ir.FlowIntBinOp.int_mulhi_s32.code(), OverflowMode.wrapping.code()].as_slice(),
                         ),
                 },
                 FlowNodeColdRow {
@@ -6468,7 +6468,7 @@ test comparison_domains_survive_region_snapshots_and_rollback {
     std.panic.assert(g.structural_digest() != copy.structural_digest());
 }
 
-test division_must_prove_nonzero_in_the_operand_width_before_rewriting {
+test division_and_shifts_must_be_safe_in_the_operand_width_before_rewriting {
     var pool = SemanticPool.new();
     var g = make_test_flow_graph();
     let empty = ExtraSlice.EMPTY;
@@ -6490,6 +6490,13 @@ test division_must_prove_nonzero_in_the_operand_width_before_rewriting {
         std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, null));
         std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 256u64));
         std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 257u64));
+    }
+    -- A shift by the declared width cannot establish register sign extension.
+    hot.result_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    for op in [AeSubOp.bit_shl, AeSubOp.bit_shr, AeSubOp.bit_sar] {
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, null));
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 32u64));
+        std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 31u64));
     }
     hot.result_ty = TypeId.from_term(pool.ref, TermId.ty_i16).unwrap();
     for op in [AeSubOp.int_sdiv, AeSubOp.int_srem] {
@@ -6525,4 +6532,44 @@ test integer_folding_respects_register_and_operand_widths {
     let over = ok_eg(ae.try_add_const(u8_ty, 256u64));
     let product = ok_eg(ae.try_add_binary(.int_binary, .int_mul, u8_ty, x, over));
     std.panic.assert(ae.row(ae.best_of(product).unwrap()).unwrap().sub_op != .bit_shl);
+}
+
+test comparison_cannot_assume_reflexivity_of_a_float_parameter_in_either_engine {
+    var pool = SemanticPool.new();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    for operand in [TermId.ty_f16, TermId.ty_bf16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32] {
+        let ty = TypeId.from_term(pool.ref, operand).unwrap();
+        let cc = FlowCmpKind.ne.code().as(u64);
+        var ae = AeGraph.new();
+        ae.try_push_scope().unwrap();
+        let x = ok_eg(ae.try_add_param(ty, 1u64));
+        let cmp = ok_eg(ae.try_add_binary_data(.scalar_cmp, .scalar_cmp, boolean, x, x, cc));
+        var eg = SlottedEGraph.new();
+        var db = EgglogRelDb.new();
+        let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+        let neq = ok_eg(
+            eg.try_add_node(
+                .scalar_cmp, .scalar_cmp, boolean, y, y, null, cc, 0u32, .p5, false, false, Digest128.ZERO,
+            ),
+        );
+        let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+        let fact = db.lookup_bit_range_canonical(eg.ref, neq.class_id);
+        if operand == TermId.ty_u32 {
+            std.panic.assert_eq(ae.const_val_of(cmp).unwrap(), 0u64);
+            std.panic.assert_eq(fact.unwrap().umin, 0u64);
+        } else {
+            std.panic.assert(ae.const_val_of(cmp).is_none());
+            std.panic.assert(fact.is_none());
+        }
+    }
+}
+
+test shifts_check_the_untruncated_distance {
+    var pool = SemanticPool.new();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    for op in [AeSubOp.bit_shl, AeSubOp.bit_shr] {
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 7u64).is_some());
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 8u64).is_none());
+        std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 256u64).is_none());
+    }
 }
