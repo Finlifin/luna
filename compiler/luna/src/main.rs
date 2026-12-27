@@ -3,8 +3,8 @@
 use luna::agent::format::{OutputFormat, render_check_report};
 use luna::cli::{self, Command, Emit, HostOutput, InspectCommand, QueryCommand};
 use luna::fcu_driver::{
-    FcuBuildOptions, FlimgBuildContext, build_path_fcu, dump_ast_or_hir,
-    dump_iir_path_fcu_with_options, emit_artifact_path_fcu, fcu_default_lto_mode, fcu_opt_level,
+    FcuBuildOptions, FlimgBuildContext, IirDumpError, build_path_fcu, dump_ast_or_hir,
+    dump_iir_entry_fcu, emit_artifact_path_fcu, fcu_default_lto_mode, fcu_opt_level,
     format_test_report_with_options, invoke_comptime_entry_fcu_with_options,
     test_path_fcu_with_timeout,
 };
@@ -417,7 +417,8 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
     Ok(())
 }
 
-fn run_fcu_dump_iir(options: &cli::Options, _entry: &str) -> Result<(), String> {
+fn run_fcu_dump_iir(options: &cli::Options, entry: &str) -> Result<(), String> {
+    let start = std::time::Instant::now();
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
@@ -440,14 +441,37 @@ fn run_fcu_dump_iir(options: &cli::Options, _entry: &str) -> Result<(), String> 
         fcu_iir::OptimizationLevel::O0,
         &options.debug,
     );
-    let dump = dump_iir_path_fcu_with_options(
+    let dump = match dump_iir_entry_fcu(
         effective_entry,
         &sysroot,
         &cache_dir,
         jobs,
         Some(&target),
         &build_ctx,
-    )?;
+        Some(entry),
+    ) {
+        Ok(dump) => dump,
+        Err(IirDumpError::Setup(message)) => return Err(message),
+        Err(IirDumpError::Diagnostics(records)) => {
+            if options.output_options.format == OutputFormat::Text {
+                luna::fcu_driver::emit_fcu_diagnostics_to_stderr(&records);
+            } else {
+                use luna::agent::format::{
+                    DiagnosticSummary, parse_rendered_fcu_diagnostics, render_diagnostics,
+                };
+                let ds = parse_rendered_fcu_diagnostics(&records);
+                let summary = DiagnosticSummary::from_diagnostics(
+                    "dump",
+                    &ds,
+                    0,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                );
+                output::write_stdout(&render_diagnostics(&ds, &summary, &options.output_options))?;
+                luna::diagnostic_render::mark_emitted_diagnostic();
+            }
+            return Err("IIR lowering failed".into());
+        }
+    };
     let (filtered, _) = luna::agent::inspect::filter_dump_by_item(
         "iir",
         &dump,

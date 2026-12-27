@@ -652,3 +652,68 @@ fn frontend_failures_produce_one_json_report_without_stderr() {
         );
     }
 }
+
+#[test]
+fn normal_form_mismatch_and_bodyless_lowering_have_distinct_diagnostics() {
+    let dir = fresh_temp_dir("entry_and_types");
+    let src = dir.join("entry.fl");
+    let run = |args: &[&str]| {
+        Command::new(luna_bin())
+            .args(args)
+            .arg(&src)
+            .args(["--format", "json", "--no-ansi", "--cache-dir"])
+            .arg(dir.join("cache"))
+            .output()
+            .unwrap()
+    };
+    for (source, code) in [
+        (
+            "pure comptime fn Id<T> -> Type { T } fn f(x: Id<u32>) -> u32 { x }",
+            "E6001",
+        ),
+        (
+            "pure comptime fn Id<T> -> Type { T } fn f(x: u32) -> Id<u32> { x }",
+            "E6001",
+        ),
+        ("fn f(x: bool) -> u32 { x }", "E2202"),
+    ] {
+        std::fs::write(&src, source).unwrap();
+        let result = run(&["check"]);
+        assert_eq!(result.status.code(), Some(1));
+        let json = JsonValue::parse(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        assert_eq!(
+            json.get_array("diagnostics").unwrap()[0].get_str("code"),
+            Some(code)
+        );
+    }
+    std::fs::write(
+        &src,
+        "^attrs.abi(.c) pub fn calculate(value: i32) -> i32;\npub fn main() -> i32 { 1i32 }",
+    )
+    .unwrap();
+    let check = run(&["check"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+    let dump = run(&["dump", "--emit", "iir", "--entry", "calculate"]);
+    assert_eq!(dump.status.code(), Some(1));
+    assert!(
+        dump.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let report = JsonValue::parse(std::str::from_utf8(&dump.stdout).unwrap()).unwrap();
+    assert_eq!(report.get_str("command"), Some("dump"));
+    assert_eq!(
+        report.get_array("diagnostics").unwrap()[0].get_str("code"),
+        Some("E8200")
+    );
+    let main = run(&["dump", "--emit", "iir", "--entry", "main"]);
+    assert!(
+        main.status.success(),
+        "{}",
+        String::from_utf8_lossy(&main.stdout)
+    );
+}

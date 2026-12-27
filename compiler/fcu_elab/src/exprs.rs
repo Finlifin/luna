@@ -34212,9 +34212,23 @@ fn unify_expected_inner(
                     });
                 }
 
+                let mismatch = if [exp_core, fnd_core]
+                    .into_iter()
+                    .any(|ty| matches!(elab.pool().view(ty), TermData::NormalForm { .. }))
+                {
+                    notes.push(fcu::DiagNote {
+                        file: elab.file,
+                        span: fcu::SourceSpan::DUMMY,
+                        message: "normal-form heads preserve their identity during type comparison"
+                            .into(),
+                    });
+                    6001
+                } else {
+                    2202
+                };
                 let diag = elab.emit_error_with_notes(
                     span,
-                    Some(2202),
+                    Some(mismatch),
                     format!("type mismatch: expected `{exp_str}`, found `{fnd_str}`"),
                     notes,
                 );

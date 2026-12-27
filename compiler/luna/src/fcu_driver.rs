@@ -457,6 +457,7 @@ pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
 }
 
 struct PreparedFcuSession {
+    dump_sources: Option<rustc_span::source_map::SourceMap>,
     fcu: Fcu,
     exec: FcuElabExecutor,
     primary_fcu_id: PackageId,
@@ -867,6 +868,7 @@ pub fn check_path_fcu_with_context(
 enum SessionDiagnostics {
     Emit,
     Report,
+    Dump,
     Inspect,
 }
 
@@ -1132,7 +1134,7 @@ fn prepare_fcu_session_once(
         SessionDiagnostics::Inspect => SessionPrepError::FrontendDiagnostics(
             extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
         ),
-        SessionDiagnostics::Report => {
+        SessionDiagnostics::Report | SessionDiagnostics::Dump => {
             let diagnostics: Vec<_> = diag_ctx
                 .diagnostics()
                 .iter()
@@ -1781,7 +1783,7 @@ fn prepare_fcu_session_once(
         .filter(|d| d.severity == fcu::Severity::Error)
         .count();
     let mut diagnostics = Vec::new();
-    if mode == SessionDiagnostics::Report {
+    if matches!(mode, SessionDiagnostics::Report | SessionDiagnostics::Dump) {
         diagnostics.extend(
             diag_ctx
                 .diagnostics()
@@ -1800,7 +1802,9 @@ fn prepare_fcu_session_once(
         Vec::new()
     };
 
+    drop(diag_ctx);
     Ok(PreparedFcuSession {
+        dump_sources: (mode == SessionDiagnostics::Dump).then_some(source_map),
         fcu,
         exec,
         primary_fcu_id,
@@ -2579,17 +2583,90 @@ pub fn dump_iir_path_fcu_with_options(
     target: Option<&FcuTargetSpec>,
     build_ctx: &FlimgBuildContext,
 ) -> Result<String, String> {
+    dump_iir_entry_fcu(entry, sysroot, cache_dir, jobs, target, build_ctx, None).map_err(|error| {
+        match error {
+            IirDumpError::Setup(message) => message,
+            IirDumpError::Diagnostics(records) => {
+                emit_fcu_diagnostics_to_stderr(&records);
+                records.join("")
+            }
+        }
+    })
+}
+
+pub enum IirDumpError {
+    Setup(String),
+    Diagnostics(Vec<String>),
+}
+
+/// Lower the selected root using the same concrete entry as code generation.
+/// Embedders without an entry can still inspect all available library bodies.
+pub fn dump_iir_entry_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    target: Option<&FcuTargetSpec>,
+    build_ctx: &FlimgBuildContext,
+    root: Option<&str>,
+) -> Result<String, IirDumpError> {
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
-    let mut sess = prepare_fcu_session(
-        entry, sysroot, cache_dir, jobs, true, false, None, eff_target, build_ctx, false,
-    )?;
+    let mut sess = prepare_fcu_session_with_diagnostics(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        true,
+        false,
+        None,
+        eff_target,
+        build_ctx,
+        false,
+        SessionDiagnostics::Dump,
+    )
+    .map_err(|err| match err {
+        SessionPrepError::Rejected(report) => IirDumpError::Diagnostics(report.diagnostics),
+        other => IirDumpError::Setup(other.into_message()),
+    })?;
     sess.fcu.cold_meta.link_target = build_ctx.target_triple.clone();
     if sess.error_count > 0 {
-        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
-        return Err(sess.diagnostics.join(""));
+        return Err(IirDumpError::Diagnostics(sess.diagnostics));
     }
-    let lowered = lower_units_for_inspection(&sess, None)?;
+    let owner = root.and_then(|name| find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, name));
+    let reject = |reason: String| {
+        let mut builder =
+            diagnostic::DiagnosticBuilder::new(diagnostic::Level::Error, reason).with_code(8200);
+        let Some(sources) = sess.dump_sources.as_ref() else {
+            return IirDumpError::Setup("missing IIR diagnostic sources".to_string());
+        };
+        if let Some(decl) = owner
+            && let Some(span) = sess
+                .fcu
+                .cold_meta
+                .reflection_span(decl)
+                .map(|(_, span)| span)
+                .or_else(|| sess.fcu.decls.cold_diag.get(decl.0).map(|cd| cd.span))
+            && let Some(primary) = fcu_span_to_rustc_span(sources, span)
+        {
+            builder = builder.with_primary_label(primary, "selected lowering root".into());
+        }
+        let context = diagnostic::DiagnosticContext::new_silent(sources);
+        let mut records = sess.diagnostics.clone();
+        records.push(context.render_to_string(&builder.build()));
+        IirDumpError::Diagnostics(records)
+    };
+    let lowered = lower_units_for_inspection(&sess, root).map_err(reject)?;
+    if let (Some(name), Some(decl)) = (root, owner)
+        && !lowered
+            .units
+            .iter()
+            .any(|unit| unit.key.decl == decl && unit.key.type_args.is_empty())
+    {
+        return Err(reject(format!(
+            "cannot lower `{name}` as an IIR entry without a concrete body"
+        )));
+    }
     let mut out = String::new();
     for unit in &lowered.units {
         out.push_str(&format!("{}\n", fcu_iir::IirUnitDisplay(&sess.fcu, unit)));
