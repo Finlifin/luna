@@ -514,10 +514,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return error ElabErr.BudgetExhausted while depth >= 256u32;
         if self.runtime_origin(formal) is slot? do {
             return false while not slot.pending();
-            let t? = actual else { return true; }
-            let origin = self.runtime_origin(t).ok_or(ElabErr.TypeMismatch)!;
             let index = slot.payload_a.as(usize);
             let prev = atoms.get(index).ok_or(ElabErr.InvalidCall)!;
+            -- A solved origin no longer needs a producer. Leave subsequent
+            -- arguments to ordinary contextual checking against that origin.
+            let t? = actual else { return prev.pending(); }
+            let origin = self.runtime_origin(t).ok_or(ElabErr.TypeMismatch)!;
             return error ElabErr.TypeMismatch while not prev.pending() and prev != origin;
             atoms.set(index, origin);
             return true;
@@ -640,6 +642,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..args.len() {
             let a = args.get(i).unwrap();
             continue while a.c_argument or a.via_protocol;
+            -- An absent optional has no payload from which to infer an
+            -- origin. Its occurrence can precede the required producer.
+            continue while a.value.is_none() and not a.defaulted and self.kind(a.source) == .null_val;
             let formal = TypeRef.with_env(self.signature_term(sig, 2usize + a.index)!, open_env);
             continue while not (self.quote_origins(formal, null, atoms.ref, 0u32)!);
             let v = if a.value is existing? do {
@@ -974,6 +979,25 @@ test implicit_quotes_follow_nested_argument_origins {
     let plans = body.deliveries_slice();
     std.panic.assert(plans.len() == 1usize);
     std.panic.assert(plans[0usize].source.* matches .from_env_param(0u16));
+}
+
+test implicit_quotes_contextualize_later_arguments_and_defaults {
+    var code = 0u16;
+    let defs =
+        "struct B where T, quote a:lift *T {} "
+        "fn bind(x:*B<T,a>, .extra:?*B<T,a> = null) where T, quote a:lift *T {} ";
+    let good = std.fmt.format(
+        "{}fn run(x:*B<T,a>) where T, quote a:lift *T {{ bind(x); bind(x,.extra=x); }}",
+        defs,
+    );
+    let body = expr_tests.program(good.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.optional_absent));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.optional_present));
+    let bad = std.fmt.format(
+        "{}fn run(x:*B<T,a>, y:*B<T,b>) where T, quote a:lift *T, quote b:lift *T {{ bind(x,.extra=y); }}",
+        defs,
+    );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test implicit_quotes_preserve_alias_constraints {

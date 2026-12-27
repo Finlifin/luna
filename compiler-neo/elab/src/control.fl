@@ -726,8 +726,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return true while tag == .null_val;
             return false while tag != .block_expr;
             let node = self.node(cur);
-            return false while node.children.len() != 1u32 or node.flags != 0u16;
-            let next? = self.input.hir.*.child(cur, 0usize) else { return false; }
+            -- Only the unterminated tail supplies the branch value.
+            -- The preceding statements are still checked in this branch.
+            let count = node.children.len_usize();
+            return false while count == 0usize or node.flags != 0u16;
+            let next? = self.input.hir.*.child(cur, count - 1usize) else { return false; }
             cur = next;
         }
         false
@@ -881,6 +884,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let else_id = self.child(n, 2usize)!;
         let u = self.unit.*;
         let before_yes_inf = u.inf.checkpoint();
+        -- Retain inferred types and expression rows on success, but close
+        -- the branch proof scope on every exit, including accepted probes.
         let before_yes_ptc = u.ptc.checkpoint();
         let before_yes_ov = u.overlay.checkpoint();
         let before_yes_body = u.body.checkpoint();
@@ -894,6 +899,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var yes = infra_contracts.check_branch(self, condition, true, success, null)! {
             err => {
                 u.scheduler.rollback(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 return error err;
             },
         }
@@ -906,6 +912,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let probe_no = infra_contracts.check_branch(self, condition, false, else_id, null)! {
                 err => {
                     u.scheduler.rollback(before_yes_sched);
+                    u.ptc.rollback(before_yes_ptc);
                     return error err;
                 },
             }
@@ -913,11 +920,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let b_op = self.value_operand(b).unwrap_or(b);
             if b_op.core != TermId.ty_noreturn and b_op != a_op {
                 u.scheduler.rollback(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 u.staged.rollback(before_yes_staged);
                 u.slots.truncate(before_yes_slots);
                 u.uninitialized.truncate(before_yes_uninit);
                 u.inf.rollback(before_yes_inf);
-                u.ptc.rollback(before_yes_ptc);
                 u.overlay.rollback(before_yes_ov);
                 u.body.rollback(before_yes_body);
                 self.issues.truncate(before_yes_issues);
@@ -928,10 +935,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 no = infra_contracts.check_branch(self, condition, false, else_id, b)!;
             } else {
                 u.scheduler.commit(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 no = probe_no;
             }
         } else {
             u.scheduler.commit(before_yes_sched);
+            u.ptc.rollback(before_yes_ptc);
             if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
                 let e_inf = u.inf.checkpoint();
                 let e_ptc = u.ptc.checkpoint();
@@ -945,6 +954,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let e_unreachable = self.unreachable.len();
                 self.site.* = condition_id;
                 let attempt = infra_contracts.check_branch(self, condition, false, else_id, a);
+                u.ptc.rollback(e_ptc);
                 if attempt is checked! do {
                     u.scheduler.commit(e_sched);
                     no = checked;
@@ -954,14 +964,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     u.slots.truncate(e_slots);
                     u.uninitialized.truncate(e_uninit);
                     u.inf.rollback(e_inf);
-                    u.ptc.rollback(e_ptc);
                     u.overlay.rollback(e_ov);
                     u.body.rollback(e_body);
                     self.issues.truncate(e_issues);
                     self.unreachable.truncate(e_unreachable);
                     self.site.* = condition_id;
+                    let retry_ptc = u.ptc.checkpoint();
                     let r_sched = u.scheduler.checkpoint();
                     let retry = infra_contracts.check_branch(self, condition, false, else_id, null);
+                    u.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -982,7 +993,6 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             u.slots.truncate(e_slots);
                             u.uninitialized.truncate(e_uninit);
                             u.inf.rollback(e_inf);
-                            u.ptc.rollback(e_ptc);
                             u.overlay.rollback(e_ov);
                             u.body.rollback(e_body);
                             self.issues.truncate(e_issues);
@@ -996,7 +1006,6 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         u.slots.truncate(e_slots);
                         u.uninitialized.truncate(e_uninit);
                         u.inf.rollback(e_inf);
-                        u.ptc.rollback(e_ptc);
                         u.overlay.rollback(e_ov);
                         u.body.rollback(e_body);
                         self.issues.truncate(e_issues);
@@ -1437,6 +1446,8 @@ test if_else_bidirectional_null_inference_lifts_payload_and_optional {
     let cases =
         [
             "fn run(c: bool) -> ?u32 { let k = if c { null } else { 7u32 }; k }",
+            "fn run(c: bool) -> ?u32 { let k = if c { let x = c; null } else { 7u32 }; k }",
+            "fn run(c: bool) -> ?u32 { let k = if c { 8u32 } else { let x = c; null }; k }",
             "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { null } else { opt }; k }",
             "fn run(c: bool) -> ?u32 { let k = if c { 7u32 } else { null }; k }",
             "fn run(c: bool, opt: ?u32) -> ?u32 { let k = if c { opt } else { null }; k }",
@@ -1490,5 +1501,23 @@ test positive_matches_schedule_bindings_before_branch_elaboration {
             e => std.panic.panic("conditional case {} failed {} {}", i, code, e'tag_name),
         }
         std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    }
+}
+
+test inferred_branches_close_proof_scopes_without_an_enclosing_statement {
+    let bindings = "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; ";
+    let cases =
+        [
+            "fn run(b: bool) -> BitVec<1> = (if b { 1u8 } else { 0u8 })'bitvec[0..1];",
+            "fn run(a: ?u8) -> BitVec<1> = (if a is n? do { n } else { 0u8 })'bitvec[0..1];",
+            "fn run(b: bool) -> BitVec<1> = (if b { 1 } else { 0u8 })'bitvec[0..1];",
+        ];
+    for i in 0usize..cases.len() {
+        var code = 0u16;
+        let source = std.fmt.format("{}{}", bindings, cases[i].*);
+        let body = expr_tests.program(source.as_str(), code.ref, .builtin_protocols = true)! {
+            err => std.panic.panic("inferred branch {} {} {}", i, code, err'tag_name),
+        }
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.bit_slice));
     }
 }

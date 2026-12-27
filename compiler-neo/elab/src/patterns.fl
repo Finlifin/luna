@@ -4079,6 +4079,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let e_issues = self.issues.len();
                 let e_unreachable = self.unreachable.len();
                 let attempt = self.check(else_id, a);
+                u.ptc.rollback(e_ptc);
                 if attempt is checked! do {
                     u.scheduler.commit(e_sched);
                     checked
@@ -4088,13 +4089,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     u.slots.truncate(e_slots);
                     u.uninitialized.truncate(e_uninit);
                     u.inf.rollback(e_inf);
-                    u.ptc.rollback(e_ptc);
                     u.overlay.rollback(e_ov);
                     u.body.rollback(e_body);
                     self.issues.truncate(e_issues);
                     self.unreachable.truncate(e_unreachable);
+                    let retry_ptc = u.ptc.checkpoint();
                     let r_sched = u.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
+                    u.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -4112,7 +4114,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             u.slots.truncate(e_slots);
                             u.uninitialized.truncate(e_uninit);
                             u.inf.rollback(e_inf);
-                            u.ptc.rollback(e_ptc);
                             u.overlay.rollback(e_ov);
                             u.body.rollback(e_body);
                             self.issues.truncate(e_issues);
@@ -4125,7 +4126,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         u.slots.truncate(e_slots);
                         u.uninitialized.truncate(e_uninit);
                         u.inf.rollback(e_inf);
-                        u.ptc.rollback(e_ptc);
                         u.overlay.rollback(e_ov);
                         u.body.rollback(e_body);
                         self.issues.truncate(e_issues);
@@ -4300,6 +4300,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let else_id = self.child(n, 3usize)!;
         let u = self.unit.*;
         let before_yes_inf = u.inf.checkpoint();
+        -- Retain inferred types and expression rows on success, but close
+        -- the branch proof scope on every exit, including accepted probes.
         let before_yes_ptc = u.ptc.checkpoint();
         let before_yes_ov = u.overlay.checkpoint();
         let before_yes_body = u.body.checkpoint();
@@ -4313,12 +4315,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var p = self.pattern(pat_id, self.value_type(value), domains.ref)! {
             err => {
                 u.scheduler.rollback(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 return error err;
             },
         }
         var yes = self.check(yes_id, null)! {
             err => {
                 u.scheduler.rollback(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 return error err;
             },
         }
@@ -4329,6 +4333,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let probe_no = self.check(else_id, null)! {
                 err => {
                     u.scheduler.rollback(before_yes_sched);
+                    u.ptc.rollback(before_yes_ptc);
                     return error err;
                 },
             }
@@ -4336,11 +4341,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let b_op = self.value_operand(b).unwrap_or(b);
             if b_op.core != TermId.ty_noreturn and b_op != a_op {
                 u.scheduler.rollback(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 u.staged.rollback(before_yes_staged);
                 u.slots.truncate(mark);
                 u.uninitialized.truncate(before_yes_uninit);
                 u.inf.rollback(before_yes_inf);
-                u.ptc.rollback(before_yes_ptc);
                 u.overlay.rollback(before_yes_ov);
                 u.body.rollback(before_yes_body);
                 self.issues.truncate(before_yes_issues);
@@ -4352,10 +4357,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 self.check(else_id, b)!
             } else {
                 u.scheduler.commit(before_yes_sched);
+                u.ptc.rollback(before_yes_ptc);
                 probe_no
             }
         } else {
             u.scheduler.commit(before_yes_sched);
+            u.ptc.rollback(before_yes_ptc);
             if a_op.core != TermId.ty_noreturn and fc.pool.tag_of(a_op.core) != RawTermTag.optional {
                 let e_inf = u.inf.checkpoint();
                 let e_ptc = u.ptc.checkpoint();
@@ -4368,6 +4375,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let e_issues = self.issues.len();
                 let e_unreachable = self.unreachable.len();
                 let attempt = self.check(else_id, a);
+                u.ptc.rollback(e_ptc);
                 if attempt is checked! do {
                     u.scheduler.commit(e_sched);
                     checked
@@ -4377,13 +4385,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     u.slots.truncate(e_slots);
                     u.uninitialized.truncate(e_uninit);
                     u.inf.rollback(e_inf);
-                    u.ptc.rollback(e_ptc);
                     u.overlay.rollback(e_ov);
                     u.body.rollback(e_body);
                     self.issues.truncate(e_issues);
                     self.unreachable.truncate(e_unreachable);
+                    let retry_ptc = u.ptc.checkpoint();
                     let r_sched = u.scheduler.checkpoint();
                     let retry = self.check(else_id, null);
+                    u.ptc.rollback(retry_ptc);
                     if retry is widened! do {
                         let b_op =
                             self
@@ -4401,7 +4410,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                             u.slots.truncate(e_slots);
                             u.uninitialized.truncate(e_uninit);
                             u.inf.rollback(e_inf);
-                            u.ptc.rollback(e_ptc);
                             u.overlay.rollback(e_ov);
                             u.body.rollback(e_body);
                             self.issues.truncate(e_issues);
@@ -4414,7 +4422,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         u.slots.truncate(e_slots);
                         u.uninitialized.truncate(e_uninit);
                         u.inf.rollback(e_inf);
-                        u.ptc.rollback(e_ptc);
                         u.overlay.rollback(e_ov);
                         u.body.rollback(e_body);
                         self.issues.truncate(e_issues);

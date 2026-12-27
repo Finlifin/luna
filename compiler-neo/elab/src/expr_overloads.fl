@@ -102,19 +102,35 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let arguments = self.operator_parameters(op, right)!;
         let target = self.value_type(left);
-        if op.comparison and op.rhs and fc.pool.tag_of(target.core) == RawTermTag.optional {
+        if op.comparison and op.rhs {
             let operand = right.ok_or(ElabErr.InvalidCall)!;
+            let rhs = self.value_type(operand);
 
             -- Probe the original heterogeneous comparison first. Only a
             -- definitive miss permits using Self as the RHS destination.
             -- Reuse the evaluated operand and preserve nested nulls.
             if
-                self.operand_type(target) == self.value_type(operand)
+                fc.pool.tag_of(target.core) == RawTermTag.optional
+                    and self.operand_type(target) == rhs
                     and self.trial_method(target, iface, arguments.as_slice(), false)!.is_none()
                     and self.trial_method(target, iface, [target].as_slice(), false)!.is_some()
             {
                 let present = self.coerce(n, operand, target)!;
                 return self.invoke_operator(n, iface, op, left, present, [target].as_slice());
+            }
+
+            -- For T == ?T, widening the receiver requires T's own
+            -- equality protocol as well as the lifted witness. Never
+            -- reverse evaluation order or dispatch on the right operand.
+            if
+                fc.pool.tag_of(rhs.core) == RawTermTag.optional
+                    and self.operand_type(rhs) == target
+                    and self.trial_method(target, iface, arguments.as_slice(), false)!.is_none()
+                    and self.trial_method(target, iface, [target].as_slice(), false)!.is_some()
+                    and self.trial_method(rhs, iface, [rhs].as_slice(), false)!.is_some()
+            {
+                let present = self.coerce(n, left, rhs)!;
+                return self.invoke_operator(n, iface, op, present, operand, [rhs].as_slice());
             }
         }
         self.invoke_operator(n, iface, op, left, right, arguments.as_slice())
@@ -263,6 +279,25 @@ test optional_equality_injects_only_when_the_exact_rhs_has_no_witness {
         let result = expr_tests.program(rejected.as_str(), code.ref, .builtin_protocols = true);
         std.panic.assert(result matches error _);
     }
+}
+
+test optional_receiver_injection_preserves_left_protocol_priority {
+    var code = 0u16;
+    let base =
+        "trait Eq where .Rhs: Type = Self { fn eq(*self, other:*Rhs) -> bool; } "
+        "struct K {} impl Eq for K { fn eq(*self, other:*Self) -> bool { true } } "
+        "impl Eq for ?K { fn eq(*self, other:*Self) -> bool { true } } ";
+    let compare = "fn compare(x:K, y:?K)->bool { x == y }";
+    let source = std.fmt.format("{}{}", base, compare);
+    let value = expr_tests.program(source.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(value.ref, RawOp.optional_present));
+    std.panic.assert_eq(value.witnesses_slice().len(), 1usize);
+
+    let exact = "impl Eq<.Rhs=?K> for K { fn eq(*self, other:*?K)->bool { false } } ";
+    let both = std.fmt.format("{}{}{}", base, exact, compare);
+    let direct = expr_tests.program(both.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(not expr_tests.contains(direct.ref, RawOp.optional_present));
+    std.panic.assert_eq(direct.witnesses_slice().len(), 1usize);
 }
 
 test comparison_protocols_borrow_arguments_and_keep_the_selected_witness {

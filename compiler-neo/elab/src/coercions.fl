@@ -530,8 +530,22 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let actual = self.value_operand(self.value_type(e)).ok_or(ElabErr.InvalidType)!;
         return e while actual == target or actual.core == TermId.ty_noreturn;
 
-        if actual.env == target.env and fc.pool.callback_base(actual.core) == target.core {
-            return e;
+        if actual.env == target.env {
+            let base = fc.pool.callback_base(actual.core);
+            return e while base == target.core;
+
+            -- A runtime function may forget its purity guarantee. Keep
+            -- the exact ABI, argument modes, result and runtime origins.
+            -- In particular no staging or safety qualifier can disappear.
+            if
+                fc.pool.tag_of(base) == RawTermTag.pure_function
+                    and fc.pool.tag_of(target.core) == RawTermTag.function
+                    and fc.pool.data_of(base) == target.core.raw_u32()
+            {
+                return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+            }
         }
         if self.pointee(actual) is ap? do {
             if self.pointee(target) is tp? do {
@@ -668,6 +682,22 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return y while y == ty(TermId.ty_any) and not x.has_runtime_env();
         }
         error ElabErr.TypeMismatch
+    }
+}
+
+test runtime_function_values_may_forget_purity_only {
+    var code = 0u16;
+    let pass =
+        "pure fn id(n:u32) -> u32 { n } fn apply(f:fn(u32)->u32) -> u32 { f(4u32) } "
+        "fn run()->u32 { apply(id) }";
+    expr_tests.program(pass, code.ref).unwrap();
+    for invalid in [
+        "fn run(f:fn(u32)->u32)->pure fn(u32)->u32 { f }",
+        "fn run(f:pure fn(u32)->u32)->fn(u16)->u32 { f }",
+        "fn run(f:pure fn(u32)->u32)->fn(u32)->u16 { f }",
+        "fn run(f:unsafe fn(u32)->u32)->fn(u32)->u32 { f }",
+    ] {
+        std.panic.assert(expr_tests.program(invalid, code.ref) matches error _);
     }
 }
 
