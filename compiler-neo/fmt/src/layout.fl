@@ -191,7 +191,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             kind == TokenKind.kw_where and mark.multiline => .line,
             prev.token == TokenKind.kw_where and self.clauses.* => .line,
             kind == TokenKind.punct_lbrace and self.clauses.* and not mark.compact => .line,
-            self.after_block.* and not follows_block(kind) => .line,
+            self.after_block.* and mark.binary.is_none() and not follows_block(kind) => .line,
             self.after_comment.* => .space,
 
             prev.token == TokenKind.punct_colon
@@ -686,6 +686,7 @@ pure fn follows_block(kind: TokenKind) -> bool {
         or .kw_is
         or .kw_match
         or .kw_do
+        or .punct_semi
         or .punct_comma
         or .punct_dot
         or .punct_quote

@@ -548,3 +548,10 @@ test macro_import_groups_preserve_alias_precedence {
     let output = formatted(source);
     std.panic.assert_eq(output.as_str(), source);
 }
+
+test multiline_blocks_keep_their_terminator_and_infix_continuation {
+    let text = formatted("fn f(p: *u32) -> u32 = unsafe { let value = p.*; value };");
+    std.panic.assert(text.contains("};"));
+    let compared = formatted("fn f(p: *u32) -> bool = unsafe { p.* } == 0u32;");
+    std.panic.assert(compared.contains("} == 0u32;"));
+}
