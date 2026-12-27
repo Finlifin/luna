@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+pub struct Key {
+    pub id: u32,
+}
+
+pub struct Entry {
+    pub tag: u8,
+}
+
+pub struct Store {
+    pub items: Vec<Tuple<Key, Entry>> = Vec<Tuple<Key, Entry>>.new(),
+    pub ready: bool = false,
+}
+
+pub fn count(.items: Slice<Tuple<Key, Entry>> = Slice<Tuple<Key, Entry>>.empty()) -> usize {
+    items.len()
+}

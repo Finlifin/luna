@@ -1,0 +1,7 @@
+pub const PACKAGE = {
+    name: "default_collectors",
+    version: "0.1.0",
+    namespace: "dispatch",
+    entry: "src/main.fl",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

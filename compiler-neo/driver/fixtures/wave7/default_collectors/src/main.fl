@@ -1,0 +1,7 @@
+use fields.{Store, count}
+
+pub fn main() -> i32 {
+    var store = Store {}
+    store.ready = true;
+    if store.ready and store.items.len() == 0usize and count() == 0usize { 42i32 } else { 1i32 }
+}

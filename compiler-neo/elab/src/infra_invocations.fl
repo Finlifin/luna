@@ -89,9 +89,16 @@ impl Invocations {
     ) -> !ElabErr ExprId where quote fc: *Fcu {
         let result = TypeRef.pure_core(site.domain);
         let n = input.hir.node(site.expression).ok_or(ElabErr.InvalidDeclaration)!;
+        -- The collector builds its argument tuple in the declaration's
+        -- lexical scope. The unit still owns the caller's expression rows,
+        -- even when a default expression comes from a different file.
+        var lexical = input;
+        if site.caller != unit.owner.* {
+            lexical.default_owner = site.caller;
+        }
         var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
             pt: pt,
-            input: input,
+            input: lexical,
             unit: unit,
             returns: result,
             site: site.expression,
