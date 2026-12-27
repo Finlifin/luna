@@ -206,6 +206,19 @@ impl DeclColumns {
         )
     }
 
+    -- Publication appends a new owner or retires the previous one.
+    -- The pointed-to immutable headers and existing pages stay live.
+    spec fn publication_buffers(*self) -> MemoryView =
+        union_view(self.headers.buffer(), self.retired.buffer(), self.header_pages.buffer());
+
+    spec fn field_buffers(*self) -> MemoryView =
+        union_view(
+            self.fields.buffer(),
+            self.field_names.buffer(),
+            self.field_public.buffer(),
+            self.field_alignments.buffer(),
+        );
+
     spec fn body_buffers(*self) -> MemoryView =
         union_view(self.bodies.buffer(), self.reusable_body_slots.buffer());
 
@@ -420,16 +433,7 @@ impl DeclColumns {
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes
-            self
-            .mutate_heap(
-                union_view(
-                    self.fields.buffer(),
-                    self.field_names.buffer(),
-                    self.field_public.buffer(),
-                    self.field_alignments.buffer(),
-                ),
-            ) and read(field_alignments),
+        outcomes self.mutate_heap(self.field_buffers()) and read(fields, names, public_fields, field_alignments),
     {
         let i? = self.local_index(id) else { return false; }
         return false while not public_fields.is_empty() and public_fields.len() != fields.len();
