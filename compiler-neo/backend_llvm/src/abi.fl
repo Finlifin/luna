@@ -775,3 +775,55 @@ test homogeneous_half_and_bfloat_unions_share_their_largest_member {
         std.panic.assert_eq(result.wire_ty, LlvmTypeKind.registers { bytes: 4u32, mask: 0u8, lane: lane });
     }
 }
+
+test sparse_codegen_declarations_keep_their_original_identity {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let ir = ctx.module("aggregate").unwrap();
+    var pool = SemanticPool.new();
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    let selected = luna_base.DeclId.new(37u32).unwrap();
+    let fields = [TermId.ty_f16, TermId.ty_f16];
+    var strings = StringPool.new();
+    let name = strings.intern("pair").unwrap();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info.selected.push(selected);
+    let _ = info.positions.insert(selected, 0usize);
+    info.fields.extend_from_slice(fields.as_slice());
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: name,
+                kind: .shared_storage,
+                fields: ExtraSlice.new(0u32, 2u32).unwrap(),
+                signature: null,
+                value: null,
+            },
+        );
+    var cfg = tests.config(0u8, .native_object);
+    cfg.info = info.ref;
+    let plan = tests.plan(pool.ref, cfg);
+    let program = Program {
+        ctx: ctx.ref,
+        ir: ir.ref,
+        cgu: plan.groups[0usize],
+        pool: pool.ref,
+        cfg: cfg.ref,
+        world: world.ref,
+    }
+    check_sparse_identity(program.ref, selected);
+}
+
+fn check_sparse_identity(program: *Program, selected: luna_base.DeclId) {
+    std.panic.assert_eq(program.name(selected), "pair");
+    let absent = luna_base.DeclId.new(0u32).unwrap();
+    std.panic.assert(program.decl(absent).is_none());
+    std.panic.assert(program.name(absent).is_empty());
+}

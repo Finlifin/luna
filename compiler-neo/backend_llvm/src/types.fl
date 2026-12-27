@@ -151,7 +151,7 @@ impl:types Program {
 
     fn decl(*self, id: DeclId) -> ?CodegenDecl {
         let info? = self.cfg.*.info.* else { return null; }
-        info.declarations.get(id.index())
+        info.declaration(id)
     }
 
     fn nominal(*self, t: TermId) -> ?CodegenDecl {

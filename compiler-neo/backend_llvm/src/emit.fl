@@ -127,7 +127,7 @@ impl Program {
 
     fn name(*self, id: DeclId) -> &self str {
         let info? = self.cfg.*.info.* else { return ""; }
-        let entry? = info.declarations.get(id.index()) else { return ""; }
+        let entry? = info.declaration(id) else { return ""; }
         info.strings.*.get(entry.name).unwrap_or("")
     }
 
