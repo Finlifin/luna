@@ -291,7 +291,7 @@ fn lower_inst_in_region(
     region_memo: *Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>,
     local_env: *Vec<?FlowValId, .A = A, .allocator = alloc>,
     local_tys: *Vec<?TypeId, .A = A, .allocator = alloc>,
-    escaped: Slice<bool>,
+    escaped: *Vec<bool, .A = A, .allocator = alloc>,
     param_local_to_idx: Slice<Tuple<u32, u32>>,
     .fc: ?*Fcu = null,
     .codegen_info: ?*CodegenInfo = null,
@@ -483,9 +483,9 @@ where
 
                 -- 收集两臂中所有修改且在分支前已绑定的非逃逸局部槽
                 var mut_all = Vec<usize, .A = A, .allocator = alloc>.new();
-                collect_mutated_locals(unit, yes_inst, escaped, mut_all.ref)!;
+                collect_mutated_locals(unit, yes_inst, escaped.as_slice(), mut_all.ref)!;
                 if maybe_no is no_i? do {
-                    collect_mutated_locals(unit, no_i, escaped, mut_all.ref)!;
+                    collect_mutated_locals(unit, no_i, escaped.as_slice(), mut_all.ref)!;
                 }
                 var mut_locals = Vec<usize, .A = A, .allocator = alloc>.new();
                 for mi in 0usize..mut_all.len() {
@@ -738,7 +738,7 @@ where
             if ops.inputs.len() >= 1usize {
                 let body_inst = unit.input(ops.inputs, 0usize).ok_or(FlowErr.UnsupportedIirInst)!;
                 var mut_all = Vec<usize, .A = A, .allocator = alloc>.new();
-                collect_mutated_locals(unit, body_inst, escaped, mut_all.ref)!;
+                collect_mutated_locals(unit, body_inst, escaped.as_slice(), mut_all.ref)!;
                 var carried = Vec<usize, .A = A, .allocator = alloc>.new();
                 for mi in 0usize..mut_all.len() {
                     let li = mut_all[mi].*;
@@ -1050,7 +1050,7 @@ fn try_lower_root_in_graph(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
     root_rid: FlowRegionId,
-    escaped: Slice<bool>,
+    escaped: *Vec<bool, .A = A, .allocator = alloc>,
     param_local_to_idx: Slice<Tuple<u32, u32>>,
     init_env: Slice<?FlowValId>,
     init_tys: Slice<?TypeId>,
@@ -1163,7 +1163,7 @@ where
                 graph.ref,
                 plan.ref,
                 root_rid,
-                escaped.as_slice(),
+                escaped.ref,
                 param_local_to_idx.as_slice(),
                 local_env.as_slice(),
                 local_tys.as_slice(),

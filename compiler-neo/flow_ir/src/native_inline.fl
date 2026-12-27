@@ -585,7 +585,7 @@ fn remap_graph_val(
 }
 
 fn remap_state_slice(
-    caller: *FlowGraph, callee: *FlowGraph, src_slice: ExtraSlice, chains: Slice<StateChainId>,
+    caller: *FlowGraph, callee: *FlowGraph, src_slice: ExtraSlice, chains: *Vec<StateChainId>,
 ) -> !LoweringErr ExtraSlice {
     return ExtraSlice.EMPTY while src_slice.is_empty();
     var words = Vec<u32>.with_capacity(src_slice.len_usize());
@@ -635,8 +635,8 @@ fn clone_child_region_for_splice(
     src_child_rid: FlowRegionId,
     src_root_rid: FlowRegionId,
     dst_parent_rid: FlowRegionId,
-    chains: Slice<StateChainId>,
-    imports: Slice<u32>,
+    chains: *Vec<StateChainId>,
+    imports: *Vec<u32>,
     arg_map: *Vec<?FlowValId>,
     val_map: *Vec<?FlowValId>,
     hoisted_root_nids: *Vec<u32>,
@@ -757,8 +757,8 @@ fn clone_child_region_at_aux_slot(
     callee: *FlowGraph,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
-    chains: Slice<StateChainId>,
-    imports: Slice<u32>,
+    chains: *Vec<StateChainId>,
+    imports: *Vec<u32>,
     arg_map: *Vec<?FlowValId>,
     val_map: *Vec<?FlowValId>,
     hoisted_root_nids: *Vec<u32>,
@@ -801,8 +801,8 @@ fn clone_owned_regions_for_op(
     callee: *FlowGraph,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
-    chains: Slice<StateChainId>,
-    imports: Slice<u32>,
+    chains: *Vec<StateChainId>,
+    imports: *Vec<u32>,
     arg_map: *Vec<?FlowValId>,
     val_map: *Vec<?FlowValId>,
     hoisted_root_nids: *Vec<u32>,
@@ -934,8 +934,8 @@ fn clone_packet_node_data(
     op: FlowOpKind,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
-    chains: Slice<StateChainId>,
-    imports: Slice<u32>,
+    chains: *Vec<StateChainId>,
+    imports: *Vec<u32>,
     arg_map: *Vec<?FlowValId>,
     val_map: *Vec<?FlowValId>,
     hoisted_root_nids: *Vec<u32>,
@@ -1019,8 +1019,8 @@ fn clone_callee_region_recursive(
     src_rid: FlowRegionId,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
-    chains: Slice<StateChainId>,
-    imports: Slice<u32>,
+    chains: *Vec<StateChainId>,
+    imports: *Vec<u32>,
     arg_map: *Vec<?FlowValId>,
     val_map: *Vec<?FlowValId>,
     hoisted_root_nids: *Vec<u32>,
@@ -1169,7 +1169,7 @@ fn splice_callee_graph_inside_tx(
     target_region: FlowRegionId,
     call_args: Slice<FlowValId>,
     callee: *FlowGraph,
-    imports: Slice<u32>,
+    imports: *Vec<u32>,
     copy_bytes: u32,
 ) -> !LoweringErr bool
 where
@@ -1179,7 +1179,7 @@ where
     let mapped = inline_chains.map_call(caller, target_region, ports.as_slice(), call_args)! {
         _ => return error LoweringErr.InvalidLowering,
     }
-    let chains = mapped.as_slice();
+    let chains = mapped.ref;
     let caller_root? = caller.root_region.* else { return false; }
     let src_root? = callee.root_region.* else { return false; }
     let src_root_row? = callee.region_row(src_root) else { return false; }
@@ -4060,6 +4060,9 @@ where
     -- imports. Append only the symbols used by successfully cloned nodes.
     var imports = Vec<u32>.new();
     let base = pending.len();
+    -- Either input can be backed by the pending list. Finish all
+    -- lookups before publishing new imports in first-use order.
+    var additions = Vec<SymId>.new();
     for i in 0usize..used.len() {
         let src = used.get(i).unwrap().as(usize);
         return error LoweringErr.InvalidLowering while src >= callee_imports.len();
@@ -4077,13 +4080,19 @@ where
             while j < pending.len() and pending.get(j).unwrap() != symbol {
                 j += 1usize;
             }
-            if j == pending.len() {
-                pending.push(symbol);
+            if j == base {
+                while j - base < additions.len() and additions.get(j - base).unwrap() != symbol {
+                    j += 1usize;
+                }
+                if j - base == additions.len() {
+                    additions.push(symbol);
+                }
             }
             dst += j;
         }
         imports.set(src, dst.as(u32));
     }
+    pending.append(additions.ref);
     let tx = caller.begin_tx();
 
     let res =
@@ -4095,7 +4104,7 @@ where
             target_region,
             call_args.as_slice(),
             callee_graph,
-            imports.as_slice(),
+            imports.ref,
             copy_bytes,
         );
     res match {

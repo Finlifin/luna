@@ -178,7 +178,7 @@ impl:exprs FlowLowerer {
         }
 
         if not is_enum and self.packed_record(target_core) {
-            return self.packed_make(rid, ty, fvals.as_slice(), ftys.as_slice(), span, origin);
+            return self.packed_make(rid, ty, fvals.ref, ftys.ref, span, origin);
         }
 
         let agg_sz = flow_value_size_bytes(p, self.layouts.*, target_core);
@@ -190,8 +190,8 @@ impl:exprs FlowLowerer {
                     rid,
                     agg_sz,
                     target_core,
-                    fvals.as_slice(),
-                    ftys.as_slice(),
+                    fvals.ref,
+                    ftys.ref,
                     tag_opt,
                     stride.is_some(),
                     span,

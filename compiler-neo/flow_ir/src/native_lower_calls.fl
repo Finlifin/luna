@@ -1514,7 +1514,7 @@ impl:calls FlowLowerer {
             )
     }
 
-    fn import_capture_frame(*self, frame: FlowValId, cells: Slice<FlowDropCell>, span: ItemRelSpan) {
+    fn import_capture_frame(*self, frame: FlowValId, cells: *Vec<FlowDropCell>, span: ItemRelSpan) {
         self.capture_frame.* = frame;
         var offset = 8i32;
         for i in 0usize..cells.len() {
@@ -1806,7 +1806,7 @@ impl:calls FlowLowerer {
         let _ = child.ref.emit_const_unit(crid, span);
 
         child.capture_layout = layout;
-        child.ref.import_capture_frame(frame_arg, self.drop_cells.as_slice(), span);
+        child.ref.import_capture_frame(frame_arg, self.drop_cells, span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
         if is_cap {
@@ -2056,7 +2056,7 @@ impl:calls FlowLowerer {
         let _ = child.ref.emit_const_unit(crid, span);
 
         child.capture_layout = layout;
-        child.ref.import_capture_frame(frame_arg, self.drop_cells.as_slice(), span);
+        child.ref.import_capture_frame(frame_arg, self.drop_cells, span);
         child.active_ctx = ctx_arg;
         child.arm_out_ptr = out_arg;
 
@@ -3672,18 +3672,27 @@ impl:calls FlowLowerer {
         rid: FlowRegionId,
         cur_ptr: FlowValId,
         cur_term: TermId,
-        steps: Slice<u32>,
+        path: ExtraSlice,
+        field: u32,
         step_idx: usize,
         witness: ?DeclId,
         deliveries: ExtraSlice,
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr void {
-        if step_idx >= steps.len() {
+        -- Keep offsets into the immutable IIR instead of borrowing an
+        -- extra column across recursive layout and packet operations.
+        let single = path.is_empty() and field != u32.MAX;
+        let count = if single { 1usize } else { path.len_usize() }
+        if step_idx >= count {
             let _ = self.emit_osdc_drop_call(rid, cur_ptr, witness, deliveries, span, inst)!;
             return;
         }
-        let idx = steps[step_idx].*;
+        let idx = if single {
+            field
+        } else {
+            self.unit.*.extra_slice().get(path.start_usize() + step_idx).unwrap_or(0u32)
+        }
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(cur_term);
         if tag == RawTermTag.optional {
@@ -3724,7 +3733,8 @@ impl:calls FlowLowerer {
                         run_rid,
                         next_ptr,
                         inner,
-                        steps,
+                        path,
+                        field,
                         step_idx + 1usize,
                         witness,
                         deliveries,
@@ -3768,7 +3778,8 @@ impl:calls FlowLowerer {
                     run_rid,
                     next_ptr,
                     next_term,
-                    steps,
+                    path,
+                    field,
                     step_idx + 1usize,
                     witness,
                     deliveries,
@@ -3789,7 +3800,8 @@ impl:calls FlowLowerer {
                     rid,
                     cur_ptr,
                     next_term,
-                    steps,
+                    path,
+                    field,
                     step_idx + 1usize,
                     witness,
                     deliveries,
@@ -3832,7 +3844,8 @@ impl:calls FlowLowerer {
                         run_rid,
                         next_ptr,
                         next_term,
-                        steps,
+                        path,
+                        field,
                         step_idx + 1usize,
                         witness,
                         deliveries,
@@ -3866,7 +3879,8 @@ impl:calls FlowLowerer {
                 rid,
                 next_ptr,
                 next_term,
-                steps,
+                path,
+                field,
                 step_idx + 1usize,
                 witness,
                 deliveries,
@@ -3887,20 +3901,13 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        var steps = Vec<u32>.with_capacity(if not path.is_empty() { path.len_usize() } else { 1usize });
-        if not path.is_empty() {
-            for si in 0usize..path.len_usize() {
-                steps.push(self.unit.*.extra_slice().get(path.start_usize() + si).unwrap_or(0u32));
-            }
-        } else if field != u32.MAX {
-            steps.push(field);
-        }
         self
             .emit_projected_drop_rec(
                 rid,
                 base_ptr,
                 base_term,
-                steps.as_slice(),
+                path,
+                field,
                 0usize,
                 witness,
                 deliveries,

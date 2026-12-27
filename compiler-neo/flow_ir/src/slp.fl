@@ -561,9 +561,9 @@ fn try_build_slp_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     reg_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
-    vals: Slice<FlowValId>,
+    vals: *Vec<FlowValId, .A = A, .allocator = alloc>,
     elem_bytes: u32,
-    seed_store_pos: Slice<usize>,
+    seed_store_pos: *Vec<usize, .A = A, .allocator = alloc>,
     depth: u32,
     max_depth: u32,
     cur_min_pos: usize,
@@ -581,7 +581,7 @@ where
     let lane_bits = elem_bytes * 8u32;
 
     -- 1. 全路等值广播 `splat`
-    if match_all_splat(graph, vals) is (sv, cimm)? do {
+    if match_all_splat(graph, vals.as_slice()) is (sv, cimm)? do {
         let ty = if not sv.is_region_arg() {
             FlowNodeId.from_index(sv.slot_index()).and_then(|n| graph.result_ty_of(n))
         } else {
@@ -610,9 +610,9 @@ where
             graph,
             region,
             reg_nodes.as_slice(),
-            vals,
+            vals.as_slice(),
             elem_bytes,
-            seed_store_pos,
+            seed_store_pos.as_slice(),
             ld_nids.ref,
         )! is (meta, ld_min_pos, ld_ty)? do
     {
@@ -709,7 +709,7 @@ where
                 graph,
                 region,
                 reg_nodes,
-                not_srcs.as_slice(),
+                not_srcs.ref,
                 elem_bytes,
                 seed_store_pos,
                 depth + 1u32,
@@ -818,7 +818,7 @@ where
                     graph,
                     region,
                     reg_nodes,
-                    fneg_srcs.as_slice(),
+                    fneg_srcs.ref,
                     elem_bytes,
                     seed_store_pos,
                     depth + 1u32,
@@ -951,7 +951,7 @@ where
             graph,
             region,
             reg_nodes,
-            lhs_vec.as_slice(),
+            lhs_vec.ref,
             elem_bytes,
             seed_store_pos,
             depth + 1u32,
@@ -985,7 +985,7 @@ where
                 graph,
                 region,
                 reg_nodes,
-                rhs_vec.as_slice(),
+                rhs_vec.ref,
                 elem_bytes,
                 seed_store_pos,
                 depth + 1u32,
@@ -1040,7 +1040,7 @@ where
                     graph,
                     region,
                     reg_nodes,
-                    lhs_vec.as_slice(),
+                    lhs_vec.ref,
                     elem_bytes,
                     seed_store_pos,
                     depth + 1u32,
@@ -1057,7 +1057,7 @@ where
                         graph,
                         region,
                         reg_nodes,
-                        rhs_vec.as_slice(),
+                        rhs_vec.ref,
                         elem_bytes,
                         seed_store_pos,
                         depth + 1u32,
@@ -1390,9 +1390,9 @@ where
                     graph,
                     region,
                     reg_nodes.ref,
-                    seed_vals.as_slice(),
+                    seed_vals.ref,
                     eb,
-                    seed_store_pos.as_slice(),
+                    seed_store_pos.ref,
                     0u32,
                     cfg.max_tree_depth,
                     min_pos,

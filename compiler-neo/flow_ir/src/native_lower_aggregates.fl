@@ -1072,8 +1072,8 @@ impl:aggregates FlowLowerer {
                     rid,
                     member_sz,
                     member,
-                    fvals.as_slice(),
-                    ftys.as_slice(),
+                    fvals.ref,
+                    ftys.ref,
                     null,
                     false,
                     span,
@@ -2642,8 +2642,8 @@ impl:aggregates FlowLowerer {
         *self,
         rid: FlowRegionId,
         ty: TypeId,
-        fields: Slice<FlowValId>,
-        types: Slice<TypeId>,
+        fields: *Vec<FlowValId>,
+        types: *Vec<TypeId>,
         span: ItemRelSpan,
         inst: ?IirInstId,
     ) -> !LoweringErr FlowValId {
@@ -2739,7 +2739,7 @@ impl:aggregates FlowLowerer {
         self.lower_inst_list_with_tys(rid, items, vin.ref, vtys.ref)!;
 
         if op == .record_make and self.packed_record(ty.term()) {
-            return self.packed_make(rid, ty, vin.as_slice(), vtys.as_slice(), span, inst);
+            return self.packed_make(rid, ty, vin.ref, vtys.ref, span, inst);
         }
 
         -- Transparent single-field `.vector` wrapper (`Simd<T, N>`): zero-copy YMM passthrough.
@@ -2758,8 +2758,8 @@ impl:aggregates FlowLowerer {
                     rid,
                     agg_sz,
                     ty.term(),
-                    vin.as_slice(),
-                    vtys.as_slice(),
+                    vin.ref,
+                    vtys.ref,
                     null,
                     is_array,
                     span,
@@ -2866,8 +2866,8 @@ impl:aggregates FlowLowerer {
                     rid,
                     agg_sz,
                     ty.term(),
-                    vin.as_slice(),
-                    vtys.as_slice(),
+                    vin.ref,
+                    vtys.ref,
                     variant_idx,
                     false,
                     span,
