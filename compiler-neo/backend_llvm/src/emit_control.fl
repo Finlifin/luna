@@ -129,10 +129,7 @@ impl:control Writer {
                             }
                         }
                     }
-                    let v = self.visit(target)!;
-                    if slot.ty != .unit_type {
-                        self.ir.store_slot(slot, v);
-                    }
+                    self.emit_join_input(target, slot)!;
                     self.jump(end);
                 },
                 .guard {

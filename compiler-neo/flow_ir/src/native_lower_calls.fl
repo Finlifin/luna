@@ -3403,6 +3403,10 @@ impl:calls FlowLowerer {
                     path.push(p.index);
                     current = p.base;
                 },
+                .block(b) if b.has_result and b.statements.len() > 0usize => {
+                    let tail? = u.input(b.statements, b.statements.len() - 1usize) else { return; }
+                    current = tail;
+                },
                 .cleanup_scope(c) => current = c.value,
                 .optional_present(x) => current = x,
                 .error_wrap(ew) if ew.kind != .error_check => current = ew.source,

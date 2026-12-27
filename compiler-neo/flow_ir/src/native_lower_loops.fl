@@ -1091,7 +1091,7 @@ impl:loops FlowLowerer {
                         }
                     }
                 }
-                let val = self.lower_inst(rid, arm_body)!;
+                let val = self.lower_join_input(rid, arm_body, span, origin)!;
                 if merge_slot is slot? do {
                     let vty = self.unit.*.ty_of(arm_body).unwrap_or(self.ty_u64.*);
                     if not is_void_or_unit_term(vty.term()) {
@@ -1690,6 +1690,20 @@ impl:loops FlowLowerer {
         }
     }
 
+    -- The region that produced the value owns the transfer. At the join
+    -- only a FlowValId remains and the move source cannot be reconstructed.
+    fn lower_join_input(
+        *self,
+        rid: FlowRegionId,
+        source: IirInstId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !LoweringErr FlowValId {
+        let value = self.lower_inst(rid, source)!;
+        self.clear_move_flag(rid, source, span, origin);
+        value
+    }
+
     fn lower_if_expr(
         *self,
         rid: FlowRegionId,
@@ -1706,10 +1720,10 @@ impl:loops FlowLowerer {
         -- Direct SSA `gamma_branch` merge when both arms produce a value (ZERO merge_slot).
         if produces_val {
             if br.no is no_id? do {
-                let yes_v = self.lower_inst(then_rid, br.yes)!;
+                let yes_v = self.lower_join_input(then_rid, br.yes, span, inst)!;
                 let res_yes = [yes_v];
                 self.set_region_results(then_rid, res_yes.as_slice())!;
-                let no_v = self.lower_inst(else_rid, no_id)!;
+                let no_v = self.lower_join_input(else_rid, no_id, span, inst)!;
                 let res_no = [no_v];
                 self.set_region_results(else_rid, res_no.as_slice())!;
                 let gamma_nid =

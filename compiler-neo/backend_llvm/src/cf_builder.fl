@@ -5,7 +5,7 @@
 -}
 use backend.LlvmBackendErr;
 use emit_fn.{LoopTarget, Writer}
-use ir_helpers.{Operand, kind_of}
+use ir_helpers.{Operand, SlotRef, kind_of}
 use luna_iir.{Binary, Branch, IirInstId, Loop}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -184,6 +184,17 @@ impl:branches Writer {
         self.ir.load_slot(slot)
     }
 
+    -- Transfer ownership on the selected edge while its source is still known.
+    -- The merge slot itself no longer identifies which local or field was moved.
+    fn emit_join_input(*self, source: IirInstId, slot: SlotRef) -> !LlvmBackendErr void {
+        let value = self.visit(source)!;
+        return while self.ir.terminated.*;
+        self.consume_local(source);
+        if slot.ty != .unit_type {
+            self.ir.store_slot(slot, value);
+        }
+    }
+
     fn emit_if_else(*self, id: IirInstId, b: Branch) -> !LlvmBackendErr Operand {
         let cond = self.visit(b.condition)!;
         return null while self.ir.terminated.*;
@@ -194,17 +205,11 @@ impl:branches Writer {
         let end = self.fresh();
         self.branch(cond, yes, no);
         self.mark(yes);
-        let a = self.visit(b.yes)!;
-        if slot.ty != .unit_type {
-            self.ir.store_slot(slot, a);
-        }
+        self.emit_join_input(b.yes, slot)!;
         self.jump(end);
         self.mark(no);
         if b.no is alt? do {
-            let v = self.visit(alt)!;
-            if slot.ty != .unit_type {
-                self.ir.store_slot(slot, v);
-            }
+            self.emit_join_input(alt, slot)!;
         }
         self.jump(end);
         self.join(end);

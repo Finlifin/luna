@@ -99,6 +99,12 @@ test implicit_cleanup_uses_the_specialized_impl_quote_slot {
     assert_instance_exit(source.as_str(), "inherited");
 }
 
+test branch_joins_move_only_the_selected_value_before_cleanup {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/selected_result.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "selected");
+}
+
 test cleanup_uses_impl_order_and_coalesces_aliases {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/drop_order.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
