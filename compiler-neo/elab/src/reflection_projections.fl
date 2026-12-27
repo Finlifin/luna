@@ -347,10 +347,7 @@ fn probe_forwarder(
     state: *Expressions<fc, Phase>,
     file: UnitInput,
     decl: DeclId,
-    out: TypeRef,
 ) -> ?luna_body_ir.BodyIr where quote fc: *Fcu, Phase: Type {
-    return null while out.core != TermId.ty_usize
-        and not (fc.pool.tag_of(out.core) matches .pointer or .optional or .refinement);
     return null while state.input.probing_projection.* or decl == state.source_owner();
     var probe = file.for_decl(decl)?;
     let item = probe.owner(decl)?;
@@ -378,6 +375,53 @@ fn probe_forwarder(
     checked.ok()
 }
 
+-- Read a single direct call without accepting hidden delivery, spread
+-- arguments or a dynamic target. Preserve the formal index of each use.
+fn direct_call(
+    body: *luna_body_ir.BodyIr,
+    inner: ExprId,
+    callee_args: *Vec<Tuple<usize, ExprId>>,
+) -> ?DeclId {
+    let view = BodyExprView<.body = body> { id: inner }
+    var target_decl: ?DeclId = null;
+    let extra = body.extra_slice();
+    view match {
+        .call(.simple { callee, arguments }) => {
+            let cv = BodyExprView<.body = body> { id: callee }
+            target_decl = cv match {
+                .constant(.function(d)) => d,
+                .call(.function { decl: d, ... }) => d,
+                _ => null,
+            }
+            for i in 0usize..arguments.len_usize() {
+                let expr? = ExprId.new(extra[arguments.start_usize() + i].*) else { return null; }
+                callee_args.push((i, expr));
+            }
+        },
+        .call(.general { callee, arguments, environments, bindings }) => {
+            return null while not environments.is_empty() or not bindings.is_empty();
+            let cv = BodyExprView<.body = body> { id: callee }
+            target_decl = cv match {
+                .constant(.function(d)) => d,
+                .call(.function { decl: d, ... }) => d,
+                _ => null,
+            }
+            return null while arguments.len_usize() % 2usize != 0usize;
+            let count = arguments.len_usize() / 2usize;
+            for i in 0usize..count {
+                let flags = extra[arguments.start_usize() + 2usize * i].*;
+                let expr? = ExprId.new(extra[arguments.start_usize() + 2usize * i + 1usize].*) else {
+                    return null;
+                }
+                return null while flags % 256u32 != 0u32;
+                callee_args.push(((flags / 256u32).as(usize), expr));
+            }
+        },
+        _ => return null,
+    }
+    target_decl
+}
+
 -- Specialize a single-call wrapper over a reflection projection binding
 -- (such as `FieldOf.ptr` or `VariantFieldOf.ptr`), whether local or mounted.
 fn forwarding_projection(
@@ -396,7 +440,11 @@ fn forwarding_projection(
     let owned = if sigs.load_owned_body(fc, decl) is ready? do {
         ready
     } else {
-        probe_forwarder(state, file, decl, out)?
+        let tag = fc.pool.tag_of(out.core);
+        return null while out.core != TermId.ty_usize
+            and not (tag matches .pointer or .optional or .refinement)
+            and not (owned_caller_args.len() == 2usize and (tag matches .nominal or .nominal_nullary));
+        probe_forwarder(state, file, decl)?
     }
     let root? = expr_stage.query_root(owned.ref) else { return null; }
     let outer = BodyExprView<.body = owned.ref> { id: root }
@@ -407,52 +455,27 @@ fn forwarding_projection(
         .control_flow(.scope { op: .inline_control, child }) if child.index() < root.index() => child,
         _ => root,
     }
-    let view = BodyExprView<.body = owned.ref> { id: inner }
-    var target_decl: ?DeclId = null;
     var callee_args = Vec<Tuple<usize, ExprId>>.new();
-    let extra = owned.ref.extra_slice();
-    view match {
-        .call(.simple { callee, arguments }) => {
-            let cv = BodyExprView<.body = owned.ref> { id: callee }
-            target_decl = cv match {
-                .constant(.function(d)) => d,
-                .call(.function { decl: d, ... }) => d,
-                _ => null,
-            }
-            for i in 0usize..arguments.len_usize() {
-                let expr? = ExprId.new(extra[arguments.start_usize() + i].*) else { return null; }
-                callee_args.push((i, expr));
-            }
-        },
-        .call(.general { callee, arguments, environments, bindings }) => {
-            return null while not environments.is_empty() or not bindings.is_empty();
-            let cv = BodyExprView<.body = owned.ref> { id: callee }
-            target_decl = cv match {
-                .constant(.function(d)) => d,
-                .call(.function { decl: d, ... }) => d,
-                _ => null,
-            }
-            let count = arguments.len_usize() / 2usize;
-            for i in 0usize..count {
-                let flags = extra[arguments.start_usize() + 2usize * i].*;
-                let expr? = ExprId.new(extra[arguments.start_usize() + 2usize * i + 1usize].*) else {
-                    return null;
-                }
-                callee_args.push(((flags / 256u32).as(usize), expr));
-            }
-        },
-        _ => return null,
-    }
-    let inner_decl? = target_decl else { return null; }
+    let inner_decl = direct_call(owned.ref, inner, callee_args.ref)?;
     let op? = resolve_binding(fc, file, inner_decl) else { return null; }
-    return null while not (op matches .record or .product or .variant or .variant_index);
-    return null while root != inner and op == .variant_index;
+    return null while not (op matches .record or .product or .variant or .variant_index or .construct_enum);
+    return null while root != inner and (op matches .variant_index or .construct_enum);
+    if op == .construct_enum {
+        -- Constructor wrappers may forward one field pack and a frozen
+        -- selector. No unused runtime expression may disappear.
+        let locals = owned.ref.locals_slice();
+        return null while owned_caller_args.len() != 2usize or locals.len() != 2usize
+            or not locals[0usize].is_comptime.* or not locals[1usize].is_param.*
+            or locals[1usize].is_comptime.*;
+    }
 
     for i in 0usize..callee_args.len() {
         let (param_idx, inner_expr) = callee_args.get(i).unwrap();
-        if op == .variant and param_idx == 0usize {
+        if (op matches .variant or .construct_enum) and param_idx == 0usize {
             continue;
         }
+        return null while op == .construct_enum and param_idx == 2usize
+            and not is_param_read(owned.ref, inner_expr, 1usize, false);
         let forwarded = forward_arg(fc, dest, span, owned.ref, inner_expr, owned_caller_args.as_slice())?;
         mapped.push(Argument { index: param_idx, source: state.site.*, value: forwarded });
     }
@@ -476,9 +499,12 @@ fn replay_projection(
     owned_ids.extend_from_slice(ids);
     let result? = state.value_operand(out) else { return null; }
     let tagged = fc.pool.tag_of(result.core) == RawTermTag.optional;
-    return null while not tagged and fc.pool.tag_of(result.core) != RawTermTag.pointer;
-    let inner? = state.operand_type(result) else { return null; }
-    return null while state.pointee(inner).is_none();
+    let nominal = state.nominal(result.core).is_some();
+    if not nominal {
+        return null while not tagged and fc.pool.tag_of(result.core) != RawTermTag.pointer;
+        let inner? = state.operand_type(result) else { return null; }
+        return null while state.pointee(inner).is_none();
+    }
     let body = dest.body;
     let call = BodyExprView<.body = body> { id: target }
     let decl = call match {
@@ -503,7 +529,16 @@ fn replay_projection(
         dest.rollback(mark);
         return null;
     }
-    if op == .variant_index or tagged != (op == .variant) {
+    if nominal and op == .construct_enum {
+        let fields = argument(mapped.as_slice(), 2usize)!;
+        let selector = argument(mapped.as_slice(), 1usize)!;
+        let index? = constant(fc, dest.body, selector, RawTermTag.val_int) else {
+            dest.rollback(mark);
+            return null;
+        }
+        return reflection_construction.construct(state, dest, span, fields, index.as(usize), out)!;
+    }
+    if nominal or op == .construct_enum or op == .variant_index or tagged != (op == .variant) {
         dest.rollback(mark);
         return null;
     }
@@ -689,6 +724,37 @@ fn deferred(body: *luna_body_ir.BodyIr, id: ExprId) -> bool {
     false
 }
 
+-- A gradual splice can feed a product through an ordinary method.
+-- Only a checked forwarding body with unchanged parameter reads can be
+-- replaced. An arbitrary expression wrapped in a tuple must still run.
+fn product_method(
+    fc: *Fcu,
+    file: UnitInput,
+    body: *luna_body_ir.BodyIr,
+) -> ?RawOp {
+    let root = expr_stage.query_root(body)?;
+    let view = BodyExprView<.body = body> { id: root }
+    let (lhs, rhs) = if view is .reflection(.binary { op: .list_concat, left, right }) do {
+        (left, right)
+    } else {
+        var args = Vec<Tuple<usize, ExprId>>.new();
+        let callee = direct_call(body, root, args.ref)?;
+        return null while args.len() != 2usize or resolve_binding(fc, file, callee) != Projection.concat_product;
+        let (a, left) = args.get(0usize)?;
+        let (b, right) = args.get(1usize)?;
+        return null while a != 0usize or b != 1usize;
+        (left, right)
+    }
+    return null while not is_param_read(body, lhs, 0usize, false);
+    return RawOp.list_concat while is_param_read(body, rhs, 1usize, false);
+    let second = BodyExprView<.body = body> { id: rhs }
+    let .aggregate(.sequence { op: .tuple, items }) = second else { return null; }
+    return null while items.len() != 1u32;
+    let elem = ExprId.new(body.extra_slice().get(items.start_usize())?)?;
+    return null while not is_param_read(body, elem, 1usize, false);
+    RawOp.tuple_append
+}
+
 fn defer_tuple_method(
     state: *Expressions<fc, Phase>,
     n: HirNode,
@@ -702,107 +768,15 @@ fn defer_tuple_method(
     let lhs_ty = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
     return null while lhs_ty.core != TermId.ty_any
         or (not deferred(body, left) and not state.checking_inline.*);
-    if sigs.load_owned_body(fc, decl) is owned? do {
-        let root? = expr_stage.query_root(owned.ref) else { return null; }
-        let view = BodyExprView<.body = owned.ref> { id: root }
-        if view is .reflection(.binary { op: .list_concat, left: a, right: b }) do {
-            let av = BodyExprView<.body = owned.ref> { id: a }
-            let bv = BodyExprView<.body = owned.ref> { id: b }
-            if av is .local_read(la) do {
-                if la.index() == 0usize {
-                    if bv is .local_read(lb) do {
-                        if lb.index() == 1usize {
-                            return state
-                                .emit(
-                                    n,
-                                    RawOp.list_concat,
-                                    pack2(left.raw_u32(), right.raw_u32()),
-                                    ty(TermId.ty_any),
-                                );
-                        }
-                    }
-                    if bv is .aggregate(.sequence { op: .tuple, items }) do {
-                        if items.len() == 1u32 {
-                            if ExprId.new(owned.ref.extra_slice()[items.start_usize()].*) is elem_id? do {
-                                let ev = BodyExprView<.body = owned.ref> { id: elem_id }
-                                if ev is .local_read(le) do {
-                                    if le.index() == 1usize {
-                                        return state
-                                            .emit(
-                                                n,
-                                                RawOp.tuple_append,
-                                                pack2(left.raw_u32(), right.raw_u32()),
-                                                ty(TermId.ty_any),
-                                            );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let file = state.input.*;
+    let owned = if sigs.load_owned_body(fc, decl) is ready? do {
+        ready
+    } else {
+        let candidate? = probe_forwarder(state, file, decl) else { return null; }
+        candidate
     }
-    if state.input.*.for_decl(decl) is file? do {
-        if file.owner(decl) is item? do {
-            if item.item_tag == .fn_def and not item.modifiers.is_comptime {
-                if item.body is root? do {
-                    let h = file.hir;
-                    var call = root;
-                    if h.element(call) is .expr(e)? do {
-                        if h.expr_tag(e) == .block_expr {
-                            if h.node(call) is blk? do {
-                                if blk.children.len() == 1u32 {
-                                    call = h.child(call, 0usize).unwrap();
-                                }
-                            }
-                        }
-                    }
-                    if h.element(call) is .expr(ce)? do {
-                        if h.expr_tag(ce) == .call {
-                            if h.node(call) is cnode? do {
-                                if cnode.children.len() == 3u32 {
-                                    let callee = h.child(call, 0usize).unwrap();
-                                    var target = callee;
-                                    if h.element(callee) is .expr(te)? do {
-                                        if h.expr_tag(te) == .nf_call {
-                                            target = h.child(callee, 0usize).unwrap();
-                                        }
-                                    }
-                                    if file.resolved(target) is fn_id? do {
-                                        if ingest.compiler_symbol(file, fn_id) is sym? do {
-                                            if fc.strings.get(sym) == "tuple_concat" {
-                                                let second = h.child(call, 2usize).unwrap();
-                                                if h.element(second) is .expr(se)? do {
-                                                    if h.expr_tag(se) == .tuple_expr {
-                                                        return state
-                                                            .emit(
-                                                                n,
-                                                                RawOp.tuple_append,
-                                                                pack2(left.raw_u32(), right.raw_u32()),
-                                                                ty(TermId.ty_any),
-                                                            );
-                                                    }
-                                                }
-                                                return state
-                                                    .emit(
-                                                        n,
-                                                        RawOp.list_concat,
-                                                        pack2(left.raw_u32(), right.raw_u32()),
-                                                        ty(TermId.ty_any),
-                                                    );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    null
+    let op? = product_method(fc, state.input.*, owned.ref) else { return null; }
+    state.emit(n, op, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any))
 }
 
 fn defer_inputs(
@@ -858,6 +832,10 @@ fn specialize(
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
     let op? = forwarding_projection(state, dest, n.span, file, decl, args, out, mapped.ref) else {
+        dest.rollback(mark);
+        return null;
+    }
+    if op == .construct_enum and state.quote_scope.*.is_some() {
         dest.rollback(mark);
         return null;
     }
@@ -1079,6 +1057,26 @@ test reflection_pointer_call_resolves_fields_in_the_caller {
         .assert(
             expr_tests
                 .program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test forwarded_variant_constructor_checks_pack_against_the_selected_payload {
+    let defs =
+        "enum Message { flag(bool), number(i32), } "
+        "fn build(comptime E:Type, comptime v:usize, fields:F) -> &fields E where F { "
+        ".construct_enum'builtin(E, v, fields) } "
+        "fn relay(comptime v:usize, pack:Product<i32>) -> &pack Message { "
+        "build(Message, v, pack) } ";
+    let ok = "fn run() -> Message { relay(1usize, (42i32,)) }";
+    let bad = "fn run() -> Message { relay(0usize, (42i32,)) }";
+    let body = expr_iteration.loop_source(std.fmt.format("{}{}", defs, ok).as_str()).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.variant_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
+    std
+        .panic
+        .assert(
+            expr_iteration.loop_source(std.fmt.format("{}{}", defs, bad).as_str())
                 matches error ElabErr.TypeMismatch,
         );
 }

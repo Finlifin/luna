@@ -157,8 +157,12 @@ fn construct(
     if variant is tag? do {
         words.push(.word(tag.as(u32)));
     }
-    let types = schema(state, out, variant)!;
-    let decl = state.nominal(out.core);
+    -- The payload schema belongs to the value type, while the enclosing
+    -- block must preserve every declared reachability path of a replayed
+    -- constructor. The captured witness checks that full type on insertion.
+    let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    let types = schema(state, target, variant)!;
+    let decl = state.nominal(target.core);
     if decl.is_some() {
         words.push(.word(types.len().as(u32)));
     }
@@ -169,7 +173,7 @@ fn construct(
         else => RawOp.anon_record,
     }
     let head = if decl is d? do { BodyOperand.decl(d) } else { BodyOperand.word(types.len().as(u32)) }
-    let value = dest.packet_expr(op, head, words.as_slice(), out, .span = span)! {
+    let value = dest.packet_expr(op, head, words.as_slice(), target, .span = span)! {
         _ => return error ElabErr.InvalidExpression,
     }
     dest.block([step].as_slice(), value, out, .span = span)! {

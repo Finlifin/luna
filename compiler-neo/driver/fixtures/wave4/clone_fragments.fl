@@ -1,0 +1,25 @@
+use std.prelude.*;
+
+enum Value {
+    marker,
+    amount(i32),
+}
+
+derive Clone, Copy for Value;
+
+enum Message {
+    end,
+    pair(Value, bool),
+}
+
+derive Clone, Copy for Message;
+
+pub fn main() -> i32 {
+    let a = Message.end;
+    return 1i32 while not (a.clone() matches .end);
+    let b = Message.pair(Value.amount(42i32), true);
+    b.clone() match {
+        .pair(.amount(n), true) => n,
+        _ => 2i32,
+    }
+}
