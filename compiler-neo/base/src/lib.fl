@@ -16,7 +16,7 @@ pub use diag.{
     stage_for_code,
 }
 pub use effects.{AmbientBuild, BuildMode, TargetSpec, emit_diag, spend_fuel}
-pub use errors.{BaseErr, BudgetErr, deliver_domain_alloc}
+pub use errors.{BaseErr, BudgetErr, deliver_domain_alloc, deliver_linear_domain_alloc}
 pub use hash.{
     Blake3Hasher,
     Digest128,

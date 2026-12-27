@@ -207,13 +207,7 @@ where
     where
         outcomes realloc_effect(self, self.slots_view(), alloc),
     {
-        inline if std.mem.is_default_allocator(alloc) {
-            self.try_begin_flight(atom_id)! {
-                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-            }
-        } else {
-            self.try_begin_flight(atom_id)
-        }
+        luna_base.deliver_linear_domain_alloc<alloc>(ReflectErr, self.try_begin_flight(atom_id))
     }
 
     -- Publish a verified `CguMetricCert` and lock its monotonic `certified_max_frame` upper bound.

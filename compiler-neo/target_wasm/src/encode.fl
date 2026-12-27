@@ -14,7 +14,7 @@ use leb128.{
     try_encode_uleb32,
 }
 use luna_base.deliver_domain_alloc;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use types.{
     BlockType,
@@ -131,24 +131,6 @@ impl ElseGuard {
 
     pub fn abort(self) {
         let ElseGuard { opened_depth: _ } = self;
-    }
-}
-
-{- Deliver allocator errors for `Linear` guard results without passing them through affine generics. -}
-fn deliver_linear_wasm_alloc(result: ![AllocErr, WasmErr] T) -> !DecideAllocErr(allocator) !WasmErr T
-where
-    quote allocator: lift Type.vars.Any,
-    T: Type,
-    requires T :- Linear,
-    outcomes system(),
-{
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        result! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        }
-    } else {
-        result
     }
 }
 
@@ -274,7 +256,7 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_linear_wasm_alloc<alloc>(self.try_block(bt))
+        luna_base.deliver_linear_domain_alloc<alloc>(WasmErr, self.try_block(bt))
     }
 
     pub fn try_end_block(*self, guard: BlockGuard) -> ![AllocErr, WasmErr] void
@@ -311,7 +293,7 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_linear_wasm_alloc<alloc>(self.try_loop(bt))
+        luna_base.deliver_linear_domain_alloc<alloc>(WasmErr, self.try_loop(bt))
     }
 
     pub fn try_end_loop(*self, guard: LoopGuard) -> ![AllocErr, WasmErr] void
@@ -348,7 +330,7 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_linear_wasm_alloc<alloc>(self.try_if(bt))
+        luna_base.deliver_linear_domain_alloc<alloc>(WasmErr, self.try_if(bt))
     }
 
     pub fn try_else(*self, guard: IfGuard) -> ![AllocErr, WasmErr] ElseGuard
@@ -366,7 +348,7 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_linear_wasm_alloc<alloc>(self.try_else(guard))
+        luna_base.deliver_linear_domain_alloc<alloc>(WasmErr, self.try_else(guard))
     }
 
     pub fn try_end_if(*self, guard: IfGuard) -> ![AllocErr, WasmErr] void

@@ -47,3 +47,28 @@ where
         result
     }
 }
+
+-- Guard values must be consumed exactly once. Pass only the allocator
+-- failure to the affine delivery function, never the guard itself.
+pub fn deliver_linear_domain_alloc(comptime D: Type, result: ![AllocErr, D] T) -> !DecideAllocErr(allocator) !D T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+    requires T :- Linear,
+    outcomes system(),
+{
+    inline if std.mem.is_default_allocator(allocator) {
+        result! {
+            AllocErr.OutOfMemory => {
+                let failure: !AllocErr NoReturn = error AllocErr.OutOfMemory;
+                std.mem.deliver_alloc<allocator>(failure)
+            },
+            AllocErr.InvalidLayout => {
+                let failure: !AllocErr NoReturn = error AllocErr.InvalidLayout;
+                std.mem.deliver_alloc<allocator>(failure)
+            },
+        }
+    } else {
+        result
+    }
+}
