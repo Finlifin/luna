@@ -590,7 +590,12 @@ impl Revision {
         self.references.* = references;
     }
 
-    fn can_refresh(*self, fc: *Fcu, files: *Vec<FileHir>) -> bool {
+    fn can_refresh(
+        *self,
+        fc: *Fcu,
+        files: *Vec<FileHir>,
+        renames: *Vec<Tuple<DeclId, luna_base.SymId>>,
+    ) -> bool {
         let count = self.source_count.*;
         return reject("bindings", count) while self.bindings_changed.*;
         return reject("file-count", count) while self.changed.len() != count or files.len() < count;
@@ -630,6 +635,9 @@ impl Revision {
                 let relink = file.pkg.*.index() >= self.binding_prefix.*;
                 let renamed = old.name != new.name;
                 return reject("owner-name", i) while renamed and (not relink or new.lexical_parent.is_some());
+                if renamed {
+                    renames.push((id, new.name));
+                }
                 let different = renamed or old.header_hash != new.header_hash or old.body_hash != new.body_hash;
                 continue while not different;
                 -- A strategy or application changed its expansion. Rebuild
@@ -689,7 +697,9 @@ impl Revision {
     fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>, count: usize) {
         self.source_count.* = count;
         return while self.changed.is_empty();
-        self.incremental.* = self.can_refresh(fc, files);
+        var renames = Vec<Tuple<DeclId, luna_base.SymId>>.new();
+        self.incremental.* = self.can_refresh(fc, files, renames.ref)
+            and unsafe { fc.relink_names(renames.as_slice()) };
         if self.incremental.* {
             -- Jobs consume an input-indexed mask. Each generated HIR
             -- inherits the dirty bit of the file containing its application.

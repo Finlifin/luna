@@ -565,6 +565,7 @@ fn rename_across_buffers(parametric: bool) {
             "pub mod api; pub mod client; {}pub use api.{}; pub fn main() -> u32 {{ client.read() }}",
             if parametric { "pub mod adapter; " } else { "" }, name,
         );
+        var cold = session();
         if parametric {
             let method = std.fmt.format(
                 "use api.{}; pub struct Adapter where T {{}} "
@@ -572,6 +573,7 @@ fn rename_across_buffers(parametric: bool) {
                 name, name,
             );
             engine.set_overlay(adapter.as_str(), method.as_str()).unwrap();
+            cold.set_overlay(adapter.as_str(), method.as_str()).unwrap();
         }
         let caller = std.fmt.format(
             "use api.{}; pub fn read() -> u32 {{ {}(21u32) }}", name, name,
@@ -579,6 +581,9 @@ fn rename_across_buffers(parametric: bool) {
         engine.set_overlay(main.as_str(), exports.as_str()).unwrap();
         engine.set_overlay(api.as_str(), definition.as_str()).unwrap();
         engine.set_overlay(client.as_str(), caller.as_str()).unwrap();
+        cold.set_overlay(main.as_str(), exports.as_str()).unwrap();
+        cold.set_overlay(api.as_str(), definition.as_str()).unwrap();
+        cold.set_overlay(client.as_str(), caller.as_str()).unwrap();
         let prior = engine.check_stats();
         let checked = engine.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(checked.exit_code, 0i32);
@@ -596,9 +601,29 @@ fn rename_across_buffers(parametric: bool) {
         let jump = engine.execute_semantic(.query_cmd(.def_q), call).unwrap();
         std.panic.assert(jump.payload.contains("api.fl") and jump.payload.contains(name));
         let world = engine.ref.state.epochs[0usize].world;
+        let direct = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(direct.exit_code, checked.exit_code);
+        let expected = cold.ref.state.epochs[0usize].world;
+        std.panic.assert_eq(world.decls.len(), expected.decls.len());
         var exposed = false;
         for j in 0usize..world.decls.len() {
             let id = luna_base.DeclId.from_index(j).unwrap();
+            std.panic.assert_eq(world.pool.canonical_decl_key(id), expected.pool.canonical_decl_key(id));
+            let warm = world.decls.signature(id);
+            let fresh = expected.decls.signature(id);
+            std.panic.assert_eq(warm.is_some(), fresh.is_some());
+            if warm is ty? do {
+                std.panic.assert_eq(
+                    world.declaration_digest(id, ty.term()).unwrap(),
+                    expected.declaration_digest(id, fresh.unwrap().term()).unwrap(),
+                );
+            }
+            let summary = world.decls.summary(id);
+            let other = expected.decls.summary(id);
+            std.panic.assert_eq(summary.is_some(), other.is_some());
+            if summary is sealed? do {
+                std.panic.assert_eq(sealed.summary_hash, other.unwrap().summary_hash);
+            }
             let source? = world.decls.source(id) else { continue; }
             continue while source.owner.item_tag != .fn_def or world.strings.get(source.owner.name) != name;
             std.panic.assert_eq(world.decls.metadata(id).unwrap().name, source.owner.name);

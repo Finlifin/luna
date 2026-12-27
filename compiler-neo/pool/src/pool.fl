@@ -85,6 +85,75 @@ where
     impl use substitute.substitutions;
 }
 
+impl SemanticPool {
+    -- Safety: a joined resident epoch owns all slabs and interning shards.
+    -- No outstanding reader, borrowed payload, or worker may span the switch.
+    -- Mounted images can import local terms and must use a fresh world.
+    pub unsafe fn relink_declarations(*self, keys: canonical.DeclKeys) -> bool {
+        return false while self.mounted.len() != 0usize;
+
+        -- IDs assigned by per-worker cursors are not a topological order.
+        -- Visit operands first, regardless of chunk boundaries or row depth.
+        var terms = Vec<TermId>.new();
+        self.collect_local_terms(terms.ref);
+        var stack = Vec<Tuple<TermId, bool>>.new();
+        var done = std.collections.HashSet<TermId>.new();
+        var words = Vec<u32>.new();
+        self.decl_keys.* = keys;
+        for i in 0usize..self.shards.len() {
+            self.shards[i].heads.clear();
+        }
+        for i in 0usize..terms.len() {
+            stack.push((terms[i].*, false));
+            while stack.pop() is task? do {
+                let (id, expanded) = task;
+                continue while id.is_preinterned() or done.contains(id);
+                let row = self.local.entry_at(id).unwrap();
+                if not expanded {
+                    stack.push((id, true));
+                    if row.len == 0u32 and data_is_term(row.tag) {
+                        stack.push((TermId.from_raw(row.data).unwrap(), false));
+                    }
+                    var cursor = self.payload(id);
+                    while self.next_word(cursor.ref) is operand? do {
+                        let (kind, raw) = operand;
+                        if kind == .term {
+                            stack.push((TermId.from_raw(raw).unwrap(), false));
+                        }
+                    }
+                    continue;
+                }
+                let _ = done.insert(id);
+                words.clear();
+                for j in 0usize..row.len.as(usize) {
+                    words.push(self.local.extra_word(id, j).unwrap());
+                }
+                let (chunk, offset) = self.local.chunk_and_offset(id).unwrap();
+                if (row.tag matches .error_row or .effect_row) and row.len >= 3u32
+                    and words[0usize].* == row.len - 1u32
+                {
+                    -- The comparator reads child digests, which now refer to
+                    -- the new epoch. A rename changes order, never cardinality.
+                    let end = self.order_members(words.as_slice(), 1usize);
+                    std.panic.assert_eq(end, words.len());
+                    let start = row.data.as(usize);
+                    let page = chunk.extra.read(start.wrapping_shr(storage.WORD_SHIFT));
+                    let base = builtin.math.bit_and(start, storage.WORD_MASK);
+                    for j in 1usize..words.len() {
+                        page[base + j].* = words[j].*;
+                    }
+                }
+                let digest = self.digest_key(row.tag, row.data, words.as_slice(), null);
+                let hash = canonical.low(digest);
+                let shard = self.shards[builtin.math.bit_and(hash, SHARD_MASK).as(usize)];
+                chunk.row(offset).hash.* = digest;
+                chunk.row(offset).chain.* = shard.heads.insert(hash, id);
+            }
+        }
+        true
+    }
+}
+
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub spec fn bindings_view(*self) -> MemoryView =
         union_view(self.environments.buffer(), self.keys.buffer());

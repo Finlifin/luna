@@ -478,7 +478,9 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         let raw = id.raw_u32();
         let tag = next.owner.item_tag;
         let renamed = old.owner.name != next.owner.name;
-        return false while renamed and (next.owner.lexical_parent.is_some() or not (tag matches .fn_def or .use_stmt));
+        return false while renamed and (next.owner.lexical_parent.is_some()
+            or cols.meta[i].name.* != next.owner.name
+            or not (tag matches .fn_def or .use_stmt));
         let header = renamed or old.owner.header_hash != next.owner.header_hash;
         let body = old.owner.body_hash != next.owner.body_hash;
         let executable = tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def;
@@ -973,4 +975,83 @@ test editor_reuses_only_exclusive_verified_word_ranges {
     let last = VerificationRecord { decl: a, summary: sealed, words: initial.as_slice() }
     std.panic.assert(table.publish_verified(fc.ref.pool, [last].as_slice()));
     std.panic.assert_eq(fc.certificate(alias).unwrap().unwrap().words.get(0usize), 63u32);
+}
+
+test editor_rename_matches_a_clean_declaration_directory_and_mapped_certificate {
+    let host = luna_base.TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-rename-{}.flimg", std.process.id());
+    var warm = Fcu.new(host);
+    var clean = Fcu.new(host);
+    let modules = [warm.ref.strings.intern("lib").unwrap(), warm.ref.strings.intern("app").unwrap()];
+    warm.ref.decls.bind_module_paths(modules.as_slice());
+    let app = [clean.ref.strings.intern("app").unwrap()];
+    clean.ref.decls.bind_module_paths(app.as_slice());
+    let upstream = warm.ref.decls.add(.name = warm.ref.strings.intern("identity").unwrap());
+    let upstream_key = warm.ref.pool.canonical_decl_key(upstream);
+    let old = warm.ref.strings.intern("first").unwrap();
+    let new = warm.ref.strings.intern("second").unwrap();
+    let id = warm.ref.decls.add(.name = old, .module = 1u32, .exported = true);
+    let fresh = clean.ref.decls.add(.name = clean.ref.strings.intern("second").unwrap(), .exported = true);
+    var src = editor_source(id, .fn_def);
+    src.owner.name = old;
+    src.owner.module = luna_base.ModuleId.new(1u32).unwrap();
+    src.owner.visibility = .public;
+    std.panic.assert(warm.ref.decls.set_source(id, src));
+    let handle = warm.ref.pool.intern(.val_fn_nullary, id.raw_u32(), Slice<u32>.empty());
+    let before = warm.ref.pool.canonical_term_digest(handle);
+    src.owner.name = new;
+    std.panic.assert(not warm.ref.refresh_source(id, src, .reuse_body_slot = true));
+    let invalid = [(id, new), (id, old)];
+    std.panic.assert(not unsafe { warm.ref.relink_names(invalid.as_slice()) });
+    std.panic.assert_eq(warm.ref.pool.canonical_term_digest(handle), before);
+    let names = [(id, new)];
+    std.panic.assert(unsafe { warm.ref.relink_names(names.as_slice()) });
+    std.panic.assert(warm.ref.refresh_source(id, src, .reuse_body_slot = true));
+    std.panic.assert_eq(warm.ref.pool.canonical_decl_key(upstream), upstream_key);
+    let key = clean.ref.pool.canonical_decl_key(fresh);
+    std.panic.assert_eq(warm.ref.pool.canonical_decl_key(id), key);
+    let expected = clean.ref.pool.intern(.val_fn_nullary, fresh.raw_u32(), Slice<u32>.empty());
+    std.panic.assert(before != warm.ref.pool.canonical_term_digest(handle));
+    std.panic.assert_eq(warm.ref.pool.canonical_term_digest(handle), clean.ref.pool.canonical_term_digest(expected));
+    std.panic.assert_eq(warm.ref.pool.intern(.val_fn_nullary, id.raw_u32(), Slice<u32>.empty()), handle);
+
+    let callback = warm.ref.decls.add(.name = warm.ref.strings.intern("callback").unwrap(), .module = 1u32);
+    std.panic.assert(warm.ref.decls.set_const_value(
+        callback, luna_pool.FrozenConstant.from_term(warm.ref.pool, handle).unwrap(),
+    ));
+    let words = [4u32, 3u32, id.raw_u32(), 1u32, 4u32, 3u32, id.raw_u32(), 1u32, 0u32];
+    var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    cert.footprint = ExtraSlice.new(0u32, 9u32).unwrap();
+    let sealed = cert.seal(warm.ref.pool, words.as_slice()).unwrap();
+    let item = VerificationRecord { decl: id, summary: sealed, words: words.as_slice() }
+    std.panic.assert(warm.ref.decls.publish_verified(warm.ref.pool, [item].as_slice()));
+    let digest = warm.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    var reader = Fcu.new(host);
+    reader.mount_upstream_flimg(path.as_str(), digest).unwrap();
+    std.panic.assert_eq(reader.ref.pool.canonical_decl_key(id), key);
+    let mapped = reader.const_value(callback).unwrap().unwrap().term();
+    std.panic.assert_eq(reader.ref.pool.canonical_term_digest(mapped), clean.ref.pool.canonical_term_digest(expected));
+    std.panic.assert_eq(reader.certificate(id).unwrap().unwrap().summary.summary_hash, sealed.summary_hash);
+    std.panic.assert(not unsafe { reader.ref.relink_names(names.as_slice()) });
+
+    -- The cold world has no abandoned symbol, term or former spelling.
+    var cold = Fcu.new(host);
+    let paths = [cold.ref.strings.intern("lib").unwrap(), cold.ref.strings.intern("app").unwrap()];
+    cold.ref.decls.bind_module_paths(paths.as_slice());
+    let _ = cold.ref.decls.add(.name = cold.ref.strings.intern("identity").unwrap());
+    let name = cold.ref.strings.intern("second").unwrap();
+    let fresh_id = cold.ref.decls.add(.name = name, .module = 1u32, .exported = true);
+    src.owner.name = name;
+    std.panic.assert(cold.ref.decls.set_source(fresh_id, src));
+    let alias = cold.ref.decls.add(.name = cold.ref.strings.intern("callback").unwrap(), .module = 1u32);
+    let value = cold.ref.pool.intern(.val_fn_nullary, fresh_id.raw_u32(), Slice<u32>.empty());
+    std.panic.assert(cold.ref.decls.set_const_value(
+        alias, luna_pool.FrozenConstant.from_term(cold.ref.pool, value).unwrap(),
+    ));
+    let cold_seal = cert.seal(cold.ref.pool, words.as_slice()).unwrap();
+    let cold_item = VerificationRecord { decl: fresh_id, summary: cold_seal, words: words.as_slice() }
+    std.panic.assert(cold.ref.decls.publish_verified(cold.ref.pool, [cold_item].as_slice()));
+    let cold_digest = cold.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    std.panic.assert_eq(digest, cold_digest);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

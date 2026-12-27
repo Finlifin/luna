@@ -65,6 +65,55 @@ where
     impl use images.image_access;
 }
 
+impl Fcu {
+    -- Safety: the caller holds a joined editor epoch and must refresh all
+    -- renamed owners and their affected consumers before handing it off.
+    -- The old directory remains immutable, including on rejected input.
+    pub unsafe fn relink_names(*self, renames: Slice<Tuple<luna_base.DeclId, luna_base.SymId>>) -> bool {
+        return true while renames.is_empty();
+        return false while self.mounted_image_count() != 0usize;
+        let guard = self.decls.storage.write();
+        let cols = guard.as_ptr();
+        let (directory, reader) = luna_pool.DeclKeys.pair();
+        var writer = directory;
+        var counts = Vec<usize>.with_capacity(cols.module_keys.len());
+        for _ in 0usize..cols.module_keys.len() {
+            counts.push(0usize);
+        }
+        var cursor = 0usize;
+        for i in 0usize..cols.len() {
+            let meta = cols.meta[i].*;
+            var name = meta.name;
+            if cursor < renames.len() {
+                let (id, next) = renames[cursor].*;
+                if id.index() == i {
+                    name = next;
+                    cursor += 1usize;
+                }
+            }
+            let module = meta.module.as(usize);
+            let namespace = cols.module_keys.get(module).unwrap_or(luna_base.Digest128.ZERO);
+            let symbols? = cols.symbols else { return false; }
+            let member? = symbols.get(name) else { return false; }
+            let ordinal = counts.get(module);
+            writer.publish(i, namespace, member, .member_ordinal = ordinal)! {
+                _ => return false,
+            }
+            if ordinal is n? do {
+                counts[module].* = n + 1usize;
+            }
+        }
+        return false while cursor != renames.len();
+        return false while not unsafe { self.pool.relink_declarations(reader) };
+        cols.decl_keys.* = writer;
+        for i in 0usize..renames.len() {
+            let (id, name) = renames[i].*;
+            cols.meta[id.index()].name.* = name;
+        }
+        true
+    }
+}
+
 impl Fcu<.A = A, .allocator = alloc>
 where
     A: Type,

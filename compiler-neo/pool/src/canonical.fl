@@ -275,3 +275,46 @@ test semantic_rows_are_sets_in_both_directions {
         std.panic.assert_eq(pool.extra_word(first, 0usize), 2u32);
     }
 }
+
+test relink_preserves_sparse_term_ids_and_rebuilds_all_canonical_operands {
+    var strings = luna_base.StringPool.with_keys();
+    let (old_keys, old_reader) = DeclKeys.pair();
+    var old = old_keys;
+    let (new_keys, new_reader) = DeclKeys.pair();
+    var next = new_keys;
+    let (fresh_keys, fresh_reader) = DeclKeys.pair();
+    var fresh = fresh_keys;
+    let namespace = Digest128.hash_str("app");
+    for i in 0usize..2usize {
+        let a = Digest128.hash_str(if i == 0usize { "first" } else { "second" });
+        let b = Digest128.hash_str(if i == 0usize { "moved" } else { "second" });
+        old.publish(i, namespace, a).unwrap();
+        next.publish(i, namespace, b).unwrap();
+        fresh.publish(i, namespace, b).unwrap();
+    }
+    var pool = SemanticPool.with_keys(strings.symbol_keys().unwrap(), old_reader);
+    var clean = SemanticPool.with_keys(strings.symbol_keys().unwrap(), fresh_reader);
+    var caller = storage.PoolLocal.new();
+    var callee = storage.PoolLocal.new();
+    let empty = Slice<u32>.empty();
+    let x = pool.intern(.nominal_nullary, 1u32, empty, .local = caller.ref);
+    let y = pool.intern(.nominal_nullary, 0u32, empty, .local = callee.ref);
+    let args = [2u32, x.raw_u32(), y.raw_u32()];
+    let row = pool.intern(.effect_row, 0u32, args.as_slice(), .local = caller.ref);
+    let parent = pool.intern(.optional, row.raw_u32(), empty, .local = caller.ref);
+    std.panic.assert(parent.raw_u32() < y.raw_u32());
+    let prior = pool.canonical_term_digest(parent);
+    let stable = pool.canonical_term_digest(x);
+    let fresh_y = clean.intern(.nominal_nullary, 0u32, empty);
+    let fresh_x = clean.intern(.nominal_nullary, 1u32, empty);
+    let fresh_args = [2u32, fresh_y.raw_u32(), fresh_x.raw_u32()];
+    let fresh_row = clean.intern(.effect_row, 0u32, fresh_args.as_slice());
+    let fresh_parent = clean.intern(.optional, fresh_row.raw_u32(), empty);
+    std.panic.assert(unsafe { pool.ref.relink_declarations(new_reader) });
+    std.panic.assert(prior != pool.canonical_term_digest(parent));
+    std.panic.assert_eq(stable, pool.canonical_term_digest(x));
+    std.panic.assert_eq(clean.canonical_term_digest(fresh_parent), pool.canonical_term_digest(parent));
+    std.panic.assert_eq(pool.intern(.nominal_nullary, 0u32, empty), y);
+    std.panic.assert_eq(pool.intern(.effect_row, 0u32, args.as_slice()), row);
+    std.panic.assert_eq(pool.intern(.optional, row.raw_u32(), empty), parent);
+}
