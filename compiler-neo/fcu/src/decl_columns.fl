@@ -207,6 +207,9 @@ impl DeclColumns {
     spec fn body_buffers(*self) -> MemoryView =
         union_view(self.bodies.buffer(), self.reusable_body_slots.buffer());
 
+    spec fn mounted_body_buffers(*self) -> MemoryView =
+        union_view(self.body_buffers(), self.upstream_body_indices.buffer(), self.upstream_epoch.buffer());
+
     spec fn mutate_heap(*self, killed: MemoryView) -> MemoryEffect =
         modify(self) and kill(killed) and heap_effect();
 
@@ -691,14 +694,7 @@ impl DeclColumns {
     fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr Arc<BodyIr>
     where
         outcomes
-            self
-            .mutate_io(
-                union_view(
-                    self.body_buffers(),
-                    self.upstream_body_indices.buffer(),
-                    self.upstream_epoch.buffer(),
-                ),
-            )
+            self.mutate_io(self.mounted_body_buffers())
                 and modify(body'cell)
                 and connect(body'cell, self),
     {

@@ -415,7 +415,10 @@ impl DepGraph {
             self.heads.buffer(),
             self.heads.positions_view(),
             self.users.buffer(),
-            self.shards'reach,
+            -- The fixed shard directory survives a drain. Moving pending
+            -- entries can retire queue slots and their observation arrays.
+            self.shards.elements().lock.payload().buffer(),
+            self.shards.elements().lock.payload().elements().obs.buffer(),
         );
 
     -- Source refresh runs after all workers have joined. A slot can
