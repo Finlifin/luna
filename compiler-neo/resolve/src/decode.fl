@@ -260,11 +260,15 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if bin is rel? do {
                 check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
             }
-            let entry =
-                self.doc.*.optional_string(obj, "entry")!.unwrap_or(
-                    default_entry(self.root.*, bin, .vfs = self.vfs.*, .inputs = self.inputs.*),
-                );
-            String<.A = A, .allocator = alloc>.try_from_str(entry)!
+            -- Resolve the optional field before recording path probes.
+            -- Preserve the probes even when the manifest supplies an entry.
+            let declared = Self.copy(self.doc.*.optional_string(obj, "entry")!)!;
+            let automatic = default_entry(self.root.*, bin, .vfs = self.vfs.*, .inputs = self.inputs.*);
+            if declared is entry? do {
+                entry
+            } else {
+                String<.A = A, .allocator = alloc>.try_from_str(automatic)!
+            }
         }
         check_relative(self.root.*, owned_entry.as_str(), .inputs = self.inputs.*)!;
         PackageManifest<.A = A, .allocator = alloc> {
