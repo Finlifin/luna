@@ -28,8 +28,8 @@ impl:bits Writer {
             .cast(
                 source,
                 out,
-                self.frame.module.*.signed(self.frame.core(c.source)!),
-                self.frame.module.*.signed(self.frame.core(id)!),
+                self.frame.module.*.signed(self.frame.core(c.source)!)!,
+                self.frame.module.*.signed(self.frame.core(id)!)!,
             )
     }
 

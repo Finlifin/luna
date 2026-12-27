@@ -361,7 +361,7 @@ impl:classify Program {
         cc: CallConv,
         result: bool,
     ) -> !LlvmBackendErr CAbiParamPlan {
-        let is_signed = self.signed(core);
+        let is_signed = self.signed(core)!;
         if not ty.is_bytes() {
             return CAbiParamPlan {
                 class: .direct_reg,

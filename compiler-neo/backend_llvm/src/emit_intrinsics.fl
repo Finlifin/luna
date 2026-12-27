@@ -176,7 +176,7 @@ impl IntrinsicCall {
             },
             .scalar_mul_high => {
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(first);
-                let signed = self.writer.*.frame.module.*.signed(self.input_core(0usize)!);
+                let signed = self.writer.*.frame.module.*.signed(self.input_core(0usize)!)!;
                 self.mul_high(first, args[1usize].*, signed)
             },
 
@@ -304,7 +304,7 @@ impl IntrinsicCall {
     fn native_intrinsic(*self, first: Operand) -> !LlvmBackendErr Operand {
         let w = self.writer.*;
         let m = w.frame.module.*;
-        let signed = m.signed(self.input_core(0usize)!);
+        let signed = m.signed(self.input_core(0usize)!)!;
         let op = self.op.*;
         let which: llvm_kit.Intrinsic = op match {
             .scalar_powi => .powi,

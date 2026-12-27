@@ -93,7 +93,7 @@ impl:ops Writer {
         }
         self
             .checked(
-                if self.frame.module.*.signed(self.frame.core(id)!) {
+                if (self.frame.module.*.signed(self.frame.core(id)!)!) {
                     .ssub_overflow
                 } else {
                     .usub_overflow
@@ -107,7 +107,7 @@ impl:ops Writer {
         let a = self.visit(b.left)!;
         let other = self.visit(b.right)!;
         let core = self.frame.core(b.left)!;
-        let signed = self.frame.module.*.signed(core);
+        let signed = self.frame.module.*.signed(core)!;
         let op = b.code;
 
         if not b.check_elided {

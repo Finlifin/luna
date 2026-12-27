@@ -211,9 +211,44 @@ impl:types Program {
         if size < 536870912u64 { .aggregate(size.as(u32) * 8u32) } else { .byte_array(size.as(u32)) }
     }
 
-    fn kind(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
+    -- Width, arithmetic and C ABI extensions must agree about the
+    -- representation. A malformed cycle has no underlying scalar.
+    fn representation(*self, source: TermId) -> !LlvmBackendErr TermId {
+        var t = source;
+        var checkpoint = t;
+        var stride = 1usize;
+        var remaining = stride;
+        while self.pool.*.contains(t) {
+            let p = self.pool.*;
+            t = p.tag_of(t) match {
+                .lift_op => TermId.from_raw(p.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!,
+                .effect_qualified or .type_core or .refinement => self.child(t, 0usize)!,
+                .nominal_nullary or .nominal or .normal_form_type => {
+                    let desc? = self.nominal(t) else { return t; }
+                    if desc.encoding is repr? do {
+                        repr.base
+                    } else {
+                        return t while desc.kind != .transparent;
+                        let _ = self.layout(t)!;
+                        self.member(t, 0usize)!
+                    }
+                },
+                _ => return t,
+            }
+            return error LlvmBackendErr.VerificationFailed while t == checkpoint;
+            remaining -= 1usize;
+            if remaining == 0usize {
+                checkpoint = t;
+                stride = stride.saturating_add(stride);
+                remaining = stride;
+            }
+        }
+        error LlvmBackendErr.VerificationFailed
+    }
+
+    fn kind(*self, source: TermId) -> !LlvmBackendErr LlvmTypeKind {
+        let t = self.representation(source)!;
         let p = self.pool.*;
-        return error LlvmBackendErr.VerificationFailed while not p.contains(t);
         if p.integer_shape(t) is integer? do {
             return .integer(integer.width.as(u32));
         }
@@ -258,13 +293,8 @@ impl:types Program {
             or .pure_function
             or .nf_function
             or .function => .pointer,
-            .lift_op => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
-            .effect_qualified or .type_core or .refinement => self.kind(self.child(t, 0usize)!)!,
             .nominal_nullary or .nominal or .normal_form_type => {
                 if self.nominal(t) is d? do {
-                    if d.encoding is repr? do {
-                        return self.kind(repr.base);
-                    }
                     if d.kind == .vector {
                         let lane = self.child(t, 2usize)!;
                         let count = p.data_of(self.child(t, 3usize)!);
@@ -273,14 +303,10 @@ impl:types Program {
                             VectorShape {
                                 width: size * 8u32 / count,
                                 lanes: count,
-                                signed: self.signed(lane),
+                                signed: self.signed(lane)!,
                                 real: lane matches .ty_f32 or .ty_f64,
                             },
                         );
-                    }
-                    if d.kind == .transparent {
-                        let _ = self.layout(t)!;
-                        return self.kind(self.member(t, 0usize)!);
                     }
                     if d.kind == .packed_bit {
                         let width = self.world.*.try_bit_width(t)! {
@@ -301,7 +327,8 @@ impl:types Program {
         TermId.from_raw(raw).ok_or(LlvmBackendErr.VerificationFailed)
     }
 
-    fn signed(*self, t: TermId) -> bool {
+    fn signed(*self, source: TermId) -> !LlvmBackendErr bool {
+        let t = self.representation(source)!;
         if self.pool.*.integer_shape(t) is shape? do {
             return shape.signed;
         }

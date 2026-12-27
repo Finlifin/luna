@@ -13,23 +13,32 @@ fn test_real(ir: *IrEmit, pred: llvm_kit.RealPredicate, a: Operand, b: Operand) 
     ir.keep(.integer(1u32), bit)
 }
 
--- Saturating float-to-int. Powers of two are exactly representable in
--- both supported source formats. Select a safe input before conversion,
--- including for NaN and both infinities.
-fn saturate(ir: *IrEmit, value: Operand, dest: VectorShape) -> Operand {
+-- Select a safe input before conversion, including for NaN and both
+-- infinities. The exclusive positive limit is exactly 2^magnitude,
+-- rounded to infinity if the source format has no such finite value.
+-- Construct integer limits in the destination width, including i1
+-- and integers wider than the host.
+fn saturate(ir: *IrEmit, value: Operand, bits: u32, signed: bool) -> Operand {
     let ty = kind_of(value);
-    let width = if dest.signed { dest.width - 1u32 } else { dest.width }
-    let bound = 1u64.wrapping_shl(width - 1u32).as(f64) * 2.0f64;
-    let top = if width == 64u32 { u64.MAX } else { 1u64.wrapping_shl(width) - 1u64 }
-    let bottom = if dest.signed { 1u64.wrapping_shl(width) } else { 0u64 }
+    let dest = LlvmTypeKind.integer(bits);
+    let magnitude = if signed { bits - 1u32 } else { bits }
+    let exponent = magnitude.min(1024u32).as(u64) + 1023u64;
+    let bound = f64.from_bits(exponent.wrapping_shl(52u32));
+    let ones = ir.signed_number(dest, -1i64);
+    let bottom = if signed {
+        ir.math(.shl, ones, ir.number(dest, magnitude.as(u64)))
+    } else {
+        ir.number(dest, 0u64)
+    }
+    let top = ir.math(.bit_xor, ones, bottom);
     let high = test_real(ir, .oge, value, real(ir, ty, bound));
-    let low = test_real(ir, .ole, value, real(ir, ty, if dest.signed { -bound } else { 0.0f64 }));
+    let low = test_real(ir, .ole, value, real(ir, ty, if signed { -bound } else { 0.0f64 }));
     let nan = test_real(ir, .uno, value, value);
     let invalid = ir.math(.bit_or, nan, ir.math(.bit_or, high, low));
     let clean = ir.choose(invalid, real(ir, ty, 0.0f64), value);
-    let x = ir.convert(if dest.signed { .fptosi } else { .fptoui }, clean, dest.lane());
-    let y = ir.choose(low, ir.number(dest.lane(), bottom), x);
-    ir.choose(high, ir.number(dest.lane(), top), y)
+    let x = ir.convert(if signed { .fptosi } else { .fptoui }, clean, dest);
+    let y = ir.choose(low, bottom, x);
+    ir.choose(high, top, y)
 }
 
 fn convert(
@@ -45,7 +54,7 @@ fn convert(
         for i in 0u32..source.lanes {
             let at = lane_index(ir, i);
             let elem = extract(ir, value, at, source);
-            result = insert(ir, result, at, saturate(ir, elem, dest));
+            result = insert(ir, result, at, saturate(ir, elem, dest.width, dest.signed));
         }
         return result;
     }

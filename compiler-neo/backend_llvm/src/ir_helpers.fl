@@ -410,7 +410,7 @@ impl IrEmit {
                 and k.floating()
                 and a == b => return self.cast(self.cast(v, .single, false, false)!, k, false, false),
             f.floating() and k.floating() => if a < b { .fpext } else { .fptrunc },
-            f.floating() => if result_signed { .fptosi } else { .fptoui },
+            f.floating() => return simd_cast.saturate(self, v, b, result_signed),
             k.floating() => if signed { .sitofp } else { .uitofp },
             a == b => return retype(v, k),
             a > b => .trunc,
