@@ -8,7 +8,7 @@ use errors.TomlErr;
 use parser;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc, realloc_effect}
 use std.prelude.*;
-use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, TomlView, path_index}
+use types.{TomlArrayData, TomlArrayItem, TomlNode, TomlNodeId, TomlSpan, TomlTableData, TomlTableEntry, path_index}
 
 const MAX_MERGE_DEPTH: usize = 64usize;
 
@@ -128,7 +128,21 @@ where
         self.root.*
     }
 
-    pub fn node(*self, id: TomlNodeId) -> ?TomlNode = self.nodes.get(id.index());
+    pub fn node(*self, id: TomlNodeId) -> ?TomlNode
+    where outcomes read(self, self.nodes.buffer()) and system()
+    {
+        self.nodes.get(id.index())
+    }
+
+    pub spec fn storage_view(*self) -> MemoryView {
+        union_view(
+            union_view(self.nodes.buffer(), self.string_slab.buffer()),
+            union_view(
+                union_view(self.tables.buffer(), self.table_entries.buffer()),
+                union_view(self.raw_bytes.buffer(), union_view(self.arrays.buffer(), self.array_items.buffer())),
+            ),
+        )
+    }
 
     pub spec fn full_mutate_effect(*self, allocator: *A) -> MemoryEffect {
         modify(self)
@@ -414,7 +428,16 @@ where
         span.slice_from(self.slab_str()).ok_or(ConfigErr.KeyNotFound)
     }
 
-    fn clone_node_from(*self, src: TomlView, slab: str, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId {
+    fn clone_node_from(*self, src: *TomlDoc<.A = SrcA, .allocator = src_alloc>, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] TomlNodeId
+    where
+        SrcA: Type,
+        requires SrcA :- Allocator,
+        quote src_alloc: lift *SrcA,
+        requires separated(self, src),
+        requires separated(self.storage_view(), src.storage_view()),
+        outcomes self.full_mutate_effect(alloc) and read(src, src.storage_view()),
+    {
+        let slab = src.slab_str();
         return error TomlErr.DepthLimitExceeded while depth > MAX_MERGE_DEPTH;
         let node = src.node(id).ok_or(TomlErr.SyntaxError)!;
         node match {
@@ -431,7 +454,7 @@ where
                 for i in 0usize..array.count() {
                     let idx = cur.ok_or(TomlErr.SyntaxError)!;
                     let item = src.array_items.get(idx).ok_or(TomlErr.SyntaxError)!;
-                    let child = self.clone_node_from(src, slab, item.value(), depth + 1usize)!;
+                    let child = self.clone_node_from(src, item.value(), depth + 1usize)!;
                     self.array_push(dst, child)!;
                     cur = item.next();
                 }
@@ -441,14 +464,23 @@ where
             .table_val(tid) => {
                 let table = src.tables.get(tid).ok_or(TomlErr.SyntaxError)!;
                 let dst = self.alloc_table(table.is_inline(), table.defined_explicitly())!;
-                self.merge_tables_from(dst, src, slab, id, depth)!;
+                self.merge_tables_from(dst, src, id, depth)!;
                 dst
             },
             .bool_val(_) or .int_val(_) or .float_val(_) => self.push_node(node),
         }
     }
 
-    fn merge_tables_from(*self, dst: TomlNodeId, src: TomlView, slab: str, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] void {
+    fn merge_tables_from(*self, dst: TomlNodeId, src: *TomlDoc<.A = SrcA, .allocator = src_alloc>, id: TomlNodeId, depth: usize) -> ![AllocErr, TomlErr] void
+    where
+        SrcA: Type,
+        requires SrcA :- Allocator,
+        quote src_alloc: lift *SrcA,
+        requires separated(self, src),
+        requires separated(self.storage_view(), src.storage_view()),
+        outcomes self.full_mutate_effect(alloc) and read(src, src.storage_view()),
+    {
+        let slab = src.slab_str();
         return error TomlErr.DepthLimitExceeded while depth > MAX_MERGE_DEPTH;
         let .table_val(tid)? = src.node(id) else { return error TomlErr.TypeConflict; }
         let table = src.tables.get(tid).ok_or(TomlErr.SyntaxError)!;
@@ -461,11 +493,11 @@ where
             let key = entry.key().slice_from(slab).ok_or(TomlErr.InvalidKey)!;
             if self.table_get(dst, key) is child? do {
                 if self.table_id_of(child).is_some() and (src.node(entry.value()) matches .table_val(_)?) {
-                    self.merge_tables_from(child, src, slab, entry.value(), depth + 1usize)!;
+                    self.merge_tables_from(child, src, entry.value(), depth + 1usize)!;
                     continue;
                 }
             }
-            let cloned = self.clone_node_from(src, slab, entry.value(), depth + 1usize)!;
+            let cloned = self.clone_node_from(src, entry.value(), depth + 1usize)!;
             self.table_insert_or_replace(dst, key, cloned, true)!;
         }
         return error TomlErr.SyntaxError while cur.is_some();
@@ -476,20 +508,11 @@ where
         SrcA: Type,
         requires SrcA :- Allocator,
         quote src_alloc: lift *SrcA,
-        outcomes self.full_mutate_effect(alloc) and read(override_doc),
+        requires separated(self, override_doc),
+        requires separated(self.storage_view(), override_doc.storage_view()),
+        outcomes self.full_mutate_effect(alloc) and read(override_doc, override_doc.storage_view()),
     {
-        let source =
-            TomlView
-                .from_slices(
-                    override_doc.nodes_slice(),
-                    override_doc.raw_bytes_slice(),
-                    override_doc.tables_slice(),
-                    override_doc.table_entries_slice(),
-                    override_doc.arrays_slice(),
-                    override_doc.array_items_slice(),
-                    override_doc.root_id(),
-                );
-        self.merge_tables_from(self.root.*, source, override_doc.slab_str(), override_doc.root_id(), 0usize)
+        self.merge_tables_from(self.root.*, override_doc, override_doc.root_id(), 0usize)
     }
 }
 
