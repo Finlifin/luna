@@ -640,10 +640,15 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         self.push_glob_indexed(Glob { module: scope, source: source })!
     }
 
-    fn watch_absence(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> !AllocErr void {
+    fn watch_absence(
+        deps: *OrderedMap<NegativeExportDep, bool, .A = A, .allocator = alloc>,
+        caller: ModuleId,
+        scope: ModuleId,
+        name: SymId,
+    ) -> !AllocErr void {
         let watch = NegativeExportDep { subscriber: caller, watched: scope, absent_name: name }
-        if not self.negative_deps.contains(watch) {
-            let _ = self.negative_deps.try_insert(watch, true)!;
+        if not deps.contains(watch) {
+            let _ = deps.try_insert(watch, true)!;
         }
     }
 
@@ -652,7 +657,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         caller: ModuleId,
         scope: ModuleId,
         name: SymId,
-        track: bool,
+        watch: ?*OrderedMap<NegativeExportDep, bool, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, ResolveErr] ?Slot {
         if self.slots.get(ExportSlotKey { module: scope, name: name }) is hit? do {
             return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
@@ -661,8 +666,8 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
 
         -- A later local declaration shadows both glob and parent hits.
         -- Subscribe before searching either, including package fallbacks.
-        if track {
-            self.watch_absence(caller, scope, name)!;
+        if watch is deps? do {
+            Self.watch_absence(deps, caller, scope, name)!;
         }
         var result: ?Slot = null;
         var cur = self.glob_head(scope);
@@ -678,8 +683,8 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 null => false,
             }
             if not visible {
-                if track {
-                    self.watch_absence(caller, edge.source, name)!;
+                if watch is deps? do {
+                    Self.watch_absence(deps, caller, edge.source, name)!;
                 }
                 continue;
             }
@@ -694,11 +699,20 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         result
     }
 
-    fn lexical(*self, caller: ModuleId, name: SymId, .track: bool = true) -> ![AllocErr, ResolveErr] ?Slot {
+    fn lexical(*self, caller: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+        self.find_lexical(caller, name, self.negative_deps)
+    }
+
+    fn find_lexical(
+        *self,
+        caller: ModuleId,
+        name: SymId,
+        watch: ?*OrderedMap<NegativeExportDep, bool, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, ResolveErr] ?Slot {
         var scope = caller;
         while true {
             let meta? = self.get(scope) else { return error ResolveErr.UnknownModule; }
-            let found = self.lookup_one(caller, scope, name, track)!;
+            let found = self.lookup_one(caller, scope, name, watch)!;
             return found while found.is_some();
             let parent? = meta.parent else {
                 -- A qualified path can name the current package. An explicit
@@ -2465,9 +2479,10 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     raw.as_slice()[0usize].* = 70u8;
 
     -- Truncated
-    let raw_slice = raw.as_slice();
-    let short = raw_slice.slice(0usize, 32usize).unwrap();
-    std.panic.assert(decode_flres(short, dst_map.ref, dst_pool.ref) matches error FlresErr.Truncated);
+    raw.truncate(32usize);
+    std
+        .panic
+        .assert(decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.Truncated);
 
     std.fs.remove_file(path.as_str()).unwrap();
 }

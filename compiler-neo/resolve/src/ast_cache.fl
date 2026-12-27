@@ -245,10 +245,21 @@ impl SyntaxCache {
             self.bytes.* += small;
             Snapshot.tokens(replay)
         }
-        while self.trees.len() <= index {
-            self.trees.push(null);
+        let next = self.trees.len();
+        if index < next {
+            self.trees[index].* = slot;
+            return;
         }
-        self.trees[index].* = slot;
+
+        -- Move the snapshot into the cache before growing through any
+        -- missing file IDs. Sequential files require a single append.
+        self.trees.push(slot);
+        if index != next {
+            while self.trees.len() <= index {
+                self.trees.push(null);
+            }
+            let _ = self.trees.swap(next, index);
+        }
     }
 
     fn restore(*self, strings: *StringPool) -> ?AstTree<map, file>
