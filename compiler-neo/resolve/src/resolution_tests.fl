@@ -1458,7 +1458,8 @@ test nominal_imports_preserve_declaration_identity_and_parent_scopes {
     let bytes = scopes.encode_flres(resolved.ref, meta.ref, sources.ref, strings.ref).unwrap();
     var pool = StringPool.new();
     var remap = SourceMap.new();
-    var cached = scopes.decode_flres(bytes.as_slice(), remap.ref, pool.ref).unwrap();
+    var cached =
+        scopes.decode_flres_buffer(scopes.FlresInput.owner(bytes.ref).ref, remap.ref, pool.ref).unwrap();
     let route = [sym(pool.ref, "Alias"), sym(pool.ref, "Inner"), sym(pool.ref, "Parent")];
     let hit = cached.base.tree.resolve_path(root, PathAnchor.local_anchor, route.as_slice()).unwrap();
     std.panic.assert_eq(hit.unwrap(), first);

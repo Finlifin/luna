@@ -1661,6 +1661,30 @@ impl FlresMeta {
     }
 }
 
+-- Preserve an owned buffer's provenance until its storage has been
+-- checked against the mutable interner and source map. Slice callers
+-- retain a borrowed view, with no copying in either path.
+enum FlresInput {
+    borrowed(Slice<u8>),
+    owner(*Vec<u8>),
+}
+
+impl FlresInput {
+    spec fn buffer(*self) -> MemoryView {
+        self match {
+            .borrowed(data) => data.*,
+            .owner(owner) => owner.*.buffer(),
+        }
+    }
+
+    fn view(*self) -> &self.buffer() Slice<u8> {
+        self match {
+            .borrowed(data) => data.*,
+            .owner(owner) => owner.*.as_slice(),
+        }
+    }
+}
+
 pub fn decode_flres(
     bytes: Slice<u8>,
     sources: *SourceMap,
@@ -1671,9 +1695,43 @@ pub fn decode_flres(
     .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
-    requires separated(bytes, strings.insertion_view()),
+    requires separated(bytes, union_view(strings.insertion_view(), sources.buffer())),
     outcomes strings.intern_io_outcomes() and modify(sources) and read(bytes) and kill(sources.buffer()),
 {
+    let input = FlresInput.borrowed(bytes);
+    decode_flres_buffer(
+        input.ref,
+        sources,
+        strings,
+        .expected_abi = expected_abi,
+        .expected_key = expected_key,
+        .jobs = jobs,
+        .defer_templates = defer_templates,
+    )
+}
+
+fn decode_flres_buffer(
+    storage: *FlresInput,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .expected_abi: ?Digest128 = null,
+    .expected_key: ?Digest256 = null,
+    .jobs: u16 = 1u16,
+    .defer_templates: bool = false,
+) -> !FlresErr FlresBundle
+where
+    requires
+        separated(storage, union_view(strings, sources))
+            and separated(storage.buffer(), strings.insertion_view())
+            and separated(storage.buffer(), sources.buffer()),
+    outcomes
+        strings.intern_io_outcomes()
+            and modify(sources)
+            and read(storage.buffer())
+            and kill(sources.buffer()),
+{
+    let bytes = storage.view();
+
     -- Verify the sealed index before allocating from untrusted counts.
     return error FlresErr.Truncated while bytes.len() < 120usize;
     return error FlresErr.InvalidMagic while bytes[0usize].* != 70u8
@@ -2164,8 +2222,8 @@ where
         _ => return error FlresErr.IoFailed,
     }
     let result =
-        decode_flres(
-            bytes.as_slice(),
+        decode_flres_buffer(
+            FlresInput.owner(bytes.ref).ref,
             sources,
             strings,
             .expected_abi = expected_abi,
@@ -2400,8 +2458,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(
-                raw.as_slice(),
+            decode_flres_buffer(
+                FlresInput.owner(raw.ref).ref,
                 dst_map.ref,
                 dst_pool.ref,
                 .expected_abi = Digest128.hash_str("wrong-abi"),
@@ -2411,8 +2469,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(
-                raw.as_slice(),
+            decode_flres_buffer(
+                FlresInput.owner(raw.ref).ref,
                 dst_map.ref,
                 dst_pool.ref,
                 .expected_key = Digest256.blake3_str("wrong-key"),
@@ -2425,7 +2483,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.ChecksumMismatch,
+            decode_flres_buffer(FlresInput.owner(raw.ref).ref, dst_map.ref, dst_pool.ref)
+                matches error FlresErr.ChecksumMismatch,
         );
     raw.as_slice()[90usize].* = builtin.math.bit_xor(raw.as_slice()[90usize].*, 1u8);
 
@@ -2434,7 +2493,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.ChecksumMismatch,
+            decode_flres_buffer(FlresInput.owner(raw.ref).ref, dst_map.ref, dst_pool.ref)
+                matches error FlresErr.ChecksumMismatch,
         );
     raw.set(last, 255u8);
 
@@ -2443,7 +2503,7 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref)
+            decode_flres_buffer(FlresInput.owner(raw.ref).ref, dst_map.ref, dst_pool.ref)
                 matches error FlresErr.UnsupportedVersion,
         );
     raw.as_slice()[4usize].* = FLRES_FORMAT_VERSION.as(u8);
@@ -2453,14 +2513,19 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std
         .panic
         .assert(
-            decode_flres(raw.as_slice(), dst_map.ref, dst_pool.ref) matches error FlresErr.InvalidMagic,
+            decode_flres_buffer(FlresInput.owner(raw.ref).ref, dst_map.ref, dst_pool.ref)
+                matches error FlresErr.InvalidMagic,
         );
     raw.as_slice()[0usize].* = 70u8;
 
     -- Truncated
-    let raw_slice = raw.as_slice();
-    let short = raw_slice.slice(0usize, 32usize).unwrap();
-    std.panic.assert(decode_flres(short, dst_map.ref, dst_pool.ref) matches error FlresErr.Truncated);
+    raw.truncate(32usize);
+    std
+        .panic
+        .assert(
+            decode_flres_buffer(FlresInput.owner(raw.ref).ref, dst_map.ref, dst_pool.ref)
+                matches error FlresErr.Truncated,
+        );
 
     std.fs.remove_file(path.as_str()).unwrap();
 }
