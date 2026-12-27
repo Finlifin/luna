@@ -737,7 +737,9 @@ fn find_sorted_site(entries: Slice<SynthDefinition>, owner: u32, site_seq: u32) 
     null
 }
 
-fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
+-- Only the final sort merges this private suffix into the visible order.
+-- Keep the old prefix intact until every fallible write has succeeded.
+fn stage_definitions(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
 where
     outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
 {
@@ -785,6 +787,13 @@ where
         }
     }
 
+    true
+}
+
+fn commit_definitions(cols: *DeclColumns, mark: usize)
+where
+    outcomes cols.mutate_io(cols.synth.buffer()),
+{
     if mark != cols.synth.len() {
         cols
             .synth
@@ -801,6 +810,15 @@ where
                     },
             );
     }
+}
+
+fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
+where
+    outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
+{
+    let mark = cols.synth.len();
+    return false while not stage_definitions(cols, owner, keys);
+    commit_definitions(cols, mark);
     true
 }
 
@@ -818,11 +836,19 @@ where
             and read(keys)
             and connect(body'cell, cols),
 {
-    return false while body.owner != id or cols.local_index(id).is_none() or cols.body(id).is_some();
-    return false while not publish(cols, id, keys);
-    cols.set_body(id, body, .transparent = transparent)! {
-        _ => return false,
+    let mark = cols.synth.len();
+    return false while not stage_definitions(cols, id, keys);
+    -- set_body validates ownership, rejects duplicates and acquires all
+    -- storage (including a spill mapping) before it publishes any body.
+    let stored = cols.set_body(id, body, .transparent = transparent)! {
+        _ => false,
     }
+    if not stored {
+        cols.synth.truncate(mark);
+        return false;
+    }
+    commit_definitions(cols, mark);
+    true
 }
 
 fn materialize(
@@ -1342,6 +1368,42 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     std.panic.assert_eq(image.synth_key(0usize).unwrap(), earlier);
     std.panic.assert_eq(image.synth_key(1usize).unwrap(), k);
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test frozen_body_rejection_rolls_back_staged_sites_and_allows_a_retry {
+    var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let id = table.add();
+    let other = table.add();
+    let prior = SynthDeclKey {
+        owner_unit_id: id.raw_u32(),
+        site_seq: 3u32,
+        kind: .structure,
+        canonical_hash: Digest128.hash_str("published"),
+    }
+    var pending = prior;
+    pending.site_seq = 1u32;
+    var second = prior;
+    second.site_seq = 2u32;
+    let sites = [second, pending];
+    std.panic.assert(table.publish_synth([prior].as_slice()));
+    -- Both new sites pass staging, but this body belongs to another owner.
+    std.panic.assert(not table.set_frozen_body(id, BodyIr.new(other), sites.as_slice(), .transparent = true));
+    std.panic.assert(not table.has_cached_body(id) and not table.has_cached_body(other));
+    std.panic.assert(not table.metadata(id).unwrap().transparent);
+    std.panic.assert_eq(table.synth_count(), 1usize);
+    std.panic.assert_eq(table.synth_key(0usize), prior);
+    std.panic.assert(table.set_frozen_body(id, BodyIr.new(id), sites.as_slice(), .transparent = true));
+    std.panic.assert_eq(table.synth_count(), 3usize);
+    std.panic.assert_eq(table.synth_key(0usize), pending);
+    std.panic.assert_eq(table.synth_key(1usize), second);
+    std.panic.assert_eq(table.synth_key(2usize), prior);
+    var extra = prior;
+    extra.site_seq = 0u32;
+    std.panic.assert(not table.set_frozen_body(id, BodyIr.new(id), [extra].as_slice()));
+    std.panic.assert(table.has_cached_body(id) and table.metadata(id).unwrap().transparent);
+    std.panic.assert_eq(table.synth_count(), 3usize);
+    std.panic.assert_eq(table.synth_key(0usize), pending);
 }
 
 test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {

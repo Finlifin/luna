@@ -71,7 +71,7 @@ fn resolve_impl_member(
         false
     }
     let has_body =
-        fc.decls.body(member).is_some()
+        fc.decls.has_cached_body(member)
             or has_upstream_body
             or (if fc.decls.source(member) is src? do { src.owner.body.is_some() } else { false });
     return error IirVerifyErr.UnresolvedMetaOrEvidence while not has_body;
