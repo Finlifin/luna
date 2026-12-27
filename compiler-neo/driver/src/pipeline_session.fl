@@ -584,18 +584,18 @@ fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: Term
     }
 }
 
-fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) {
-    let owners = hir.owners_slice();
-    for k in 0usize..owners.len() {
-        if DeclId.new(range.start() + k.as(u32)) is mapped_decl? do {
-            let src_idx = owners[k].decl_id.*.index();
-            while links.len() <= src_idx {
-                links.push(null);
-            }
-            if links.get(src_idx).unwrap().is_none() {
-                links[src_idx].* = mapped_decl;
-            }
-        }
+fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) -> !DriverErr void {
+    -- Source declarations occupy the prefix of this resolver session.
+    -- A cached expansion's temporary IDs belonged to another session
+    -- and may already denote unrelated downstream declarations.
+    return error DriverErr.CacheCorrupted while hir.owner_count() != range.len_usize()
+        or links.len() > u32.MAX.as(usize);
+    luna_hir.Derivation.rebase_generated(hir, links.len().as(u32))! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+    for i in 0usize..range.len_usize() {
+        let id = DeclId.new(range.start() + i.as(u32)).ok_or(DriverErr.CacheCorrupted)!;
+        links.push(id);
     }
 }
 
@@ -884,7 +884,7 @@ fn hydrate_closure(
                 let di = index.generated[ui].get(k).unwrap();
                 continue while upstream_derived[di].hydrated.*;
                 let range = upstream_derived[di].range.*;
-                let candidate? = cached_template(
+                let restored? = cached_template(
                     index,
                     range,
                     target_file,
@@ -894,7 +894,8 @@ fn hydrate_closure(
                     complete = false;
                     break;
                 }
-                register_derived_links(candidate.ref, range, links);
+                var candidate = restored;
+                register_derived_links(candidate.ref, range, links)!;
                 scan_hir_refs(
                     candidate.ref,
                     links.as_slice(),
@@ -914,12 +915,13 @@ fn hydrate_closure(
                 derivations.expand(fc, files.as_slice(), problems.ref, .only_file = target_file)!;
             expanded.reverse();
             var ord = 0usize;
-            while expanded.pop() is candidate? do {
+            while expanded.pop() is restored? do {
+                var candidate = restored;
                 let di? = index.generated[ui].get(ord) else { break; }
                 ord += 1usize;
                 if not upstream_derived[di].hydrated.* {
                     let derived_range = upstream_derived[di].range.*;
-                    register_derived_links(candidate.ref, derived_range, links);
+                    register_derived_links(candidate.ref, derived_range, links)!;
                     scan_hir_refs(
                         candidate.ref,
                         links.as_slice(),
