@@ -936,6 +936,10 @@ struct ViewDep {
     /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
     /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
     loaded_ptr: bool,
+    /// An explicit allocation result with an exact owner path can back a
+    /// range even if addressing the buffer required a pointer load. This
+    /// is a must fact, independent of pointer permissions and alias flags.
+    projected_allocation: bool,
     /// `true` iff this dependency was loaded from a stored pointer/view field or opaque
     /// call whose provenance may alias a disjoint sibling inline field of `node`.
     /// Unlike `loaded_ptr` (which also guards `verify_separated` against same-container
@@ -996,6 +1000,7 @@ impl ViewDep {
             indirect_deref: false,
             from_connect: false,
             loaded_ptr: false,
+            projected_allocation: false,
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
@@ -1144,6 +1149,7 @@ fn merge_dep(existing: &mut ViewDep, dep: &ViewDep) {
     existing.indirect_deref |= dep.indirect_deref;
     existing.from_connect &= dep.from_connect;
     existing.loaded_ptr |= dep.loaded_ptr;
+    existing.projected_allocation &= dep.projected_allocation;
     existing.field_aliased |= dep.field_aliased;
     existing.explicit_handle |= dep.explicit_handle;
 }
@@ -1538,6 +1544,7 @@ impl TwoGraphState {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -1564,6 +1571,7 @@ impl TwoGraphState {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -2813,6 +2821,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -3137,6 +3146,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             indirect_deref: false,
             from_connect: false,
             loaded_ptr: false,
+            projected_allocation: false,
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
@@ -3499,6 +3509,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -7030,6 +7041,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 indirect_deref: false,
                 from_connect: false,
                 loaded_ptr: false,
+                projected_allocation: false,
                 field_aliased: false,
                 buffer_depth: 0,
                 abstract_view: None,
@@ -7232,6 +7244,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         indirect_deref: false,
                         from_connect: false,
                         loaded_ptr: false,
+                        projected_allocation: false,
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
@@ -8156,6 +8169,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -8194,6 +8208,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 indirect_deref: false,
                                 from_connect: false,
                                 loaded_ptr: false,
+                                projected_allocation: false,
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
@@ -9801,6 +9816,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -10274,6 +10290,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         indirect_deref: false,
                                         from_connect: false,
                                         loaded_ptr: false,
+                                        projected_allocation: false,
                                         field_aliased: false,
                                         buffer_depth: 0,
                                         abstract_view: None,
@@ -11060,6 +11077,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 indirect_deref: false,
                                 from_connect: false,
                                 loaded_ptr: false,
+                                projected_allocation: false,
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
@@ -11441,6 +11459,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15341,6 +15360,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }) || refined_reach_allocations.iter().any(|(slot, proj)| {
                                     *slot == edge.param_slot && *proj == edge.field_index
                                 }));
+                            // A declared buffer of an inline field is not an opaque
+                            // pointer read. Preserve that fact through subranges
+                            // and value forwarding only at the same owner path.
+                            propagated.projected_allocation = (direct_allocation
+                                || (adep.projected_allocation && propagated.field == adep.field))
+                                && propagated.buffer_depth == 1
+                                && !propagated.nested
+                                && !adep.field_aliased
+                                && !adep.from_connect;
                             if (is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
@@ -15414,6 +15442,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15441,6 +15470,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15467,6 +15497,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
@@ -15519,6 +15550,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 indirect_deref: false,
                                                 from_connect: false,
                                                 loaded_ptr: false,
+                                                projected_allocation: false,
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
@@ -15546,6 +15578,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 indirect_deref: false,
                                                 from_connect: false,
                                                 loaded_ptr: false,
+                                                projected_allocation: false,
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
@@ -15582,6 +15615,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             indirect_deref: false,
                                             from_connect: false,
                                             loaded_ptr: false,
+                                            projected_allocation: false,
                                             field_aliased: false,
                                             buffer_depth: 0,
                                             abstract_view: None,
@@ -16437,7 +16471,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if range.interior_generation.is_none()
             || !(range.buffer_depth == 1 || (carried && range.buffer_depth == 2))
             || range.nested
-            || range.loaded_ptr
+            || (range.loaded_ptr && (carried || !range.projected_allocation))
             || range.field_aliased
             || (range.from_connect
                 && !(carried
@@ -17160,6 +17194,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             indirect_deref: false,
                             from_connect: false,
                             loaded_ptr: false,
+                            projected_allocation: false,
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,

@@ -485,6 +485,58 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn projected_range_requires_an_independent_inline_owner() {
+    let dir = fresh_temp_dir("projected-range-separation");
+    let base = r#"use std.prelude.*;
+struct Target { bytes: Vec<u8> }
+fn consume(dst: *Target, src: Slice<u8>)
+where requires separated(src, dst.bytes.storage_view())
+{
+    dst.bytes.clear();
+    for i in 0usize..src.len() {
+        dst.bytes.push(src[i].*);
+    }
+}
+"#;
+    let good = r#"
+fn copy(dst: *Target, split: usize) {
+    let text = String.from_str("ab");
+    consume(dst, text.as_bytes());
+    consume(dst, text.as_bytes().slice(0usize, split).unwrap());
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "projected", &format!("{base}{good}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "same_storage",
+            "fn bad(dst: *Target) { consume(dst, dst.bytes.as_slice()); }",
+        ),
+        (
+            "loaded_pointer",
+            r#"struct Holder { ptr: *Target, bytes: Vec<u8> }
+fn bad(dst: *Target, holder: *Holder) {
+    consume(dst, holder.ptr.*.bytes.as_slice());
+}"#,
+        ),
+        (
+            "merged_alias",
+            r#"fn bad(dst: *Target, choose: bool) {
+    let text = String.from_str("ab");
+    let bytes = if choose { text.as_bytes() } else { dst.bytes.as_slice() }
+    consume(dst, bytes);
+}"#,
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn explicit_empty_result_discharges_only_carried_separation() {
     let dir = fresh_temp_dir("empty-carried-call");
     let source = r#"use std.prelude.*;
