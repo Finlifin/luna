@@ -1014,47 +1014,137 @@ impl CallWrites {
     }
 }
 
-fn insert_dep(set: &mut DepSet, dep: ViewDep) {
-    if let Some(existing) = set.iter_mut().find(|d| {
-        d.node == dep.node
-            && d.env_witness == dep.env_witness
-            && d.stored_at == dep.stored_at
-            && d.field == dep.field
-            && d.strength == dep.strength
-            && d.nested == dep.nested
-            && d.buffer_depth == dep.buffer_depth
-            && d.origin_expr == dep.origin_expr
-    }) {
-        // Keep the earliest (stalest) generation/epoch when merging across loop iterations
-        // so loop-carried invalidations are never masked, without accumulating duplicates.
-        existing.generation = existing.generation.min(dep.generation);
-        existing.interior_generation = match (existing.interior_generation, dep.interior_generation)
-        {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        existing.rebind_generation = match (existing.rebind_generation, dep.rebind_generation) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
-        existing.indirect_deref |= dep.indirect_deref;
-        existing.from_connect &= dep.from_connect;
-        existing.loaded_ptr |= dep.loaded_ptr;
-        existing.field_aliased |= dep.field_aliased;
-        existing.explicit_handle |= dep.explicit_handle;
-        return;
+// Dependency identity excludes validity epochs and flags. The first path
+// fixes the position in the set, subsequent paths refine that entry.
+#[derive(PartialEq, Eq, Hash)]
+struct DepKey<'a> {
+    node: ResourceNodeId,
+    origin: ExprId,
+    env_witness: bool,
+    strength: DepStrength,
+    nested: bool,
+    buffer_depth: u8,
+    stored_at: &'a Projection,
+    field: &'a Projection,
+}
+
+impl ViewDep {
+    fn key(&self) -> DepKey<'_> {
+        DepKey {
+            node: self.node,
+            origin: self.origin_expr,
+            env_witness: self.env_witness,
+            strength: self.strength,
+            nested: self.nested,
+            buffer_depth: self.buffer_depth,
+            stored_at: &self.stored_at,
+            field: &self.field,
+        }
     }
-    set.push(dep);
+}
+
+fn merge_dep(existing: &mut ViewDep, dep: &ViewDep) {
+    // Keep the earliest (stalest) generation/epoch when merging across loop iterations
+    // so loop-carried invalidations are never masked, without accumulating duplicates.
+    existing.generation = existing.generation.min(dep.generation);
+    existing.interior_generation = match (existing.interior_generation, dep.interior_generation) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    existing.rebind_generation = match (existing.rebind_generation, dep.rebind_generation) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
+    existing.indirect_deref |= dep.indirect_deref;
+    existing.from_connect &= dep.from_connect;
+    existing.loaded_ptr |= dep.loaded_ptr;
+    existing.field_aliased |= dep.field_aliased;
+    existing.explicit_handle |= dep.explicit_handle;
+}
+
+fn insert_dep(set: &mut DepSet, dep: ViewDep) {
+    if let Some(existing) = set.iter_mut().find(|d| d.key() == dep.key()) {
+        merge_dep(existing, &dep);
+    } else {
+        set.push(dep);
+    }
 }
 
 fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
-    for d in src {
-        insert_dep(dst, d.clone());
+    if src.len() < 8 || dst.len() + src.len() < 32 {
+        for d in src {
+            insert_dep(dst, d.clone());
+        }
+        return;
+    }
+
+    // Build the merge plan before growing dst. The index borrows both
+    // inputs and records the first match even when a path occurs twice.
+    let mut slots = FxHashMap::default();
+    slots.reserve(dst.len() + src.len());
+    for (i, dep) in dst.iter().enumerate() {
+        slots.entry(dep.key()).or_insert(i);
+    }
+    let mut next = dst.len();
+    let mut plan = Vec::with_capacity(src.len());
+    for dep in src {
+        plan.push(*slots.entry(dep.key()).or_insert_with(|| {
+            let i = next;
+            next += 1;
+            i
+        }));
+    }
+    drop(slots);
+    dst.reserve(next - dst.len());
+    for (dep, i) in src.iter().zip(plan) {
+        if i == dst.len() {
+            dst.push(dep.clone());
+        } else {
+            merge_dep(&mut dst[i], dep);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dep_join_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_join_matches_ordered_insertion_with_repeated_paths() {
+        let mut seed = DepSet::new();
+        let mut incoming = DepSet::new();
+        for i in 0..96u32 {
+            let mut dep = ViewDep::alive(ResourceNodeId(1), ExprId::new(2));
+            dep.field = Projection::fields(&[1, i % 7, 0]);
+            dep.stored_at = Projection::fields(&[0, i % 5, 1]);
+            dep.generation = 100 - i;
+            dep.interior_generation = Some(i);
+            dep.rebind_generation = (i >= 35).then_some(i);
+            dep.layout_epoch = 99 - i;
+            dep.from_connect = i < 35;
+            dep.explicit_handle = i >= 35;
+            if i < 16 {
+                seed.push(dep.clone());
+            }
+            incoming.push(dep);
+        }
+        seed.push(seed[0].clone());
+        let mut expected = seed.clone();
+        for dep in &incoming {
+            insert_dep(&mut expected, dep.clone());
+        }
+        union_deps(&mut seed, &incoming);
+        assert_eq!(seed, expected);
+        assert_eq!(seed.len(), 36);
+        assert_eq!(seed[0].generation, 30);
+        assert_eq!(seed[0].rebind_generation, Some(35));
+        assert!(seed[0].explicit_handle && !seed[0].from_connect);
+        assert_eq!(seed[16].generation, 100);
     }
 }
 
