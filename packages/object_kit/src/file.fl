@@ -33,7 +33,9 @@ pub struct ObjectFile {
 derive Clone, Copy for ObjectFile;
 
 impl AsCell for ObjectFile {
-    spec fn as_cell(self) -> MemoryView = self.input;
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.input, self.sections, self.symbols, self.section_names, self.symbol_names)
+    }
 }
 
 pub struct Section {
