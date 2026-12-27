@@ -216,6 +216,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn join(*self, separator: Doc, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc
     where
+        requires separated(items, self.nodes.buffer()),
         outcomes self.add_effect(alloc) and read(items),
     {
         let first? = items.get(0usize) else { return self.text(""); }
@@ -229,6 +230,7 @@ impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
 
     pub fn sexpr(*self, items: Slice<Doc>) -> !DecideAllocErr(alloc) Doc
     where
+        requires separated(items, self.nodes.buffer()),
         outcomes self.add_effect(alloc) and read(items),
     {
         let open = self.text("(")!;

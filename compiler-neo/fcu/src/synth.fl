@@ -1523,6 +1523,7 @@ fn test_method_term(
     param_names: Slice<SymId>,
     param_types: Slice<TermId>,
 ) -> TermId {
+    let type_list = test_pack_list(pool, param_types);
     var pns = Vec<TermId>.with_capacity(param_names.len());
     for i in 0usize..param_names.len() {
         pns.push(test_sym_term(pool, param_names[i].*));
@@ -1541,7 +1542,7 @@ fn test_method_term(
             TermId.val_unit,
             body_term,
             test_pack_list(pool, pns.as_slice()),
-            test_pack_list(pool, param_types),
+            type_list,
             empty,
             empty,
         ];

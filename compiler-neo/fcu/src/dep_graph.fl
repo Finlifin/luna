@@ -317,7 +317,10 @@ impl DepGraph {
 
     -- The writer serializes commits, never admission. Publishers from
     -- subsequent rounds can append during sorting and edge replacement.
-    fn flush_pending_locked(*self) {
+    fn flush_pending_locked(*self)
+    where
+        outcomes modify(self) and kill(self.state_view()) and io_effect(),
+    {
         let limit = self.seq.load(.acquire);
         let start = self.applied.load(.relaxed);
         return while limit == start;
