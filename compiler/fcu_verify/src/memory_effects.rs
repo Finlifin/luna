@@ -1910,6 +1910,9 @@ struct MemoryVerifier<'a, 'fcu> {
     assumed_buffer_separated: FxHashSet<SeparatedPair>,
     range_elements: FxHashMap<u32, TermId>,
     separate_ranges: FxHashSet<(RangeView, u32)>,
+    // The source is an allocation of an inline owner, not a Slice formal.
+    // Neither sibling buffers nor views loaded from a slot share this proof.
+    separate_allocations: FxHashSet<(RangeView, u32, Projection)>,
     // A range's own storage and the dependencies of its elements have
     // distinct proofs. Only an explicit reach precondition covers a load.
     separate_carried_ranges: FxHashSet<(RangeView, u32)>,
@@ -16014,12 +16017,46 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         b: u32,
         right: &ViewDep,
     ) -> Option<bool> {
+        // Quoted arguments need not have an actual expression in the body.
+        // Only the extra owned-range proof inspects those expression types.
+        let explicit = [c.arg_a_expr, c.arg_b_expr]
+            .iter()
+            .all(|e| e.is_some() && e.index() < self.body.node_count());
+        let owned = |dep: &ViewDep| {
+            dep.buffer_depth == 1
+                && dep.interior_generation.is_some()
+                && !dep.from_connect
+                && !dep.loaded_ptr
+                && !dep.field_aliased
+                && !dep.nested
+                && !dep.field.is_deref_value()
+        };
         let (source, range, view_formal, owner, receiver, owner_formal) = match (
             self.range_elements.contains_key(&a),
             self.range_elements.contains_key(&b),
         ) {
             (true, false) => (a, left, c.param_a, b, right, c.param_b),
             (false, true) => (b, right, c.param_b, a, left, c.param_a),
+            (false, false)
+                if explicit
+                    && owned(left)
+                    && !owned(right)
+                    && self
+                        .range_element(self.body.ty(c.arg_a_expr).core)
+                        .is_some() =>
+            {
+                (a, left, c.param_a, b, right, c.param_b)
+            }
+            (false, false)
+                if explicit
+                    && owned(right)
+                    && !owned(left)
+                    && self
+                        .range_element(self.body.ty(c.arg_b_expr).core)
+                        .is_some() =>
+            {
+                (b, right, c.param_b, a, left, c.param_a)
+            }
             _ => return None,
         };
         if c.carried_a
@@ -16033,8 +16070,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
+        let allocation = !self.range_elements.contains_key(&source);
         let loaded = range.loaded_ptr || range.field_aliased || range.indirect_deref;
-        if !matches!(range.field, Projection::Whole | Projection::DerefValue)
+        if (!allocation && !matches!(range.field, Projection::Whole | Projection::DerefValue))
             || (range.field == Projection::DerefValue && !loaded)
             || range.abstract_view.is_some()
             || range.env_witness
@@ -16084,12 +16122,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         path: receiver.field.project(&path.path),
                         target: path.target,
                     };
-                    let proofs = if loaded {
-                        &self.separate_carried_ranges
+                    let proved = if allocation {
+                        self.separate_allocations
+                            .contains(&(target, source, range.field.clone()))
+                    } else if loaded {
+                        self.separate_carried_ranges.contains(&(target, source))
                     } else {
-                        &self.separate_ranges
+                        self.separate_ranges.contains(&(target, source))
                     };
-                    if !proofs.contains(&(target, source)) {
+                    if !proved {
                         return Some(false);
                     }
                     found = true;
@@ -16126,7 +16167,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && range.indirect_deref
                     && range.buffer_depth == 2
                     && matches!(source, Some(ResourceOrigin::Local(_)))
-                    && matches!(destination, Some(ResourceOrigin::Local(_)))))
+                    && matches!(
+                        destination,
+                        Some(ResourceOrigin::Local(_) | ResourceOrigin::Param(_))
+                    )))
             || range.abstract_view.is_some()
             || range.env_witness
             || range.rebind_generation.is_some()
@@ -17263,6 +17307,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some((q, Projection::Whole)) =
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
         else {
+            if carried.is_none() {
+                let mut buffers = SmallVec::new();
+                if self.collect_spec_alloc_field_paths(
+                    self.body,
+                    view,
+                    &mut FxHashMap::default(),
+                    &mut SmallVec::new(),
+                    &mut buffers,
+                    0,
+                ) && !buffers.is_empty()
+                {
+                    let mut regions = Vec::new();
+                    self.range_views(self.body, allocation, true, 0, &mut regions);
+                    for (slot, field) in buffers {
+                        for region in &regions {
+                            if slot != region.slot {
+                                self.separate_allocations.insert((
+                                    region.clone(),
+                                    slot,
+                                    field.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             return;
         };
         if !self.range_elements.contains_key(&q) {
@@ -17705,9 +17775,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     /// Extract precondition `separated(param_i, param_j)` assumptions before analyzing the body.
     fn collect_precondition_separations(&mut self, state: &TwoGraphState) {
-        if !self.range_elements.is_empty()
-            && self.body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
-        {
+        if self.body.header.flags.contains(BodyFlags::HAS_SPEC_OPS) {
             // Only declaration-level requirements can justify a body-wide
             // fact. Never infer this from a free call or statement assumption.
             for (idx, &op) in self.body.ops.iter().enumerate() {
@@ -20253,7 +20321,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::Return(result) => {
                 self.spec_body_is_direct_alloc_view(body, result, depth + 1)
             }
-            ExprView::MemRefCellView { .. } => true,
+            // A projected cell or subrange is not the full allocation.
+            // Widening it would allow a separation proof for the wrong bytes.
+            ExprView::MemRefCellView { range, .. } => range.is_none(),
             _ => false,
         }
     }
@@ -23856,6 +23926,7 @@ pub fn verify_memory_effects(
         assumed_buffer_separated: FxHashSet::default(),
         range_elements: FxHashMap::default(),
         separate_ranges: FxHashSet::default(),
+        separate_allocations: FxHashSet::default(),
         separate_carried_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],

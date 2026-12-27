@@ -518,6 +518,47 @@ fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
 }
 
 #[test]
+fn forwarded_allocation_proof_is_specific_to_both_field_paths() {
+    let dir = fresh_temp_dir("owned-buffer-relay");
+    let source = r#"use std.prelude.*;
+struct Pair { left: Vec<u8>, right: Vec<u8> }
+fn accept(view: Slice<u8>, dst: *Vec<u8>)
+where requires separated(dst.buffer(), view)
+{}
+fn relay(src: *Pair, dst: *Pair)
+where requires separated(dst.left.buffer(), src.right.buffer())
+{
+    let bytes = src.right.as_slice();
+    let part? = bytes.slice(0usize, 1usize) else { return; }
+    accept(part, dst.left);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "corresponding", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "source",
+            source.replace("src.right.as_slice()", "src.left.as_slice()"),
+        ),
+        (
+            "destination",
+            source.replace("part, dst.left", "part, dst.right"),
+        ),
+        ("alias", source.replace("part, dst.left", "part, src.right")),
+        (
+            "partial",
+            source.replace("src.right.buffer()", "src.right.sub_view(1usize, 2usize)"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn nested_owned_batches_require_every_connected_origin() {
     let dir = fresh_temp_dir("nested-owned-batches");
     let source = r#"use std.prelude.*;
@@ -540,6 +581,20 @@ fn batch() {
 "#;
     let (errors, diagnostics) = check_case(&dir, "independent", source);
     assert_eq!(errors, 0, "{diagnostics}");
+    let param = source
+        .replace(
+            "fn batch() {\n    var dst = Vec<u32>.new();",
+            "fn batch(dst: *Vec<u32>) {",
+        )
+        .replace("dst.ref", "dst");
+    let (errors, diagnostics) = check_case(&dir, "parameter", &param);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let mixed = param.replace(
+        "    accept(views",
+        "    views.push(dst.as_slice());\n    accept(views",
+    );
+    let (errors, diagnostics) = check_case(&dir, "parameter_alias", &mixed);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
     for (name, invalid) in [
         (
             "connected",
