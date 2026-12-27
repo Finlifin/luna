@@ -750,6 +750,47 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
 }
 
 #[test]
+fn loaded_pointer_relays_projected_kills_without_proving_separation() {
+    let source = r#"
+use std.prelude.*;
+
+struct Store { values: Vec<u32> }
+impl Store {
+    pub fn append(*self)
+    where outcomes modify(self) and kill(self.values.buffer()) and io_effect(),
+    {
+        self.values.push(42u32);
+    }
+}
+
+struct Cursor where T {
+    store: *Store,
+    spare: ?*T,
+}
+
+impl Cursor<T> where T {
+    fn relay(*self) {
+        self.store.*.append();
+    }
+
+    fn check_bytes(*self, input: Slice<u8>) -> u8 {
+        self.relay();
+        input[0usize].*
+    }
+}
+"#;
+    let good = check_source("loaded_disjoint", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let alias = source.replace("Slice<u8>) -> u8", "Slice<u32>) -> u32");
+    let bad = check_source("loaded_alias", &alias);
+    assert_has_error_code(
+        &bad,
+        7302,
+        "a loaded storage path can alias the same element type",
+    );
+}
+
+#[test]
 fn allocation_depth_tracks_each_directory_field() {
     let source = r#"
 use std.prelude.*;

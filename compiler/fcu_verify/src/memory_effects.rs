@@ -13340,6 +13340,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 (Projection::DerefPath(path), Projection::Interior) => {
                                     Projection::InteriorPath(path.clone())
                                 }
+                                (Projection::DerefPath(path), Projection::InteriorPath(_))
+                                    if fp.kind == FootprintKind::Kill =>
+                                {
+                                    // A private wrapper may relay a projected kill through a
+                                    // loaded pointer. Keep its suffix only when the caller's
+                                    // type proves that the path really crosses a pointer and
+                                    // denotes the same storage as the actual argument. This
+                                    // informs type-based alias checks, never inline separation.
+                                    let projected =
+                                        Projection::fields(path).project(&fp.field_or_target);
+                                    if let Some(ResourceOrigin::Param(slot)) =
+                                        state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                                        && let Some(local) = self.body.locals.get(slot as usize)
+                                        && let semantic_pool::TermData::Pointer(root) =
+                                            self.pt.fcu.pool.view(local.ty.core)
+                                        && let Projection::InteriorPath(full) = &projected
+                                        && inline_projection_type(self.pt, root, full).is_none()
+                                        && let Some(storage) =
+                                            projection_type(self.pt, root, full, true)
+                                        && let Some(&actual) = arg_exprs.get(fp.slot as usize)
+                                        && actual.is_some()
+                                        && actual.index() < self.body.node_count()
+                                        && let semantic_pool::TermData::Pointer(receiver) =
+                                            self.pt.fcu.pool.view(self.body.ty(actual).core)
+                                        && let Projection::InteriorPath(suffix) =
+                                            &fp.field_or_target
+                                        && projection_type(self.pt, receiver, suffix, true)
+                                            == Some(storage)
+                                    {
+                                        projected
+                                    } else {
+                                        Projection::Interior
+                                    }
+                                }
                                 _ => adep.field.project(&fp.field_or_target),
                             };
                             if fp.kind == FootprintKind::Write {
