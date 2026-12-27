@@ -20,7 +20,8 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
-        outcomes modify(self) and kill(self.deps.state_view()) and io_effect(),
+        requires separated(changed_inputs, self.deps.state_view()),
+        outcomes modify(self) and kill(self.deps.state_view()) and read(changed_inputs) and io_effect(),
     {
         -- The resident driver uses a false return as a cache miss.
         -- begin_revision checks the epoch watermark before adoption.
@@ -35,7 +36,8 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
         changed_inputs: Slice<Observation>,
     ) -> !QueryErr bool
     where
-        outcomes modify(self) and kill(self.deps.state_view()) and io_effect(),
+        requires separated(changed_inputs, self.deps.state_view()),
+        outcomes modify(self) and kill(self.deps.state_view()) and read(changed_inputs) and io_effect(),
     {
         let clean = self.deps.verify_or_invalidate(unit, changed_inputs);
         let slot? = self.units.lookup(unit) else { return false; }
@@ -723,10 +725,11 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
     std.panic.assert_eq(installed.handle, fresh.handle);
     std.panic.assert(installed.digest != fresh.digest);
     std.panic.assert_eq(installed.digest, fc.declaration_digest(id, core).unwrap());
+    let declarations = fc.ref.decls;
     let again = pt.ensure_unit(caller, |p, _k| do {
         let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
-        std.panic.assert(not fc.ref.decls.has_cached_body(owner));
-        std.panic.assert(fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+        std.panic.assert(not declarations.has_cached_body(owner));
+        std.panic.assert(declarations.set_body(owner, luna_body_ir.BodyIr.new(owner)));
         result
     }).unwrap();
     std.panic.assert_eq(again.digest, installed.digest);

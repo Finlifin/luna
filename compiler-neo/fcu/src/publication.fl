@@ -152,14 +152,23 @@ where
         bound_views = ExtraSlice.new(views_end.as(u32), trait_bound_views.len().as(u32));
         return false while bound_views.is_none();
     }
-    cols.contract_extra.extend_from_slice(words);
-    cols.contract_extra.extend_from_slice(trait_bound);
-    for i in 0usize..forwarding.len() {
-        cols.contract_extra.push(forwarding[i].*.raw_u32());
+    -- Any input span may refer to the current contract table. A single
+    -- append can rebase its source, multiple appends must stage the record.
+    let record_end = views_end + trait_bound_views.len();
+    if record_end == end {
+        cols.contract_extra.extend_from_slice(words);
+    } else {
+        var packed = Vec<u32>.with_capacity(record_end - span.start_usize());
+        packed.extend_from_slice(words);
+        packed.extend_from_slice(trait_bound);
+        for j in 0usize..forwarding.len() {
+            packed.push(forwarding[j].*.raw_u32());
+        }
+        packed.extend_from_slice(conditions);
+        packed.extend_from_slice(effect_views);
+        packed.extend_from_slice(trait_bound_views);
+        cols.contract_extra.extend_from_slice(packed.as_slice());
     }
-    cols.contract_extra.extend_from_slice(conditions);
-    cols.contract_extra.extend_from_slice(effect_views);
-    cols.contract_extra.extend_from_slice(trait_bound_views);
     cols.contracts[i].* = decl_columns.Contract {
         trait_bound: bound,
         trait_bound_views: bound_views,
@@ -351,6 +360,8 @@ impl:verified_products DenseDeclTable {
         let start = cols.contract_extra.len();
         let end = start + clauses.len() + current.words.len_usize();
         return false while end + projections.len() > u32.MAX.as(usize);
+        var paths = Vec<u32>.with_capacity(projections.len());
+        paths.extend_from_slice(projections);
         if not clauses.is_empty() {
             cols.contract_extra.extend_from_slice(clauses);
             for j in current.words.start_usize()..current.words.end_usize() {
@@ -359,10 +370,10 @@ impl:verified_products DenseDeclTable {
             }
             row.words = ExtraSlice.new(start.as(u32), (end - start).as(u32)).unwrap();
         }
-        if not projections.is_empty() {
+        if not paths.is_empty() {
             let base = cols.contract_extra.len();
-            row.effect_views = ExtraSlice.new(base.as(u32), projections.len().as(u32)).unwrap();
-            cols.contract_extra.extend_from_slice(projections);
+            row.effect_views = ExtraSlice.new(base.as(u32), paths.len().as(u32)).unwrap();
+            cols.contract_extra.extend_from_slice(paths.as_slice());
         }
         row.pending_spec = false;
         cols.contracts[i].* = row;
@@ -552,7 +563,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             return false while not self.units.reset(entry);
         }
         if not units.is_empty() or not changes.is_empty() {
-            self.deps.invalidate_products(units.as_slice(), changes.as_slice());
+            self.deps.invalidate_products(units, changes);
         }
 
         var refreshed = next;

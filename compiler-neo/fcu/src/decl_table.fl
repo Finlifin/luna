@@ -224,8 +224,7 @@ impl DenseDeclTable {
         return while columns.len() != 0usize;
         let symbols? = columns.symbols else { return; }
         std.panic.assert(packages.is_empty() or packages.len() == paths.len());
-        columns.module_keys.clear();
-        columns.member_counts.clear();
+        var keys = Vec<luna_base.Digest128>.with_capacity(paths.len());
         for i in 0usize..paths.len() {
             var text = symbols.get(paths[i].*).unwrap().bytes;
             let pkg = if packages.is_empty() { luna_base.Digest128.ZERO } else { packages[i].* }
@@ -234,7 +233,11 @@ impl DenseDeclTable {
             hash.write_str("luna.module.v7");
             hash.write_bytes(coords.as_slice());
             hash.write_bytes(text.as_slice());
-            columns.module_keys.push(hash.finish_128());
+            keys.push(hash.finish_128());
+        }
+        columns.module_keys.* = keys;
+        columns.member_counts.clear();
+        for _ in 0usize..columns.module_keys.len() {
             columns.member_counts.push(0usize);
         }
     }

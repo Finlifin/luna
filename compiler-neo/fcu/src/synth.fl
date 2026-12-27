@@ -744,8 +744,12 @@ where
     outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
 {
     let mark = cols.synth.len();
-    for i in 0usize..keys.len() {
-        let entry = keys[i].*;
+    -- The source may be a view into this same table. Rebase once, then
+    -- compact the accepted entries into the front of the private suffix.
+    cols.synth.extend_from_slice(keys);
+    var end = mark;
+    for i in mark..cols.synth.len() {
+        let entry = cols.synth.get(i).unwrap();
         let key = entry.key;
         let id = DeclId.new(key.owner_unit_id);
 
@@ -768,7 +772,7 @@ where
             }
         }
         if not replay {
-            for j in mark..cols.synth.len() {
+            for j in mark..end {
                 let prior = cols.synth[j].*;
                 continue while not key.same_site(prior.key);
 
@@ -783,10 +787,11 @@ where
         }
 
         if not replay {
-            cols.synth.push(entry);
+            std.panic.assert(cols.synth.set(end, entry));
+            end += 1usize;
         }
     }
-
+    cols.synth.truncate(end);
     true
 }
 
@@ -900,6 +905,9 @@ fn materialize(
         _ => return null,
     }
     std.panic.assert_eq(id, next);
+    if layout is info? do {
+        std.panic.assert(cols.set_layout(id, info, offsets));
+    }
     let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
     std
@@ -912,9 +920,6 @@ fn materialize(
                     .kind = if descriptor.byte_packed { .packed_byte } else { .structure },
                 ),
         );
-    if layout is info? do {
-        std.panic.assert(cols.set_layout(id, info, offsets));
-    }
 
     let index = cols.local_index(id).unwrap();
     cols.meta[index].is_struct.* = true;

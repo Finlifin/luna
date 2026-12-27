@@ -421,7 +421,7 @@ impl DeclColumns {
         }
         self.fields.extend_from_slice(fields);
         if names.is_empty() {
-            for _ in 0usize..fields.len() {
+            for _ in 0usize..r.len_usize() {
                 self.field_names.push(SymId.empty);
             }
         } else {
@@ -489,8 +489,7 @@ impl DeclColumns {
         let r? = ExtraSlice.new(start_len.as(u32), add_len.as(u32)) else {
             return error AllocErr.OutOfMemory;
         }
-        self.summary_extra.try_reserve(add_len)!;
-        self.summary_extra.extend_from_slice(words);
+        self.summary_extra.try_extend_from_slice(words)!;
         r
     }
 

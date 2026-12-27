@@ -101,8 +101,9 @@ impl FlimgSectionWriter {
     }
 
     fn append(*self, dest: *Vec<u8>, input: Slice<u8>) {
+        let count = input.len().as(u64);
         dest.extend_from_slice(input);
-        self.bytes_written.* += input.len().as(u64);
+        self.bytes_written.* += count;
     }
 
     pub fn seal_section(self, entry_count: u64) -> FlimgSectionDesc {

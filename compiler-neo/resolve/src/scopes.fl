@@ -1671,6 +1671,7 @@ pub fn decode_flres(
     .defer_templates: bool = false,
 ) -> !FlresErr FlresBundle
 where
+    requires separated(bytes, strings.insertion_view()),
     outcomes strings.intern_io_outcomes() and modify(sources) and read(bytes) and kill(sources.buffer()),
 {
     -- Verify the sealed index before allocating from untrusted counts.
