@@ -2816,11 +2816,16 @@ impl:calls FlowLowerer {
     ) -> !LoweringErr void {
         let term = effective_return_term(self.fc.*.pool, self.unit.*);
         let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(LoweringErr.InvalidLowering)!;
-        if value is v? do {
-            self.emit_mem_store(rid, dest, v, ty, 8i32, false, span, inst);
-        } else if self.fc.*.pool.tag_of(term) == RawTermTag.error_qualified {
-            let ok = self.emit_err_wrap_node(rid, null, 0u32, 0u32, ty, span, inst);
-            self.emit_mem_store(rid, dest, ok, ty, 8i32, false, span, inst);
+        -- The owner reads a private Flow result slot after the marker.
+        -- Keep the full ABI tag and payload, just as for a propagated
+        -- error. Only addressable source objects use compact row storage.
+        var result = value;
+        if result.is_none() and self.fc.*.pool.tag_of(term) == RawTermTag.error_qualified {
+            result = self.emit_err_wrap_node(rid, null, 0u32, 0u32, ty, span, inst);
+        }
+        if result is v? do {
+            let out = self.emit_ptr_offset(rid, dest, 8i32, self.ty_u64.*, span, inst);
+            self.emit_store_to_out_ptr(rid, out, v, ty, span, inst)!;
         }
         self.finish_direct_return(rid, dest, span, inst)
     }
