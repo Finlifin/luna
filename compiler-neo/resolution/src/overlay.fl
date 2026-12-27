@@ -230,12 +230,13 @@ where
         head: ?TermId,
         layer: u8,
         output: *Candidates,
+        .include_negative: bool = false,
     ) -> !FlimgErr void {
         return while (layer == 0u8 and self.local_count() == 0usize)
             or (layer == 1u8 and self.mounted_count() == 0usize)
             or (layer == 2u8 and self.assumption_count() == 0usize);
         let first = output.len();
-        self.candidates(fcu, id, head, layer, output)!;
+        self.candidates(fcu, id, head, layer, output, .include_negative = include_negative)!;
         let staged? = parallel else { return; }
         let split = output.len();
         self.candidates(fcu, staged, head, layer, output)!;
@@ -254,6 +255,7 @@ where
         head: ?TermId,
         layer: u8,
         output: *Candidates,
+        .include_negative: bool = false,
     ) -> !FlimgErr void {
         if layer == 0u8 {
             for i in 0usize..self.local_count() {
@@ -272,6 +274,7 @@ where
                                 phase: phase_of(e.phase),
                             },
                         );
+                continue while header.negative and not include_negative;
                 output
                     .push(
                         Candidate {
@@ -334,10 +337,10 @@ where
             if head is core? do {
                 if not abstract_head(fcu.pool.tag_of(core)) {
                     let exact = fcu.impl_bucket_for(source, id, core)!;
-                    add_range(output, fcu, source, id, null, exact)!;
+                    add_range(output, fcu, source, id, null, exact, .include_negative = include_negative)!;
 
                     let blanket = fcu.impl_bucket(source, id, BLANKET)!;
-                    add_range(output, fcu, source, id, null, blanket)!;
+                    add_range(output, fcu, source, id, null, blanket, .include_negative = include_negative)!;
                     continue;
                 }
             }
@@ -346,17 +349,16 @@ where
             -- nominal head in an imported declaration namespace.
             if source == 0u32 {
                 let local = fcu.impl_index.owner_range(id);
-                add_range(output, fcu, source, id, null, local)!;
+                add_range(output, fcu, source, id, null, local, .include_negative = include_negative)!;
                 continue;
             }
 
-            -- The index retains wire order after relocation. Named,
-            -- inherent and negative entries have separate namespaces.
+            -- The index retains wire order after relocation.
             let count = fcu.impl_count(source)!;
             var i = fcu.mapped_candidates(source)!.first_anonymous(id);
             while i < count {
                 let row = ExtraSlice.new(i.as(u32), 1u32).ok_or(FlimgErr.InvalidRecord)!;
-                add_range(output, fcu, source, id, null, row)!;
+                add_range(output, fcu, source, id, null, row, .include_negative = include_negative)!;
                 i = fcu.mapped_candidates(source)!.after_anonymous(i);
             }
         }
@@ -456,10 +458,12 @@ fn add_range(
     trait_decl: DeclId,
     name: ?DeclId,
     range: ExtraSlice,
+    .include_negative: bool = false,
 ) -> !FlimgErr void {
     for i in range.start_usize()..range.end_usize() {
         let entry = fcu.impl_entry(source, i)!;
-        continue while entry.trait_decl != trait_decl or entry.inherent or entry.negative;
+        continue while entry.trait_decl != trait_decl or entry.inherent;
+        continue while entry.negative and not include_negative;
         let named = name.is_some();
         continue while named != entry.name.is_some() or (named and name != entry.impl_decl);
         let kind: WitnessKind = if named {

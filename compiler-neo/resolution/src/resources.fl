@@ -146,8 +146,8 @@ where
     N: Type,
     requires N :- TermNormalizer,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
-        let (present, _) = self.evidence_at(subject, key, 0u32)!;
+    fn evidence(*self, subject: TypeRef, key: ResourceKind, .structural: bool = false) -> !ResourceErr bool {
+        let (present, _) = self.evidence_at(subject, key, 0u32, .structural = structural)!;
         present
     }
 
@@ -220,13 +220,14 @@ where
         depth: u32,
         guard: ImplRequirement,
         reason: ResourceErr,
+        structural: bool,
     ) -> !ResourceErr bool {
         let mark = self.search.ptc.*.checkpoint();
         if not self.assume_split_gate(guard) {
             self.search.ptc.*.rollback(mark);
             return error reason;
         }
-        let result = self.evidence_at(subject, key, depth);
+        let result = self.evidence_at(subject, key, depth, .structural = structural);
         self.search.ptc.*.rollback(mark);
         let (present, _) = result!;
         present
@@ -235,7 +236,7 @@ where
     -- A universal capability can be used only if it is selected for
     -- every arm of the immutable local. No conditional witness escapes
     -- this trial, and a failed branch keeps the original diagnostic.
-    fn frame_evidence(*self, query: Query, key: ResourceKind) -> !ResourceErr bool {
+    fn frame_evidence(*self, query: Query, key: ResourceKind, structural: bool) -> !ResourceErr bool {
         let frame? = self.frame.* else { return false; }
         let ptc = self.search.ptc.*;
         let (domains, left) = frame
@@ -261,6 +262,7 @@ where
                 self.search.open_qualifier.* = null;
                 ptc.rollback(mark);
                 return error ResourceErr.BudgetExceeded while trial.outcome matches .budget_exceeded;
+                continue while structural and (trial.outcome matches .no_matching_impl) and trial.entry.is_none();
                 if not (trial.outcome matches .selected(_)) {
                     all = false;
                     break;
@@ -276,8 +278,10 @@ where
         subject: TypeRef,
         key: ResourceKind,
         depth: u32,
+        .structural: bool = false,
     ) -> !ResourceErr Tuple<bool, bool> {
         let id? = self.search.world.*.lookup(.resource(key)) else {
+            return (structural, false) while key matches .send or .sync;
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
             -- from its fields or Once, and a registered trait always wins.
@@ -320,6 +324,9 @@ where
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
             .missing_phase { ... } if key matches .clone or .copy => (false, false),
+            -- A negative marker suppresses field-derived evidence even for
+            -- an empty aggregate. Apply the fallback per constraint branch.
+            .no_matching_impl if key matches .send or .sync => (structural and result.entry.is_none(), false),
             -- Copy is selected by the ordinary search. A bitwise clone
             -- requires no method for classification, but this evidence
             -- cannot dispatch a Clone method.
@@ -338,13 +345,13 @@ where
             .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
                 let reason = ResourceErr.Unresolved(subject, key, result.outcome);
                 let gate? = self.search.open_qualifier.* else {
-                    return (true, false) while self.frame_evidence(query, key)!;
+                    return (true, false) while self.frame_evidence(query, key, structural)!;
                     return error reason;
                 }
                 let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
-                let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
-                let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
+                let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason, structural)!;
+                let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason, structural)!;
                 -- If equality fixes an abstract type head, disagreement
                 -- between the two branches leaves an unresolved witness.
                 -- An owner assumption may still resolve the equation. For
@@ -669,8 +676,10 @@ where
             return error ResourceErr.InvalidCopy(subject, .field_destructor) while fields.drop_fields;
             return error ResourceErr.InvalidCopy(subject, .missing_clone) while not clone;
         }
-        let send = if self.include_sync_markers.* { self.evidence(subject, .send)! } else { false }
-        let sync = if self.include_sync_markers.* { self.evidence(subject, .sync)! } else { false }
+        let send = self.include_sync_markers.*
+            and self.evidence(subject, .send, .structural = fields.owns and fields.send)!;
+        let sync = self.include_sync_markers.*
+            and self.evidence(subject, .sync, .structural = fields.owns and fields.sync)!;
         let result = ResourceTraits {
             is_copy: copy,
             is_clone: clone,
@@ -681,8 +690,8 @@ where
                 or fields.drop_fields
                 or (fields.unresolved_layout and not copy and not linear),
             has_custom_drop: custom,
-            is_send: send or (fields.owns and fields.send),
-            is_sync: sync or (fields.owns and fields.sync),
+            is_send: send,
+            is_sync: sync,
         }
         let drop_start = self.cached_drops.len();
         for k in 0usize..own.len() {
@@ -2305,4 +2314,97 @@ test open_row_producers_postpone_storage_without_erasing_known_obligations {
     std.panic.assert(mixed.has_open_error_row and mixed.traits.is_linear);
     let closed = resource_report(pt.ref, token, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not closed.has_open_error_row and closed.traits.is_linear);
+}
+
+test negative_markers_override_structural_fields_independently {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let family = decls.add();
+    let wrapper = decls.add();
+    let send = decls.add();
+    let sync = decls.add();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    std.panic.assert(decls.set_fields(family, [t].as_slice()));
+    let pat = pool.application(RawTermTag.nominal, family, [t].as_slice());
+    let denied = pool.application(RawTermTag.nominal, family, [TermId.ty_u32].as_slice());
+    let allowed = pool.application(RawTermTag.nominal, family, [TermId.ty_bool].as_slice());
+    let outer = pool.alloc_term(RawTermTag.nominal_nullary, wrapper.raw_u32());
+    std.panic.assert(decls.set_fields(wrapper, [denied].as_slice()));
+
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let gate = builder.requirements([ImplRequirement.equal(t, TermId.ty_u32)].as_slice());
+    let send_opt_out = luna_fcu.ImplEntry {
+        impl_decl: decls.add(),
+        trait_decl: send,
+        subject: pat,
+        phase: .runtime,
+        params: 1u32,
+        constraints: gate,
+        negative: true,
+    }
+    let sync_opt_out = luna_fcu.ImplEntry {
+        impl_decl: decls.add(),
+        trait_decl: sync,
+        subject: outer,
+        phase: .runtime,
+        negative: true,
+    }
+    std.panic.assert(builder.add_for(pool, send_opt_out));
+    std.panic.assert(builder.add_for(pool, sync_opt_out));
+    unit.ref.impl_index.* = builder.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    for base in [TermId.ty_u32, TermId.ty_bool] {
+        protocol_tests.bind(world.ref, .resource(.send), send, TypeRef.pure_core(base));
+        protocol_tests.bind(world.ref, .resource(.sync), sync, TypeRef.pure_core(base));
+    }
+    let first = classify_resource_traits(pt.ref, TypeRef.pure_core(denied), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not first.is_send and first.is_sync);
+    let sibling = classify_resource_traits(pt.ref, TypeRef.pure_core(allowed), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(sibling.is_send and sibling.is_sync);
+    let last = classify_resource_traits(pt.ref, TypeRef.pure_core(outer), world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not last.is_send and not last.is_sync);
+}
+
+test mounted_opt_out_survives_anonymous_lookup_and_repeated_reads {
+    let path = std.fmt.format("/tmp/luna-resources-negative-{}.flimg", std.process.id());
+    let key = do {
+        var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let trait_decl = unit.ref.decls.add();
+        let target = unit.ref.decls.add();
+        std.panic.assert(unit.ref.decls.set_fields(target, Slice<TermId>.empty()));
+        let opt_out = luna_fcu.ImplEntry {
+            impl_decl: unit.ref.decls.add(),
+            trait_decl: trait_decl,
+            subject: unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, target.raw_u32()),
+            phase: .runtime,
+            negative: true,
+        }
+        var builder = luna_fcu.ImplIndexBuilder.new();
+        std.panic.assert(builder.add_for(unit.ref.pool, opt_out));
+        unit.ref.impl_index.* = builder.freeze();
+        unit.export_flimg(luna_base.PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var reader = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let entry = reader.impl_entry(128u32, 0usize).unwrap();
+    let mapped = reader.mapped_candidates(128u32).unwrap();
+    std.panic.assert_eq(mapped.positive_count(), 0usize);
+    std.panic.assert_eq(mapped.first_anonymous(entry.trait_decl), 0usize);
+    std.panic.assert_eq(mapped.after_anonymous(0usize), 1usize);
+    var pt = PerThread<reader.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    world.register(.resource(.sync), entry.trait_decl);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let ty = TypeRef.pure_core(entry.subject);
+    for _ in 0usize..2usize {
+        let traits = classify_resource_traits(pt.ref, ty, world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(traits.is_send and not traits.is_sync);
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
 }

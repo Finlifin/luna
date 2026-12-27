@@ -268,6 +268,12 @@ impl Ranking {
             return Choice.failure(.missing_phase { impl_decl: best.entry.impl_decl, expected: q.phase });
         }
 
+        -- A negative row is a decision, never a body witness. Keep the
+        -- matched row so an automatic marker cannot fill this absence.
+        if best.entry.negative {
+            return Choice { outcome: .no_matching_impl, entry: best.entry, inputs: self.inputs }
+        }
+
         let record = BodyWitnessRecord {
             kind: best.kind,
             trait_decl: best.entry.trait_decl,
@@ -457,11 +463,15 @@ where
 
         var rank = Ranking { inputs: Vec<TypeRef>.new() }
         var choices = Candidates {}
+        let marker = self.world.*.lookup(.resource(.send)) == query.trait_decl
+            or self.world.*.lookup(.resource(.sync)) == query.trait_decl;
         let parallel = self.world.*.lookup(.comptime_trait(query.trait_decl));
         var layer = 0u8;
         while layer < 4u8 {
             choices.clear();
-            self.world.*.append_layer(self.unit.*, query.trait_decl, parallel, head, layer, choices.ref)! {
+            self.world.*.append_layer(
+                self.unit.*, query.trait_decl, parallel, head, layer, choices.ref, .include_negative = marker,
+            )! {
                 e => return Choice.failure(.invalid_image(e)),
             }
             for i in 0usize..choices.len() {
@@ -490,13 +500,11 @@ where
         -- Explicit candidates, pending facts and missing phases keep the
         -- ordinary ranking result.
         return chosen while not (chosen.outcome matches .no_matching_impl)
+            or chosen.entry.is_some()
             or not (query.phase matches .runtime_phase)
             or query.args.len() != 0usize
             or self.world.*.standalone.*;
-        if
-            self.world.*.lookup(.resource(.send)) == query.trait_decl
-                or self.world.*.lookup(.resource(.sync)) == query.trait_decl
-        {
+        if marker {
             return Choice.failure(.budget_exceeded) while self.fuel.* == 0u32;
             return self.closure_marker(query, depth);
         }

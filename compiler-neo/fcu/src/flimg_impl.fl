@@ -204,8 +204,11 @@ impl:impl_access MappedFlimg {
             let _ = by_impl.insert(e.impl_decl, (start, i + 1usize));
             next_subject.push(n);
             next_anonymous.push(n);
-            if not e.inherent and not e.negative {
-                if seen.insert(e.trait_decl) {
+            -- Anonymous selection must observe opt-outs, including while a
+            -- rigid subject waits for a constructor. Trait enumeration for
+            -- extension methods remains positive-only.
+            if not e.inherent {
+                if not e.negative and seen.insert(e.trait_decl) {
                     positive.push(e.trait_decl);
                 }
                 if e.name.is_none() {
