@@ -15,7 +15,7 @@ use fcu::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::affine_cleanup::verify_affine_and_cleanup;
-use crate::codec::SummaryDraft;
+use crate::codec::{FootprintEntry, FootprintKind, FootprintRootKind, Projection, SummaryDraft};
 use crate::driver::{DynVerifyExecutor, ensure_fn_verify_or_diag, verify_body_with_oracle};
 use crate::flow_behavior::verify_flow_and_certify_summary;
 use crate::memory_effects::verify_memory_effects;
@@ -495,8 +495,7 @@ impl CalleeOracle for SccOracle<'_> {
         let meta = self.provider.resolve_meta(pt.fcu, callee);
         let sig = self.provider.resolve_decl_sig(pt, callee);
         let contract = self.provider.resolve_contract(pt, callee);
-        let mut view =
-            CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+        let mut view = CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
         if view.flags.contains(VerifyFlags::TERMINATES)
             && discover_same_pkg_mutual_cycle(pt, callee, self.provider)
         {
@@ -540,6 +539,84 @@ impl CalleeOracle for SccOracle<'_> {
 
     fn is_mutual_cyclic_scc(&self) -> bool {
         self.is_mutual
+    }
+}
+
+/// Recursive substitutions can grow an unbounded language of field paths.
+/// Once a recursive access set keeps growing beyond the precision budget,
+/// use its first field as a conservative prefix. Keep the access flavor:
+/// in particular a dereference must never turn into a by-value receiver read.
+/// Interior kills stay interior. Do not manufacture an allocation-only kill
+/// by truncating a path onto a declared allocation guarantee. Connect targets,
+/// direct kills and moves require exact identity.
+#[derive(Default)]
+struct RecursiveAccesses {
+    allocation_paths: FxHashSet<(u32, u32)>,
+    widened: FxHashSet<(FootprintKind, FootprintRootKind, u32)>,
+}
+
+impl RecursiveAccesses {
+    const PATH_LIMIT: usize = 256;
+
+    fn apply(&self, entries: &mut Vec<FootprintEntry>) {
+        if self.widened.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for fp in entries.iter_mut() {
+            if !self.widened.contains(&(fp.kind, fp.root_kind, fp.slot)) {
+                continue;
+            }
+            let path = &fp.field_or_target;
+            if fp.kind == FootprintKind::Kill {
+                let Projection::InteriorPath(parts) = path else {
+                    continue;
+                };
+                if parts.len() <= 1 || self.allocation_paths.contains(&(fp.slot, parts[0])) {
+                    continue;
+                }
+            }
+            let parent = match path {
+                Projection::Path(v) if v.len() > 1 => Projection::Field(v[0]),
+                Projection::InteriorPath(v) if v.len() > 1 => Projection::interior_fields(&v[..1]),
+                Projection::DerefPath(v) if v.len() > 1 => Projection::deref_fields(&v[..1]),
+                _ => continue,
+            };
+            debug_assert!(parent.covers(path));
+            fp.field_or_target = parent;
+            changed = true;
+        }
+        if changed {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+    }
+
+    fn join(&mut self, cur: &mut SummaryDraft, mut next: SummaryDraft) -> bool {
+        self.apply(&mut next.footprint);
+        let before = cur.footprint.len();
+        let changed = cur.join_monotone(&next);
+        if cur.footprint.len() > before && cur.footprint.len() > Self::PATH_LIMIT {
+            // The first round is the non-recursive seed. Do not widen a
+            // large finite footprint merely because its function recurses.
+            if before != 0 {
+                let mut counts = FxHashMap::default();
+                for fp in &cur.footprint {
+                    if matches!(fp.kind, FootprintKind::Read | FootprintKind::Write)
+                        || (fp.kind == FootprintKind::Kill && fp.field_or_target.is_interior())
+                    {
+                        let key = (fp.kind, fp.root_kind, fp.slot);
+                        let count = counts.entry(key).or_insert(0usize);
+                        *count += 1;
+                        if *count > Self::PATH_LIMIT {
+                            self.widened.insert(key);
+                        }
+                    }
+                }
+                self.apply(&mut cur.footprint);
+            }
+        }
+        changed
     }
 }
 
@@ -593,6 +670,7 @@ pub fn run_scc_kleene_fixpoint(
     }
 
     // 2. Monotone Kleene fixed-point iteration in canonical `DeclId` order.
+    let mut accesses = FxHashMap::<DeclId, RecursiveAccesses>::default();
     let mut converged = false;
     for _round in 0..max_rounds {
         let mut changed = false;
@@ -617,7 +695,20 @@ pub fn run_scc_kleene_fixpoint(
                 &mut oracle,
             );
             if let Some(cur) = scc_table.get_mut(&decl) {
-                if cur.join_monotone(&next_draft) {
+                let bounds = accesses.entry(decl).or_insert_with(|| {
+                    use fcu::decl_table::SignatureGuarantee;
+                    let mut bounds = RecursiveAccesses::default();
+                    if let Some(sig) = provider.resolve_decl_sig(pt, decl) {
+                        let words = pt.fcu.pool.extra_slice(sig.result_guarantees);
+                        for effect in SignatureGuarantee::decode(words) {
+                            if let SignatureGuarantee::KillAllocationPath(slot, [field]) = effect {
+                                bounds.allocation_paths.insert((slot, *field));
+                            }
+                        }
+                    }
+                    bounds
+                });
+                if bounds.join(cur, next_draft) {
                     changed = true;
                 }
             }
@@ -758,6 +849,9 @@ pub fn run_scc_kleene_fixpoint(
             }
             draft.flags = draft.flags.with(VerifyFlags::CONSERVATIVE_FALLBACK);
         }
+        if let Some(accesses) = accesses.get(&decl) {
+            accesses.apply(&mut draft.footprint);
+        }
         draft.canonicalize();
 
         if let Some(diag) = first_err {
@@ -820,4 +914,77 @@ pub fn run_scc_kleene_fixpoint(
             "SCC leader missing from SCC member verification results",
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_access_widening_covers_all_children_and_stabilizes() {
+        let mut accesses = RecursiveAccesses::default();
+        let mut cur = SummaryDraft::scc_bottom(ContractBoundary::Private, fcu::SafetyLevel::Safe);
+        let mut seed = cur.clone();
+        for kind in [
+            FootprintKind::Read,
+            FootprintKind::Write,
+            FootprintKind::Kill,
+        ] {
+            for root in [7, 9] {
+                for field in 0..64 {
+                    seed.footprint.push(FootprintEntry {
+                        kind,
+                        root_kind: FootprintRootKind::Param,
+                        slot: 0,
+                        field_or_target: Projection::deref_fields(&[root, field]),
+                    });
+                }
+            }
+        }
+        assert!(accesses.join(&mut cur, seed.clone()));
+        assert_eq!(cur.footprint.len(), seed.footprint.len());
+        let mut expanded = seed.clone();
+        for fp in &seed.footprint {
+            if fp.kind != FootprintKind::Kill {
+                for child in 0..3 {
+                    let mut next = fp.clone();
+                    next.field_or_target = fp.field_or_target.project(&Projection::Field(child));
+                    expanded.footprint.push(next);
+                }
+            }
+        }
+        assert!(accesses.join(&mut cur, expanded.clone()));
+        assert_eq!(cur.footprint.len(), 128 + 4);
+        for fp in &expanded.footprint {
+            assert!(cur.footprint.iter().any(|bound| bound.kind == fp.kind
+                && bound.slot == fp.slot
+                && matches!(bound.field_or_target, Projection::DerefPath(_))
+                && bound.field_or_target.covers(&fp.field_or_target)));
+        }
+        assert!(!accesses.join(&mut cur, expanded));
+    }
+
+    #[test]
+    fn recursive_interior_kills_preserve_exact_allocation_guarantees() {
+        let mut bounds = RecursiveAccesses::default();
+        bounds.allocation_paths.insert((0, 8));
+        let mut cur = SummaryDraft::scc_bottom(ContractBoundary::Private, fcu::SafetyLevel::Safe);
+        let mut next = cur.clone();
+        let kill = |path: &[u32]| FootprintEntry {
+            kind: FootprintKind::Kill,
+            root_kind: FootprintRootKind::Param,
+            slot: 0,
+            field_or_target: Projection::interior_fields(path),
+        };
+        next.footprint.push(kill(&[8, 1]));
+        assert!(bounds.join(&mut cur, next.clone()));
+        for i in 0..300 {
+            next.footprint.push(kill(&[1, 17, i, 0]));
+        }
+        assert!(bounds.join(&mut cur, next.clone()));
+        assert!(cur.footprint.contains(&kill(&[8, 1])));
+        assert!(cur.footprint.contains(&kill(&[1])));
+        assert_eq!(cur.footprint.len(), 2);
+        assert!(!bounds.join(&mut cur, next));
+    }
 }
