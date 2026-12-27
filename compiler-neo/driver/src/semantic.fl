@@ -231,7 +231,7 @@ fn publish_upstream_cache(
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
         .expand(
-            up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers.as_slice(),
+            up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers,
             .cancel = cancel,
         )! {
         _ => return false,
@@ -721,7 +721,7 @@ where
                     fc,
                     all_files.as_slice(),
                     problems.ref,
-                    .structural_markers = markers.as_slice(),
+                    .structural_markers = markers,
                     .first_application_file = pre_user_count,
                     .cancel = cancel,
                 )!;
@@ -1297,7 +1297,7 @@ where
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
     let (generated, replay) = derivations.expand_cached(
-        fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice(), .cancel = cancel,
+        fc, files.as_slice(), problems.ref, .structural_markers = markers, .cancel = cancel,
         .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
         .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
     )!;

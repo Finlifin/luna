@@ -259,19 +259,10 @@ where
         return false;
     }
 
-    var dirty_prods = compiled.dirty_products;
-    dirty_prods.reverse();
-    while dirty_prods.pop() is dp? do {
-        products.push(dp);
-    }
-    var dirty_synths = compiled.dirty_synth_products;
-    dirty_synths.reverse();
-    while dirty_synths.pop() is sp? do {
-        products.push(sp);
-    }
-    var new_ro = compiled.new_rodata;
-    new_ro.reverse();
-    while new_ro.pop() is rp? do {
+    products.append(compiled.dirty_products.ref);
+    products.append(compiled.dirty_synth_products.ref);
+    compiled.new_rodata.ref.reverse();
+    while compiled.new_rodata.ref.pop() is rp? do {
         let kh = codegen_cache.hash_atom_key(rp.header.key);
         continue while seen_extras.contains(kh);
         let _ = seen_extras.insert(kh);
@@ -319,11 +310,7 @@ where
             inc_ctx.owners.as_slice(),
             compiled.replaced_keys.ref,
             compiled.replaced_decls.ref,
-            compiled.dirty_units.as_slice(),
-            compiled.dirty_syms.as_slice(),
-            compiled.dirty_aug_hashes.as_slice(),
-            compiled.dirty_takes_ctx.as_slice(),
-            compiled.dirty_max_frames.as_slice(),
+            compiled.ref,
             encoded_batch.ref,
             compiled.uses_effect_rt,
             compiled.next_synth_serial,

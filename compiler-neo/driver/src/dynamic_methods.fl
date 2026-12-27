@@ -53,7 +53,7 @@ impl Discovery {
         subject: TermId,
         erased: TermId,
         selected: DeclId,
-        args: Slice<TypeRef>,
+        args: *Vec<TypeRef>,
     ) -> !DriverErr void where quote fc: *Fcu {
         let tag = fc.pool.tag_of(erased);
         var params = Vec<TypeRef>.new();
@@ -81,7 +81,7 @@ impl Discovery {
 
             let id = method(fc, selected, declaration.name)!;
             let sig = runtime_signature(fc, id)!.ok_or(DriverErr.CompilationFailed)!;
-            let signature = fc.pool.try_instantiate(TypeRef.pure_core(sig), args).unwrap();
+            let signature = fc.pool.try_instantiate(TypeRef.pure_core(sig), args.as_slice()).unwrap();
 
             return error codegen
                 .failure(
@@ -121,7 +121,7 @@ impl Discovery {
                     ) while fc.pool.extra_word(signature.core, j) != expected;
             }
 
-            let target = queue.root(id, .arguments = args)! {
+            let target = queue.root(id, .arguments = args.as_slice())! {
                 e => return error codegen.failure(fc, id, "dynamic dispatch", e'tag_name),
             }
 
@@ -186,7 +186,7 @@ impl Discovery {
                 typed
             }
 
-            self.bind(queue, cast.iface, cast.subject.core, erased, cast.selected, args.as_slice())!;
+            self.bind(queue, cast.iface, cast.subject.core, erased, cast.selected, args.ref)!;
         }
     }
 }

@@ -87,7 +87,7 @@ impl Evaluation {
     }
 
     fn region(
-        *self, g: *FlowGraph, r: FlowRegionId, imports: Slice<SymId>, data: *RodataTable, depth: usize,
+        *self, g: *FlowGraph, r: FlowRegionId, imports: *Vec<SymId>, data: *RodataTable, depth: usize,
         .begin: usize = 0usize, .end: ?usize = null,
     ) -> ?Cell {
         let result = self.walk(g, r, imports, data, depth, begin, end, end.is_none())?;
@@ -99,7 +99,7 @@ impl Evaluation {
     }
 
     fn walk(
-        *self, g: *FlowGraph, r: FlowRegionId, imports: Slice<SymId>, data: *RodataTable,
+        *self, g: *FlowGraph, r: FlowRegionId, imports: *Vec<SymId>, data: *RodataTable,
         depth: usize, begin: usize, end: ?usize, whole: bool,
     ) -> ?Outcome {
         return null while depth > 12usize;
@@ -282,7 +282,7 @@ impl Evaluation {
 -- At most 256 evaluations of a small acyclic graph. Reject on the first
 -- unknown rather than using any subset of the observations as a profile.
 fn byte_predicate(
-    unit: *IirUnit, graph: *FlowGraph, imports: Slice<SymId>, data: *RodataTable,
+    unit: *IirUnit, graph: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
 ) -> ?Tuple<u64, u64, Vec<u8>> {
     return null while unit.return_ty.*.term() != TermId.ty_bool or unit.params.len() != 1usize
         or unit.params.get(0usize)?.ty.term() != TermId.ty_u8 or not unit.env_params.is_empty()
@@ -319,7 +319,7 @@ fn checked_byte_map(
     begin: usize,
     end: usize,
     id: FlowNodeId,
-    imports: Slice<SymId>,
+    imports: *Vec<SymId>,
     data: *RodataTable,
 ) -> ?Vec<u8> {
     let pkt = g.decode_packet(id)?;
@@ -451,7 +451,7 @@ fn prefix_is_local(g: *FlowGraph, middle: FlowRegionId) -> bool {
 
 fn byte_dispatch(
     g: *FlowGraph, rid: FlowRegionId, begin: usize, input: FlowValId,
-    mapped: FlowNodeId, values: Slice<u8>, imports: Slice<SymId>, data: *RodataTable,
+    mapped: FlowNodeId, values: Slice<u8>, imports: *Vec<SymId>, data: *RodataTable,
 ) -> ?Tuple<Dispatch, Vec<u8>> {
     let row = g.region_row(rid)?;
     var pos = begin;
@@ -658,9 +658,9 @@ fn fold_byte_selections(
             if hot.op == .bit_index { has_index = true; }
             continue while not has_index or hot.op != .int_binary or k - begin < 7usize;
             budget -= 1usize;
-            let bytes? = checked_byte_map(g, rid, src, begin, k + 1usize, id, imports.as_slice(), data) else { continue; }
+            let bytes? = checked_byte_map(g, rid, src, begin, k + 1usize, id, imports, data) else { continue; }
             for i in copied..k { nodes.push(g.extra_word(start + i).unwrap()); }
-            if byte_dispatch(g, rid, k + 1usize, src, id, bytes.as_slice(), imports.as_slice(), data) is pair? do {
+            if byte_dispatch(g, rid, k + 1usize, src, id, bytes.as_slice(), imports, data) is pair? do {
                 let (plan, routes) = pair;
                 let map = data.intern_byte_map(fc, routes)! { _ => return error DriverErr.CompilationFailed, }
                 let slot = imports.len().as(u32);

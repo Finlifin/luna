@@ -224,14 +224,15 @@ struct IncBundle {
     instances: Vec<IncInstanceEntry>,
     extras: Vec<IncExtraEntry>,
     ver_summaries: Vec<IncVerifiedEntry>,
-    raw_buf: Vec<u8>,
+    raw_buf: ?Vec<u8>,
     payload_off: usize,
     payload_len: usize,
 }
 
 impl IncBundle {
     fn payload_slice(*self) -> &self Slice<u8> {
-        let base = self.raw_buf.as_slice();
+        let raw? = self.raw_buf else { std.panic.panic("bundle payload is in use"); }
+        let base = raw.as_slice();
         let off = self.payload_off.*;
         let end = off + self.payload_len.*;
         base.slice(off, end).unwrap()
@@ -1171,13 +1172,33 @@ fn compute_callee_sig_digest(
     h.finish_128()
 }
 
+-- Transfer the allocation for the duration of decoding. Restore it on
+-- both success and malformed input, before callers inspect the bundle.
 fn decode_bundle_products(
     bundle: *IncBundle,
     strings: *StringPool,
     skip_keys: ?*HashSet<PhysicalCodegenKey>,
     .skip_owner_decls: ?*HashSet<DeclId> = null,
 ) -> ?Vec<CguProduct> {
-    let payload = bundle.payload_slice();
+    let raw = bundle.raw_buf.take()?;
+    let off = bundle.payload_off.*;
+    let result = if raw.as_slice().slice(off, off + bundle.payload_len.*) is bytes? do {
+        decode_payload(bundle, bytes, strings, skip_keys, .skip_owner_decls = skip_owner_decls)
+    } else { null }
+    bundle.raw_buf.* = raw;
+    result
+}
+
+fn decode_payload(
+    bundle: *IncBundle,
+    payload: Slice<u8>,
+    strings: *StringPool,
+    skip_keys: ?*HashSet<PhysicalCodegenKey>,
+    .skip_owner_decls: ?*HashSet<DeclId> = null,
+) -> ?Vec<CguProduct>
+where
+    requires separated(strings.meta_view(), payload),
+{
     var out = Vec<CguProduct>.with_capacity(bundle.instances.len() + bundle.extras.len() + 4usize);
     for i in 0usize..bundle.instances.len() {
         let inst = bundle.instances[i];
@@ -1558,11 +1579,7 @@ fn persist_spliced_bundle(
     cur_owners: Slice<IncOwnerEntry>,
     replaced_keys: *HashSet<PhysicalCodegenKey>,
     replaced_decls: *HashSet<DeclId>,
-    dirty_units: Slice<IirUnit>,
-    dirty_syms: Slice<SymId>,
-    dirty_aug_hashes: Slice<Digest128>,
-    dirty_takes_ctx: Slice<bool>,
-    dirty_max_frames: Slice<?u32>,
+    compiled: *native_pipeline_lower.IncrementalCompileOutput,
     encoded_batch: *DirtyEncodedBatch,
     uses_effect_rt: bool,
     next_synth_serial: u32,
@@ -1574,10 +1591,10 @@ where
 
     var abi_by_key =
         HashMap<PhysicalCodegenKey, Digest128>
-            .with_capacity(old_bundle.instances.len() + dirty_units.len());
+            .with_capacity(old_bundle.instances.len() + compiled.dirty_units.len());
     var sym_by_key =
         HashMap<PhysicalCodegenKey, SymId>
-            .with_capacity(old_bundle.instances.len() + dirty_units.len());
+            .with_capacity(old_bundle.instances.len() + compiled.dirty_units.len());
     for i in 0usize..old_bundle.instances.len() {
         let inst = old_bundle.instances[i];
         let _ = abi_by_key.insert(inst.physical_key.*, inst.abi_sig_hash.*);
@@ -1585,10 +1602,10 @@ where
             let _ = sym_by_key.insert(inst.physical_key.*, isym);
         }
     }
-    for i in 0usize..dirty_units.len() {
-        let u = dirty_units[i];
+    for i in 0usize..compiled.dirty_units.len() {
+        let u = compiled.dirty_units[i];
         let _ = abi_by_key.insert(u.physical_key.*, u.abi_sig_hash.*);
-        let _ = sym_by_key.insert(u.physical_key.*, dirty_syms[i].*);
+        let _ = sym_by_key.insert(u.physical_key.*, compiled.dirty_syms[i].*);
     }
     let old_payload = old_bundle.payload_slice();
 
@@ -1654,8 +1671,8 @@ where
         payload_cursor += len;
     }
 
-    var dirty_inst_off = Vec<u32>.with_capacity(dirty_units.len());
-    for i in 0usize..dirty_units.len() {
+    var dirty_inst_off = Vec<u32>.with_capacity(compiled.dirty_units.len());
+    for i in 0usize..compiled.dirty_units.len() {
         let blen = encoded_batch.unit_blobs[i].len();
         return while payload_cursor > u32.MAX.as(usize) or blen > u32.MAX.as(usize);
         dirty_inst_off.push(payload_cursor.as(u32));
@@ -1672,9 +1689,9 @@ where
     return while payload_cursor > u32.MAX.as(usize);
 
     -- Refresh verified summaries for re-verified dirty decls while keeping unchanged ones.
-    var updated_verified = HashMap<DeclId, IncVerifiedEntry>.with_capacity(dirty_units.len());
-    for i in 0usize..dirty_units.len() {
-        let did = dirty_units[i].key.decl.*;
+    var updated_verified = HashMap<DeclId, IncVerifiedEntry>.with_capacity(compiled.dirty_units.len());
+    for i in 0usize..compiled.dirty_units.len() {
+        let did = compiled.dirty_units[i].key.decl.*;
         continue while updated_verified.contains_key(did);
         if capture_verified_entry(fc, did) is entry? do {
             let _ = updated_verified.insert(did, entry);
@@ -1686,15 +1703,15 @@ where
         continue while updated_verified.contains_key(did);
         kept_ver_indices.push(i);
     }
-    var new_ver_list = Vec<IncVerifiedEntry>.with_capacity(dirty_units.len());
-    for i in 0usize..dirty_units.len() {
-        let did = dirty_units[i].key.decl.*;
+    var new_ver_list = Vec<IncVerifiedEntry>.with_capacity(compiled.dirty_units.len());
+    for i in 0usize..compiled.dirty_units.len() {
+        let did = compiled.dirty_units[i].key.decl.*;
         if updated_verified.remove(did) is entry? do {
             new_ver_list.push(entry);
         }
     }
 
-    let n_inst_total = kept_inst_idx.len() + dirty_units.len();
+    let n_inst_total = kept_inst_idx.len() + compiled.dirty_units.len();
     let n_ex_total = kept_ex_idx.len() + encoded_batch.extra_blobs.len();
     let n_ver_total = kept_ver_indices.len() + new_ver_list.len();
 
@@ -1756,11 +1773,11 @@ where
         inc_push_u32(out.ref, inst.flprod_len.*);
     }
 
-    for i in 0usize..dirty_units.len() {
-        let u = dirty_units[i];
+    for i in 0usize..compiled.dirty_units.len() {
+        let u = compiled.dirty_units[i];
         let pk = u.physical_key.*;
         var flags = 0u8;
-        if dirty_takes_ctx[i].* {
+        if compiled.dirty_takes_ctx[i].* {
             flags = bit_or(flags, INC_INST_TAKES_CTX);
         }
         if u.behavior.has_capturing_effect.* {
@@ -1773,14 +1790,14 @@ where
             flags = bit_or(flags, INC_INST_IS_TEST);
         }
         var max_frame = 0u32;
-        if dirty_max_frames[i].* is bound? do {
+        if compiled.dirty_max_frames[i].* is bound? do {
             flags = bit_or(flags, INC_INST_HAS_MAX_FRAME);
             max_frame = bound;
         }
         if unit_has_dyn_dispatch(u) {
             flags = bit_or(flags, INC_INST_HAS_DYN_DISPATCH);
         }
-        let sym_str = fc.strings.get(dirty_syms[i].*).unwrap_or("");
+        let sym_str = fc.strings.get(compiled.dirty_syms[i].*).unwrap_or("");
         let owner_bh = body_by_decl.get(pk.decl).unwrap_or(Digest128.ZERO);
         let callee_sig = compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
         inc_push_u32(out.ref, pk.decl.raw_u32());
@@ -1789,7 +1806,7 @@ where
         inc_push_d128(out.ref, pk.dispatch_hash);
         inc_push_str(out.ref, sym_str);
         inc_push_d256(out.ref, u.content_hash.*);
-        inc_push_d128(out.ref, dirty_aug_hashes[i].*);
+        inc_push_d128(out.ref, compiled.dirty_aug_hashes.get(i).unwrap());
         inc_push_d128(out.ref, u.abi_sig_hash.*);
         inc_push_d128(out.ref, u.verified_hash.*);
         inc_push_d128(out.ref, owner_bh);
@@ -1829,7 +1846,7 @@ where
         let (rs, re) = copy_ranges.get(ri).unwrap();
         out.extend_from_slice(old_payload.slice(rs, re).unwrap());
     }
-    for i in 0usize..dirty_units.len() {
+    for i in 0usize..compiled.dirty_units.len() {
         out.extend_from_slice(encoded_batch.unit_blobs[i].as_slice());
     }
     for i in 0usize..encoded_batch.extra_blobs.len() {

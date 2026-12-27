@@ -317,7 +317,7 @@ fn expand(
     fc: *Fcu,
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
-    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+    .structural_markers: Vec<DeclId> = Vec<DeclId>.new(),
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .cancel: ?*cancellation.Token = null,
@@ -333,7 +333,7 @@ fn expand_cached(
     fc: *Fcu,
     files: Slice<FileHir>,
     diags: *Vec<CompilerDiag>,
-    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+    .structural_markers: Vec<DeclId> = Vec<DeclId>.new(),
     .only_file: ?source_map.FileId = null,
     .first_application_file: usize = 0usize,
     .saved: ?Vec<Saved> = null,
@@ -445,7 +445,7 @@ fn expand_cached(
                     continue;
                 }
 
-                if not explicit and is_structural_marker(fc, files, structural_markers, file, head) {
+                if not explicit and is_structural_marker(fc, files, structural_markers.as_slice(), file, head) {
                     if unchanged is source_hits? do {
                         let key = Origin {
                             site: i,
@@ -662,10 +662,12 @@ test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_expli
     }
 
     -- 1. Canonical marker list expands `Send` and `Sync` into safe `impl_trait_def`s with `flags == 1u16` guards.
-    let markers = [send_decl.unwrap(), sync_decl.unwrap()];
+    var markers = Vec<DeclId>.new();
+    markers.push(send_decl.unwrap());
+    markers.push(sync_decl.unwrap());
     var problems = Vec<CompilerDiag>.new();
     var generated =
-        expand(fc.ref, files.as_slice(), problems.ref, .structural_markers = markers.as_slice()).unwrap();
+        expand(fc.ref, files.as_slice(), problems.ref, .structural_markers = markers).unwrap();
     std.panic.assert(problems.is_empty());
     std.panic.assert_eq(generated.len(), 2usize);
     for i in 0usize..generated.len() {
@@ -689,10 +691,11 @@ test structural_marker_derivation_expands_send_sync_and_rejects_spoofed_or_expli
     }
 
     -- 2. When canonical markers are supplied, non-listed `unsafe trait Send {}` is rejected (no spoofing).
-    let only_fake = [fake_decl.unwrap()];
+    var only_fake = Vec<DeclId>.new();
+    only_fake.push(fake_decl.unwrap());
     var spoof_problems = Vec<CompilerDiag>.new();
     let spoof_gen =
-        expand(fc.ref, files.as_slice(), spoof_problems.ref, .structural_markers = only_fake.as_slice())
+        expand(fc.ref, files.as_slice(), spoof_problems.ref, .structural_markers = only_fake)
             .unwrap();
     std.panic.assert(spoof_gen.is_empty());
     std.panic.assert_eq(spoof_problems.len(), 2usize);
