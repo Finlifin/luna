@@ -63,6 +63,7 @@ fn function_attributes(ir: str, prefix: str) -> String {
 test native_byval_and_effectful_functions_keep_memory_and_control_contracts {
     let root = "compiler-neo/driver/fixtures/wave5/sysroot";
     native("byval.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root);
+    native("byval_sret.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root);
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     var engine = DriverEngine.new(opts);

@@ -198,14 +198,14 @@ impl:calls Writer {
         let indirect = output.class == .indirect_sret;
         let wire = if indirect { LlvmTypeKind.unit_type } else { output.wire_ty }
         var sig = Vec<LlvmTypeKind>.new();
-        var args = Vec<llvm_kit.Value>.new();
+        var lowered = Vec<Operand>.with_capacity(values.len() + indirect.select(1usize, 0usize));
 
         var plans = Vec<backend.CAbiParamPlan>.new();
         var storage: ?SlotRef = null;
         if indirect {
             storage = self.ir.alloc_slot(k);
             sig.push(.pointer);
-            args.push(self.ir.get(storage.unwrap().ptr));
+            lowered.push(emit_fn.pointer(storage.unwrap().ptr));
             plans.push(output);
         }
 
@@ -242,11 +242,18 @@ impl:calls Writer {
             if i < fixed_limit {
                 sig.push(plan.wire_ty);
             }
-            args.push(self.ir.resolve_value(value));
+            lowered.push(value);
             plans.push(plan);
         }
 
         let barrier = if site is id? do { self.push_barrier(id) } else { null }
+        -- Materializing a byval argument or installing a barrier may
+        -- grow the value table. Resolve stable operand indices only
+        -- after all preparatory instructions have been emitted.
+        var args = Vec<llvm_kit.Value>.with_capacity(lowered.len());
+        for i in 0usize..lowered.len() {
+            args.push(self.ir.resolve_value(lowered.get(i).unwrap()));
+        }
         var def: ?llvm_kit.Function = null;
         let call = if code is addr? do {
             let result: ?llvm_kit.Type = if wire == .unit_type { null } else { self.ir.ty(wire) }
