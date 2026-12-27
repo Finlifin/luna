@@ -42,6 +42,7 @@ struct Argument {
     extended: bool = false,
     c_argument: bool = false,
     static_input: bool = false,
+    default_binding: ?ExprId = null,
     value: ?ExprId = null,
     semantic: ?TypeRef = null,
 }
@@ -2042,6 +2043,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             + a.by_ref.select(1u32, 0u32),
                     ),
                 );
+            if a.default_binding is binding? do {
+                steps.push(binding);
+            }
             let original = a.value.unwrap();
             let value = if a.by_ref and (temporary_receiver(self.unit.*.body.body, original)!) {
                 self.materialize(n, original, .mutable = true, .is_comptime = true)!.append(steps.ref)
@@ -2686,6 +2690,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.issues.truncate(issues_mark);
                 for i in 0usize..args.len() {
                     args[i].value.* = saved_values.get(i).unwrap();
+                    args[i].default_binding.* = null;
                 }
 
                 for k in 0usize..unsolved_ext.len() {

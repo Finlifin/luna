@@ -45,11 +45,18 @@ struct OccurrenceFact {
 
 derive Clone, Copy for OccurrenceFact;
 
+enum DefaultInput {
+    frozen(TypeRef),
+    supplied(ExprId),
+}
+
+derive Clone, Copy for DefaultInput;
+
 struct DefaultParamBinding {
     owner: DeclId,
     name: SymId,
     domain: TypeRef,
-    value: TypeRef,
+    value: DefaultInput,
     is_clause: bool,
 }
 
@@ -662,17 +669,21 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue while bound.owner != default_owner
                         or bound.name != name
                         or bound.is_clause != want_clause;
-                    if fc.pool.sort(bound.value.core) == .ty {
+                    let value = bound.value match {
+                        .supplied(expr) => return expr,
+                        .frozen(term) => term,
+                    }
+                    if fc.pool.sort(value.core) == .ty {
                         return self
                             .emit(
                                 n,
                                 RawOp.type_value,
-                                pack2(bound.value.core.raw_u32(), bound.value.env.raw_u32()),
+                                pack2(value.core.raw_u32(), value.env.raw_u32()),
                                 ty(TermId.ty_type),
                             );
                     }
                     return self
-                        .emit(n, RawOp.comptime_value, bound.value.core.raw_u32().as(u64), bound.domain);
+                        .emit(n, RawOp.comptime_value, value.core.raw_u32().as(u64), bound.domain);
                 }
             }
         }

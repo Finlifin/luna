@@ -179,6 +179,12 @@ test method_rows_ignore_the_enclosing_type_carrier_prefix {
     assert_instance_exit(source, "row-prefix");
 }
 
+test comptime_defaults_reuse_supplied_values_in_source_order {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/default_inputs.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "default_inputs");
+}
+
 test numeric_conversions_and_comparisons_consume_comptime_inputs {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/numeric_boundary.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

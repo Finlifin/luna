@@ -315,6 +315,28 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .aborted
     }
 
+    -- A default may mention an earlier argument more than once. Bind
+    -- nonconstant comptime operands before their first dependent supplier.
+    -- Their initializers are emitted by the call packet in source order.
+    fn stage_default_inputs(*self, source: *UnitInput, args: *Vec<Argument>, end: usize) -> !ElabErr void {
+        for i in 0usize..end {
+            let arg = args.get(i).unwrap();
+            continue while arg.default_binding.is_some() or arg.by_ref or arg.semantic.is_some();
+            let expr? = arg.value else { continue; }
+            let body = self.unit.*.body.body;
+            let view = BodyExprView<.body = body> { id: expr }
+            continue while view matches .constant(_);
+            let node = if arg.defaulted {
+                source.hir.node(arg.source).ok_or(ElabErr.InvalidCall)!
+            } else {
+                self.node(arg.source)
+            }
+            let temp = self.materialize(node, expr, .is_comptime = true)!;
+            args[i].default_binding.* = temp.binding;
+            args[i].value.* = temp.value;
+        }
+    }
+
     fn bind_default_params(
         *self,
         source: UnitInput,
@@ -343,6 +365,21 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let arg = args[j].*;
                     continue while arg.index != idx
                         or (not arg.static_input and not owner.modifiers.is_comptime);
+                    if owner.modifiers.is_comptime and arg.semantic.is_none() {
+                        let expr? = arg.value else { break; }
+                        self
+                            .default_params
+                            .push(
+                                DefaultParamBinding {
+                                    owner: decl,
+                                    name: name,
+                                    domain: self.value_type(expr),
+                                    value: .supplied(expr),
+                                    is_clause: false,
+                                },
+                            );
+                        break;
+                    }
                     let resolved: ?TypeRef = if arg.semantic is bound? do {
                         bound
                     } else if arg.value is expr? do {
@@ -370,7 +407,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 owner: decl,
                                 name: name,
                                 domain: domain,
-                                value: val,
+                                value: .frozen(val),
                                 is_clause: false,
                             },
                         );
@@ -403,7 +440,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             owner: decl,
                             name: name,
                             domain: domain,
-                            value: frozen,
+                            value: .frozen(frozen),
                             is_clause: true,
                         },
                     );
@@ -588,6 +625,15 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let previous = self.staging.*;
             self.staging.* = previous or staged;
             let default_mark = self.default_params.len();
+            if staged and a.defaulted {
+                self.stage_default_inputs(source.ref, args, i)! {
+                    err => {
+                        self.staging.* = previous;
+                        self.result_context.* = old;
+                        return error err;
+                    },
+                }
+            }
             if a.defaulted {
                 if target is d? do {
                     self.bind_default_params(source, d, a.index, args.as_slice(), metas.as_slice())! {
