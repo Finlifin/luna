@@ -34,12 +34,23 @@ template 用于函数、quote 函数与测试模板；quote 也用于参数角�
 以下拼写保留供专门语法使用，本表不赋予它们新的构造语义：
 
 ~~~text
-Fn  axiom  default  extend  ghost  lemma  move  opaque  opens  static
+Fn  axiom  extend  ghost  lemma  opaque  opens  static
 ~~~
 
-预留不等于可以按其他语言同名构造使用。已定义属性路径中的成员名按路径位置解释，例如 attrs.derivation.default；该成员不使 default 成为一个普通的顶层绑定名。
+`default` 和 `move` 都是普通标识符，可以用作声明名、参数名、局部绑定名、成员名和导入别名。它们与其他标识符遵循相同的作用域、可见性和遮蔽规则。
 
-同一规则也适用于导入路径，例如 `use attrs.derivation.default as automatic` 或 `use attrs.derivation.{default as automatic}`；分组中的 default 仍是已限定路径的成员。重命名后可通过普通标识符 automatic 引用它，不能写成 `as default` 来建立普通绑定。
+~~~flurry
+mod values {
+    pub fn default() -> u32 { 1u32 }
+}
+
+use values.default as move;
+
+fn read() -> u32 {
+    let default = move();
+    default
+}
+~~~
 
 Type、Any、any、u32、attrs、builtin、extern 等名称不因常用或内置就自动成为关键字。它们按各自声明、值或内置命名环境的规则解析。函数 ABI 使用 `^attrs.abi(.c)` 等属性指定，不存在 extern 修饰语法。单独的 _ 是通配符标点，其含义由表达式、模式或参数位置决定。
 

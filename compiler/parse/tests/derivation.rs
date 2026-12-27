@@ -97,26 +97,33 @@ fn malformed_strategy_headers_and_bodies_are_rejected() {
 }
 
 #[test]
-fn default_is_reserved_as_binding_and_allowed_as_qualified_member() {
-    let (ast, root) = declaration("attrs.derivation.default").unwrap();
-    assert_eq!(ast.get_node_kind(root), Some(NodeKind::ExprStatement));
-    assert_eq!(
-        ast.get_node_kind(ast.get_children(root)[0]),
-        Some(NodeKind::Projection)
-    );
-    // Reserved keyword `default` is forbidden as an ordinary local binding or import alias
-    // per docs/basics/lexical.md:37-42.
-    for text in [
-        "use attrs.derivation.default as default",
-        "use attrs.derivation.{default as default}",
-        "let default = true;",
-    ] {
-        assert!(declaration(text).is_err(), "expected rejection for: {text}");
+fn default_and_move_are_ordinary_identifiers() {
+    for name in ["default", "move"] {
+        let (ast, root) = declaration(&format!("values.{name}")).unwrap();
+        assert_eq!(ast.get_node_kind(root), Some(NodeKind::ExprStatement));
+        assert_eq!(
+            ast.get_node_kind(ast.get_children(root)[0]),
+            Some(NodeKind::Projection)
+        );
+        for text in [
+            format!("use values.{name} as {name}"),
+            format!("use values.{{other as {name}}}"),
+            format!("let {name} = true;"),
+            format!("let ({name}, other) = pair;"),
+            format!("fn {name}(value: u32) -> u32 {{ value }}"),
+            format!("fn read({name}: u32) -> u32 {{ {name} }}"),
+        ] {
+            declaration(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        }
+    }
+    for name in ["Itself", "ghost", "opaque"] {
+        assert!(declaration(&format!("use values.other as {name}")).is_err());
+        assert!(declaration(&format!("let {name} = true;")).is_err());
     }
 }
 
 #[test]
-fn reserved_default_member_is_available_in_qualified_imports() {
+fn default_member_is_available_in_qualified_imports() {
     for text in [
         "use attrs.derivation.default",
         "use attrs.derivation.default as automatic",
@@ -186,8 +193,8 @@ fn multi_trait_derive_parses_traits_trailing_comma_and_per_trait_strategies() {
 #[test]
 fn reserved_and_contextual_keywords_escape_in_member_and_path_positions() {
     let keywords = [
-        "static", "inline", "case", "catch", "atomic", "spec", "verified", "ghost", "move",
-        "opaque", "opens", "extend", "axiom", "lemma", "Fn",
+        "static", "inline", "case", "catch", "atomic", "spec", "verified", "ghost", "opaque",
+        "opens", "extend", "axiom", "lemma", "Fn",
     ];
     for kw in keywords {
         // Qualified member projection and attribute path.

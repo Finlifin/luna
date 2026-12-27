@@ -182,3 +182,13 @@ test template_shapes_follow_member_scope {
     let gone = tests.issues("mod inner { define hidden(x) { \$x } } const c = \$hidden(4);");
     std.panic.assert(not gone.is_empty());
 }
+
+test default_and_move_are_ordinary_names_in_bindings_and_paths {
+    let source =
+        "mod values { pub fn default() -> u32 { 1u32 } pub fn move(default: u32) -> u32 { default } } "
+        "use values.{default as move, move as default}; "
+        "fn read() -> u32 { let default = default(move()); let move = values.move(default); move }";
+    std.panic.assert(tests.issues(source).is_empty());
+    std.panic.assert(tests.issues("use values.move as default;").is_empty());
+    std.panic.assert(not tests.issues("use values.default as Itself;").is_empty());
+}
