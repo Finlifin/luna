@@ -11,7 +11,7 @@ use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{Arc, AtomicUsize, Send, Sync}
+use std.sync.{FrozenArc, AtomicUsize, Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
@@ -535,10 +535,9 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> ?Arc<BodyIr>
+    fn body(*self, id: DeclId) -> ?FrozenArc<BodyIr>
     where
-        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer())
-            and kill(self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()) and modify(.external) and heap_effect(),
     {
         let i? = self.local_index(id) else { return null; }
         let slot? = self.body_indices.get(i)? else { return null; }
@@ -569,7 +568,7 @@ impl DeclColumns {
 
     fn body_snapshot(*self, slot: BodySlotId) -> ?StoredBody
     where
-        outcomes read(self, self.bodies.buffer()) and kill(self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.bodies.buffer()) and modify(.external) and heap_effect(),
     {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
@@ -578,9 +577,9 @@ impl DeclColumns {
         null
     }
 
-    fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr>
+    fn body_arc(*self, slot: BodySlotId) -> ?FrozenArc<BodyIr>
     where
-        outcomes read(self, self.bodies.buffer()) and kill(self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.bodies.buffer()) and modify(.external) and heap_effect(),
     {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
@@ -602,7 +601,7 @@ impl DeclColumns {
     }
 
     -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
-    -- Releases the table's `Arc<BodyIr>` immediately without invalidating live
+    -- Releases the table's `FrozenArc<BodyIr>` immediately without invalidating live
     -- `BodyRead` readers on other threads.
     fn vacate_body_for_reuse(*self, id: DeclId) -> bool
     where
@@ -643,10 +642,10 @@ impl DeclColumns {
         }
 
         -- Do not publish or withdraw the old charge before all fallible
-        -- work has completed. Readers already holding an Arc remain valid.
+        -- work has completed. Readers already holding a FrozenArc remain valid.
         let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
         let entry = if keep {
-            StoredBody.resident(Arc<BodyIr>.try_new(body)!)
+            StoredBody.resident(FrozenArc<BodyIr>.try_new(body)!)
         } else {
             let archived? = StoredBody.archive(body.ref) else { return false; }
             archived
@@ -681,7 +680,7 @@ impl DeclColumns {
 
     -- Evict only the current generation. The sparse table spans every
     -- mounted image, so walking its capacity on each spill would be costly.
-    -- A BodyRead already holds an independent Arc and can outlive eviction.
+    -- A BodyRead already holds an independent FrozenArc and can outlive eviction.
     fn evict_upstream_bodies(*self) -> !AllocErr usize
     where
         outcomes self.mutate_io(self.body_buffers()),
@@ -703,7 +702,7 @@ impl DeclColumns {
 
     -- Demand-decoded upstream bodies share the body arena without entering
     -- local body_indices, so local export_flimg never republishes them.
-    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr Arc<BodyIr>
+    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr FrozenArc<BodyIr>
     where
         outcomes
             self.mutate_io(self.mounted_body_buffers())
@@ -719,12 +718,12 @@ impl DeclColumns {
             return self.body_arc(existing).unwrap();
         }
 
-        -- Charge table-owned storage, including the Arc payload for empty
+        -- Charge table-owned storage, including the FrozenArc payload for empty
         -- bodies. All fallible growth precedes admission and publication.
         let bytes = body_store.footprint(body.ref);
-        let shared = Arc<BodyIr>.try_new(body)!;
+        let shared = FrozenArc<BodyIr>.try_new(body)!;
         -- An oversized mounted body already has persistent backing. Give
-        -- it directly to this reader without retaining an over-budget Arc.
+        -- it directly to this reader without retaining an over-budget FrozenArc.
         return shared while bytes > self.budget.capacity();
         if self.budget.should_spill(.incoming = bytes) {
             let _ = self.evict_upstream_bodies()!;
@@ -737,7 +736,7 @@ impl DeclColumns {
         }
         let admitted = self.budget.acquire(bytes);
         std.panic.assert(admitted);
-        let entry = StoredBody.resident(Arc<BodyIr>.as(Clone).clone(shared.ref));
+        let entry = StoredBody.resident(FrozenArc<BodyIr>.as(Clone).clone(shared.ref));
         let slot = if self.reusable_body_slots.pop() is free? do {
             self.bodies[free.index()].* = entry;
             free

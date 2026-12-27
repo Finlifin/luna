@@ -2,7 +2,7 @@
     A declaration can be needed after verification for another specialization,
     incremental queries or image export. Keep its session handles unchanged in
     a private, unlinked file when the shared resident budget is full. The file
-    mapping lives only as long as the slot. A reader owns an independent Arc.
+    mapping lives only as long as the slot. A reader owns an independent FrozenArc.
 -}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyIrBudget, BodyWordSink, BodyWordSource}
@@ -10,7 +10,7 @@ use luna_pool.{RuntimeEnvId, TermId}
 use mmap_kit.{Mapping, ReadView}
 use std.fs.{File, OpenOptions}
 use std.prelude.*;
-use std.sync.Arc;
+use std.sync.FrozenArc;
 
 fn configured_limit() -> usize {
     if std.env.env_var("LUNA_BODY_IR_BUDGET_MB") is text! do {
@@ -35,64 +35,57 @@ fn parse_limit(text: str) -> ?usize {
 fn footprint(body: *BodyIr) -> usize = Type.size_of(BodyIr) + body.heap_bytes();
 
 enum StoredBody {
-    resident(Arc<BodyIr>),
-    archived { owner: DeclId, count: usize, image: Arc<Mapping> },
+    resident(FrozenArc<BodyIr>),
+    archived { owner: DeclId, count: usize, image: FrozenArc<Mapping> },
 }
 
 impl StoredBody {
-    -- Retaining a handle revokes unique access to the corresponding Arc.
-    -- Both the resident body and the file mapping remain alive.
-    spec fn shared_allocation(*self) -> MemoryView {
-        self match {
-            .resident(body) => body.pointee(),
-            .archived { image, ... } => image.pointee(),
-        }
-    }
-
+    -- Stored handles are immutable for their entire lifetime. Readers
+    -- retain a strong reference without invalidating another reader.
     spec fn retain_outcomes(*self) -> MemoryEffect =
-        read(self) and kill(self.shared_allocation()) and io_effect();
+        read(self) and modify(.external) and heap_effect();
 
     fn snapshot(*self) -> Self
     where
-        outcomes self.retain_outcomes(),
+        outcomes read(self, .heap) and write(.heap) and system(),
     {
         self match {
-            .resident(body) => StoredBody.resident(Arc<BodyIr>.as(Clone).clone(body)),
+            .resident(body) => StoredBody.resident(FrozenArc<BodyIr>.as(Clone).clone(body)),
             .archived { owner, count, image } =>
                 StoredBody.archived {
                     owner: owner.*,
                     count: count.*,
-                    image: Arc<Mapping>.as(Clone).clone(image),
+                    image: FrozenArc<Mapping>.as(Clone).clone(image),
                 },
         }
     }
 
     fn expr_count(*self) -> usize {
         self match {
-            .resident(body) => unsafe { body.as_ptr() }.expr_count(),
+            .resident(body) => unsafe { body.as_ref().as_ptr() }.expr_count(),
             .archived { count, ... } => count.*,
         }
     }
 
     fn owner(*self) -> DeclId {
         self match {
-            .resident(body) => unsafe { body.as_ptr() }.owner.*,
+            .resident(body) => unsafe { body.as_ref().as_ptr() }.owner.*,
             .archived { owner, ... } => owner.*,
         }
     }
 
     fn charge(*self) -> usize {
         self match {
-            .resident(body) => footprint(unsafe { body.as_ptr() }),
+            .resident(body) => footprint(unsafe { body.as_ref().as_ptr() }),
             .archived { ... } => 0usize,
         }
     }
 
-    fn decode_archive(owner: DeclId, handle: *Arc<Mapping>) -> BodyIr
+    fn decode_archive(owner: DeclId, handle: *FrozenArc<Mapping>) -> BodyIr
     where
-        outcomes read(handle) and io_effect(),
+        outcomes read(handle) and modify(.external) and heap_effect(),
     {
-        let image = unsafe { handle.as_ptr() }
+        let image = unsafe { handle.as_ref().as_ptr() }
         var mut_reader = Reader { view: image.view() }
         let decoded = BodyIr.read_words(mut_reader.ref)! {
             _ => std.panic.panic("invalid private body image"),
@@ -101,13 +94,13 @@ impl StoredBody {
         decoded
     }
 
-    fn acquire_reader(*self) -> Arc<BodyIr>
+    fn acquire_reader(*self) -> FrozenArc<BodyIr>
     where
         outcomes self.retain_outcomes(),
     {
         self match {
-            .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
-            .archived { owner, image: handle, ... } => { Arc<BodyIr>
+            .resident(body) => FrozenArc<BodyIr>.as(Clone).clone(body),
+            .archived { owner, image: handle, ... } => { FrozenArc<BodyIr>
                 .new(Self.decode_archive(owner.*, handle)) },
         }
     }
@@ -129,7 +122,7 @@ impl StoredBody {
             _ => return null,
         }
         StoredBody
-            .archived { owner: body.owner.*, count: body.expr_count(), image: Arc<Mapping>.new(image) }
+            .archived { owner: body.owner.*, count: body.expr_count(), image: FrozenArc<Mapping>.new(image) }
     }
 }
 
@@ -269,4 +262,19 @@ test archived_body_reopens_across_buffer_boundaries {
         std.panic.assert_eq(reader.expr_count(), 1235usize);
         std.panic.assert_eq(reader.raw_data_of(root), 0x87654321fedcba98u64);
     }
+}
+
+test immutable_body_handles_keep_shared_views_alive_across_retain_and_release {
+    let owner = DeclId.new(7u32).unwrap();
+    let first = FrozenArc<BodyIr>.new(BodyIr.new(owner));
+    let view = first.as_ref();
+    do {
+        let second = first.clone();
+        std.panic.assert_eq(first.strong_count(), 2usize);
+        let third = second.clone();
+        std.panic.assert_eq(third.strong_count(), 3usize);
+        std.panic.assert_eq(unsafe { view.as_ptr() }.owner.*, owner);
+    }
+    std.panic.assert_eq(first.strong_count(), 1usize);
+    std.panic.assert_eq(unsafe { view.as_ptr() }.owner.*, owner);
 }

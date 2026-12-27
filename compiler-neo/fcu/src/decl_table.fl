@@ -11,7 +11,7 @@ use luna_pool.{NominalKind, SemanticPool, TermId, TypeLayout, TypeRef}
 use source_map.FileId;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock, deliver_alloc}
 use std.prelude.*;
-use std.sync.{Arc, RwLock, RwLockReadGuard, Send, Sync}
+use std.sync.{FrozenArc, RwLock, RwLockReadGuard, Send, Sync}
 use verify_summary.{FnVerificationSummary, SummaryErr}
 
 pub struct DeclMeta {
@@ -145,12 +145,12 @@ unsafe impl Send for DenseDeclTable {}
 
 unsafe impl Sync for DenseDeclTable {}
 
--- Lock-free handle to an immutable `BodyIr` stored in `Arc<BodyIr>`.
--- Cloning the 8-byte `Arc` releases `DenseDeclTable.storage` immediately,
+-- Lock-free handle to an immutable `BodyIr` stored in `FrozenArc<BodyIr>`.
+-- Cloning the 8-byte `FrozenArc` releases `DenseDeclTable.storage` immediately,
 -- eliminating recursive writer-preferring `RwLock` deadlocks and read lock
 -- convoys across parallel elaboration and verification workers.
 pub struct BodyRead {
-    body: Arc<BodyIr>,
+    body: FrozenArc<BodyIr>,
 }
 
 unsafe impl Send for BodyRead {}
@@ -158,7 +158,7 @@ unsafe impl Send for BodyRead {}
 unsafe impl Sync for BodyRead {}
 
 impl BodyRead {
-    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ptr() }
+    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ref().as_ptr() }
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
 
@@ -685,7 +685,7 @@ impl DenseDeclTable {
     }
 
     spec fn retain_body_outcomes(*self) -> MemoryEffect =
-        modify(self.storage) and kill(self.storage.payload().bodies.buffer()) and io_effect();
+        modify(self.storage, .external) and heap_effect();
 
     pub fn body_source(*self, id: DeclId) -> ?BodySource
     where

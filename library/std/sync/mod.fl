@@ -1,4 +1,4 @@
-pub use .mem.arc.{Arc, ArcRef}
+pub use .mem.arc.{Arc, ArcRef, FrozenArc}
 pub use channel.{
     BroadcastReceiver,
     BroadcastSender,

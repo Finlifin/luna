@@ -18,7 +18,7 @@ pub use allocator.{
     usize_size_align,
     valid_usize_layout,
 }
-pub use arc.{Arc, ArcRef}
+pub use arc.{Arc, ArcRef, FrozenArc}
 pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
 pub use boxed.Box;
 pub use builtin.TryClone;

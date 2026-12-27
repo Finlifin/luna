@@ -185,7 +185,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             -- Export holds the table read guard throughout both passes.
             -- Borrow resident payloads and materialize archived rows locally.
             stored match {
-                .resident(body) => out.append(unsafe { body.as_ptr() }, pool)!,
+                .resident(body) => out.append(unsafe { body.as_ref().as_ptr() }, pool)!,
                 .archived { owner, image, ... } => {
                     let body = StoredBody.decode_archive(owner.*, image);
                     out.append(body.ref, pool)!;

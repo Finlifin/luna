@@ -1042,7 +1042,9 @@ impl:synth_products DenseDeclTable {
         .layout: ?luna_pool.TypeLayout = null,
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+        requires separated(self.storage, pool),
+        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+            and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1086,7 +1088,9 @@ impl:synth_products DenseDeclTable {
         .layout: ?luna_pool.TypeLayout = null,
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+        requires separated(self.storage, pool),
+        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+            and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1128,7 +1132,9 @@ impl:synth_products DenseDeclTable {
         .layout: ?luna_pool.TypeLayout = null,
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+        requires separated(self.storage, pool),
+        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+            and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1170,7 +1176,9 @@ impl:synth_products DenseDeclTable {
         index: usize,
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+        requires separated(self.storage, pool),
+        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+            and read(keys),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
