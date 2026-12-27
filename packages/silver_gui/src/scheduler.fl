@@ -529,22 +529,35 @@ impl FrameScheduler {
         if self.lists[list.index].parent.* is owner? do {
             return false while not self.active(owner);
         }
+        -- Stage the requested order before touching the maps or invoking
+        -- callbacks. The old prefix stays intact on duplicate rejection.
+        let previous = self.lists[list.index].order.len();
+        let count = keys.len();
+        self.lists[list.index].order.extend_from_slice(keys);
         self.lists[list.index].seen.clear();
-        for i in 0usize..keys.len() {
-            let key = keys[i].*;
-            return false while self.lists[list.index].seen.contains_key(key);
+        for i in 0usize..count {
+            let key = self.lists[list.index].order[previous + i].*;
+            if self.lists[list.index].seen.contains_key(key) {
+                self.lists[list.index].order.truncate(previous);
+                return false;
+            }
             let _ = self.lists[list.index].seen.insert(key, true);
         }
-        for i in 0usize..self.lists[list.index].order.len() {
+        for i in 0usize..previous {
             let key = self.lists[list.index].order[i].*;
             continue while self.lists[list.index].seen.contains_key(key);
             let id? = self.lists[list.index].instances.remove(key) else { continue; }
             self.unmount(id);
         }
-        self.lists[list.index].order.clear();
-        for i in 0usize..keys.len() {
-            let key = keys[i].*;
-            self.lists[list.index].order.push(key);
+        if previous != 0usize {
+            for i in 0usize..count {
+                let key = self.lists[list.index].order[previous + i].*;
+                self.lists[list.index].order[i].* = key;
+            }
+            self.lists[list.index].order.truncate(count);
+        }
+        for i in 0usize..count {
+            let key = self.lists[list.index].order[i].*;
             if self.lists[list.index].instances.get(key) is old? do {
                 continue while self.active(old);
             }

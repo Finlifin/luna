@@ -102,7 +102,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn erase(*self, key: usize) -> bool
     where
-        outcomes modify(self) and kill(self.items.buffer()) and connect(self.items.buffer(), self.items.buffer()) and heap_effect(),
+        outcomes modify(self) and kill(self.items.storage_view()) and connect(self.items.buffer(), self.items.buffer()) and heap_effect(),
     {
         let i? = self.index(key) else { return false; }
         let end = self.end_index(i);

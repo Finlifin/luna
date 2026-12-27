@@ -8,7 +8,7 @@ use geometry.{Dimension, Insets, Rect, Size, Vec2, f32_max, f32_min, snap_rect_t
 use silver_i18n.{Direction, mirror_x}
 use soa_kit.{SoaRecord, SoaVec}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use style.{AlignItems, FlexDirection, JustifyContent, LayoutErr, LayoutMode, LayoutStyle}
 
@@ -237,7 +237,10 @@ where
         self.layout_passes.*
     }
 
-    pub fn add_node(*self, style: LayoutStyle) -> !DecideAllocErr(alloc) NodeId {
+    pub fn add_node(*self, style: LayoutStyle) -> !DecideAllocErr(alloc) NodeId
+    where
+        outcomes read(self.direction) and realloc_effect(self.nodes, self.nodes.buffer(), alloc),
+    {
         let idx = self.nodes.len();
         var flags = NodeFlags.default();
         flags.is_relayout_boundary = style.is_relayout_boundary;

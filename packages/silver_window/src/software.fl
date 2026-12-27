@@ -82,9 +82,11 @@ impl SoftwareFrame {
         return while not r.fits_atlas() or data.len() < r.w.as(usize) * r.h.as(usize);
         let stride = GPU_ATLAS_DIM.as(usize);
         if self.atlas.len() == 0usize {
+            var atlas = Vec<u32>.with_capacity(stride * stride);
             for _ in 0usize..(stride * stride) {
-                self.atlas.push(0u32);
+                atlas.push(0u32);
             }
+            self.atlas.* = atlas;
         }
         for y in 0usize..r.h.as(usize) {
             let row = (y + r.y.as(usize)) * stride + r.x.as(usize);
@@ -130,4 +132,19 @@ test clipped_software_frame {
     frame.blit(null, GpuRect { x: -1, y: 0, w: 2, h: 1 }, Rgb8.hex(0x76edc6u32), 255u8);
     assert_eq(frame.pixels[0usize].*, 0x76edc6u32);
     assert_eq(frame.pixels[1usize].*, 0u32);
+}
+
+test atlas_first_upload_and_partial_replacement_preserve_row_stride {
+    var frame = SoftwareFrame.new();
+    let rect = GpuRect { x: 1, y: 0, w: 2, h: 2 }
+    frame.upload(rect, [1u32, 2u32].as_slice());
+    assert_eq(frame.atlas.len(), 0usize);
+    frame.upload(rect, [1u32, 2u32, 3u32, 4u32].as_slice());
+    let stride = GPU_ATLAS_DIM.as(usize);
+    assert_eq(frame.atlas[0usize].*, 0u32);
+    assert_eq(frame.atlas[2usize].*, 2u32);
+    assert_eq(frame.atlas[stride + 1usize].*, 3u32);
+    frame.upload(GpuRect { x: 2, y: 1, w: 1, h: 1 }, [9u32].as_slice());
+    assert_eq(frame.atlas[stride + 1usize].*, 3u32);
+    assert_eq(frame.atlas[stride + 2usize].*, 9u32);
 }

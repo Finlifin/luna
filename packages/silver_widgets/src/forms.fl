@@ -208,7 +208,7 @@ impl EditBuffer {
     pub fn anchor(*self) -> usize = self.now.anchor.*;
 
     spec fn edit_effect(*self) -> MemoryEffect =
-        modify(self) and kill(self.past.buffer(), self.future.buffer(), self.now.text.buffer()) and heap_effect();
+        modify(self) and kill(self.past.storage_view(), self.future.storage_view(), self.now.text.buffer(), self.now.text.live_view()) and heap_effect();
 
     pub fn paste(*self, text: str) -> bool
     where
@@ -316,7 +316,7 @@ impl EditBuffer {
 
     pub fn input(*self, event: WidgetEvent, win: *DesktopWindow) -> bool
     where
-        outcomes self.edit_effect() and modify(win) and kill(self.preedit.buffer()),
+        outcomes self.edit_effect() and modify(win) and kill(self.preedit.buffer(), self.preedit.live_view()),
     {
         if event is .caret_at(offset, extending) do {
             var pos = offset.min(self.now.text.len());
