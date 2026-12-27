@@ -145,3 +145,46 @@ test reserved_utf8_append_preserves_prefix_and_rejects_partial_suffix {
     let full = text.len() == cap and text.capacity() == cap;
     asserts rejected and empty and full;
 }
+
+fn bounded(buf: Slice<u8>, start: usize, end: usize) -> &buf ?Slice<u8>
+where
+    outcomes read(buf),
+{
+    buf.slice(start, end)
+}
+
+fn position(buf: Slice<u8>, index: usize) -> &buf ?*u8
+where
+    outcomes read(buf),
+{
+    buf.get_ref(index)
+}
+
+fn copy_bytes(out: *Vec<u8>, buf: Slice<u8>, end: usize)
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(buf),
+{
+    out.extend_from_slice(buf.slice(0usize, end).unwrap());
+}
+
+fn row_len(rows: *Vec<Vec<u8>>, index: usize) -> usize
+where
+    outcomes read(rows, rows'reach) and system(),
+{
+    rows.get_ref(index).unwrap().len()
+}
+
+test read_only_slice_views {
+    let bytes = [4u8, 9u8, 1u8];
+    let data = bytes.as_slice();
+    std.panic.assert(bounded(data, 2usize, 1usize).is_none());
+    std.panic.assert(bounded(data, 0usize, 4usize).is_none());
+    std.panic.assert(bounded(data, 3usize, 3usize).unwrap().is_empty());
+    std.panic.assert_eq(position(data, 1usize).unwrap().*, 9u8);
+    std.panic.assert(position(data, 3usize).is_none());
+    var row = Vec<u8>.new();
+    copy_bytes(row.ref, data, 2usize);
+    var rows = Vec<Vec<u8>>.new();
+    rows.push(row);
+    std.panic.assert_eq(row_len(rows.ref, 0usize), 2usize);
+}

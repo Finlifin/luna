@@ -423,7 +423,10 @@ impl Slice<T> where T {
     }
 
     ^attrs.compilation.inline_always
-    pub fn get_ref(*self, index: usize) -> &self.* ?*T {
+    pub fn get_ref(*self, index: usize) -> &self.* ?*T
+    where
+        outcomes read(self),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if index >= len {
@@ -432,7 +435,10 @@ impl Slice<T> where T {
         unsafe { raw_ptr(T, slot_address(T, base, index)) }
     }
 
-    pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T> {
+    pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T>
+    where
+        outcomes read(self),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if start > end {
