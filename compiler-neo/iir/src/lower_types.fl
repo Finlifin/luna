@@ -214,7 +214,10 @@ impl:types Lower {
             EffectRowId.from_term(fc.pool, effects.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
     }
 
-    fn parameters(*self, contracts: Slice<u32>) -> !IirVerifyErr void {
+    fn parameters(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
+        -- Validate even an empty parameter list. Specialization may grow
+        -- tables before the next attribute lookup.
+        let _ = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let pool = self.fc.*.pool;
         let body = self.body.*;
         let count = body.env_params_slice().len();
@@ -326,6 +329,7 @@ impl:types Lower {
             self.out.*.locals.push(storage);
             continue while not local.is_param or local.is_env_param;
 
+            let contracts = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
             let attrs = ptr_attrs(pool.is_thin_pointer(ty.core), contracts.get(at));
             at += 1usize;
             continue while local.is_comptime;
