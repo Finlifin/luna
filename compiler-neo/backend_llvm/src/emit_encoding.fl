@@ -193,6 +193,7 @@ impl:discrete Writer {
         var out = self.ir.number(m.kind(member)!, 0u64);
         for i in 0usize..count {
             let child = if record { m.member(member, i)! } else { member }
+            let pool = m.pool.*;
             return error LlvmBackendErr.VerificationFailed while pool.tag_of(child) != .primitive_bitvec;
             let offset =
                 remaining.ref.consume(pool.data_of(child)).ok_or(LlvmBackendErr.VerificationFailed)!;

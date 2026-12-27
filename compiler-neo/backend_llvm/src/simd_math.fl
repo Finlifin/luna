@@ -12,13 +12,15 @@ fn invoke(w: *Writer, which: llvm_kit.Intrinsic, args: Slice<Operand>) -> !LlvmB
     let target = module.ir.*.intrinsic(which, w.ir.ty(kind))! {
         _ => return error LlvmBackendErr.UnsupportedIirOp,
     }
-    var inputs = w.operands(args);
-    if which matches .abs or .ctlz or .cttz {
-        -- Both abs(INT_MIN) and the zero counts have defined results.
-        inputs.push(w.ir.f.*.boolean(false));
-    }
-    let result = w.ir.builder.call(target, inputs.as_slice())! {
-        _ => return error LlvmBackendErr.VerificationFailed,
+    let result = do {
+        var inputs = w.operands(args);
+        if which matches .abs or .ctlz or .cttz {
+            -- Both abs(INT_MIN) and the zero counts have defined results.
+            inputs.push(w.ir.f.*.boolean(false));
+        }
+        w.ir.builder.call(target, inputs.as_slice())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
     }
     w.ir.keep(kind, result)
 }

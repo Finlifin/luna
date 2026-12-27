@@ -61,11 +61,10 @@ impl:control Writer {
     }
 
     fn decision_slots(*self, s: Switch) -> !LlvmBackendErr Vec<Subject> {
-        let unit = self.frame.unit.*;
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
             let d =
-                unit
+                self.frame.unit.*
                     .decision(s, DecisionIdx.new(i.as(usize)).unwrap())
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {

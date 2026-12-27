@@ -139,12 +139,14 @@ impl:calls Writer {
         values: Slice<Operand>,
         cc: llvm_kit.CallingConvention,
     ) -> !LlvmBackendErr Operand {
-        let args = self.operands(values);
-        let result: ?llvm_kit.Type = if k == .unit_type { null } else { self.ir.ty(k) }
-        let call = unsafe {
-            self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc)
-        }! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+        let call = do {
+            let args = self.operands(values);
+            let result: ?llvm_kit.Type = if k == .unit_type { null } else { self.ir.ty(k) }
+            unsafe {
+                self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc)
+            }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         self.deliver(k, call)
     }
@@ -164,9 +166,11 @@ impl:calls Writer {
             sig.push(kind_of(values[i].*));
         }
         let callee = self.frame.module.*.declare(name, k, sig.as_slice(), cc)!;
-        let args = self.operands(values);
-        let call = self.ir.builder.call_site(callee, args.as_slice())! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+        let call = do {
+            let args = self.operands(values);
+            self.ir.builder.call_site(callee, args.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         self.deliver(k, call)
     }

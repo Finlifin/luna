@@ -158,14 +158,22 @@ impl Writer {
             self.frame.locals.push(slot);
             if debug is session? do {
                 if k != .unit_type {
-                    self.frame.debug_local(self.ir, session, i, t, self.ir.storage(slot.ptr, k))!;
+                    self.frame.debug_local(self.ir, session, i, t, k, self.ir.storage(slot.ptr, k))!;
                 }
             }
         }
     }
 }
 
+struct PointerParameter {
+    index: u32,
+    attrs: luna_iir.PointerParamAttrs,
+}
+
+derive Clone, Copy for PointerParameter;
+
 struct ParameterLayout {
+    pointers: Vec<PointerParameter> = Vec<PointerParameter>.new(),
     params: Vec<LlvmTypeKind> = Vec<LlvmTypeKind>.new(),
     plans: Vec<backend.CAbiParamPlan> = Vec<backend.CAbiParamPlan>.new(),
     slots: Vec<usize> = Vec<usize>.new(),
@@ -186,6 +194,9 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         let k = module.kind(p.ty.term())!;
         continue while k == .unit_type;
         let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
+        if k == .pointer {
+            layout.pointers.push(PointerParameter { index: layout.params.len().as(u32), attrs: p.ptr_attrs });
+        }
         layout.byval = layout.byval or plan.class == .indirect_byval;
         layout.plans.push(plan);
         layout.params.push(plan.wire_ty);
@@ -261,7 +272,7 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
         w.rt.active = addr_of(w.ir.param(.pointer, layout.params.len().as(u32) - 1u32));
     }
 
-    pointer_attributes(unit, module, f, indirect)!;
+    pointer_attributes(f, layout.pointers.as_slice());
     function_attributes(unit, module, f, layout.needs_ctx, indirect, layout.byval);
     if debug is session? do {
         w.frame.begin_debug(w.ir.ref, session, name.as_str())!;
@@ -294,37 +305,26 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     entry_wrapper(unit, module, name.as_str(), result_type, ret)
 }
 
-fn pointer_attributes(
-    unit: *IirUnit,
-    module: *Program,
-    f: llvm_kit.Function,
-    indirect: bool,
-) -> !LlvmBackendErr void {
-    var at = indirect.select(1u32, 0u32);
-
-    for i in 0usize..unit.params.len() {
-        let p = unit.params.get(i).unwrap();
-        let k = module.kind(p.ty.term())!;
-        continue while k == .unit_type;
-        if k == .pointer {
-            let a = p.ptr_attrs;
-            if a.noalias {
-                f.parameter_attribute(at, .noalias).unwrap();
-            }
-            if a.nocapture {
-                f.parameter_attribute(at, .nocapture).unwrap();
-            }
-            if a.readonly {
-                f.parameter_attribute(at, .readonly).unwrap();
-            }
-            if a.writeonly {
-                f.parameter_attribute(at, .writeonly).unwrap();
-            }
-            if a.nonnull {
-                f.parameter_attribute(at, .nonnull).unwrap();
-            }
+fn pointer_attributes(f: llvm_kit.Function, pointers: Slice<PointerParameter>) {
+    for i in 0usize..pointers.len() {
+        let p = pointers[i].*;
+        let at = p.index;
+        let a = p.attrs;
+        if a.noalias {
+            f.parameter_attribute(at, .noalias).unwrap();
         }
-        at += 1u32;
+        if a.nocapture {
+            f.parameter_attribute(at, .nocapture).unwrap();
+        }
+        if a.readonly {
+            f.parameter_attribute(at, .readonly).unwrap();
+        }
+        if a.writeonly {
+            f.parameter_attribute(at, .writeonly).unwrap();
+        }
+        if a.nonnull {
+            f.parameter_attribute(at, .nonnull).unwrap();
+        }
     }
 }
 

@@ -165,7 +165,7 @@ impl:tagged Writer {
         if borrowed {
             return error LlvmBackendErr.VerificationFailed while kind_of(v) != .pointer;
             let address = emit_fn.pointer(self.ir.at_offset(addr_of(v), offset));
-            return (address, pool.alloc_term(RawTermTag.pointer, inner.raw_u32()));
+            return (address, m.pool.*.alloc_term(RawTermTag.pointer, inner.raw_u32()));
         }
         (self.ir.take(v, offset * 8u32, m.kind(inner)!)!, inner)
     }
