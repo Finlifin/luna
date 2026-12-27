@@ -42,12 +42,6 @@ pub const DEFAULT_SLP_WIDTH_BYTES: u32 = 32u32;
 
 -- 对齐 `#682` 扩展 `SimdSubOp` 编号
 const SIMD_SUB_MUL: u32 = 31u32;
-const SIMD_SUB_SHL_IMM: u32 = 33u32;
-const SIMD_SUB_SHR_U_IMM: u32 = 34u32;
-const SIMD_SUB_SAR_S_IMM: u32 = 35u32;
-const SIMD_SUB_SHL_VEC: u32 = 36u32;
-const SIMD_SUB_SHR_U_VEC: u32 = 37u32;
-const SIMD_SUB_SAR_S_VEC: u32 = 38u32;
 const SIMD_SUB_ROTR_IMM: u32 = 39u32;
 
 pub struct SlpConfig {
@@ -391,36 +385,9 @@ fn map_slp_binop(bin_op: FlowIntBinOp, lane_bits: u32, rhs_const_opt: ?u64) -> ?
         .bit_or => (SimdSubOp.bit_or.code(), 0u32, false),
         .bit_xor => (SimdSubOp.bit_xor.code(), 0u32, false),
         .bit_andn => (SimdSubOp.bit_andnot.code(), 0u32, false),
-        .bit_shl => {
-            if lane_bits != 32u32 and lane_bits != 64u32 {
-                null
-            } else if rhs_const_opt is k? do {
-                (SIMD_SUB_SHL_IMM, k.as(u32), true)
-            } else {
-                (SIMD_SUB_SHL_VEC, 0u32, false)
-            }
-        },
-        .bit_shr => {
-            if lane_bits == 8u32 {
-                if rhs_const_opt == 4u64 { (SimdSubOp.srl_nibble.code(), 0u32, true) } else { null }
-            } else if lane_bits == 32u32 or lane_bits == 64u32 {
-                if rhs_const_opt is k? do {
-                    (SIMD_SUB_SHR_U_IMM, k.as(u32), true)
-                } else {
-                    (SIMD_SUB_SHR_U_VEC, 0u32, false)
-                }
-            } else {
-                null
-            }
-        },
-        .bit_sar => {
-            if lane_bits != 32u32 {
-                null
-            } else if rhs_const_opt is k? do {
-                (SIMD_SUB_SAR_S_IMM, k.as(u32), true)
-            } else {
-                (SIMD_SUB_SAR_S_VEC, 0u32, false)
-            }
+        .bit_shl or .bit_shr or .bit_sar => {
+            let (code, count, mode) = simd_shift.map_shift(bin_op, lane_bits, rhs_const_opt, false)?;
+            (code, count, mode == 1u8)
         },
         .bit_rotr => {
             if lane_bits != 32u32 and lane_bits != 64u32 {
@@ -937,7 +904,7 @@ where
         } else {
             return null while hot.op != .int_binary or fp_op.is_some() or fp_minmax_is_min.is_some();
             let bop? = FlowIntBinOp.from_code(sub_raw) else { return null; }
-            return null while bop.may_trap();
+            return null while bop.may_trap() or not simd_shift.compatible(bop, hot.result_ty, lane_bits);
             if pkt.aux.len_usize() >= 2usize {
                 let ov = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
                 return null while ov == OverflowMode.checked_trap.code()
@@ -1590,17 +1557,19 @@ where
                     .alu_bundle { simd_sub, imm, is_unary_imm, lhs_idx, rhs_idx } => {
                         let lv = tree_vals[lhs_idx].*;
                         if is_unary_imm {
-                            try_emit_simd_op(
-                                graph,
-                                region,
-                                tn.ty,
-                                simd_sub,
-                                lane_bits,
-                                lanes_u32,
-                                imm,
-                                [lv].as_slice(),
-                                emitted_nodes.ref,
-                            )!
+                            simd_shift
+                                .try_emit_immediate(
+                                    graph,
+                                    region,
+                                    tn.ty,
+                                    tn.ty,
+                                    simd_sub,
+                                    lane_bits,
+                                    lanes_u32,
+                                    imm,
+                                    lv,
+                                    emitted_nodes.ref,
+                                )!
                         } else {
                             let rv = tree_vals[rhs_idx.unwrap()].*;
                             try_emit_simd_op(

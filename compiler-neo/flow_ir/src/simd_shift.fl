@@ -1,0 +1,177 @@
+-- One shift contract for loop vectorization and straight-line packing.
+-- Immediate counts must be checked before narrowing: overshifts retain
+-- their original scalar checks (docs/basics/operators.md).
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowRegionId, FlowValId}
+use luna_pool.TypeId;
+use ops.{FlowIntBinOp, SimdSubOp}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use unroll.try_emit_const_int;
+use vectorize.try_emit_simd_op;
+
+pure fn supported_width(width: u32) -> bool {
+    width == 8u32 or width == 16u32 or width == 32u32 or width == 64u32
+}
+
+pure fn compatible(op: FlowIntBinOp, ty: TypeId, width: u32) -> bool {
+    return true while not (op matches .bit_shl or .bit_shr or .bit_sar);
+    let (bits, signed)? = sccp.scalar_int_info(ty) else { return false; }
+    return false while bits < 64u32
+        and ((signed and (op matches .bit_shr)) or (not signed and (op matches .bit_sar)));
+    bits == width and supported_width(width)
+}
+
+-- The last field is the existing RHS mode: 0 vector, 1 immediate,
+-- 2 scalar. Only immediate shifts gain new legal widths.
+pure fn map_shift(op: FlowIntBinOp, width: u32, constant: ?u64, scalar: bool) -> ?Tuple<u32, u32, u8> {
+    return null while not supported_width(width);
+    if constant is count? do {
+        return null while count >= width.as(u64);
+        let code = op match {
+            .bit_shl => SimdSubOp.shl_imm,
+            .bit_shr => SimdSubOp.shr_u_imm,
+            .bit_sar => SimdSubOp.sar_s_imm,
+            _ => return null,
+        }
+        return (code.code(), count.as(u32), 1u8);
+    }
+    return null while width < 32u32 or ((op matches .bit_sar) and width == 64u32);
+    let code = op match {
+        .bit_shl => if scalar { SimdSubOp.shl_scalar } else { SimdSubOp.shl_vec },
+        .bit_shr => if scalar { SimdSubOp.shr_u_scalar } else { SimdSubOp.shr_u_vec },
+        .bit_sar => if scalar { SimdSubOp.sar_s_scalar } else { SimdSubOp.sar_s_vec },
+        _ => return null,
+    }
+    return (code.code(), 0u32, if scalar { 2u8 } else { 0u8 });
+}
+
+fn splat_bits(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    vec_ty: TypeId,
+    scalar_ty: TypeId,
+    width: u32,
+    lanes: u32,
+    value: u64,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+    outcomes
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out.buffer())) and modify(out),
+{
+    let (_, signed) = sccp.scalar_int_info(scalar_ty).ok_or(FlowErr.MalformedPacket)!;
+    let bits = sccp.canonicalize_int(value, width, signed);
+    let constant = try_emit_const_int(graph, region, scalar_ty, bits, out)!;
+    try_emit_simd_op(
+        graph,
+        region,
+        vec_ty,
+        SimdSubOp.splat.code(),
+        width,
+        lanes,
+        0u32,
+        [constant].as_slice(),
+        out,
+    )
+}
+
+-- The portable packet subset has native logical word/doubleword shifts
+-- and signed word shifts. For smaller lanes shift the same bits grouped
+-- into words, then clear every bit imported from the neighbouring lane.
+-- A signed shift is a logical shift followed by sign extension of the
+-- remaining (width - count) bits, using wrapping lane subtraction.
+fn try_emit_immediate(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    vec_ty: TypeId,
+    scalar_ty: TypeId,
+    code: u32,
+    width: u32,
+    lanes: u32,
+    count: u32,
+    src: FlowValId,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+    outcomes
+        graph.mutate_view_outcomes(alloc, union_view(graph.node_views(), out.buffer())) and modify(out),
+{
+    let op = SimdSubOp.decode(code).ok_or(FlowErr.MalformedPacket)!;
+    if op == .rotr_imm {
+        return try_emit_simd_op(graph, region, vec_ty, code, width, lanes, count, [src].as_slice(), out);
+    }
+    return error FlowErr.MalformedPacket while not (op matches .shl_imm or .shr_u_imm or .sar_s_imm)
+        or not supported_width(width)
+        or count >= width
+        or (lanes != 128u32 / width and lanes != 256u32 / width);
+    return src while count == 0u32;
+    if width == 32u32 or (width == 64u32 and op != .sar_s_imm) {
+        return try_emit_simd_op(graph, region, vec_ty, code, width, lanes, count, [src].as_slice(), out);
+    }
+    let left = op == .shl_imm;
+    let logical = if left { SimdSubOp.shl_imm } else { SimdSubOp.shr_u_imm }
+    let word = width.max(32u32);
+    var value =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            logical.code(),
+            word,
+            lanes * width / word,
+            count,
+            [src].as_slice(),
+            out,
+        )!;
+    if width < word {
+        let kept = 1u64.wrapping_shl(width - count) - 1u64;
+        let mask = if left { kept.wrapping_shl(count) } else { kept }
+        let clear = splat_bits(graph, region, vec_ty, scalar_ty, width, lanes, mask, out)!;
+        value =
+            try_emit_simd_op(
+                graph,
+                region,
+                vec_ty,
+                SimdSubOp.bit_and.code(),
+                width,
+                lanes,
+                0u32,
+                [value, clear].as_slice(),
+                out,
+            )!;
+    }
+    return value while op != .sar_s_imm;
+    let highest = 1u64.wrapping_shl(width - count - 1u32);
+    let sign = splat_bits(graph, region, vec_ty, scalar_ty, width, lanes, highest, out)!;
+    let biased =
+        try_emit_simd_op(
+            graph,
+            region,
+            vec_ty,
+            SimdSubOp.bit_xor.code(),
+            width,
+            lanes,
+            0u32,
+            [value, sign].as_slice(),
+            out,
+        )!;
+    try_emit_simd_op(
+        graph,
+        region,
+        vec_ty,
+        SimdSubOp.sub.code(),
+        width,
+        lanes,
+        0u32,
+        [biased, sign].as_slice(),
+        out,
+    )
+}

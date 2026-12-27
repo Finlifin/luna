@@ -1,0 +1,325 @@
+use builtin.math.{bit_and, bit_or, bit_xor}
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowValId, StateChainId}
+use loop_guard_tests.{node, region, set_region, value}
+use lower_iir.verify_flow_graph;
+use luna_base.SymId;
+use luna_pool.{SemanticPool, TermId, TypeId}
+use ops.{FlowCmpKind, FlowIntBinOp, OverflowMode, SimdSubOp, StateChainKind}
+use sroa_bce_vec_tests.{inline_node, set_region_states, stateful_node}
+use std.prelude.*;
+
+-- Interpret one 64-bit fragment of a packet. The signed oracle
+-- left-aligns each lane and uses a scalar arithmetic shift.
+fn packed(op: SimdSubOp, width: u32, count: u32, lhs: u64, rhs: u64) -> u64 {
+    let pad = 64u32 - width;
+    let mask = u64.MAX.wrapping_shr(pad);
+    var value = 0u64;
+    for i in 0u32..(64u32 / width) {
+        let offset = i * width;
+        let x = bit_and(lhs.wrapping_shr(offset), mask);
+        let y = bit_and(rhs.wrapping_shr(offset), mask);
+        let bits = op match {
+            .splat => lhs,
+            .shl_imm => x.wrapping_shl(count),
+            .shr_u_imm => x.wrapping_shr(count),
+            .sar_s_imm => x.wrapping_shl(pad)'bitvec.as(i64).wrapping_shr(pad + count)'bitvec.as(u64),
+            .bit_and => bit_and(x, y),
+            .bit_xor => bit_xor(x, y),
+            .sub => x.wrapping_sub(y),
+            _ => std.panic.panic("unexpected packed shift operation"),
+        }
+        value = bit_or(value, bit_and(bits, mask).wrapping_shl(offset));
+    }
+    value
+}
+
+fn resolve(values: Slice<u64>, id: FlowValId, input: u64) -> u64 {
+    if id.is_region_arg() { input } else { values[id.slot_index()].* }
+}
+
+fn interpret(g: *FlowGraph, result: FlowValId, total: u32, input: u64) -> u64 {
+    var values = Vec<u64>.new();
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(id).unwrap();
+        if hot.op == .const_int {
+            values.push(hot.data);
+            continue;
+        }
+        std.panic.assert(hot.op == .simd_op);
+        let pkt = g.decode_packet(id).unwrap();
+        let op = SimdSubOp.decode(g.packet_aux(pkt, 0usize).unwrap()).unwrap();
+        let w = g.packet_aux(pkt, 1usize).unwrap();
+        let lanes = g.packet_aux(pkt, 2usize).unwrap();
+        let k = g.packet_aux(pkt, 3usize).unwrap();
+        std.panic.assert_eq(w * lanes, total);
+        if op matches .shl_imm or .shr_u_imm or .sar_s_imm {
+            std.panic.assert(w == 32u32 or (w == 64u32 and op != .sar_s_imm));
+            std.panic.assert(k < w);
+        }
+        let a = resolve(values.as_slice(), g.packet_val_in(pkt, 0usize).unwrap(), input);
+        let b = if g.packet_val_in(pkt, 1usize) is v? do {
+            resolve(values.as_slice(), v, input)
+        } else {
+            0u64
+        }
+        values.push(packed(op, w, k, a, b));
+    }
+    resolve(values.as_slice(), result, input)
+}
+
+fn shift_matrix(ty: TypeId, amount_ty: TypeId, width: u32, op: FlowIntBinOp, expected: SimdSubOp) {
+    for k in 0u32..(width + 3u32) {
+        let amount = if k == width + 2u32 { 0x1_0000_0001u64 } else { k.as(u64) }
+        for size in 1u32..3u32 {
+            let total = size * 128u32;
+            var g = FlowGraph.new(tests.test_phys_key(971u32), SymId.empty);
+            let input = g.alloc_region_arg_val().unwrap();
+            let r = region(g.ref, .fn_region, null, [input.raw_u32()].as_slice());
+            g.root_region = r;
+            let c = inline_node(g.ref, r, .const_int, amount_ty, amount);
+            let mapping =
+                vectorize.map_int_binop_to_simd(g.ref, r, g.region_row(r).unwrap(), op, value(c), width);
+            let slp_mapping = slp.map_slp_binop(op, width, amount);
+            if amount >= width.as(u64) {
+                std.panic.assert(mapping.is_none() and slp_mapping.is_none());
+                continue;
+            }
+            let (code, imm, mode) = mapping.unwrap();
+            let (other, other_imm, unary) = slp_mapping.unwrap();
+            std.panic.assert(code == expected.code() and other == code);
+            std.panic.assert(imm == k and other_imm == k and mode == 1u8 and unary);
+            var nodes = Vec<u32>.new();
+            nodes.push(c.raw_u32());
+            let result = simd_shift
+                .try_emit_immediate(
+                    g.ref,
+                    r,
+                    ty,
+                    ty,
+                    code,
+                    width,
+                    total / width,
+                    k,
+                    input,
+                    nodes.ref,
+                ) match {
+                v! => v,
+                error _ => std.panic.panic("shift emission failed"),
+            }
+            set_region(g.ref, r, null, nodes.as_slice(), [result.raw_u32()].as_slice());
+            verify_flow_graph(g.ref).unwrap();
+            for sample in [0xFF7F_0180_C35A_4491u64, 0x0080_FE7F_3CA5_BB6Eu64, u64.MAX] {
+                let actual = interpret(g.ref, result, total, sample);
+                std.panic.assert_eq(actual, packed(expected, width, k, sample, 0u64));
+            }
+        }
+    }
+}
+
+test simd_shift_covers_every_count_and_keeps_lane_boundaries {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let signed = [TermId.ty_i8, TermId.ty_i16, TermId.ty_i32, TermId.ty_i64];
+    let unsigned = [TermId.ty_u8, TermId.ty_u16, TermId.ty_u32, TermId.ty_u64];
+    for i in 0usize..4usize {
+        let width = 8u32.wrapping_shl(i.as(u32));
+        let u = TypeId.from_term(pool.ref, unsigned[i].*).unwrap();
+        let s = TypeId.from_term(pool.ref, signed[i].*).unwrap();
+        shift_matrix(u, word, width, .bit_shl, .shl_imm);
+        shift_matrix(u, word, width, .bit_shr, .shr_u_imm);
+        shift_matrix(s, word, width, .bit_sar, .sar_s_imm);
+        if width < 32u32 {
+            std.panic.assert(slp.map_slp_binop(.bit_shr, width, null).is_none());
+            std.panic.assert(not simd_shift.compatible(.bit_shr, s, width));
+            std.panic.assert(not simd_shift.compatible(.bit_sar, u, width));
+            std.panic.assert(not simd_shift.compatible(.bit_shl, u, width * 2u32));
+        }
+    }
+}
+
+test simd_shift_slp_legalizes_halfwords_and_preserves_overshifts {
+    var pool = SemanticPool.new();
+    let elem = TypeId.from_term(pool.ref, TermId.ty_i16).unwrap();
+    let count_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    for count in [11u64, 16u64] {
+        var g = FlowGraph.new(tests.test_phys_key(972u32), SymId.empty);
+        let a = g.alloc_region_arg_val().unwrap();
+        let b = g.alloc_region_arg_val().unwrap();
+        let ca = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+        let cb = g.push_state_chain(StateChainKind.mem_disjoint(2u32));
+        let r = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32()].as_slice());
+        g.root_region = r;
+        var nodes = Vec<u32>.new();
+        let c = inline_node(g.ref, r, .const_int, count_ty, count);
+        nodes.push(c.raw_u32());
+        for lane in 0u32..8u32 {
+            let disp = [2u32 * lane, 2u32];
+            let ld =
+                stateful_node(
+                    g.ref,
+                    r,
+                    .mem_load,
+                    elem,
+                    [a].as_slice(),
+                    [ca].as_slice(),
+                    [elem].as_slice(),
+                    Slice<StateChainId>.empty(),
+                    disp.as_slice(),
+                );
+            let shift =
+                node(
+                    g.ref,
+                    r,
+                    .int_binary,
+                    elem,
+                    [value(ld), value(c)].as_slice(),
+                    [FlowIntBinOp.bit_sar.code(), OverflowMode.wrapping.code()].as_slice(),
+                );
+            let st =
+                stateful_node(
+                    g.ref,
+                    r,
+                    .mem_store,
+                    elem,
+                    [b, value(shift)].as_slice(),
+                    [cb].as_slice(),
+                    Slice<TypeId>.empty(),
+                    [cb].as_slice(),
+                    disp.as_slice(),
+                );
+            nodes.push(ld.raw_u32());
+            nodes.push(shift.raw_u32());
+            nodes.push(st.raw_u32());
+        }
+        set_region(g.ref, r, null, nodes.as_slice(), Slice<u32>.empty());
+        verify_flow_graph(g.ref).unwrap();
+        let rep = slp.slp_vectorize_region(g.ref, r, .config = slp.SlpConfig.DEFAULT).unwrap();
+        if count == 11u64 {
+            std.panic.assert_eq(rep.bundles_emitted, 1u32);
+            std.panic.assert_eq(rep.scalar_alu_bundled, 8u32);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.shr_u_imm.code()), 1usize);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.bit_and.code()), 1usize);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.sub.code()), 1usize);
+        } else {
+            std.panic.assert_eq(rep.bundles_emitted, 0u32);
+            std.panic.assert_eq(tests.w8_count_live_op(g.ref, .mem_store), 8usize);
+        }
+        verify_flow_graph(g.ref).unwrap();
+    }
+}
+
+test simd_shift_loop_packs_bytes_without_losing_traps {
+    var pool = SemanticPool.new();
+    let elem = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let count_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let boolean = tests.test_type_bool(pool.ref);
+    for mode in [OverflowMode.wrapping, OverflowMode.checked_trap] {
+        var g = FlowGraph.new(tests.test_phys_key(973u32), SymId.empty);
+        let a = g.alloc_region_arg_val().unwrap();
+        let b = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let cb = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+        let root = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32(), n.raw_u32()].as_slice());
+        g.root_region = root;
+        let iv = g.alloc_region_arg_val().unwrap();
+        let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+        let start = inline_node(g.ref, root, .const_int, word, 0u64);
+        let c = inline_node(g.ref, root, .const_int, count_ty, 3u64);
+        let src = node(g.ref, body, .ptr_elem, word, [a, iv].as_slice(), [1u32, 0u32].as_slice());
+        let ld = node(g.ref, body, .mem_load, elem, [value(src)].as_slice(), [0u32, 1u32].as_slice());
+        let shift =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                elem,
+                [value(ld), value(c)].as_slice(),
+                [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice(),
+            );
+        let dest = node(g.ref, body, .ptr_elem, word, [b, iv].as_slice(), [1u32, 0u32].as_slice());
+        let st =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                elem,
+                [value(dest), value(shift)].as_slice(),
+                [cb].as_slice(),
+                Slice<TypeId>.empty(),
+                [cb].as_slice(),
+                [0u32, 1u32].as_slice(),
+            );
+        let one = inline_node(g.ref, body, .const_int, word, 1u64);
+        let next =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                word,
+                [iv, value(one)].as_slice(),
+                [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let cmp =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                boolean,
+                [value(next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                word,
+                [value(start)].as_slice(),
+                [cb].as_slice(),
+                [word].as_slice(),
+                [cb].as_slice(),
+                [body.raw_u32(), 1u32].as_slice(),
+            );
+        let state = [cb.raw_u32()];
+        set_region_states(
+            g.ref,
+            body,
+            theta,
+            state.as_slice(),
+            state.as_slice(),
+            [
+                src.raw_u32(),
+                ld.raw_u32(),
+                shift.raw_u32(),
+                dest.raw_u32(),
+                st.raw_u32(),
+                one.raw_u32(),
+                next.raw_u32(),
+                cmp.raw_u32(),
+            ]
+                .as_slice(),
+            [value(cmp).raw_u32(), value(next).raw_u32()].as_slice(),
+        );
+        set_region(
+            g.ref,
+            root,
+            null,
+            [start.raw_u32(), c.raw_u32(), theta.raw_u32()].as_slice(),
+            [value(theta).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let report = vectorize.vectorize_loop(g.ref, theta, 32u32).unwrap();
+        if mode matches .wrapping {
+            std.panic.assert_eq(report.loops_vectorized, 1u32);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.shl_imm.code()), 1usize);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.bit_and.code()), 1usize);
+        } else {
+            std.panic.assert_eq(report.loops_vectorized, 0u32);
+            std.panic.assert_eq(tests.w8_count_live_op(g.ref, .simd_op), 0usize);
+        }
+        verify_flow_graph(g.ref).unwrap();
+    }
+}

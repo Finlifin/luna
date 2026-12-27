@@ -72,12 +72,6 @@ const BOOL_OP_OR: u32 = 2u32;
 
 -- 对齐 `#682` `[simd-subop-contract]` 扩展 `SimdSubOp` 编号（31..=50）
 const SIMD_SUB_MUL: u32 = 31u32;
-const SIMD_SUB_SHL_IMM: u32 = 33u32;
-const SIMD_SUB_SHR_U_IMM: u32 = 34u32;
-const SIMD_SUB_SAR_S_IMM: u32 = 35u32;
-const SIMD_SUB_SHL_VEC: u32 = 36u32;
-const SIMD_SUB_SHR_U_VEC: u32 = 37u32;
-const SIMD_SUB_SAR_S_VEC: u32 = 38u32;
 const SIMD_SUB_ROTR_IMM: u32 = 39u32;
 const SIMD_SUB_MIN_S: u32 = 40u32;
 const SIMD_SUB_MAX_S: u32 = 41u32;
@@ -85,9 +79,6 @@ const SIMD_SUB_REDUCE_MIN_S: u32 = 42u32;
 const SIMD_SUB_REDUCE_MAX_S: u32 = 43u32;
 const SIMD_SUB_REDUCE_MIN_U: u32 = 44u32;
 const SIMD_SUB_REDUCE_MAX_U: u32 = 45u32;
-const SIMD_SUB_SHL_SCALAR: u32 = 48u32;
-const SIMD_SUB_SHR_U_SCALAR: u32 = 49u32;
-const SIMD_SUB_SAR_S_SCALAR: u32 = 50u32;
 
 pub struct TargetVecPolicy {
     pub arch: TargetArch,
@@ -320,6 +311,7 @@ where
     return null while pkt.val_in.len_usize() != 2usize
         or pkt.aux.len_usize() < 2usize
         or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code();
+
     -- Only fold `iv + c` into pointer displacement when overflow is statically proven impossible
     -- (`elided_proven`), preventing unsound displacement folding on arbitrary wrapping additions.
     return null while graph.packet_aux(pkt, 1usize) != OverflowMode.elided_proven.code();
@@ -841,46 +833,10 @@ where
         .bit_or => (SimdSubOp.bit_or.code(), 0u32, 0u8),
         .bit_xor => (SimdSubOp.bit_xor.code(), 0u32, 0u8),
         .bit_andn => (SimdSubOp.bit_andnot.code(), 0u32, 0u8),
-        .bit_shl => {
-            if lane_bits != 32u32 and lane_bits != 64u32 {
-                null
-            } else if flow_const_int_of(graph, rhs_val) is k? do {
-                (SIMD_SUB_SHL_IMM, k.as(u32), 1u8)
-            } else if is_val_loop_invariant(graph, body_rid, body_row, rhs_val) {
-                (SIMD_SUB_SHL_SCALAR, 0u32, 2u8)
-            } else {
-                (SIMD_SUB_SHL_VEC, 0u32, 0u8)
-            }
-        },
-        .bit_shr => {
-            if lane_bits == 8u32 {
-                if flow_const_int_of(graph, rhs_val) == 4u64 {
-                    (SimdSubOp.srl_nibble.code(), 0u32, 1u8)
-                } else {
-                    null
-                }
-            } else if lane_bits == 32u32 or lane_bits == 64u32 {
-                if flow_const_int_of(graph, rhs_val) is k? do {
-                    (SIMD_SUB_SHR_U_IMM, k.as(u32), 1u8)
-                } else if is_val_loop_invariant(graph, body_rid, body_row, rhs_val) {
-                    (SIMD_SUB_SHR_U_SCALAR, 0u32, 2u8)
-                } else {
-                    (SIMD_SUB_SHR_U_VEC, 0u32, 0u8)
-                }
-            } else {
-                null
-            }
-        },
-        .bit_sar => {
-            if lane_bits != 32u32 {
-                null
-            } else if flow_const_int_of(graph, rhs_val) is k? do {
-                (SIMD_SUB_SAR_S_IMM, k.as(u32), 1u8)
-            } else if is_val_loop_invariant(graph, body_rid, body_row, rhs_val) {
-                (SIMD_SUB_SAR_S_SCALAR, 0u32, 2u8)
-            } else {
-                (SIMD_SUB_SAR_S_VEC, 0u32, 0u8)
-            }
+        .bit_shl or .bit_shr or .bit_sar => {
+            let count = flow_const_int_of(graph, rhs_val);
+            let scalar = count.is_none() and is_val_loop_invariant(graph, body_rid, body_row, rhs_val);
+            simd_shift.map_shift(bin_op, lane_bits, count, scalar)
         },
         .bit_rotr => {
             if lane_bits != 32u32 and lane_bits != 64u32 {
@@ -2653,8 +2609,16 @@ where
                     }
                     let rhs_v = graph.packet_val_in(pkt, 1usize).unwrap();
                     if
-                        map_int_binop_to_simd(graph, info.body_rid, body_row, bin_op, rhs_v, lane_bits)
-                            .is_none()
+                        not simd_shift.compatible(bin_op, hot.result_ty, lane_bits)
+                            or map_int_binop_to_simd(
+                                graph,
+                                info.body_rid,
+                                body_row,
+                                bin_op,
+                                rhs_v,
+                                lane_bits,
+                            )
+                                .is_none()
                     {
                         report.skipped_unsupported_op.* += 1u32;
                         return false;
@@ -3502,17 +3466,19 @@ where
                             vec_then_nodes.ref,
                         )!;
                     let v_res = if mode == 1u8 {
-                        try_emit_simd_op(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            sub_code,
-                            lane_bits,
-                            lanes,
-                            imm,
-                            [v_l].as_slice(),
-                            vec_body_nodes.ref,
-                        )!
+                        simd_shift
+                            .try_emit_immediate(
+                                graph,
+                                vec_body_rid,
+                                vec_ty,
+                                hot.result_ty,
+                                sub_code,
+                                lane_bits,
+                                lanes,
+                                imm,
+                                v_l,
+                                vec_body_nodes.ref,
+                            )!
                     } else if mode == 2u8 {
                         try_emit_simd_op(
                             graph,
