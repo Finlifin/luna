@@ -73,6 +73,21 @@ impl:arithmetic Vm {
             return self.big_op(op, a, b, ty);
         }
 
+        -- Character order follows Unicode scalar order. The scalar tag
+        -- remains distinct from integers during freezing and matching.
+        if a.as_char() is c? do {
+            let other = b.as_char().ok_or(ComptimeErr.InvalidValue)!;
+            let result = op match {
+                69u8 or 81u8 or 82u8 or 87u8 or 117u8 => c == other,
+                70u8 => c != other,
+                84u8 => c < other,
+                83u8 => c <= other,
+                85u8 => c > other,
+                86u8 => c >= other,
+                _ => return error ComptimeErr.InvalidBody,
+            }
+            return ComptimeVal.from_bool(result);
+        }
         let x? = self.arena.int_value(a) else {
             if op == 81u8 or op == 82u8 or op == 87u8 or op == 117u8 or op == 69u8 or op == 70u8 {
                 let key = self.text_key(a)!;

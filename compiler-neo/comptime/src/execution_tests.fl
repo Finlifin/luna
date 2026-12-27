@@ -1376,3 +1376,42 @@ test scalar_query_compares_types_in_one_origin_namespace {
     std.panic.assert(evaluate_query(pool.ref, body.ref, same, [a].as_slice()) matches error .EscapingReference);
     std.panic.assert(compile_body_to_bc(body.ref) matches error .EscapingReference);
 }
+
+test scalar_conversions_and_character_order_in_both_tiers {
+    var pool = SemanticPool.new();
+    let numeric = do {
+        var b = builder();
+        let ch = b.push_expr(RawOp.lit_char, 0x1F642u64, ty(TermId.ty_char));
+        let root = b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, ch.raw_u32()), ty(TermId.ty_u32));
+        b.finish(root).unwrap()
+    }
+    let order = do {
+        var b = builder();
+        let left = b.push_expr(RawOp.lit_char, 0xFFFFu64, ty(TermId.ty_char));
+        let right = b.push_expr(RawOp.lit_char, 0x10000u64, ty(TermId.ty_char));
+        let root = b.binary(RawOp.scalar_lt, left, right, ty(TermId.ty_bool)).unwrap();
+        b.finish(root).unwrap()
+    }
+    let budget = VmBudget.default_budget();
+    for tier in 0usize..2usize {
+        let compiled = tier == 1usize;
+        let n = eval(pool.ref, numeric.ref, compiled, budget).unwrap();
+        std.panic.assert_eq(pool.tag_of(n), luna_pool.RawTermTag.val_int);
+        std.panic.assert_eq(pool.data_of(n), 0x1F642u32);
+        std.panic.assert_eq(eval(pool.ref, order.ref, compiled, budget).unwrap(), TermId.val_true);
+        for raw in [0xD800u64, 0x10FFFFu64] {
+            var b = builder();
+            let x = b.push_expr(RawOp.lit_u64, raw, ty(TermId.ty_u32));
+            let root = b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, x.raw_u32()), ty(TermId.ty_char));
+            let body = b.finish(root).unwrap();
+            let result = eval(pool.ref, body.ref, compiled, budget);
+            if raw == 0xD800u64 {
+                std.panic.assert(result matches error ComptimeErr.InvalidValue);
+            } else {
+                let ch = result.unwrap();
+                std.panic.assert_eq(pool.tag_of(ch), luna_pool.RawTermTag.val_char);
+                std.panic.assert_eq(pool.data_of(ch), raw.as(u32));
+            }
+        }
+    }
+}

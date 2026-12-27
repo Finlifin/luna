@@ -97,6 +97,10 @@ impl:wide Vm {
 
         let len = n.bit_len();
         let neg = n.is_negative();
+        if ty == TermId.ty_char {
+            return error ComptimeErr.IntegerOverflow while neg or len > 21usize;
+            return ComptimeVal.from_char(n.magnitude_word(0usize)).ok_or(ComptimeErr.InvalidValue);
+        }
         var kind = ArenaObjKind.BIG_INT;
 
         if self.pool.*.integer_shape(ty) is shape? do {

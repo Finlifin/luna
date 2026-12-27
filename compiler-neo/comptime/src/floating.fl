@@ -239,9 +239,22 @@ impl:floating Vm {
 
     fn convert_numeric(
         *self,
-        v: ComptimeVal,
+        value: ComptimeVal,
         ty: TermId,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        -- This opcode also crosses transparent representation boundaries.
+        -- Keep the original encoding until a numeric target is requested.
+        let numeric = ty == TermId.ty_char or ty == TermId.ty_integer
+            or self.pool.*.integer_shape(ty).is_some() or target(ty).is_some();
+        let v = if not numeric {
+            value
+        } else if value.as_char() is scalar? do {
+            ComptimeVal.from_u64(scalar.as(u64)).unwrap()
+        } else if value.as_bool() is flag? do {
+            ComptimeVal.from_u64(if flag { 1u64 } else { 0u64 }).unwrap()
+        } else {
+            value
+        }
         if target(ty) is k? do {
             if k == 10u8 {
                 if kind(v) is src? do {
