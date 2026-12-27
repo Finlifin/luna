@@ -1345,7 +1345,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let t = self.unit.*.body.body.locals_slice()[local.index()].ty.*;
             clos_packet.push(.local(local));
             clos_packet.push(.ty(t));
-            clos_packet.push(.absent);
+            clos_packet.push(frame.initial(j));
             context.push(t);
         }
 

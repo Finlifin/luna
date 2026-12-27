@@ -617,6 +617,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
 
+            if not self.frames.is_empty() and self.unit.*.body.body.locals_slice()[slot.index()].is_env_param.* {
+                let atom = self.quote_local(slot, true)!;
+                let read = self.unit.*.body.local_read(slot, .span = n.span)! {
+                    _ => return error ElabErr.UnknownName,
+                }
+                return self.capture_delivery(n, slot, atom, read);
+            }
             if self.capture(slot) is index? do {
                 let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
                 return self.emit(n, RawOp.capture_read, index.as(u64), t);
@@ -745,9 +752,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 .ok_or(ElabErr.InvalidType)!;
                         return error ElabErr.InvalidType while slot.ty != expected.core
                             or local.ty != expected;
-                        return unit.body.local_read(slot.local, .span = n.span)! {
+                        let read = unit.body.local_read(slot.local, .span = n.span)! {
                             _ => return error ElabErr.InvalidExpression,
                         }
+                        return self.capture_delivery(n, slot.local, atom, read);
                     }
                     binding
                 } else {
@@ -767,7 +775,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     raw
                 }
                 let domain = binder.ref.clause_domain(name)!;
-                return self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
+                let read = self.emit(n, RawOp.lit_term, origin.raw_u32().as(u64), ty(domain));
+                if self.runtime_origin(ty(origin)) is atom? do {
+                    return self.capture_delivery(n, null, atom, read);
+                }
+                return read;
             }
             let domain = binder.ref.clause_domain(name)!;
             return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), ty(domain));

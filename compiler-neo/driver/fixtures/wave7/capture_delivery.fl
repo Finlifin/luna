@@ -1,0 +1,70 @@
+struct Ticket where quote src: *i32 {
+    bias: i32,
+}
+
+struct Sources {
+    left: *i32,
+    right: *i32,
+}
+
+fn get(t: *Ticket<src>) -> i32
+where quote src: *i32
+{
+    t.bias.* + src.*
+}
+
+fn bump(t: *Ticket<src>) -> i32
+where quote src: *i32
+{
+    src.* += 1i32;
+    get(t)
+}
+
+fn invoke(t: *Ticket<src>, f: %C fn(*Ticket<src>) -> i32) -> i32
+where quote src: *i32, C: Type.vars.Closure, requires nonescaping_args(f)
+{
+    f(t)
+}
+
+fn nested(t: *Ticket<src>) -> i32
+where quote src: *i32
+{
+    invoke(t, |p| invoke(p, |q| get(q) + src.*))
+}
+
+fn read() -> i32
+where quote src: *i32
+{
+    src.*
+}
+
+fn apply(f: %C fn() -> i32) -> i32
+where C: Type.vars.Closure
+{
+    f()
+}
+
+impl Ticket<src> where quote src: *i32 {
+    fn fetch(*self) -> i32 {
+        self.bias.* + src.*
+    }
+
+    fn wrapped(*self) -> i32 {
+        invoke(self, |p| p.fetch())
+    }
+}
+
+pub fn main() -> i32 {
+    var n = 19i32;
+    let ticket = Ticket<n.ref> { bias: 2i32 }
+    return 1i32 while invoke(ticket.ref, |p| bump(p)) != 22i32;
+    return 2i32 while n != 20i32;
+    return 3i32 while nested(ticket.ref) != 42i32;
+
+    return 4i32 while ticket.ref.wrapped() != 22i32;
+    return 5i32 while invoke(ticket.ref, |p| p.fetch() + get(p)) != 44i32;
+
+    let other = 5i32;
+    let pair = Sources { left: other.ref, right: n.ref }
+    apply(|| read<pair.left>() + read<pair.right>() + 17i32)
+}

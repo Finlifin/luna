@@ -197,10 +197,15 @@ impl:calls Lower {
     ) -> !IirVerifyErr RuntimeEnvId {
         let body = self.body.*;
         let pool = self.fc.*.pool;
-        let raw = discovery.actual_env(pool, body, f.source, env, frozen)! {
+        let raw = discovery.actual_env(pool, body, f.source, env, frozen, .captures = self.captures.as_slice())! {
             _ => return error IirVerifyErr.DanglingRuntimeEnv,
         }
 
+        if not self.captures.is_empty() and not env.is_empty() {
+            if self.edges.* is table? do {
+                let _ = table.closure_envs.insert(f.source, raw);
+            }
+        }
         let runtime = self.renamed(raw)!;
         var offset = env.start_usize();
         for i in 0usize..pool.env_len(raw) {

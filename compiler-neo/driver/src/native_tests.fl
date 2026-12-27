@@ -456,6 +456,10 @@ test impl_quote_captures_preserve_aliases_and_global_identities {
     native("impl_infer.fl", 42i32, .fixtures = dir);
 }
 
+test closure_deliveries_keep_local_addresses_and_projected_origins {
+    native("capture_delivery.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
+}
+
 test nominal_fields_keep_the_source_of_each_runtime_argument {
     native("field_identity.fl", 42i32, .fixtures = "compiler-neo/driver/fixtures/wave7");
 }

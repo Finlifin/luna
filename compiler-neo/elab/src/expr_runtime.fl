@@ -396,7 +396,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             }
                         }
                     }
-                    clauses.values.push(delivered);
+                    clauses.values.push(self.capture_delivery(n, local, atom, delivered)!);
                     return atom;
                 }
             }
@@ -431,6 +431,25 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             if tag == .hole {
                 let body = self.unit.*.body.body;
                 let read = luna_body_ir.BodyExprView<.body = body> { id: value }
+                if read is .capture(.load(key)) do {
+                    return error ElabErr.InvalidType while self.frames.is_empty();
+                    let frame = self.frames.get_ref(self.frames.len() - 1usize).unwrap();
+                    for j in 0usize..frame.quotes.len() {
+                        let entry = frame.quotes.get_ref(j).unwrap();
+                        continue while entry.index.* != key.raw_u32().as(usize);
+                        let atom = entry.atom.*;
+                        let delivery = RuntimeDelivery {
+                            target_hole: hole,
+                            source: atom.delivery_source().ok_or(ElabErr.InvalidType)!,
+                        }
+                        let _ = self.unit.*.body.push_delivery(delivery)! {
+                            _ => return error ElabErr.InvalidCall,
+                        }
+                        clauses.values.push(value);
+                        return atom;
+                    }
+                    return error ElabErr.InvalidType;
+                }
                 let .local_read(local) = read else { return error ElabErr.InvalidType; }
                 let atom = self.quote_local(local, true)!;
                 let env = body.env_params_slice();
@@ -607,12 +626,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             -- Match the formal slot before substituting the carrier.
             current.evidence = self.unit.*;
             let domain = current.ref.clause_domain(key)!;
-            return self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), ty(domain));
+            let read = self.emit(n, RawOp.lit_term, value.raw_u32().as(u64), ty(domain));
+            return self.capture_delivery(n, null, atom, read);
         }
         error ElabErr.InvalidCall
     }
 
-    fn inferred_delivery(*self, n: HirNode, a: RuntimeAtom, hole: u16) -> !ElabErr ExprId {
+    fn inferred_delivery(*self, n: HirNode, a: RuntimeAtom, hole: ?u16) -> !ElabErr ExprId {
         if a.inherited_slot().is_some() {
             return self.inherited_delivery(n, a);
         }
@@ -650,10 +670,12 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             },
             else => read,
         }
-        let _ = self.unit.*.body.push_delivery(RuntimeDelivery { target_hole: hole, source: source })! {
-            _ => return error ElabErr.InvalidCall,
+        if hole is h? do {
+            let _ = self.unit.*.body.push_delivery(RuntimeDelivery { target_hole: h, source: source })! {
+                _ => return error ElabErr.InvalidCall,
+            }
         }
-        value
+        self.capture_delivery(n, local, a, value)
     }
 
     fn infer_runtime_arguments(

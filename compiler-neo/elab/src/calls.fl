@@ -1925,6 +1925,57 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    -- A method can receive a runtime dependency through an instance
+    -- argument alone. Such a call has no separate quote operand, but its
+    -- closure must still transport the same carrier as an explicit call.
+    fn capture_origins(*self, n: HirNode, t: TypeRef) -> !ElabErr void {
+        -- An impl parameter can still be a bound runtime term here.
+        -- Its physical environment is assigned only at specialization.
+        if self.runtime_origin(t) is origin? do {
+            if origin.inherited_slot().is_some() {
+                let frame = self.frames.get_ref(self.frames.len() - 1usize).unwrap();
+                if frame.quote_slot(origin).is_none() {
+                    let _ = self.inferred_delivery(n, origin, null)!;
+                }
+            }
+        }
+        for i in 0usize..fc.pool.env_len(t.env) {
+            let atom = fc.pool.env_atom(t.env, i).ok_or(ElabErr.InvalidCall)!;
+            continue while atom.is_global() or atom.pending();
+            let frame = self.frames.get_ref(self.frames.len() - 1usize).unwrap();
+            continue while frame.quote_slot(atom).is_some();
+            let _ = self.inferred_delivery(n, atom, null)!;
+        }
+    }
+
+    fn capture_types(*self, n: HirNode, types: luna_base.ExtraSlice) -> !ElabErr void {
+        let inputs = expr_methods.type_arguments(self.unit.*.body.body, types)!;
+        for i in 0usize..inputs.len() {
+            self.capture_origins(n, inputs.get(i).unwrap())!;
+        }
+    }
+
+    fn capture_instances(*self, n: HirNode, invoke: Invocation) -> !ElabErr void {
+        return while self.frames.is_empty() or self.phase() != .runtime_phase;
+        let body = self.unit.*.body.body;
+        let head = BodyExprView<.body = body> { id: invoke.callee }
+        head match {
+            .call(.function { arguments, ... }) => self.capture_types(n, arguments.types)!,
+            .call(.method { subject, interface_arguments, method_arguments, ... }) => {
+                self.capture_origins(n, subject)!;
+                self.capture_types(n, interface_arguments)!;
+                if method_arguments is types? do {
+                    self.capture_types(n, types)!;
+                }
+                if invoke.witness is slot? do {
+                    let record = body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
+                    self.capture_types(n, record.impl_subst)!;
+                }
+            },
+            _ => {},
+        }
+    }
+
     fn emit_call(
         *self,
         n: HirNode,
@@ -1935,6 +1986,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         runtime: RuntimeEnvId,
     ) -> !ElabErr ExprId {
         self.bump_aliased();
+        self.capture_instances(n, invoke)!;
         let callee = invoke.callee;
         var direct = delivery.is_empty() and (invoke.witness.is_none() or runtime.is_empty());
         var ordered = Vec<ExprId>.new();
