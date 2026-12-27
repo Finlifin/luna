@@ -3317,7 +3317,16 @@ impl FcuElabExecutor {
         let type_arg_offset = usize::from(parent_is_deriver || trait_has_prepended_self);
         let total_clauses = self_offset + parent_clauses.len() + fn_sig.clause_params.len();
         let mut concrete_clauses = Vec::with_capacity(total_clauses);
-        let mut runtime_env_holes: Vec<(u32, fcu::SymId, u32, TermId, bool)> = Vec::new();
+        // The call ABI has a carried prefix and a tail of unclaimed
+        // direct quotes. Multiple physical parameters can deliver the
+        // same canonical dependency. Keep the identity of the first
+        // delivery separate from each parameter's position.
+        struct EnvParam {
+            hole_id: u32,
+            origin: usize,
+            binding: Option<(fcu::SymId, u32)>,
+            carrier: TermId,
+        }
         let mut own_env_clause_indices: Vec<u32> = Vec::new();
         // Generic inputs (including Self and comptime type arguments) can
         // carry dependencies independently of this function's own quotes.
@@ -3327,11 +3336,17 @@ impl FcuElabExecutor {
             collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), arg, &mut carried);
         }
         carried.sort_unstable_by_key(|&(hole, _)| hole);
-        let mut hole_counter = carried.len() as u32;
-        for (hole, carrier) in carried {
-            let sym = elab.intern_sym("__carried_env");
-            runtime_env_holes.push((hole, sym, crate::locals::NO_HIR_LOCAL, carrier, false));
-        }
+        let carried_len = carried.len();
+        let mut env_params: Vec<EnvParam> = carried
+            .into_iter()
+            .enumerate()
+            .map(|(origin, (hole_id, carrier))| EnvParam {
+                hole_id,
+                origin,
+                binding: None,
+                carrier,
+            })
+            .collect();
         let mut trait_self_rigid_subst: Option<(DeclId, TermId)> = None;
 
         if parent_is_deriver || trait_has_prepended_self {
@@ -3632,47 +3647,52 @@ impl FcuElabExecutor {
             if pd.sort == fcu::Sort::Runtime || cp.is_quote {
                 let is_def = is_default_allocator
                     || crate::open_fn::is_default_allocator_term(elab.pt.fcu, bound_term);
-                let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, inst_dom);
-                if !is_def
-                    && let TermData::Hole {
-                        index,
-                        sort: fcu::Sort::Runtime,
-                    } = elab.pool().view(bound_term)
-                    && let Some(slot) = runtime_env_holes.iter_mut().find(|e| {
-                        e.0 == u32::from(index) && e.2 == crate::locals::NO_HIR_LOCAL && !e.4
-                    })
-                {
-                    // A quote with the same canonical identity as a carried
-                    // dependency names that slot rather than consuming a new one.
-                    *slot = (u32::from(index), sym, cp.local_id, carrier, false);
-                    own_env_clause_indices.push(concrete_clauses.len() as u32);
-                } else if !is_def {
-                    let phys_hole_id = hole_counter;
-                    hole_counter += 1;
-                    // Re-index this physical `quote` parameter's `Hole` to its dense local
-                    // `env_param` slot (`phys_hole_id`) so methods on runtime-dependent `Self`
-                    // types (e.g. `BorrowedOrder<A, Hole(0)>.deserialize<B, Hole(1)>`) keep
-                    // `Self`'s carried env (`Hole(0)`) distinct from the method's own `quote`
-                    // param (`Hole(1)`)!
-                    if matches!(
-                        elab.pool().view(bound_term),
+                if !is_def {
+                    let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, inst_dom);
+                    let binding = Some((sym, cp.local_id));
+                    let origin = match elab.pool().view(bound_term) {
                         TermData::Hole {
+                            index,
                             sort: fcu::Sort::Runtime,
-                            ..
+                        } => env_params[..carried_len]
+                            .iter()
+                            .position(|slot| slot.hole_id == u32::from(index)),
+                        _ => None,
+                    };
+                    if let Some(i) = origin
+                        && env_params[i].binding.is_none()
+                    {
+                        env_params[i].binding = binding;
+                        env_params[i].carrier = carrier;
+                    } else {
+                        // Preserve the canonical term on a repeated quote.
+                        // A fresh delivery slot is not a fresh identity.
+                        let pos = env_params.len();
+                        if origin.is_none()
+                            && matches!(
+                                elab.pool().view(bound_term),
+                                TermData::Hole {
+                                    sort: fcu::Sort::Runtime,
+                                    ..
+                                }
+                            )
+                        {
+                            bound_term = elab.pool().intern_term(
+                                elab.tid(),
+                                &TermKey::Hole {
+                                    index: pos as u16,
+                                    sort: fcu::Sort::Runtime,
+                                },
+                            );
                         }
-                    ) {
-                        bound_term = elab.pool().intern_term(
-                            elab.tid(),
-                            &TermKey::Hole {
-                                index: phys_hole_id as u16,
-                                sort: fcu::Sort::Runtime,
-                            },
-                        );
+                        env_params.push(EnvParam {
+                            hole_id: pos as u32,
+                            origin: origin.unwrap_or(pos),
+                            binding,
+                            carrier,
+                        });
                     }
                     own_env_clause_indices.push(concrete_clauses.len() as u32);
-                    runtime_env_holes.push((phys_hole_id, sym, cp.local_id, carrier, false));
-                } else {
-                    runtime_env_holes.push((hole_counter, sym, cp.local_id, carrier, true));
                 }
             }
             elab.clause_scope
@@ -3709,16 +3729,15 @@ impl FcuElabExecutor {
 
         // Allocate ordinary parameters (substituting concrete_clauses + any dependent comptime args).
         let owned_body = file.body(body_id);
-        let mut ret_env_atoms: Vec<semantic_pool::RuntimeAtom> = Vec::new();
-        {
-            let mut next_env_idx = owned_body.params.len() as u32;
-            for (_, _, _, _, is_def) in &runtime_env_holes {
-                if !is_def {
-                    ret_env_atoms.push(semantic_pool::RuntimeAtom::local(decl.0, next_env_idx));
-                    next_env_idx += 1;
-                }
-            }
-        }
+        let ret_env_atoms: Vec<_> = env_params
+            .iter()
+            .map(|slot| {
+                semantic_pool::RuntimeAtom::local(
+                    decl.0,
+                    (owned_body.params.len() + slot.origin) as u32,
+                )
+            })
+            .collect();
         let fn_env = if ret_env_atoms.is_empty() {
             fcu::RuntimeEnvId::EMPTY
         } else {
@@ -3811,25 +3830,26 @@ impl FcuElabExecutor {
         // node_view_type(tag: Symbol) -> Type where quote ir: lift *IR`), `quote` clause params
         // stay symbolic `Hole` tokens in `clause_scope` rather than uninitialized runtime locals.
         if !matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
-            for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
-                if !is_def {
-                    let env_loc = elab.body.push_env_param(
-                        decl,
-                        hole_id,
-                        TypeRef::from_closed(carrier_ty),
-                        OptSymId::some(sym),
-                    );
-                    let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
-                        TypeRef::from_closed(carrier_ty),
-                        crate::locals::LocalSlotFlags::IMMUTABLE
-                            | crate::locals::LocalSlotFlags::ENV_PARAM,
-                        hir_local,
-                        OptSymId::some(sym),
-                    ));
-                    debug_assert_eq!(env_loc, tbl_loc);
-                    let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
-                    elab.set_local_runtime_atom(env_loc, atom);
-                }
+            for (slot, atom) in env_params.into_iter().zip(ret_env_atoms) {
+                let (sym, hir_local) = slot.binding.unwrap_or_else(|| {
+                    (
+                        elab.intern_sym("__carried_env"),
+                        crate::locals::NO_HIR_LOCAL,
+                    )
+                });
+                let carrier = TypeRef::from_closed(slot.carrier);
+                let env_loc =
+                    elab.body
+                        .push_env_param(decl, slot.hole_id, carrier, OptSymId::some(sym));
+                let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
+                    carrier,
+                    crate::locals::LocalSlotFlags::IMMUTABLE
+                        | crate::locals::LocalSlotFlags::ENV_PARAM,
+                    hir_local,
+                    OptSymId::some(sym),
+                ));
+                debug_assert_eq!(env_loc, tbl_loc);
+                elab.set_local_runtime_atom(env_loc, atom);
             }
         }
 
