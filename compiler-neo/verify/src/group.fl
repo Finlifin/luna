@@ -291,11 +291,14 @@ impl Wave {
     ) -> #run_verification !VerifyErr void {
         var failed = Vec<bool>.new();
         var versions = Vec<usize>.new();
+        var layers = Vec<usize>.new();
+        var batches = Vec<Vec<usize>>.new();
         var epoch = 0usize;
         var rounds = Vec<u32>.new();
         for _ in 0usize..self.members.len() {
             failed.push(false);
             versions.push(0usize);
+            layers.push(0usize);
         }
         for _ in 0usize..order.len() {
             rounds.push(0u32);
@@ -318,19 +321,58 @@ impl Wave {
                     let item = self.members[k];
                     item.cyclic.* = component.cyclic.*;
 
-                    -- All joins of the previous wave are now visible, even
-                    -- for a dynamically selected target in a later component.
-                    -- Never filter preparation or final certification.
-                    if rounds[index].* > 0u32 {
-                        item.dirty.* =
-                            reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize);
+                    -- First discover actual reads in parallel. On subsequent
+                    -- visits, respect the component's DeclId order for reads
+                    -- of an earlier member. Independent bodies share a batch.
+                    item.dirty.* = rounds[index].* == 0u32;
+                    let level = if item.dirty.* {
+                        0usize
+                    } else {
+                        read_level(item.reads.as_slice(), layers.as_slice())
                     }
+                    while batches.len() <= level {
+                        batches.push(Vec<usize>.new());
+                    }
+                    batches[level].push(k);
+                    layers.set(k, level + 1usize);
+                }
+
+                -- Members of another ready component are independent.
+                for j in 0usize..component.members.len() {
+                    layers.set(component.members[j].*, 0usize);
+                }
+            }
+
+            for level in 0usize..batches.len() {
+                let batch = batches[level];
+                continue while batch.is_empty();
+                for j in 0usize..batch.len() {
+                    let k = batch[j].*;
+                    let item = self.members[k];
+                    -- An earlier batch can change a previously clean input.
+                    -- A new dynamic edge takes effect no later than next round.
+                    item.dirty.* =
+                        item.dirty.*
+                            or reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize)
+                            or reads_changed(item.reads.as_slice(), versions.as_slice(), epoch);
                     if item.dirty.* {
                         self.enqueue(k, .infer);
                     }
                 }
+                self.dispatch()#!;
+
+                -- The oracle is immutable for the duration of a dispatch.
+                -- Drafts remain private until the whole SCC is certified.
+                for j in 0usize..batch.len() {
+                    let k = batch[j].*;
+                    continue while not self.members[k].dirty.* or self.members[k].failure.*.is_some();
+                    let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
+                    if self.oracle.*.table[k].join(draft.ref) {
+                        versions.set(k, epoch);
+                    }
+                }
+                batch.clear();
             }
-            self.dispatch()#!;
 
             for i in 0usize..active.len() {
                 let index = active[i].*;
@@ -348,11 +390,9 @@ impl Wave {
                     var changed = false;
                     for j in 0usize..component.members.len() {
                         let k = component.members[j].*;
-                        continue while not self.members[k].dirty.*;
-                        let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
-                        if self.oracle.*.table[k].join(draft.ref) {
-                            versions[k].* = epoch;
+                        if versions[k].* == epoch {
                             changed = true;
+                            break;
                         }
                     }
                     rounds[index].* += 1u32;
@@ -407,7 +447,11 @@ where
         for i in 0usize..bodies.len() {
             let scope = if assumptions is scopes? do { scopes[i] } else { null }
             let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
-            let source = inline if T == *BodyIr { Input.borrowed(bodies[i].*) } else { Input.stored(bodies[i]) }
+            let source = inline if T == *BodyIr {
+                Input.borrowed(bodies[i].*)
+            } else {
+                Input.stored(bodies[i])
+            }
             slots.push(Member { source: source, facts: scope, hir: lookup });
         }
         verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink)#!;
@@ -550,6 +594,17 @@ where
             }
         },
     }
+}
+
+-- Zero marks an input that has not yet been scheduled. A scheduled
+-- input stores its one-based batch, so the maximum is the earliest
+-- zero-based batch at which all earlier callees are visible.
+fn read_level(reads: Slice<usize>, layers: Slice<usize>) -> usize {
+    var level = 0usize;
+    for i in 0usize..reads.len() {
+        level = level.max(layers[reads[i].*].*);
+    }
+    level
 }
 
 fn reads_changed(reads: Slice<usize>, versions: Slice<usize>, epoch: usize) -> bool {

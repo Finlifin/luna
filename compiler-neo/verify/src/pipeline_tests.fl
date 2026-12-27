@@ -52,7 +52,7 @@ test sealed_leaf_certificate_checks_stack_and_proves_totality {
         .assert_eq(s.seal(fc.ref.pool, out.extra_words.as_slice()).unwrap().summary_hash, s.summary_hash);
 }
 
-fn recursive(n: usize, impure: bool) -> !VerifyErr usize {
+fn recursive(n: usize, impure: bool, .reverse: bool = false) -> !VerifyErr usize {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
@@ -64,7 +64,7 @@ fn recursive(n: usize, impure: bool) -> !VerifyErr usize {
 
     var bodies = Vec<BodyIr>.new();
     for i in 0usize..n {
-        let next = ids.get((i + 1usize) % n).unwrap();
+        let next = ids.get(if reverse { (i + n - 1usize) % n } else { (i + 1usize) % n }).unwrap();
         var b = BodyIrBuilder.new(ids.get(i).unwrap());
         let callee = b.push_expr(RawOp.function, next.raw_u32().as(u64), u32_ty());
         let call = b.call(callee, Slice<ExprId>.empty(), u32_ty()).unwrap();
@@ -106,6 +106,12 @@ fn recursive(n: usize, impure: bool) -> !VerifyErr usize {
 test private_mutual_recursion_converges_without_willreturn {
     std.panic.assert_eq(recursive(2usize, false).unwrap(), 2usize);
     std.panic.assert_eq(recursive(3usize, true).unwrap(), 3usize);
+}
+
+test earlier_callee_updates_flow_through_a_reverse_ring_in_one_round {
+    -- The first body reads mutable state. Each successive caller reads
+    -- the previous body, so all must become impure within the budget.
+    std.panic.assert_eq(recursive(32usize, true, .reverse = true).unwrap(), 32usize);
 }
 
 test private_summary_fixpoint_has_strict_round_budget {
@@ -664,9 +670,11 @@ test parameter_capture_requires_readable_published_evidence {
     -- The raw table accepts the range, but the unsealed summary fails
     -- certificate validation. It must not manufacture a no-capture proof.
     std.panic.assert(fc.ref.decls.set_summary(helper, summary));
-    std.panic.assert(
-        pipeline.params(body.ref, facts, false, .fc = fc.ref) matches error VerifyErr.CfgMalformed,
-    );
+    std
+        .panic
+        .assert(
+            pipeline.params(body.ref, facts, false, .fc = fc.ref) matches error VerifyErr.CfgMalformed,
+        );
     let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
     std.panic.assert(fc.ref.decls.set_summary(helper, sealed));
     let published = pipeline.params(body.ref, facts, false, .fc = fc.ref).unwrap();
