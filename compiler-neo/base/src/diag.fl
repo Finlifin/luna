@@ -379,6 +379,53 @@ where
         );
 }
 
+-- The report borrows the renderer's scratch buffers and the diagnostic
+-- throughout streaming. Keep them alive until the writer returns.
+struct RenderScratch where A :- Allocator, quote alloc: lift *A {
+    labels: Vec<Label, .A = A, .allocator = alloc>,
+    notes: Vec<str, .A = A, .allocator = alloc>,
+    helps: Vec<str, .A = A, .allocator = alloc>,
+    code: String<.A = A, .allocator = alloc>,
+}
+
+impl RenderScratch<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn write(
+        self,
+        diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        out: *W,
+        color: ColorMode,
+    ) -> !DecideAllocErr(alloc) !W.Err void
+    where
+        W :- ByteWriter,
+        D :- Allocator,
+        quote diag_alloc: lift *D,
+        requires separated(self'reach, out),
+        requires separated(self.labels.buffer(), out),
+        requires separated(self.notes.buffer(), out),
+        requires separated(self.helps.buffer(), out),
+        requires separated(self.code.buffer(), out),
+        requires separated(diag.message.buffer(), out),
+        requires separated(.constant, out),
+        requires separated(diag, out),
+        requires out.ghost.mutability == .writable,
+    {
+        let severity = diag.severity.*;
+        let primary = diag.primary.*;
+        let report = Report {
+            kind: severity.report_kind(),
+            code: if diag.code.* == DiagCode.USER_MESSAGE { null } else { Code.text(self.code.as_str()) },
+            message: diag.message.as_str(),
+            primary: Location { file: primary.file, offset: primary.start.as(usize) },
+            labels: self.labels.as_slice(),
+            notes: self.notes.as_slice(),
+            help: self.helps.as_slice(),
+            config: default_byte_diagnostic_config(.color = color),
+        }
+        report.write(sources, out)
+    }
+}
+
 pub fn render_diag_to_writer(
     diag: *CompilerDiag<.A = D, .allocator = diag_alloc>,
     sources: *SourceMap<.A = A, .allocator = alloc>,
@@ -391,6 +438,16 @@ where
     quote alloc: lift *A,
     D :- Allocator,
     quote diag_alloc: lift *D,
+    requires separated(diag.labels.buffer(), out),
+    requires separated(diag.notes.buffer(), out),
+    requires separated(diag.helps.buffer(), out),
+    requires separated(diag.labels.elements().message.buffer(), out),
+    requires separated(diag.notes.elements().buffer(), out),
+    requires separated(diag.helps.elements().buffer(), out),
+    requires separated(diag.message.buffer(), out),
+    requires separated(.constant, out),
+    requires separated(diag, out),
+    requires out.ghost.mutability == .writable,
 {
     let severity = diag.severity.*;
     let primary = diag.primary.*;
@@ -431,17 +488,8 @@ where
         std
             .fmt
             .format<.A = A, .allocator = alloc>("{}{}", diag.code.prefix.*.letter(), diag.code.number.*)!;
-    let report = Report {
-        kind: severity.report_kind(),
-        code: if diag.code.* == DiagCode.USER_MESSAGE { null } else { Code.text(code.as_str()) },
-        message: diag.message.as_str(),
-        primary: Location { file: primary.file, offset: primary.start.as(usize) },
-        labels: labels.as_slice(),
-        notes: notes.as_slice(),
-        help: helps.as_slice(),
-        config: default_byte_diagnostic_config(.color = color),
-    }
-    report.write(sources, out)
+    let scratch = RenderScratch<A, alloc> { labels: labels, notes: notes, helps: helps, code: code }
+    scratch.write(diag, sources, out, color)
 }
 
 test render_multifile_byte_diagnostic {

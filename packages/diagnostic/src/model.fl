@@ -186,6 +186,8 @@ pub struct Report {
     pub config: Config,
 }
 
+derive Clone, Copy for Report;
+
 impl Report {
     fn draw_group(
         *self,
@@ -201,6 +203,7 @@ impl Report {
         requires A :- Allocator,
         quote alloc: lift *A,
         W :- ByteWriter,
+        requires separated(self, target),
     {
         let first = marks.get(0usize).unwrap();
         let file = first.file;
@@ -279,6 +282,7 @@ impl Report {
         requires A :- Allocator,
         quote alloc: lift *A,
         W :- ByteWriter,
+        requires separated(self, output),
     {
         var target = Canvas<W>.new(output, self.config.*, stream, plan.width.*);
         target.head(self)!;
@@ -300,7 +304,7 @@ impl Report {
     -- Only scratch allocation follows the source map's OOM policy. Even if
     -- W.Err is AllocErr, the caller's own writer failures remain observable.
     pub fn write(
-        *self,
+        self,
         sources: *SourceMap<.A = A, .allocator = alloc>,
         output: *W,
         .stream: Stream = Stream.stderr,
@@ -310,8 +314,9 @@ impl Report {
         requires A :- Allocator,
         quote alloc: lift *A,
         W :- ByteWriter,
+        requires separated(self'reach, output),
     {
-        let plan = deliver_alloc<alloc>(Plan<A, alloc>.prepare(self, sources))!;
+        let plan = deliver_alloc<alloc>(Plan<A, alloc>.prepare(self.ref, sources))!;
         self.emit(sources, plan.ref, output, stream)!
     }
 
