@@ -352,7 +352,7 @@ impl:body_access MappedFlimg {
         let result = MappedBody { words: words, dictionary: envs, image_idx: self.image_idx.* }
         let magic = result.word(0usize)!;
         let owner = result.word(1usize)!;
-        return error FlimgErr.InvalidRecord while magic != 0x42495234u32 or owner != index;
+        return error FlimgErr.InvalidRecord while magic != luna_body_ir.BODY_WIRE_MAGIC or owner != index;
         result
     }
 }

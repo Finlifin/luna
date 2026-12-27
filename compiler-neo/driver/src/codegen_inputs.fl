@@ -473,7 +473,7 @@ fn collect_debug(
     let src? = fc.decls.source(key.decl) else { return; }
     let start = table.positions.len();
     let first = table.locals.len();
-    let anchor = position(map, src, ItemRelSpan.SYNTHETIC)!;
+    let anchor = position(map, src, ItemRelSpan.direct(0u32, 0u32).unwrap())!;
 
     if full {
         -- Publish only a complete set of positions. Do not hold the

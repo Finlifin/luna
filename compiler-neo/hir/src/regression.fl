@@ -1281,6 +1281,14 @@ test snapshots_reject_dangling_links_overflows_and_missing_owners {
     let exprs = owners + 28usize * hir.owners.len() + 1usize;
     let pats = exprs + 3usize * hir.exprs.len() + 1usize;
 
+    -- FCU registration requires a physical or expansion site for every
+    -- source owner. Reject synthetic spans before publishing the snapshot.
+    let owner = hir.nodes.get(hir.owners[0usize].node.*.index()).unwrap();
+    let site = views + 4usize * hir.views.len() + 1usize + 2usize * owner.cold.unwrap().index();
+    let offset = words.get(site).unwrap();
+    words.set(site, u32.MAX);
+    reject_snapshot_word(hir.ref, words.ref, remap, site + 1usize, .bad = u32.MAX - 1u32);
+    words.set(site, offset);
     reject_snapshot_word(hir.ref, words.ref, remap, 0usize);
     reject_snapshot_word(hir.ref, words.ref, remap, attrs);
     reject_snapshot_word(hir.ref, words.ref, remap, attrs + 2usize);

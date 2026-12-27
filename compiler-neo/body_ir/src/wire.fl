@@ -1,5 +1,5 @@
 {-
-    FLIM v4 transparent body, little-endian u32 words. Every section start
+    BIR5 transparent body, little-endian u32 words. Every section start
     is the prefix sum of its row count times the stride given below.
     The reader can skip all cold columns using just the 32-word header.
 
@@ -16,6 +16,9 @@
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
+-- BIR4 conflated a synthetic span with a zero-width item-start span.
+pub const BODY_WIRE_MAGIC: u32 = 0x42495235u32;
+
 use body.{
     BodyContracts,
     BodyHotRow,
@@ -368,7 +371,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
     }
 
     fn write_header(*self, out: *W) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
-        out.put(0x42495234u32)!;
+        out.put(BODY_WIRE_MAGIC)!;
         out.put_decl(self.owner.*)!;
         out.put(expr_id(self.root.*))!;
         out.put(self.flags.*'bitvec.as(u32))!;
@@ -601,7 +604,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
         src: *S,
     ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self where S :- BodyWordSource {
         let magic = src.get()!;
-        return error BodyErr.InvalidWireData while magic != 0x42495234u32;
+        return error BodyErr.InvalidWireData while magic != BODY_WIRE_MAGIC;
         let owner = src.resolve_decl(src.get()!)!;
         let root_raw = src.get()!;
         let flags = decode_flags(src.get()!)!;
@@ -1093,7 +1096,10 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
                 deliveries.as_slice(),
             )
             .unwrap();
-    let e_str = b.push_expr(RawOp.lit_str, str_sym.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_str));
+    let point = ItemRelSpan.direct(0u32, 0u32).unwrap();
+    let e_str = b.push_expr(
+        RawOp.lit_str, str_sym.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_str), .span = point,
+    );
     let e_fn = b.push_expr(RawOp.function, callee.raw_u32().as(u64), open_ty);
     let pat = b.push_pattern(RawPatOp.wild, 0u64);
     let arms = [MatchArm { pattern: pat, body: e_fn, guard: null, reachable: true }];
@@ -1133,6 +1139,8 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
     for i in 0usize..wire.words.len() {
         std.panic.assert_eq(reencoded.words.get(i).unwrap(), wire.words.get(i).unwrap());
     }
+    std.panic.assert_eq(decoded.ref.spans_slice()[e_str.index()].*, point);
+    std.panic.assert_eq(decoded.ref.spans_slice()[e_fn.index()].*, ItemRelSpan.SYNTHETIC);
     let frame = decoded.impl_frame.unwrap();
     std.panic.assert_eq(frame.ordinary, 2u32);
     std.panic.assert_eq(frame.quotes, 1u32);
@@ -1173,9 +1181,9 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
 
     -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
     var bad_magic = TestWordBuffer { words: reencoded.words }
-    bad_magic.ref.words.as_slice()[0usize].* = 0xDEAD_BEEFu32;
-    std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
     bad_magic.ref.words.as_slice()[0usize].* = 0x42495234u32;
+    std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
+    bad_magic.ref.words.as_slice()[0usize].* = BODY_WIRE_MAGIC;
     bad_magic.pos = 0usize;
     bad_magic.ref.words.as_slice()[28usize].* = 2u32;
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);

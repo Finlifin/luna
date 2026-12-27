@@ -63,7 +63,7 @@ pub use view_types.{
     WitnessCall,
 }
 pub use views.{BodyExprView, BodyExprViewPayload, BodyExprViewTag, FrozenBodyExprView}
-pub use wire.{BodyWordSink, BodyWordSource}
+pub use wire.{BODY_WIRE_MAGIC, BodyWordSink, BodyWordSource}
 use tests;
 pub use intrinsics.IntrinsicOperation;
 pub use simd.SimdSignature;

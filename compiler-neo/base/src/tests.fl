@@ -80,8 +80,12 @@ test option_case_zero_overhead_niches {
     std.panic.assert(none_rel.is_none());
     let synth_rel: ?ItemRelSpan = ItemRelSpan.SYNTHETIC;
     std.panic.assert(synth_rel.is_some());
-    std.panic.assert_eq(synth_rel.unwrap().rel_start(), 0u32);
-    std.panic.assert_eq(synth_rel.unwrap().rel_len(), 0u32);
+    let synthetic = synth_rel.unwrap();
+    let point = ItemRelSpan.direct(0u32, 0u32).unwrap();
+    std.panic.assert(point != synthetic and not synthetic.is_expansion());
+    std.panic.assert(synthetic.expansion_id().is_none() and synthetic.to_file_range(19u32).is_none());
+    std.panic.assert_eq(point.to_file_range(19u32), (19u32, 0u32));
+    std.panic.assert_eq(ItemRelSpan.from_raw(synthetic.rel_start(), synthetic.rel_len()), synth_rel);
 
     let direct_rel: ?ItemRelSpan = ItemRelSpan.direct(12u32, u32.MAX);
     std.panic.assert(direct_rel.is_some());

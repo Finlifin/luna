@@ -196,7 +196,9 @@ where
         let end = self.pos.*.saturating_sub(1usize);
         let last = TokenId.new(end.max(first.index()).as(u32)).unwrap();
         let lo = self.at(first.index()).start;
-        let hi = self.at(last.index()).end();
+        -- Recovery can stop immediately before a delimiter owned by the
+        -- parent. The missing node must not claim that delimiter.
+        let hi = if self.pos.* <= first.index() { lo } else { self.at(last.index()).end() }
         let span = ItemRelSpan.direct(lo - self.origin.*, hi - lo).unwrap();
         var links = AstLinks {
             name: name,

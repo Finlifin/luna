@@ -453,7 +453,7 @@ fn valid_snapshot(f: *FileHir) -> bool {
                 return false while slot.index() >= f.other_spans.len();
                 if link.element is .item(item) do {
                     let owner? = f.owner(item) else { return false; }
-                    return false while owner.node.index() != i;
+                    return false while owner.node.index() != i or f.diag_span(owner.node).is_none();
                 }
             },
         }

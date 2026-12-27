@@ -4,7 +4,7 @@
     输入/输出：
     - `ItemRelSpan`（8B 紧致布局）：AST / HIR / BodyIr / IIR 冷侧表专用，相对于所属顶层项起点的
       字节偏移，守住 Stage-4 AST Hash 稳定性（文件顶部插删空行不触发后续项哈希雪崩）。
-      当 `rel_start == u32.MAX` 时，`rel_len` 编码为单元内 `ExpansionId` 索引。
+      当 `rel_start == u32.MAX` 时，低 31 位范围内的 `rel_len` 表示单元内 `ExpansionId`。
     - `ExtraSlice`（8B）：指向共享 `extra: [u32]` 连续变长负载的统一区间句柄（对齐 `00-overview`）。
     - `DiagSpan`：跨文件可序列化诊断定位（绑定 `FileId` + 字节区间 + 可选宏展开溯源）。
 
@@ -30,7 +30,9 @@ unsafe impl Send for ItemRelSpan {}
 unsafe impl Sync for ItemRelSpan {}
 
 impl ItemRelSpan {
-    pub const SYNTHETIC: Self = Self { rel_start: 0u32, rel_len: 0u32 }
+    -- Zero-width positions are real source locations. Reserve a pair
+    -- outside ExpansionId's 31 bits and distinct from the optional niche.
+    pub const SYNTHETIC: Self = Self { rel_start: u32.MAX, rel_len: u32.MAX - 1u32 }
 
     ^attrs.compilation.inline_always
     pub pure fn direct(rel_start: u32, rel_len: u32) -> ?Self {
@@ -46,6 +48,7 @@ impl ItemRelSpan {
     ^attrs.compilation.inline_always
     pub pure fn from_raw(rel_start: u32, rel_len: u32) -> ?Self {
         if rel_start == u32.MAX {
+            return Self.SYNTHETIC while rel_len == Self.SYNTHETIC.rel_len;
             let exp? = ExpansionId.new(rel_len) else { return null; }
             return Self.from_expansion(exp);
         }
@@ -59,7 +62,8 @@ impl ItemRelSpan {
     pub pure fn rel_len(self) -> u32 = self.rel_len;
 
     ^attrs.compilation.inline_always
-    pub pure fn is_expansion(self) -> bool = self.rel_start == u32.MAX;
+    pub pure fn is_expansion(self) -> bool =
+        self.rel_start == u32.MAX and self.rel_len < 0x8000_0000u32;
 
     ^attrs.compilation.inline_always
     pub pure fn expansion_id(self) -> ?ExpansionId {
@@ -68,15 +72,14 @@ impl ItemRelSpan {
     }
 
     pub pure fn to_file_range(self, item_base_byte: u32) -> ?Tuple<u32, u32> {
-        return null while self.is_expansion();
+        return null while self.rel_start == u32.MAX;
         let start? = item_base_byte.checked_add(self.rel_start) else { return null; }
         let _end? = start.checked_add(self.rel_len) else { return null; }
         (start, self.rel_len)
     }
 }
 
--- `direct` forbids `rel_start == u32.MAX`, and `from_expansion`/`from_raw` require a valid
--- `ExpansionId` (`rel_len < 0x8000_0000`), so `(u32.MAX, u32.MAX)` is strictly unreachable.
+-- Neither a direct span, an expansion nor SYNTHETIC uses this pair.
 unsafe impl OptionCase for ItemRelSpan {
     ^attrs.compilation.inline_always
     pure fn option_case_is_some(*self) -> bool {

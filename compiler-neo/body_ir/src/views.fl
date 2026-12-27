@@ -612,7 +612,7 @@ fn payload(r: *Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
 }
 
 {-
-    The input contains one BIR4 payload in host word order. The caller
+    The input contains one BIR5 payload in host word order. The caller
     resolves disk handles before lookup. No graph or cache is allocated.
 -}
 pub struct FrozenBodyExprView {
@@ -621,7 +621,7 @@ pub struct FrozenBodyExprView {
 
 impl FrozenBodyExprView {
     pub fn from_words(words: Slice<u32>, id: ExprId) -> &words ?Self {
-        return null while words.len() < 32usize or words[0usize].* != 0x42495234u32;
+        return null while words.len() < 32usize or words[0usize].* != wire.BODY_WIRE_MAGIC;
         let n = words[6usize].*.as(usize);
         let env = words[7usize].*.as(usize);
         let len = words[8usize].*.as(usize);

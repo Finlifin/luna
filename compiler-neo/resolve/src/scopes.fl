@@ -682,7 +682,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 7u32;
+pub const FLRES_FORMAT_VERSION: u32 = 8u32;
 
 pub enum FlresErr {
     InvalidMagic,

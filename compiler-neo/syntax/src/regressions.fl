@@ -975,3 +975,26 @@ test declaration_modifiers_enforce_independent_axes_and_normal_form_heads {
     std.panic.assert(issues("pure comptime fn Head<T: Type> -> Type = T;").is_empty());
     std.panic.assert(issues("quote fn f() {}").is_empty());
 }
+
+test missing_expression_at_second_item_does_not_consume_its_delimiter {
+    let text = "fn first() {}\nconst second = ;";
+    var map = SourceMap.new();
+    let file = map.add("missing.fl", text);
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref).unwrap();
+    var count = 0usize;
+    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    std.panic.assert(count > 0usize);
+    let base = tree.top_levels()[1usize].byte_start.*;
+    var seen = false;
+    for i in 0usize..tree.len() {
+        let node = AstId.new(i.as(u32)).unwrap();
+        continue while tree.tag(node) != AstTag.invalid;
+        let span = tree.rel_span(node).unwrap();
+        let (at, len) = span.to_file_range(base).unwrap();
+        std.panic.assert_eq(at, text.find(";").unwrap().as(u32));
+        std.panic.assert_eq(len, 0u32);
+        seen = true;
+    }
+    std.panic.assert(seen);
+}

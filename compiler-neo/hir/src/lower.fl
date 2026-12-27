@@ -119,7 +119,7 @@ where
     if hir.source_name.is_some() {
         for i in 0usize..map.line_count(file).unwrap_or(0usize) {
             let start = map.line(file, i).unwrap().byte_start;
-            break while start > u32.MAX.as(usize) or i >= u32.MAX.as(usize);
+            return error AllocErr.InvalidLayout while start > u32.MAX.as(usize) or i >= u32.MAX.as(usize);
             hir.line_starts.try_push(start.as(u32))!;
         }
     }
@@ -224,13 +224,15 @@ where
 {
     fn location(*self, node: AstId) -> DiagSpan {
         let span = self.ast.*.rel_span(node).unwrap_or(ItemRelSpan.SYNTHETIC);
-        DiagSpan
-            .new(
-                file,
-                self.origin.*.saturating_add(span.rel_start()),
-                span.rel_len(),
-                .expansion = span.expansion_id(),
-            )
+        if span.to_file_range(self.origin.*) is (start, len)? do {
+            return DiagSpan.new(file, start, len);
+        }
+        if self.ast.*.first_token(node) is tok? do {
+            if self.ast.*.token_span(tok) is anchor? do {
+                return DiagSpan.new(file, anchor.start, 0u32, .expansion = span.expansion_id());
+            }
+        }
+        DiagSpan.new(file, self.origin.*, 0u32, .expansion = span.expansion_id())
     }
 
     fn name_site(*self, node: AstId) -> DiagSpan {
