@@ -200,8 +200,13 @@ fn mounted_binding(fc: *Fcu, decl: DeclId) -> ?Projection {
 }
 
 fn resolve_binding(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?Projection {
-    if file.owner(decl) is item? do {
-        return binding(fc, file, item);
+    -- A forwarding method and its binding may occupy different source
+    -- files even when compiled in the same FCU. Inspect the binding's
+    -- own HIR and trust domain before falling back to a mounted body.
+    if file.for_decl(decl) is source? do {
+        if source.owner(decl) is item? do {
+            return binding(fc, source, item);
+        }
     }
     mounted_binding(fc, decl)
 }
@@ -1068,6 +1073,33 @@ test reflected_capture_checks_the_field_type_after_selector_substitution {
     let bad = std.fmt.format("{}.flag{}", defs, tail);
     let wrong = expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+}
+
+test local_forwarder_resolves_a_binding_in_its_own_file {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(expr_tests.frontend("fn wrapper() -> usize { 0usize }", fc.ref.strings));
+    files.push(
+        expr_tests.frontend(
+            "pub fn project(comptime E: Type, p: *E, comptime v: usize, comptime f: usize) -> &p ?*u32 { "
+            ".enum_variant_field_ptr'builtin(E, p, v, f) } "
+            "pub fn ordinary(p: *u32) -> &p *u32 { p }",
+            fc.ref.strings,
+        ),
+    );
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest.ingest_file(fc.ref, files[i]));
+    }
+    var wrapper = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
+    wrapper.files = files.as_slice();
+    wrapper.ranges = ranges.as_slice();
+    wrapper.builtin_root = files[1usize].module.*;
+    let source = UnitInput.new(files[1usize], ranges.get(1usize).unwrap()).unwrap();
+    let projection = source.decl(0usize).unwrap();
+    std.panic.assert(wrapper.owner(projection).is_none());
+    std.panic.assert_eq(resolve_binding(fc.ref, wrapper, projection), Projection.variant);
+    std.panic.assert(resolve_binding(fc.ref, wrapper, source.decl(1usize).unwrap()).is_none());
 }
 
 test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
