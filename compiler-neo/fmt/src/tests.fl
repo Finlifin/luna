@@ -542,7 +542,6 @@ test preserve_normalizes_comments_and_shields_raw_macros {
     std.panic.assert(text.contains("        let   v = 1; -- also_tight\n"));
 }
 
-
 test macro_import_groups_preserve_alias_precedence {
     let source = "@use z.raw as text;\n@use a.raw as text;\npub @use a.{z, b.{d, c}};\n";
     let output = formatted(source);
@@ -554,4 +553,14 @@ test multiline_blocks_keep_their_terminator_and_infix_continuation {
     std.panic.assert(text.contains("};"));
     let compared = formatted("fn f(p: *u32) -> bool = unsafe { p.* } == 0u32;");
     std.panic.assert(compared.contains("} == 0u32;"));
+}
+
+test generated_commas_and_chained_projections_reach_a_stable_layout {
+    let output =
+        formatted(
+            "fn f() { lrow3.nodes = leaf.push_extra_words([add_nid.raw_u32(), trap_nid.raw_u32(), "
+            "slot_nid.raw_u32(), fld_nid.raw_u32(), st_nid.raw_u32()].as_slice()); }",
+        );
+    std.panic.assert(output.as_str().contains("st_nid.raw_u32(),"));
+    std.panic.assert(output.as_str().contains(".as_slice()"));
 }

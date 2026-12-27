@@ -47,21 +47,43 @@ fn format_alloc(
     FormatErr,
 ] FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     return error FormatErr.ConfigInvalid while style.max_width == 0u32 or style.tab_spaces == 0u32;
-    var snapshot = analyze(source, true)!;
+    let initial = analyze(source, true)!;
+    let expected = initial.fingerprint;
+    let first_pass = render<A, alloc>(source, style, initial)!;
+    if first_pass.equals_str(source) {
+        return FormatOutput<.A = A, .allocator = alloc> { text: first_pass, changed: false }
+    }
+
+    -- Inserted trailing commas become hard breaks for enclosing lists.
+    -- Measure their actual syntax again before publishing the layout.
+    -- A pass which cannot stabilize must not overwrite the source file.
+    var text = first_pass;
+    for round in 0usize..8usize {
+        let next = analyze(text.as_str(), true)! {
+            _ => return error FormatErr.VerifyMismatch,
+        }
+        return error FormatErr.VerifyMismatch while check and next.fingerprint != expected;
+        let candidate = render<A, alloc>(text.as_str(), style, next)!;
+        if candidate.equals_str(text.as_str()) {
+            return FormatOutput<.A = A, .allocator = alloc> { text: text, changed: true }
+        }
+        text = candidate;
+    }
+    error FormatErr.BudgetExceeded
+}
+
+fn render(
+    source: str,
+    style: FormatConfig,
+    input: verify.Snapshot,
+) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    var snapshot = input;
     let (first, _) = source.split_once("\n").unwrap_or((source, ""));
     let lines = Lines<.A = A, .allocator = alloc>.new(style, first.ends_with("\r"));
     var layout =
         Layout<A, alloc>.new(source, snapshot.marks.as_slice(), snapshot.trivia.as_slice(), lines, style);
     layout.run()!;
-    let text = layout.lines.output;
-    if check {
-        let result = analyze(text.as_str(), false)! {
-            _ => return error FormatErr.VerifyMismatch,
-        }
-        return error FormatErr.VerifyMismatch while snapshot.fingerprint != result.fingerprint;
-    }
-    let changed = not text.equals_str(source);
-    FormatOutput<.A = A, .allocator = alloc> { text: text, changed: changed }
+    layout.lines.output
 }
 
 impl FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
