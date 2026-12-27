@@ -93,6 +93,8 @@ impl Clone for TermId {
 impl Copy for TermId {}
 
 impl Eq for TermId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
     fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
 }
 
@@ -163,6 +165,8 @@ impl Clone for RuntimeEnvId {
 impl Copy for RuntimeEnvId {}
 
 impl Eq for RuntimeEnvId {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
     fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
 }
 
