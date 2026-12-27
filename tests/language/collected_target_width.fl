@@ -1,0 +1,30 @@
+use std.prelude.*;
+
+const WORD_BYTES: usize = builtin.compiler.integer_to_usize(build.target.pointer_bytes());
+const WORD: str = meta.str_concat("wo", "rd");
+
+^attrs.packed.byte
+struct Header { tag: u8, bytes: usize }
+
+fn copy_word(src: *usize, dst: *usize)
+where
+    requires verification.separated(src, dst),
+    outcomes verification.read(src) and verification.write(dst),
+{
+    dst.* = src.*;
+}
+
+fn first(...values: Slice<usize>) -> usize {
+    values[0usize].*
+}
+
+test collected_target_width_survives_temporary_slots {
+    let input = Header { tag: 1u8, bytes: WORD_BYTES }
+    var source = first(input.bytes, 0usize);
+    var target = 0usize;
+    copy_word(source.ref, target.ref);
+    let pair = (WORD, target);
+    var iter = builtin.once(pair.get(1usize)).map(|n: usize| -> usize { n * 2usize });
+    std.panic.assert_eq(pair.get(0usize), "word");
+    std.panic.assert_eq(iter.next().unwrap(), Type.size_of(usize) * 2usize);
+}

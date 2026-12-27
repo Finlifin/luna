@@ -1,0 +1,14 @@
+use std.prelude.*;
+fn persistent_value(p: *u32) -> &p *u32 {
+    let pair = (0u32, p);
+    pair.get(1usize)
+}
+
+fn first(...values: Slice<u32>) -> u32 {
+    values[0usize].*
+}
+
+test collector_and_tuple {
+    var value = first(42u32, 0u32);
+    std.panic.assert_eq(persistent_value(value.ref).*, 42u32);
+}

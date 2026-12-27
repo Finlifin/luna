@@ -3208,3 +3208,36 @@ test verification_reports_independent_failures_before_rechecking {
     std.panic.assert_eq(repaired.exit_code, 0i32);
     std.panic.assert(repaired.diagnostics.is_empty());
 }
+
+test iterator_step_connects_only_carried_dependencies {
+    repair(
+        7306u16,
+        "use std.prelude.*; fn escaped() -> *u32 { var x = 1u32; var it = "
+        "builtin.once(x.ref).map(|p: *u32| -> *u32 { p }); it.next().unwrap() }",
+        "use std.prelude.*; fn value() -> u32 { var it = builtin.once(41u32).map(|n: u32| -> u32 { "
+        "n + 1u32 }); it.next().unwrap() }",
+        .sysroot = "library",
+    );
+}
+
+test copied_tuple_element_keeps_pointer_origin {
+    repair(
+        7306u16,
+        "use std.prelude.*; fn escaped() -> *u32 { var x = 1u32; let pair = (0u32, x.ref); "
+        "pair.get(1usize) }",
+        "use std.prelude.*; fn borrow(x: *u32) -> &x *u32 { let pair = (0u32, x); pair.get(1usize) "
+        "}",
+        .sysroot = "library",
+    );
+}
+
+test variadic_collection_borrows_temporary_slots {
+    repair(
+        7302u16,
+        "use std.prelude.*; fn first(...values: Slice<u32>) -> &values *u32 { values[0usize] } fn "
+        "escaped() -> *u32 { first(1u32, 2u32) }",
+        "use std.prelude.*; fn first(...values: Slice<u32>) -> u32 { values[0usize].* } fn value() "
+        "-> u32 { first(1u32, 2u32) }",
+        .sysroot = "library",
+    );
+}

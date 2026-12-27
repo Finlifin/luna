@@ -118,7 +118,10 @@ pub trait VariadicCollector {
     }
 
     fn variadic_init() -> Tmp(S) where S;
-    fn variadic_collect(tmp: *Tmp(S), args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Self where S;
+    fn variadic_collect(tmp: *Tmp(S), args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Self
+    where
+        S,
+        outcomes modify(tmp) and modify(args'reach) and heap_effect() and move(args'cell) and connect(args'reach, tmp);
 
     ^attrs.comptime_phase
     comptime fn comptime_variadic_collect(args: S) -> Self where S;

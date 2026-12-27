@@ -962,7 +962,13 @@ pub trait StepIterator :- Iterator {
         empty_view()
     }
 
-    fn next(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item;
+    spec fn step_effect(*self) -> MemoryEffect {
+        modify(self, self'reach) and system()
+    }
+
+    fn next(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item
+    where
+        outcomes Self.as(StepIterator).step_effect(self);
 
     fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
         (0, null)
@@ -970,7 +976,13 @@ pub trait StepIterator :- Iterator {
 }
 
 pub trait DoubleEndedIterator :- StepIterator {
-    fn next_back(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item;
+    spec fn back_effect(*self) -> MemoryEffect {
+        modify(self, self'reach) and system()
+    }
+
+    fn next_back(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item
+    where
+        outcomes Self.as(DoubleEndedIterator).back_effect(self);
 
     inline fn rev_iterate(self) -> #emit_item<Self.Item> IterationUnit {
         var iter = self;
@@ -1749,7 +1761,14 @@ impl Iterator for MapIterator<I, U, c> where I :- Iterator, U, c: IterationType.
 }
 
 impl StepIterator for MapIterator<I, U, c> where I :- StepIterator, U, c: IterationType.vars.Closure {
-    fn next(*self) -> ?U {
+    spec fn step_effect(*self) -> MemoryEffect {
+        modify(self, self'reach) and connect(I.as(StepIterator).item_view(self.iter), .external) and system()
+    }
+
+    fn next(*self) -> ?U
+    where
+        outcomes Self.as(StepIterator).step_effect(self),
+    {
         self.iter.as(StepIterator).next() match {
             val? => {
                 let f = unsafe { raw.read(self.f) }
@@ -1767,7 +1786,14 @@ impl StepIterator for MapIterator<I, U, c> where I :- StepIterator, U, c: Iterat
 }
 
 impl DoubleEndedIterator for MapIterator<I, U, c> where I :- DoubleEndedIterator, U, c: IterationType.vars.Closure {
-    fn next_back(*self) -> ?U {
+    spec fn back_effect(*self) -> MemoryEffect {
+        modify(self, self'reach) and connect(I.as(StepIterator).item_view(self.iter), .external) and system()
+    }
+
+    fn next_back(*self) -> ?U
+    where
+        outcomes Self.as(DoubleEndedIterator).back_effect(self),
+    {
         self.iter.as(DoubleEndedIterator).next_back() match {
             val? => {
                 let f = unsafe { raw.read(self.f) }
@@ -1882,7 +1908,14 @@ impl Iterator for FilterMapIterator<I, U, c> where I :- Iterator, U, c: Iteratio
 }
 
 impl StepIterator for FilterMapIterator<I, U, c> where I :- StepIterator, U, c: IterationType.vars.Closure {
-    fn next(*self) -> ?U {
+    spec fn step_effect(*self) -> MemoryEffect {
+        modify(self, self'reach) and connect(I.as(StepIterator).item_view(self.iter), .external) and system()
+    }
+
+    fn next(*self) -> ?U
+    where
+        outcomes Self.as(StepIterator).step_effect(self),
+    {
         var searching = true;
         while searching {
             self.iter.as(StepIterator).next() match {
