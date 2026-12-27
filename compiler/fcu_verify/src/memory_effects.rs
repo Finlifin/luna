@@ -17362,40 +17362,115 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         result
     }
 
-    // Rewriting an inline sibling cannot rebind a pointer field. A
-    // write through a sibling pointer is different: require its target
-    // to be closed storage that cannot contain the pointer slot.
-    fn preserves_pointer_slot(&self, slot: u32, reads: &[Projection], write: &Projection) -> bool {
+    // A write through a loaded pointer can change its pointee without
+    // replacing the pointer itself. Also consider a second path reaching
+    // that slot: for example, an output of type **T can store a new *T.
+    fn preserves_pointer_slot(
+        &self,
+        operand: &SeparationOperand,
+        writer: u32,
+        write: &Projection,
+    ) -> bool {
         use semantic_pool::TermData;
-        let [read] = reads else {
+        let pool = &self.pt.fcu.pool;
+        let pointee = |slot: u32| {
+            let mut ty = self.body.locals.get(slot as usize)?.ty.core;
+            while let TermData::Optional(inner) = pool.view(ty) {
+                ty = inner;
+            }
+            match pool.view(ty) {
+                TermData::Pointer(inner) => Some(inner),
+                _ => None,
+            }
+        };
+        let Some(root) = pointee(operand.slot as u32) else {
             return false;
         };
-        if !read.disjoint(write) {
-            return false;
-        }
-        let Projection::DerefPath(path) = write else {
+        // The actual argument is still the entry local. Through-pointer
+        // stores cannot rebind an unprojected, by-value pointer argument.
+        if operand.loads.is_empty() {
             return true;
-        };
-        let Some(local) = self.body.locals.get(slot as usize) else {
-            return false;
-        };
-        let TermData::Pointer(root) = self.pt.fcu.pool.view(local.ty.core) else {
-            return false;
-        };
-        let Some(mut leaf) = projected_field_type(self.pt, root, path, false) else {
-            return false;
-        };
-        while let TermData::Optional(inner) = self.pt.fcu.pool.view(leaf) {
-            leaf = inner;
         }
-        let TermData::Pointer(target) = self.pt.fcu.pool.view(leaf) else {
+        let [read] = operand.loads.as_slice() else {
             return false;
         };
-        crate::provider::type_is_proven_noncarrying(
-            self.pt.fcu,
-            semantic_pool::TypeRef::from_closed(target),
-            &self.view_protocol_traits,
-        )
+        let Some(slot_ty) = read
+            .indices()
+            .and_then(|path| projected_field_type(self.pt, root, path, false))
+        else {
+            return false;
+        };
+        if !matches!(pool.view(slot_ty), TermData::Pointer(_)) {
+            return false;
+        }
+        let Some(base) = pointee(writer) else {
+            return false;
+        };
+        let Some(path) = write.indices() else {
+            return false;
+        };
+        let inline = projected_field_type(self.pt, base, path, false);
+        if writer == operand.slot as u32 && inline.is_some() && !write.is_deref_value() {
+            return read.disjoint(write);
+        }
+        let Some(mut ty) = inline.or_else(|| projected_field_type(self.pt, base, path, true))
+        else {
+            return false;
+        };
+        if inline.is_some() && write.is_deref_value() {
+            while let TermData::Optional(inner) = pool.view(ty) {
+                ty = inner;
+            }
+            let TermData::Pointer(inner) = pool.view(ty) else {
+                return false;
+            };
+            ty = inner;
+        }
+        // The write destination is a typed value. Unknown storage must
+        // never prove disjointness. Include out-of-line element types.
+        crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, ty, 0)
+            && crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, slot_ty, 0)
+            && !self.range_storage_contains(ty, slot_ty, true, true, 0)
+    }
+
+    fn stable_separation_loads(
+        &self,
+        state: &TwoGraphState,
+        operands: [&SeparationOperand; 2],
+    ) -> bool {
+        for node in &state.nodes {
+            if node.layout_epoch == 0 && node.interior_generation == 0 {
+                continue;
+            }
+            let writer = match node.origin {
+                ResourceOrigin::Param(p) => p,
+                ResourceOrigin::EnvParam(_) => return false,
+                _ => continue,
+            };
+            if !operands.iter().any(|o| u32::from(o.slot) == writer) {
+                return false;
+            }
+            // An interior reallocation does not by itself replace a pointer
+            // in the enclosing descriptor. Require precise writes at each
+            // kill site, and check both the source and the other operand.
+            if node.layout_writes.entries.is_empty()
+                || !node.layout_writes.entries.iter().all(|(path, _, _)| {
+                    operands
+                        .iter()
+                        .all(|o| self.preserves_pointer_slot(o, writer, path))
+                })
+                || node.interior_kills.entries.iter().any(|(_, _, kill)| {
+                    !node
+                        .layout_writes
+                        .entries
+                        .iter()
+                        .any(|(_, _, site)| site == kill)
+                })
+            {
+                return false;
+            }
+        }
+        true
     }
 
     // Slot-level separation does not establish separation of addresses
@@ -17432,13 +17507,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     || dep.indirect_deref
                     || dep.loaded_ptr
                     || dep.from_connect
-                    || (node.layout_epoch != 0
-                        && (node.layout_writes.entries.is_empty()
-                            || !node.layout_writes.entries.iter().all(|(field, _, _)| {
-                                self.preserves_pointer_slot(slot, &operand.loads, field)
-                            })))
                     || node.generation != 0
-                    || node.interior_generation != 0
                 {
                     return None;
                 }
@@ -17448,14 +17517,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 })
             };
             if let (Some(pa), Some(pb)) = (entry(&a), entry(&b))
-                && !state.nodes.iter().any(|n| {
-                    n.layout_epoch != 0
-                        && match n.origin {
-                            ResourceOrigin::Param(p) => p != pa.slot as u32 && p != pb.slot as u32,
-                            ResourceOrigin::EnvParam(_) => true,
-                            _ => false,
-                        }
-                })
+                && self.stable_separation_loads(state, [&pa, &pb])
                 && self
                     .separation_loads(self.body)
                     .iter()

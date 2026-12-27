@@ -1392,6 +1392,61 @@ where requires separated(ctx.target.*, source)
 }
 
 #[test]
+fn pointer_separation_survives_pointee_updates_but_not_rebinding() {
+    let dir = fresh_temp_dir("loaded_pointer_loop");
+    let original = r#"use std.prelude.*;
+struct World { cached: Vec<u32>, id: usize }
+struct State { world: *World, failed: ?*?u32, serial: usize }
+fn emit(i: usize, module: *State, .debug: ?*World = null)
+where
+    requires separated(debug'reach, module.world.*'reach),
+{
+    module.serial.* += 1usize;
+    if debug is s? do { s.id.* += i; }
+    module.world.*.cached.push(3u32);
+}
+fn definitions(module: *State, session: ?*World)
+where
+    requires separated(session'reach, module.world.*'reach),
+{
+    for i in 0usize..2usize {
+        if module.failed.* is out? do { out.* = 1u32; }
+        emit(i, module, .debug = session);
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "pointees", original);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, source) in [
+        (
+            "direct",
+            original.replace(
+                "emit(i, module,",
+                "if session is s? do { module.world.* = s; } emit(i, module,",
+            ),
+        ),
+        (
+            "through_sibling",
+            original
+                .replace("?*?u32", "?**World")
+                .replace("out.* = 1u32;", "if session is s? do { out.* = s; }"),
+        ),
+        (
+            "through_peer",
+            original
+                .replace("cached: Vec<u32>,", "cached: Vec<u32>, slot: **World,")
+                .replace("s.id.* += i;", "s.slot.*.* = s;"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &source);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn forwarded_allocation_proof_is_specific_to_both_field_paths() {
     let dir = fresh_temp_dir("owned-buffer-relay");
     let source = r#"use std.prelude.*;
