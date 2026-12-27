@@ -100,7 +100,7 @@ impl TargetVecPolicy {
         arch: .x86_64,
         preferred_vec_bytes: 32u32,
         max_vec_bytes: 32u32,
-        preferred_unroll_factor: 1u8,
+        preferred_unroll_factor: 2u8,
         vec_reg_count: 16u8,
         has_native_byte_lut: true,
     }
@@ -162,6 +162,7 @@ pub struct VectorizeConfig {
     pub max_body_nodes: u32,
     pub allow_reductions: bool,
     pub preferred_unroll_factor: u8 = 1u8,
+    pub vec_reg_count: u8 = 16u8,
 }
 
 derive Clone, Copy, Eq, Debug for VectorizeConfig;
@@ -171,6 +172,16 @@ unsafe impl Send for VectorizeConfig {}
 unsafe impl Sync for VectorizeConfig {}
 
 impl VectorizeConfig {
+    -- The single-loop entry point defaults to one vector per iteration.
+    -- Automatic selection uses the target policy, including its UF.
+    pub const AVX2: Self = Self {
+        width_bytes: TargetVecPolicy.X86_64_AVX2.preferred_vec_bytes,
+        max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
+        allow_reductions: true,
+        preferred_unroll_factor: TargetVecPolicy.X86_64_AVX2.preferred_unroll_factor,
+        vec_reg_count: TargetVecPolicy.X86_64_AVX2.vec_reg_count,
+    }
+
     pub const DEFAULT: Self = Self {
         width_bytes: DEFAULT_VECTOR_WIDTH_BYTES,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
@@ -179,10 +190,11 @@ impl VectorizeConfig {
     }
 
     pub const AARCH64_NEON: Self = Self {
-        width_bytes: 16u32,
+        width_bytes: TargetVecPolicy.AARCH64_NEON.preferred_vec_bytes,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
         allow_reductions: true,
-        preferred_unroll_factor: 4u8,
+        preferred_unroll_factor: TargetVecPolicy.AARCH64_NEON.preferred_unroll_factor,
+        vec_reg_count: TargetVecPolicy.AARCH64_NEON.vec_reg_count,
     }
 
     pub pure fn for_policy(policy: TargetVecPolicy) -> Self {
@@ -191,6 +203,7 @@ impl VectorizeConfig {
             max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
             allow_reductions: true,
             preferred_unroll_factor: policy.preferred_unroll_factor,
+            vec_reg_count: policy.vec_reg_count,
         }
     }
 
@@ -2700,71 +2713,9 @@ where
         out_tys_raw.try_push(slot_tys[i].*.term().raw_u32())!;
     }
 
-    -- Detect pure unit-stride block copy (`dst[i] = src[i]`): emit 2x32B (64B/iter) AVX2 unrolled copy.
-    var wide_copy_64b = false;
-    var copy_load_nid: ?FlowNodeId = null;
-    var copy_store_nid: ?FlowNodeId = null;
-    var copy_hi_val: ?FlowValId = null;
-    if width_bytes == 32u32 and reductions.is_empty() and accesses.len() == 2usize {
-        var ld_idx: ?usize = null;
-        var st_idx: ?usize = null;
-        for ai in 0usize..2usize {
-            if accesses[ai].*.is_store {
-                st_idx = ai;
-            } else {
-                ld_idx = ai;
-            }
-        }
-        if ld_idx is li? do {
-            if st_idx is si? do {
-                let lrec = accesses[li].*;
-                let srec = accesses[si].*;
-                if
-                    lrec.order_idx < srec.order_idx
-                        and lrec.addr.disp.checked_add(32i32).is_some()
-                        and srec.addr.disp.checked_add(32i32).is_some()
-                {
-                    if graph.decode_packet(srec.nid) is spkt? do {
-                        if graph.packet_val_in(spkt, 1usize) == FlowValId.out_at(lrec.nid.raw_u32()) {
-                            var only_copy_nodes = true;
-                            for k in 0usize..body_nodes.len() {
-                                let bn = body_nodes[k].*;
-                                let bhot = graph.hot_row(bn).unwrap();
-                                continue while bhot.flags.is_dead;
-                                continue while bn == lrec.nid
-                                    or bn == srec.nid
-                                    or bn == info.iv_next_nid
-                                    or bn == info.cmp_nid
-                                    or slice_contains_nid(addr_only.as_slice(), bn)
-                                    or ((bhot.op == .const_int or bhot.op == .const_float)
-                                        and not bhot.flags.is_packet);
-                                only_copy_nodes = false;
-                                break;
-                            }
-                            if only_copy_nodes {
-                                let trip_ok = if flow_const_int_of(graph, info.iv_init) is c_lo? do {
-                                    if flow_const_int_of(graph, info.limit_val) is c_hi? do {
-                                        c_hi >= c_lo and (c_hi - c_lo) >= (lanes * 2u32).as(u64)
-                                    } else {
-                                        true
-                                    }
-                                } else {
-                                    true
-                                }
-                                if trip_ok {
-                                    wide_copy_64b = true;
-                                    copy_load_nid = lrec.nid;
-                                    copy_store_nid = srec.nid;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let stride = if wide_copy_64b { (lanes * 2u32).as(u64) } else { lanes.as(u64) }
+    -- Build one legal vector first. Interleaving can then estimate
+    -- the actual register cost, including expanded scalar operations.
+    let stride = lanes.as(u64);
     let vec_ty = theta_hot.result_ty;
     let region_purity = purity_min(body_row.purity_bound, theta_hot.flags.purity());
 
@@ -2858,6 +2809,7 @@ where
         )!;
 
     -- 为同宽向量归约分配独立 16B/32B `stack_slot` + 独立 HO-DOSL `StateChainId`
+    var red_seeds = Vec<FlowValId, .A = A, .allocator = alloc>.new();
     var red_slots = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(reductions.len())!;
     var red_chains = Vec<?StateChainId, .A = A, .allocator = alloc>.try_with_capacity(reductions.len())!;
     var splat_keys = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -2937,6 +2889,7 @@ where
                 init_st.as_slice(),
                 vec_then_nodes.ref,
             )!;
+        red_seeds.try_push(seed_vec)!;
         red_slots.try_push(slot_val)!;
         red_chains.try_push(rchain)!;
     }
@@ -3110,22 +3063,6 @@ where
                     )!;
                 vec_keys.try_push(old_out.raw_u32())!;
                 vec_vals.try_push(vld)!;
-                if wide_copy_64b and copy_load_nid == nid {
-                    let vld_hi =
-                        try_emit_simd_mem(
-                            graph,
-                            vec_body_rid,
-                            vec_ty,
-                            SimdMemMode.loadu,
-                            width_bytes,
-                            32i32,
-                            [vec_ptr].as_slice(),
-                            m_sin.as_slice(),
-                            Slice<StateChainId>.empty(),
-                            vec_body_nodes.ref,
-                        )!;
-                    copy_hi_val = vld_hi;
-                }
             },
             .mem_store => {
                 var found_addr: ?UnitStrideAddr = null;
@@ -3184,23 +3121,6 @@ where
                         m_sout.as_slice(),
                         vec_body_nodes.ref,
                     )!;
-                if wide_copy_64b and copy_store_nid == nid {
-                    if copy_hi_val is v_data_hi? do {
-                        let _ =
-                            try_emit_simd_mem(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdMemMode.storeu,
-                                width_bytes,
-                                32i32,
-                                [vec_ptr, v_data_hi].as_slice(),
-                                m_sin.as_slice(),
-                                m_sout.as_slice(),
-                                vec_body_nodes.ref,
-                            )!;
-                    }
-                }
             },
             .gamma_branch => {
                 let (cv, tv, fv) = match_pure_select_gamma(graph, nid).ok_or(FlowErr.MalformedPacket)!;
@@ -3701,7 +3621,48 @@ where
         }
     }
 
-    -- 向量主循环步进：`v_iv_next = v_iv_arg + lanes` 与回边判断 `v_iv_next <= limit_vec`
+    -- The same stride SSA value feeds entry, latch and IV update.
+    -- Each independent integer accumulator occupies its own vector in
+    -- the reduction slot. Start every part with the original identity.
+    let uf =
+        interleave
+            .factor(
+                graph,
+                info,
+                cfg,
+                width_bytes,
+                lanes,
+                accesses.as_slice(),
+                reductions.as_slice(),
+                vec_body_nodes.as_slice(),
+                splat_vals.len(),
+            );
+    if uf > 1u32 {
+        interleave.set_inline(graph, c_lanes, stride * uf.as(u64))!;
+        for ri in 0usize..reductions.len() {
+            let slot = red_slots[ri].*.unwrap();
+            let state = [red_chains[ri].*.unwrap()];
+            interleave.set_inline(graph, slot, (width_bytes * uf).as(u64))!;
+            for part in 1u32..uf {
+                let _ =
+                    try_emit_simd_mem(
+                        graph,
+                        vec_then_rid,
+                        vec_ty,
+                        SimdMemMode.storeu,
+                        width_bytes,
+                        (part * width_bytes).as(i32),
+                        [slot, red_seeds[ri].*].as_slice(),
+                        state.as_slice(),
+                        state.as_slice(),
+                        vec_then_nodes.ref,
+                    )!;
+            }
+        }
+        interleave.expand(graph, vec_body_rid, width_bytes, uf, vec_body_nodes.ref)!;
+    }
+
+    -- 向量主循环步进：步长为 lanes * uf，回边判断 v_iv_next <= limit_vec。
     let v_iv_next =
         try_emit_int_binary(
             graph,
@@ -3823,7 +3784,7 @@ where
             }
             acc_v
         } else {
-            let v_fin =
+            var v_fin =
                 try_emit_simd_mem(
                     graph,
                     vec_then_rid,
@@ -3836,6 +3797,37 @@ where
                     Slice<StateChainId>.empty(),
                     vec_then_nodes.ref,
                 )!;
+
+            -- Fold partials lane-wise before the original horizontal
+            -- reduction. Non-idempotent scalar seeds are applied once.
+            let fold = map_reduction_accum_subop(rinfo.kind, lane_bits).unwrap();
+            for part in 1u32..uf {
+                let next =
+                    try_emit_simd_mem(
+                        graph,
+                        vec_then_rid,
+                        vec_ty,
+                        SimdMemMode.loadu,
+                        width_bytes,
+                        (part * width_bytes).as(i32),
+                        [rslot].as_slice(),
+                        rst.as_slice(),
+                        Slice<StateChainId>.empty(),
+                        vec_then_nodes.ref,
+                    )!;
+                v_fin =
+                    try_emit_simd_op(
+                        graph,
+                        vec_then_rid,
+                        vec_ty,
+                        fold,
+                        lane_bits,
+                        lanes,
+                        0u32,
+                        [v_fin, next].as_slice(),
+                        vec_then_nodes.ref,
+                    )!;
+            }
             let red_sub = map_reduction_finish_subop(rinfo.kind).unwrap();
             let h_val =
                 try_emit_simd_op(
@@ -4147,7 +4139,7 @@ where
 -- 整图扫描：对所有符合 HO-DOSL `separated` 条件的单步计数 `theta_loop` 执行自动向量化
 pub fn try_auto_vectorize_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    .config: VectorizeConfig = VectorizeConfig.DEFAULT,
+    .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
     A: Type,
@@ -4238,7 +4230,7 @@ where
 
 pub fn auto_vectorize_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    .config: VectorizeConfig = VectorizeConfig.DEFAULT,
+    .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
     A: Type,

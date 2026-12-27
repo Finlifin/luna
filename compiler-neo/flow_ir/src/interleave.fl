@@ -1,0 +1,214 @@
+-- Interleave a verified unit-stride vector body. Count actual SIMD
+-- temporaries after legalization, including masks and expanded ops.
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use ops.SimdMemMode;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use unroll.{CountedThetaInfo, flow_const_int_of, lookup_val_remap, try_clone_flat_node_remapped}
+use vectorize.{MemAccessRecord, ReductionInfo, VectorizeConfig, reduction_is_float, try_emit_simd_mem}
+
+fn factor(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    cfg: VectorizeConfig,
+    width: u32,
+    lanes: u32,
+    accesses: Slice<MemAccessRecord>,
+    reductions: Slice<ReductionInfo>,
+    nodes: Slice<u32>,
+    shared: usize,
+) -> u32 where A :- Allocator, quote alloc: lift *A {
+    var uf = cfg.preferred_unroll_factor.as(u32);
+    return 1u32 while uf <= 1u32;
+    for r in reductions {
+        -- A second independent float accumulator changes associativity,
+        -- including NaN payloads and ties, without a reassociation proof.
+        return 1u32 while reduction_is_float(r.*.kind);
+    }
+    if flow_const_int_of(graph, info.iv_init) is lo? do {
+        if flow_const_int_of(graph, info.limit_val) is hi? do {
+            return 1u32 while hi <= lo;
+            let full = (hi - lo) / lanes.as(u64);
+            uf = uf.as(u64).min(full).as(u32).max(1u32);
+        }
+    }
+
+    -- Avoid truncating the step if the counter is narrower than the
+    -- target word. Dynamic limits use the guarded runtime count.
+    let (bits, _)? = sccp.scalar_int_info(info.iv_ty) else { return 1u32; }
+    let usable = if info.is_signed { bits - 1u32 } else { bits }
+    return 1u32 while usable == 0u32;
+    let largest = u64.MAX.wrapping_shr(64u32 - usable);
+    uf = uf.as(u64).min(largest / lanes.as(u64)).as(u32).max(1u32);
+
+    -- The complete expanded displacement must fit even after an
+    -- address-mode fold combines the ptr_elem and simd_mem offsets.
+    for a in accesses {
+        -- A scalar offset proof does not imply that two expanded
+        -- windows of the same allocation are disjoint. Only the
+        -- already validated distance-zero case can share a root.
+        if a.*.is_store {
+            let writer? = ho_dosl.resolve_mem_root_info(graph, a.*.nid) else { return 1u32; }
+            for b in accesses {
+                continue while a.*.nid == b.*.nid or a.*.addr == b.*.addr;
+                let peer? = ho_dosl.resolve_mem_root_info(graph, b.*.nid) else { return 1u32; }
+                return 1u32 while writer.root_val == peer.root_val;
+            }
+        }
+        let room = i32.MAX.as(i64) - a.*.addr.disp.as(i64);
+        uf = uf.min((room.as(u64) / width.as(u64) + 1u64).as(u32));
+    }
+
+    -- A conservative upper bound for simultaneously live vectors per
+    -- part. Invariant broadcasts consume registers only once.
+    var per_part = 0usize;
+    for raw in nodes {
+        let id = FlowNodeId.new(raw.*).unwrap();
+        let op = graph.op_of(id).unwrap();
+        if op == .simd_op {
+            per_part += 1usize;
+        } else if op == .simd_mem {
+            let pkt = graph.decode_packet(id).unwrap();
+            let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize).unwrap()).unwrap();
+            if not mode.is_store() {
+                per_part += 1usize;
+            }
+        }
+    }
+    let available = cfg.vec_reg_count.as(usize).saturating_sub(shared);
+    let capacity = available / per_part.max(1usize);
+    uf.min(capacity.as(u32)).max(1u32)
+}
+
+fn set_inline(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+    value: u64,
+) -> ![AllocErr, FlowErr] void where A :- Allocator, quote alloc: lift *A {
+    let id = FlowNodeId.from_index(v.slot_index()).ok_or(FlowErr.InvalidNodeId)!;
+    var hot = graph.hot_row(id).ok_or(FlowErr.InvalidNodeId)!;
+    return error FlowErr.MalformedPacket while not v.is_node_out()
+        or hot.flags.is_packet
+        or not (hot.op matches .const_int or .stack_slot);
+    hot.data = value;
+    graph.try_update_hot_row(id, hot)
+}
+
+-- Load/store operands, state chains and mode are preserved. The
+-- original address already includes any nonzero base displacement.
+fn copy_mem(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    id: FlowNodeId,
+    offset: i32,
+    keys: Slice<u32>,
+    vals: Slice<FlowValId>,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+{
+    let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+    let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize).unwrap()).ok_or(FlowErr.MalformedPacket)!;
+    let width = graph.packet_aux(pkt, 1usize).unwrap();
+    let disp = graph.packet_aux(pkt, 2usize).unwrap()'bitvec.as(i32);
+    let next_disp = disp.checked_add(offset).ok_or(FlowErr.MalformedPacket)!;
+    var inputs = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    for j in 0usize..pkt.val_in.len_usize() {
+        let v = graph.packet_val_in(pkt, j).unwrap();
+        inputs.try_push(lookup_val_remap(keys, vals, v))!;
+    }
+    var before = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    var after = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    for j in 0usize..pkt.state_in.len_usize() {
+        before.try_push(graph.packet_state_in(pkt, j).unwrap())!;
+    }
+    for j in 0usize..pkt.state_out.len_usize() {
+        after.try_push(graph.packet_state_out(pkt, j).unwrap())!;
+    }
+    try_emit_simd_mem(
+        graph,
+        region,
+        graph.result_ty_of(id).unwrap(),
+        mode,
+        width,
+        next_disp,
+        inputs.as_slice(),
+        before.as_slice(),
+        after.as_slice(),
+        out,
+    )
+}
+
+-- Clone only the packed operations. Address calculations and scalar
+-- literals are shared. Transpose the schedule so independent loads
+-- and corresponding ALU operations are adjacent in dependency order.
+fn expand(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    width: u32,
+    uf: u32,
+    body: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(body, graph.node_views()),
+{
+    return while uf <= 1u32;
+    let n = body.len();
+    var keys = Vec<u32, .A = A, .allocator = alloc>.new();
+    var vals = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    var schedule = Vec<u32, .A = A, .allocator = alloc>.new();
+    for part in 1u32..uf {
+        keys.clear();
+        vals.clear();
+        for j in 0usize..n {
+            let raw = body.get(j).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            let op = graph.op_of(id).unwrap();
+            if op == .simd_mem {
+                let result =
+                    copy_mem(
+                        graph,
+                        region,
+                        id,
+                        (part * width).as(i32),
+                        keys.as_slice(),
+                        vals.as_slice(),
+                        schedule.ref,
+                    )!;
+                vals.try_push(result)!;
+            } else if op == .simd_op {
+                let next =
+                    try_clone_flat_node_remapped(graph, id, region, keys.as_slice(), vals.as_slice())!;
+                schedule.try_push(next.raw_u32())!;
+                vals.try_push(FlowValId.out_at(next.raw_u32()).ok_or(FlowErr.InvalidValId)!)!;
+            } else {
+                return error FlowErr.MalformedPacket while op != .ptr_elem and not op.is_inline_const();
+                schedule.try_push(raw)!;
+                continue;
+            }
+            keys.try_push(FlowValId.out_at(raw).ok_or(FlowErr.InvalidValId)!.raw_u32())!;
+        }
+    }
+    var ordered = Vec<u32, .A = A, .allocator = alloc>.new();
+    for j in 0usize..n {
+        let raw = body.get(j).unwrap();
+        ordered.try_push(raw)!;
+        for k in 0usize..(uf.as(usize) - 1usize) {
+            let other = schedule.get(k * n + j).unwrap();
+            if other != raw {
+                ordered.try_push(other)!;
+            }
+        }
+    }
+    body.clear();
+    for raw in ordered.as_slice() {
+        body.try_push(raw.*)!;
+    }
+}

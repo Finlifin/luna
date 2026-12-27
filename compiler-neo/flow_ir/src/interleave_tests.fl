@@ -1,0 +1,345 @@
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use loop_guard_tests.{node, region, set_region, value}
+use lower_iir.verify_flow_graph;
+use luna_base.SymId;
+use luna_pool.{SemanticPool, TermId, TypeId}
+use ops.{FlowCmpKind, FlowFloatBinOp, FlowIntBinOp, OverflowMode, SimdMemMode, SimdSubOp, StateChainKind}
+use sroa_bce_vec_tests.{inline_node, set_region_states, stateful_node}
+use std.prelude.*;
+use vectorize.{TargetVecPolicy, VectorizeConfig, auto_vectorize_loops}
+
+fn producer(v: FlowValId) -> FlowNodeId {
+    std.panic.assert(v.is_node_out());
+    FlowNodeId.from_index(v.slot_index()).unwrap()
+}
+
+fn check_stride(g: *FlowGraph, expected: u64) {
+    var found = false;
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let h = g.hot_row(id).unwrap();
+        continue while h.flags.is_dead or h.op != .theta_loop or not h.flags.is_vector_hint;
+        std.panic.assert(not found);
+        found = true;
+        let pkt = g.decode_packet(id).unwrap();
+        let r = FlowRegionId.new(g.packet_aux(pkt, 0usize).unwrap()).unwrap();
+        let row = g.region_row(r).unwrap();
+        let next =
+            producer(FlowValId.new(g.extra_word(row.results.start_usize() + 1usize).unwrap()).unwrap());
+        let update = g.decode_packet(next).unwrap();
+        let step = g.packet_val_in(update, 1usize).unwrap();
+        std.panic.assert_eq(unroll.flow_const_int_of(g, step).unwrap(), expected);
+        let cmp = producer(FlowValId.new(g.extra_word(row.results.start_usize()).unwrap()).unwrap());
+        let stop = producer(g.packet_val_in(g.decode_packet(cmp).unwrap(), 1usize).unwrap());
+        std.panic.assert_eq(g.packet_val_in(g.decode_packet(stop).unwrap(), 1usize).unwrap(), step);
+        var guarded = false;
+        for j in 0usize..g.node_count() {
+            let candidate = FlowNodeId.from_index(j).unwrap();
+            continue while g.op_of(candidate) != .scalar_cmp;
+            let comparison = g.decode_packet(candidate).unwrap();
+            if
+                g.packet_aux(comparison, 0usize) == FlowCmpKind.uge.code()
+                    and g.packet_val_in(comparison, 1usize) == step
+            {
+                guarded = true;
+            }
+        }
+        std.panic.assert(guarded);
+    }
+    std.panic.assert(found);
+}
+
+fn map_loop(policy: TargetVecPolicy, limit: ?u64, disp: i32, expected: u32) {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let elem = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let boolean = tests.test_type_bool(pool.ref);
+    var g = FlowGraph.new(tests.test_phys_key(981u32), SymId.empty);
+    let a = g.alloc_region_arg_val().unwrap();
+    let b = g.alloc_region_arg_val().unwrap();
+    let n = g.alloc_region_arg_val().unwrap();
+    let cb = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let root = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32(), n.raw_u32()].as_slice());
+    g.root_region = root;
+    let iv = g.alloc_region_arg_val().unwrap();
+    let body = region(g.ref, .theta, root, [iv.raw_u32()].as_slice());
+    let start = inline_node(g.ref, root, .const_int, word, 7u64);
+    let c = inline_node(g.ref, root, .const_int, elem, 3u64);
+    var roots = Vec<u32>.new();
+    roots.push(start.raw_u32());
+    roots.push(c.raw_u32());
+    var stop = n;
+    if limit is hi? do {
+        let bound = inline_node(g.ref, root, .const_int, word, hi);
+        roots.push(bound.raw_u32());
+        stop = value(bound);
+    }
+    let src =
+        node(g.ref, body, .ptr_elem, word, [a, iv].as_slice(), [4u32, disp'bitvec.as(u32)].as_slice());
+    let ld = node(g.ref, body, .mem_load, elem, [value(src)].as_slice(), [0u32, 4u32].as_slice());
+    let add =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            elem,
+            [value(ld), value(c)].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let dest = node(g.ref, body, .ptr_elem, word, [b, iv].as_slice(), [4u32, 0u32].as_slice());
+    let st =
+        stateful_node(
+            g.ref,
+            body,
+            .mem_store,
+            elem,
+            [value(dest), value(add)].as_slice(),
+            [cb].as_slice(),
+            Slice<TypeId>.empty(),
+            [cb].as_slice(),
+            [0u32, 4u32].as_slice(),
+        );
+    let one = inline_node(g.ref, body, .const_int, word, 1u64);
+    let next =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [iv, value(one)].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let cmp =
+        node(
+            g.ref,
+            body,
+            .scalar_cmp,
+            boolean,
+            [value(next), stop].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let theta =
+        stateful_node(
+            g.ref,
+            root,
+            .theta_loop,
+            word,
+            [value(start)].as_slice(),
+            [cb].as_slice(),
+            [word].as_slice(),
+            [cb].as_slice(),
+            [body.raw_u32(), 1u32].as_slice(),
+        );
+    let state = [cb.raw_u32()];
+    set_region_states(
+        g.ref,
+        body,
+        theta,
+        state.as_slice(),
+        state.as_slice(),
+        [
+            src.raw_u32(),
+            ld.raw_u32(),
+            add.raw_u32(),
+            dest.raw_u32(),
+            st.raw_u32(),
+            one.raw_u32(),
+            next.raw_u32(),
+            cmp.raw_u32(),
+        ]
+            .as_slice(),
+        [value(cmp).raw_u32(), value(next).raw_u32()].as_slice(),
+    );
+    roots.push(theta.raw_u32());
+    set_region(g.ref, root, null, roots.as_slice(), [value(theta).raw_u32()].as_slice());
+    verify_flow_graph(g.ref).unwrap();
+    let cfg = VectorizeConfig.for_policy(policy);
+    let report = auto_vectorize_loops(g.ref, .config = cfg).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(report.loops_vectorized, 1u32);
+    check_stride(g.ref, (expected * cfg.width_bytes / 4u32).as(u64));
+    var stores = 0u32;
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let h = g.hot_row(id).unwrap();
+        continue while h.flags.is_dead or h.op != .simd_mem;
+        let pkt = g.decode_packet(id).unwrap();
+        let mode = SimdMemMode.decode(g.packet_aux(pkt, 0usize).unwrap()).unwrap();
+        continue while not mode.is_store();
+        let off = stores * cfg.width_bytes;
+        std.panic.assert_eq(g.packet_aux(pkt, 2usize).unwrap(), off);
+        std.panic.assert_eq(g.packet_state_in(pkt, 0usize).unwrap(), cb);
+        std.panic.assert_eq(g.packet_state_out(pkt, 0usize).unwrap(), cb);
+        let alu = producer(g.packet_val_in(pkt, 1usize).unwrap());
+        let op = g.decode_packet(alu).unwrap();
+        std.panic.assert_eq(g.packet_aux(op, 0usize).unwrap(), SimdSubOp.add.code());
+        let read = producer(g.packet_val_in(op, 0usize).unwrap());
+        let p = g.decode_packet(read).unwrap();
+        std.panic.assert_eq(g.packet_aux(p, 2usize).unwrap(), off);
+        stores += 1u32;
+    }
+    std.panic.assert_eq(stores, expected);
+}
+
+test interleave_maps_follow_target_register_trip_and_displacement_limits {
+    map_loop(TargetVecPolicy.X86_64_AVX2, null, 8i32, 2u32);
+    map_loop(TargetVecPolicy.X86_64_SSE2, null, 4i32, 2u32);
+    map_loop(TargetVecPolicy.AARCH64_NEON, null, 0i32, 4u32);
+    map_loop(TargetVecPolicy.AARCH64_NEON, 21u64, 0i32, 3u32);
+    map_loop(TargetVecPolicy.AARCH64_NEON, 14u64, 0i32, 1u32);
+    map_loop(TargetVecPolicy.AARCH64_NEON, null, i32.MAX - 16i32, 2u32);
+    var tiny = TargetVecPolicy.AARCH64_NEON;
+    tiny.vec_reg_count = 2u8;
+    map_loop(tiny, null, 0i32, 1u32);
+    var single = TargetVecPolicy.X86_64_AVX2;
+    single.preferred_unroll_factor = 1u8;
+    map_loop(single, null, 0i32, 1u32);
+}
+
+test interleave_reduces_private_integer_partials_and_preserves_float_grouping {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let fp = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let boolean = tests.test_type_bool(pool.ref);
+    for floating in [false, true] {
+        var g = FlowGraph.new(tests.test_phys_key(982u32), SymId.empty);
+        let ty = if floating { fp } else { word }
+        let chain = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+        let src = g.alloc_region_arg_val().unwrap();
+        let n = g.alloc_region_arg_val().unwrap();
+        let seed = g.alloc_region_arg_val().unwrap();
+        let iv = g.alloc_region_arg_val().unwrap();
+        let acc = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [src.raw_u32(), n.raw_u32(), seed.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, [iv.raw_u32(), acc.raw_u32()].as_slice());
+        let start = inline_node(g.ref, root, .const_int, word, 5u64);
+        let one = inline_node(g.ref, root, .const_int, word, 1u64);
+        let ptr = node(g.ref, body, .ptr_elem, word, [src, iv].as_slice(), [8u32, 0u32].as_slice());
+        let ld =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_load,
+                ty,
+                [value(ptr)].as_slice(),
+                [chain].as_slice(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [0u32, 8u32].as_slice(),
+            );
+        let add = [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()];
+        let update = if floating {
+            node(
+                g.ref,
+                body,
+                .float_binary,
+                ty,
+                [acc, value(ld)].as_slice(),
+                [FlowFloatBinOp.add.code(), 64u32].as_slice(),
+            )
+        } else {
+            node(g.ref, body, .int_binary, ty, [acc, value(ld)].as_slice(), add.as_slice())
+        }
+        let next = node(g.ref, body, .int_binary, word, [iv, value(one)].as_slice(), add.as_slice());
+        let cmp =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                boolean,
+                [value(next), n].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
+        let theta_id =
+            stateful_node(
+                g.ref,
+                root,
+                .theta_loop,
+                word,
+                [value(start), seed].as_slice(),
+                [chain].as_slice(),
+                [word, ty].as_slice(),
+                [chain].as_slice(),
+                [body.raw_u32(), 2u32].as_slice(),
+            );
+        let state = [chain.raw_u32()];
+        set_region_states(
+            g.ref,
+            body,
+            theta_id,
+            state.as_slice(),
+            state.as_slice(),
+            [ptr.raw_u32(), ld.raw_u32(), update.raw_u32(), next.raw_u32(), cmp.raw_u32()].as_slice(),
+            [value(cmp).raw_u32(), value(next).raw_u32(), value(update).raw_u32()].as_slice(),
+        );
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            state.as_slice(),
+            state.as_slice(),
+            [start.raw_u32(), one.raw_u32(), theta_id.raw_u32()].as_slice(),
+            [value(theta_id).raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let report = auto_vectorize_loops(g.ref, .config = VectorizeConfig.AARCH64_NEON).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(report.reductions_vectorized, 1u32);
+        let parts = if floating { 1u32 } else { 4u32 }
+        check_stride(g.ref, (parts * 2u32).as(u64));
+        var seeds = 0u32;
+        var stores = 0u32;
+        var finals = 0u32;
+        var seed_adds = 0u32;
+        for i in 0usize..g.node_count() {
+            let id = FlowNodeId.from_index(i).unwrap();
+            let h = g.hot_row(id).unwrap();
+            continue while h.flags.is_dead;
+            let pkt? = g.decode_packet(id) else { continue; }
+            if h.op == .int_binary and g.packet_val_in(pkt, 0usize) == seed {
+                let rhs = producer(g.packet_val_in(pkt, 1usize).unwrap());
+                std
+                    .panic
+                    .assert_eq(
+                        g.packet_aux(g.decode_packet(rhs).unwrap(), 0usize).unwrap(),
+                        SimdSubOp.reduce_add.code(),
+                    );
+                seed_adds += 1u32;
+            }
+            continue while h.op != .simd_mem;
+            let base = producer(g.packet_val_in(pkt, 0usize).unwrap());
+            let slot = g.hot_row(base).unwrap();
+            continue while slot.op != .stack_slot;
+            std.panic.assert_eq(slot.data, (16u32 * parts).as(u64));
+            let off = g.packet_aux(pkt, 2usize).unwrap();
+            let mode = SimdMemMode.decode(g.packet_aux(pkt, 0usize).unwrap()).unwrap();
+            if h.region == slot.region {
+                if mode.is_store() {
+                    std.panic.assert_eq(off, seeds * 16u32);
+                    seeds += 1u32;
+                } else {
+                    std.panic.assert_eq(off, finals * 16u32);
+                    finals += 1u32;
+                }
+            } else if mode.is_store() {
+                std.panic.assert_eq(off, stores * 16u32);
+                let op = producer(g.packet_val_in(pkt, 1usize).unwrap());
+                let alu = g.decode_packet(op).unwrap();
+                for k in 0usize..2usize {
+                    let read = producer(g.packet_val_in(alu, k).unwrap());
+                    std.panic.assert_eq(g.packet_aux(g.decode_packet(read).unwrap(), 2usize).unwrap(), off);
+                }
+                stores += 1u32;
+            }
+        }
+        std.panic.assert_eq(seeds, parts);
+        std.panic.assert_eq(stores, parts);
+        if not floating {
+            std.panic.assert_eq(finals, parts);
+            std.panic.assert_eq(seed_adds, 1u32);
+            std.panic.assert_eq(tests.w8_count_live_simd_sub(g.ref, SimdSubOp.add.code()), 7usize);
+        }
+    }
+}
