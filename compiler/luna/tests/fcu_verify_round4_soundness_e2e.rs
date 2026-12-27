@@ -786,6 +786,142 @@ where
 }
 
 #[test]
+fn forwarded_allocation_element_requires_its_own_nested_buffer() {
+    let dir = fresh_temp_dir("separated-nested-element");
+    let source = r#"use std.prelude.*;
+
+struct Row { labels: Vec<u8>, notes: Vec<u8>, }
+struct Table { rows: Vec<Row>, other: Vec<Row>, }
+
+fn write(row: *Row, out: *T)
+where
+    T,
+    requires separated(row.labels, out),
+    requires separated(row.labels.buffer(), out),
+{}
+
+fn emit(table: *Table, out: *T)
+where
+    T,
+    requires separated(table.rows.buffer(), out),
+    requires separated(table.rows.elements().labels.buffer(), out),
+{
+    let item? = table.rows.get_ref(0usize) else { return; }
+    write(item, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "both", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "outer_only",
+            source.replace(
+                "requires separated(table.rows.elements().labels.buffer(), out),",
+                "",
+            ),
+        ),
+        (
+            "inner_only",
+            source.replace("requires separated(table.rows.buffer(), out),", ""),
+        ),
+        (
+            "wrong_member",
+            source.replace("elements().labels", "elements().notes"),
+        ),
+        (
+            "wrong_owner",
+            source.replace("rows.elements()", "other.elements()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_allocation_connected_elements_keep_both_owner_paths() {
+    let dir = fresh_temp_dir("separated-connected-elements");
+    let source = r#"use std.prelude.*;
+
+struct Item {
+    message: String,
+    sibling: String,
+}
+
+pub struct Input {
+    notes: Vec<Item>,
+    ignored: Vec<Item>,
+}
+
+struct Scratch {
+    entries: Vec<str>,
+}
+
+impl Scratch {
+    fn flush(self, out: *String)
+    where
+        requires separated(self'reach, out),
+        requires separated(self.entries.buffer(), out),
+        requires out.ghost.mutability == .writable,
+    {
+        for i in 0usize..self.entries.len() {
+            out.push_str(self.entries.get_ref(i).unwrap().*);
+        }
+    }
+}
+
+fn render(src: *Input, out: *String)
+where
+    requires separated(src, out),
+    requires separated(src.notes.buffer(), out),
+    requires separated(src.notes.elements().message.buffer(), out),
+    requires separated(.constant, out),
+    requires out.ghost.mutability == .writable,
+{
+    var entries = Vec<str>.new();
+    for i in 0usize..src.notes.len() {
+        entries.push(src.notes.get_ref(i).unwrap().message.as_str());
+    }
+    entries.push("constant");
+    let scratch = Scratch { entries: entries }
+    scratch.flush(out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "valid", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "outer_only",
+            source.replace(
+                "requires separated(src.notes.elements().message.buffer(), out),",
+                "",
+            ),
+        ),
+        (
+            "inner_only",
+            source.replace("requires separated(src.notes.buffer(), out),", ""),
+        ),
+        (
+            "wrong_member",
+            source.replace("elements().message", "elements().sibling"),
+        ),
+        (
+            "wrong_owner",
+            source.replace("src.notes.buffer()", "src.ignored.buffer()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;

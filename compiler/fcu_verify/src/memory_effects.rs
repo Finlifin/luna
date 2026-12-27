@@ -2193,6 +2193,18 @@ struct RangeView {
     target: RangeTarget,
 }
 
+// The same typed address expression must underlie both the declared
+// outer allocation and the unindexed element accessor. The two fields
+// may be siblings of identical type, so keep the address projection.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct ElementBase {
+    slot: u32,
+    owner: Projection,
+    address: Projection,
+    conversion: DeclId,
+    element: TermId,
+}
+
 struct MemoryVerifier<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -2211,6 +2223,8 @@ struct MemoryVerifier<'a, 'fcu> {
     // The source is an allocation of an inline owner, not a Slice formal.
     // Neither sibling buffers nor views loaded from a slot share this proof.
     separate_allocations: FxHashSet<(RangeView, u32, Projection)>,
+    separate_bases: FxHashSet<(RangeView, ElementBase)>,
+    separate_elements: FxHashSet<(RangeView, ElementBase, Projection)>,
     // A range's own storage and the dependencies of its elements have
     // distinct proofs. Only an explicit reach precondition covers a load.
     separate_carried_ranges: FxHashSet<(RangeView, u32)>,
@@ -15353,10 +15367,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             // An inline allocation view retains the owner's field
                             // path for invalidation, not the caller's permissions.
-                            let direct_allocation = arg_is_ptr
+                            let declared_allocation = arg_is_ptr
                                 && !is_parametric
                                 && !adep.loaded_ptr
-                                && !adep.indirect_deref
                                 && !adep.field_aliased
                                 && !adep.from_connect
                                 && (SignatureGuarantee::decode(guarantees).any(|g| {
@@ -15367,12 +15380,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }) || refined_reach_allocations.iter().any(|(slot, proj)| {
                                     *slot == edge.param_slot && *proj == edge.field_index
                                 }));
+                            let direct_allocation = declared_allocation && !adep.indirect_deref;
+                            // A projected element's own allocation may also
+                            // be named, but crossing a loaded pointer cannot
+                            // recover this proof.
+                            let element_allocation = declared_allocation
+                                && adep.indirect_deref
+                                && adep.buffer_depth == 1
+                                && !adep.nested
+                                && adep.interior_generation.is_some();
                             // A declared buffer of an inline field is not an opaque
                             // pointer read. Preserve that fact through subranges
                             // and value forwarding only at the same owner path.
                             propagated.projected_allocation = (direct_allocation
+                                || element_allocation
                                 || (adep.projected_allocation && propagated.field == adep.field))
-                                && propagated.buffer_depth == 1
+                                && matches!(propagated.buffer_depth, 1 | 2)
                                 && !propagated.nested
                                 && !adep.field_aliased
                                 && !adep.from_connect;
@@ -16459,6 +16482,47 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         b: u32,
         right: &ViewDep,
     ) -> Option<bool> {
+        // A descriptor transferred via connect can refer to an allocation
+        // of an element. Match both declared allocation levels. Never infer
+        // inner separation just from the outer descriptor array.
+        let (source, dep, receiver, other) = if c.carried_a {
+            (a, left, b, right)
+        } else {
+            (b, right, a, left)
+        };
+        if dep.buffer_depth == 2 && dep.from_connect && (c.carried_a || c.carried_b) {
+            if dep.indirect_deref
+                && dep.projected_allocation
+                && !dep.field_aliased
+                && !dep.env_witness
+                && dep.abstract_view.is_none()
+                && dep.rebind_generation.is_none()
+                && !other.loaded_ptr
+                && !other.indirect_deref
+                && !other.from_connect
+                && !other.field_aliased
+                && other.interior_generation.is_none()
+                && other.rebind_generation.is_none()
+                && !other.env_witness
+                && other.abstract_view.is_none()
+                && self.carried_targets_direct_slot(c)
+            {
+                let target = RangeView {
+                    slot: receiver,
+                    path: other.field.clone(),
+                    target: RangeTarget::Direct,
+                };
+                return Some(self.separate_elements.iter().any(|(region, base, inner)| {
+                    region == &target
+                        && base.slot == source
+                        && base.owner.project(inner) == dep.field
+                        && self
+                            .separate_bases
+                            .contains(&(target.clone(), base.clone()))
+                }));
+            }
+            return Some(false);
+        }
         // Quoted arguments need not have an actual expression in the body.
         // Only the extra owned-range proof inspects those expression types.
         let explicit = [c.arg_a_expr, c.arg_b_expr]
@@ -16558,12 +16622,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             view_formal,
             owner_formal,
             carried,
-            |verifier, path| {
+            allocation
+                && !carried
+                && explicit
+                && self.allocation_element_pointer(
+                    source,
+                    range,
+                    if source == a {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    },
+                ),
+            |verifier, path, nested| {
                 let target = RangeView {
                     slot: owner,
                     path: receiver.field.project(&path.path),
                     target: path.target,
                 };
+                if let Some(inner) = nested {
+                    return verifier
+                        .separate_elements
+                        .iter()
+                        .any(|(region, base, field)| {
+                            region == &target
+                                && base.slot == source
+                                && base.owner == range.field
+                                && field == inner
+                                && verifier
+                                    .separate_bases
+                                    .contains(&(target.clone(), base.clone()))
+                        });
+                }
                 if allocation {
                     verifier
                         .separate_allocations
@@ -16586,7 +16676,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         view_formal: u16,
         owner_formal: u16,
         carried: bool,
-        mut prove: impl FnMut(&Self, RangeView) -> bool,
+        element: bool,
+        mut prove: impl FnMut(&Self, RangeView, Option<&Projection>) -> bool,
     ) -> bool {
         let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
             return false;
@@ -16614,9 +16705,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     continue;
                 }
                 let view = inner.unwrap_or(view);
-                if Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
-                    != Some((view_formal as u32, Projection::Whole))
+                let mut inner_fields = SmallVec::new();
+                if let Some((slot, path)) =
+                    Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
                 {
+                    if slot != view_formal as u32 || (!element && path != Projection::Whole) {
+                        continue;
+                    }
+                } else if element
+                    && self.collect_spec_alloc_field_paths(
+                        callee,
+                        view,
+                        &mut FxHashMap::default(),
+                        &mut SmallVec::new(),
+                        &mut inner_fields,
+                        0,
+                    )
+                {
+                    inner_fields.retain(|(slot, _)| *slot == view_formal as u32);
+                    if inner_fields.is_empty() {
+                        continue;
+                    }
+                } else {
+                    if element
+                        && Self::extract_direct_param_field_path(
+                            callee,
+                            region,
+                            &FxHashMap::default(),
+                        )
+                        .is_some_and(|(slot, _)| slot == owner_formal as u32)
+                    {
+                        return false;
+                    }
                     continue;
                 }
                 let mut paths = Vec::new();
@@ -16624,7 +16744,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     return false;
                 }
                 for path in paths.into_iter().filter(|p| p.slot == owner_formal as u32) {
-                    if !prove(self, path) {
+                    let proved = if inner_fields.is_empty() {
+                        prove(self, path, None)
+                    } else {
+                        inner_fields
+                            .iter()
+                            .all(|(_, inner)| prove(self, path.clone(), Some(inner)))
+                    };
+                    if !proved {
                         return false;
                     }
                     found = true;
@@ -16869,7 +16996,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             (false, true) => (ctx.param_b, ctx.param_a),
             _ => return false,
         };
-        self.check_required_regions(ctx.callee, src, dst, true, |_, path| {
+        self.check_required_regions(ctx.callee, src, dst, true, false, |_, path, _| {
             path.path == Projection::Whole && path.target == RangeTarget::Direct
         })
     }
@@ -17078,9 +17205,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Param(slot)))
                     | (Some(ResourceOrigin::Param(slot)), Some(ResourceOrigin::Constant))
                         if both_direct
+                            && (!ld.from_connect || l_orig == Some(ResourceOrigin::Constant))
+                            && (!rd.from_connect || r_orig == Some(ResourceOrigin::Constant))
                             && [ld, rd].iter().all(|dep| {
-                                !dep.from_connect
-                                    && dep.field == Projection::Whole
+                                dep.field == Projection::Whole
                                     && !dep.field_aliased
                                     && dep.interior_generation.is_none()
                                     && dep.rebind_generation.is_none()
@@ -17939,6 +18067,150 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.record_range_separation(right, left);
     }
 
+    // Resolve a full allocation or an unindexed element accessor.
+    // A subrange, indexed observation, pointer supplied by the caller,
+    // or arbitrary pointer-returning helper cannot stand in for it.
+    fn element_base(&mut self, expr: ExprId, allocation: bool) -> Option<ElementBase> {
+        let body = self.body;
+        let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
+            body.expr_view(expr)
+        else {
+            return None;
+        };
+        let args = view_call_args(body, expr);
+        let &[(_, recv)] = args.as_slice() else {
+            return None;
+        };
+        let (slot, owner) =
+            Self::extract_direct_param_field_path(body, recv, &FxHashMap::default())?;
+        let (_, arc) = self.load_spec_callee_body(body, callee, &[])?;
+        let spec = arc.as_ref().as_ref();
+        let mut current = spec.root;
+        let mut cell = false;
+        for _ in 0..12 {
+            if current.is_none() || current.index() >= spec.node_count() {
+                return None;
+            }
+            match spec.expr_view(current) {
+                ExprView::Block { result, .. }
+                | ExprView::CallPrep { result, .. }
+                | ExprView::Return(result) => current = result,
+                ExprView::MemRefCellView { target, range }
+                    if allocation && !cell && range.is_none() =>
+                {
+                    current = target;
+                    cell = true;
+                }
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
+                    if allocation == cell
+                        && type_is_pointer(self.pt.fcu, spec.ty(current).core) =>
+                {
+                    let conversion = extract_direct_callee_decl(spec, callee)?;
+                    let args = view_call_args(spec, current);
+                    let &[(_, addr)] = args.as_slice() else {
+                        return None;
+                    };
+                    let ExprView::ReadPtr(ptr) = spec.expr_view(addr) else {
+                        return None;
+                    };
+                    let (0, address) =
+                        Self::extract_direct_param_field_path(spec, ptr, &FxHashMap::default())?
+                    else {
+                        return None;
+                    };
+                    // Generic spec methods have distinct rigid parameter
+                    // identities. Rebase an element selected from a formal
+                    // onto the corresponding actual receiver argument.
+                    let pool = &self.pt.fcu.pool;
+                    let semantic_pool::TermData::Pointer(mut element) =
+                        pool.view(spec.ty(current).core)
+                    else {
+                        return None;
+                    };
+                    let pointee = |ty| match pool.view(ty) {
+                        semantic_pool::TermData::Pointer(inner) => inner,
+                        _ => ty,
+                    };
+                    if let semantic_pool::TermData::Nominal { decl, args } =
+                        pool.view(pointee(spec.locals.first()?.ty.core))
+                        && let Some(i) = args.iter().position(|&ty| ty == element)
+                    {
+                        let semantic_pool::TermData::Nominal {
+                            decl: actual,
+                            args: types,
+                        } = pool.view(pointee(body.ty(recv).core))
+                        else {
+                            return None;
+                        };
+                        if decl != actual || args.iter().filter(|&&ty| ty == element).count() != 1 {
+                            return None;
+                        }
+                        element = *types.get(i)?;
+                    }
+                    if element == TermId::ANY_TYPE {
+                        return None;
+                    }
+                    return Some(ElementBase {
+                        slot,
+                        owner,
+                        address,
+                        conversion,
+                        element,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn element_allocation(&mut self, expr: ExprId) -> Option<(ElementBase, Projection)> {
+        let body = self.body;
+        let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
+            body.expr_view(expr)
+        else {
+            return None;
+        };
+        let args = view_call_args(body, expr);
+        let &[(_, mut recv)] = args.as_slice() else {
+            return None;
+        };
+        let mut fields = SmallVec::<[u32; 4]>::new();
+        for _ in 0..16 {
+            match body.expr_view(recv) {
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. } => {
+                    fields.push(index);
+                    recv = pointer;
+                }
+                _ => break,
+            }
+        }
+        let base = self.element_base(recv, false)?;
+        let (_, arc) = self.load_spec_callee_body(body, callee, &[])?;
+        let spec = arc.as_ref().as_ref();
+        fields.reverse();
+        let path = Projection::fields(&fields);
+        if self.spec_body_is_direct_alloc_view(spec, spec.root, 0) {
+            return Some((base, path));
+        }
+        let mut inner = SmallVec::new();
+        if !self.collect_spec_alloc_field_paths(
+            spec,
+            spec.root,
+            &mut FxHashMap::default(),
+            &mut SmallVec::new(),
+            &mut inner,
+            0,
+        ) {
+            return None;
+        }
+        let [(0, tail)] = inner.as_slice() else {
+            return None;
+        };
+        Some((base, path.project(tail)))
+    }
+
     fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
         let carried = self.carried_view_operand(view);
         let view = carried.unwrap_or(view);
@@ -17946,6 +18218,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
         else {
             if carried.is_none() {
+                if let Some((other, Projection::Whole)) = Self::extract_direct_param_field_path(
+                    self.body,
+                    allocation,
+                    &FxHashMap::default(),
+                ) && type_is_pointer(self.pt.fcu, self.body.ty(allocation).core)
+                {
+                    let target = RangeView {
+                        slot: other,
+                        path: Projection::Whole,
+                        target: RangeTarget::Direct,
+                    };
+                    if let Some(base) = self.element_base(view, true) {
+                        self.separate_bases.insert((target, base));
+                    } else if let Some((base, field)) = self.element_allocation(view) {
+                        self.separate_elements.insert((target, base, field));
+                    }
+                }
                 let mut buffers = SmallVec::new();
                 if self.collect_spec_alloc_field_paths(
                     self.body,
@@ -24571,6 +24860,8 @@ pub fn verify_memory_effects(
         range_elements: FxHashMap::default(),
         separate_ranges: FxHashSet::default(),
         separate_allocations: FxHashSet::default(),
+        separate_bases: FxHashSet::default(),
+        separate_elements: FxHashSet::default(),
         separate_carried_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
