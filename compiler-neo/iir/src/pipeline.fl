@@ -159,21 +159,52 @@ pub struct CodegenDecl {
 
 derive Clone, Copy for CodegenDecl;
 
--- Method slots belong to the interface. Slot zero holds the destructor.
--- A concrete entry references the already selected, erased callable. No
--- backend is permitted to repeat trait selection.
+-- An ordinary method and a verified destructor have different ABIs.
+-- The latter may call several concrete methods in order, or none at all.
+pub enum CodegenMethodBody {
+    invoke { member: DeclId, target: keys.PhysicalCodegenKey, signature: TermId },
+    destructor,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenMethodBody;
+
+pub struct CodegenDropStep {
+    pub ty: TermId,
+    pub path: ExtraSlice,
+
+    -- A missing static target delegates to a nested dynamic object's slot zero.
+    pub target: ?keys.PhysicalCodegenKey = null,
+    pub carriers: u32 = 0u32,
+}
+
+derive Clone, Copy, Eq, Debug for CodegenDropStep;
+
 pub struct CodegenMethod {
     pub interface_type: TermId,
     pub impl_decl: DeclId,
     pub iface: DeclId,
-    pub member: ?DeclId,
     pub slot: u32,
     pub subject: TermId,
-    pub target: keys.PhysicalCodegenKey,
-    pub signature: TermId,
+    pub body: CodegenMethodBody,
+
+    -- The verifier supplies the path order and the corresponding variant
+    -- guards. A destructor with no steps is an explicit trivial slot.
+    pub paths: Vec<u32> = Vec<u32>.new(),
+    pub steps: Vec<CodegenDropStep> = Vec<CodegenDropStep>.new(),
 }
 
-derive Clone, Copy, Eq, Debug for CodegenMethod;
+impl CodegenMethod {
+    pub fn destructor(iface: DeclId, erased: TermId, selected: DeclId, subject: TermId) -> Self {
+        Self {
+            interface_type: erased,
+            impl_decl: selected,
+            iface: iface,
+            slot: dynamic.DESTRUCTOR_SLOT,
+            subject: subject,
+            body: .destructor,
+        }
+    }
+}
 
 pub use luna_body_ir.IntrinsicOperation;
 

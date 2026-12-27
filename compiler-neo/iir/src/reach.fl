@@ -64,6 +64,32 @@ impl CodegenReach {
         }
     }
 
+    pub fn method(*self, pool: *SemanticPool, row: *pipeline.CodegenMethod)
+    where
+        outcomes read(pool, row) and modify(self) and kill(self.term_view()) and io_effect(),
+    {
+        self.term(pool, row.subject.*);
+        self.term(pool, row.interface_type.*);
+        self.pending.push(row.impl_decl.*);
+        self.pending.push(row.iface.*);
+        row.body.* match {
+            .invoke { member, target, signature } => {
+                self.term(pool, signature);
+                self.pending.push(target.decl);
+                self.pending.push(member);
+            },
+            .destructor => {
+                for i in 0usize..row.steps.len() {
+                    let step = row.steps.get(i).unwrap();
+                    self.term(pool, step.ty);
+                    if step.target is target? do {
+                        self.pending.push(target.decl);
+                    }
+                }
+            },
+        }
+    }
+
     pub fn unit(*self, pool: *SemanticPool, u: *IirUnit)
     where
         outcomes

@@ -766,6 +766,7 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
     -- Signature: (self: u32, delta: u32) -> Big32 (captured runtime env u32 appended by witness adapter).
     let sig_words = [big_term.raw_u32(), 2u32, TermId.ty_u32.raw_u32(), TermId.ty_u32.raw_u32(), 10u32];
     let signature = pool.intern(RawTermTag.function, 0u32, sig_words.as_slice());
+    info.methods.push(CodegenMethod.destructor(iface, iface_ty, target.decl, TermId.ty_u32));
     info
         .methods
         .push(
@@ -773,10 +774,8 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
                 interface_type: iface_ty,
                 impl_decl: target.decl,
                 iface: iface,
-                member: member,
                 subject: TermId.ty_u32,
-                target: target,
-                signature: signature,
+                body: .invoke { member: member, target: target, signature: signature },
                 slot: 1u32,
             },
         );
@@ -1592,6 +1591,7 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
     let iface_ty = dpool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
     let sig_words = [triple_term.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 10u32];
     let sig = dpool.intern(RawTermTag.function, 0u32, sig_words.as_slice());
+    dinfo.methods.push(CodegenMethod.destructor(iface, iface_ty, target_key.decl, TermId.ty_u32));
     dinfo
         .methods
         .push(
@@ -1599,10 +1599,8 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
                 interface_type: iface_ty,
                 impl_decl: target_key.decl,
                 iface: iface,
-                member: member,
                 subject: TermId.ty_u32,
-                target: target_key,
-                signature: sig,
+                body: .invoke { member: member, target: target_key, signature: sig },
                 slot: 1u32,
             },
         );

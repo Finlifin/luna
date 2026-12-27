@@ -51,12 +51,12 @@ impl Index {
         var result = Self {}
         let info? = source else { return result; }
         for i in 0usize..info.methods.len() {
-            let row = info.methods.get(i).unwrap();
+            let row = info.methods[i];
             let key = Witness {
-                iface: row.iface,
-                erased: row.interface_type,
-                selected: row.impl_decl,
-                subject: row.subject,
+                iface: row.iface.*,
+                erased: row.interface_type.*,
+                selected: row.impl_decl.*,
+                subject: row.subject.*,
             }
             let prev = result.methods.insert(key, i);
             result.prev_method.push(prev);
@@ -116,23 +116,41 @@ impl Index {
                     }
                     var next = self.methods.get(key);
                     while next is at? do {
-                        let row = info.methods.get(at).unwrap();
+                        let row = info.methods[at];
                         next = self.prev_method.get(at).unwrap();
+                        continue while cast.by_pointer and row.slot.* == dynamic.DESTRUCTOR_SLOT;
                         out.write_str("witness");
-                        out.write_u32(row.iface.raw_u32());
-                        out.write_u32(row.impl_decl.raw_u32());
-                        out.write_u64(term_content_hash(pool, row.interface_type));
-                        out.write_u32(row.member.is_some().select(1u32, 0u32));
-                        if row.member is member? do {
-                            out.write_u32(member.raw_u32());
-                            reach.pending.push(member);
+                        out.write_u32(row.iface.*.raw_u32());
+                        out.write_u32(row.impl_decl.*.raw_u32());
+                        out.write_u64(term_content_hash(pool, row.interface_type.*));
+                        out.write_u32(row.slot.*);
+                        out.write_u64(term_content_hash(pool, row.subject.*));
+                        reach.method(pool, row);
+                        row.body.* match {
+                            .invoke { member, target, signature } => {
+                                out.write_str("invoke");
+                                out.write_u32(member.raw_u32());
+                                out.write_u64(term_content_hash(pool, signature));
+                                dependency(out, target);
+                            },
+                            .destructor => {
+                                out.write_str("destructor");
+                                out.write_u64(row.steps.len().as(u64));
+                                for j in 0usize..row.steps.len() {
+                                    let step = row.steps.get(j).unwrap();
+                                    out.write_u64(term_content_hash(pool, step.ty));
+                                    out.write_u32(step.path.len());
+                                    for k in step.path.start_usize()..step.path.end_usize() {
+                                        out.write_u32(row.paths.get(k).unwrap());
+                                    }
+                                    out.write_u32(step.carriers);
+                                    out.write_u32(step.target.is_some().select(1u32, 0u32));
+                                    if step.target is target? do {
+                                        dependency(out, target);
+                                    }
+                                }
+                            },
                         }
-                        out.write_u32(row.slot);
-                        out.write_u64(term_content_hash(pool, row.subject));
-                        out.write_u64(term_content_hash(pool, row.signature));
-                        dependency(out, row.target);
-                        reach.term(pool, row.signature);
-                        reach.pending.push(row.target.decl);
                     }
                 },
                 _ => {},

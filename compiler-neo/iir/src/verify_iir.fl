@@ -154,8 +154,7 @@ impl Types {
                 or .associated_type_call
                 or .associated_type
                 or .associated_value
-                or .val_store_handle) =>
-                return error IirVerifyErr.PendingComptimeType,
+                or .val_store_handle) => return error IirVerifyErr.PendingComptimeType,
             (tag matches .rigid_type or .rigid_value) => return error IirVerifyErr.UnsubstitutedRigid,
             tag == RawTermTag.hole => {
                 return error IirVerifyErr.UnresolvedHole while data / 65536u32 != 2u32;
@@ -348,6 +347,7 @@ pub fn verify_iir_unit(
         return error IirVerifyErr.DanglingRuntimeEnv while param.hole_index.as(usize) != i
             or param.local.index() >= unit.locals.len();
         let local = unit.locals.get(param.local.index()).unwrap();
+
         -- A hidden quote carries its type's origins on the corresponding
         -- local. An unrelated local must not lend origins to this parameter.
         return error IirVerifyErr.MalformedTypeRef while param.ty != local.core;
@@ -686,8 +686,7 @@ where
                         or pool.tag_of(ptr) != RawTermTag.pointer;
                     let owner = TermId.from_raw(pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     return error IirVerifyErr.MalformedTypeRef while not (pool.tag_of(owner)
-                        matches .nominal
-                        or .nominal_nullary);
+                        matches .nominal or .nominal_nullary);
                 },
                 .assign_place(
                     store,
@@ -751,7 +750,7 @@ where
                     let details = unit.indirect_call(call).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     check_invocation(unit, details, types.ref)!;
                 },
-                .dyn_cast(cast) => check_dyn_cast(unit, cast, types.ref, info)!,
+                .dyn_cast(cast) => check_dyn_cast(unit, cast, ty, types.ref, info)!,
                 .dyn_call(call) => {
                     for j in call.bindings.start_usize()..call.bindings.end_usize() {
                         let local = extra[j].*;
@@ -885,6 +884,7 @@ where
 fn check_dyn_cast(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     cast: payloads.DynamicCast,
+    output: TermId,
     types: *Types,
     info: ?*CodegenInfo,
 ) -> !IirVerifyErr void
@@ -908,16 +908,47 @@ where
         types.term(TypeRef.pure_core(term), 0usize, 0u32)!;
     }
     if info is meta? do {
-        for i in 0usize..meta.methods.len() {
-            let row = meta.methods.get(i).unwrap();
-            continue while row.iface != cast.iface
-                or row.subject != cast.subject.core
-                or row.impl_decl != cast.selected;
-            return error IirVerifyErr.InvalidTableIndex while (row.slot == 0u32) != row.member.is_none();
-            types.check(TypeRef.pure_core(row.interface_type))!;
-            types.check(TypeRef.pure_core(row.subject))!;
-            types.check(TypeRef.pure_core(row.signature))!;
+        let erased = if cast.by_pointer {
+            TermId.from_raw(types.pool.*.data_of(output)).ok_or(IirVerifyErr.MalformedTypeRef)!
+        } else {
+            output
         }
+        var found_destructor = false;
+        for i in 0usize..meta.methods.len() {
+            let row = meta.methods[i];
+            continue while row.iface.* != cast.iface
+                or row.subject.* != cast.subject.core
+                or row.interface_type.* != erased
+                or row.impl_decl.* != cast.selected;
+            types.check(TypeRef.pure_core(row.interface_type.*))!;
+            row.body.* match {
+                .invoke { signature, ... } => {
+                    return error IirVerifyErr.InvalidTableIndex while row.slot.* == dynamic.DESTRUCTOR_SLOT
+                        or not row.steps.is_empty()
+                        or not row.paths.is_empty();
+                    types.check(TypeRef.pure_core(signature))!;
+                },
+                .destructor => {
+                    return error IirVerifyErr.InvalidTableIndex while row.slot.* != dynamic.DESTRUCTOR_SLOT
+                        or found_destructor;
+                    found_destructor = true;
+                    continue while cast.by_pointer;
+                    for j in 0usize..row.steps.len() {
+                        let step = row.steps.get(j).unwrap();
+                        types.check(TypeRef.pure_core(step.ty))!;
+                        return error IirVerifyErr.InvalidTableIndex while step.path.end_usize()
+                            > row.paths.len()
+                            or step.carriers.as(usize) > cast.env_terms.len_usize();
+                        if step.target.is_none() {
+                            let tag = types.pool.*.tag_of(step.ty);
+                            return error IirVerifyErr.InvalidTableIndex while step.carriers != 0u32
+                                or not (tag matches .trait_object or .trait_object_nullary);
+                        }
+                    }
+                },
+            }
+        }
+        return error IirVerifyErr.InvalidTableIndex while not cast.by_pointer and not found_destructor;
     }
 }
 
@@ -964,10 +995,7 @@ fn check_transfer(
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let input =
         TypeRef
-            .with_env(
-                unit.ty_of(transfer.source).unwrap().term(),
-                unit.env_of(transfer.source).unwrap(),
-            );
+            .with_env(unit.ty_of(transfer.source).unwrap().term(), unit.env_of(transfer.source).unwrap());
     let target = TypeRef.with_env(ty, env);
     let source = pool.tag_of(input.core);
     return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.effect_qualified

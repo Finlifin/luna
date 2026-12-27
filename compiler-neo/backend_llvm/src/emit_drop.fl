@@ -485,15 +485,7 @@ impl:drops Writer {
         let current = selected.ty;
         let tag = m.pool.*.tag_of(current);
         if dynamic or tag == RawTermTag.trait_object or tag == RawTermTag.trait_object_nullary {
-            let data = thunk.ir.load(.pointer, addr_of(target));
-            let table = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(target), m.bits() / 8u32));
-            let code = thunk.ir.load(.pointer, addr_of(table));
-            let invoke = thunk.fresh();
-            let needed = thunk.ir.cmp(.ne, code, thunk.ir.number(.pointer, 0u64));
-            thunk.branch(needed, invoke, done);
-            thunk.mark(invoke);
-            let args = [data];
-            let _ = thunk.call_ptr(.unit_type, code, args.as_slice(), .fast)!;
+            thunk.invoke_dynamic_drop(target, done)!;
         } else {
             self.call_drop(thunk.ref, id, witness, deliveries, frame, record, target)!;
         }
@@ -501,6 +493,19 @@ impl:drops Writer {
         thunk.mark(done);
         thunk.finish(null);
         addr_of(self.ir.function_ptr(callback))
+    }
+
+    fn invoke_dynamic_drop(*self, target: Operand, done: cf_builder.BlockRef) -> !LlvmBackendErr void {
+        let m = self.frame.module.*;
+        let data = self.ir.load(.pointer, addr_of(target));
+        let table = self.ir.load(.pointer, self.ir.at_offset(addr_of(target), m.bits() / 8u32));
+        let code = self.ir.load(.pointer, addr_of(table));
+        let invoke = self.fresh();
+        let needed = self.ir.cmp(.ne, code, self.ir.number(.pointer, 0u64));
+        self.branch(needed, invoke, done);
+        self.mark(invoke);
+        let args = [data];
+        let _ = self.call_ptr(.unit_type, code, args.as_slice(), .fast)!;
     }
 
     fn expect_drop_tag(*self, tag: Operand, expected: u64, done: cf_builder.BlockRef) {
@@ -517,14 +522,37 @@ impl:drops Writer {
         cell: DropCell,
         done: cf_builder.BlockRef,
     ) -> !LlvmBackendErr DropTarget {
-        let m = self.frame.module.*;
+        let root = thunk.ir.load(.pointer, addr_of(record));
+        if cell.path.is_empty() {
+            let field = [cell.field];
+            let path = if cell.field == u32.MAX { Slice<u32>.empty() } else { field.as_slice() }
+            return thunk.project_drop_path(root, cell.ty, path, done);
+        }
+        let path =
+            self
+                .frame
+                .unit
+                .*
+                .extra_slice()
+                .slice(cell.path.start_usize(), cell.path.end_usize())
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
+        thunk.project_drop_path(root, cell.ty, path, done)
+    }
 
-        -- Read tags only after observing the live flag. Each selected
-        -- payload is then safe to project before any nested tag read.
-        var target = thunk.ir.load(.pointer, addr_of(record));
-        var current = cell.ty;
-        for i in 0usize..self.drops.step_count(cell) {
-            let index = self.drops.step_index(cell, i);
+    -- A projected destructor and a dynamic vtable thunk must agree on
+    -- every guard. Read the outer tag before inspecting a nested payload.
+    fn project_drop_path(
+        *self,
+        root: Operand,
+        ty: TermId,
+        path: Slice<u32>,
+        done: cf_builder.BlockRef,
+    ) -> !LlvmBackendErr DropTarget {
+        let m = self.frame.module.*;
+        var target = root;
+        var current = ty;
+        for i in 0usize..path.len() {
+            let index = path[i].*;
             let outer = m.pool.*.tag_of(current);
             if
                 outer == RawTermTag.contextual_closure
@@ -532,12 +560,12 @@ impl:drops Writer {
                     or outer == RawTermTag.closure_context_value
             {
                 let offset = if outer == RawTermTag.closure_context_value {
-                    thunk.frame.field_offset(current, index.as(usize))!
+                    self.frame.field_offset(current, index.as(usize))!
                 } else {
-                    thunk.capture_offset(current, index.as(usize))!
+                    self.capture_offset(current, index.as(usize))!
                 }
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-                target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
+                target = pointer(self.ir.at_offset(addr_of(target), offset / 8u32));
                 let context = if outer == RawTermTag.contextual_closure {
                     m.child(current, 0usize)!
                 } else {
@@ -550,21 +578,21 @@ impl:drops Writer {
 
             if outer == RawTermTag.optional {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
-                let tag = thunk.tag_value(thunk.ir.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
-                thunk.expect_drop_tag(tag, 1u64, done);
+                let tag = self.tag_value(self.ir.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
+                self.expect_drop_tag(tag, 1u64, done);
                 current =
                     TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let inner = m.layout(current)!;
                 if inner.niche == .none {
-                    target = pointer(thunk.ir.at_offset(addr_of(target), inner.align));
+                    target = pointer(self.ir.at_offset(addr_of(target), inner.align));
                 }
                 continue;
             }
 
             if outer == RawTermTag.error_qualified {
-                let tag = thunk.ir.load(.integer(thunk.frame.tag_width(current)), addr_of(target));
-                thunk.expect_drop_tag(tag, index.as(u64), done);
-                target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
+                let tag = self.ir.load(.integer(self.frame.tag_width(current)), addr_of(target));
+                self.expect_drop_tag(tag, index.as(u64), done);
+                target = pointer(self.ir.at_offset(addr_of(target), m.layout(current)!.align));
                 current = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
                 continue;
             }
@@ -583,19 +611,19 @@ impl:drops Writer {
             }
             if m.nominal(current) is decl? do {
                 if decl.kind == .enumeration {
-                    let value = thunk.ir.load(m.kind(current)!, addr_of(target));
-                    let tag = thunk.tag_value(value, current, decl.fields.len())!;
-                    thunk.expect_drop_tag(tag, index.as(u64), done);
-                    target = pointer(thunk.ir.at_offset(addr_of(target), m.layout(current)!.align));
-                    current = thunk.frame.member(current, index.as(usize))!;
+                    let value = self.ir.load(m.kind(current)!, addr_of(target));
+                    let tag = self.tag_value(value, current, decl.fields.len())!;
+                    self.expect_drop_tag(tag, index.as(u64), done);
+                    target = pointer(self.ir.at_offset(addr_of(target), m.layout(current)!.align));
+                    current = self.frame.member(current, index.as(usize))!;
                     continue;
                 }
             }
 
-            let offset = thunk.frame.field_offset(current, index.as(usize))!;
+            let offset = self.frame.field_offset(current, index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
-            target = pointer(thunk.ir.at_offset(addr_of(target), offset / 8u32));
-            current = thunk.frame.member(current, index.as(usize))!;
+            target = pointer(self.ir.at_offset(addr_of(target), offset / 8u32));
+            current = self.frame.member(current, index.as(usize))!;
         }
         DropTarget { address: target, ty: current }
     }

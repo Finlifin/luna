@@ -53,16 +53,7 @@ fn snapshot(
             reach.unit(fc.pool, units[i]);
         }
         for i in 0usize..methods.len() {
-            let m = methods[i].*;
-            reach.term(fc.pool, m.subject);
-            reach.term(fc.pool, m.interface_type);
-            reach.term(fc.pool, m.signature);
-            reach.pending.push(m.target.decl);
-            reach.pending.push(m.impl_decl);
-            reach.pending.push(m.iface);
-            if m.member is id? do {
-                reach.pending.push(id);
-            }
+            reach.method(fc.pool, methods[i]);
         }
         for i in 0usize..cases.len() {
             let row = cases[i].*;

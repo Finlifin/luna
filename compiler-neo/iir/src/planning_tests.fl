@@ -124,11 +124,9 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
                 impl_decl: u.physical_key.decl,
                 interface_type: pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32()),
                 iface: iface,
-                member: null,
-                slot: 0u32,
+                slot: 1u32,
                 subject: subject,
-                signature: sig,
-                target: u.physical_key,
+                body: .invoke { member: DeclId.new(9u32).unwrap(), signature: sig, target: u.physical_key },
             },
         );
     var config = configured(2u8);
@@ -470,24 +468,59 @@ test cgu_hashes_only_the_witness_selected_by_a_cast {
     }
     let words = [ty.term().raw_u32(), 1u32, ty.term().raw_u32(), 2u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
-    var row = CodegenMethod {
-        interface_type: erased,
-        impl_decl: selected,
-        iface: iface,
-        member: DeclId.new(12u32),
-        slot: 1u32,
-        subject: ty.term(),
-        target: target,
-        signature: sig,
-    }
-    info.methods.push(row);
+    let member = DeclId.new(12u32).unwrap();
+    let body = pipeline.CodegenMethodBody.invoke { member: member, target: target, signature: sig }
+    let owner = group.units[0usize];
+    let missing = verify_iir.verify_iir_unit(owner, pool.ref, .info = info.ref);
+    std.panic.assert(missing matches error .InvalidTableIndex);
+    info.methods.push(CodegenMethod.destructor(iface, erased, selected, ty.term()));
+    verify_iir.verify_iir_unit(owner, pool.ref, .info = info.ref).unwrap();
+    let trivial = local_key(pool.ref, group.ref, info.ref);
+    info
+        .methods[0usize]
+        .steps
+        .push(pipeline.CodegenDropStep { ty: ty.term(), path: ExtraSlice.EMPTY, target: target });
+    std.panic.assert(trivial != local_key(pool.ref, group.ref, info.ref));
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: selected,
+                slot: 1u32,
+                subject: ty.term(),
+                body: body,
+            },
+        );
     let before = local_key(pool.ref, group.ref, info.ref);
-    row.impl_decl = DeclId.new(23u32).unwrap();
-    info.methods.push(row);
-    row.impl_decl = selected;
-    row.subject = TermId.ty_u64;
-    info.methods.push(row);
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: DeclId.new(23u32).unwrap(),
+                slot: 1u32,
+                subject: ty.term(),
+                body: body,
+            },
+        );
+    info
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: erased,
+                iface: iface,
+                impl_decl: selected,
+                slot: 1u32,
+                subject: TermId.ty_u64,
+                body: body,
+            },
+        );
     std.panic.assert_eq(before, local_key(pool.ref, group.ref, info.ref));
-    info.methods[0usize].target.dispatch_hash.* = Digest128.hash_str("different instance");
+    var other = target;
+    other.dispatch_hash = Digest128.hash_str("different instance");
+    info.methods[1usize].body.* = .invoke { member: member, target: other, signature: sig }
     std.panic.assert(before != local_key(pool.ref, group.ref, info.ref));
 }

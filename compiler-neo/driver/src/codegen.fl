@@ -1127,7 +1127,7 @@ fn instances(
                 gate(fc, unit.ref, "optimized IIR verification")!;
             }
         }
-        dispatch.discover(queue.ref, unit.ref)!;
+        dispatch.discover(queue.ref, unit.ref, bindings)!;
 
         let before_options = unit.inst_count();
         if bindings.world.lookup(.option_case) is iface? do {
@@ -1177,8 +1177,20 @@ fn instances(
         }
         for i in 0usize..dispatch.entries.len() {
             let method = dispatch.entries[i];
-            if resolved.get(method.target.*) is target? do {
-                method.target.* = target;
+            method.body.* match {
+                .invoke { member, target, signature } => {
+                    if resolved.get(target) is sealed? do {
+                        method.body.* = .invoke { member: member, target: sealed, signature: signature }
+                    }
+                },
+                .destructor => {
+                    for j in 0usize..method.steps.len() {
+                        let id? = method.steps[j].target.* else { continue; }
+                        if resolved.get(id) is sealed? do {
+                            method.steps[j].target.* = sealed;
+                        }
+                    }
+                },
             }
         }
         for i in 0usize..options.entries.len() {
@@ -1210,9 +1222,7 @@ fn instances(
         }
     }
     if methods is entries? do {
-        for i in 0usize..dispatch.entries.len() {
-            entries.push(dispatch.entries.get(i).unwrap());
-        }
+        entries.append(dispatch.entries.ref);
     }
 
     if cases is table? do {
