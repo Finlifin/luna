@@ -89,10 +89,30 @@ impl Member {
     {
         equals(self.name, text)
     }
-    pub fn name(self) -> &self Slice<u8> = self.name;
-    pub fn bytes(self) -> &self Slice<u8> = self.data;
-    pub fn offset(self) -> usize = self.offset;
-    pub fn next_offset(self) -> usize = self.next;
+    pub fn name(self) -> &self Slice<u8>
+    where
+        outcomes read(self'cell),
+    {
+        self.name
+    }
+    pub fn bytes(self) -> &self Slice<u8>
+    where
+        outcomes read(self'cell),
+    {
+        self.data
+    }
+    pub fn offset(self) -> usize
+    where
+        outcomes read(self'cell),
+    {
+        self.offset
+    }
+    pub fn next_offset(self) -> usize
+    where
+        outcomes read(self'cell),
+    {
+        self.next
+    }
 }
 
 fn header(input: Slice<u8>, pos: usize) -> &input !ArchiveErr Member
@@ -140,7 +160,12 @@ impl Archive {
         Archive { input: input, first: first, index: index, names: names }
     }
 
-    pub fn first_offset(self) -> usize = self.first;
+    pub fn first_offset(self) -> usize
+    where
+        outcomes read(self'cell),
+    {
+        self.first
+    }
 
     pub fn member_at(self, offset: usize) -> &self !ArchiveErr ?Member
     where
