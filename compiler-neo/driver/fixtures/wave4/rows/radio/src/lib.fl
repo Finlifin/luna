@@ -1,0 +1,14 @@
+pub enum DeviceErr { Idle, }
+
+pub struct Identity where quote key: lift Type.vars.Any {}
+
+pub static base: u32 = 1u32;
+pub static other: u32 = 2u32;
+
+pure comptime fn select_labels(first: bool) -> meta.List<Type> {
+    if first { [] } else { [DeviceErr] }
+}
+
+pub pure comptime fn rules(quote key: lift Type.vars.Any) -> meta.List<Type> {
+    select_labels(Identity<key> == Identity<base.ref>)
+}

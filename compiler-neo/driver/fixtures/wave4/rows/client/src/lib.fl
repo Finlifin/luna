@@ -1,0 +1,21 @@
+use radio.{DeviceErr, Identity, base, other, rules}
+fn next() -> !rules(key) i32
+where quote key: lift *u32
+{
+    inline if Identity<key> == Identity<base.ref> {
+        21i32
+    } else {
+        error DeviceErr.Idle
+    }
+}
+
+fn failed() -> bool
+where quote key: lift *u32
+{
+    next<key>() matches error _
+}
+pub fn main() -> i32 {
+    return 1i32 while failed<base.ref>();
+    return 2i32 while not failed<other.ref>();
+    42i32
+}
