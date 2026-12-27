@@ -7,6 +7,8 @@
 The first mode opens every compiler-neo/luna source together and renames and
 restores a symbol across the buffers. Each --phase STAGE:MS instead cancels
 an active request MS milliseconds after the compiler enters that stage.
+Use --cycles 50 for 100 edits with distinct intermediate names, each followed
+by queries on both callers and a check of all published versions.
 Use --stream 32 to interrupt an idle check with 32 rounds of overlapping
 provider and caller edits, then verify navigation and the final publications.
 Add --after retry to format during the active diagnostic retry,
@@ -17,10 +19,12 @@ temporary packages. This mode does not need a Luna checkout or a sysroot.
 import argparse
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import re
 import signal
+import statistics
 import subprocess
 import tempfile
 import threading
@@ -217,7 +221,7 @@ def interrupt(binary, root, stage, delay, after):
     assert all(f.read_text() == texts[f] for f in files)
 
 
-def verify_queries(caller, target, content, name, answers, alias):
+def verify_queries(caller, target, content, name, answers, previous):
     definition = answers[caller.name + ":definition"]
     assert len(definition) == 1 and definition[0]["uri"] == target.as_uri(), definition
     span = definition[0]["range"]
@@ -227,8 +231,8 @@ def verify_queries(caller, target, content, name, answers, alias):
     assert row[2*a["character"]:2*b["character"]].decode("utf-16-le") == name, span
     labels = {i["label"] for i in answers[caller.name + ":completion"]["items"]}
     assert name in labels, (name, caller.name)
-    if name != alias:
-        assert alias not in labels, ("stale completion", alias, caller.name)
+    stale = labels & (previous - {name})
+    assert not stale, ("stale completion", stale, caller.name)
     hover = answers[caller.name + ":hover"]
     assert re.search(r"\b" + re.escape(name) + r"\b", str(hover)), hover
 
@@ -253,7 +257,7 @@ def stream_edits(send, reached, progress, files, original, renamed, callers, cou
          stream_ms=elapsed(started), started_checks=progress.count("project"))
 
 
-def buffers(binary, root, stream=0):
+def buffers(binary, root, stream=0, cycles=1):
     folder = root / "compiler-neo/luna/src"
     callers = (folder / "main.fl", folder / "tests.fl")
     target = folder / "arguments.fl"
@@ -266,13 +270,25 @@ def buffers(binary, root, stream=0):
     assert {f for f in files if original[f] != renamed[f]} == {*callers, target}
     # Change the text in every open buffer, including unrelated peers.
     renamed = {f: text + "\n" for f, text in renamed.items()}
+
+    def revisions():
+        if not stream:
+            yield "parse", original
+        for i in range(cycles):
+            if cycles == 1:
+                yield alias, renamed
+            else:
+                name = f"{alias}_{i}"
+                yield name, {f: text.replace(alias, name) for f, text in renamed.items()}
+            yield "parse", original
+
     stage = "spec_views" if stream else None
+    previous, latencies, resident = set(), [], []
     with server(binary, root, stage) as (proc, send, receive, reached, progress):
         if stream:
             signal.alarm(150)
             stream_edits(send, reached, progress, files, original, renamed, callers, stream)
-        rounds = (renamed, original) if stream else (original, renamed, original)
-        for version, content in enumerate(rounds, start=stream + 1):
+        for version, (name, content) in enumerate(revisions(), start=stream + 1):
             signal.alarm(150)
             batch = b"".join(opened(f, content[f]) if version == 1 else changed(f, version, content[f])
                              for f in files)
@@ -298,13 +314,26 @@ def buffers(binary, root, stream=0):
                     answers[key] = reply["result"]
                     times[key] = elapsed(start)
             assert publications == {f.as_uri(): (version, []) for f in files}, publications
-            name = alias if content is renamed else "parse"
             for caller in callers:
-                verify_queries(caller, target, content[target], name, answers, alias)
+                verify_queries(caller, target, content[target], name, answers, previous)
+            previous.add(name)
             rss, hwm, _ = sample(proc.pid)
+            if version > 1:
+                latencies.append(times["main.fl:definition"])
+                resident.append(rss)
             emit(version=version, open_files=len(files), publications=len(publications), name=name,
                  elapsed_ms=times, rss_mib=round(rss, 1), peak_mib=round(hwm, 1))
             assert all(f.read_text() == original[f] for f in files)
+
+        if cycles > 1:
+            width = min(10, cycles)
+            emit(cycles=cycles, edits=len(latencies), window=width,
+                 definition_p50_ms=round(statistics.median(latencies), 2),
+                 definition_max_ms=max(latencies), slowest_version=latencies.index(max(latencies)) + 2,
+                 definition_p95_ms=round(sorted(latencies)[math.ceil(.95 * len(latencies)) - 1], 2),
+                 first_rss_mib=round(statistics.median(resident[:width]), 1),
+                 last_rss_mib=round(statistics.median(resident[-width:]), 1),
+                 peak_mib=round(hwm, 1))
 
 
 def cross_package(binary, root):
@@ -495,6 +524,8 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path, nargs="?", default=Path.home() / "luna")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase", action="append", metavar="STAGE:MS")
+    mode.add_argument("--cycles", type=int, default=1, metavar="COUNT",
+                      help="rename and restore across all buffers COUNT times")
     mode.add_argument("--stream", type=int, metavar="ROUNDS",
                       help="edit all open buffers while an idle check is active")
     mode.add_argument("--cross-package", action="store_true",
@@ -504,6 +535,8 @@ if __name__ == "__main__":
     parser.add_argument("--after", choices=("format", "retry", "edit"), default="format",
                         help="format immediately, during the retry, or after an edit")
     args = parser.parse_args()
+    if not 1 <= args.cycles <= 250:
+        parser.error("--cycles expects 1 to 250 rename/restore pairs")
     if args.stream is not None and not 2 <= args.stream <= 500:
         parser.error("--stream expects 2 to 500 rounds")
     signal.signal(signal.SIGALRM, deadline)
@@ -517,4 +550,4 @@ if __name__ == "__main__":
             name, _, delay = phase.partition(":")
             interrupt(args.binary.resolve(), args.root.resolve(), name, int(delay or 0), args.after)
     else:
-        buffers(args.binary.resolve(), args.root.resolve(), args.stream or 0)
+        buffers(args.binary.resolve(), args.root.resolve(), args.stream or 0, args.cycles)
