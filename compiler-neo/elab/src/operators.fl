@@ -431,24 +431,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let metadata = fc.metadata(d)! {
             _ => return null,
         }
-        if metadata.encoding is repr? do {
-            return repr.base;
-        }
-        return null while metadata.kind != .enumeration or metadata.fields.is_empty();
-        for j in 0usize..metadata.fields.len_usize() {
-            let payload = fc.field_type(d, j)?;
-            return null while payload != TermId.ty_unit;
-        }
-        let scope = self.input.*.for_decl(d)?;
-        var binder = sigs.Binder.open(fc, scope, d)! {
-            _ => return null,
-        }
-        let attrs = infra_attrs.read(binder.ref)! {
-            _ => return null,
-        }
-        let base = attrs.enum_base?;
-        return null while base == TermId.ty_symbol or int_info(fc, base).is_none();
-        base
+        -- A cast uses exactly the representation that was validated
+        -- and frozen by the declaration provider, including mounted enums.
+        metadata.encoding?.base
     }
 
     fn representation(*self, t: TypeRef) -> !ElabErr ?TypeRef {

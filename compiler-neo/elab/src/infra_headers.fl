@@ -457,15 +457,7 @@ fn source_fields(
 ) -> !ElabErr Tuple<Vec<TermId>, NominalKind, ?luna_pool.EnumRepr> {
     var binder = Binder.open(fc, file, decl)!;
     let attrs = infra_attrs.read(binder.ref)!;
-    var encoding: ?luna_pool.EnumRepr = null;
-    if attrs.discrete {
-        if attrs.enum_base is base? do {
-            if base != TermId.ty_symbol {
-                var table = discrete.analyze(binder.ref, base, attrs.enum_width, .is_dst = attrs.enum_dst)!;
-                encoding = table.freeze(fc.pool, base).ok_or(ElabErr.InvalidType)!;
-            }
-        }
-    }
+    let encoding = discrete.representation(binder.ref, attrs.ref)!;
 
     var terms = Vec<TermId>.new();
     let h = file.hir;
@@ -569,29 +561,8 @@ fn header(
                 ),
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
-            var encoding: ?luna_pool.EnumRepr = null;
-            if attrs.discrete and attrs.enum_base != TermId.ty_symbol {
-                var table =
-                    discrete
-                        .analyze(binder.ref, attrs.enum_base, attrs.enum_width, .is_dst = attrs.enum_dst)!;
-                encoding = table.freeze(fc.pool, attrs.enum_base.unwrap()).ok_or(ElabErr.InvalidType)!;
-            } else if owner.item_tag == .enum_def {
-                if attrs.enum_base is base? do {
-                    if base != TermId.ty_symbol {
-                        var vlist = Vec<HirNodeId>.new();
-                        leaves(input, owner.node, vlist.ref, 0u32)!;
-                        for vi in 0usize..vlist.len() {
-                            let vp = variant_payload(input, vlist.get(vi).unwrap())!;
-                            if not vp.children.is_empty() {
-                                if bad_enum_base is flag? do {
-                                    flag.* = true;
-                                }
-                                return error ElabErr.InvalidDeclaration;
-                            }
-                        }
-                    }
-                }
-            }
+            let encoding =
+                discrete.representation(binder.ref, attrs.ref, .bad_enum_base = bad_enum_base)!;
             let nominal = fields(binder.ref, attrs.layout, encoding)!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
                 and not fc.decls.mark_intrinsic_enum(decl);
