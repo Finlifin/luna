@@ -1034,11 +1034,23 @@ where
     fn try_connect_edge(*self, from_idx: usize, to_idx: usize, args: Slice<VReg>) -> !AllocErr void {
         let from_id = self.builders[from_idx].id.*;
         let to_id = self.builders[to_idx].id.*;
-        self.builders[from_idx].succs.try_push(to_id)!;
-        for i in 0usize..args.len() {
-            self.builders[from_idx].edge_args.try_push(args[i].*)!;
+        -- Consume the borrowed operands before growing any adjacency list.
+        -- Publish an edge only if both endpoint lists accept it.
+        let old_len = self.builders[from_idx].edge_args.len();
+        self.builders[from_idx].edge_args.try_extend_from_slice(args)!;
+        self.builders[from_idx].succs.try_push(to_id)! {
+            err => {
+                self.builders[from_idx].edge_args.truncate(old_len);
+                return error err;
+            },
         }
-        self.builders[to_idx].preds.try_push(from_id)!;
+        self.builders[to_idx].preds.try_push(from_id)! {
+            err => {
+                let _ = self.builders[from_idx].succs.pop();
+                self.builders[from_idx].edge_args.truncate(old_len);
+                return error err;
+            },
+        }
     }
 
     fn try_get_or_materialize_vreg(

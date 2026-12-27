@@ -2682,33 +2682,36 @@ where
         .b => {
             let tgt_b = ops[0usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
+            let dst_label = block_labels[tgt_b.index()].*;
             try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
             if cur_sec != dst_sec or next_bid != tgt_b {
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
             }
         },
         .b_cond => {
             let cc = CondCode.from_u8(ops[0usize].*.payload.as(u8)).unwrap_or(CondCode.eq);
             let tgt_b = ops[1usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
+            let dst_label = block_labels[tgt_b.index()].*;
             let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
                 map_enc(code.try_b_cond_label(cc.invert(), skip_lbl))!;
                 try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
                 map_enc(code.try_b_cond_imm(cc.invert(), 8i32))!;
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
             } else {
-                map_enc(code.try_b_cond_label(cc, block_labels[tgt_b.index()].*))!;
+                map_enc(code.try_b_cond_label(cc, dst_label))!;
             }
         },
         .cbz or .cbnz => {
             let r = resolve_op_gpr(func, ops[0usize].*)!;
             let tgt_b = ops[1usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
+            let dst_label = block_labels[tgt_b.index()].*;
             let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
@@ -2718,7 +2721,7 @@ where
                     map_enc(code.try_cbz_label(RegWidth.w64, r.as_zr(), skip_lbl))!;
                 }
                 try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
                 if op == .cbz {
@@ -2726,11 +2729,11 @@ where
                 } else {
                     map_enc(code.try_cbz_imm(RegWidth.w64, r.as_zr(), 8i32))!;
                 }
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
             } else if op == .cbz {
-                map_enc(code.try_cbz_label(RegWidth.w64, r.as_zr(), block_labels[tgt_b.index()].*))!;
+                map_enc(code.try_cbz_label(RegWidth.w64, r.as_zr(), dst_label))!;
             } else {
-                map_enc(code.try_cbnz_label(RegWidth.w64, r.as_zr(), block_labels[tgt_b.index()].*))!;
+                map_enc(code.try_cbnz_label(RegWidth.w64, r.as_zr(), dst_label))!;
             }
         },
         .tbz or .tbnz => {
@@ -2738,6 +2741,7 @@ where
             let bit = (ops[1usize].*.payload % 64u32).as(u8);
             let tgt_b = ops[2usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
+            let dst_label = block_labels[tgt_b.index()].*;
             let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
@@ -2747,7 +2751,7 @@ where
                     map_enc(code.try_tbz_label(r.as_zr(), bit, skip_lbl))!;
                 }
                 try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
                 if op == .tbz {
@@ -2755,11 +2759,11 @@ where
                 } else {
                     map_enc(code.try_tbz_imm(r.as_zr(), bit, 8i32))!;
                 }
-                try_emit_b_target(cur_sec, dst_sec, block_labels[tgt_b.index()].*, cross_fixups, code)!;
+                try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
             } else if op == .tbz {
-                map_enc(code.try_tbz_label(r.as_zr(), bit, block_labels[tgt_b.index()].*))!;
+                map_enc(code.try_tbz_label(r.as_zr(), bit, dst_label))!;
             } else {
-                map_enc(code.try_tbnz_label(r.as_zr(), bit, block_labels[tgt_b.index()].*))!;
+                map_enc(code.try_tbnz_label(r.as_zr(), bit, dst_label))!;
             }
         },
         .ret => {
