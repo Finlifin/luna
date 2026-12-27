@@ -408,6 +408,87 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     }
 }
 
+test handler_payload_remains_borrowed_until_its_arm_is_selected {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let ptr = typed(unit.ref.pool.alloc_term(RawTermTag.pointer, token.core.raw_u32()));
+    let empty = typed(TermId.ty_void);
+    var pt = PerThread<unit.ref>.new(0u16);
+    var ov = ImplOverlay.new();
+    -- A borrowed observation may be followed by a move inside the body.
+    -- A guard, computed subject or nested match may not take the payload.
+    for mode in 0u32..4u32 {
+        var b = BodyIrBuilder.new(id(1u32));
+        let a = b.push_local(local(token)).unwrap();
+        let z = b.push_local(local(token)).unwrap();
+        let computation = b.push_expr(.unit, 0u64, empty);
+        let read = b.local_read(a).unwrap();
+        let observed = if mode == 0u32 {
+            b.push_expr(.address_of, read.raw_u32().as(u64), ptr)
+        } else {
+            read
+        }
+        let flag = typed(TermId.ty_bool);
+        let condition = b.push_expr(.lit_bool, 0u64, flag);
+        let wild = b.push_pattern(.wild, 0u64);
+        let test_value = if mode == 3u32 {
+            let inner = b.push_local(local(token)).unwrap();
+            let consuming = b.bind_pattern(inner, wild).unwrap();
+            let arms = [luna_body_ir.MatchArm { pattern: consuming, body: condition }];
+            let plan = b.compile_match(token, arms.as_slice()).unwrap();
+            b.match_expr(read, plan, flag).unwrap()
+        } else {
+            b.block([observed].as_slice(), condition, flag).unwrap()
+        }
+        let site = if mode == 3u32 { test_value } else { read }
+        let bind = b.bind_pattern(a, wild).unwrap();
+        let later = b.bind_pattern(z, wild).unwrap();
+        let pattern = if mode == 2u32 {
+            let literal = b.push_pattern(.lit_inline, pack2(0u32, 1u32));
+            b.then_pattern(bind, test_value, literal).unwrap()
+        } else {
+            bind
+        }
+        let guard = if mode == 2u32 { BodyOperand.absent } else { BodyOperand.expr(test_value) }
+        let yes = if mode == 0u32 {
+            let take = b.local_read(a).unwrap();
+            b.block([take].as_slice(), null, empty).unwrap()
+        } else {
+            b.push_expr(.unit, 0u64, empty)
+        }
+        let take = b.local_read(z).unwrap();
+        let no = b.block([take].as_slice(), null, empty).unwrap();
+        let packet =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(id(2u32)),
+                .word(0u32),
+                .word(0u32),
+                .absent,
+                .ty(empty),
+                .word(2u32),
+                .pat(pattern),
+                guard,
+                .expr(yes),
+                .pat(later),
+                .absent,
+                .expr(no),
+            ];
+        let root = b.packet_expr(.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(issue) =>
+                mode != 0u32 and issue.id == site
+                    and issue.kind == .move_while_borrowed and issue.local == a,
+            error _ => false,
+            _ => mode == 0u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
 test cfg_handler_miss_revokes_the_first_binding_and_installs_the_second {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<unit.ref>.new(0u16);

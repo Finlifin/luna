@@ -96,6 +96,19 @@ impl Slot {
         event.action
     }
 
+    -- Matching an operation only lends its payload to the candidate.
+    -- Until the selected body starts, a rejection can still deliver the
+    -- same value to another arm or an enclosing handler.
+    fn require_handler_ownership(self, graph: *Cfg, at: ExprId) -> !VerifyErr void {
+        return while self.life.handler.is_none() or self.copy or self.observational;
+        let scope = self.life.scope;
+        let owner = graph.parent(scope).ok_or(VerifyErr.CfgMalformed)!;
+        return while flow_slots.is_in_subtree(graph, at, scope, owner);
+        error VerifyErr.UseAfterMove(
+            OwnershipIssue { id: at, local: self.local, kind: .move_while_borrowed },
+        )
+    }
+
     fn incoming(self, id: ExprId, outgoing: State, edge: cfg.EdgeKind) -> State {
         edge match {
             .arm(index) or .guard_miss(index) if self.life.arm == index => .live,
@@ -474,6 +487,11 @@ impl Machine {
                 let (incoming, edge_consumed) =
                     slot.edge_incoming(graph, program, id, edge.to, outgoing, edge.kind);
                 let edge_moving = edge_consumed.is_some();
+                -- A nested match borrows the scrutinee at the read and
+                -- commits its move on the branch edge instead.
+                if edge_consumed is ec? do {
+                    slot.require_handler_ownership(graph, ec.at)!;
+                }
                 let eff_moved: ?ExprId = if edge_consumed is ec? do { ec.at } else { moved }
                 let eff_missing: ?ExprId = if edge_consumed is ec? do {
                     if ec.partial and slot.path.len() == 1u32 { ec.at } else { null }
@@ -568,6 +586,9 @@ impl Machine {
                     );
             }
 
+            if action matches .move or .install {
+                slot.require_handler_ownership(graph, id)!;
+            }
             let left = self.plan.check(graph, slot, id, event, before)!;
 
             -- An error return or abandoned continuation can leave
