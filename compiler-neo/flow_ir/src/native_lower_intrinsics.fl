@@ -1019,8 +1019,9 @@ impl:intrinsics FlowLowerer {
                 fb == 32u32 => "flurry_f32_cos",
                 else => "flurry_f64_cos",
             }
+            let x = args[0usize].*;
             let sym = self.runtime_symbol(name)!;
-            return self.emit_apply_direct(rid, sym, ty, [args[0usize].*].as_slice(), span, inst);
+            return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst);
         }
         if fb == 32u32 or fb == 64u32 {
             if op == .float_pow and args.len() == 2usize {
@@ -1072,8 +1073,13 @@ impl:intrinsics FlowLowerer {
                     fb == 32u32 => "flurry_f32_exp",
                     else => "flurry_f64_exp",
                 }
+                let x = args[0usize].*;
+                let y = args.get(1usize);
                 let sym = self.runtime_symbol(name)!;
-                return self.emit_apply_direct(rid, sym, ty, args, span, inst);
+                if y is rhs? do {
+                    return self.emit_apply_direct(rid, sym, ty, [x, rhs].as_slice(), span, inst);
+                }
+                return self.emit_apply_direct(rid, sym, ty, [x].as_slice(), span, inst);
             }
         }
         if op == .scalar_powi and args.len() >= 2usize {
