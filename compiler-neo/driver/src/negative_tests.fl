@@ -131,6 +131,23 @@ test stored_record_effects_select_the_original_operand_and_preserve_its_address 
     );
 }
 
+test a_captured_descriptor_distinguishes_storage_from_its_generic_argument {
+    let prefix = "use std.prelude.*; struct Counter where T { address: usize, len: usize } ";
+    let body =
+        "struct Log { entries: Vec<Entry> } "
+        "fn snapshot(counter: *Counter<u64>, log: *Log) "
+        "where requires separated(counter, log.entries.buffer()) {} "
+        "fn apply(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f) { f(log); } "
+        "fn run(log: *Log, counter: *Counter<u64>) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    let independent = "struct Entry { addr: usize, version: u64 } ";
+    let embedded = "struct Entry { value: Counter<u64>, version: u64 } ";
+    let invalid = std.fmt.format("{}{}{}", prefix, embedded, body);
+    let valid = std.fmt.format("{}{}{}", prefix, independent, body);
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test a_closure_capture_cannot_overlap_an_element_or_its_field {
     let valid =
         "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "

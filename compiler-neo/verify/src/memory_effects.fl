@@ -2258,6 +2258,12 @@ impl Analysis {
                     continue;
                 }
                 if f.action == .separated {
+                    let formal = if p.indirect == 0u32 { f.place } else { f.target }
+                    let direct_capture =
+                        formal.root == .param
+                            and formal.depth == 0u32
+                            and formal.projection.is_none()
+                            and not formal.carried;
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
@@ -2274,6 +2280,7 @@ impl Analysis {
                                         t,
                                         .drop_trait = self.output.resources.drop_trait.*,
                                         .scope = self.output.resources.scope.*,
+                                        .direct_capture = direct_capture,
                                     )
                                 or alias_domain
                                     .distinct_stack_owning_buffers(
@@ -2285,7 +2292,6 @@ impl Analysis {
                                         .scope = self.output.resources.scope.*,
                                     ));
                     continue while isolated_sep;
-                    let formal = if p.indirect == 0u32 { f.place } else { f.target }
                     if formal.carried and formal.root == .param and formal.depth == 0u32 {
                         let actual = site.argument(self.body.*, formal.ordinal.as(usize))!;
                         let (direct, other) = if p.indirect == 0u32 { (p, t) } else { (t, p) }

@@ -3211,6 +3211,7 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     .drop_trait: ?DeclId = null,
     .scope: ?graphs.ClosureScope = null,
     .whole_stack: bool = false,
+    .direct_capture: bool = false,
 ) -> bool {
     -- The register for an array literal owns its inline storage. The
     -- links for its elements are checked separately. In particular,
@@ -3368,10 +3369,20 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         } else {
             subobject_pair_may_alias(fc, e_p, rt_owner.core, .a_env = p_elem_env)
         }
-        return false while (q_read_only_view and buffer_elem_may_back_str(fc, e_p, p_elem_env))
-            or overlaps
-            or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice(), .outer_env = p_elem_env)
-            or container_owns_buffer_of_elem(
+        if
+            (q_read_only_view and buffer_elem_may_back_str(fc, e_p, p_elem_env))
+                or overlaps
+                or any_target_aliased_by(fc, e_p, leaf_ptrs.as_slice(), .outer_env = p_elem_env)
+        {
+            return false;
+        }
+        -- The default pointer view names one descriptor. A generic
+        -- argument stored indirectly behind that descriptor may share
+        -- a type with a log field without overlapping its storage.
+        -- Keep the full ownership walk for carried or projected views.
+        continue while captured and direct_capture;
+        return false while
+            container_owns_buffer_of_elem(
                 fc,
                 rt_owner.core,
                 e_p,
@@ -3399,6 +3410,7 @@ fn typed_buffer_disjoint_from_direct_local(
     b: Place,
     .drop_trait: ?DeclId = null,
     .scope: ?graphs.ClosureScope = null,
+    .direct_capture: bool = false,
 ) -> bool {
     return false while a.overlaps(b);
     typed_buffer_disjoint_from_direct_local_ordered(
@@ -3408,6 +3420,7 @@ fn typed_buffer_disjoint_from_direct_local(
         b,
         .drop_trait = drop_trait,
         .scope = scope,
+        .direct_capture = direct_capture,
     )
         or typed_buffer_disjoint_from_direct_local_ordered(
             fc,
@@ -3416,6 +3429,7 @@ fn typed_buffer_disjoint_from_direct_local(
             a,
             .drop_trait = drop_trait,
             .scope = scope,
+            .direct_capture = direct_capture,
         )
 }
 
