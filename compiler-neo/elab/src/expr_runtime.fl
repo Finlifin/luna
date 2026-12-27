@@ -287,15 +287,17 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if not defaulted {
             let n = self.node(source);
             let form = self.kind(source);
-            let owner = if form == .refer or form == .projection {
-                self.node(self.child(n, 0usize)!)
+            let owner_id = if form == .refer or form == .projection {
+                self.child(n, 0usize)!
             } else {
-                n
+                source
             }
+            let owner = self.node(owner_id);
 
-            -- For Owner.item.ref, item names a member of Owner. A local
-            -- named item is unrelated to the receiver of this address.
-            let selected = form == .refer and self.kind(self.child(n, 0usize)!) == .projection;
+            -- Static lookup can already have resolved Owner.item to its
+            -- declaration. Neither that name nor an unresolved projection's
+            -- member name denotes a local, even under an address operation.
+            let selected = self.kind(owner_id) matches .resolved_def or .projection;
             let local_name: ?SymId = if selected { null } else { owner.name }
             if local_name is key? do {
                 if self.local(key) is local? do {
@@ -1040,6 +1042,16 @@ test projected_addresses_do_not_capture_a_local_with_the_member_name {
         "typealias Alias=Origin; "
         "fn select() where quote .key:lift *Origin=Alias.slot.ref {} "
         "fn run(slot:u16) { select(); select<.key=Origin.slot.ref>(); }";
+    var code = 0u16;
+    let body = expr_tests.program(src, code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test projected_values_do_not_capture_a_parameter_with_the_same_carrier {
+    let src =
+        "struct Origin { const storage:Origin=Origin {} pub const handle:*Origin=storage.ref; } "
+        "fn select() where quote .key:lift *Origin=Origin.handle {} "
+        "fn run(handle:*Origin) { select<.key=Origin.handle>(); }";
     var code = 0u16;
     let body = expr_tests.program(src, code.ref).unwrap();
     std.panic.assert(body.deliveries_slice().is_empty());
