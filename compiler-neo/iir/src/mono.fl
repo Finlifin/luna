@@ -135,6 +135,34 @@ impl Shape {
         pool.intern_env(result.as_slice())
     }
 
+    -- Shape positions describe runtime deliveries. Global origins have no
+    -- delivery, so fold them into the term before interning an instance.
+    -- Preserve the caller's first-occurrence order for every physical slot,
+    -- even if the type visits its holes in a different order.
+    fn normalize_type(*self, t: TypeRef, .existing: bool = false) -> !MonoErr TypeRef where quote fc: *Fcu {
+        return t while t.env.is_empty();
+        let pool = fc.pool;
+        return error MonoErr.DanglingEnvironment while not pool.has_env(t.env);
+        let n = pool.env_len(t.env);
+        var folded = t;
+        for i in 0usize..n {
+            continue while not pool.env_atom(t.env, i).unwrap().is_global();
+            var inputs = Vec<RuntimeAtom>.new();
+            for j in 0usize..n {
+                let atom = pool.env_atom(t.env, j).unwrap();
+                if not atom.is_global() and not inputs.as_slice().contains(atom.ref) {
+                    inputs.push(atom);
+                }
+            }
+            folded = pool.try_rebase_runtime(t, inputs.as_slice())! {
+                _ => return error MonoErr.InvalidArgument,
+            }
+            break;
+        }
+        let env = self.normalize<fc>(folded.env, .existing = existing)!;
+        TypeRef.with_env(folded.core, env)
+    }
+
     fn add_carrier(*self, input: TypeRef) -> !MonoErr void where quote fc: *Fcu {
         var t = input;
         if fc.pool.tag_of(t.core) == RawTermTag.lift_op {
@@ -629,8 +657,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                     let _ = self.depth_ok.insert(t.core, 1u8);
                 }
             }
-            let e = if t.env.is_empty() { t.env } else { shape.normalize<fc>(t.env)! }
-            args.push(TypeRef.with_env(t.core, e));
+            args.push(shape.normalize_type<fc>(t)!);
         }
 
         var normalized: ?MethodReceiver = null;
@@ -648,12 +675,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                     let _ = self.depth_ok.insert(r.subject.core, 1u8);
                 }
             }
-            let e = if r.subject.env.is_empty() {
-                r.subject.env
-            } else {
-                shape.normalize<fc>(r.subject.env)!
-            }
-            let subject = TypeRef.with_env(r.subject.core, e);
+            let subject = shape.normalize_type<fc>(r.subject)!;
             normalized = MethodReceiver { iface: r.iface, subject: subject }
             binding = (r.iface, subject);
         }
@@ -707,7 +729,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 if explicit.get(i) is ct? do {
                     var carrier = ct;
                     return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
-                    carrier.env = shape.normalize<fc>(carrier.env, .existing = true)!;
+                    carrier = shape.normalize_type<fc>(carrier, .existing = true)!;
                     shape.add_carrier<fc>(carrier)!;
                     continue;
                 }
@@ -715,7 +737,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             let from = caller.ok_or(MonoErr.DanglingEnvironment)!;
             var carrier = self.carrier(from, parent, atom)!;
             return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
-            carrier.env = shape.normalize<fc>(carrier.env, .existing = true)!;
+            carrier = shape.normalize_type<fc>(carrier, .existing = true)!;
             shape.add_carrier<fc>(carrier)!;
         }
         let key = MonoKey {
@@ -951,4 +973,109 @@ test borrowed_match_disables_pointer_erasure {
     let x = q.enqueue(body.ref, a.as_slice(), RuntimeEnvId.empty).unwrap();
     let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.empty).unwrap();
     std.panic.assert(x.physical != y.physical);
+}
+
+test mono_keys_fold_static_identity_without_erasing_the_origin {
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = f.ref.pool;
+    var q = MonoQueue<f.ref>.new();
+    let container = f.ref.decls.add();
+    let iface = f.ref.decls.add();
+    var body = BodyIr.new(f.ref.decls.add());
+    body.root =
+        body
+            .push_expr(
+                RawOp.unit,
+                0u64,
+                TypeRef.pure_core(TermId.ty_unit),
+                luna_base.ItemRelSpan.SYNTHETIC,
+            );
+    let a = luna_base.GlobalRuntimeId.new(5u32).unwrap();
+    let b = luna_base.GlobalRuntimeId.new(9u32).unwrap();
+    let hole = pool.runtime_hole(0u16);
+    let open = pool.application(.nominal, container, [hole].as_slice());
+    var prior: ?MonoKey = null;
+    for atom in [RuntimeAtom.global_addr(a), RuntimeAtom.global_addr(b), RuntimeAtom.global_val(b)] {
+        let global = pool.alloc_term(atom.global_tag().unwrap(), atom.payload_a);
+        let direct = TypeRef.pure_core(pool.application(.nominal, container, [global].as_slice()));
+        let env = pool.intern_env([atom].as_slice());
+        let indirect = TypeRef.with_env(open, env);
+        let x = q.enqueue(body.ref, [indirect].as_slice(), RuntimeEnvId.empty).unwrap();
+        let y = q.enqueue(body.ref, [direct].as_slice(), RuntimeEnvId.empty).unwrap();
+        std.panic.assert_eq(x, y);
+        std.panic.assert_eq(q.arguments(x.key).unwrap()[0usize].*, direct);
+        std.panic.assert(x.carried.is_empty() and x.type_carriers == 0u32);
+        std.panic.assert(prior != x.key);
+        prior = x.key;
+        let rx =
+            q
+                .enqueue(
+                    body.ref,
+                    Slice<TypeRef>.empty(),
+                    RuntimeEnvId.empty,
+                    .receiver = MethodReceiver { iface: iface, subject: indirect },
+                )
+                .unwrap();
+        let ry =
+            q
+                .enqueue(
+                    body.ref,
+                    Slice<TypeRef>.empty(),
+                    RuntimeEnvId.empty,
+                    .receiver = MethodReceiver { iface: iface, subject: direct },
+                )
+                .unwrap();
+        std.panic.assert_eq(rx, ry);
+    }
+    std.panic.assert_eq(q.len(), 6usize);
+}
+
+test mono_folds_globals_without_reordering_dynamic_carriers {
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = f.ref.pool;
+    var q = MonoQueue<f.ref>.new();
+    let container = f.ref.decls.add();
+    var body = BodyIr.new(f.ref.decls.add());
+    body.root =
+        body
+            .push_expr(
+                RawOp.unit,
+                0u64,
+                TypeRef.pure_core(TermId.ty_unit),
+                luna_base.ItemRelSpan.SYNTHETIC,
+            );
+    let a = luna_base.GlobalRuntimeId.new(11u32).unwrap();
+    let first = RuntimeAtom.local_slot(8u32);
+    let second = RuntimeAtom.local_slot(10u32);
+    let env = pool.intern_env([first, RuntimeAtom.global_addr(a), second].as_slice());
+    let dynamic_env = pool.intern_env([first, second].as_slice());
+    let h0 = pool.runtime_hole(0u16);
+    let h1 = pool.runtime_hole(1u16);
+    let h2 = pool.runtime_hole(2u16);
+    let g = pool.alloc_term(.runtime_global_addr, a.raw_u32());
+    let before = pool.application(.nominal, container, [h2, h1, h0].as_slice());
+    let after = pool.application(.nominal, container, [h1, g, h0].as_slice());
+    let carriers = [TypeRef.pure_core(TermId.ty_ptr_u8), TypeRef.pure_core(TermId.ty_u32)];
+    let x =
+        q
+            .enqueue(
+                body.ref,
+                [TypeRef.with_env(before, env)].as_slice(),
+                RuntimeEnvId.empty,
+                .carriers = carriers.as_slice(),
+            )
+            .unwrap();
+    let y =
+        q
+            .enqueue(
+                body.ref,
+                [TypeRef.with_env(after, dynamic_env)].as_slice(),
+                RuntimeEnvId.empty,
+                .carriers = carriers.as_slice(),
+            )
+            .unwrap();
+    std.panic.assert_eq(x, y);
+    std.panic.assert_eq(x.type_carriers, 2u32);
+    std.panic.assert_eq(q.carriers(x).unwrap()[1usize].*, carriers[1usize].*);
+    std.panic.assert_eq(q.arguments(x.key).unwrap()[0usize].core.*, after);
 }
