@@ -1681,3 +1681,27 @@ test flimg_bytes_match_one_and_sixteen_workers_with_reverse_submission {
     std.fs.remove_file(one.as_str()).unwrap();
     std.fs.remove_file(many.as_str()).unwrap();
 }
+
+test retry_failure_advances_only_terminal_failures {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let unit = key(20u32);
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.unstarted);
+    let active = InFlightGuard<fc.ref>.begin(unit, 0u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(fc.retry_failure(unit) matches error QueryErr.Busy);
+    std.panic.assert(active.publish_failed());
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.failed);
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.unstarted);
+    let retry = InFlightGuard<fc.ref>.begin(unit, 1u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(retry.publish_done(42u32, .digest = value(42u32).digest));
+    let cell = fc.ref.units.lookup(unit).unwrap();
+    let published = cell.load();
+    fc.retry_failure(unit).unwrap();
+    std.panic.assert_eq(fc.ref.units.lookup(unit).unwrap().load(), published);
+    std.panic.assert_eq(fc.ref.units.status(unit), UnitState.done);
+}

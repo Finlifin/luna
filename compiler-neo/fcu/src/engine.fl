@@ -48,6 +48,19 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
         false
     }
 
+    -- At the revision barrier a failed body has no successful product
+    -- to revalidate. Leave dirty inputs and dependency observations for
+    -- the regular revision pass and retry only this failed generation.
+    pub fn retry_failure(*self, unit: AnalUnit) -> !QueryErr void {
+        let slot? = self.units.lookup(unit) else { return; }
+        let observed = slot.load();
+        let status = decode(observed);
+        return while status == .done or status == .unstarted;
+        return error QueryErr.Busy while status == .in_progress;
+        return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
+        return error QueryErr.Busy while not self.units.reset_if(slot, observed);
+    }
+
     pub fn emit_diagnostic(*self, code: DiagCode, span: DiagSpan, message: str)
     where
         outcomes self.diag_outcomes() and read(message),
