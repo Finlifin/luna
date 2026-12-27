@@ -1388,9 +1388,15 @@ fn forwarding(
         or middle > data.len()
         or (middle - start) % (Fact.WIDTH + 1usize) != 0usize
         or (data.len() - middle) % (Fact.WIDTH + 1usize) != 0usize;
-    let caller? = fc.decls.source(body.owner.*) else { return null; }
-    let local = if fc.decls.source(decl) is callee? do {
-        caller.pkg == callee.pkg and caller.owner.module == callee.owner.module
+    -- A mounted body may have no local declaration source. Only
+    -- positive same-module evidence grants access to private predicates.
+    -- The relocated public recipe is still valid for an external caller.
+    let local = if fc.decls.source(body.owner.*) is caller? do {
+        if fc.decls.source(decl) is callee? do {
+            caller.pkg == callee.pkg and caller.owner.module == callee.owner.module
+        } else {
+            false
+        }
     } else {
         false
     }
