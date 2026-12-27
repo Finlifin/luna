@@ -150,7 +150,15 @@ CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代�
 `explain --list` 列出诊断目录，`--stage` 可过滤阶段。查询 `E4xxx` 等分组可读概述。
 诊断报告使用 schema v1。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
 `byte_start` 和 `byte_end` 则是相对于源文件起点的半开字节区间。
+文件以换行符结束时，结构化位置把 EOF 记作下一行第 1 列。终端源码片段遵循 Stage 0 的 Ariadne 0.5.1 渲染规则。
 LSP 的 `range` 和跨文件 `relatedInformation` 使用从 0 开始的 UTF-16 位置。
+
+诊断默认保留产生顺序。`--errors-first` 将错误排在警告之前，同组内保持原顺序。
+四种输出格式都先排序再应用 `--max-diagnostics`。限额为 0 仍报告总数及省略数，退出状态按完整结果确定。
+当驱动确认前置步骤阻止函数体检查时，文本会提示 `Check incomplete`，
+JSON 报告和 JSONL 摘要附带 `incomplete`，其中 `blocked_at` 说明中止阶段，
+`body_pass_started` 为 `false`，有入口路径时附带 `entry`。
+缺少该字段不能证明每个函数都已检查。
 
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query
@@ -206,6 +214,10 @@ LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、�
 `flurry.diagnostics.ignoreNameResolutionErrors` 可以隐藏 E4000 至 E4999。
 该选项只影响 LSP 推送和拉取的诊断。通过 `workspace/didChangeConfiguration`
 关闭选项后，未经编辑的文档也会重新显示这些错误。编译器的检查结果不变。
+
+LSP 快速修复要求客户端支持 `workspace.workspaceEdit.documentChanges`。
+只为打开文档当前版本中与请求范围相交的诊断提供编辑，编辑携带文档版本。
+服务端重新核对源码和建议。需要人工确认的建议以 `Review` 标识，不设为首选。
 
 以下两个进程测试从仓库根目录运行，参数为待测编译器的路径。
 
@@ -305,20 +317,31 @@ examples=compiler-neo/driver/fixtures/wave5
 
 [Stage 1 诊断体验改进计划](docs/design/09-diagnostic-ux-plan.md)列出首条报错、修复建议和依赖阻塞的目标示例及验收方法。
 
-在仓库根目录用上一步构建的 Stage-1 执行。目录检查会逐项比较两端的
-`explain`，并扫描生产代码的码表引用。端到端检查会实际运行负例，
+在仓库根目录用上一步构建的 Stage-1 执行。用 `development/cargo.py` 构建的当前 Rust 宿主提供目录与渲染对照。
+目录检查会逐项比较两端的
+`explain`，并扫描生产代码的码表引用。对每一组错误和修复示例，测试会让 Stage 1
+实际检查两个独立文件，要求前者只出现指定诊断码，后者没有诊断。
+E5003、E6004 的正向片段需要外围声明，只参加目录比对。端到端检查会实际运行负例，
 单独列出还缺少 CLI 断言的诊断码。损坏的 IIR 等内部输入另由各包测试构造。
 
 ```sh
-python3 -B compiler-neo/tests/diagnostic_catalog.py --stage1 /tmp/luna-neo --require-complete
-python3 -B compiler-neo/tests/diagnostics_e2e.py --stage1 /tmp/luna-neo --strict
-python3 -B compiler-neo/tests/ariadne_parity.py --cache target/release
+python3 -B compiler-neo/tests/diagnostic_catalog.py --stage0 target/cargo/release/luna --stage1 /tmp/luna-neo --require-complete
+python3 -B compiler-neo/tests/diagnostics_e2e.py --stage0 target/cargo/release/luna --stage1 /tmp/luna-neo --strict
+python3 -B compiler-neo/tests/diagnostic_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/syntax_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/semantic_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ownership_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/editor_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/grand_challenge_diagnostics.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ariadne_cli.py --stage1 /tmp/luna-neo --cache target/cargo/release
+python3 -B compiler-neo/tests/ariadne_parity.py --luna target/cargo/release/luna --cache target/cargo/release
 ```
 
 `--strict` 要求每项具体诊断都由源码触发，且 Stage-0 对照用例返回 JSON 并匹配核心码。
 去掉该参数可单独排查 Stage-1 的消息、位置、截断、LSP 和 MCP，
 输出仍会列出 Stage-0 仅写入标准错误的早期失败以及两端差异。
-渲染脚本复用仓库的 Ariadne 输入和字节比较，只适配构建元数据和公开的标签构造接口。
+`ariadne_cli.py` 读取 Stage 1 真实诊断及其源码，交给 Ariadne 0.5.1 绘制，逐字节核对彩色和无色终端输出，并核对 JSON 的 `rendered`。
+`ariadne_parity.py` 通过宿主编译独立的渲染库用例，复用仓库的 Ariadne 输入和字节比较，只适配构建元数据和公开的标签构造接口。
 
 ## Wave 7 自举实测
 
