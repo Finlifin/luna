@@ -7920,6 +7920,9 @@ test wave29b_env_param_alias_filtering_and_stateless_global_separation {
     let g_stateful = Place { root: .global, ordinal: stateful_global.raw_u32() }
     let p0_place = Place { root: .param, ordinal: 0u32 }
     res.require_separation(g_zst, p0_place, site, .fc = fc).unwrap();
+    var contradictory = ResourceGraph {}
+    contradictory.obligations.push(Fact { action: .separated, place: g_zst, target: g_zst });
+    std.panic.assert(not contradictory.separated(g_zst, g_zst, .fc = fc));
     std
         .panic
         .assert(
@@ -12864,9 +12867,9 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
                 0u32,
                 [arr_decl.raw_u32(), 2u32, atomic_ty.raw_u32(), c4.raw_u32()].as_slice(),
             );
-    std.panic.assert(graphs.immutable_scalar_or_array(fc, arr2_u64, 0u32));
-    std.panic.assert(not graphs.immutable_scalar_or_array(fc, atomic_ty, 0u32));
-    std.panic.assert(not graphs.immutable_scalar_or_array(fc, arr_atomic, 0u32));
+    std.panic.assert(graphs.immutable_data(fc, arr2_u64));
+    std.panic.assert(not graphs.immutable_data(fc, atomic_ty));
+    std.panic.assert(not graphs.immutable_data(fc, arr_atomic));
 
     let list_u8_usize =
         pool
@@ -12904,6 +12907,8 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
                 [tup_decl.raw_u32(), 1u32, list_ptr_usize.raw_u32()].as_slice(),
             );
     std.panic.assert(element_origins.dependency_free(fc, ty(idx_ty)));
+    std.panic.assert(graphs.immutable_data(fc, tup_scalar));
+    std.panic.assert(not graphs.immutable_data(fc, tup_ptr));
     std.panic.assert(element_origins.dependency_free(fc, ty(tup_scalar)));
     std.panic.assert(not element_origins.dependency_free(fc, ty(tup_ptr)));
 }
@@ -12976,6 +12981,24 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
     std.panic.assert(graphs.immutable_storage(fc, g_const_ptr_direct, .allow_array = true));
     std.panic.assert(not graphs.immutable_storage(fc, g_const_ptr_deref, .allow_array = true));
     std.panic.assert(graphs.immutable_storage(fc, g_const_arr_deref, .allow_array = true));
+
+    let array = Place { root: .global, ordinal: static_arr.raw_u32() }
+    let field = array.project(1u32, site).unwrap();
+    var readonly = ResourceGraph {}
+    for inline_part in [array, field, g_arr_deref] {
+        readonly.record(Fact { action: .read, place: inline_part }, site, .fc = fc).unwrap();
+        for action in [places.Action.write, .move, .kill] {
+            let mutation = Fact { action: action, place: inline_part }
+            std.panic.assert(readonly.record(mutation, site, .fc = fc) matches error VerifyErr.ReadOnlyWrite(_));
+        }
+    }
+    std.panic.assert(readonly.facts.is_empty());
+    readonly.record(Fact { action: .write, place: g_ptr_deref }, site, .fc = fc).unwrap();
+    std.panic.assert_eq(readonly.facts.len(), 1usize);
+    std.panic.assert(fc.decls.set_static_storage(static_arr, .mutable = true, .uninitialized = false));
+    readonly.record(Fact { action: .write, place: field }, site, .fc = fc).unwrap();
+    readonly.record(Fact { action: .read, place: array }, site, .fc = fc).unwrap();
+    std.panic.assert(readonly.indirect_read);
 
     -- Shared declarations for (c)–(g).
     let alloc_trait = fc.decls.add(.exported = true);

@@ -174,19 +174,49 @@ struct ResourceGraph {
     immortal_facts: Vec<usize> = Vec<usize>.new(),
 }
 
-fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth: u32) -> bool {
-    return false while depth >= 16u32;
-    let ty = alias_domain.peel_type(fc.pool, raw_ty);
-    return true while element_origins.scalar(fc.pool, ty);
-    return false while not (fc.pool.tag_of(ty) matches .nominal or .normal_form_type);
-    let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
-    let meta = fc.metadata(decl)! {
-        _ => return false,
+-- DR-0016. Only structural data with no interior mutability may be
+-- treated as stable by P4. A nominal object can contain a synchronized
+-- cell even if its current representation consists of scalar fields.
+fn immutable_data(fc: *luna_fcu.Fcu, root: luna_pool.TermId) -> bool {
+    let pool = fc.pool;
+    return true while element_origins.scalar(pool, root);
+    var seen = HashMap<u32, bool>.new();
+    var pending = Vec<luna_pool.TermId>.new();
+    pending.push(root);
+    while pending.pop() is ty? do {
+        continue while element_origins.scalar(pool, ty)
+            or ty == luna_pool.TermId.ty_str
+            or pool.function_core(ty).is_some();
+        continue while seen.insert(ty.raw_u32(), true).is_some();
+        let tag = pool.tag_of(ty);
+        if tag matches .nominal or .normal_form_type {
+            let decl? = luna_resolution.nominal_head(fc, ty) else { return false; }
+            let meta = fc.metadata(decl)! {
+                _ => return false,
+            }
+            let raw? = pool.extra_word(ty, 2usize) else { return false; }
+            let arg? = luna_pool.TermId.from_raw(raw) else { return false; }
+            if meta.kind matches .array or .vector {
+                pending.push(arg);
+            } else if meta.kind == .product {
+                let parts = pool.product_items(arg)! {
+                    _ => return false,
+                }
+                pending.extend_from_slice(parts.as_slice());
+            } else {
+                return false;
+            }
+            continue;
+        }
+        return false while not (tag
+            matches .record or .optional or .lift_op or .refinement or .effect_qualified
+            or .error_qualified or .error_row);
+        let fields = element_origins.fields(fc, ty)! {
+            _ => return false,
+        }
+        pending.extend_from_slice(fields.as_slice());
     }
-    return false while not (meta.kind matches .array or .vector);
-    let raw? = fc.pool.extra_word(ty, 2usize) else { return false; }
-    let elem? = luna_pool.TermId.from_raw(raw) else { return false; }
-    immutable_scalar_or_array(fc, elem, depth + 1u32)
+    true
 }
 
 -- The global root preserves the nominal address for call and quote
@@ -229,11 +259,17 @@ fn immutable_storage(
         _ => return false,
     }
     let ty? = saved else { return false; }
-    if allow_array {
-        immutable_scalar_or_array(unit, ty.term(), 0u32)
-    } else {
-        element_origins.scalar(unit.pool, ty.term())
+    if p.indirect != 0u32 {
+        -- An array view has one synthetic pointee step. Do not transfer
+        -- constness to an arbitrary pointer stored in a global.
+        let core = alias_domain.peel_type(unit.pool, ty.term());
+        let head? = luna_resolution.nominal_head(unit, core) else { return false; }
+        let meta = unit.metadata(head)! {
+            _ => return false,
+        }
+        return false while not (meta.kind matches .array or .vector);
     }
+    immutable_data(unit, ty.term())
 }
 
 -- An immutable zero-sized nominal struct singleton (e.g. `DefaultAllocator.default`
@@ -467,7 +503,7 @@ impl ResourceGraph {
         .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     ) -> !VerifyErr void {
         let p = fact.place;
-        let immutable = immutable_storage(fc, p, .hir = hir);
+        let immutable = immutable_storage(fc, p, .allow_array = true, .hir = hir);
         let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,
@@ -495,9 +531,7 @@ impl ResourceGraph {
             and p.root == fact.target.root
             and p.ordinal == fact.target.ordinal
             and fact.target.indirect == 0u32;
-        return while p.private_storage()
-            or (fact.action == .read
-                and (immutable or immutable_storage(fc, p, .allow_array = true, .hir = hir)));
+        return while p.private_storage() or (fact.action == .read and immutable);
 
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;
@@ -660,6 +694,8 @@ impl ResourceGraph {
     }
 
     fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
+        -- An explicit bound cannot separate a global from itself.
+        return false while a.direct_global() and b.direct_global() and a.overlaps(b);
         return true while a.disjoint(b);
         -- Direct fields of proven distinct addresses remain disjoint.
         -- Following a stored pointer invalidates that proof.
@@ -693,8 +729,14 @@ impl ResourceGraph {
     ) -> !VerifyErr void {
         let cap = luna_body_ir.AccessRequirement.decode(encoded.ordinal).ok_or(VerifyErr.CfgMalformed)!;
         let bounds = self.obligations.as_slice();
+        if immutable_storage(fc, source, .allow_array = true) {
+            return while cap == .read_only;
+            if cap is .writable do {
+                let denied = Fact { action: .capability, place: source, target: encoded }
+                return error VerifyErr.ReadOnlyWrite(MemoryIssue { id: id, fact: denied });
+            }
+        }
         return while view_relations.entails(bounds, source, cap);
-        return while cap == .read_only and immutable_storage(fc, source);
         if source.root == .stack and source.indirect == 0u32 {
             let local = body.locals_slice().get(source.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
             return while cap == .read_only;
