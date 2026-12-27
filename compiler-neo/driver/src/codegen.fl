@@ -244,6 +244,64 @@ fn validate_field_access(
     }
 }
 
+-- One reverse traversal per distinct storage operation covers all shared
+-- instances, including recursive callers and implicit destructor edges.
+struct LateDropCheck {
+    operation: luna_verify.LateDropEffect,
+    roots: Vec<luna_iir.MonoKey> = Vec<luna_iir.MonoKey>.new(),
+}
+
+fn collect_late_drops(fc: *Fcu, unit: *IirUnit, pending: *Vec<LateDropCheck>) -> !DriverErr void {
+    for i in 0usize..unit.instance_drops.len() {
+        let edge = unit.instance_drops.get(i).unwrap();
+        continue while edge.projected;
+        let effects = luna_verify.LateDropEffect.selected(fc, edge.method)! {
+            _ => return error failure(fc, edge.method, "drop discovery", "invalid destructor contract"),
+        }
+        for j in 0usize..effects.len() {
+            let operation = effects.get(j).unwrap();
+            var k = 0usize;
+            while k < pending.len() and pending[k].operation.* != operation {
+                k += 1usize;
+            }
+            if k == pending.len() {
+                pending.push(LateDropCheck { operation: operation });
+            }
+            pending[k].roots.push(unit.key.*);
+        }
+    }
+}
+
+fn validate_late_drops(queue: *MonoQueue<fc>, pending: *LateDropCheck) -> !DriverErr void
+where quote fc: *Fcu
+{
+    let operation = pending.operation.*;
+    var seen = HashSet<luna_iir.MonoKey>.new();
+    while pending.roots.pop() is key? do {
+        continue while seen.contains(key);
+        let _ = seen.insert(key);
+        let result = operation.check(fc, key.decl)! {
+            _ => return error failure(fc, key.decl, "drop discovery", "invalid caller contract"),
+        }
+        if result is allowed? do {
+            if not allowed {
+                let reason = operation.description();
+                return error failure(
+                    fc, key.decl, "cleanup", reason.as_str(), .code = diag_codes.E7301,
+                    .help = "check the effects of the destructor selected for this type argument",
+                );
+            }
+            continue;
+        }
+        let calls = queue.incoming(key);
+        for i in 0usize..calls.len() {
+            if calls.get(i).unwrap() is caller? do {
+                pending.roots.push(caller);
+            }
+        }
+    }
+}
+
 struct DeclarationProofs {
     fields: Vec<PendingFieldAccess> = Vec<PendingFieldAccess>.new(),
     slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
@@ -746,10 +804,12 @@ fn instances(
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
     var proofs = DeclarationProofs {}
+    var late_drops = Vec<LateDropCheck>.new();
     while queue.next() is item? do {
         continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
         var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
         verify_callees(fc, unit.ref, "IIR verification")!;
+        collect_late_drops(fc, unit.ref, late_drops.ref)!;
         let key = unit.resolved_physical_key(fc.pool, item.transport).ok_or(DriverErr.CompilationFailed)!;
         if key != item.physical {
             let _ = resolved.insert(item.physical, key);
@@ -804,6 +864,14 @@ fn instances(
             gate(fc, unit.ref, "optional environment verification")!;
         }
         units.push(unit);
+    }
+    if not late_drops.is_empty() {
+        -- Reuse the instance replay barrier. A physical cache hit alone
+        -- cannot prove that new callers permit a selected destructor.
+        bindings.needs_field_replay.* = true;
+        for i in 0usize..late_drops.len() {
+            validate_late_drops(queue.ref, late_drops[i])!;
+        }
     }
     if not proofs.fields.is_empty() {
         bindings.needs_field_replay.* = true;

@@ -27,7 +27,7 @@ pub use contracts.{
     checked_public_contract,
     public_contract,
 }
-pub use drop_effects.drop_method;
+pub use drop_effects.{LateDropEffect, drop_method, projected_cleanup}
 pub use outcome_cases.conditional_effects;
 pub use postconditions.prove_exit;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}

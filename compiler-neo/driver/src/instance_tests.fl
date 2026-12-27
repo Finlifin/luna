@@ -166,6 +166,58 @@ fn assert_instance_exit(source: str, label: str) {
     }
 }
 
+-- The same generic cleanup can be selected by unrelated callers.
+-- Run through the actual instance queue, including the mounted sysroot.
+test late_cleanup_checks_each_caller_and_the_projected_operand {
+    let header =
+        "use std.prelude.*; "
+        "struct Ticket { n: i32, } "
+        "impl Drop for Ticket { "
+        "fn drop(*self) where outcomes read(self) and io_effect() { "
+        "std.fmt.eprintln(\"ticket {}\", self.n.*); } } ";
+    let scenarios = [
+        "fn clear(x: T) where T, outcomes x'drop_outcomes {} "
+        "pub fn ok(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn main() -> i32 { ok(Ticket { n: 1 }); 42 }",
+        "fn clear(x: T) where T {} "
+        "pub fn loud(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn quiet(x: i32) where outcomes heap_effect() { clear(x); } "
+        "pub fn main() -> i32 { loud(Ticket { n: 1 }); quiet(2); 42 }",
+        "fn clear(x: T) where T {} "
+        "fn relay(x: T) where T { clear(x); } "
+        "pub fn loud(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn quiet(x: Ticket) where outcomes heap_effect() { relay(x); } "
+        "pub fn main() -> i32 { loud(Ticket { n: 1 }); quiet(Ticket { n: 2 }); 42 }",
+        "fn clear(x: T, y: U) where T, U, outcomes x'drop_outcomes and system() {} "
+        "pub fn main() -> i32 { clear(1i32, Ticket { n: 2 }); 42 }",
+        "struct Record { t: Ticket, second: Ticket, } "
+        "pub fn quiet(x: meta.StructInit<Record>) where outcomes heap_effect() {} "
+        "pub fn main() -> i32 { var b = meta.StructInit<Record>.new(); "
+        "const t = Record.fields(.include_private = true).get(0).unwrap(); "
+        "b.put(t, Ticket { n: 1 }); quiet(b); 42 }",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    for i in 0usize..scenarios.len() {
+        let source = std.fmt.format("{}{}", header, scenarios[i].*);
+        let name = std.fmt.format("/tmp/luna-drop-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+        var options = SessionOptions.default_options();
+        options.backend = .tpde;
+        var engine = DriverEngine.new(options);
+        engine.set_overlay(name.as_str(), source.as_str()).unwrap();
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i < 2usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+        }
+    }
+}
+
 test mounted_field_projection_checks_every_caller_of_a_shared_instance {
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();

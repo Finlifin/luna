@@ -14,6 +14,68 @@ use passes.{CleanupSite, VerifyErr}
 use places.{Fact, Place}
 use std.prelude.*;
 
+-- A destructor chosen after generic substitution has no witness in
+-- the declaration certificate. Project only storage-independent facts
+-- across the instance graph. A receiver and its delivered environment
+-- still require the ordinary call-site substitution.
+pub struct LateDropEffect {
+    fact: Fact,
+}
+
+derive Clone, Copy, Eq for LateDropEffect;
+
+impl LateDropEffect {
+    pub fn selected(fc: *Fcu, method: DeclId) -> !VerifyErr Vec<Self> {
+        let draft = oracle.Draft.from_declaration(fc, method)!;
+        var effects = Vec<Self>.new();
+        for i in 0usize..draft.facts.len() {
+            let fact = draft.facts.get(i).unwrap();
+            if fact.action == .system_event
+                or ((fact.action matches .read or .write or .kill)
+                    and (fact.place.root matches .external or .heap or .global or .tls))
+            {
+                effects.push(Self { fact: fact });
+            }
+        }
+        effects
+    }
+
+    -- A default signature or a private inferred summary cannot discharge
+    -- an operation it did not know when the open body was checked.
+    pub fn check(self, fc: *Fcu, owner: DeclId) -> !VerifyErr ?bool {
+        let bound = oracle.Draft.from_declaration(fc, owner)!;
+        if bound.default_bound {
+            return false while bound.declared_bound and (self.fact.place.root matches .global or .tls);
+            return null;
+        }
+        return false while not self.fact.permits_bound(bound.facts.as_slice());
+        if bound.declared_bound { true } else { null }
+    }
+
+    pub fn description(self) -> String {
+        std.fmt.format(
+            "destructor operation {}(.{}) exceeds the declared outcomes",
+            self.fact.action'tag_name,
+            self.fact.place.root'tag_name,
+        )
+    }
+}
+
+-- A verified drop projection covers its own value at the actual cleanup
+-- point. It does not cover another parameter or an unrelated branch.
+pub fn projected_cleanup(fc: *Fcu, body: *BodyIr, site: CleanupSite, paths: Slice<u32>) -> !VerifyErr bool {
+    return false while body.contracts.outcomes_exprs.*.is_empty();
+    let bound = oracle.Draft.from_declaration(fc, body.owner.*)!;
+    for i in 0usize..bound.facts.len() {
+        continue while bound.facts.get(i).unwrap().action != .drop_outcomes;
+        let graph = cfg.build_cfg(body, .pool = fc.pool)!;
+        let sources = aliases(body, graph.ref);
+        let allowed = permission(fc, body, graph.ref, site, paths, sources.as_slice(), site.site_expr)!;
+        return allowed.is_some();
+    }
+    false
+}
+
 fn delivery_origin(body: *BodyIr, source: EnvDeliverySource, at: ExprId) -> !VerifyErr ?Place {
     source match {
         .omitted_default_global => null,
