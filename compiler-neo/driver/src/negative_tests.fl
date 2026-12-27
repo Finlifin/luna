@@ -209,6 +209,18 @@ test a_user_implemented_clone_view_must_be_proven_empty {
     );
 }
 
+test a_pointer_reach_is_distinct_from_the_value_it_addresses {
+    let prefix =
+        "use std.prelude.*; struct Descriptor { borrowed: *u32 } struct Context { target: "
+        "*Descriptor } fn render(ctx: *Context, source: ?*Descriptor) where requires "
+        "separated(source'reach, ctx.target.*'reach) {} fn run(input: *u32) { var dst = "
+        "Descriptor { borrowed: input } var ctx = Context { target: dst.ref } let src = "
+        "Descriptor { borrowed: input } ";
+    let invalid = std.fmt.format("{}{}", prefix, "ctx.target = src.ref; render(ctx.ref, src.ref); }");
+    let valid = std.fmt.format("{}{}", prefix, "render(ctx.ref, src.ref); }");
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test a_named_variant_connects_through_a_stored_pointer {
     repair(
         7301u16,

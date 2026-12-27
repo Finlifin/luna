@@ -999,6 +999,31 @@ impl Analysis {
         Place { root: .stack, ordinal: local.raw_u32() }
     }
 
+    -- A pointer's reach is the addressed region. The dependencies of a
+    -- value loaded from that region belong to a further dereference. Only
+    -- transparent optional injections of a direct address preserve this
+    -- identity. A captured address or a mutable alias still loses isolation.
+    fn isolated_pointer_input(
+        *self,
+        graph: *DependencyGraph,
+        actual: ExprId,
+        direct: Place,
+        other: Place,
+    ) -> bool {
+        return false while direct.root != .stack or direct.depth != 0u32
+            or direct.projection.is_some() or not isolated_direct_disjoint(other, direct.ordinal);
+        let body = self.body.*;
+        var ptr = actual;
+        for _ in 0u32..Place.MAX_DEPTH {
+            let operand = BodyExprView<.body = body> { id: ptr }
+            let .constant(.present(inner)) = operand else {
+                return self.packed_address(graph, ptr) == direct and graph.is_isolated_direct(direct);
+            }
+            ptr = inner;
+        }
+        false
+    }
+
     fn aggregate(
         *self,
         graph: *DependencyGraph,
@@ -2264,6 +2289,7 @@ impl Analysis {
                     if formal.carried and formal.root == .param and formal.depth == 0u32 {
                         let actual = site.argument(self.body.*, formal.ordinal.as(usize))!;
                         let (direct, other) = if p.indirect == 0u32 { (p, t) } else { (t, p) }
+                        continue while self.isolated_pointer_input(graph, actual, direct, other);
                         continue while private_carried_disjoint(
                             self.fc.*,
                             self.body.*,
