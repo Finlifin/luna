@@ -19,7 +19,7 @@ pub trait Serialize where format: Symbol {
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes read(self) and modify(writer) and heap_effect();
+        outcomes read(self) and modify(writer) and heap_effect() and W.as(ByteWriter).sink_effect(writer);
 
     fn serialize(*self) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
     where
