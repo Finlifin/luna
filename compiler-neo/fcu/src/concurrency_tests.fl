@@ -1668,3 +1668,21 @@ test flimg_bytes_match_one_and_sixteen_workers_with_reverse_submission {
     std.fs.remove_file(one.as_str()).unwrap();
     std.fs.remove_file(many.as_str()).unwrap();
 }
+
+test observation_batches_replay_and_retain_identity {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    let unit = AnalUnit.of(.fn_verify, 3u32);
+    let prior = Digest128.hash_str("v1");
+    let next = Digest128.hash_str("v2");
+    let _ = pt.ensure_unit(unit, |p, _u| do {
+        p.observe(Observation.new(.src_body_hash, 5u64, prior));
+        UnitResult { handle: 10u32, digest: prior }
+    }).unwrap();
+    var batch = Vec<Observation>.new();
+    batch.push(Observation.new(.src_body_hash, 5u64, prior));
+    std.panic.assert(fc.try_verify_batch(unit, batch.ref).unwrap());
+    batch[0usize].* = Observation.new(.src_body_hash, 5u64, next);
+    std.panic.assert(not fc.try_verify_batch(unit, batch.ref).unwrap());
+    std.panic.assert_eq(batch[0usize].digest.*, next);
+}
