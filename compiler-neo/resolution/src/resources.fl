@@ -118,6 +118,7 @@ where
     custom_drops: Vec<TypeRef>,
     cache: HashMap<TypeRef, CachedWalk>,
     cached_drops: Vec<TypeRef>,
+    has_open_error_row: bool = false,
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
@@ -417,6 +418,19 @@ where
                     continue while not self.search.unit.*.pool.extra_is_term(subject.core, i);
 
                     let field = self.child(subject, i)!;
+                    if tag != .record and pool.sort(field.core) == .comptime_val {
+                        -- A row producer supplies zero or more labels at
+                        -- instantiation. It owns no runtime storage and
+                        -- proves no structural resource capabilities.
+                        self.has_open_error_row.* = true;
+                        acc.owns = false;
+                        acc.unresolved_layout = true;
+                        acc.copy = false;
+                        acc.clone = false;
+                        acc.send = false;
+                        acc.sync = false;
+                        continue;
+                    }
                     acc.include(self.walk(field, drops)!);
                 }
             },
@@ -640,6 +654,7 @@ where
 }
 
 pub struct ResourceReport {
+    pub has_open_error_row: bool = false,
     pub representation: TypeRef,
     pub traits: ResourceTraits,
     pub declared_linear: bool,
@@ -709,6 +724,7 @@ where
         representation: classifier.representation.unwrap_or(ty),
         traits: result,
         declared_linear: classifier.declared_linear,
+        has_open_error_row: classifier.has_open_error_row,
         custom_drops: classifier.custom_drops,
     }
 }
@@ -765,6 +781,7 @@ where
         representation: classifier.representation.unwrap_or(ty),
         traits: result,
         declared_linear: classifier.declared_linear,
+        has_open_error_row: classifier.has_open_error_row,
         custom_drops: classifier.custom_drops,
     }
 }
@@ -2203,4 +2220,29 @@ test ordinary_type_equality_covers_both_clone_guards_without_leaking_facts {
         std.panic.assert(ptc.ref.prove(.ty_eq(x, y), .pool = unit.ref.pool) matches .unknown(_));
         std.panic.assert(ptc.ref.prove(.ty_neq(x, y), .pool = unit.ref.pool) matches .unknown(_));
     }
+}
+
+test open_row_producers_postpone_storage_without_erasing_known_obligations {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let table = unit.ref.decls;
+    let producer = table.add();
+    let ticket = table.add();
+    let token = TypeRef.pure_core(pool.alloc_term(.nominal_nullary, ticket.raw_u32()));
+    let recipe = [producer.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 0u32];
+    let pending = pool.intern(.comptime_call, 0u32, recipe.as_slice());
+    let open = pool.error_result(TermId.ty_u32, [pending].as_slice());
+    let both = pool.error_result(open, [token.core].as_slice());
+    var pt = PerThread<unit.ref>.new(0u16);
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    protocol_tests.bind(overlay.ref, .resource(.linear), table.add(), token);
+    let unresolved = resource_report(pt.ref, TypeRef.pure_core(open), overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(unresolved.has_open_error_row and unresolved.traits.needs_drop);
+    std.panic.assert(not unresolved.traits.is_copy and not unresolved.traits.is_send);
+    let mixed = resource_report(pt.ref, TypeRef.pure_core(both), overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(mixed.has_open_error_row and mixed.traits.is_linear);
+    let closed = resource_report(pt.ref, token, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not closed.has_open_error_row and closed.traits.is_linear);
 }

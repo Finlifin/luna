@@ -405,8 +405,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var cur = self.value_operand(value)?;
         for _ in 0usize..128usize {
             let tag = fc.pool.tag_of(cur.core);
-            return cur while not (tag matches .error_qualified or .deferred_error_result);
-            let slot = if tag == RawTermTag.deferred_error_result { 1usize } else { 0usize }
+            return cur while not (tag matches .error_qualified);
+            let slot = 0usize;
             let inner = TermId.from_raw(fc.pool.extra_word(cur.core, slot)?)?;
             cur = self.value_operand(self.component(cur, inner))?;
         }
@@ -607,7 +607,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let formal_inner =
                     self.value_operand(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
                 let error_formal =
-                    fc.pool.tag_of(formal_inner.core) matches .error_qualified or .deferred_error_result;
+                    fc.pool.tag_of(formal_inner.core) matches .error_qualified;
                 let inf_mark = self.unit.*.inf.checkpoint();
                 let inferred = self.infer_argument(formal, argument, metas, env);
                 inferred! {

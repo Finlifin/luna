@@ -2840,7 +2840,6 @@ test wave3_gamma_switch_simd_pclmul_sib_and_cmp_jcc_fusion_e2e {
         RegAllocErr.UnisonBudgetExhausted => std.panic.panic("wave3 RA: UnisonBudgetExhausted"),
         RegAllocErr.VerifierMismatch => std.panic.panic("wave3 RA: VerifierMismatch"),
         RegAllocErr.EmptyParallelMove => std.panic.panic("wave3 RA: EmptyParallelMove"),
-        _ => std.panic.panic("wave3 RA: AllocErr"),
     }
     verify_allocation(mfunc.ref, target)! {
         _ => std.panic.panic("wave3 post-RA verifier failed"),
@@ -3353,7 +3352,6 @@ test wave3_aggregates_const_str_err_runtime_bitops_and_7arg_tpde_e2e {
         RegAllocErr.UnisonBudgetExhausted => std.panic.panic("wave3 agg RA: UnisonBudgetExhausted"),
         RegAllocErr.VerifierMismatch => std.panic.panic("wave3 agg RA: VerifierMismatch"),
         RegAllocErr.EmptyParallelMove => std.panic.panic("wave3 agg RA: EmptyParallelMove"),
-        _ => std.panic.panic("wave3 agg RA: AllocErr"),
     }
     verify_allocation(mfunc.ref, target)! {
         _ => std.panic.panic("wave3 agg/err/7arg post-RA verifier failed"),

@@ -1,0 +1,81 @@
+{-
+    Exercise library-defined row selection through the mounted sysroot,
+    including nested products and distinct statics with the same pointer
+    type and no incoming runtime argument slots.
+-}
+use engine.DriverEngine;
+use requests.{BackendKind, SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+test closed_instance_rows_follow_source_decisions {
+    let source =
+        "use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, SystemAllocator, deliver_alloc, deliver_domain_alloc}\n"
+        "\n"
+        "struct StaticArena {\n"
+        "    const storage: SystemAllocator = SystemAllocator {}\n"
+        "    pub const default: *SystemAllocator = storage.ref;\n"
+        "}\n"
+        "\n"
+        "enum ParseErr { Invalid, }\n"
+        "\n"
+        "fn request(fail: bool) -> !AllocErr i32 {\n"
+        "    return error AllocErr.InvalidLayout while fail;\n"
+        "    12i32\n"
+        "}\n"
+        "\n"
+        "fn domain(fail: bool) -> ![AllocErr, ParseErr] i32 {\n"
+        "    return error AllocErr.OutOfMemory while fail;\n"
+        "    error ParseErr.Invalid\n"
+        "}\n"
+        "\n"
+        "fn choose(fail: bool) -> !DecideAllocErr(allocator) i32\n"
+        "where quote allocator: lift Type.vars.Any\n"
+        "{\n"
+        "    deliver_alloc<allocator>(request(fail))\n"
+        "}\n"
+        "\n"
+        "fn parse(fail: bool) -> !DecideAllocErr(allocator) !ParseErr i32\n"
+        "where quote allocator: lift Type.vars.Any\n"
+        "{\n"
+        "    deliver_domain_alloc<allocator>(ParseErr, domain(fail))\n"
+        "}\n"
+        "\n"
+        "fn pair(x: i32) -> Tuple<i32, !DecideAllocErr(allocator) i32>\n"
+        "where quote .allocator: lift *SystemAllocator = DefaultAllocator.default\n"
+        "{\n"
+        "    (x, x + 1i32)\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let (_, direct) = pair(20i32);\n"
+        "    let (_, wrapped) = pair<.allocator = StaticArena.default>(20i32);\n"
+        "    let unwrapped = wrapped! { _ => return 3i32, }\n"
+        "    return 4i32 while direct + unwrapped != 42i32;\n"
+        "    let value: i32 = choose<DefaultAllocator.default>(false);\n"
+        "    let foreign: !AllocErr i32 = choose<StaticArena.default>(true);\n"
+        "    let domain_only: !ParseErr i32 = parse<DefaultAllocator.default>(false);\n"
+        "    let both: ![AllocErr, ParseErr] i32 = parse<StaticArena.default>(true);\n"
+        "    let a = foreign! { AllocErr.InvalidLayout => 9i32, _ => return 1i32, }\n"
+        "    let b = domain_only! { ParseErr.Invalid => 10i32, }\n"
+        "    let c = both! { AllocErr.OutOfMemory => 11i32, _ => return 2i32, }\n"
+        "    value + a + b + c\n"
+        "}\n";
+    let name = std.fmt.format("/tmp/luna-instance-rows-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for i in 0usize..backends.len() {
+        var options = SessionOptions.default_options();
+        options.backend = backends[i].*;
+        options.opt_level = (i == 0usize).select(0u8, 2u8);
+        options.jobs = 1u16;
+        var engine = DriverEngine.new(options);
+        engine.set_overlay(name.as_str(), source).unwrap();
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if not result.diagnostics.is_empty() {
+            std.panic.panic("instance row diagnostic {}", result.diagnostics[0usize].message.as_str());
+        }
+        std.panic.assert_eq(result.exit_code, 42i32);
+    }
+}

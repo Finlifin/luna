@@ -127,7 +127,6 @@ pub enum IirInstViewTag {
     drop_call,
     drop_trait_object,
     runtime_check,
-    abort_oom,
     drop_call_ptr,
     ptr_elem,
     union_init,
@@ -139,7 +138,7 @@ derive Clone, Copy, Eq, Debug for IirInstViewTag;
 pub pure comptime fn IirInstViewPayload(tag: Symbol) -> Type {
     tag match {
         .invalid => void,
-        .unit_op or .optional_absent or .abort_oom => void,
+        .unit_op or .optional_absent => void,
         .lit_bool => bool,
         .lit_char => u32,
         .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 or .lit_u64 => u64,
@@ -308,7 +307,6 @@ where
         op match {
             .unit => if data == 0u64 { .unit_op } else { .invalid },
             .optional_absent => if data == 0u64 { .optional_absent } else { .invalid },
-            .abort_oom => if data == 0u64 { .abort_oom } else { .invalid },
             .lit_bool => if data <= 1u64 { .lit_bool } else { .invalid },
             .lit_char => if data < u32.MAX.as(u64) { .lit_char } else { .invalid },
             .lit_f16 => .lit_f16,
@@ -339,7 +337,7 @@ where
     ^attrs.compilation.inline_always
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
         inline when {
-            tag == .invalid or tag == .unit_op or tag == .optional_absent or tag == .abort_oom => (),
+            tag == .invalid or tag == .unit_op or tag == .optional_absent => (),
             tag == .lit_bool => unit.data_slice()[self.id.*.index()].* == 1u64,
             tag == .lit_char => unit.data_slice()[self.id.*.index()].*.as(u32),
             tag == .lit_f16
@@ -507,7 +505,7 @@ impl Reader {
         let op = self.op.*;
         let data = self.data.*;
         op match {
-            .unit or .optional_absent or .abort_oom => data == 0u64,
+            .unit or .optional_absent => data == 0u64,
             .lit_bool => data <= 1u64,
             .lit_char
             or .lit_str
@@ -714,7 +712,6 @@ impl Reader {
             .drop_call => .drop_call,
             .drop_trait_object => .drop_trait_object,
             .runtime_check => .runtime_check,
-            .abort_oom => .abort_oom,
             .drop_call_ptr => .drop_call_ptr,
             .ptr_elem => .ptr_elem,
             .union_init => .union_init,
@@ -725,7 +722,7 @@ impl Reader {
 ^attrs.compilation.inline_always
 fn payload(r: *Reader, comptime tag: Symbol) -> IirInstViewPayload(tag) {
     inline when {
-        tag == .unit_op or tag == .optional_absent or tag == .abort_oom => (),
+        tag == .unit_op or tag == .optional_absent => (),
         tag == .lit_bool => r.data.* == 1u64,
         tag == .lit_char => r.data.*.as(u32),
         tag == .lit_f16

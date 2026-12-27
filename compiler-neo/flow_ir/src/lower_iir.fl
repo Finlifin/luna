@@ -2,7 +2,7 @@
     `luna_flow_ir.lower_iir` — `IirUnit -> FlowGraph` 降级公开入口与扁平降级路径。
 
     子模块划分：
-    - `lower_iir_common`：84 条 `RawIirOp -> FlowOpKind` 映射、标志位与状态链路由；
+    - `lower_iir_common`：全部有效 `RawIirOp -> FlowOpKind` 映射、标志位与状态链路由；
     - `lower_iir_structured`：层次化 RVSDG 区域构造与非逃逸局部 SSA 穿透；
     - `verify`：`verify_flow_graph` 图不变量与 Packet 完整性硬检验；
     - 本模块：扁平快速降级与统一公开入口（自动分派至结构化或扁平路径）。

@@ -299,8 +299,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
             i == 0usize or (i >= 2usize and i - 2usize < count)
         },
         .call_view or .error_qualified or .closure_qualified or .val_list_concat => i != 1usize,
-        .deferred_error_result
-        or .contextual_closure
+        .contextual_closure
         or .field_type
         or .variant_field_type
         or .refinement
@@ -412,8 +411,7 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
     let second = b.as(usize);
     let expected = tag match {
         .primitive_application => return n == 2usize and constructors.PrimitiveFamily.decode(a).is_some(),
-        .deferred_error_result
-        or .contextual_closure
+        .contextual_closure
         or .field_type
         or .runtime_field
         or .val_f64

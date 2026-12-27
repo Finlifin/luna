@@ -13,6 +13,7 @@ use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use patterns.PatternDomains;
+use std.collections.HashMap;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -48,16 +49,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     for i in 2usize..fc.pool.extra_slice(current.core).len_usize() {
                         let candidate =
                             TermId.from_raw(fc.pool.extra_word(current.core, i).unwrap()).unwrap();
+                        continue while fc.pool.sort(candidate) == .comptime_val;
                         let cand_ref = self.component(current, candidate);
                         return true while cand_ref == member
                             or (self.proven_equal(cand_ref, member)! { _ => false });
                     }
                     let raw? = fc.pool.extra_word(current.core, 0usize) else { return false; }
-                    let inner? = TermId.from_raw(raw) else { return false; }
-                    current = self.component(current, inner);
-                },
-                .deferred_error_result => {
-                    let raw? = fc.pool.extra_word(current.core, 1usize) else { return false; }
                     let inner? = TermId.from_raw(raw) else { return false; }
                     current = self.component(current, inner);
                 },
@@ -70,14 +67,26 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- A postponed row is a computation, not a guaranteed set of errors.
     -- Identical applications can be forwarded unchanged. To widen one
     -- into a concrete row we must cover every possible returned member.
+    fn has_row_call(*self, core: TermId) -> bool {
+        return false while fc.pool.tag_of(core) != .error_qualified;
+        for i in 2usize..fc.pool.extra_slice(core).len_usize() {
+            let member = TermId.from_raw(fc.pool.extra_word(core, i).unwrap()).unwrap();
+            return true while fc.pool.sort(member) == .comptime_val;
+        }
+        false
+    }
+
     fn forwards_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr bool {
         var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
-                .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
-                .deferred_error_result => {
-                    return true while self.component(row, self.signature_term(row.core, 0usize)!) == recipe;
-                    row = self.component(row, self.signature_term(row.core, 1usize)!);
+                .error_qualified => {
+                    for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                        let term = self.signature_term(row.core, i)!;
+                        continue while fc.pool.sort(term) != .comptime_val;
+                        return true while self.component(row, term) == recipe;
+                    }
+                    row = self.component(row, self.signature_term(row.core, 0usize)!);
                 },
                 _ => return false,
             }
@@ -311,11 +320,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
-                .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
-                .deferred_error_result => {
-                    let recipe = self.component(row, self.signature_term(row.core, 0usize)!);
-                    return true while (self.row_guarantee(recipe, member)!);
-                    row = self.component(row, self.signature_term(row.core, 1usize)!);
+                .error_qualified => {
+                    for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+                        let term = self.signature_term(row.core, i)!;
+                        continue while fc.pool.sort(term) != .comptime_val;
+                        let recipe = self.component(row, term);
+                        return true while (self.row_guarantee(recipe, member)!);
+                    }
+                    row = self.component(row, self.signature_term(row.core, 0usize)!);
                 },
                 _ => return false,
             }
@@ -778,6 +790,23 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.BudgetExhausted
     }
 
+    -- The same VM closes a concrete caller's row here and during later
+    -- instance lowering. Symbolic branch facts still belong to the local
+    -- elaboration context and must never populate a concrete memo key.
+    fn closed_row(*self, recipe: TypeRef, success: TermId) -> !ElabErr ?TermId {
+        let context = specialization.InstanceTypes {
+            fc: fc,
+            input: self.input.*,
+            memo: self.input.*.memo,
+        }
+        var members = Vec<TermId>.new();
+        context.collect(recipe.core, recipe.env, 0usize, members.ref)! {
+            .PendingComptimeType => return null,
+            _ => return error ElabErr.InvalidType,
+        }
+        fc.pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local)
+    }
+
     fn instantiate_row(*self, recipe: TypeRef, success: TermId) -> !ElabErr ?TermId {
         let pool = fc.pool;
         return null while pool.tag_of(recipe.core) != .comptime_call;
@@ -817,6 +846,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else if not all_closed and self.unit.*.type_tests.is_empty() {
                 return null;
             }
+            if all_closed and self.unit.*.type_tests.is_empty() {
+                if self.closed_row(recipe, success)! is closed? do { return closed; }
+            }
             b.alias_args = args.as_slice();
             let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
             let count = source.hir.node(row).unwrap().children.len_usize();
@@ -832,6 +864,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         return null while not sigs.is_pure_comptime_decl(fc, decl);
         return null while not all_closed and self.unit.*.type_tests.is_empty();
+        if all_closed and self.unit.*.type_tests.is_empty() {
+            if self.closed_row(recipe, success)! is closed? do { return closed; }
+        }
         -- Keep the mounted body guard inside selection, so it is released
         -- before publishing the reduced row.
         let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
@@ -839,47 +874,83 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local)
     }
 
-    -- Keep the original hole numbering until every enclosing qualifier
-    -- has been rebuilt. Removing a row can discard its last environment
-    -- reference while leaving other holes in the success type.
+    -- A call can return an ordinary type argument containing a residual
+    -- row. Use the pool's operand schema to cover products, lists, nested
+    -- signatures and unary wrappers while preserving each original head.
+    -- Apply the same result reduction when entering the selected body
+    -- and when typing a call to it. Propagation compares with this result
+    -- before coercion, so retaining the generic row here is observable.
+    fn reduced_result_type(*self, value: TypeRef) -> !ElabErr TypeRef {
+        let typed = self.reduce_type_call(value)!;
+        let rows = self.call_rows(typed, 0u32)!;
+        let result = if rows == typed.core { typed } else { self.component(typed, rows) }
+        self.normalize_call_errors(result)
+    }
+
+    -- All components share this instance's unrenumbered environment until
+    -- the caller projects the final core. Never reuse a branch-local
+    -- reduction in another call or under a different quote identity.
     fn call_rows(*self, value: TypeRef, depth: u32) -> !ElabErr TermId {
+        return value.core while value.core.is_preinterned();
+        var memo = HashMap<TermId, TermId>.new();
+        self.reduce_rows(value, depth, memo.ref)
+    }
+
+    fn reduce_rows(
+        *self, value: TypeRef, depth: u32, memo: *HashMap<TermId, TermId>,
+    ) -> !ElabErr TermId {
         let pool = fc.pool;
         let core = value.core;
-        let tag = pool.tag_of(core);
-        return core while not (tag
-            matches .error_qualified or .deferred_error_result or .refinement or .effect_qualified);
+        return core while core.is_preinterned();
         return error ElabErr.BudgetExhausted while depth >= 128u32;
-        let deferred = tag == RawTermTag.deferred_error_result;
-        let index = deferred.select(1usize, 0usize);
-        let old = self.signature_term(core, index)!;
-        let inner = self.call_rows(TypeRef.with_env(old, value.env), depth + 1u32)!;
-        if deferred {
-            let recipe = TypeRef.with_env(self.signature_term(core, 0usize)!, value.env);
-            if self.instantiate_row(recipe, inner)! is row? do {
-                return row;
-            }
-            return core while old == inner;
+        if memo.get(core) is cached? do { return cached; }
+        let tag = pool.tag_of(core);
+        if luna_pool.data_is_term(tag) {
+            let old = TermId.from_raw(pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
+            let mapped = self.reduce_rows(TypeRef.with_env(old, value.env), depth + 1u32, memo)!;
+            return core while mapped == old;
+            let result = pool.alloc_term(tag, mapped.raw_u32(), .local = self.pt.*.pool_local);
+            let _ = memo.insert(core, result);
+            return result;
+        }
 
-            -- A nested row may become concrete while this one remains
-            -- open. Expose known labels in the usual signature order.
-            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
-            return binder.deferred_errors(recipe.core, inner);
-        }
-        return core while old == inner;
         let count = pool.extra_slice(core).len_usize();
-        if tag == RawTermTag.error_qualified {
-            var known = Vec<TermId>.new();
-            for i in 2usize..count {
-                known.push(self.signature_term(core, i)!);
-            }
-            return pool.error_result(inner, known.as_slice(), .local = self.pt.*.pool_local);
-        }
+        return core while count == 0usize;
         var words = Vec<u32>.new();
         for i in 0usize..count {
-            words.push(pool.extra_word(core, i).unwrap());
+            continue while not pool.extra_is_term(core, i);
+            let old = self.signature_term(core, i)!;
+            let mapped = self.reduce_rows(TypeRef.with_env(old, value.env), depth + 1u32, memo)!;
+            continue while mapped == old;
+            if words.is_empty() {
+                for j in 0usize..count { words.push(pool.extra_word(core, j).unwrap()); }
+            }
+            words.set(i, mapped.raw_u32());
         }
-        words.set(index, inner.raw_u32());
-        pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
+        let mapped = if words.is_empty() {
+            core
+        } else {
+            pool.intern(tag, pool.data_of(core), words.as_slice(), .local = self.pt.*.pool_local)
+        }
+        var result = mapped;
+        if tag == RawTermTag.error_qualified {
+            var inner = self.signature_term(mapped, 0usize)!;
+            var known = Vec<TermId>.new();
+            for i in 2usize..pool.extra_slice(mapped).len_usize() {
+                let member = self.signature_term(mapped, i)!;
+                if pool.sort(member) == .comptime_val {
+                    let recipe = TypeRef.with_env(member, value.env);
+                    if self.instantiate_row(recipe, inner)! is row? do {
+                        inner = row;
+                        continue;
+                    }
+                }
+                known.push(member);
+            }
+            result = pool.error_result(inner, known.as_slice(), .local = self.pt.*.pool_local);
+        }
+        let _ = memo.insert(core, result);
+        result
     }
 
     fn guaranteed_in(
@@ -932,16 +1003,15 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
                         let t = self.signature_term(row.core, i)!;
                         let member = self.component(row, t);
+                        if fc.pool.sort(t) == .comptime_val {
+                            self.cover_recipe(target, member)!;
+                            continue;
+                        }
                         continue while self.accepts_member(target, member);
                         return error ElabErr.TypeMismatch while not (self
                             .guarantees_member(target, member)!);
                     }
                     row = self.component(row, self.signature_term(row.core, 0usize)!);
-                },
-                .deferred_error_result => {
-                    let recipe = self.component(row, self.signature_term(row.core, 0usize)!);
-                    self.cover_recipe(target, recipe)!;
-                    row = self.component(row, self.signature_term(row.core, 1usize)!);
                 },
                 _ => {
                     return error ElabErr.InvalidType while depth == 0usize;
@@ -952,14 +1022,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.BudgetExhausted
     }
 
-    -- The header binder keeps concrete labels outside any postponed
-    -- qualifiers. A handler plan for each concrete label cannot by
-    -- itself discharge an application whose labels are still unknown.
-    fn deferred_tail(*self, row: TypeRef) -> ?TypeRef {
-        return null while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
-        let inner = TermId.from_raw(fc.pool.extra_word(row.core, 0usize)?)?;
-        return null while fc.pool.tag_of(inner) != RawTermTag.deferred_error_result;
-        self.component(row, inner)
+    -- Propagation only needs to cover the still-open members. Concrete
+    -- labels have already been checked against their individual arms.
+    fn pending_members(*self, row: TypeRef) -> ?TypeRef {
+        return null while not self.has_row_call(row.core);
+        let payload = TermId.from_raw(fc.pool.extra_word(row.core, 0usize)?)?;
+        var members = Vec<TermId>.new();
+        for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
+            let member = TermId.from_raw(fc.pool.extra_word(row.core, i)?)?;
+            if fc.pool.sort(member) == .comptime_val { members.push(member); }
+        }
+        let open = fc.pool.error_result(payload, members.as_slice(), .local = self.pt.*.pool_local);
+        self.component(row, open)
     }
 
     -- The handler packet already branches to the checked exit on a
@@ -980,9 +1054,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     -- A specialization can erase the last error label. Recover the
-    -- checked operand at this propagation site before accepting a plain
-    -- value. A newly selected inline branch has no such evidence.
-    fn propagation_template(*self, n: HirNode) -> ?TypeRef {
+    -- checked operand at this site before accepting a plain value.
+    -- A newly selected inline branch has no such evidence. Both match
+    -- and propagation carry their input in the low word.
+    fn row_operand_template(*self, n: HirNode, operation: RawOp) -> ?TypeRef {
         let unit = self.unit.*;
         return null while not unit.normalized_instance.* or unit.owner.* != self.source_owner()
             or n.span == luna_base.ItemRelSpan.SYNTHETIC;
@@ -997,19 +1072,19 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = owned.ref;
         var found: ?TypeRef = null;
         for i in 0usize..body.expr_count() {
-            continue while body.ops_slice()[i].* != RawOp.error_propagate
+            continue while body.ops_slice()[i].* != operation
                 or body.spans_slice()[i].* != n.span;
-            let input = ExprId.new(body.data_slice()[i].*.as(u32))?;
+            let input = ExprId.new(body.data_slice()[i].*'bitvec[0..32].as(u32))?;
             let row = self.value_operand(body.ty_of(input)?)?;
-            return null while fc.pool.tag_of(row.core) != .deferred_error_result;
+            return null while not self.has_row_call(row.core);
             return null while found.is_some() and found != row;
             found = row;
         }
         found
     }
 
-    fn erased_propagation(*self, n: HirNode, actual: TypeRef) -> !ElabErr bool {
-        let prior? = self.propagation_template(n) else { return false; }
+    fn erased_row_operand(*self, n: HirNode, actual: TypeRef, operation: RawOp) -> !ElabErr bool {
+        let prior? = self.row_operand_template(n, operation) else { return false; }
         let pool = fc.pool;
         let unit = self.unit.*;
         var row = prior;
@@ -1028,7 +1103,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let instance = unit.body.body.instance_type(pool, row, unit.subst.as_slice())
             .ok_or(ElabErr.InvalidType)!;
         let reduced = self.call_rows(instance, 0u32)!;
-        return false while pool.tag_of(reduced) matches .deferred_error_result or .error_qualified;
+        return false while pool.tag_of(reduced) matches .error_qualified;
         self.component(instance, reduced) == actual
     }
 
@@ -1040,13 +1115,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- A lambda without a result expectation gets its type from the
         -- tail. Retain the obligation until that type is known.
         let operand = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
-        if not (fc.pool.tag_of(operand.core) matches .error_qualified or .deferred_error_result) {
-            return value while self.erased_propagation(n, operand)!;
+        if not (fc.pool.tag_of(operand.core) matches .error_qualified) {
+            return value while self.erased_row_operand(n, operand, .error_propagate)!;
         }
         if
             self.returns.*.is_none()
                 and not self.frames.is_empty()
-                and (fc.pool.tag_of(operand.core) matches .error_qualified or .deferred_error_result)
+                and (fc.pool.tag_of(operand.core) matches .error_qualified)
         {
             let frame = self.frames.get_ref(self.frames.len() - 1usize).unwrap();
             frame.pending.push(Propagation { site: self.site.*, row: row });
@@ -1528,32 +1603,21 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- its delayed type and the original numbering of runtime holes.
     fn handler_domain(*self, source: TypeRef) -> !ElabErr TypeRef {
         let pool = fc.pool;
-        return source while pool.tag_of(source.core) != .deferred_error_result
-            and self.deferred_tail(source).is_none();
-        var inner = source.core;
+        return source while not self.has_row_call(source.core);
+        let payload = self.signature_term(source.core, 0usize)!;
         var members = Vec<TermId>.new();
-        for _ in 0usize..128usize {
-            pool.tag_of(inner) match {
-                .error_qualified => {
-                    for i in 2usize..pool.extra_slice(inner).len_usize() {
-                        members.push(self.signature_term(inner, i)!);
-                    }
-                    inner = self.signature_term(inner, 0usize)!;
-                },
-                .deferred_error_result => {
-                    let recipe = TypeRef.with_env(self.signature_term(inner, 0usize)!, source.env);
-                    self.recipe_members(recipe, members.ref)!;
-                    inner = self.signature_term(inner, 1usize)!;
-                },
-                _ =>
-                    return TypeRef
-                        .with_env(
-                            pool.error_result(inner, members.as_slice(), .local = self.pt.*.pool_local),
-                            source.env,
-                        ),
+        for i in 2usize..pool.extra_slice(source.core).len_usize() {
+            let term = self.signature_term(source.core, i)!;
+            if pool.sort(term) == .comptime_val {
+                self.recipe_members(TypeRef.with_env(term, source.env), members.ref)!;
+            } else {
+                members.push(term);
             }
         }
-        error ElabErr.BudgetExhausted
+        TypeRef.with_env(
+            pool.error_result(payload, members.as_slice(), .local = self.pt.*.pool_local),
+            source.env,
+        )
     }
 
     fn expr_may_produce_error(*self, id: HirNodeId, depth: u32) -> bool {
@@ -1606,15 +1670,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn error_handler_target(*self, target: ?TypeRef, out: TypeRef) -> ?TypeRef {
         let candidate = self.error_target(target)?;
         return null while not (fc.pool.tag_of(candidate.core)
-            matches .error_qualified or .deferred_error_result);
+            matches .error_qualified);
         var inner = candidate;
         for _ in 0usize..128usize {
             let tag = fc.pool.tag_of(inner.core);
             if tag == RawTermTag.error_qualified {
                 let raw = fc.pool.extra_word(inner.core, 0usize)?;
-                inner = self.component(inner, TermId.from_raw(raw)?);
-            } else if tag == RawTermTag.deferred_error_result {
-                let raw = fc.pool.extra_word(inner.core, 1usize)?;
                 inner = self.component(inner, TermId.from_raw(raw)?);
             } else {
                 break;
@@ -1782,7 +1843,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while total or post.is_some();
             if not self.accepts_member(self.returns.*, member) {
                 return error ElabErr.NotExhaustive while self.accepts_member(source, member);
-                let pending = self.deferred_tail(source).unwrap_or(source);
+                let pending = self.pending_members(source).unwrap_or(source);
                 self.accepts_row(self.returns.*, pending)!;
             }
             let ret_target? = self.error_target(self.returns.*) else { return error ElabErr.NotExhaustive; }
@@ -1974,7 +2035,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- A delayed label can propagate to the same recipe even if
             -- that recipe does not always produce it. Check the source
             -- row, not its union, when proving this relation.
-            let pending = self.deferred_tail(source).unwrap_or(source);
+            let pending = self.pending_members(source).unwrap_or(source);
             self.accepts_row(self.returns.*, pending)!;
         }
         self.packet(n, RawOp.error_elim, .expr(value), packet.as_slice(), out)
@@ -2437,6 +2498,32 @@ test call_rows_merge_concrete_members_and_preserve_the_value_environment {
     }
 }
 
+test closed_rows_execute_helper_calls_before_payload_coercion {
+    let prelude =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "static first:u32=1u32; static second:u32=2u32; enum ProbeErr { Rejected, } "
+        "struct Identity where quote key:lift Type.vars.Any {} "
+        "pure comptime fn select_errors(flag:bool) -> Group<Type> "
+        "{ if flag { [] } else { [ProbeErr] } } "
+        "pure comptime fn labels(quote key:lift Type.vars.Any) -> Group<Type> "
+        "{ select_errors(Identity<key> == Identity<first.ref>) } "
+        "fn next()->!labels(key) u32 where quote key:lift *u32 { 7u32 } ";
+    var code = 0u16;
+    let good = std.fmt.format("{}{}", prelude, "fn run()->u32 { next<first.ref>() }");
+    let _ = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    let nested = std.fmt.format(
+        "{}{}", prelude,
+        "struct Envelope where T { value:T, } "
+        "fn wrap()->Envelope<!labels(key) u32> where quote key:lift *u32 "
+        "{ Envelope<!labels(key) u32> { value: 7u32 } } "
+        "fn run()->u32 { wrap<first.ref>().value + 1u32 }",
+    );
+    let _ = expr_tests.program(nested.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    let wrong = std.fmt.format("{}{}", prelude, "fn run()->u32 { next<second.ref>() }");
+    let bad = expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
 test selected_error_rows_require_the_producers_own_constraints {
     let header =
         "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -2680,7 +2767,7 @@ test multi_error_handler_bare_binding_specializes_per_member {
     }
 }
 
-test deferred_error_result_infers_payload_for_concrete_error_formal_and_rejects_uncovered {
+test dependent_row_infers_payload_for_concrete_error_formal_and_rejects_uncovered {
     var code = 0u16;
     let defs =
         "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "

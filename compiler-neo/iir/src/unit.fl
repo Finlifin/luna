@@ -168,7 +168,6 @@ pub enum RawIirOp {
     drop_call = 75,
     drop_trait_object = 76,
     runtime_check = 77,
-    abort_oom = 78,
     drop_call_ptr = 79,
     ptr_elem = 80,
     union_init = 81,
@@ -301,7 +300,6 @@ impl RawIirOp {
             .drop_call => "drop_call",
             .drop_trait_object => "drop_trait_object",
             .runtime_check => "runtime_check",
-            .abort_oom => "abort_oom",
             .drop_call_ptr => "drop_call_ptr",
             .ptr_elem => "ptr_elem",
             .union_init => "union_init",
@@ -327,8 +325,7 @@ impl RawIirOp {
             or .local
             or .fn_ref
             or .static_addr
-            or .optional_absent
-            or .abort_oom => false,
+            or .optional_absent => false,
             .const_addr
             or .block
             or .let_local

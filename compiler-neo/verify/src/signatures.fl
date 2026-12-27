@@ -1009,12 +1009,6 @@ impl Signature {
                     }
                 },
 
-                tag == RawTermTag.deferred_error_result => {
-                    errors.push(term(pool, t, 0usize)!.raw_u32());
-                    t = term(pool, t, 1usize)!;
-                    continue;
-                },
-
                 tag == RawTermTag.effect_qualified => {
                     var at = 2usize;
                     let end = pool.extra_slice(t).len_usize();

@@ -4,7 +4,7 @@
     2. 热/冷 `SoaVec`、懒列 `envs` 与 4B `StableVariantPatternView`（含坏包 `.invalid` 折叠）；
     3. `FlowTx` `Linear` 提交/回滚、懒列归零释放与嵌套提交后外层回滚的 `epoch` 严格单调性；
     4. `FlowDisplay` 纯 Lisp S-expression 平衡括号与字符串转义；
-    5. 全 84 条 `RawIirOp` (`0..=83`) 映射与 `IirUnit -> FlowGraph` 降级 + 结构校验；
+    5. 所有有效 `RawIirOp` (`0..=83`，保留 78) 映射与 `IirUnit -> FlowGraph` 降级 + 结构校验；
     6. HO-DOSL `separated`/`noalias`/`ReadOnly` 状态链拆分；
     7. 跨 CGU `InlineSummary` 5 门禁（DR-0017 ISA、`CertifiedBound`、cold/never）+ RVSDG `Lambda` 拼接与 DropNode 合并；
     8. PLDI '26 `NestingTree` 自由变量祖先不变量与 `earliest_scope`；
@@ -456,13 +456,20 @@ test sexpr_display_escaping_and_pure_lisp_formatting {
     std.panic.assert(text.contains("\"validate_\\\"utf8\\\"\""));
 }
 
-test all_84_raw_iir_ops_mapping_and_lowering {
+test all_live_raw_iir_ops_mapping_and_lowering {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);
 
-    -- 验证全部 84 条 RawIirOp (0..=83) 均可无遗漏映射到合法 FlowOpKind
-    for code in 0u8..84u8 {
-        let raw_op = RawIirOp.try_from(code).unwrap();
+    -- Wire code 78 belonged to the retired allocator-specific abort.
+    -- Reject it and every unassigned byte before lowering any operation.
+    for i in 0usize..256usize {
+        let code = i.as(u8);
+        let decoded = RawIirOp.try_from(code);
+        if code == 78u8 or code > RawIirOp.enum_variant_index.code() {
+            std.panic.assert(decoded.is_none());
+            continue;
+        }
+        let raw_op = decoded.unwrap();
         let mapped = map_raw_iir_op(raw_op);
         std.panic.assert(FlowOpKind.decode(mapped.code()).is_some());
     }

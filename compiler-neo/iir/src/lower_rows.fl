@@ -1,23 +1,11 @@
 {-
-    The standard library binding supplies all three identities. Neither
-    a spelling nor an empty physical environment proves this policy.
-    Decide only the closed one-argument recipe from the frozen signature.
-    Other delayed calls still have to pass the ordinary comptime gate.
+    Materialize the selected declaration's verified runtime types. The
+    frontend owns comptime invocation, including nested type operands.
 -}
 use lower.Lower;
 use luna_base.{DeclId, GlobalRuntimeId}
-use luna_body_ir.{BodyIr, LocalIdx, RawOp}
-use luna_comptime.{
-    ComptimeErr,
-    ComptimeVal,
-    HostObserveReply,
-    HostObserveReq,
-    VmBudget,
-    compile_body_to_bc,
-    comptime_host_observe,
-    comptime_side_effect,
-    eval_body_comptime,
-}
+use luna_body_ir.RawOp;
+use luna_elab.{InstanceTypes, SpecializedType}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{
     InferenceArena,
@@ -34,700 +22,11 @@ use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_type, signature_pha
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 
-pub struct AllocationContract {
-    pub decider: DeclId,
-    pub default_allocator: GlobalRuntimeId,
-    pub allocation_error: TypeId,
-}
-
-derive Clone, Copy, Eq, Debug for AllocationContract;
-
-struct Resolved {
-    ty: TypeRef,
-    abort_oom: bool = false,
-    row_emptied: bool = false,
-}
-
-derive Clone, Copy for Resolved;
-
-struct Rewrite {
-    core: TermId,
-    changed: bool = false,
-    abort_oom: bool = false,
-    row_emptied: bool = false,
-}
-
-derive Clone, Copy for Rewrite;
-
-struct RecipeOutcome {
-    abort_oom: bool = false,
-    emptied: bool = false,
-}
-
-derive Clone, Copy for RecipeOutcome;
-
-struct DeferredRowResolver {
-    fc: ?*Fcu = null,
-    allocation: ?AllocationContract = null,
-}
-
-derive Clone, Copy for DeferredRowResolver;
-
 fn item(pool: *SemanticPool, core: TermId, index: usize) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(core, index).ok_or(IirVerifyErr.MalformedTypeRef)!;
     let t = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
     return error IirVerifyErr.MalformedTypeRef while not pool.contains(t);
     t
-}
-
-fn replace_first(pool: *SemanticPool, core: TermId, tag: RawTermTag, first: TermId) -> TermId {
-    let count = pool.extra_slice(core).len_usize();
-    var words = Vec<u32>.with_capacity(count);
-    words.push(first.raw_u32());
-    for i in 1usize..count {
-        words.push(pool.extra_word(core, i).unwrap());
-    }
-    pool.intern(tag, pool.data_of(core), words.as_slice())
-}
-
-fn subst_holes(term: TermId, repls: Slice<TermId>, depth: u32) -> !IirVerifyErr TermId
-where
-    quote fc: *Fcu,
-    requires separated(union_view(fc.pool, fc.pool.bindings_view()), repls),
-    outcomes modify(fc.pool, .external) and kill(fc.pool.bindings_view()) and read(repls) and heap_effect(),
-{
-    let pool = fc.pool;
-    return error IirVerifyErr.MalformedTypeRef while depth >= 128u32;
-    let tag = pool.tag_of(term);
-    if tag == RawTermTag.hole {
-        let data = pool.data_of(term);
-        if data / 65_536u32 == 2u32 {
-            let idx = data'bitvec[0..16].as(usize);
-            return repls[idx].* while idx < repls.len();
-        }
-        return term;
-    }
-    if data_is_term(tag) {
-        let inner = TermId.from_raw(pool.data_of(term)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let mapped = subst_holes<fc>(inner, repls, depth + 1u32)!;
-        return term while mapped == inner;
-        return pool.alloc_term(tag, mapped.raw_u32());
-    }
-    let count = pool.extra_slice(term).len_usize();
-    return term while count == 0usize;
-    var words = Vec<u32>.with_capacity(count);
-    var changed = false;
-    for i in 0usize..count {
-        let raw = pool.extra_word(term, i).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        if pool.extra_is_term(term, i) {
-            let child = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            let mapped = subst_holes<fc>(child, repls, depth + 1u32)!;
-            changed = changed or mapped != child;
-            words.push(mapped.raw_u32());
-        } else {
-            words.push(raw);
-        }
-    }
-    return term while not changed;
-    pool.intern(tag, pool.data_of(term), words.as_slice())
-}
-
-fn merge_env_repls(
-    repls: Slice<TypeRef>,
-    cores: *Vec<TermId>,
-) -> !IirVerifyErr RuntimeEnvId where quote fc: *Fcu {
-    let pool = fc.pool;
-    var any_env = false;
-    for i in 0usize..repls.len() {
-        any_env = any_env or repls[i].*.has_runtime_env();
-    }
-    if not any_env {
-        for i in 0usize..repls.len() {
-            cores.push(repls[i].core.*);
-        }
-        return RuntimeEnvId.empty;
-    }
-    var atoms = Vec<RuntimeAtom>.new();
-    for i in 0usize..repls.len() {
-        let r = repls[i].*;
-        if not r.has_runtime_env() {
-            cores.push(r.core);
-            continue;
-        }
-        let n = pool.env_len(r.env);
-        var local_map = Vec<TermId>.with_capacity(n);
-        for j in 0usize..n {
-            let atom = pool.env_atom(r.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-            var slot = atoms.len();
-            for k in 0usize..atoms.len() {
-                if atoms.get(k) == atom {
-                    slot = k;
-                    break;
-                }
-            }
-            if slot == atoms.len() {
-                atoms.push(atom);
-            }
-            local_map.push(pool.runtime_hole(slot.as(u16)));
-        }
-        cores.push(subst_holes<fc>(r.core, local_map.as_slice(), 0u32)!);
-    }
-    pool.intern_env(atoms.as_slice())
-}
-
-fn canonicalize_arg_term(
-    t: TypeRef,
-    atoms_map: *Vec<RuntimeAtom>,
-) -> !IirVerifyErr ?TermId where quote fc: *Fcu {
-    let pool = fc.pool;
-    return null while not closed_concrete_identity(pool, t);
-    return t.core while not t.has_runtime_env();
-    let n = pool.env_len(t.env);
-    var repls = Vec<TermId>.with_capacity(n);
-    for i in 0usize..n {
-        let atom = pool.env_atom(t.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        if atom.global_tag() is tag? do {
-            repls.push(pool.alloc_term(tag, atom.payload_a));
-        } else {
-            var slot = atoms_map.len();
-            for k in 0usize..atoms_map.len() {
-                if atoms_map.get(k) == atom {
-                    slot = k;
-                    break;
-                }
-            }
-            if slot == atoms_map.len() {
-                atoms_map.push(atom);
-            }
-            repls.push(pool.alloc_term(RawTermTag.rigid_runtime, slot.as(u32)));
-        }
-    }
-    subst_holes<fc>(t.core, repls.as_slice(), 0u32)!
-}
-
-fn closed_concrete_identity(pool: *SemanticPool, t: TypeRef) -> bool {
-    var stack = Vec<Tuple<TermId, u32>>.new();
-    var seen = Vec<u64>.new();
-    stack.push((t.core, 0u32));
-    while stack.pop() is frame? do {
-        let (id, frames) = frame;
-        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
-        continue while seen.as_slice().contains(key.ref);
-        return false while seen.len() >= 4096usize;
-        seen.push(key);
-        return false while not pool.contains(id);
-        let tag = pool.tag_of(id);
-        if tag matches .bound or .bound_large {
-            let (level, _, _) = pool.bound_parts(id);
-            return false while level >= frames;
-            continue;
-        }
-        if tag == RawTermTag.hole {
-            let data = pool.data_of(id);
-            return false while data / 65_536u32 != 2u32;
-            let slot = data'bitvec[0..16].as(usize);
-            return false while pool.env_atom(t.env, slot).is_none();
-            continue;
-        }
-        return false while tag
-            matches .rigid_type
-            or .rigid_value
-            or .rigid_runtime
-            or .comptime_call
-            or .associated_type
-            or .associated_value
-            or .associated_type_call;
-        if data_is_term(tag) {
-            let child? = TermId.from_raw(pool.data_of(id)) else { return false; }
-            stack.push((child, frames));
-        }
-        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
-        for i in 0usize..pool.extra_slice(id).len_usize() {
-            continue while not pool.extra_is_term(id, i);
-            let raw? = pool.extra_word(id, i) else { return false; }
-            let child? = TermId.from_raw(raw) else { return false; }
-            stack.push((child, inner));
-        }
-    }
-    true
-}
-
-fn param_actual_index(
-    pool: *SemanticPool,
-    body: *BodyIr,
-    slot: LocalIdx,
-    actuals: Slice<TypeRef>,
-    where_count: usize,
-) -> ?usize {
-    let locals = body.locals_slice();
-    return null while slot.index() >= locals.len();
-    let meta = locals[slot.index()].*;
-    if meta.is_env_param {
-        let env_params = body.env_params_slice();
-        for i in 0usize..env_params.len() {
-            continue while env_params[i].local.* != slot;
-            let hole = env_params[i].hole_index.*.as(u32);
-            var seen = 0u32;
-            for j in 0usize..actuals.len() {
-                continue while pool.sort(actuals[j].core.*) != .runtime_val;
-                return j while seen == hole;
-                seen += 1u32;
-            }
-            return null;
-        }
-        return null;
-    }
-    return null while not meta.is_param;
-    var ordinal = 0usize;
-    for i in 0usize..slot.index() {
-        let m = locals[i].*;
-        if m.is_param and not m.is_env_param {
-            ordinal += 1usize;
-        }
-    }
-    let pos = where_count + ordinal;
-    return pos while pos < actuals.len();
-    null
-}
-
-fn body_subst_type(
-    body: *BodyIr,
-    t: TypeRef,
-    decl: DeclId,
-    actuals: Slice<TypeRef>,
-    where_count: usize,
-) -> !IirVerifyErr ?TypeRef where quote fc: *Fcu {
-    let pool = fc.pool;
-    return null while pool.sort(t.core) != .ty;
-    var cur = t;
-    if cur.has_runtime_env() {
-        let n = pool.env_len(cur.env);
-        var repls = Vec<TypeRef>.with_capacity(n);
-        for i in 0usize..n {
-            let atom? = pool.env_atom(cur.env, i) else { return null; }
-            let param_idx: ?usize = if atom.kind == .rigid_param and atom.payload_a == decl.raw_u32() {
-                var seen = 0u32;
-                var found: ?usize = null;
-                for j in 0usize..actuals.len() {
-                    continue while pool.sort(actuals[j].core.*) != .runtime_val;
-                    if seen == atom.payload_b {
-                        found = j;
-                        break;
-                    }
-                    seen += 1u32;
-                }
-                found
-            } else if atom.kind == .local_slot and atom.payload_b == 0u32 {
-                if LocalIdx.new(atom.payload_a) is local_id? do {
-                    param_actual_index(pool, body, local_id, actuals, where_count)
-                } else {
-                    null
-                }
-            } else {
-                null
-            }
-            if param_idx is idx? do {
-                return null while idx >= actuals.len() or pool.sort(actuals[idx].core.*) != .runtime_val;
-                repls.push(actuals[idx].*);
-            } else {
-                let single = [atom];
-                let one_env = pool.intern_env(single.as_slice());
-                repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
-            }
-        }
-        var cores = Vec<TermId>.new();
-        let merged_env = merge_env_repls<fc>(repls.as_slice(), cores.ref)!;
-        let mapped_core = subst_holes<fc>(cur.core, cores.as_slice(), 0u32)!;
-        cur = TypeRef.with_env(mapped_core, merged_env);
-    }
-    return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
-    let inst = pool.try_instantiate(cur, actuals)! {
-        _ => return null,
-    }
-    inst
-}
-
-fn extract_frozen_list(pool: *SemanticPool, value: TermId, out: *Vec<TermId>) -> bool {
-    var stack = Vec<TermId>.new();
-    stack.push(value);
-    var fuel = 4096usize;
-    while stack.pop() is cur? do {
-        return false while fuel == 0usize or not pool.contains(cur);
-        fuel -= 1usize;
-        let tag = pool.tag_of(cur);
-        if tag == RawTermTag.error_row {
-            let end = pool.extra_slice(cur).len_usize();
-            for i in 1usize..end {
-                let raw? = pool.extra_word(cur, i) else { return false; }
-                let child? = TermId.from_raw(raw) else { return false; }
-                return false while pool.sort(child) != .ty
-                    or not closed_concrete_identity(pool, TypeRef.pure_core(child));
-                out.push(child);
-            }
-            continue;
-        }
-        let concat = tag == RawTermTag.val_list_concat;
-        let nominal_list = tag == RawTermTag.val_nominal and pool.extra_word(cur, 1usize) == u32.MAX;
-        return false while not concat and not nominal_list;
-        let start = if nominal_list { 3usize } else { 2usize }
-        let end = pool.extra_slice(cur).len_usize();
-        if concat {
-            var i = end;
-            while i > start {
-                i -= 1usize;
-                let raw? = pool.extra_word(cur, i) else { return false; }
-                let child? = TermId.from_raw(raw) else { return false; }
-                stack.push(child);
-            }
-        } else {
-            for i in start..end {
-                let raw? = pool.extra_word(cur, i) else { return false; }
-                let child? = TermId.from_raw(raw) else { return false; }
-                return false while pool.sort(child) != .ty
-                    or not closed_concrete_identity(pool, TypeRef.pure_core(child));
-                out.push(child);
-            }
-        }
-    }
-    true
-}
-
-fn specialize_body_env_constants(
-    body: *BodyIr,
-    decl: DeclId,
-    actuals: Slice<TypeRef>,
-    where_count: usize,
-    atoms_map: *Vec<RuntimeAtom>,
-) -> !IirVerifyErr bool where quote fc: *Fcu {
-    let pool = fc.pool;
-    let count = body.expr_count();
-    for idx in 0usize..count {
-        let op = body.ops_slice()[idx].*;
-        continue while not (op matches .type_value or .comptime_value or .staged_value);
-        let raw = body.data_slice()[idx].*;
-        let core? = TermId.from_raw(raw'bitvec[0..32].as(u32)) else { return false; }
-        let env? = RuntimeEnvId.new(raw'bitvec[32..64].as(u32)) else { return false; }
-        let t = TypeRef.with_env(core, env);
-        continue while not t.has_runtime_env() and luna_pool.all_closed(pool, [t.core].as_slice());
-        let sub? = body_subst_type<fc>(body, t, decl, actuals, where_count)! else { return false; }
-        let pure_core? = canonicalize_arg_term<fc>(sub, atoms_map)! else { return false; }
-        body.data_slice()[idx].* = luna_body_ir.pack2(pure_core.raw_u32(), RuntimeEnvId.empty.raw_u32());
-    }
-    true
-}
-
-fn observe_iir_comptime(req: HostObserveReq) -> HostObserveReply where quote fc: *Fcu {
-    let reject = HostObserveReply.rejected(ComptimeErr.HostFailed);
-    req match {
-        .read_text(sym) => {
-            let text? = fc.strings.get(sym) else { return reject; }
-            .text(String.from_str(text))
-        },
-        .intern_text(text) => {
-            let sym = fc.strings.intern(text)! {
-                _ => return reject,
-            }
-            return HostObserveReply.symbol(sym);
-        },
-        .decl_sig(id) => {
-            let sig? = fc.decls.signature(id) else { return reject; }
-            .ready(ComptimeVal.from_term_id(sig.term()))
-        },
-        .reflect_type(t) => {
-            return reject while not fc.pool.contains(t);
-            .ready(ComptimeVal.from_term_id(t))
-        },
-        .check_application { head: _, term } => {
-            return reject while not fc.pool.contains(term);
-            .ready(ComptimeVal.from_term_id(term))
-        },
-        .type_layout(t) => {
-            let size: ?u64 = t match {
-                .ty_usize or .ty_isize => fc.target.pointer_bytes().as(u64),
-                .ty_bool or .ty_u8 or .ty_i8 => 1u64,
-                .ty_u16 or .ty_i16 or .ty_f16 or .ty_bf16 => 2u64,
-                .ty_u32 or .ty_i32 or .ty_f32 or .ty_char => 4u64,
-                .ty_u64 or .ty_i64 or .ty_f64 => 8u64,
-                .ty_u128 or .ty_i128 => 16u64,
-                _ => null,
-            }
-            let bytes? = size else { return reject; }
-            let val? = ComptimeVal.from_u64(bytes, .size = true) else { return reject; }
-            .ready(val)
-        },
-        .ensure_body(id) or .ensure_instance { declaration: id, instance: _ } => {
-            if fc.decls.source(id) is src? do {
-                return HostObserveReply
-                    .rejected(ComptimeErr.PhaseMismatch) while not src.owner.modifiers.is_comptime;
-            }
-            let loaded = fc.body_or_load(id)! {
-                _ => return reject,
-            }
-            let guard? = loaded else { return reject; }
-            return reject while guard.view().flags.*.has_inline_control;
-            let bc = compile_body_to_bc(guard.view())! {
-                _ => return reject,
-            }
-            return HostObserveReply.bytecode(bc);
-        },
-        _ => reject,
-    }
-}
-
-fn eval_deferred_row_via_vm(
-    decl: DeclId,
-    actuals: Slice<TypeRef>,
-    where_count: usize,
-) -> !IirVerifyErr ?Vec<TermId> where quote fc: *Fcu {
-    let pool = fc.pool;
-    var atoms_map = Vec<RuntimeAtom>.new();
-    var pure_args = Vec<TermId>.with_capacity(actuals.len());
-    for i in 0usize..actuals.len() {
-        let arg? = canonicalize_arg_term<fc>(actuals[i].*, atoms_map.ref)! else { return null; }
-        pure_args.push(arg);
-    }
-
-    let snap: ?BodyIr = do {
-        let loaded = fc.body_or_load(decl)! {
-            _ => return null,
-        }
-        let guard? = loaded else { return null; }
-        guard.view().try_snapshot()! {
-            _ => return null,
-        }
-    }
-    let owned? = snap else { return null; }
-    return null while owned.flags.has_inline_control or owned.root.is_none();
-
-    return null while not specialize_body_env_constants<
-        fc>(owned.ref, decl, actuals, where_count, atoms_map.ref)!;
-
-    let param_count = owned.param_count.as(usize);
-    let all_args = pure_args.as_slice();
-    let call_args: Slice<TermId> = when {
-        param_count == all_args.len() => all_args,
-        where_count <= all_args.len() and param_count == all_args.len() - where_count => {
-            let sub? = all_args.slice(where_count, all_args.len()) else { return null; }
-            sub
-        },
-        else => return null,
-    }
-
-    var budget = VmBudget.default_budget();
-    let outcome = eval_body_comptime(fc.pool, owned.ref, call_args, budget.ref)# {
-        comptime_host_observe(req, _k) => resume observe_iir_comptime<fc>(req),
-        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
-    }
-    let result = outcome! {
-        _ => return null,
-    }
-
-    var members = Vec<TermId>.new();
-    return null while not extract_frozen_list(pool, result, members.ref);
-    members
-}
-
-impl DeferredRowResolver {
-    fn eval_recipe(
-        self,
-        pool: *SemanticPool,
-        recipe: TermId,
-        env: RuntimeEnvId,
-        out: *Vec<TermId>,
-    ) -> !IirVerifyErr RecipeOutcome {
-        return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call;
-        let span_len = pool.extra_slice(recipe).len_usize();
-        return error IirVerifyErr.PendingComptimeType while span_len < 4usize;
-        let decl =
-            DeclId.new(pool.extra_word(recipe, 0usize).unwrap()).ok_or(IirVerifyErr.PendingComptimeType)!;
-        let n_types = pool.extra_word(recipe, 2usize).unwrap().as(usize);
-        let n_args = pool.extra_word(recipe, 3usize).unwrap().as(usize);
-        return error IirVerifyErr.PendingComptimeType while span_len != 4usize + n_types + n_args;
-
-        if self.allocation is policy? do {
-            if decl == policy.decider and n_types == 0usize and n_args == 1usize {
-                let singleton = policy.defaulted(pool, recipe, env)!;
-                if singleton {
-                    return RecipeOutcome { abort_oom: true, emptied: true }
-                }
-                let alloc = policy.allocation_error.term();
-                return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
-                out.push(alloc);
-                return RecipeOutcome {}
-            }
-        }
-
-        let fc? = self.fc else { return error IirVerifyErr.PendingComptimeType; }
-        let parent = TypeRef.with_env(recipe, env);
-        var actuals = Vec<TypeRef>.with_capacity(n_types + n_args);
-        for k in 0usize..n_types + n_args {
-            let raw_arg = item(pool, recipe, 4usize + k)!;
-            actuals.push(component_ref(pool, parent, raw_arg));
-        }
-
-        let resolved? = eval_deferred_row_via_vm<fc>(decl, actuals.as_slice(), n_types)! else {
-            return error IirVerifyErr.PendingComptimeType;
-        }
-        for i in 0usize..resolved.len() {
-            out.push(resolved.get(i).unwrap());
-        }
-        RecipeOutcome { abort_oom: false, emptied: resolved.is_empty() }
-    }
-
-    fn rewrite(
-        self,
-        pool: *SemanticPool,
-        core: TermId,
-        env: RuntimeEnvId,
-        depth: usize,
-    ) -> !IirVerifyErr Rewrite {
-        return error IirVerifyErr.MalformedTypeRef while depth >= 128usize;
-        let outer = pool.tag_of(core);
-        if outer == RawTermTag.effect_qualified {
-            let inner = item(pool, core, 0usize)!;
-            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = replace_first(pool, core, RawTermTag.effect_qualified, next.core);
-            return Rewrite {
-                core: rebuilt,
-                changed: true,
-                abort_oom: next.abort_oom,
-                row_emptied: next.row_emptied,
-            }
-        }
-        if outer == RawTermTag.function {
-            let ret = item(pool, core, 0usize)!;
-            let next = self.rewrite(pool, ret, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = replace_first(pool, core, RawTermTag.function, next.core);
-            return Rewrite { core: rebuilt, changed: true, abort_oom: false, row_emptied: false }
-        }
-        if outer matches .pure_function or .unsafe_function or .optional or .pointer {
-            let inner = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            return error IirVerifyErr.MalformedTypeRef while not pool.contains(inner);
-            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = pool.alloc_term(outer, next.core.raw_u32());
-            return Rewrite { core: rebuilt, changed: true, abort_oom: false, row_emptied: false }
-        }
-
-        let row = outer == RawTermTag.error_row;
-        return Rewrite {
-            core: core,
-        } while not row
-            and outer != RawTermTag.error_qualified
-            and outer != RawTermTag.deferred_error_result;
-
-        var members = Vec<TermId>.new();
-        var base = core;
-        var alloc_removed = false;
-        var any_emptied = false;
-        var changed = false;
-
-        for _ in 0usize..128usize {
-            if not row {
-                base = value_core(pool, base)!;
-            }
-            let tag = pool.tag_of(base);
-            if tag == RawTermTag.deferred_error_result {
-                let recipe = item(pool, base, 0usize)!;
-                let outcome = self.eval_recipe(pool, recipe, env, members.ref)!;
-                alloc_removed = alloc_removed or outcome.abort_oom;
-                any_emptied = any_emptied or outcome.emptied;
-                changed = true;
-                base = item(pool, base, 1usize)!;
-                continue;
-            }
-
-            break while tag != RawTermTag.error_qualified and tag != RawTermTag.error_row;
-            let start = if row { 1usize } else { 2usize }
-            for i in start..pool.extra_slice(base).len_usize() {
-                let t = item(pool, base, i)!;
-
-                if row and pool.tag_of(t) == RawTermTag.comptime_call {
-                    let outcome = self.eval_recipe(pool, t, env, members.ref)!;
-                    alloc_removed = alloc_removed or outcome.abort_oom;
-                    any_emptied = any_emptied or outcome.emptied;
-                    changed = true;
-                } else {
-                    members.push(t);
-                }
-            }
-
-            break while row;
-            base = item(pool, base, 0usize)!;
-        }
-
-        if not row and pool.tag_of(base) == RawTermTag.effect_qualified {
-            let inner = self.rewrite(pool, base, env, depth + 1usize)!;
-            if inner.changed {
-                base = inner.core;
-                changed = true;
-                alloc_removed = alloc_removed or inner.abort_oom;
-                any_emptied = any_emptied or inner.row_emptied;
-            }
-        }
-
-        return Rewrite { core: core } while not changed;
-
-        var alloc_required = false;
-        if self.allocation is policy? do {
-            let alloc = policy.allocation_error.term();
-            for i in 0usize..members.len() {
-                if members.get(i).unwrap() == alloc {
-                    alloc_required = true;
-                    break;
-                }
-            }
-        }
-
-        let emptied = any_emptied and members.is_empty();
-        if row {
-            base = canonical_error_row(pool, members.as_slice());
-            return Rewrite { core: base, changed: true, abort_oom: false, row_emptied: emptied }
-        }
-
-        base = pool.error_result(base, members.as_slice());
-        Rewrite {
-            core: base,
-            changed: true,
-            abort_oom: alloc_removed and not alloc_required,
-            row_emptied: emptied,
-        }
-    }
-
-    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
-        let next = self.rewrite(pool, ty.core, ty.env, 0usize)!;
-        return Resolved { ty: ty } while not next.changed;
-
-        -- Eliminating a quote hole may renumber remaining holes.
-        let result =
-            pool.try_instantiate(TypeRef.with_env(next.core, ty.env), Slice<TypeRef>.empty()).unwrap();
-        Resolved { ty: result, abort_oom: next.abort_oom, row_emptied: next.row_emptied }
-    }
-}
-
-impl AllocationContract {
-    fn defaulted(self, pool: *SemanticPool, recipe: TermId, env: RuntimeEnvId) -> !IirVerifyErr bool {
-        return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call
-            or pool.extra_word(recipe, 0usize) != self.decider.raw_u32()
-            or pool.extra_word(recipe, 2usize) != 0u32
-            or pool.extra_word(recipe, 3usize) != 1u32
-            or pool.extra_slice(recipe).len() != 5u32;
-        let arg = item(pool, recipe, 4usize)!;
-        let data = pool.data_of(arg);
-        let tag = pool.tag_of(arg);
-        return data == self.default_allocator.raw_u32() while tag == RawTermTag.runtime_global_addr;
-        return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.hole
-            or data / 65536u32 != 2u32;
-        let slot = data'bitvec[0..16].as(usize);
-        let atom = pool.env_atom(env, slot).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        atom.kind == .global_addr and atom.payload_a == self.default_allocator.raw_u32()
-    }
-
-    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
-        DeferredRowResolver { fc: null, allocation: self }.resolve(pool, ty)
-    }
 }
 
 -- A reachability path refers to a verified source signature, not
@@ -759,92 +58,25 @@ test runtime_carriers_discard_only_verified_reach_paths {
     std.panic.assert_eq(value_core(pool.ref, formal).unwrap(), formal);
 }
 
-test allocation_contract_resolves_nested_effect_and_callable_carriers {
-    var pool = SemanticPool.new();
-    let decider = DeclId.new(10u32).unwrap();
-    let other_decider = DeclId.new(11u32).unwrap();
-    let alloc_decl = DeclId.new(12u32).unwrap();
-    let op_decl = DeclId.new(13u32).unwrap();
-    let alloc_term = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
-    let policy = AllocationContract {
-        decider: decider,
-        default_allocator: GlobalRuntimeId.new(901u32).unwrap(),
-        allocation_error: TypeId.from_term(pool.ref, alloc_term).unwrap(),
+fn publish_pure_signature(fc: *Fcu, id: DeclId, result: TermId, args: Slice<TermId>) {
+    let pool = fc.pool;
+    var words = Vec<u32>.new();
+    words.push(result.raw_u32());
+    words.push(args.len().as(u32));
+    for i in 0usize..args.len() {
+        words.push(args[i].*.raw_u32());
     }
-    let default_atoms = [RuntimeAtom.global_addr(policy.default_allocator)];
-    let default_env = pool.intern_env(default_atoms.as_slice());
-    let custom_atoms = [RuntimeAtom.global_addr(GlobalRuntimeId.new(902u32).unwrap())];
-    let custom_env = pool.intern_env(custom_atoms.as_slice());
-
-    let hole = pool.runtime_hole(0u16);
-    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 1u32, hole.raw_u32()];
-    let delayed = pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
-    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
-    let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
-    let pair = [delayed.raw_u32(), reached.raw_u32()];
-    let deferred = pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice());
-
-    -- Effect-qualified deferred result preserves abort_oom and strips reachability.
-    let eff_deferred = pool.effect_result(deferred, op_decl, Slice<TermId>.empty());
-    let eff_default = policy.resolve(pool.ref, TypeRef.with_env(eff_deferred, default_env)).unwrap();
-    std.panic.assert(eff_default.abort_oom);
-    std.panic.assert(eff_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(eff_default.ty.core), RawTermTag.effect_qualified);
-    std.panic.assert_eq(pool.extra_word(eff_default.ty.core, 0usize), TermId.ty_u32.raw_u32());
-
-    let eff_custom = policy.resolve(pool.ref, TypeRef.with_env(eff_deferred, custom_env)).unwrap();
-    std.panic.assert(not eff_custom.abort_oom);
-    std.panic.assert(eff_custom.ty.env.is_empty());
-    let eff_custom_inner = TermId.from_raw(pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
-
-    -- Pure function & optional carriers resolve deferred return types without leaking holes.
-    let fn_words = [deferred.raw_u32(), 0u32];
-    let fn_core = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
-    let pure_fn = pool.alloc_term(RawTermTag.pure_function, fn_core.raw_u32());
-    let fn_default = policy.resolve(pool.ref, TypeRef.with_env(pure_fn, default_env)).unwrap();
-    std.panic.assert(not fn_default.abort_oom);
-    std.panic.assert(fn_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(fn_default.ty.core), RawTermTag.pure_function);
-    let inner_fn = TermId.from_raw(pool.data_of(fn_default.ty.core)).unwrap();
-    std.panic.assert_eq(pool.extra_word(inner_fn, 0usize), TermId.ty_u32.raw_u32());
-
-    let opt_deferred = pool.alloc_term(RawTermTag.optional, deferred.raw_u32());
-    let opt_default = policy.resolve(pool.ref, TypeRef.with_env(opt_deferred, default_env)).unwrap();
-    std.panic.assert(opt_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(opt_default.ty.core), RawTermTag.optional);
-    std.panic.assert_eq(pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
-
-    -- Unrelated decider inside nested carrier stays fail-closed.
-    var unrelated = policy;
-    unrelated.decider = other_decider;
-    std
-        .panic
-        .assert(
-            unrelated.resolve(pool.ref, TypeRef.with_env(eff_deferred, default_env))
-                matches error IirVerifyErr.PendingComptimeType,
-        );
-    std
-        .panic
-        .assert(
-            unrelated.resolve(pool.ref, TypeRef.with_env(pure_fn, default_env))
-                matches error IirVerifyErr.PendingComptimeType,
-        );
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let ct = pool.alloc_term(RawTermTag.comptime_function, sig.raw_u32());
+    let qualified = pool.alloc_term(RawTermTag.pure_function, ct.raw_u32());
+    std.panic.assert(fc.decls.set_signature(id, TypeId.from_term(pool, qualified).unwrap()));
 }
 
-test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
-    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let pool = fc.ref.pool;
-
-    let id_decl = fc.ref.decls.add();
-    let decider_decl = fc.ref.decls.add();
-    let default_global = GlobalRuntimeId.new(777u32).unwrap();
-    let custom_global = GlobalRuntimeId.new(778u32).unwrap();
-    let err_decl = fc.ref.decls.add();
-    let err_ty = pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32());
-
+fn publish_decision(fc: *Fcu, decider_decl: DeclId, default_global: GlobalRuntimeId) -> DeclId {
+    let id_decl = fc.decls.add();
+    let pool = fc.pool;
+    let params = [TermId.ty_any, TermId.ty_type];
+    publish_pure_signature(fc, decider_decl, TermId.ty_error_row, params.as_slice());
     -- Build a frozen BodyIr equivalent to:
     --   pure comptime fn DecideCustomErr(quote ctx: lift Any, E: Type) -> List<Type> {
     --       if Id<ctx> == Id<DEFAULT> { [] } else { [E] }
@@ -927,9 +159,92 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
             .packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), TypeRef.pure_core(TermId.ty_error_row))
             .unwrap();
     let body = builder.finish(branch).unwrap();
-    std.panic.assert(fc.ref.decls.set_body(decider_decl, body));
+    std.panic.assert(fc.decls.set_body(decider_decl, body));
 
-    -- Recipe: DecideCustomErr(hole(0), err_ty) -> deferred_error_result(recipe, void)
+    id_decl
+}
+
+test nested_effect_and_callable_carriers_use_frozen_declarations {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let decider = fc.decls.add();
+    let alloc_decl = fc.decls.add();
+    let op_decl = fc.decls.add();
+    let alloc_term = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
+    let default_global = GlobalRuntimeId.new(901u32).unwrap();
+    let _ = publish_decision(fc.ref, decider, default_global);
+    let resolver = InstanceTypes { fc: fc.ref }
+    let default_atoms = [RuntimeAtom.global_addr(default_global)];
+    let default_env = pool.intern_env(default_atoms.as_slice());
+    let custom_atoms = [RuntimeAtom.global_addr(GlobalRuntimeId.new(902u32).unwrap())];
+    let custom_env = pool.intern_env(custom_atoms.as_slice());
+
+    let hole = pool.runtime_hole(0u16);
+    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 2u32, hole.raw_u32(), alloc_term.raw_u32()];
+    let delayed = pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
+    let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
+    let deferred = pool.error_result(reached, [delayed].as_slice());
+
+    -- Effect-qualified deferred result strips the verified reachability path.
+    let eff_deferred = pool.effect_result(deferred, op_decl, Slice<TermId>.empty());
+    let eff_default = resolver.resolve(TypeRef.with_env(eff_deferred, default_env)).unwrap();
+    std.panic.assert(eff_default.row_emptied);
+    std.panic.assert(eff_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(eff_default.ty.core), RawTermTag.effect_qualified);
+    std.panic.assert_eq(pool.extra_word(eff_default.ty.core, 0usize), TermId.ty_u32.raw_u32());
+
+    let eff_custom = resolver.resolve(TypeRef.with_env(eff_deferred, custom_env)).unwrap();
+    std.panic.assert(not eff_custom.row_emptied);
+    std.panic.assert(eff_custom.ty.env.is_empty());
+    let eff_custom_inner = TermId.from_raw(pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
+
+    -- Pure function & optional carriers resolve deferred return types without leaking holes.
+    let product = pool.application(RawTermTag.nominal, op_decl, [TermId.ty_u8, deferred].as_slice());
+    let fn_words = [deferred.raw_u32(), 1u32, product.raw_u32(), 0u32];
+    let fn_core = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+    let pure_fn = pool.alloc_term(RawTermTag.pure_function, fn_core.raw_u32());
+    let fn_default = resolver.resolve(TypeRef.with_env(pure_fn, default_env)).unwrap();
+    std.panic.assert(not fn_default.row_emptied);
+    std.panic.assert(fn_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(fn_default.ty.core), RawTermTag.pure_function);
+    let inner_fn = TermId.from_raw(pool.data_of(fn_default.ty.core)).unwrap();
+    std.panic.assert_eq(pool.extra_word(inner_fn, 0usize), TermId.ty_u32.raw_u32());
+
+    let parameter = item(pool, inner_fn, 2usize).unwrap();
+    std.panic.assert_eq(pool.extra_word(parameter, 3usize), TermId.ty_u32.raw_u32());
+    let custom = resolver.resolve(TypeRef.with_env(pure_fn, custom_env)).unwrap();
+    let custom_fn = TermId.from_raw(pool.data_of(custom.ty.core)).unwrap();
+    let custom_param = item(pool, custom_fn, 2usize).unwrap();
+    let custom_nested = item(pool, custom_param, 3usize).unwrap();
+    std.panic.assert_eq(custom_nested, eff_custom_inner);
+
+    let opt_deferred = pool.alloc_term(RawTermTag.optional, deferred.raw_u32());
+    let opt_default = resolver.resolve(TypeRef.with_env(opt_deferred, default_env)).unwrap();
+    std.panic.assert(opt_default.ty.env.is_empty());
+    std.panic.assert_eq(pool.tag_of(opt_default.ty.core), RawTermTag.optional);
+    std.panic.assert_eq(pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
+
+}
+
+test closed_identity_decisions_preserve_distinct_carriers {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let decider_decl = fc.ref.decls.add();
+    let default_global = GlobalRuntimeId.new(777u32).unwrap();
+    let custom_global = GlobalRuntimeId.new(778u32).unwrap();
+    let err_decl = fc.ref.decls.add();
+    let err_ty = pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32());
+    let id_decl = publish_decision(fc.ref, decider_decl, default_global);
+    let id_default = pool.application(
+        RawTermTag.nominal, id_decl,
+        [pool.alloc_term(RawTermTag.runtime_global_addr, default_global.raw_u32())].as_slice(),
+    );
+
+    -- Recipe: DecideCustomErr(hole(0), err_ty) -> !recipe void
     let hole = pool.runtime_hole(0u16);
     let recipe_words =
         [
@@ -941,28 +256,22 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
             err_ty.raw_u32(),
         ];
     let recipe = pool.intern(RawTermTag.comptime_call, 0u32, recipe_words.as_slice());
-    let deferred =
-        pool
-            .intern(
-                RawTermTag.deferred_error_result,
-                0u32,
-                [recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
-            );
+    let deferred = pool.error_result(TermId.ty_void, [recipe].as_slice());
     let err_row = pool.intern(RawTermTag.error_row, 0u32, [1u32, recipe.raw_u32()].as_slice());
 
-    let resolver = DeferredRowResolver { fc: fc.ref, allocation: null }
+    let resolver = InstanceTypes { fc: fc.ref }
 
     -- Case 1: default global singleton eliminates the error row cleanly.
     let def_env = pool.intern_env([RuntimeAtom.global_addr(default_global)].as_slice());
-    let res_def = resolver.resolve(pool, TypeRef.with_env(deferred, def_env)).unwrap();
+    let res_def = resolver.resolve(TypeRef.with_env(deferred, def_env)).unwrap();
     std.panic.assert_eq(res_def.ty, TypeRef.pure_core(TermId.ty_void));
-    std.panic.assert(res_def.row_emptied and not res_def.abort_oom);
-    let row_def = resolver.resolve(pool, TypeRef.with_env(err_row, def_env)).unwrap();
+    std.panic.assert(res_def.row_emptied);
+    let row_def = resolver.resolve(TypeRef.with_env(err_row, def_env)).unwrap();
     std.panic.assert_eq(row_def.ty, TypeRef.pure_core(TermId.val_empty_error_row));
 
     -- Case 2: distinct global singleton retains [err_ty].
     let other_env = pool.intern_env([RuntimeAtom.global_addr(custom_global)].as_slice());
-    let res_other = resolver.resolve(pool, TypeRef.with_env(deferred, other_env)).unwrap();
+    let res_other = resolver.resolve(TypeRef.with_env(deferred, other_env)).unwrap();
     std.panic.assert(not res_other.row_emptied);
     std.panic.assert_eq(pool.tag_of(res_other.ty.core), RawTermTag.error_qualified);
     std.panic.assert_eq(pool.extra_word(res_other.ty.core, 2usize), err_ty.raw_u32());
@@ -970,11 +279,11 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
     -- Case 3: non-global runtime carrier (rigid_param) retains [err_ty].
     let runtime_env =
         pool.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
-    let res_rt = resolver.resolve(pool, TypeRef.with_env(deferred, runtime_env)).unwrap();
+    let res_rt = resolver.resolve(TypeRef.with_env(deferred, runtime_env)).unwrap();
     std.panic.assert(not res_rt.row_emptied);
     std.panic.assert_eq(pool.tag_of(res_rt.ty.core), RawTermTag.error_qualified);
     std.panic.assert_eq(pool.extra_word(res_rt.ty.core, 2usize), err_ty.raw_u32());
-    let row_rt = resolver.resolve(pool, TypeRef.with_env(err_row, runtime_env)).unwrap();
+    let row_rt = resolver.resolve(TypeRef.with_env(err_row, runtime_env)).unwrap();
     std.panic.assert_eq(pool.tag_of(row_rt.ty.core), RawTermTag.error_row);
     std.panic.assert_eq(pool.extra_word(row_rt.ty.core, 1usize), err_ty.raw_u32());
 
@@ -995,18 +304,12 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
                 ]
                     .as_slice(),
             );
-    let open_def =
-        pool
-            .intern(
-                RawTermTag.deferred_error_result,
-                0u32,
-                [open_recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
-            );
+    let open_def = pool.error_result(TermId.ty_void, [open_recipe].as_slice());
     std
         .panic
         .assert(
-            resolver.resolve(pool, TypeRef.with_env(open_def, runtime_env))
-                matches error IirVerifyErr.PendingComptimeType,
+            resolver.resolve(TypeRef.with_env(open_def, runtime_env))
+                matches error luna_elab.SpecializationErr.PendingComptimeType,
         );
 
     -- Case 5: elab emits RawOp.nominal_type for `Id<console>` when `console` is a formal quote param.
@@ -1094,6 +397,7 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
                 TypeRef.pure_core(TermId.ty_error_row),
             )
             .unwrap();
+    publish_pure_signature(fc.ref, nom_decl, TermId.ty_error_row, [TermId.ty_any, TermId.ty_type].as_slice());
     std.panic.assert(fc.ref.decls.set_body(nom_decl, nb.finish(n_branch).unwrap()));
 
     let nom_recipe =
@@ -1111,23 +415,17 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
                 ]
                     .as_slice(),
             );
-    let nom_deferred =
-        pool
-            .intern(
-                RawTermTag.deferred_error_result,
-                0u32,
-                [nom_recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
-            );
-    let n_res_def = resolver.resolve(pool, TypeRef.with_env(nom_deferred, def_env)).unwrap();
+    let nom_deferred = pool.error_result(TermId.ty_void, [nom_recipe].as_slice());
+    let n_res_def = resolver.resolve(TypeRef.with_env(nom_deferred, def_env)).unwrap();
     std.panic.assert_eq(n_res_def.ty, TypeRef.pure_core(TermId.ty_void));
-    std.panic.assert(n_res_def.row_emptied and not n_res_def.abort_oom);
-    let n_res_rt = resolver.resolve(pool, TypeRef.with_env(nom_deferred, runtime_env)).unwrap();
+    std.panic.assert(n_res_def.row_emptied);
+    let n_res_rt = resolver.resolve(TypeRef.with_env(nom_deferred, runtime_env)).unwrap();
     std.panic.assert(not n_res_rt.row_emptied);
     std.panic.assert_eq(pool.tag_of(n_res_rt.ty.core), RawTermTag.error_qualified);
     std.panic.assert_eq(pool.extra_word(n_res_rt.ty.core, 2usize), err_ty.raw_u32());
 }
 
-test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two {
+test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
     -- gc-veb-recursive-width parity: evaluate comptime integer arithmetic (`width / 2`,
     -- `width <= 1`, `width == 2`), bitwise shifts (`bitvec` slice + concat), and recursive
     -- `pure comptime fn` helper calls through the unified `luna_comptime` VM!
@@ -1141,7 +439,7 @@ test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two
 
     -- Helper `pure comptime fn next_width(w: usize) -> usize { w.wrapping_shr(1usize) }`
     -- exercising general `luna_comptime` function calls, target pointer-size layout queries
-    -- (for `usize`), and bitwise shift intrinsics from `DeferredRowResolver`.
+    -- (for `usize`), and bitwise shift intrinsics from `InstanceTypes`.
     var hb = luna_body_ir.BodyIrBuilder.new(next_width_decl);
     let h_w =
         hb
@@ -1175,6 +473,7 @@ test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two
                 TypeRef.pure_core(TermId.ty_usize),
             )
             .unwrap();
+    publish_pure_signature(fc.ref, next_width_decl, TermId.ty_usize, [TermId.ty_usize].as_slice());
     std.panic.assert(fc.ref.decls.set_body(next_width_decl, hb.finish(h_shifted).unwrap()));
 
     -- Build a frozen BodyIr equivalent to:
@@ -1275,9 +574,10 @@ test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two
                 TypeRef.pure_core(TermId.ty_error_row),
             )
             .unwrap();
+    publish_pure_signature(fc.ref, veb_decl, TermId.ty_error_row, [TermId.ty_usize, TermId.ty_type].as_slice());
     std.panic.assert(fc.ref.decls.set_body(veb_decl, b.finish(outer_if).unwrap()));
 
-    let resolver = DeferredRowResolver { fc: fc.ref, allocation: null }
+    let resolver = InstanceTypes { fc: fc.ref }
 
     -- width = 1 -> [] (row emptied)
     let r1 =
@@ -1295,14 +595,8 @@ test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two
                 ]
                     .as_slice(),
             );
-    let d1 =
-        pool
-            .intern(
-                RawTermTag.deferred_error_result,
-                0u32,
-                [r1.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
-            );
-    let res1 = resolver.resolve(pool, TypeRef.pure_core(d1)).unwrap();
+    let d1 = pool.error_result(TermId.ty_void, [r1].as_slice());
+    let res1 = resolver.resolve(TypeRef.pure_core(d1)).unwrap();
     std.panic.assert_eq(res1.ty, TypeRef.pure_core(TermId.ty_void));
     std.panic.assert(res1.row_emptied);
 
@@ -1322,23 +616,11 @@ test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two
                 ]
                     .as_slice(),
             );
-    let d16 =
-        pool
-            .intern(
-                RawTermTag.deferred_error_result,
-                0u32,
-                [r16.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
-            );
-    let res16 = resolver.resolve(pool, TypeRef.pure_core(d16)).unwrap();
+    let d16 = pool.error_result(TermId.ty_void, [r16].as_slice());
+    let res16 = resolver.resolve(TypeRef.pure_core(d16)).unwrap();
     std.panic.assert(not res16.row_emptied);
     std.panic.assert_eq(pool.tag_of(res16.ty.core), RawTermTag.error_qualified);
     std.panic.assert_eq(pool.extra_word(res16.ty.core, 2usize), err_ty.raw_u32());
-}
-
-^attrs.compilation.inline_always
-fn is_preinterned_plain_type(id: TermId) -> bool {
-    let raw = id.raw_u32();
-    raw <= 39u32 or (raw >= 50u32 and raw <= 54u32)
 }
 
 fn contains_associated_type(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
@@ -1360,6 +642,21 @@ fn contains_associated_type(pool: *SemanticPool, term: TermId, depth: usize) -> 
 fn component_ref(pool: *SemanticPool, parent: TypeRef, child: TermId) -> TypeRef {
     return TypeRef.pure_core(child) while not parent.has_runtime_env();
     pool.try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty()).unwrap()
+}
+
+-- A component may consume only a subset of the parent environment.
+-- Compare normalized identities, including the remaining runtime atoms.
+fn row_component(pool: *SemanticPool, row: TypeRef, i: usize) -> !IirVerifyErr TypeRef {
+    let child = item(pool, row.core, i)!;
+    component_ref(pool, row, child)
+}
+
+fn has_error_member(pool: *SemanticPool, row: TypeRef, member: TypeRef) -> !IirVerifyErr bool {
+    return false while pool.tag_of(row.core) != .error_qualified;
+    for i in 2usize..pool.extra_slice(row.core).len_usize() {
+        return true while row_component(pool, row, i)! == member;
+    }
+    false
 }
 
 fn append_error_members(pool: *SemanticPool, out: *Vec<TermId>, term: TermId) {
@@ -1605,8 +902,8 @@ fn normalize_associated_type(
 
 impl:rows Lower {
     ^attrs.compilation.inline_always
-    fn resolve_type(*self, t: TypeRef) -> !IirVerifyErr Resolved {
-        return Resolved { ty: t } while t.env.is_empty() and is_preinterned_plain_type(t.core);
+    fn resolve_type(*self, t: TypeRef) -> !IirVerifyErr SpecializedType {
+        return SpecializedType { ty: t } while t.env.is_empty() and t.core.is_preinterned();
         if self.remap_ready.* {
             if self.resolve_cache.get(t) is cached? do {
                 return cached;
@@ -1630,8 +927,12 @@ impl:rows Lower {
                 ty = normalize_associated_type<fc>(world, ty, 0usize)!;
             }
         }
-        let resolved =
-            DeferredRowResolver { fc: self.fc.*, allocation: self.allocation.* }.resolve(pool, ty)!;
+        let context = InstanceTypes { fc: self.fc.*, input: self.input.*, memo: self.memo.* }
+        let resolved = context.resolve(ty)! {
+            .MalformedTypeRef => return error IirVerifyErr.MalformedTypeRef,
+            .PendingComptimeType => return error IirVerifyErr.PendingComptimeType,
+            .DanglingRuntimeEnv => return error IirVerifyErr.DanglingRuntimeEnv,
+        }
         if self.remap_ready.* {
             let _ = self.resolve_cache.insert(t, resolved);
         }

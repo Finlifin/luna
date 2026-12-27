@@ -206,25 +206,12 @@ fn eval_structural_subtype(
         if sub_err is sub_eid? do {
             let sub_sum? = extract_error_row(pool, g, sub_eid) else { return .budget; }
             if g.nodes.get(sub_eid).unwrap().env != g.nodes.get(sup_eid).unwrap().env {
+                return .unknown while not sub_sum.splices.is_empty() or not sup_sum.splices.is_empty();
                 return .no;
             }
             if g.same(sub_sum.tail_root, sup_sum.tail_root) {
-                var all_in = true;
-                for li in 0usize..sub_sum.labels.len() {
-                    let sl = sub_sum.labels.get(li).unwrap();
-                    var found = false;
-                    for lj in 0usize..sup_sum.labels.len() {
-                        if g.same(sl, sup_sum.labels.get(lj).unwrap()) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if not found {
-                        all_in = false;
-                        break;
-                    }
-                }
-                return .yes while all_in or err_sub.contains_edge(sr, tr);
+                return .yes while ptc_rows.row_parts_subset(g, sub_sum.ref, sup_sum.ref)
+                    or err_sub.contains_edge(sr, tr);
                 if sup_sum.tail_closed {
                     for li in 0usize..sub_sum.labels.len() {
                         let sl = sub_sum.labels.get(li).unwrap();
@@ -258,9 +245,14 @@ fn eval_structural_subtype(
         return .unknown;
     }
 
-    -- `!E T <: T` (where `T` is closed non-error) is REFUTED!
-    if sub_err.is_some() and is_closed_non_error_class(pool, g, tr) {
-        return .no;
+    -- A guaranteed error cannot inhabit a plain result. A row made
+    -- exclusively of open splices may still disappear at instantiation.
+    if sub_err is source? do {
+        if is_closed_non_error_class(pool, g, tr) {
+            let row? = extract_error_row(pool, g, source) else { return .budget; }
+            return .unknown while row.labels.is_empty() and not row.splices.is_empty();
+            return .no;
+        }
     }
 
     -- 5. Distinct concrete constructors or distinct `RuntimeEnvId`s => REFUTED!

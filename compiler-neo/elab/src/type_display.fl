@@ -250,7 +250,6 @@ impl TypePrinter {
                 or tag
                     == RawTermTag.effect_qualified =>
                 self.qualified_result(out, children, tag == RawTermTag.effect_qualified),
-            tag == RawTermTag.deferred_error_result => self.deferred_result(out, children),
             tag == RawTermTag.refinement => self.refined(out, children),
             tag == RawTermTag.closure_qualified
                 or tag
@@ -570,13 +569,6 @@ impl TypePrinter {
 
         out.push_str(" ");
         self.child(out, children, 0usize);
-    }
-
-    fn deferred_result(self, out: *TypeOutput, children: Children) {
-        out.push_str("!");
-        self.child(out, children, 0usize);
-        out.push_str(" ");
-        self.child(out, children, 1usize);
     }
 
     fn refined(self, out: *TypeOutput, children: Children) {

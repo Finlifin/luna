@@ -165,13 +165,6 @@ fn verify_marker_type(
                     .ok_or(ElabErr.InvalidType)!;
             return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
         },
-        .deferred_error_result => {
-            let inner =
-                TermId
-                    .from_raw(pool.extra_word(ty, 1usize).ok_or(ElabErr.InvalidType)!)
-                    .ok_or(ElabErr.InvalidType)!;
-            return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
-        },
         .error_qualified => {
             let result =
                 TermId
@@ -183,6 +176,7 @@ fn verify_marker_type(
                     TermId
                         .from_raw(pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
                         .ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.TypeMismatch while pool.sort(err_ty) != .ty;
                 verify_marker_type<fc>(tq, target_trait, phase, err_ty, visited, depth + 1u32)!;
             }
             return;

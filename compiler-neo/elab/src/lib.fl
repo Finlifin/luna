@@ -24,6 +24,8 @@ pub use infra_impls.collect_impls;
 pub use infra_methods.{SignatureObligation, validate_methods}
 pub use ingest.{LanguageItems, compiler_symbol, ingest_file, protocol_overlay}
 pub use input.UnitInput;
+pub use luna_comptime.ComptimeMemo;
+pub use specialization.{InstanceTypes, SpecializationErr, SpecializedType}
 pub use scheduler.{
     GoalStep,
     LocalScheduler,

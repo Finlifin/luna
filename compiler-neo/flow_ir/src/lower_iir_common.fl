@@ -3,7 +3,7 @@
 
     核心职责：
     - `LowerResult` 结果结构；
-    - 全 84 条 `RawIirOp` 到 `FlowOpKind` 的完整无遗漏映射（`map_raw_iir_op`）；
+    - 所有有效 `RawIirOp` 到 `FlowOpKind` 的完整无遗漏映射（`map_raw_iir_op`）；
     - 状态链路由（`op_needs_state` / `select_state_chain`）、标志位构造与子区域创建。
 -}
 use graph.{FlowGraph, FlowRegionRow}
@@ -26,7 +26,7 @@ where
     pub lowered_insts: u32,
 }
 
--- 将全部 84 条 RawIirOp 精确映射到 FlowOpKind（编译期穷尽检查，确保零遗漏！）
+-- 将全部有效 RawIirOp 精确映射到 FlowOpKind（编译期穷尽检查，确保零遗漏！）
 pub pure fn map_raw_iir_op(op: RawIirOp) -> FlowOpKind {
     op match {
         -- 0..11 常量与字面量
@@ -99,7 +99,7 @@ pub pure fn map_raw_iir_op(op: RawIirOp) -> FlowOpKind {
         -- 74..81, 83 OSDC 展开、陷阱与杂项
         .cleanup_scope => .osdc_drop_node,
         .drop_call or .drop_trait_object or .drop_call_ptr => .osdc_drop_call,
-        .runtime_check or .abort_oom => .runtime_trap,
+        .runtime_check => .runtime_trap,
         .ptr_elem => .ptr_elem,
         .union_init => .union_make,
         .enum_variant_index => .enum_tag_get,
@@ -127,8 +127,7 @@ fn op_needs_state(op: RawIirOp) -> bool {
         or .drop_call
         or .drop_trait_object
         or .drop_call_ptr
-        or .runtime_check
-        or .abort_oom => true,
+        or .runtime_check => true,
         _ => false,
     }
 }
@@ -154,7 +153,7 @@ where
         or .effect_handle
         or .effect_resume
         or .effect_using => { plan.effect_chain.*.unwrap_or(plan.io_chain.*) },
-        .runtime_check or .abort_oom => plan.io_chain.*,
+        .runtime_check => plan.io_chain.*,
         .read_ptr or .enum_variant_index => {
             if param_hint is pidx? do {
                 if plan.access_for_param(pidx) is acc? do {
@@ -201,7 +200,7 @@ fn build_flags(op: RawIirOp, is_packet: bool, has_state: bool, is_cold: bool) ->
             base.no_trap = false;
             base.purity_bits = 4u3;
         },
-        .runtime_check or .abort_oom => {
+        .runtime_check => {
             base.no_trap = false;
             base.is_cold = true;
             base.purity_bits = 1u3;

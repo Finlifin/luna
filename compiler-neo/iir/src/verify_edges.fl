@@ -1,0 +1,232 @@
+use luna_base.DeclId;
+use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use pipeline.{CodegenInfo, IirVerifyErr}
+use std.collections.HashSet;
+use std.mem.Allocator;
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, SwitchTagViewCall}
+use verify_iir.{Types, push_unique_atom}
+use views.IirInstView;
+
+-- These operands are stored outside packet.inputs. Index them once
+-- during validation so every reverse analysis sees the same edges.
+struct SideLink {
+    child: usize,
+    next: ?usize,
+}
+
+derive Clone, Copy for SideLink;
+
+struct SideInputs {
+    heads: Vec<?usize> = Vec<?usize>.new(),
+    links: Vec<SideLink> = Vec<SideLink>.new(),
+}
+
+impl SideInputs {
+    fn add(*self, parent: IirInstId, child: IirInstId) -> !IirVerifyErr void {
+        let owner = parent.index();
+        return error IirVerifyErr.InvalidInstruction while child.index() >= owner;
+        while self.heads.len() <= owner { self.heads.push(null); }
+        let link = SideLink { child: child.index(), next: self.heads.get(owner).unwrap() }
+        let index = self.links.len();
+        self.links.push(link);
+        self.heads.set(owner, index);
+    }
+}
+
+fn nested_pattern(todo: *Vec<PatId>, parent: PatId, raw: u32) -> !IirVerifyErr void {
+    return error IirVerifyErr.InvalidTableIndex while raw.as(usize) >= parent.index();
+    todo.push(PatId.new(raw).unwrap());
+}
+
+fn pattern_inputs(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    parent: IirInstId,
+    root: PatId,
+    side: *SideInputs,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    var todo = Vec<PatId>.new();
+    var visited = HashSet<u32>.new();
+    todo.push(root);
+    while todo.pop() is pat? do {
+        continue while visited.contains(pat.raw_u32());
+        let _ = visited.insert(pat.raw_u32());
+        let op = unit.pattern_op(pat).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let data = unit.pattern_data(pat).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        var start = hi.as(usize);
+        var count = 0usize;
+        var stride = 1usize;
+        op match {
+            .guard => {
+                nested_pattern(todo.ref, pat, lo)!;
+                let child = IirInstId.new(hi).ok_or(IirVerifyErr.InvalidInstruction)!;
+                side.add(parent, child)!;
+                return error IirVerifyErr.MalformedTypeRef while unit.ty_of(child).unwrap().term() != TermId.ty_bool;
+            },
+            .then_op => {
+                nested_pattern(todo.ref, pat, lo)!;
+                let raw = unit.pattern_word(start).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                side.add(parent, IirInstId.new(raw).ok_or(IirVerifyErr.InvalidInstruction)!)!;
+                start += 1usize;
+                count = 1usize;
+            },
+            .binding or .observe => {
+                return error IirVerifyErr.InvalidLocal while lo.as(usize) >= unit.locals.len();
+                nested_pattern(todo.ref, pat, hi)!;
+            },
+            .optional_present or .error_result or .remap => nested_pattern(todo.ref, pat, lo)!,
+            .or_op or .tuple or .type_tuple => count = lo.as(usize),
+            .variant_op or .record or .nominal_type or .normal_form => {
+                if op == RawPatOp.variant_op { start += 1usize; }
+                count = unit.pattern_word(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
+                start += 1usize;
+            },
+            .anon_record => {
+                start += 1usize;
+                count = lo.as(usize);
+                stride = 2usize;
+            },
+            _ => {},
+        }
+        for j in 0usize..count {
+            let raw = unit.pattern_word(start + stride * j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            nested_pattern(todo.ref, pat, raw)!;
+        }
+    }
+}
+
+fn leaf_key(scrutinee: IirInstId, leaf: IirInstId) -> u64 {
+    (scrutinee.raw_u32()'bitvec ++ leaf.raw_u32()'bitvec).as(u64)
+}
+
+-- The discovery pass selects a physical method after lowering.
+-- Its frozen declaration must still describe a unary runtime view.
+fn check_tag_signature(
+    pool: *SemanticPool,
+    edge: SwitchTagViewCall,
+    signature: TermId,
+    args: Slice<TypeRef>,
+) -> !IirVerifyErr void {
+    var core = signature;
+    for _ in 0usize..128usize {
+        return error IirVerifyErr.MalformedTypeRef while not pool.contains(core);
+        let tag = pool.tag_of(core);
+        break while tag == .function;
+        return error IirVerifyErr.MalformedTypeRef while not (tag matches .pure_function or .unsafe_function);
+        core = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+    }
+    return error IirVerifyErr.MalformedTypeRef while not pool.contains(core)
+        or pool.tag_of(core) != .function or pool.extra_word(core, 1usize) != 1u32;
+    let formal = TypeRef.pure_core(core);
+    let receiver = lower_rows.row_component(pool, formal, 2usize)!;
+    let subject = verify_operands.data_child(pool, receiver, RawTermTag.pointer)!;
+    let actual = pool.try_instantiate(subject, args)! {
+        _ => return error IirVerifyErr.MalformedTypeRef,
+    }
+    return error IirVerifyErr.MalformedTypeRef while luna_pool.closed_identity(pool, actual.core, .env = actual.env)
+        and actual != edge.subject;
+    var result = lower_rows.row_component(pool, formal, 0usize)!;
+    result = pool.try_instantiate(result, args)! {
+        _ => return error IirVerifyErr.MalformedTypeRef,
+    }
+    while pool.tag_of(result.core) matches .refinement or .effect_qualified {
+        result = lower_rows.row_component(pool, result, 0usize)!;
+    }
+    -- A default implementation may contain an associated projection.
+    -- Closed returns must agree with the resolved discriminator type.
+    return error IirVerifyErr.MalformedTypeRef while luna_pool.closed_identity(pool, result.core, .env = result.env)
+        and result.core != edge.tag_term;
+}
+
+fn check_side_tables(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    types: *Types,
+    info: ?*CodegenInfo,
+    side: *SideInputs,
+    leaves: *HashSet<u64>,
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(unit, union_view(types, side)) and separated(types, side),
+{
+    let pool = types.pool.*;
+    let n = unit.inst_count();
+    let words = unit.match_leaf_words.len();
+    for i in 0usize..unit.match_leaf_drops.len() {
+        let item = unit.match_leaf_drops.get(i).unwrap();
+        return error IirVerifyErr.InvalidTableIndex while item.leaf_body.index() >= n
+            or item.scrutinee.index() >= n or not leaves.contains(leaf_key(item.scrutinee, item.leaf_body))
+            or item.consumed_fields.end_usize() > words or item.bound_locals.end_usize() > words
+            or (item.consumes_whole and not item.consumed_fields.is_empty());
+        let subject = unit.ty_of(item.scrutinee).unwrap().term();
+        let fields = if pool.tag_of(subject) == RawTermTag.record { pool.extra_word(subject, 0usize) } else { null }
+        for j in item.consumed_fields.start_usize()..item.consumed_fields.end_usize() {
+            let field = unit.match_leaf_words.get(j).unwrap();
+            return error IirVerifyErr.InvalidTableIndex while field >= fields.unwrap_or(u32.MAX);
+        }
+        for j in item.bound_locals.start_usize()..item.bound_locals.end_usize() {
+            return error IirVerifyErr.InvalidLocal while unit.match_leaf_words.get(j).unwrap().as(usize)
+                >= unit.locals.len();
+        }
+    }
+    for i in 0usize..unit.switch_tag_env_insts.len() {
+        return error IirVerifyErr.InvalidInstruction while unit.switch_tag_env_insts.get(i).unwrap().index() >= n;
+    }
+    var sites = HashSet<u64>.new();
+    for i in 0usize..unit.switch_tag_calls.len() {
+        let edge = unit.switch_tag_calls.get(i).unwrap();
+        let id = edge.switch_inst.ok_or(IirVerifyErr.InvalidTableIndex)!;
+        return error IirVerifyErr.InvalidTableIndex while id.index() >= n
+            or edge.type_args.end_usize() > unit.drop_types.len()
+            or edge.carried_insts.end_usize() > unit.switch_tag_env_insts.len();
+        let key = (id.raw_u32()'bitvec ++ edge.decision_idx'bitvec).as(u64);
+        return error IirVerifyErr.InvalidTableIndex while sites.contains(key);
+        let _ = sites.insert(key);
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        let .match_op(dispatch) = view else { return error IirVerifyErr.InvalidTableIndex; }
+        let at = DecisionIdx.new(edge.decision_idx.as(usize)).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let node = unit.decision(dispatch, at).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let .switch_tag { implementation, domain: _, targets: _, fallback: _ } = node.action else {
+            return error IirVerifyErr.InvalidTableIndex;
+        }
+        return error IirVerifyErr.InvalidTableIndex while implementation.is_none();
+        if edge.callee is code? do {
+            return error IirVerifyErr.InvalidTableIndex while code.decl != edge.method;
+        }
+        types.check(edge.subject)!;
+        types.check(TypeRef.pure_core(edge.tag_term))!;
+        var atoms = Vec<luna_pool.RuntimeAtom>.new();
+        let count = edge.type_args.len_usize();
+        return error IirVerifyErr.InvalidTableIndex while edge.is_default and count != 0usize;
+        let size = if edge.is_default { 1usize } else { count }
+        for j in 0usize..size {
+            let arg = if edge.is_default {
+                edge.subject
+            } else {
+                unit.drop_types.get(edge.type_args.start_usize() + j).unwrap()
+            }
+            types.environment(arg.env)!;
+            types.term(arg, 0usize, 0u32)!;
+            for k in 0usize..pool.env_len(arg.env) {
+                let atom = pool.env_atom(arg.env, k).unwrap();
+                if not atom.is_global() { push_unique_atom(atoms.ref, atom); }
+            }
+        }
+        return error IirVerifyErr.DanglingRuntimeEnv while atoms.len() != edge.carried_insts.len_usize();
+        for j in edge.carried_insts.start_usize()..edge.carried_insts.end_usize() {
+            side.add(id, unit.switch_tag_env_insts.get(j).unwrap())!;
+        }
+        if info is meta? do {
+            let method = meta.declaration(edge.method).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let signature = method.signature.ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let args = unit.drop_types.as_slice().slice(
+                edge.type_args.start_usize(), edge.type_args.end_usize(),
+            ).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            check_tag_signature(pool, edge, signature, args)!;
+        }
+    }
+}

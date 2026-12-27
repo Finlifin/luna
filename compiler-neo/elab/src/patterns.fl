@@ -26,6 +26,7 @@ use unit_elab.ElabErr;
 -- frozen body. Variant views share a declaration. Error rows belong to
 -- the precise occurrence because adjacent projections can disagree.
 struct PatternDomains {
+    match_site: ?HirNode = null,
     variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
     errors: ErrorRows = ErrorRows {},
     literal_types: Vec<Tuple<PatId, TermId>> = Vec<Tuple<PatId, TermId>>.new(),
@@ -777,11 +778,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
         -- [success type, label count, labels...] has one more word
         -- than the number of alternatives including success.
-        let count = if fc.pool.tag_of(row) == RawTermTag.deferred_error_result {
-            2u32
-        } else {
-            fc.pool.extra_slice(row).len() - 1u32
-        }
+        let count = fc.pool.extra_slice(row).len() - 1u32;
         domains.errors.push(id, count);
         id
     }
@@ -886,6 +883,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var alternatives = Vec<PatId>.new();
         for i in 2usize..fc.pool.extra_slice(subject.core).len_usize() {
             let label = self.signature_term(subject.core, i)!;
+            if fc.pool.sort(label) == .comptime_val {
+                -- One symbolic alternative represents this producer's row.
+                -- A wildcard does not observe or bind an unknown payload.
+                let .pattern(pat) = self.node(child).element else { return error ElabErr.InvalidPattern; }
+                continue while self.input.hir.*.pat_tag(pat) != .wild;
+                let inner = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                alternatives.push(self.result_pattern(n, subject.core, inner, label.raw_u32(), domains));
+                continue;
+            }
             let selected = expr_errors.ErrorCase { row: subject, key: label }
             continue while not self.error_member_accepted(child, selected, 0u32)!;
             if not alternatives.is_empty() {
@@ -948,66 +954,57 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
         let subject = self.value_operand(borrowed.unwrap_or(input_type)).ok_or(ElabErr.InvalidType)!;
         let subject_tag = fc.pool.tag_of(subject.core);
-        return error ElabErr.InvalidPattern while not (subject_tag
-            matches .error_qualified or .deferred_error_result);
         let child = self.child(n, 0usize)!;
+        if subject_tag != .error_qualified {
+            let site? = domains.match_site.* else { return error ElabErr.InvalidPattern; }
+            return error ElabErr.InvalidPattern while not self.erased_row_operand(site, subject, .match_op)!;
+            -- An empty row carries only the payload. Preserve evaluation
+            -- of the scrutinee and the ordinary match continuation.
+            if success { return self.pattern(child, input_type, domains); }
+            let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
+            return error ElabErr.InvalidPattern while self.input.hir.*.pat_tag(p) != .wild;
+            let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+            let never = self.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+            return self.unit.*.body.push_pattern(
+                RawPatOp.guard,
+                pack2(wild.raw_u32(), never.raw_u32()),
+                .span = n.span,
+            );
+        }
+        if self.has_row_call(subject.core) {
+            var flags = self.unit.*.body.body.flags.*;
+            flags.has_residual_comptime = true;
+            self.unit.*.body.body.flags.* = flags;
+        }
 
         if success {
-            let payload_index = if subject_tag == RawTermTag.deferred_error_result {
-                1usize
-            } else {
-                0usize
-            }
-            let payload = self.component(subject, self.signature_term(subject.core, payload_index)!);
+            let payload = self.component(subject, self.signature_term(subject.core, 0usize)!);
             let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
             let inner = self.pattern(child, value, domains)!;
 
             return self.result_pattern(n, subject.core, inner, u32.MAX, domains);
         }
 
-        if subject_tag == RawTermTag.deferred_error_result {
+        if self.has_row_call(subject.core) {
             let .pattern(p) = self.node(child).element else { return error ElabErr.InvalidPattern; }
-            let ptag = self.input.hir.*.pat_tag(p).unwrap();
-
-            -- Unwrap stacked deferred error wrappers to match qualified/compound
-            -- variants against an inner concrete `error_qualified` row while keeping
-            -- wildcard `_` and bare binding `error e` on the outer deferred union.
-            if ptag != .wild and ptag != .binding {
-                var layers = Vec<TermId>.new();
-                var cursor = subject;
-                while
-                    fc.pool.tag_of(cursor.core) == RawTermTag.deferred_error_result
-                        and layers.len() < 64usize
-                {
-                    layers.push(cursor.core);
-                    cursor = self.component(cursor, self.signature_term(cursor.core, 1usize)!);
-                }
-                if fc.pool.tag_of(cursor.core) == RawTermTag.error_qualified {
-                    let mark = self.unit.*.slots.len();
-                    if self.error_row_pattern(n, cursor, borrowed, child, domains)! is inner_pat? do {
-                        var wrapped = inner_pat;
-                        var k = layers.len();
-                        while k > 0usize {
-                            k -= 1usize;
-                            wrapped =
-                                self.result_pattern(n, layers.get(k).unwrap(), wrapped, u32.MAX, domains);
-                        }
-                        return wrapped;
-                    }
-                    self.unit.*.slots.truncate(mark);
+            let kind = self.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)!;
+            if kind == .binding and borrowed.is_some() {
+                return error self.reject(
+                    .InvalidPattern,
+                    luna_base.diag_codes.E2236,
+                    "cannot borrow an open error union in place; match a specific error type or dereference the scrutinee",
+                );
+            }
+            -- Known members remain usable even if an unrelated producer
+            -- is abstract and has no body from which to enumerate labels.
+            if kind != .binding {
+                if self.error_row_pattern(n, subject, borrowed, child, domains)! is known? do {
+                    return known;
                 }
             }
-
-            if borrowed.is_some() and ptag != .wild {
-                return error self
-                    .reject(
-                        .InvalidPattern,
-                        luna_base.diag_codes.E2236,
-                        "cannot borrow a deferred error union in place; match specific error types or dereference the scrutinee",
-                    );
-            }
-            let inner = self.pattern(child, ty(TermId.ty_any), domains)!;
-            return self.result_pattern(n, subject.core, inner, 0u32, domains);
+            let domain = self.handler_domain(subject)!;
+            return error ElabErr.InvalidPattern while fc.pool.tag_of(domain.core) != .error_qualified;
+            return self.error_row_pattern(n, domain, borrowed, child, domains)!.ok_or(ElabErr.InvalidPattern);
         }
 
         self.error_row_pattern(n, subject, borrowed, child, domains)!.ok_or(ElabErr.InvalidPattern)
@@ -3874,6 +3871,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return null while self.pointee(subject).is_some();
         let row = self.value_operand(subject)?;
         return null while fc.pool.tag_of(row.core) != RawTermTag.error_qualified
+            or self.has_row_call(row.core)
             or fc.pool.extra_slice(row.core).len_usize() <= 3usize;
         var cur = pat_id;
         var guard: ?HirNodeId = null;
@@ -4649,7 +4647,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             and fc.pool.tag_of(shape.core) != RawTermTag.optional;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
-        var domains = PatternDomains {}
+        var domains = PatternDomains { match_site: n }
 
         if tag == .matches_expr {
             let pat_id = self.child(n, 1usize)!;

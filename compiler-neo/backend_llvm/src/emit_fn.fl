@@ -560,7 +560,6 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                     out.has_loop = true;
                 },
                 .runtime_check(_)
-                or .abort_oom
                 or .bit_index(_)
                 or .bit_window(_)
                 or .ptr_elem(_)
@@ -1036,11 +1035,6 @@ impl Writer {
             .runtime_check(c) => {
                 let ok = self.visit(c.condition)!;
                 self.emit_cond_trap(ok);
-                null
-            },
-
-            .abort_oom => {
-                self.trap();
                 null
             },
         }

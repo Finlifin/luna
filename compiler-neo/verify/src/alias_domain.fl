@@ -752,7 +752,7 @@ fn append_term_children(
         out.push(child);
         return true;
     }
-    if tag matches .error_qualified or .deferred_error_result {
+    if tag matches .error_qualified {
         let n = pool.extra_slice(raw).len_usize();
         for i in 0usize..n {
             continue while not pool.extra_is_term(raw, i);
@@ -1375,7 +1375,7 @@ fn expand_subobjects(fc: *luna_fcu.Fcu, rt: ResolvedType, step: *SubobjectStep) 
         step.env_kind.* = .inherit;
         return true;
     }
-    if tag matches .error_qualified or .deferred_error_result {
+    if tag matches .error_qualified {
         let n = pool.extra_slice(rt.core).len_usize();
         for i in 0usize..n {
             continue while not pool.extra_is_term(rt.core, i);
@@ -1534,7 +1534,7 @@ fn resolved_may_alias(
     }
 
     -- Compound tags (normal_form_type, record, error_qualified,
-    -- deferred_error_result, closures, etc.): closed canonical terms
+    -- closures, etc.): closed canonical terms
     -- compare by interned identity; any open/substituted term fails closed.
     return a == b while luna_pool.all_closed(pool, [a, b].as_slice());
     true
@@ -3642,7 +3642,7 @@ fn kill_may_invalidate_view(
                     }
                     meta.kind matches .enumeration or .shared_storage
                 } else {
-                    fc.pool.tag_of(pa) matches .optional or .error_qualified or .deferred_error_result
+                    fc.pool.tag_of(pa) matches .optional or .error_qualified
                 }
                 return false while not mutates_discriminant;
             }
@@ -3811,7 +3811,7 @@ fn kill_may_invalidate_view(
                     }
                     meta.kind matches .enumeration or .shared_storage
                 } else {
-                    fc.pool.tag_of(pa) matches .optional or .error_qualified or .deferred_error_result
+                    fc.pool.tag_of(pa) matches .optional or .error_qualified
                 }
                 return false while not mutates_discriminant;
             }

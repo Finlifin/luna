@@ -1,0 +1,577 @@
+{-
+    Close structural type computations in a concrete instance. Dynamic
+    identity is comparable, but its runtime value remains unobservable.
+    Sealed bodies and source-backed instances use the ordinary elaboration
+    host for layout, reflection, nested calls and dependency validation.
+-}
+use input.UnitInput;
+use luna_base.DeclId;
+use luna_body_ir.{BodyIr, LocalIdx}
+use luna_comptime.{
+    ComptimeErr,
+    ComptimeMemo,
+    VmBudget,
+    comptime_host_observe,
+    comptime_side_effect,
+}
+use luna_fcu.{Fcu, PerThread}
+use luna_pool.{
+    RawTermTag,
+    RuntimeAtom,
+    RuntimeEnvId,
+    SemanticPool,
+    TermId,
+    TypeRef,
+    data_is_term,
+}
+use std.prelude.*;
+
+pub enum SpecializationErr {
+    MalformedTypeRef,
+    PendingComptimeType,
+    DanglingRuntimeEnv,
+}
+
+pub struct SpecializedType {
+    pub ty: TypeRef,
+    pub row_emptied: bool = false,
+}
+
+derive Clone, Copy for SpecializedType;
+
+pub struct InstanceTypes {
+    pub fc: *Fcu,
+    pub input: ?UnitInput = null,
+    pub memo: ?*ComptimeMemo = null,
+}
+
+derive Clone, Copy for InstanceTypes;
+
+struct Rewrite {
+    core: TermId,
+    row_emptied: bool = false,
+}
+
+derive Clone, Copy for Rewrite;
+
+fn item(pool: *SemanticPool, core: TermId, index: usize) -> !SpecializationErr TermId {
+    let raw = pool.extra_word(core, index).ok_or(SpecializationErr.MalformedTypeRef)!;
+    let t = TermId.from_raw(raw).ok_or(SpecializationErr.MalformedTypeRef)!;
+    return error SpecializationErr.MalformedTypeRef while not pool.contains(t);
+    t
+}
+
+fn subst_holes(term: TermId, repls: Slice<TermId>, depth: u32) -> !SpecializationErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(union_view(fc.pool, fc.pool.bindings_view()), repls),
+    outcomes modify(fc.pool, .external) and kill(fc.pool.bindings_view()) and read(repls) and heap_effect(),
+{
+    let pool = fc.pool;
+    return error SpecializationErr.MalformedTypeRef while depth >= 128u32;
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.hole {
+        let data = pool.data_of(term);
+        if data / 65_536u32 == 2u32 {
+            let idx = data'bitvec[0..16].as(usize);
+            return repls[idx].* while idx < repls.len();
+        }
+        return term;
+    }
+    if data_is_term(tag) {
+        let inner = TermId.from_raw(pool.data_of(term)).ok_or(SpecializationErr.MalformedTypeRef)!;
+        let mapped = subst_holes<fc>(inner, repls, depth + 1u32)!;
+        return term while mapped == inner;
+        return pool.alloc_term(tag, mapped.raw_u32());
+    }
+    let count = pool.extra_slice(term).len_usize();
+    return term while count == 0usize;
+    var words = Vec<u32>.with_capacity(count);
+    var changed = false;
+    for i in 0usize..count {
+        let raw = pool.extra_word(term, i).ok_or(SpecializationErr.MalformedTypeRef)!;
+        if pool.extra_is_term(term, i) {
+            let child = TermId.from_raw(raw).ok_or(SpecializationErr.MalformedTypeRef)!;
+            let mapped = subst_holes<fc>(child, repls, depth + 1u32)!;
+            changed = changed or mapped != child;
+            words.push(mapped.raw_u32());
+        } else {
+            words.push(raw);
+        }
+    }
+    return term while not changed;
+    pool.intern(tag, pool.data_of(term), words.as_slice())
+}
+
+fn merge_env_repls(
+    repls: Slice<TypeRef>,
+    cores: *Vec<TermId>,
+) -> !SpecializationErr RuntimeEnvId where quote fc: *Fcu {
+    let pool = fc.pool;
+    var any_env = false;
+    for i in 0usize..repls.len() {
+        any_env = any_env or repls[i].*.has_runtime_env();
+    }
+    if not any_env {
+        for i in 0usize..repls.len() {
+            cores.push(repls[i].core.*);
+        }
+        return RuntimeEnvId.empty;
+    }
+    var atoms = Vec<RuntimeAtom>.new();
+    for i in 0usize..repls.len() {
+        let r = repls[i].*;
+        if not r.has_runtime_env() {
+            cores.push(r.core);
+            continue;
+        }
+        let n = pool.env_len(r.env);
+        var local_map = Vec<TermId>.with_capacity(n);
+        for j in 0usize..n {
+            let atom = pool.env_atom(r.env, j).ok_or(SpecializationErr.DanglingRuntimeEnv)!;
+            var slot = atoms.len();
+            for k in 0usize..atoms.len() {
+                if atoms.get(k) == atom {
+                    slot = k;
+                    break;
+                }
+            }
+            if slot == atoms.len() {
+                atoms.push(atom);
+            }
+            local_map.push(pool.runtime_hole(slot.as(u16)));
+        }
+        cores.push(subst_holes<fc>(r.core, local_map.as_slice(), 0u32)!);
+    }
+    pool.intern_env(atoms.as_slice())
+}
+
+fn canonicalize_arg_term(
+    t: TypeRef,
+    atoms_map: *Vec<RuntimeAtom>,
+) -> !SpecializationErr ?TermId where quote fc: *Fcu {
+    let pool = fc.pool;
+    return null while not expr_inline.closed_instance_type(pool, t);
+    return t.core while not t.has_runtime_env();
+    let n = pool.env_len(t.env);
+    var repls = Vec<TermId>.with_capacity(n);
+    for i in 0usize..n {
+        let atom = pool.env_atom(t.env, i).ok_or(SpecializationErr.DanglingRuntimeEnv)!;
+        if atom.global_tag() is tag? do {
+            repls.push(pool.alloc_term(tag, atom.payload_a));
+        } else {
+            var slot = atoms_map.len();
+            for k in 0usize..atoms_map.len() {
+                if atoms_map.get(k) == atom {
+                    slot = k;
+                    break;
+                }
+            }
+            if slot == atoms_map.len() {
+                atoms_map.push(atom);
+            }
+            repls.push(pool.alloc_term(RawTermTag.rigid_runtime, slot.as(u32)));
+        }
+    }
+    subst_holes<fc>(t.core, repls.as_slice(), 0u32)!
+}
+
+fn param_actual_index(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    slot: LocalIdx,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> ?usize {
+    let locals = body.locals_slice();
+    return null while slot.index() >= locals.len();
+    let meta = locals[slot.index()].*;
+    if meta.is_env_param {
+        let env_params = body.env_params_slice();
+        for i in 0usize..env_params.len() {
+            continue while env_params[i].local.* != slot;
+            let hole = env_params[i].hole_index.*.as(u32);
+            var seen = 0u32;
+            for j in 0usize..actuals.len() {
+                continue while pool.sort(actuals[j].core.*) != .runtime_val;
+                return j while seen == hole;
+                seen += 1u32;
+            }
+            return null;
+        }
+        return null;
+    }
+    return null while not meta.is_param;
+    var ordinal = 0usize;
+    for i in 0usize..slot.index() {
+        let m = locals[i].*;
+        if m.is_param and not m.is_env_param {
+            ordinal += 1usize;
+        }
+    }
+    let pos = where_count + ordinal;
+    return pos while pos < actuals.len();
+    null
+}
+
+fn body_subst_type(
+    body: *BodyIr,
+    t: TypeRef,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> !SpecializationErr ?TypeRef where quote fc: *Fcu {
+    let pool = fc.pool;
+    var cur = t;
+    if cur.has_runtime_env() {
+        let n = pool.env_len(cur.env);
+        var repls = Vec<TypeRef>.with_capacity(n);
+        for i in 0usize..n {
+            let atom? = pool.env_atom(cur.env, i) else { return null; }
+            let param_idx: ?usize = if atom.kind == .rigid_param and atom.payload_a == decl.raw_u32() {
+                var seen = 0u32;
+                var found: ?usize = null;
+                for j in 0usize..actuals.len() {
+                    continue while pool.sort(actuals[j].core.*) != .runtime_val;
+                    if seen == atom.payload_b {
+                        found = j;
+                        break;
+                    }
+                    seen += 1u32;
+                }
+                found
+            } else if atom.kind == .local_slot and atom.payload_b == 0u32 {
+                if LocalIdx.new(atom.payload_a) is local_id? do {
+                    param_actual_index(pool, body, local_id, actuals, where_count)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            if param_idx is idx? do {
+                return null while idx >= actuals.len() or pool.sort(actuals[idx].core.*) != .runtime_val;
+                repls.push(actuals[idx].*);
+            } else {
+                let single = [atom];
+                let one_env = pool.intern_env(single.as_slice());
+                repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+            }
+        }
+        var cores = Vec<TermId>.new();
+        let merged_env = merge_env_repls<fc>(repls.as_slice(), cores.ref)!;
+        let mapped_core = subst_holes<fc>(cur.core, cores.as_slice(), 0u32)!;
+        cur = TypeRef.with_env(mapped_core, merged_env);
+    }
+    return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
+    let inst = pool.try_instantiate(cur, actuals)! {
+        _ => return null,
+    }
+    inst
+}
+
+fn extract_frozen_list(pool: *SemanticPool, value: TermId, out: *Vec<TermId>) -> bool {
+    var stack = Vec<TermId>.new();
+    stack.push(value);
+    var fuel = 4096usize;
+    while stack.pop() is cur? do {
+        return false while fuel == 0usize or not pool.contains(cur);
+        fuel -= 1usize;
+        let tag = pool.tag_of(cur);
+        if tag == RawTermTag.error_row {
+            let end = pool.extra_slice(cur).len_usize();
+            for i in 1usize..end {
+                let raw? = pool.extra_word(cur, i) else { return false; }
+                let child? = TermId.from_raw(raw) else { return false; }
+                return false while pool.sort(child) != .ty
+                    or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(child));
+                out.push(child);
+            }
+            continue;
+        }
+        let concat = tag == RawTermTag.val_list_concat;
+        let nominal_list = tag == RawTermTag.val_nominal and pool.extra_word(cur, 1usize) == u32.MAX;
+        return false while not concat and not nominal_list;
+        let start = if nominal_list { 3usize } else { 2usize }
+        let end = pool.extra_slice(cur).len_usize();
+        if concat {
+            var i = end;
+            while i > start {
+                i -= 1usize;
+                let raw? = pool.extra_word(cur, i) else { return false; }
+                let child? = TermId.from_raw(raw) else { return false; }
+                stack.push(child);
+            }
+        } else {
+            for i in start..end {
+                let raw? = pool.extra_word(cur, i) else { return false; }
+                let child? = TermId.from_raw(raw) else { return false; }
+                return false while pool.sort(child) != .ty
+                    or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(child));
+                out.push(child);
+            }
+        }
+    }
+    true
+}
+
+fn specialize_body_env_constants(
+    body: *BodyIr,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    atoms_map: *Vec<RuntimeAtom>,
+) -> !SpecializationErr bool where quote fc: *Fcu {
+    let pool = fc.pool;
+    let count = body.expr_count();
+    for idx in 0usize..count {
+        let op = body.ops_slice()[idx].*;
+        continue while not (op matches .type_value or .comptime_value or .staged_value);
+        let raw = body.data_slice()[idx].*;
+        let core? = TermId.from_raw(raw'bitvec[0..32].as(u32)) else { return false; }
+        let env? = RuntimeEnvId.new(raw'bitvec[32..64].as(u32)) else { return false; }
+        let t = TypeRef.with_env(core, env);
+        continue while not t.has_runtime_env() and (expr_inline.closed_instance_type(pool, t)
+            or pool.tag_of(t.core) == .rigid_runtime);
+        let sub? = body_subst_type<fc>(body, t, decl, actuals, where_count)! else { return false; }
+        let pure_core? = canonicalize_arg_term<fc>(sub, atoms_map)! else { return false; }
+        body.data_slice()[idx].* = luna_body_ir.pack2(pure_core.raw_u32(), RuntimeEnvId.empty.raw_u32());
+    }
+    true
+}
+
+fn component_ref(pool: *SemanticPool, parent: TypeRef, child: TermId) -> TypeRef {
+    return TypeRef.pure_core(child) while not parent.has_runtime_env();
+    pool.try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty()).unwrap()
+}
+
+fn canonical_error_row(pool: *SemanticPool, members: Slice<TermId>) -> TermId {
+    return TermId.val_empty_error_row while members.is_empty();
+    let qualified = pool.error_result(TermId.ty_unit, members);
+    let n = pool.extra_slice(qualified).len_usize();
+    return TermId.val_empty_error_row while n <= 2usize;
+    var words = Vec<u32>.with_capacity(n - 1usize);
+    words.push((n - 2usize).as(u32));
+    for i in 2usize..n {
+        words.push(pool.extra_word(qualified, i).unwrap());
+    }
+    pool.intern(RawTermTag.error_row, 0u32, words.as_slice())
+}
+
+-- A reachability path refers to a verified source signature, not
+-- an argument of the current monomorphization. Checked callback
+-- guarantees likewise leave the callable ABI unchanged. Preserve
+-- ordinary type refinements through substitution.
+fn value_core(pool: *SemanticPool, term: TermId) -> !SpecializationErr TermId {
+    var core = term;
+    for _ in 0usize..128usize {
+        core = pool.callback_base(core);
+        return core while pool.tag_of(core) != RawTermTag.refinement
+            or pool.extra_slice(core).len() != 3u32
+            or pool.extra_word(core, 1usize) != TermId.ty_reachability.raw_u32();
+        core = item(pool, core, 0usize)!;
+    }
+    error SpecializationErr.MalformedTypeRef
+}
+
+fn invoke(
+    context: InstanceTypes,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> !SpecializationErr ?TermId where quote fc: *Fcu {
+    let pool = fc.pool;
+    return null while not sigs.is_pure_comptime_decl(fc, decl);
+    var atoms_map = Vec<RuntimeAtom>.new();
+    var pure_args = Vec<TermId>.with_capacity(actuals.len());
+    for i in 0usize..actuals.len() {
+        let arg? = canonicalize_arg_term<fc>(actuals[i].*, atoms_map.ref)! else { return null; }
+        pure_args.push(arg);
+    }
+
+    return null while where_count > pure_args.len();
+    let all_args = pure_args.as_slice();
+    let call_args? = all_args.slice(where_count, all_args.len()) else { return null; }
+    var pt = PerThread<fc>.new(0u16);
+    let saved? = sigs.load_owned_body(fc, decl) else { return null; }
+    let owned = if saved.flags.has_inline_control {
+        let input? = context.input else { return null; }
+        let source? = input.for_decl(decl) else { return null; }
+        -- Specialize private inline choices without replacing the generic
+        -- body or attaching this caller's diagnostics to another instance.
+        let replay = freeze.elaborate(
+            pt.ref, source, decl, .actuals = actuals,
+            .normalized_instance = true, .static_arguments = call_args,
+        )# {
+            luna_base.emit_diag(d) => fc.report(d),
+        }
+        let frozen = replay! { _ => return null, }
+        return null while not frozen.keys.is_empty();
+        frozen.body
+    } else {
+        saved
+    }
+    return null while owned.root.is_none() or owned.param_count.as(usize) != call_args.len();
+    return null while not specialize_body_env_constants<
+        fc>(owned.ref, decl, actuals, where_count, atoms_map.ref)!;
+
+    -- Lexical substitutions and positional call arguments belong to
+    -- separate frames. Passing both preserves references in nested calls
+    -- and result domains even when the VM takes no positional arguments.
+    var instance: ?TermId = null;
+    if where_count != 0usize {
+        var words = Vec<u32>.with_capacity(where_count + 2usize);
+        words.push(decl.raw_u32());
+        words.push(where_count.as(u32));
+        for i in 0usize..where_count { words.push(all_args[i].*.raw_u32()); }
+        instance = pool.intern(RawTermTag.val_fn, 0u32, words.as_slice());
+    }
+    var unit = unit_elab.UnitElab.new(decl);
+    var budget = VmBudget.default_budget();
+    var generated: ?luna_fcu.SynthDefinition = null;
+    -- A where prefix removed from the VM parameter vector is absent
+    -- from the ordinary memo key. Never share it across specializations.
+    let cache = if instance.is_none() { context.memo } else { null }
+    let body = owned.ref;
+    let outcome = host.execute(
+        pt.ref, body, call_args, budget.ref, cache, null, generated.ref, .instance = instance,
+    )# {
+        comptime_host_observe(req, _k) => resume host.observe<fc, pt.ref, unit.ref, body>(req, context.input),
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    let result = outcome! {
+        _ => return null,
+    }
+    return null while generated.is_some() or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(result));
+    result
+}
+
+impl InstanceTypes {
+    fn evaluate(
+        self,
+        recipe: TermId,
+        env: RuntimeEnvId,
+        depth: usize,
+    ) -> !SpecializationErr TermId {
+        let fc = self.fc;
+        let pool = fc.pool;
+        return error SpecializationErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call;
+        let span_len = pool.extra_slice(recipe).len_usize();
+        return error SpecializationErr.PendingComptimeType while span_len < 4usize;
+        let decl =
+            DeclId.new(pool.extra_word(recipe, 0usize).unwrap()).ok_or(SpecializationErr.PendingComptimeType)!;
+        let n_types = pool.extra_word(recipe, 2usize).unwrap().as(usize);
+        let n_args = pool.extra_word(recipe, 3usize).unwrap().as(usize);
+        return error SpecializationErr.PendingComptimeType while span_len != 4usize + n_types + n_args;
+
+        let parent = TypeRef.with_env(recipe, env);
+        var actuals = Vec<TypeRef>.with_capacity(n_types + n_args);
+        for k in 0usize..n_types + n_args {
+            let raw_arg = item(pool, recipe, 4usize + k)!;
+            let closed = self.rewrite(raw_arg, env, depth + 1usize)!;
+            actuals.push(component_ref(pool, parent, closed.core));
+        }
+
+        invoke<fc>(self, decl, actuals.as_slice(), n_types)!.ok_or(SpecializationErr.PendingComptimeType)!
+    }
+
+    fn collect(
+        self,
+        member: TermId,
+        env: RuntimeEnvId,
+        depth: usize,
+        members: *Vec<TermId>,
+    ) -> !SpecializationErr void {
+        let pool = self.fc.pool;
+        if pool.sort(member) == .comptime_val {
+            let value = if pool.tag_of(member) == .comptime_call {
+                self.evaluate(member, env, depth)!
+            } else {
+                member
+            }
+            return error SpecializationErr.PendingComptimeType while not extract_frozen_list(pool, value, members);
+            return;
+        }
+        let next = self.rewrite(member, env, depth)!;
+        return error SpecializationErr.PendingComptimeType while pool.sort(next.core) != .ty;
+        members.push(next.core);
+    }
+
+    fn rewrite(
+        self,
+        core: TermId,
+        env: RuntimeEnvId,
+        depth: usize,
+    ) -> !SpecializationErr Rewrite {
+        let pool = self.fc.pool;
+        return error SpecializationErr.MalformedTypeRef while depth >= 128usize or not pool.contains(core);
+        return Rewrite { core: core } while core.is_preinterned();
+        let tag = pool.tag_of(core);
+        let child_depth = depth + 1usize;
+        if tag == .comptime_call {
+            return Rewrite { core: self.evaluate(core, env, depth)! }
+        }
+        if tag matches .error_row or .error_qualified {
+            let row = tag == .error_row;
+            let start = if row { 1usize } else { 2usize }
+            var members = Vec<TermId>.new();
+            for i in start..pool.extra_slice(core).len_usize() {
+                self.collect(item(pool, core, i)!, env, child_depth, members.ref)!;
+            }
+            if row {
+                let labels = canonical_error_row(pool, members.as_slice());
+                return Rewrite { core: labels, row_emptied: labels == TermId.val_empty_error_row }
+            }
+            let base = value_core(pool, item(pool, core, 0usize)!)!;
+            let inner = self.rewrite(base, env, child_depth)!;
+            let result = pool.error_result(inner.core, members.as_slice());
+            return Rewrite { core: result, row_emptied: pool.tag_of(result) != .error_qualified }
+        }
+
+        -- The pool schema distinguishes operands from lengths, names,
+        -- declaration indices, flags and binder bitmaps. Rebuild every
+        -- changed child without imparting its ABI to enclosing products.
+        if data_is_term(tag) {
+            let old = TermId.from_raw(pool.data_of(core)).ok_or(SpecializationErr.MalformedTypeRef)!;
+            let next = self.rewrite(old, env, child_depth)!;
+            return Rewrite { core: core } while next.core == old;
+            return Rewrite { core: pool.alloc_term(tag, next.core.raw_u32()) }
+        }
+        let count = pool.extra_slice(core).len_usize();
+        var words = Vec<u32>.new();
+        var emptied = false;
+        for i in 0usize..count {
+            continue while not pool.extra_is_term(core, i);
+            let old = item(pool, core, i)!;
+            let next = self.rewrite(old, env, child_depth)!;
+            continue while next.core == old;
+            if i == 0usize and tag == .effect_qualified {
+                emptied = next.row_emptied;
+            }
+            if words.is_empty() {
+                for j in 0usize..count {
+                    words.push(pool.extra_word(core, j).unwrap());
+                }
+            }
+            words.set(i, next.core.raw_u32());
+        }
+        return Rewrite { core: core } while words.is_empty();
+        let result = pool.intern(tag, pool.data_of(core), words.as_slice());
+        Rewrite { core: result, row_emptied: emptied }
+    }
+
+    pub fn resolve(self, ty: TypeRef) -> !SpecializationErr SpecializedType
+    where
+        outcomes unit_elab.fcu_elab_outcomes(self.fc) and modify(self.memo),
+    {
+        let next = self.rewrite(ty.core, ty.env, 0usize)!;
+        return SpecializedType { ty: ty } while next.core == ty.core;
+
+        -- Removing a quote can remove or renumber other runtime holes.
+        let pool = self.fc.pool;
+        let result = pool.try_instantiate(TypeRef.with_env(next.core, ty.env), Slice<TypeRef>.empty())! {
+            _ => return error SpecializationErr.MalformedTypeRef,
+        }
+        SpecializedType { ty: result, row_emptied: next.row_emptied }
+    }
+}

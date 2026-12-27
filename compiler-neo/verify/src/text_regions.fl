@@ -126,7 +126,7 @@ fn carries_text(
             let inner? = TermId.from_raw(pool.data_of(t)) else { return true; }
             carries_text(pool, inner, rt.env, fc, depth + 1usize, fuel)
         },
-        .error_qualified or .effect_qualified or .refinement or .deferred_error_result => {
+        .error_qualified or .effect_qualified or .refinement => {
             let word? = pool.extra_word(t, 0usize) else { return true; }
             let inner? = TermId.from_raw(word) else { return true; }
             carries_text(pool, inner, rt.env, fc, depth + 1usize, fuel)

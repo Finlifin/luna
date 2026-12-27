@@ -1018,11 +1018,6 @@ fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
                     errors.push(sig_term_at(pool, cur, i)?.raw_u32());
                 }
             },
-            tag == RawTermTag.deferred_error_result => {
-                errors.push(sig_term_at(pool, cur, 0usize)?.raw_u32());
-                cur = sig_term_at(pool, cur, 1usize)?;
-                continue;
-            },
             tag == RawTermTag.effect_qualified => {
                 var at = 2usize;
                 let end = pool.extra_slice(cur).len_usize();

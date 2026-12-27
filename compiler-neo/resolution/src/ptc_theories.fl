@@ -220,6 +220,7 @@ impl TheoryGraph {
         return false while depth >= 16usize;
         let ta = self.nodes.get(ai).unwrap();
         let tb = self.nodes.get(bi).unwrap();
+        return false while ptc_rows.has_splice(pool, ta.core) or ptc_rows.has_splice(pool, tb.core);
         return true while ta.env != tb.env;
         let view_a = self.views.get(ai).unwrap();
         let tag_a = view_a.tag;
@@ -285,6 +286,7 @@ impl TheoryGraph {
     fn decompose_pair(*self, pool: *SemanticPool, ai: usize, bi: usize, changed: *bool) -> TheoryOutcome {
         let ta = self.nodes.get(ai).unwrap();
         let tb = self.nodes.get(bi).unwrap();
+        return .consistent while ptc_rows.has_splice(pool, ta.core) or ptc_rows.has_splice(pool, tb.core);
         return .conflict while ta.env != tb.env;
         let view_a = self.views.get(ai).unwrap();
         let tag_a = view_a.tag;

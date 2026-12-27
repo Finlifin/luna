@@ -18,6 +18,7 @@ struct NodeMeta {
     data: u32,
     extra_start: usize,
     extra_len: usize,
+    open_row: bool,
 }
 
 derive Clone, Copy for NodeMeta;
@@ -417,7 +418,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn decompose(*self, nodes: Slice<NodeMeta>, extras: Slice<ExtraEntry>, ai: usize, bi: usize) -> bool {
         let a = nodes[ai].*;
         let b = nodes[bi].*;
-        return true while not constructor(a.tag) or not constructor(b.tag);
+        return true while a.open_row or b.open_row or not constructor(a.tag) or not constructor(b.tag);
         return self.clash() while a.tag != b.tag;
         return self.clash() while a.extra_len != b.extra_len;
         if a.extra_len == 0usize {
@@ -493,7 +494,10 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             nodes
                 .try_push(
-                    NodeMeta { tag: tag, data: data, extra_start: extra_start, extra_len: extra_len },
+                    NodeMeta {
+                        tag: tag, data: data, extra_start: extra_start, extra_len: extra_len,
+                        open_row: ptc_rows.has_splice(p, t),
+                    },
                 )! {
                 _ => return self.graph.failed(),
             }

@@ -53,6 +53,9 @@ impl Members {
 
                 let raw = p.extra_word(t.core, i).ok_or(VerifyErr.MissingWitness)!;
                 let item = TermId.from_raw(raw).ok_or(VerifyErr.MissingWitness)!;
+                -- Formal row splices acquire storage only after replay.
+                -- Keep the payload and every already-known label.
+                continue while i >= 2usize and p.sort(item) == .comptime_val;
                 fields
                     .push(
                         p

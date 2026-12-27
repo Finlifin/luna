@@ -199,7 +199,7 @@ fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
             items.push(TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!);
         },
         .refinement or .effect_qualified => items.push(term(pool, t, 0usize)!),
-        .error_qualified or .deferred_error_result or .error_row => {
+        .error_qualified or .error_row => {
             -- Both success and failure payloads can transport a generic
             -- element. A count word or an effect is never a value field.
             for i in 0usize..pool.extra_slice(t).len_usize() {
@@ -328,12 +328,6 @@ fn is_generic_return(pool: *SemanticPool, term: TermId) -> bool {
         }
         if tag matches .error_qualified or .effect_qualified or .refinement {
             let raw? = pool.extra_word(cur, 0usize) else { return false; }
-            let next? = TermId.from_raw(raw) else { return false; }
-            cur = next;
-            continue;
-        }
-        if tag == RawTermTag.deferred_error_result {
-            let raw? = pool.extra_word(cur, 1usize) else { return false; }
             let next? = TermId.from_raw(raw) else { return false; }
             cur = next;
             continue;

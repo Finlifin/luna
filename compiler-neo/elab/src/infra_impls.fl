@@ -884,7 +884,6 @@ fn is_builtin_type_head(pool: *luna_pool.SemanticPool, term: TermId) -> bool {
             or .pointer
             or .optional
             or .error_qualified
-            or .deferred_error_result
             or .effect_qualified
             or .record
             or .function

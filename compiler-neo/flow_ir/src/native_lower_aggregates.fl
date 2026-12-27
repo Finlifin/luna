@@ -218,6 +218,16 @@ impl:aggregates FlowLowerer {
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, src_term)
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, field_term);
         let is_addr = not zero_copy_vec and flow_value_size_bytes(pool, self.layouts.*, src_term) > 8u32;
+        if pool.tag_of(unwrap_effect_term(pool, field_term)) == .error_qualified {
+            let address = if is_addr {
+                src_v
+            } else {
+                let slot = self.alloc_root_stack_slot(8u32, span);
+                self.emit_mem_store(rid, slot, src_v, self.ty_u64.*, 0i32, false, span, origin);
+                slot
+            }
+            return self.emit_mem_load(rid, address, byte_off, field_ty, false, span, origin);
+        }
         if needs_word_parts(field_w) {
             if is_addr {
                 return self.emit_mem_load(rid, src_v, byte_off, field_ty, false, span, origin);
@@ -473,7 +483,7 @@ impl:aggregates FlowLowerer {
             let word = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
             return self.wide_pair(rid, word, v, span, inst);
         }
-        if opt_sz > 8u32 {
+        if opt_sz > 8u32 or pool.tag_of(child) == .error_qualified {
             let slot = self.alloc_root_stack_slot(opt_sz, span);
             -- A narrow prefix shares the first ABI word with the payload.
             -- Initialize exactly the tag and its padding so a later payload
@@ -488,6 +498,7 @@ impl:aggregates FlowLowerer {
             if child_sz > 0u32 {
                 self.emit_mem_store(rid, slot, v, child_ty, pay_off.as(i32), false, span, inst);
             }
+            return self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst) while opt_sz <= 8u32;
             return slot;
         }
         let tag_v = self.emit_const_int(rid, self.ty_u8.*, 1u64, span);
@@ -1050,9 +1061,9 @@ impl:aggregates FlowLowerer {
         return error LoweringErr.InvalidLowering while not remaining.empty();
         let member_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
         let member_sz = flow_value_size_bytes(pool, self.layouts.*, member);
-        if member_sz > 8u32 {
+        if member_sz > 8u32 or self.has_row_field(ftys.as_slice()) {
             return self
-                .emit_multiword_aggregate(
+                .emit_stored_aggregate(
                     rid,
                     member_sz,
                     member,
@@ -1146,7 +1157,8 @@ impl:aggregates FlowLowerer {
         }
         let ptr_term = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
         let ptr_ty = TypeId.from_term(pool, ptr_term).unwrap_or(self.ty_u64.*);
-        let addr = self.emit_ptr_offset(rid, v, 8i32, ptr_ty, span, origin);
+        let off = layout_type_align_bytes(self.layouts.*, row).as(i32);
+        let addr = self.emit_ptr_offset(rid, v, off, ptr_ty, span, origin);
         (addr, ptr_term)
     }
 
@@ -1204,7 +1216,8 @@ impl:aggregates FlowLowerer {
             let pointee = TermId.from_raw(pool.data_of(core)).ok_or(LoweringErr.InvalidLowering)!;
             let ptag = pool.tag_of(pointee);
             if ptag == RawTermTag.error_qualified {
-                return self.emit_mem_load(rid, input, 0i32, self.ty_u64.*, false, span, origin);
+                let tag_ty = self.row_tag_type(pointee);
+                return self.emit_mem_load(rid, input, 0i32, tag_ty, false, span, origin);
             }
             if ptag == RawTermTag.optional {
                 let child = TermId.from_raw(pool.data_of(pointee)).ok_or(LoweringErr.InvalidLowering)!;
@@ -2719,9 +2732,9 @@ impl:aggregates FlowLowerer {
         }
 
         let agg_sz = flow_value_size_bytes(pool, self.layouts.*, ty.term());
-        if agg_sz > 8u32 {
+        if agg_sz > 8u32 or self.has_row_field(vtys.as_slice()) {
             return self
-                .emit_multiword_aggregate(
+                .emit_stored_aggregate(
                     rid,
                     agg_sz,
                     ty.term(),
@@ -2827,9 +2840,9 @@ impl:aggregates FlowLowerer {
         var vtys = Vec<TypeId>.with_capacity(c.fields.len());
         self.lower_inst_list_with_tys(rid, c.fields, vin.ref, vtys.ref)!;
         let agg_sz = flow_value_size_bytes(pool, self.layouts.*, ty.term());
-        if agg_sz > 8u32 {
+        if agg_sz > 8u32 or self.has_row_field(vtys.as_slice()) {
             return self
-                .emit_multiword_aggregate(
+                .emit_stored_aggregate(
                     rid,
                     agg_sz,
                     ty.term(),

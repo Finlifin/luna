@@ -349,7 +349,7 @@ test is_void_term_and_void_unit_effect_inlining_unwrap_computation_and_empty_err
 
     std.panic.assert(is_void_term(pool.ref, TermId.ty_void));
     std.panic.assert(is_void_term(pool.ref, TermId.ty_unit));
-    std.panic.assert(is_void_term(pool.ref, TermId.ty_noreturn));
+    std.panic.assert(not is_void_term(pool.ref, TermId.ty_noreturn));
     std.panic.assert(is_void_term(pool.ref, empty_rec));
     std.panic.assert(is_void_term(pool.ref, comp_void));
     std.panic.assert(is_void_term(pool.ref, empty_err_comp));
@@ -378,6 +378,30 @@ test is_void_term_and_void_unit_effect_inlining_unwrap_computation_and_empty_err
     std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
     std.panic.assert_eq(ir.op_of(id), RawIirOp.block);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test effect_inlining_cannot_promote_fallthrough_to_divergence {
+    var pool = SemanticPool.new();
+    let bottom = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let number = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    std.panic.assert_eq(opt_inline_effects.inline_block_result(pool.ref, bottom, number).unwrap(), 1u32);
+    std.panic.assert(opt_inline_effects.inline_block_result(pool.ref, void_ty, bottom).is_none());
+    std.panic.assert(opt_inline_effects.inline_block_result(pool.ref, null, null).is_none());
+
+    var ir = empty(bottom);
+    let inner = literal(ir.ref, RawIirOp.unit, 0u64, void_ty);
+    let slots = [0u32, 0u32];
+    let id = emit(ir.ref, RawIirOp.effect_handle, [inner].as_slice(), slots.as_slice(), bottom);
+    ir.root = id;
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 0usize);
+    std.panic.assert_eq(ir.op_of(id), RawIirOp.effect_handle);
+
+    -- Even a malformed producer that bypasses the inliner cannot publish
+    -- a block with an ordinary statement and a false divergence witness.
+    let packet = ir.encode([inner].as_slice(), [0u32].as_slice());
+    ir.rewrite(id, RawIirOp.block, packet);
+    tests.must_reject(ir.ref, pool.ref, .MalformedTypeRef);
 }
 
 test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {

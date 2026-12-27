@@ -276,7 +276,7 @@ Algorithm HoDoslStatePartition(region_ops, view_solver, fn_summary):
   --     - 内存类: (ViewTerm, is_write)
   --     - 代数效应类: EffectTag (互异效应标签天然分离，除非 handler 共享捕获视图)
   --     - 外部 I/O 类: .system() (独占 S_sys 链)
-  --     - 陷阱/中止类: S_trap (checked overflow / abort_oom / bounds check)
+  --     - 陷阱/中止类: S_trap (checked overflow / explicit abort / bounds check)
   --   对任意两个内存视图 u, v：
   --     仅当 (至少一个含写/kill) AND NOT view_solver.proves_separated(u, v) 时连一条无向冲突边 (u, v)
   --   注意严格遵守 Proposal 0012 default-deny: 未知来源视图绝不判分离，保守连边！

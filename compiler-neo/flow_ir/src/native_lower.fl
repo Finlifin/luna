@@ -160,7 +160,9 @@ fn unwrap_callable_term(pool: *SemanticPool, term: TermId) -> TermId {
     cur
 }
 
--- FlowIR canonical byte size for a value of type `term`:
+-- FlowIR value and private return slot size. Addressable storage,
+-- including array elements, uses PoolLayoutWorld. The typed load and
+-- store paths translate between that layout and the private ABI.
 -- `error_qualified` ALWAYS uses the `{ [+0]: u64 tag, [+8]: payload }` (`>= 16B`) slot layout
 -- matching `FlowOpKind.{err_wrap, err_elim}` and `FLOW_RET_ABI_{PAIR16, SRET}`.
 fn flow_value_size_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
@@ -350,7 +352,7 @@ fn layout_elem_stride_bytes(
     let pool = fc.pool;
     if pool.tag_of(base_term) == RawTermTag.pointer {
         if TermId.from_raw(pool.data_of(base_term)) is elem? do {
-            let sz = flow_value_size_bytes(pool, world, elem);
+            let sz = layout_type_size_bytes(world, elem);
             return if sz == 0u32 { 1u32 } else { sz }
         }
     }
@@ -358,7 +360,7 @@ fn layout_elem_stride_bytes(
     return 8u32 while d.kind != .array and d.kind != .vector;
     let raw? = pool.extra_word(base_term, 2usize) else { return 8u32; }
     let elem? = TermId.from_raw(raw) else { return 8u32; }
-    let sz = flow_value_size_bytes(pool, world, elem);
+    let sz = layout_type_size_bytes(world, elem);
     if sz == 0u32 { 1u32 } else { sz }
 }
 

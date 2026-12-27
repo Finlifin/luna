@@ -310,7 +310,11 @@ test packed_read_modify_write_crosses_a_machine_word {
             },
         );
     var u = emit_data.test_unit(pool.ref);
-    let six = TypeId.from_term(pool.ref, pool.integer_type(6u16, false).unwrap()).unwrap();
+    -- A selection writes BitVec<1> and extracts BitVec<6>. The boolean
+    -- remains a declared record field, distinct from its one-bit view.
+    let one = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 1u32)).unwrap();
+    let six = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 6u32)).unwrap();
+    let position = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
     let origin = ItemRelSpan.direct(0u32, 1u32).unwrap();
     let env = RuntimeEnvId.empty;
     let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
@@ -318,7 +322,7 @@ test packed_read_modify_write_crosses_a_machine_word {
     let ty = TypeId.from_term(pool.ref, outside).unwrap();
     u.locals.push(TypeRef.pure_core(outside));
     let yes = u.append(RawIirOp.lit_bool, 1u64, boolean, env, origin);
-    let no = u.append(RawIirOp.lit_bool, 0u64, boolean, env, origin);
+    let no = u.append(RawIirOp.lit_u64, 0u64, one, env, origin);
     let top =
         u
             .append(
@@ -352,7 +356,7 @@ test packed_read_modify_write_crosses_a_machine_word {
     let init = [outer];
     let assign = u.encode(init.as_slice(), local.as_slice());
     let bind = u.append(RawIirOp.let_local, assign, void_ty, env, origin);
-    let index = u.append(RawIirOp.lit_u64, 64u64, u.return_ty, env, origin);
+    let index = u.append(RawIirOp.lit_u64, 64u64, position, env, origin);
     let terms = [index, no];
     let path = [0u32, outside.raw_u32(), 0u32, 0u32, 1u32, 1u32, 0u32];
     let change = u.encode(terms.as_slice(), path.as_slice());

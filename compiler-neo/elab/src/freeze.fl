@@ -239,6 +239,7 @@ fn elaborate(
     decl: DeclId,
     .actuals: ?Slice<TypeRef> = null,
     .normalized_instance: bool = false,
+    .static_arguments: ?Slice<TermId> = null,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
@@ -256,6 +257,24 @@ fn elaborate(
     }
 
     sigs.bind_parameters<fc>(input, unit.ref, .carriers = carriers, .local = pt.pool_local)!;
+    if static_arguments is values? do {
+        return error ElabErr.InvalidCall while not normalized_instance or not owner.modifiers.is_comptime;
+        -- Comptime declarations interpret every formal in the evaluation
+        -- frame. Explicit comptime parameters may be interleaved with
+        -- implicit ones, so use physical parameter order for the entire set.
+        unit.static_formals.truncate(0usize);
+        let locals = unit.ref.body.body.locals_slice();
+        var next = 0usize;
+        for i in 0usize..locals.len() {
+            let local = locals[i].*;
+            continue while not local.is_param or local.is_env_param;
+            return error ElabErr.InvalidCall while next >= values.len();
+            let slot = luna_body_ir.LocalIdx.new(i.as(u32)).ok_or(ElabErr.InvalidCall)!;
+            unit.static_formals.push((slot, TypeRef.pure_core(values[next].*)));
+            next += 1usize;
+        }
+        return error ElabErr.InvalidCall while next != values.len();
+    }
     let checked = exprs.elaborate_body(pt, input, unit.ref, .const_eval_depth = const_eval_depth)#;
     infra_eval.flush_source_diags(unit.ref)#!;
 

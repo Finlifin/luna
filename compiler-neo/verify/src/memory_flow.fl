@@ -45,7 +45,7 @@ fn read_only_view_type(fc: *luna_fcu.Fcu, core: TermId, .depth: u32 = 0u32) -> b
         let inner? = TermId.from_raw(raw) else { return false; }
         return read_only_view_type(fc, inner, .depth = depth + 1u32);
     }
-    if tag matches .error_qualified or .deferred_error_result {
+    if tag matches .error_qualified {
         let n = pool.extra_slice(core).len_usize();
         for i in 0usize..n {
             continue while not pool.extra_is_term(core, i);

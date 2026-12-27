@@ -56,6 +56,7 @@ test checked_inst_payloads {
     std.panic.assert(broken matches .invalid);
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
     for i in 0usize..84usize {
+        continue while i == 78usize;
         let op = RawIirOp.try_from(i.as(u8)).unwrap();
         std.panic.assert(op.name() != "invalid");
     }
@@ -75,6 +76,32 @@ fn must_reject(ir: *IirUnit, pool: *SemanticPool, expected: IirVerifyErr) {
     std.panic.assert(false);
 }
 
+test error_coercion_preserves_success_and_only_widens_labels {
+    var pool = SemanticPool.new();
+    let first = pool.alloc_term(RawTermTag.nominal_nullary, 733u32);
+    let other = pool.alloc_term(RawTermTag.nominal_nullary, 734u32);
+    let narrow = pool.error_result(TermId.ty_u32, [first].as_slice());
+    let wide = pool.error_result(TermId.ty_u32, [first, other].as_slice());
+    let unrelated = pool.error_result(TermId.ty_u32, [other].as_slice());
+    let changed = pool.error_result(TermId.ty_u8, [first, other].as_slice());
+    let scalar = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let initial = TypeId.from_term(pool.ref, narrow).unwrap();
+    for target in [wide, unrelated, changed] {
+        var ir = empty(scalar);
+        let value = ir.append(.lit_u64, 23u64, scalar, RuntimeEnvId.empty, origin());
+        let data = ir.encode([value].as_slice(), [3u32, 0u32].as_slice());
+        let input = ir.append(.error_wrap, data, initial, RuntimeEnvId.empty, origin());
+        let transfer = ir.encode([input].as_slice(), [3u32, 2u32].as_slice());
+        let result = TypeId.from_term(pool.ref, target).unwrap();
+        ir.root = ir.append(.error_wrap, transfer, result, RuntimeEnvId.empty, origin());
+        if target == wide {
+            verify_iir_unit(ir.ref, pool.ref).unwrap();
+        } else {
+            must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
+        }
+    }
+}
+
 test seven_instance_invariants {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
@@ -85,7 +112,8 @@ test seven_instance_invariants {
 
     ir.locals.push(TypeRef.pure_core(TermId.val_int_0));
     must_reject(ir.ref, pool.ref, .MalformedTypeRef);
-    let pending = pool.alloc_term(RawTermTag.deferred_error_result, 0u32);
+    let open = pool.alloc_term(RawTermTag.comptime_call, 0u32);
+    let pending = pool.error_result(TermId.ty_u32, [open].as_slice());
     ir.locals.set(0usize, TypeRef.pure_core(pending));
     must_reject(ir.ref, pool.ref, .PendingComptimeType);
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
@@ -107,7 +135,7 @@ test seven_instance_invariants {
     ir.root = bad;
     must_reject(ir.ref, pool.ref, .ErrorEffectAbiMismatch);
     ir.rewrite(bad, RawIirOp.lit_u64, 8u64);
-    let trap = ir.append(RawIirOp.abort_oom, 0u64, ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let trap = ir.append(RawIirOp.runtime_check, data, ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
     ir.root = trap;
     must_reject(ir.ref, pool.ref, .MissingDiagnosticSpan);
 }
@@ -331,10 +359,10 @@ test checked_rawiirop_wire_codes {
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawIirOp.try_from(code) is op? do {
-            std.panic.assert(i < 84usize);
+            std.panic.assert(i < 84usize and code != 78u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 84usize);
+            std.panic.assert(i >= 84usize or code == 78u8);
         }
     }
 }
@@ -636,4 +664,233 @@ test linear_label_verification_checks_nested_loops_and_rejects_closure_escape {
         bad_cl.append(RawIirOp.loop_op, bad_cl.encode([cl_inst].as_slice(), [0u32, 0u32].as_slice()), void_ty, env, origin());
     bad_cl.root = cl_lp;
     reject_code(bad_cl.ref, pool.ref, diag_codes.E8108, .located = true);
+}
+
+test runtime_slots_exclude_metatypes_and_specification_domains {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    ir.root = ir.append(RawIirOp.lit_u64, 3u64, ty, RuntimeEnvId.empty, origin());
+    let invalid = [
+        TermId.ty_type, TermId.ty_object, TermId.ty_integer, TermId.ty_float, TermId.ty_memory_view,
+        TermId.ty_memory_effect, TermId.ty_closure_context, TermId.ty_effect_row, TermId.ty_error_row,
+        TermId.ty_reachability, TermId.ty_any,
+    ];
+    for i in 0usize..invalid.len() {
+        ir.locals.push(TypeRef.pure_core(invalid[i].*));
+        must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+        ir.locals.clear();
+    }
+    ir.locals.push(TypeRef.pure_core(TermId.ty_opt_bool));
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test packet_operands_obey_runtime_domains {
+    var pool = SemanticPool.new();
+    let number = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let bottom = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(number);
+    ir.locals.push(TypeRef.pure_core(TermId.ty_u32));
+    let wrong = ir.append(RawIirOp.lit_bool, 1u64, flag, env, origin());
+    let right = ir.append(RawIirOp.lit_u64, 2u64, number, env, origin());
+    let bind = ir.encode([wrong].as_slice(), [0u32].as_slice());
+    let store = ir.append(RawIirOp.let_local, bind, void_ty, env, origin());
+    ir.root = store;
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    ir.rewrite(store, RawIirOp.assign_local, bind);
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let correct = ir.encode([right].as_slice(), [0u32].as_slice());
+    ir.rewrite(store, RawIirOp.assign_local, correct);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    let read = ir.encode([right].as_slice(), Slice<u32>.empty());
+    let bad = ir.append(RawIirOp.read_ptr, read, number, env, origin());
+    ir.root = bad;
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let binary = ir.encode([right, wrong].as_slice(), [0u32, 0u32].as_slice());
+    ir.rewrite(bad, RawIirOp.int_binary, binary);
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let decision = ir.encode([wrong, right, wrong].as_slice(), Slice<u32>.empty());
+    ir.rewrite(bad, RawIirOp.if_op, decision);
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let block = ir.encode([wrong].as_slice(), [1u32, 0u32].as_slice());
+    ir.rewrite(bad, RawIirOp.block, block);
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    let ok_block = ir.encode([right].as_slice(), [1u32, 0u32].as_slice());
+    ir.rewrite(bad, RawIirOp.block, ok_block);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    let failed = ir.encode([wrong].as_slice(), Slice<u32>.empty());
+    let ret = ir.append(RawIirOp.return_op, failed, bottom, env, origin());
+    ir.root = ret;
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+    ir.rewrite(ret, RawIirOp.return_op, read);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+use luna_body_ir.{PatHotRow, RawPatOp}
+
+test side_operands_cannot_escape_their_effect_scope {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(ty);
+    let condition = ir.append(RawIirOp.lit_bool, 1u64, ty, env, origin());
+    let args = ir.encode([condition].as_slice(), Slice<u32>.empty());
+    let forbidden = ir.append(RawIirOp.effect_resume, args, ty, env, origin());
+    let aux = [forbidden.raw_u32(), u32.MAX, 0u32, u32.MAX, 0u32, 0u32, 0u32];
+    let drop = ir.encode(Slice<IirInstId>.empty(), aux.as_slice());
+    let parent = ir.append(RawIirOp.drop_call_ptr, drop, ty, env, origin());
+    ir.root = parent;
+    must_reject(ir.ref, pool.ref, .UnverifiedEffect);
+
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.guard, data: luna_body_ir.pack2(0u32, forbidden.raw_u32()) });
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.then_op, data: luna_body_ir.pack2(0u32, 0u32) });
+    for _ in 0usize..3usize { ir.patterns.spans.push(origin()); }
+    ir.patterns.extra.push(condition.raw_u32());
+    ir.patterns.extra.push(1u32);
+    let bind = ir.encode([condition].as_slice(), [2u32].as_slice());
+    ir.rewrite(parent, RawIirOp.let_pattern, bind);
+    must_reject(ir.ref, pool.ref, .UnverifiedEffect);
+    ir.patterns.extra.set(1usize, 0u32);
+    ir.patterns.extra.set(0usize, forbidden.raw_u32());
+    must_reject(ir.ref, pool.ref, .UnverifiedEffect);
+    ir.patterns.extra.set(0usize, parent.raw_u32());
+    must_reject(ir.ref, pool.ref, .InvalidInstruction);
+    ir.patterns.extra.set(0usize, condition.raw_u32());
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test match_metadata_references_live_owners {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    let subject = ir.append(RawIirOp.lit_u64, 1u64, ty, RuntimeEnvId.empty, origin());
+    ir.root = subject;
+    ir.match_leaf_drops.push(unit.MatchLeafDrop {
+        leaf_body: subject, scrutinee: subject, consumes_whole: false,
+        consumed_fields: ExtraSlice.EMPTY, bound_locals: ExtraSlice.EMPTY,
+    });
+    must_reject(ir.ref, pool.ref, .InvalidTableIndex);
+    ir.match_leaf_drops.clear();
+    ir.switch_tag_env_insts.push(IirInstId.new(20u32).unwrap());
+    must_reject(ir.ref, pool.ref, .InvalidInstruction);
+    ir.switch_tag_env_insts.clear();
+    ir.switch_tag_calls.push(unit.SwitchTagViewCall {
+        switch_inst: subject, decision_idx: 0u32, method: DeclId.new(4u32).unwrap(),
+        iface: DeclId.new(3u32).unwrap(), subject: TypeRef.pure_core(TermId.ty_u32),
+        type_args: ExtraSlice.EMPTY, tag_term: TermId.ty_u32,
+    });
+    must_reject(ir.ref, pool.ref, .InvalidTableIndex);
+}
+
+test match_tag_carriers_share_the_dispatch_scope_and_physical_target {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    ir.locals.push(TypeRef.pure_core(TermId.ty_u32));
+    let atom = luna_pool.RuntimeAtom.local_slot(0u32);
+    let env = pool.intern_env([atom].as_slice());
+    let hole = pool.runtime_hole(0u16);
+    let head = DeclId.new(17u32).unwrap();
+    let core = pool.application(RawTermTag.nominal, head, [hole].as_slice());
+    let subject = TypeRef.with_env(core, env);
+    ir.locals.push(subject);
+    let ty_subject = TypeId.from_term(pool.ref, core).unwrap();
+    let scrutinee = ir.append(RawIirOp.local, 1u64, ty_subject, env, origin());
+    let value = ir.append(RawIirOp.lit_u64, 1u64, ty, RuntimeEnvId.empty, origin());
+    let args = ir.encode([value].as_slice(), Slice<u32>.empty());
+    let resume_op = ir.append(RawIirOp.effect_resume, args, ty, RuntimeEnvId.empty, origin());
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.wild, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    -- An exhaustive one-tag switch with a single leaf at input 1.
+    let nodes = [
+        1u32, 2u32, 1u32, 5u32, 11u32,
+        1u32, u32.MAX, u32.MAX, u32.MAX, 0u32, 1u32,
+        5u32, u32.MAX, u32.MAX, 0u32, 0u32, 3u32, 1u32, 1u32, 0u32, 0u32,
+    ];
+    let packet = ir.encode([scrutinee, value].as_slice(), nodes.as_slice());
+    let parent = ir.append(RawIirOp.match_op, packet, ty, RuntimeEnvId.empty, origin());
+    ir.root = parent;
+    ir.switch_tag_env_insts.push(value);
+    var edge = unit.SwitchTagViewCall {
+        switch_inst: parent, decision_idx: 1u32, method: DeclId.new(4u32).unwrap(),
+        iface: DeclId.new(3u32).unwrap(), is_default: true, subject: subject,
+        type_args: ExtraSlice.EMPTY, tag_term: TermId.ty_u32,
+        carried_insts: ExtraSlice.new(0u32, 1u32).unwrap(),
+    }
+    ir.switch_tag_calls.push(edge);
+    ir.match_leaf_drops.push(unit.MatchLeafDrop {
+        leaf_body: value, scrutinee: scrutinee, consumes_whole: false,
+        consumed_fields: ExtraSlice.EMPTY, bound_locals: ExtraSlice.EMPTY,
+    });
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    ir.switch_tag_env_insts.set(0usize, resume_op);
+    must_reject(ir.ref, pool.ref, .UnverifiedEffect);
+    ir.switch_tag_env_insts.set(0usize, value);
+    edge.callee = ir.physical_key;
+    ir.switch_tag_calls.set(0usize, edge);
+    must_reject(ir.ref, pool.ref, .InvalidTableIndex);
+    edge.callee = null;
+    edge.decision_idx = 0u32;
+    ir.switch_tag_calls.set(0usize, edge);
+    must_reject(ir.ref, pool.ref, .InvalidTableIndex);
+}
+
+test nominal_constructors_check_instantiated_payloads_and_head_identity {
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    var meta = pipeline.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<pipeline.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    meta.fields.push(pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    meta.fields.push(TermId.ty_unit);
+    meta.fields.push(TermId.ty_u32);
+    for k in 0u32..2u32 {
+        meta.declarations.push(pipeline.CodegenDecl {
+            name: luna_base.SymId.empty,
+            kind: if k == 0u32 { .structure } else { .enumeration },
+            fields: ExtraSlice.new(k, k + 1u32).unwrap(),
+            value: null,
+            signature: null,
+        });
+    }
+    let raw = pool.application(.nominal, DeclId.new(0u32).unwrap(), [TermId.ty_u32].as_slice());
+    let choice = pool.alloc_term(.nominal_nullary, 1u32);
+    let product = TypeId.from_term(pool.ref, raw).unwrap();
+    let variant = TypeId.from_term(pool.ref, choice).unwrap();
+    let scalar = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(product);
+    let good = ir.append(.lit_u64, 1u64, scalar, env, origin());
+    let bad = ir.append(.lit_bool, 1u64, boolean, env, origin());
+    let data = ir.encode([good].as_slice(), [0u32].as_slice());
+    ir.root = ir.append(.record, data, product, env, origin());
+    verify_iir_unit(ir.ref, pool.ref, .info = meta.ref).unwrap();
+    let wrong = ir.encode([bad].as_slice(), [0u32].as_slice());
+    ir.root = ir.append(.record, wrong, product, env, origin());
+    std.panic.assert(verify_iir_unit(ir.ref, pool.ref, .info = meta.ref) matches error IirVerifyErr.MalformedTypeRef);
+    ir = empty(variant);
+    let empty_data = ir.encode(Slice<IirInstId>.empty(), [1u32, 0u32].as_slice());
+    ir.root = ir.append(.variant_unit, empty_data, variant, env, origin());
+    verify_iir_unit(ir.ref, pool.ref, .info = meta.ref).unwrap();
+    let value = ir.append(.lit_u64, 2u64, scalar, env, origin());
+    let selected = ir.encode([value].as_slice(), [1u32, 1u32].as_slice());
+    ir.root = ir.append(.variant_op, selected, variant, env, origin());
+    verify_iir_unit(ir.ref, pool.ref, .info = meta.ref).unwrap();
+    let invalid = ir.encode([value].as_slice(), [1u32, 2u32].as_slice());
+    ir.root = ir.append(.variant_op, invalid, variant, env, origin());
+    std.panic.assert(verify_iir_unit(ir.ref, pool.ref, .info = meta.ref) matches error IirVerifyErr.InvalidTableIndex);
+    ir = empty(variant);
+    let mismatch = ir.encode(Slice<IirInstId>.empty(), [0u32, 0u32].as_slice());
+    ir.root = ir.append(.variant_unit, mismatch, variant, env, origin());
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
 }

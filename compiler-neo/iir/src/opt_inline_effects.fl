@@ -15,7 +15,7 @@ use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
 
 -- Unwrap `effect_qualified` (`Computation`) and empty `error_qualified` wrappers
--- to recognize void/unit/never return types consistently during effect inlining.
+-- before comparing representations of computations that return normally.
 pub fn is_void_term(pool: *SemanticPool, t: TermId) -> bool {
     var cur = t;
     for _ in 0usize..16usize {
@@ -35,15 +35,20 @@ pub fn is_void_term(pool: *SemanticPool, t: TermId) -> bool {
         }
         break;
     }
-    return true while cur == TermId.ty_void or cur == TermId.ty_unit or cur == TermId.ty_noreturn;
+    return true while cur == TermId.ty_void or cur == TermId.ty_unit;
     pool.tag_of(cur) == RawTermTag.record and pool.extra_word(cur, 0usize) == 0u32
 }
 
-fn inline_types_compatible(pool: *SemanticPool, target_ty: ?TypeId, handle_ty: ?TypeId) -> bool {
-    return true while target_ty == handle_ty;
-    let a? = target_ty else { return false; }
-    let b? = handle_ty else { return false; }
-    is_void_term(pool, a.term()) and is_void_term(pool, b.term())
+-- Use the same direction as assignment. A divergent expression can
+-- inhabit the requested result, but a falling-through arm cannot stand
+-- in for NoReturn. Only interchangeable unit representations may discard
+-- the last expression's value.
+fn inline_block_result(pool: *SemanticPool, source: ?TypeId, expected: ?TypeId) -> ?u32 {
+    let a? = source else { return null; }
+    let b? = expected else { return null; }
+    return 1u32 while a == b or a.term() == TermId.ty_noreturn;
+    return 0u32 while is_void_term(pool, a.term()) and is_void_term(pool, b.term());
+    null
 }
 
 fn remap_env_slot(
@@ -324,13 +329,12 @@ where
                 if only_handler(unit, h) is target? do {
                     let target_ty = unit.ty_of(target);
                     let handle_ty = unit.ty_of(id);
-                    if inline_types_compatible(pool, target_ty, handle_ty)
-                        and unit.env_of(id) == unit.env_of(target)
-                    {
+                    let has_result = inline_block_result(pool, target_ty, handle_ty);
+                    if has_result.is_some() and unit.env_of(id) == unit.env_of(target) {
                         var fuel = 128usize;
                         if expr_has_no_resume(unit, target, fuel.ref) {
                             let inputs = [target];
-                            let meta = [if target_ty == handle_ty { 1u32 } else { 0u32 }];
+                            let meta = [has_result.unwrap()];
                             let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
                                 _ => continue,
                             }
@@ -347,15 +351,13 @@ where
                 if match_block_direct_request(unit, h, prefix.ref) is tail_target? do {
                     let tail_ty = unit.ty_of(tail_target);
                     let handle_ty = unit.ty_of(id);
-                    if
-                        inline_types_compatible(pool, tail_ty, handle_ty)
-                            and unit.env_of(id) == unit.env_of(tail_target)
-                    {
+                    let has_result = inline_block_result(pool, tail_ty, handle_ty);
+                    if has_result.is_some() and unit.env_of(id) == unit.env_of(tail_target) {
                         var fuel = 128usize;
                         if expr_has_no_resume(unit, tail_target, fuel.ref) {
                             let pushed = prefix.try_push(tail_target);
                             if pushed is _! do {
-                                let meta = [if tail_ty == handle_ty { 1u32 } else { 0u32 }];
+                                let meta = [has_result.unwrap()];
                                 let packet = unit.try_encode(prefix.as_slice(), meta.as_slice())! {
                                     _ => continue,
                                 }
@@ -372,13 +374,12 @@ where
                     let inner = unwrap_effect_computation(unit, h.computation);
                     let inner_ty = unit.ty_of(inner);
                     let handle_ty = unit.ty_of(id);
-                    if inline_types_compatible(pool, inner_ty, handle_ty)
-                        and unit.env_of(id) == unit.env_of(inner)
-                    {
+                    let has_result = inline_block_result(pool, inner_ty, handle_ty);
+                    if has_result.is_some() and unit.env_of(id) == unit.env_of(inner) {
                         var fuel = 128usize;
                         if expr_is_effect_free(unit, inner, fuel.ref) {
                             let inputs = [inner];
-                            let meta = [if inner_ty == handle_ty { 1u32 } else { 0u32 }];
+                            let meta = [has_result.unwrap()];
                             let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
                                 _ => continue,
                             }

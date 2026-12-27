@@ -123,7 +123,7 @@ where
             .trait_object_nullary or .trait_object => .trait_object,
             .normal_form_type or .normal_form_value or .normal_form_runtime => .normal_form,
             .function => .function,
-            .error_qualified or .deferred_error_result => .error_result,
+            .error_qualified => .error_result,
             .effect_qualified => .computation,
             .contextual_closure or .closure_qualified or .closure_context_value => .closure,
             .error_row => .error_row,

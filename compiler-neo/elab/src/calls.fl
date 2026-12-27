@@ -531,7 +531,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if
                 (tag == RawTermTag.error_qualified and i >= 2usize)
                     or (tag == RawTermTag.error_row and i >= 1usize)
-                    or (tag == RawTermTag.deferred_error_result and i == 0usize)
             {
                 continue while fc.pool.sort(child) == .comptime_val;
             }
@@ -2300,13 +2299,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- relation. Instantiate the full result after argument inference.
             let expected = self.value_operand(want.unwrap()).ok_or(ElabErr.InvalidType)!;
             let context = fc.pool.tag_of(expected.core);
-            let error_context = context matches .error_qualified or .deferred_error_result;
+            let error_context = context matches .error_qualified;
             var output = self.value_operand(TypeRef.with_env(result, env)).ok_or(ElabErr.InvalidType)!;
 
             -- A postponed qualifier may disappear. A plain result context
             -- constrains only its success type. Check the entire result
             -- once argument inference and row selection have finished.
-            if not error_context and fc.pool.tag_of(output.core) == .deferred_error_result {
+            if not error_context and self.has_row_call(output.core) {
                 output = self.operand_type(output).ok_or(ElabErr.InvalidType)!;
             }
             let shape = fc.pool.tag_of(output.core);
@@ -2316,7 +2315,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             {
                 -- Gradual comptime `Any` converts after argument inference via
                 -- `coerce` (`ERASE_ANY` / `VALUE_AS`), never structural unification.
-            } else if error_context and (shape matches .error_qualified or .deferred_error_result) {
+            } else if error_context and (shape matches .error_qualified) {
                 -- Exact rows can determine an error parameter. A wider
                 -- context only constrains the success payload. Discard
                 -- speculative bindings before trying the latter equation.
@@ -2511,10 +2510,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        let typed = self.reduce_type_call(applied)!;
-        let rows = self.call_rows(typed, 0u32)!;
-        let result_type = if rows == typed.core { typed } else { self.component(typed, rows) }
-        let out = self.normalize_call_errors(result_type)!;
+        let out = self.reduced_result_type(applied)!;
         if target_decl.is_some() and invoke.witness.is_none() {
             let decl = target_decl.unwrap();
 

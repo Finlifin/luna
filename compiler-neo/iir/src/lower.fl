@@ -4,7 +4,6 @@
     edge as a checked IirInstId. The caller owns scheduling and CGU policy.
 -}
 use keys.{MonoKey, PhysicalCodegenKey}
-use lower_rows.AllocationContract;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, ModuleId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatHotRow, RawOp, RuntimeEnvParam}
 use luna_fcu.{Fcu, FnVerificationSummary}
@@ -32,7 +31,6 @@ struct Frame {
     ty: TypeId,
     env: RuntimeEnvId,
     elided: bool,
-    abort_oom: bool,
     row_emptied: bool,
 }
 
@@ -64,11 +62,12 @@ struct Lower {
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TypeRef>,
-    allocation: ?AllocationContract,
+    input: ?luna_elab.UnitInput,
+    memo: ?*luna_elab.ComptimeMemo,
     overlay: ?*ImplOverlay,
     remap: Vec<RuntimeAtom>,
     remap_ready: bool = false,
-    resolve_cache: std.collections.HashMap<TypeRef, lower_rows.Resolved>,
+    resolve_cache: std.collections.HashMap<TypeRef, luna_elab.SpecializedType>,
     static_pos_cache: std.collections.HashMap<DeclId, ExtraSlice>,
     static_pos_words: Vec<u32>,
     flow: Slice<u32>,
@@ -266,7 +265,6 @@ impl Lower {
         let proof = self.flow.*.get(id.index() / 32usize).unwrap_or(0u32);
         let frame = Frame {
             source: id,
-            abort_oom: ready.abort_oom,
             row_emptied: ready.row_emptied,
             span: body.spans_slice()[id.index()].*,
             ty: TypeId.from_term(self.fc.*.pool, t.core).ok_or(IirVerifyErr.MalformedTypeRef)!,
@@ -434,7 +432,8 @@ pub fn lower_body(
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .declared_result: ?TypeRef = null,
     .carried: ?Slice<TypeRef> = null,
-    .allocation: ?AllocationContract = null,
+    .input: ?luna_elab.UnitInput = null,
+    .memo: ?*luna_elab.ComptimeMemo = null,
     .overlay: ?*ImplOverlay = null,
     .edges: ?*discovery.Discovered = null,
     .verification: ?*pipeline.VerificationSite = null,
@@ -444,7 +443,7 @@ pub fn lower_body(
 ) -> !IirVerifyErr IirUnit
 where
     outcomes
-        modify(fc, edges, verification)
+        modify(fc, edges, verification, memo)
             and kill(fc.decls, fc.pool, fc.pool.bindings_view())
             and read(body, summary, words, type_args, carried, overlay, edges)
             and io_effect(),
@@ -470,7 +469,8 @@ where
             type_args,
             runtime,
             carried,
-            allocation,
+            input,
+            memo,
             overlay,
             edges,
             root,
@@ -492,7 +492,8 @@ fn materialize(
     type_args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TypeRef>,
-    allocation: ?AllocationContract,
+    input: ?luna_elab.UnitInput,
+    memo: ?*luna_elab.ComptimeMemo,
     overlay: ?*ImplOverlay,
     edges: ?*discovery.Discovered,
     root: ExprId,
@@ -507,11 +508,12 @@ fn materialize(
         args: type_args,
         runtime: runtime,
         carried: carried,
-        allocation: allocation,
+        input: input,
+        memo: memo,
         overlay: overlay,
         edges: edges,
         remap: Vec<RuntimeAtom>.new(),
-        resolve_cache: std.collections.HashMap<TypeRef, lower_rows.Resolved>.new(),
+        resolve_cache: std.collections.HashMap<TypeRef, luna_elab.SpecializedType>.new(),
         static_pos_cache: std.collections.HashMap<DeclId, ExtraSlice>.new(),
         static_pos_words: Vec<u32>.new(),
         emitted: Vec<?IirInstId>.with_capacity(expr_n),

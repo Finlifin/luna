@@ -217,19 +217,7 @@ impl:rows Binder {
     fn deferred_errors(*self, row: TermId, result: TermId) -> !ElabErr TermId {
         let pool = self.fc.*.pool;
         return error ElabErr.InvalidType while pool.sort(row) != .comptime_val;
-        var inner = result;
-        var known = Vec<TermId>.new();
-        if pool.tag_of(result) == RawTermTag.error_qualified {
-            inner = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
-            for i in 2usize..pool.extra_slice(result).len_usize() {
-                known.push(TermId.from_raw(pool.extra_word(result, i).unwrap()).unwrap());
-            }
-        }
-        let pair = [row.raw_u32(), inner.raw_u32()];
-        let term =
-            pool.intern(RawTermTag.deferred_error_result, 0u32, pair.as_slice(), .local = self.pool_local.*);
-        return term while known.is_empty();
-        pool.error_result(term, known.as_slice(), .local = self.pool_local.*)
+        pool.error_result(result, [row].as_slice(), .local = self.pool_local.*)
     }
 
     fn recipe(
@@ -603,17 +591,18 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     let pool = fc.ref.pool;
     let result = TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(result), RawTermTag.error_qualified);
-    let error_member = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.extra_word(result, 1usize), 2u32);
+    let first = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
+    let second = TermId.from_raw(pool.extra_word(result, 3usize).unwrap()).unwrap();
+    let (call, error_member) =
+        if pool.tag_of(first) == .comptime_call { (first, second) } else { (second, first) }
     std.panic.assert(pool.bound_parts(error_member) matches (0u32, 1u32, 0u32));
-    let deferred = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(deferred), RawTermTag.deferred_error_result);
-    let call = TermId.from_raw(pool.extra_word(deferred, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(call), RawTermTag.comptime_call);
     std
         .panic
         .assert_eq(pool.extra_word(call, 0usize), infra_tests.find(fc.ref, input, "choices").raw_u32());
     std.panic.assert_eq(pool.extra_word(call, 4usize), pool.runtime_hole(0u16).raw_u32());
-    let output = TermId.from_raw(pool.extra_word(deferred, 1usize).unwrap()).unwrap();
+    let output = TermId.from_raw(pool.extra_word(result, 0usize).unwrap()).unwrap();
     std.panic.assert(pool.bound_parts(output) matches (0u32, 0u32, 0u32));
 }
 

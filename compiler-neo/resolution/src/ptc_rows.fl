@@ -67,6 +67,7 @@ impl RowConstraints {
 
 pub struct ErrorRowSummary {
     pub labels: Vec<usize>,
+    pub splices: Vec<usize>,
     pub tail_root: usize,
     pub tail_closed: bool,
 }
@@ -204,10 +205,28 @@ pub fn is_closed_non_effect_class(pool: *SemanticPool, g: *TheoryGraph, root: us
     false
 }
 
+-- An open splice may return the empty row. Its arguments participate
+-- in congruence, but the call is neither a guaranteed member nor an
+-- injective constructor of the resulting set.
+fn has_splice(pool: *SemanticPool, core: TermId) -> bool {
+    return false while not pool.contains(core);
+    let start = pool.tag_of(core) match {
+        .error_row => 1usize,
+        .error_qualified => 2usize,
+        _ => return false,
+    }
+    for i in start..pool.extra_slice(core).len_usize() {
+        let member = TermId.from_raw(pool.extra_word(core, i).unwrap()).unwrap();
+        return true while pool.sort(member) == .comptime_val;
+    }
+    false
+}
+
 -- Extract error labels from either `RawTermTag.error_row` (explicit error row value)
 -- or nested `RawTermTag.error_qualified` (`![E1, E2] T`) modulo EUF.
 fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?ErrorRowSummary {
     var labels = Vec<usize>.new();
+    var splices = Vec<usize>.new();
     var cur = g.find(start);
     var visited = Vec<usize>.new();
     var closed_row_val = false;
@@ -240,7 +259,11 @@ fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Err
             for j in 2usize..n {
                 let err_t = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
                 let err_node = g.intern_type_ref(pool, TypeRef.with_env(err_t, tr.env))?;
-                vec_insert_unique(labels.ref, g.find(err_node));
+                if pool.sort(err_t) == .comptime_val {
+                    vec_insert_unique(splices.ref, g.find(err_node));
+                } else {
+                    vec_insert_unique(labels.ref, g.find(err_node));
+                }
             }
             let res_t = TermId.from_raw(pool.extra_word(tr.core, 0usize).unwrap()).unwrap();
             let res_node = g.intern_type_ref(pool, TypeRef.with_env(res_t, tr.env))?;
@@ -255,7 +278,11 @@ fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Err
                 for j in 1usize..n {
                     let err_t = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
                     let err_node = g.intern_type_ref(pool, TypeRef.with_env(err_t, tr.env))?;
-                    vec_insert_unique(labels.ref, g.find(err_node));
+                    if pool.sort(err_t) == .comptime_val {
+                        vec_insert_unique(splices.ref, g.find(err_node));
+                    } else {
+                        vec_insert_unique(labels.ref, g.find(err_node));
+                    }
                 }
             }
             closed_row_val = true;
@@ -264,8 +291,8 @@ fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Err
         break;
     }
 
-    let tail_closed = closed_row_val or is_closed_non_error_class(pool, g, cur);
-    ErrorRowSummary { labels: labels, tail_root: cur, tail_closed: tail_closed }
+    let tail_closed = splices.is_empty() and (closed_row_val or is_closed_non_error_class(pool, g, cur));
+    ErrorRowSummary { labels: labels, splices: splices, tail_root: cur, tail_closed: tail_closed }
 }
 
 -- Extract effect operations from either `RawTermTag.effect_row` (explicit effect row)
@@ -381,23 +408,12 @@ fn error_label_provably_absent(
     true
 }
 
-fn error_labels_same_set(g: *TheoryGraph, a: *Vec<usize>, b: *Vec<usize>) -> bool {
-    for i in 0usize..a.len() {
-        let la = g.find(a.get(i).unwrap());
+fn includes_all(g: *TheoryGraph, source: *Vec<usize>, target: *Vec<usize>) -> bool {
+    for i in 0usize..source.len() {
+        let root = source.get(i).unwrap();
         var found = false;
-        for j in 0usize..b.len() {
-            if g.same(la, b.get(j).unwrap()) {
-                found = true;
-                break;
-            }
-        }
-        return false while not found;
-    }
-    for i in 0usize..b.len() {
-        let lb = g.find(b.get(i).unwrap());
-        var found = false;
-        for j in 0usize..a.len() {
-            if g.same(lb, a.get(j).unwrap()) {
+        for j in 0usize..target.len() {
+            if g.same(root, target.get(j).unwrap()) {
                 found = true;
                 break;
             }
@@ -405,6 +421,10 @@ fn error_labels_same_set(g: *TheoryGraph, a: *Vec<usize>, b: *Vec<usize>) -> boo
         return false while not found;
     }
     true
+}
+
+fn row_parts_subset(g: *TheoryGraph, source: *ErrorRowSummary, target: *ErrorRowSummary) -> bool {
+    includes_all(g, source.labels, target.labels) and includes_all(g, source.splices, target.splices)
 }
 
 fn effect_ops_equal(
@@ -491,7 +511,7 @@ fn check_rows(
                 let sa = summaries.get_ref(i).unwrap();
                 let sb = summaries.get_ref(j).unwrap();
                 let same_tail = g.same(sa.tail_root.*, sb.tail_root.*);
-                if same_env and same_tail and error_labels_same_set(g, sa.labels, sb.labels) {
+                if same_env and same_tail and row_parts_subset(g, sa, sb) and row_parts_subset(g, sb, sa) {
                     if not g.same(na, nb) {
                         implied_unions.push((na, nb));
                     }
@@ -580,22 +600,7 @@ fn check_rows(
                 return .budget_exhausted while not g.tick();
                 let sb = err_sums.get_ref(b).unwrap();
                 continue while not sa.tail_closed.* and not g.same(sa.tail_root.*, sb.tail_root.*);
-                var all_in = true;
-                for li in 0usize..sa.labels.len() {
-                    let la = sa.labels.get(li).unwrap();
-                    var found = false;
-                    for lj in 0usize..sb.labels.len() {
-                        if g.same(la, sb.labels.get(lj).unwrap()) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if not found {
-                        all_in = false;
-                        break;
-                    }
-                }
-                if all_in {
+                if row_parts_subset(g, sa, sb) {
                     err_reach.set(a * en + b, true);
                 }
             }
@@ -1176,4 +1181,38 @@ fn check_rows(
     }
 
     .consistent
+}
+
+test unresolved_error_splices_forward_without_implying_presence_or_absence {
+    var pool = SemanticPool.new();
+    var solver = ptc.PtcSolver.new();
+    let a = pool.alloc_term(.nominal_nullary, 140u32);
+    let b = pool.alloc_term(.nominal_nullary, 141u32);
+    let r = [13u32, TermId.ty_error_row.raw_u32(), 0u32, 0u32];
+    let q = [14u32, TermId.ty_error_row.raw_u32(), 0u32, 0u32];
+    let one = pool.intern(.comptime_call, 0u32, r.as_slice());
+    let two = pool.intern(.comptime_call, 0u32, q.as_slice());
+    let input = pool.error_result(TermId.ty_u32, [one].as_slice());
+    let out = pool.error_result(input, [a].as_slice());
+    let other = pool.error_result(TermId.ty_u32, [two, a].as_slice());
+    let closed = pool.error_result(TermId.ty_u32, [a].as_slice());
+    let unknown = ptc.PtcOutcome.unknown(.unprovable);
+    std.panic.assert(solver.prove(.error_row_subset(input, out), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_subset(closed, out), .pool = pool.ref) matches .proved(_));
+    std.panic.assert_eq(solver.prove(.error_row_subset(out, closed), .pool = pool.ref), unknown);
+    std.panic.assert_eq(solver.prove(.error_row_subset(input, other), .pool = pool.ref), unknown);
+    std.panic.assert_eq(solver.prove(.error_row_contains { row: out, label: b }, .pool = pool.ref), unknown);
+    std.panic.assert_eq(solver.prove(.error_row_disjoint(input, input), .pool = pool.ref), unknown);
+    std.panic.assert(solver.prove(.error_row_contains { row: out, label: a }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_disjoint(out, closed), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(solver.prove(.ty_eq(input, TermId.ty_u32), .pool = pool.ref), unknown);
+    std.panic.assert_eq(solver.prove(.ty_eq(out, other), .pool = pool.ref), unknown);
+    std.panic.assert_eq(
+        solver.prove(.subtype(TypeRef.pure_core(input), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref),
+        unknown,
+    );
+    std.panic.assert(
+        solver.prove(.subtype(TypeRef.pure_core(out), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref)
+            matches .refuted(_),
+    );
 }

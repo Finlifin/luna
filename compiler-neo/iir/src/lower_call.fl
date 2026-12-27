@@ -765,11 +765,11 @@ impl:calls Lower {
         let result = unit.ty_of(id).unwrap().term();
         return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(result)
             != RawTermTag.error_qualified;
-        let word = pool.extra_word(result, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let success = TermId.from_raw(word).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        let yes = TypeId.from_term(pool, success).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let qualified = TypeRef.with_env(result, unit.env_of(id).unwrap());
+        let success = lower_rows.row_component(pool, qualified, 0usize)!;
+        let yes = TypeId.from_term(pool, success.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let boolean = TypeId.from_term(pool, TermId.ty_bool).unwrap();
-        let env = unit.env_of(id).unwrap();
+        let env = success.env;
         let edges = [id];
         let check = [1u32, 0u32];
         let payload = [2u32, 0u32];
@@ -780,16 +780,6 @@ impl:calls Lower {
         p.push(unit.append(RawIirOp.error_wrap, b, yes, env, f.span));
     }
 
-    -- The row identity survives specialization and recursive lowering.
-    -- Limit the pool borrow to the membership test itself.
-    fn error_row_contains(*self, row: TermId, member: TermId) -> bool {
-        let pool = self.fc.*.pool;
-        for i in 2usize..pool.extra_slice(row).len_usize() {
-            return true while pool.extra_word(row, i) == member.raw_u32();
-        }
-        false
-    }
-
     fn error_op(*self, f: Frame, op: ErrorExpr) -> !IirVerifyErr IirInstId {
         var p = Packet.new();
         let kind = op match {
@@ -797,29 +787,28 @@ impl:calls Lower {
                 let source = self.visit(value)!;
                 let ty = self.out.*.ty_of(source).unwrap();
 
-                if f.abort_oom {
-                    let contract = self.allocation.*.ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                    if conversion == 1u8 and ty == contract.allocation_error {
-                        -- Evaluate the payload first, including side effects.
-                        let never = TypeId.from_term(self.fc.*.pool, TermId.ty_noreturn).unwrap();
-                        let abort =
-                            self.out.*.append(RawIirOp.abort_oom, 0u64, never, RuntimeEnvId.empty, f.span);
-                        p.push(source);
-                        p.push(abort);
-                        p.word(1u32);
-
-                        return self.emit(f, RawIirOp.block, p.ref);
-                    }
+                let target = TypeRef.with_env(f.ty.term(), f.env);
+                let input = TypeRef.with_env(ty.term(), self.out.*.env_of(source).unwrap());
+                var mode = conversion;
+                if conversion == 1u8 {
+                    -- A removed label cannot be constructed. Only the
+                    -- selected source branch can request termination.
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not lower_rows
+                        .has_error_member(self.fc.*.pool, target, input)!;
+                } else if f.row_emptied {
+                    return source while target == input;
+                    return error IirVerifyErr.ErrorEffectAbiMismatch;
+                } else if conversion == 2u8 and self.fc.*.pool.tag_of(input.core) != .error_qualified {
+                    -- Widening from a row that became empty now injects
+                    -- the success value into the remaining target row.
+                    let original = self.body.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    let resolved = self.resolve_type(original)!;
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not resolved.row_emptied;
+                    mode = 0u8;
                 }
-                if f.abort_oom or f.row_emptied {
-                    return source while conversion != 1u8
-                        and f.ty == ty
-                        and f.env == self.out.*.env_of(source).unwrap();
-                }
-
                 p.push(source);
-                p.word((conversion == 1u8).select(0u32, 3u32));
-                p.word(conversion.as(u32));
+                p.word((mode == 1u8).select(0u32, 3u32));
+                p.word(mode.as(u32));
                 RawIirOp.error_wrap
             },
 
@@ -831,7 +820,7 @@ impl:calls Lower {
                 {
                     let original = self.body.*.ty_of(source).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let resolved = self.resolve_type(original)!;
-                    return value while resolved.abort_oom or resolved.row_emptied;
+                    return value while resolved.row_emptied;
                 }
 
                 self.error_edges(f, p.ref, source)!;
@@ -847,8 +836,7 @@ impl:calls Lower {
                 if self.fc.*.pool.tag_of(actual.term()) != .error_qualified {
                     let original = self.body.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let checked = self.resolve_type(original)!;
-                    return error IirVerifyErr.ErrorEffectAbiMismatch while not (checked.abort_oom
-                        or checked.row_emptied)
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not checked.row_emptied
                         or actual != f.ty
                         or self.out.*.env_of(input) != f.env;
                     return input;
@@ -869,7 +857,8 @@ impl:calls Lower {
                     let pos = handlers.start_usize() + 2usize * i;
                     let raw = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let member = self.specialize(TypeRef.pure_core(raw))!;
-                    continue while not self.error_row_contains(actual.term(), member.core);
+                    let row = TypeRef.with_env(actual.term(), self.out.*.env_of(input).unwrap());
+                    continue while not lower_rows.has_error_member(self.fc.*.pool, row, member)!;
                     active += 1u32;
                     p.ty(member);
 

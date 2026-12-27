@@ -1221,7 +1221,7 @@ fn check_in_phase(
     -- result type before checking the selected inline branch.
     if unit.normalized_instance.* {
         if result is ret_ty? do {
-            let reduced = state.ref.reduce_type_call(ret_ty)! {
+            let reduced = state.ref.reduced_result_type(ret_ty)! {
                 err => {
                     if state.issues.is_empty() {
                         state.failure(err);

@@ -23,7 +23,10 @@ use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
     StateChainsPair,
+    discriminant_bytes,
+    error_row_max_payload_bytes,
     flow_value_size_bytes,
+    unwrap_effect_term,
     is_signed_narrow_int,
     is_void_or_unit_term,
     layout_elem_stride_bytes,
@@ -313,6 +316,78 @@ impl:state FlowLowerer {
         (1u32, self.ty_u8.*)
     }
 
+    fn row_tag_type(*self, row: TermId) -> TypeId {
+        let count = self.fc.*.pool.extra_slice(row).len() - 1u32;
+        let (_, ty) = self.next_word_part(discriminant_bytes(count));
+        ty
+    }
+
+    -- The private error ABI transports a u64 tag and payload at +8.
+    -- In addressable objects a tag occupies only its discriminant width
+    -- and the payload starts at the row alignment, like other sums.
+    -- Transfer just those ranges, leaving adjacent fields untouched.
+    fn load_stored_row(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        disp: i32,
+        row: TermId,
+        vol: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let pool = self.fc.*.pool;
+        let slot = self.alloc_root_stack_slot(flow_value_size_bytes(pool, self.layouts.*, row), span);
+        let tag_ty = self.row_tag_type(row);
+        let tag = self.emit_mem_load(rid, base, disp, tag_ty, vol, span, origin);
+        let word = self.ty_u64.*;
+        self.emit_mem_store(rid, slot, tag, word, 0i32, false, span, origin);
+        let width = error_row_max_payload_bytes(pool, self.layouts.*, row);
+        if width < 8u32 {
+            let zero = self.emit_const_int(rid, word, 0u64, span);
+            self.emit_mem_store(rid, slot, zero, word, 8i32, false, span, origin);
+        }
+        if width != 0u32 {
+            let off = disp + layout_type_align_bytes(self.layouts.*, row).as(i32);
+            let val = self.emit_mem_load(rid, base, off, word, vol, span, origin, .raw_bytes = width);
+            self.emit_mem_store(rid, slot, val, word, 8i32, false, span, origin, .raw_bytes = width);
+        }
+        slot
+    }
+
+    fn store_row(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        disp: i32,
+        row: TermId,
+        slot: FlowValId,
+        vol: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        let word = self.ty_u64.*;
+        let tag_ty = self.row_tag_type(row);
+        let tag = self.emit_mem_load(rid, slot, 0i32, word, false, span, origin);
+        let width = error_row_max_payload_bytes(self.fc.*.pool, self.layouts.*, row);
+        let value: ?FlowValId = if width != 0u32 {
+            self.emit_mem_load(rid, slot, 8i32, word, false, span, origin, .raw_bytes = width)
+        } else { null }
+        self.emit_mem_store(rid, base, tag, tag_ty, disp, vol, span, origin);
+        if value is payload? do {
+            let off = disp + layout_type_align_bytes(self.layouts.*, row).as(i32);
+            self.emit_mem_store(rid, base, payload, word, off, vol, span, origin, .raw_bytes = width);
+        }
+    }
+
+    fn has_row_field(*self, fields: Slice<TypeId>) -> bool {
+        let pool = self.fc.*.pool;
+        for i in 0usize..fields.len() {
+            return true while pool.tag_of(unwrap_effect_term(pool, fields[i].*.term())) == .error_qualified;
+        }
+        false
+    }
+
     fn emit_mem_load(
         *self,
         rid: FlowRegionId,
@@ -324,8 +399,14 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
         .proven_readable: bool = false,
         .immutable: bool = false,
+        .raw_bytes: ?u32 = null,
     ) -> FlowValId {
-        let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, ty.term());
+        let pool = self.fc.*.pool;
+        let term = unwrap_effect_term(pool, ty.term());
+        if pool.tag_of(term) == .error_qualified {
+            return self.load_stored_row(rid, ptr_val, disp, term, is_volatile, span, origin);
+        }
+        let width_hint = raw_bytes.unwrap_or(width_hint_for_term(pool, self.layouts.*, ty.term()));
         if needs_word_parts(width_hint) {
             let word = self.ty_u64.*;
             let (first, first_ty) = self.next_word_part(width_hint);
@@ -395,8 +476,15 @@ impl:state FlowLowerer {
         is_volatile: bool,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .raw_bytes: ?u32 = null,
     ) {
-        let width_hint = width_hint_for_term(self.fc.*.pool, self.layouts.*, val_ty.term());
+        let pool = self.fc.*.pool;
+        let term = unwrap_effect_term(pool, val_ty.term());
+        if pool.tag_of(term) == .error_qualified {
+            self.store_row(rid, ptr_val, disp, term, val, is_volatile, span, origin);
+            return;
+        }
+        let width_hint = raw_bytes.unwrap_or(width_hint_for_term(pool, self.layouts.*, val_ty.term()));
         return while width_hint == 0u32 and not is_volatile;
         if needs_word_parts(width_hint) {
             let word = self.ty_u64.*;
@@ -646,7 +734,7 @@ impl:state FlowLowerer {
         self.emit_mem_store(rid, slot, word, self.ty_u64.*, 0i32, false, span, origin);
     }
 
-    fn emit_multiword_aggregate(
+    fn emit_stored_aggregate(
         *self,
         rid: FlowRegionId,
         agg_size: u32,
@@ -659,6 +747,9 @@ impl:state FlowLowerer {
         origin: ?IirInstId,
     ) -> FlowValId {
         let slot = self.alloc_root_stack_slot(agg_size, span);
+        if agg_size <= 8u32 and tag_opt.is_none() {
+            self.initialize_tag_word(rid, slot, 0u32, span, origin);
+        }
         var base_payload_off = 0i32;
         var payload_term = agg_term;
         var payload_is_record = false;
@@ -688,6 +779,10 @@ impl:state FlowLowerer {
                 layout_field_byte_offset(self.layouts.*, self.fc.*, agg_term, k.as(u32))
             }
             self.emit_mem_store(rid, slot, field_vals[k].*, fty, foff, false, span, origin);
+        }
+        if agg_size <= 8u32 {
+            let ty = TypeId.from_term(self.fc.*.pool, agg_term).unwrap();
+            return self.emit_mem_load(rid, slot, 0i32, ty, false, span, origin);
         }
         slot
     }

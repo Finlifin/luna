@@ -604,7 +604,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return self
             .operand_type(
                 t,
-            ) while fc.pool.tag_of(t.core) matches .error_qualified or .deferred_error_result;
+            ) while fc.pool.tag_of(t.core) matches .error_qualified;
         t
     }
 

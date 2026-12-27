@@ -145,7 +145,6 @@ fn is_incomplete_term(tag: RawTermTag) -> bool {
         or .associated_value
         or .associated_type_call
         or .comptime_call
-        or .deferred_error_result
         or .field_type
         or .variant_field_type => true,
         _ => false,

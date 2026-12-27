@@ -93,4 +93,3 @@ use inc_mono_tests;
 use planning_tests;
 pub use invocation.{Argument, ClosureSlot, Invocation, Passing}
 pub use lower_drop.InstanceDrop;
-pub use lower_rows.AllocationContract;

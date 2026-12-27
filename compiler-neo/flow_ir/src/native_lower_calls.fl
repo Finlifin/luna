@@ -3730,13 +3730,14 @@ impl:calls FlowLowerer {
             return;
         }
         if tag == RawTermTag.error_qualified {
-            let tag_v = self.emit_mem_load(rid, cur_ptr, 0i32, self.ty_u64.*, false, span, inst);
+            let tag_ty = self.row_tag_type(cur_term);
+            let tag_v = self.emit_mem_load(rid, cur_ptr, 0i32, tag_ty, false, span, inst);
             let exp_v = self.emit_const_int(rid, self.ty_u64.*, idx.as(u64), span);
             let matched =
                 self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag_v, exp_v, span, inst);
             let run_rid = self.alloc_child_region(rid, .gamma);
             let skip_rid = self.alloc_child_region(rid, .gamma);
-            let off = layout_type_align_bytes(self.layouts.*, cur_term).max(8u32);
+            let off = layout_type_align_bytes(self.layouts.*, cur_term);
             let vin = [cur_ptr];
             let aux = [off];
             let next_ptr =
@@ -4041,17 +4042,6 @@ impl:calls FlowLowerer {
         self.emit_runtime_trap(trap_rid, span, inst);
         let _ = self.emit_gamma_branch(rid, cond_v, ok_rid, trap_rid, true, span, inst)!;
         self.emit_const_unit(rid, span)
-    }
-
-    fn lower_abort_oom(
-        *self,
-        rid: FlowRegionId,
-        ty: TypeId,
-        span: ItemRelSpan,
-        inst: IirInstId,
-    ) -> !LoweringErr FlowValId {
-        let sym = self.runtime_symbol("flurry_runtime_abort")!;
-        self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
     }
 }
 test native_partial_handler_async_forwarding_edge {

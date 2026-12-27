@@ -692,7 +692,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 var cur = self.value_operand(ret).unwrap_or(ret);
                 for _ in 0usize..8usize {
                     let cur_tag = fc.pool.tag_of(cur.core);
-                    if cur_tag matches .effect_qualified or .error_qualified or .deferred_error_result {
+                    if cur_tag matches .effect_qualified or .error_qualified {
                         if self.operand_type(cur) is next? do {
                             cur = self.value_operand(next).unwrap_or(next);
                             continue;

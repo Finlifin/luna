@@ -234,7 +234,7 @@ pub enum RawTermTag {
     normal_form_runtime = 17,
     function = 18,
     error_qualified = 19,
-    deferred_error_result = 20,
+    -- Wire code 20 is retired. Rows share the error_qualified representation.
     effect_qualified = 21,
     contextual_closure = 22,
     closure_qualified = 23,

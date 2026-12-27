@@ -6,7 +6,6 @@
 use luna_base.diag_codes;
 use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId}
 use luna_fcu.Fcu;
-use luna_iir.AllocationContract;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
@@ -17,7 +16,7 @@ use std.sync.Send;
 
 struct Bindings {
     world: ImplOverlay = ImplOverlay.new(),
-    allocation: ?AllocationContract = null,
+    memo: luna_comptime.ComptimeMemo = luna_comptime.ComptimeMemo.new(),
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
     has_skipped_bodies: bool = false,
 }
@@ -438,6 +437,7 @@ fn lower_verified(
         return error failure(fc, id, "lowering", "missing instance arguments");
     }
 
+    let input: ?luna_elab.UnitInput = if bindings.pipeline.sources is sources? do { sources.input(id) } else { null }
     var verification = luna_iir.VerificationSite {}
     var unit = luna_iir
         .lower_body(
@@ -453,7 +453,8 @@ fn lower_verified(
             .carried = queue.carriers(item),
             .overlay = bindings.world,
             .edges = edges.ref,
-            .allocation = bindings.allocation.*,
+            .input = input,
+            .memo = bindings.memo,
             .verification = verification.ref,
             .pending_discovery = true,
         )! {

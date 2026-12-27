@@ -109,7 +109,7 @@ compiler-neo/flow_ir/src/                 compiler-neo/egraph/src/
 ├── graph.fl          (FlowGraph SoA)     ├── aegraph.fl         (-O1 仅追加无环 ægraph)
 ├── views.fl          (StableVariantView) ├── slotted.fl         (PLDI'25 Slotted E-Graph + EGraphTx)
 ├── transaction.fl    (FlowTx Linear)     ├── egglog_rel.fl      (PLDI'23 关系表 + 有界饱和)
-├── lower_iir.fl      (84-op IIR 降级)     ├── statewalk_dp.fl    (OOPSLA'26 Statewalk DP + 代价模型)
+├── lower_iir.fl      (83-op IIR 降级)     ├── statewalk_dp.fl    (OOPSLA'26 Statewalk DP + 代价模型)
 ├── state_split.fl    (HO-DOSL 状态拆分)   ├── proof_cert.fl      (SMT 精化等价验证 + ProofCert)
 ├── inline_summary.fl (跨 CGU 内联切片)    ├── rule_loader.fl     (Tier 0/1 WASM / 2 Host 规则包加载)
 ├── nesting_tree.fl   (PLDI'26 嵌套树)     ├── passes.fl          (AeGraphPass / EgglogStatewalkPass)
@@ -118,7 +118,7 @@ compiler-neo/flow_ir/src/                 compiler-neo/egraph/src/
 ├── dialect.fl        (MimIR 强类型方言)
 ├── cursor.fl         (Exo 2 Cursor API)
 ├── display.fl        (FlowDisplay S-expr)
-└── tests.fl          (84-op/回滚/内联/SPL/Cursor 测试)
+└── tests.fl          (83-op/回滚/内联/SPL/Cursor 测试)
 ```
 
 ---
@@ -738,11 +738,11 @@ impl Display for FlowDisplay {
 
 ---
 
-## 4. `IirUnit`（84 `RawIirOp`）→ `FlowIR` 精确降级与 HO-DOSL 状态拆分
+## 4. `IirUnit`（83 `RawIirOp`）→ `FlowIR` 精确降级与 HO-DOSL 状态拆分
 
-### 4.1 完整 84-op `RawIirOp` 到 `FlowIR` 映射表
+### 4.1 完整 83-op `RawIirOp` 到 `FlowIR` 映射表
 
-下表无遗漏覆盖 `compiler-neo/iir/src/unit.fl` 中 `RawIirOp` 全部 84 条操作码（`0..=83`）：
+下表覆盖 `compiler-neo/iir/src/unit.fl` 中全部 83 个 `RawIirOp`。编号 78 已停用，后续编号保持不变。分配失败时是否中止由库函数的 `inline if` 决定。特化后，中止分支通过普通 `builtin.control.runtime_abort()` 调用进入控制流。
 
 | 编号段 | `RawIirOp` 成员 | 目标 `FlowOpKind` / 区域构造 | 语义、状态边与零 `undef`/`poison` 不变量 |
 |---|---|---|---|
@@ -757,7 +757,7 @@ impl Display for FlowDisplay {
 | `53..59` | `bit_index`, `bit_concat`, `bit_slice`, `bit_window`, `bit_assign`, `bit_update`, `bit_write_ptr` | `bit_index`, `bit_concat`, `bit_slice`, `bit_window`, `bit_update`（值 SSA 更新）, `bit_mem_write`（指针 RMW 状态边） | 精确保留位宽、越界检查证明与零 `poison` 位向量代数，直接喂给 `luna_egraph` |
 | `60..66` | `address_of`, `read_ptr`, `write_ptr`, `ptr_field`, `ptr_anon_field`, `optional_present`, `optional_absent` | `address_of`（触发目标局部逃逸标记→`stack_slot`）, `mem_load`, `mem_store`, `ptr_field`, `opt_some`, `opt_none` | `ptr_field` 保持逻辑字段索引（及可选变体 tag）直至 `ComplianceGate` 物化偏移；`read_ptr`/`write_ptr` 若指向 `^attrs.mem.volatile` 绑定至 `volatile_mmio` 链且降为 P0 |
 | `67..73, 82` | `error_wrap`, `error_elim`, `effect_computation`, `effect_run`, `effect_request`, `effect_handle`, `effect_resume`, `effect_using` | `err_wrap`, `err_elim`（独立值 ABI，绝不触发展开）；`effect_computation`/`effect_run`/`effect_handle` → `handle_scope` 区域；`effect_request` → `eff_request`（保留 `EffectAbi` 四类分离）；`effect_resume` → `eff_resume`；`effect_using` → `eff_stack_pool`（Zero-TLS `ctx.stack_pool` 绑定） | 严格维持错误行与代数效应分离 ABI；`direct_passing` 零查找读直接作为纯值/只读输入；`capturing`/`async_request` 接入专属 `effect_token` 与 `unwind_drop_state` 屏障 |
-| `74..81, 83` | `cleanup_scope`, `drop_call`, `drop_trait_object`, `runtime_check`, `abort_oom`, `drop_call_ptr`, `ptr_elem`, `union_init`, `enum_variant_index` | `cleanup_scope` → 正常路径 `osdc_drop_call` + 跨可中止调用的 `osdc_drop_node`（32B 栈上 `DropNode` 活跃位更新锚定在 `unwind_drop_state` 链，冷清理 thunk 标记 `is_cold = true`）；`runtime_check`/`abort_oom` → `runtime_trap`；`ptr_elem` → `ptr_elem`；`union_init` → `union_make`；`enum_variant_index` → `enum_tag_get` | 保证 `DropNode.live_state` store 永不被越过可中止调用重排，同时所有非 `Drop` 局部量零逃逸、100% 保持纯 SSA |
+| `74..77, 79..81, 83` | `cleanup_scope`, `drop_call`, `drop_trait_object`, `runtime_check`, `drop_call_ptr`, `ptr_elem`, `union_init`, `enum_variant_index` | `cleanup_scope` → 正常路径 `osdc_drop_call` + 跨可中止调用的 `osdc_drop_node`（32B 栈上 `DropNode` 活跃位更新锚定在 `unwind_drop_state` 链，冷清理 thunk 标记 `is_cold = true`）；`runtime_check` → `runtime_trap`；`ptr_elem` → `ptr_elem`；`union_init` → `union_make`；`enum_variant_index` → `enum_tag_get` | 保证 `DropNode.live_state` store 永不被越过可中止调用重排，同时所有非 `Drop` 局部量零逃逸、100% 保持纯 SSA |
 
 ### 4.2 HO-DOSL `FnVerificationSummary` → 不相交线性状态边拆分（`luna_flow_ir.state_split`）
 
@@ -1417,7 +1417,7 @@ pub fn scan_json_string_hot(input: Slice<u8>, start: usize) -> usize {
 | **M2** | `compiler-neo/flow_ir/{package.fl, README.md}` | 新建 | 包清单（Layer 3B，依赖 `luna_iir` + `luna_pipeline`，零 LLVM 依赖） |
 | **M2** | `compiler-neo/flow_ir/src/{lib.fl, errors.fl, ids.fl}` | 新建 | 显式 `pub use`、`FlowErr`/`CursorErr` 与 6 个零 Niche `discrete_tag` 句柄 |
 | **M2** | `compiler-neo/flow_ir/src/{graph.fl, views.fl, transaction.fl, display.fl}` | 新建 | 热/冷 `SoaVec` + 自描述 `ExtraSlice` + `FlowNodeView` (`StableVariantPatternView`) + `FlowTx` (`Linear`) + Lisp S-expr `FlowDisplay` |
-| **M2** | `compiler-neo/flow_ir/src/{lower_iir.fl, state_split.fl}` | 新建 | 全 84 `RawIirOp` → `FlowIR` 降级与 `FnVerificationSummary` HO-DOSL 细粒度状态拆分 |
+| **M2** | `compiler-neo/flow_ir/src/{lower_iir.fl, state_split.fl}` | 新建 | 全 83 `RawIirOp` → `FlowIR` 降级与 `FnVerificationSummary` HO-DOSL 细粒度状态拆分 |
 | **M2** | `compiler-neo/flow_ir/src/{inline_summary.fl, nesting_tree.fl, spl_pcsp.fl}` | 新建 | 冻结 `InlineSummary` + RVSDG `Lambda` 拼接 + `NestingTree` + $O(n)$ 活跃分析 + LOSPRE |
 | **M2** | `compiler-neo/flow_ir/src/{opt_legacy.fl, dialect.fl, cursor.fl, tests.fl}` | 新建 | 收编 6 项历史优化、`FlowDialect` 协议、`Exo 2` Cursor API 与全量单测 |
 | **M2** | `compiler-neo/egraph/{package.fl, README.md, src/{lib.fl, errors.fl, ids.fl, aegraph.fl, passes.fl, display.fl, tests.fl}}` | 新建 | M2 先落 `-O1` 无环 `AeGraph`、`AeGraphPass` 与 `EGraphDisplay` S-expr |
@@ -1432,7 +1432,7 @@ pub fn scan_json_string_hot(input: Slice<u8>, start: usize) -> usize {
    - `timeout 600 ./target/release/luna test compiler-neo/egraph --sysroot library -j 4`
 2. **必须覆盖的核心测试类别**：
    - **紧凑句柄与哨兵布局断言**：全部 10 个句柄（9 个 4B：`FlowNodeId`、`FlowRegionId`、`FlowValId`、`StateChainId`、`DialectOpId`、`NestNodeId`、`AeNodeId`、`EClassId`、`ENodeId`；1 个 2B：`SlotId`）均验证 `Type.size_of(Id) == 4/2`、`.invalid` 哨兵拒绝，且位前缀句柄验证 `Type.size_of(?FlowValId) == 4usize`。
-   - **84-op 全覆盖降级测试**：每个 `RawIirOp`（`0..=83`）至少 1 个最小 fixture 验证 `IirUnit -> FlowIR` 降级、结构合法性校验与 `FlowDisplay` S-expression 往返解析稳定（含引号/反斜杠/控制字符转义）。
+   - **83-op 全覆盖降级测试**：每个有效的 `RawIirOp`（`0..=77` 与 `79..=83`）至少 1 个最小 fixture 验证 `IirUnit -> FlowIR` 降级、结构合法性校验与 `FlowDisplay` S-expression 往返解析稳定（含引号/反斜杠/控制字符转义）。
    - **HO-DOSL 状态拆分测试**：验证 `separated(a, b)` 双指针读写生成 2 条独立 `StateChainId`，`ReadOnly` 指针不串行化状态边，`volatile` 指针强制进 `volatile_mmio` 链且保留 P0；`osdc_drop_node` 锚定在 `unwind_drop_state` 链且不导致非 `Drop` 局部量逃逸。
    - **事务回滚与 `Linear` 拒绝测试**：`FlowTx.rollback` 精确恢复多列长度、懒列 `envs` 与原地 `undo_log` 并递增 `epoch`；遗漏 `commit`/`rollback` 的 fixture 必须被编译器线性检查拒绝；自定义受限 `Allocator` 注入 OOM 零列长错位。
    - **跨 CGU 内联与合并测试**：RVSDG `Lambda` 拼接零 Phi 修复；内联双 `DropNode` 合并为单个 `DropNode`；DR-0017 跨 `target_feature` 边界内联被拒绝；突破 `CertifiedBound` 的内联被拒绝。

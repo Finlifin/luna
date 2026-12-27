@@ -92,7 +92,7 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
 pub fn type_qualifier(tag: RawTermTag, axis: u32) -> ?bool {
     axis match {
         0u32 => tag == RawTermTag.optional,
-        1u32 => (tag matches .error_qualified or .deferred_error_result),
+        1u32 => (tag matches .error_qualified),
         2u32 => tag == RawTermTag.effect_qualified,
         3u32 => (tag matches .closure_qualified or .contextual_closure),
         4u32 => tag == RawTermTag.lift_op,

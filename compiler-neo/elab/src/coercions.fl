@@ -147,12 +147,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if kind == RawTermTag.effect_qualified {
             return self.component(t, TermId.from_raw(fc.pool.extra_word(t.core, 0usize)?)?);
         }
-        if kind matches .error_qualified or .deferred_error_result {
+        if kind matches .error_qualified {
             var core = t.core;
             for _ in 0usize..128usize {
                 let index = fc.pool.tag_of(core) match {
                     .error_qualified => 0usize,
-                    .deferred_error_result => 1usize,
                     _ => return self.component(t, core),
                 }
                 core = TermId.from_raw(fc.pool.extra_word(core, index)?)?;
@@ -618,11 +617,11 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             target
         }
         let carrier_head = fc.pool.tag_of(carrier.core);
-        if carrier_head matches .optional or .error_qualified or .deferred_error_result {
+        if carrier_head matches .optional or .error_qualified {
             let child? = self.operand_type(carrier) else { return error ElabErr.InvalidType; }
             if
                 carrier_head != RawTermTag.optional
-                    and (fc.pool.tag_of(actual.core) matches .error_qualified or .deferred_error_result)
+                    and (fc.pool.tag_of(actual.core) matches .error_qualified)
             {
                 self.accepts_row(carrier, actual)!;
 

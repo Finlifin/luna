@@ -1214,10 +1214,10 @@ test checked_rawtermtag_wire_codes {
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 75usize and code != 10u8);
+            std.panic.assert(i < 75usize and code != 10u8 and code != 20u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 75usize or code == 10u8);
+            std.panic.assert(i >= 75usize or code == 10u8 or code == 20u8);
         }
     }
 }

@@ -145,6 +145,13 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
                 return error EvidenceErr.Missing(t, cause, "resource", resource_reason(err));
             },
         }
+        if report.has_open_error_row {
+            -- The generic certificate covers known fields only. Require
+            -- instance elaboration and fresh verification before lowering.
+            var flags = u.body.body.flags.*;
+            flags.has_residual_comptime = true;
+            u.body.body.flags.* = flags;
+        }
         subjects.extend_from_slice(report.custom_drops.as_slice());
     }
 

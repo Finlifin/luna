@@ -756,7 +756,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 9u32;
+pub const FLRES_FORMAT_VERSION: u32 = 10u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -780,14 +780,6 @@ pub struct FlresProtocolEntry {
 }
 
 derive Clone, Copy, Eq, Debug for FlresProtocolEntry;
-
-pub struct FlresAllocationMeta {
-    pub decider: DeclId,
-    pub default_allocator: DeclId,
-    pub alloc_err_decl: DeclId,
-}
-
-derive Clone, Copy, Eq, Debug for FlresAllocationMeta;
 
 pub struct FlresDeferredSource {
     pub decl: DeclId,
@@ -816,7 +808,6 @@ pub struct FlresMeta {
     pub builtin_root: ?ModuleId = null,
     pub attrs_root: ?ModuleId = null,
     pub std_pkg: ?PackageId = null,
-    pub allocation: ?FlresAllocationMeta = null,
     pub protocols: Vec<FlresProtocolEntry>,
     pub deferred_sources: Vec<FlresDeferredSource>,
     pub package_names: Vec<SymId>,
@@ -1317,16 +1308,6 @@ pub fn encode_flres(
     body.put_opt_module(meta.builtin_root.*);
     body.put_opt_module(meta.attrs_root.*);
     body.put_opt_pkg(meta.std_pkg.*);
-    meta.allocation.* match {
-        alloc? => {
-            body.put_u8(1u8);
-            body.put_u32(alloc.decider.raw_u32());
-            body.put_u32(alloc.default_allocator.raw_u32());
-            body.put_u32(alloc.alloc_err_decl.raw_u32());
-        },
-        null => body.put_u8(0u8),
-    }
-
     -- Metadata tables
     body.put_u32(meta.protocols.len().as(u32));
     for i in 0usize..meta.protocols.len() {
@@ -1775,17 +1756,6 @@ where
     let builtin_root = r.read_opt_module()!;
     let attrs_root = r.read_opt_module()!;
     let std_pkg = r.read_opt_pkg()!;
-    let has_alloc = r.read_bool()!;
-    let allocation: ?FlresAllocationMeta = if has_alloc {
-        FlresAllocationMeta {
-            decider: r.read_decl()!,
-            default_allocator: r.read_decl()!,
-            alloc_err_decl: r.read_decl()!,
-        }
-    } else {
-        null
-    }
-
     -- Metadata tables
     let proto_count = r.read_u32()!.as(usize);
     var protocols = Vec<FlresProtocolEntry>.with_capacity(proto_count);
@@ -2080,7 +2050,6 @@ where
             builtin_root: builtin_root,
             attrs_root: attrs_root,
             std_pkg: std_pkg,
-            allocation: allocation,
             protocols: protocols,
             deferred_sources: deferred_sources,
             package_names: package_names,
@@ -2245,9 +2214,6 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     tree.ref.modules.as_slice()[m_std.index()].files.* = ExtraSlice.new(1u32, 1u32).unwrap();
 
     let d_answer = DeclId.new(0u32).unwrap();
-    let d_decider = DeclId.new(1u32).unwrap();
-    let d_alloc = DeclId.new(2u32).unwrap();
-    let d_err = DeclId.new(3u32).unwrap();
     tree
         .ref
         .items
@@ -2322,11 +2288,6 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
         builtin_root: m_builtin,
         attrs_root: null,
         std_pkg: pkg_std,
-        allocation: FlresAllocationMeta {
-            decider: d_decider,
-            default_allocator: d_alloc,
-            alloc_err_decl: d_err,
-        },
         protocols: protocols,
         deferred_sources: deferred,
         package_names: pkg_names,
@@ -2367,9 +2328,6 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std.panic.assert_eq(loaded.meta.builtin_root.unwrap(), m_builtin);
     std.panic.assert(loaded.meta.attrs_root.is_none());
     std.panic.assert_eq(loaded.meta.std_pkg.unwrap(), pkg_std);
-    std.panic.assert_eq(loaded.meta.allocation.unwrap().decider, d_decider);
-    std.panic.assert_eq(loaded.meta.allocation.unwrap().default_allocator, d_alloc);
-    std.panic.assert_eq(loaded.meta.allocation.unwrap().alloc_err_decl, d_err);
     std.panic.assert_eq(loaded.ref.meta.protocols.len(), 1usize);
     std.panic.assert_eq(loaded.ref.meta.protocols[0usize].key.*, dst_pool.lookup("Copy").unwrap());
     std.panic.assert_eq(loaded.ref.meta.deferred_sources.len(), 1usize);

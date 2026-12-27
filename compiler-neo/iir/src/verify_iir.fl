@@ -4,7 +4,7 @@
     than cyclic data edges. The gate does not consult a callee body.
 -}
 use luna_base.{DeclId, ItemRelSpan}
-use luna_body_ir.{LocalIdx, RuntimeEnvParam}
+use luna_body_ir.{DecisionIdx, LocalIdx, RuntimeEnvParam}
 use luna_pool.{
     EffectRowId,
     ErrorRowId,
@@ -21,14 +21,21 @@ use std.collections.HashSet;
 use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
+use verify_edges.{SideInputs, check_side_tables, leaf_key, pattern_inputs}
+use verify_operands.{aggregate_inputs, bit_capacity, check_binary, check_return, closure_result, data_child, fits, integer, nominal_inputs, operand}
 use views.IirInstView;
 
 const FAST_TYPE_CACHE_CAP: usize = 16usize;
 
 ^attrs.compilation.inline_always
 fn is_preinterned_valid_type(id: TermId) -> bool {
-    let raw = id.raw_u32();
-    raw <= 39u32 or (raw >= 50u32 and raw <= 54u32)
+    id matches .ty_bool or .ty_char or .ty_str or .ty_symbol
+        or .ty_unit or .ty_void or .ty_noreturn or .ty_continuation
+        or .ty_i8 or .ty_i16 or .ty_i32 or .ty_i64 or .ty_i128 or .ty_isize
+        or .ty_u8 or .ty_u16 or .ty_u32 or .ty_u64 or .ty_u128 or .ty_usize
+        or .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64
+        or .ty_bv1 or .ty_bv8 or .ty_bv16 or .ty_bv32 or .ty_bv64
+        or .ty_ptr_u8 or .ty_ptr_void or .ty_opt_usize or .ty_opt_bool or .ty_opt_u8
 }
 
 struct Types {
@@ -65,7 +72,10 @@ impl Types {
 
     ^attrs.compilation.inline_always
     fn check(*self, ty: TypeRef) -> !IirVerifyErr void {
-        return while ty.env.is_empty() and is_preinterned_valid_type(ty.core);
+        if ty.core.is_preinterned() {
+            return error IirVerifyErr.MalformedTypeRef while not is_preinterned_valid_type(ty.core);
+            return while ty.env.is_empty();
+        }
         let n = self.checked_len.*;
         for i in 0usize..n {
             return while self.checked_fast[i].* == ty;
@@ -100,7 +110,6 @@ impl Types {
         when {
             (tag
                 matches .comptime_call
-                or .deferred_error_result
                 or .field_type
                 or .variant_field_type
                 or .associated_type_call
@@ -173,7 +182,6 @@ fn origin_required(op: RawIirOp) -> bool {
         or .drop_call
         or .drop_trait_object
         or .runtime_check
-        or .abort_oom
         or .drop_call_ptr
         or .ptr_elem
         or .effect_using => true,
@@ -357,14 +365,15 @@ pub fn verify_iir_unit(
             and op != RawIirOp.call_indirect;
     }
 
-    let flags = check_instructions(unit, types, site, info)!;
+    var side = SideInputs {}
+    let flags = check_instructions(unit, types, site, info, side.ref)!;
     if flags.needs_label_check {
-        check_all_labels(unit, site)!;
+        check_all_labels(unit, site, side.ref)!;
     }
     mark(site, unit.span_of(root));
     check_callees(unit, site)!;
     if flags.needs_scope_check {
-        scopes(unit, pool, root, site)!;
+        scopes(unit, pool, root, site, side.ref)!;
     }
 }
 
@@ -380,9 +389,13 @@ fn check_instructions(
     cache: Types,
     site: ?*VerificationSite,
     info: ?*CodegenInfo,
-) -> !IirVerifyErr InstCheckFlags where A :- Allocator, quote alloc: lift *A {
+    side: *SideInputs,
+) -> !IirVerifyErr InstCheckFlags
+where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
+{
     var types = cache;
     var flags = InstCheckFlags {}
+    var leaves = HashSet<u64>.new();
     let pool = types.pool;
     let n = unit.inst_count();
     let ops = unit.hot.col(.op);
@@ -411,8 +424,7 @@ fn check_instructions(
         if not op.is_packet() {
             op match {
                 .unit
-                or .optional_absent
-                or .abort_oom => return error IirVerifyErr.MalformedInstruction while data != 0u64,
+                or .optional_absent => return error IirVerifyErr.MalformedInstruction while data != 0u64,
                 .lit_bool => return error IirVerifyErr.MalformedInstruction while data > 1u64,
                 .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 or .lit_i64 or .lit_u64 => {},
                 .lit_char
@@ -456,6 +468,7 @@ fn check_instructions(
         let aux_base = in_base + n_in_u;
         let aux_len_u = (p_len - n_in - 1u32).as(usize);
 
+        let out = TypeRef.with_env(ty, env);
         var handled = true;
         op match {
             .int_binary
@@ -467,8 +480,10 @@ fn check_instructions(
             or .bit_index
             or .bit_concat
             or .write_ptr
-            or .ptr_elem =>
-                return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize or aux_len_u < 2usize,
+            or .ptr_elem => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize or aux_len_u < 2usize;
+                check_binary(pool, op, operand(unit, in_base), operand(unit, in_base + 1usize), out)!;
+            },
             .effect_resume => {
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize;
                 flags.needs_scope_check = true;
@@ -480,12 +495,27 @@ fn check_instructions(
             or .not_op
             or .address_of
             or .read_ptr
-            or .optional_present => return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize,
+            or .optional_present => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize;
+                let input = operand(unit, in_base);
+                let valid = op match {
+                    .int_neg => input == out and integer(pool, ty),
+                    .float_neg => input == out and (ty matches .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64),
+                    .not_op => input == out and (ty == TermId.ty_bool or pool.tag_of(ty) == .primitive_bitvec),
+                    .address_of => input == data_child(pool, out, RawTermTag.pointer)!,
+                    .read_ptr => out == data_child(pool, input, RawTermTag.pointer)!,
+                    .optional_present => fits(input, data_child(pool, out, RawTermTag.optional)!),
+                    _ => true,
+                }
+                return error IirVerifyErr.MalformedTypeRef while not valid;
+            },
             .let_local or .assign_local => {
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
                     or aux_len_u == 0usize
                     or extra[aux_base].* == u32.MAX;
-                return error IirVerifyErr.InvalidLocal while extra[aux_base].*.as(usize) >= locals_len;
+                let slot = extra[aux_base].*.as(usize);
+                return error IirVerifyErr.InvalidLocal while slot >= locals_len;
+                return error IirVerifyErr.MalformedTypeRef while not fits(operand(unit, in_base), locals[slot].*);
             },
             .const_addr
             or .field
@@ -501,33 +531,73 @@ fn check_instructions(
                     or extra[aux_base].* == u32.MAX
                     or (aux_len_u != 1usize
                         and (aux_len_u != 2usize or extra[aux_base + 1usize].* == u32.MAX)),
-            .block =>
+            .block => {
                 return error IirVerifyErr.MalformedInstruction while aux_len_u == 0usize
                     or extra[aux_base].* > 1u32
-                    or n_in_u < extra[aux_base].*.as(usize),
-            .return_op => return error IirVerifyErr.MalformedInstruction while n_in_u > 1usize,
+                    or n_in_u < extra[aux_base].*.as(usize);
+                return error IirVerifyErr.MalformedTypeRef while extra[aux_base].* == 1u32
+                    and not fits(operand(unit, aux_base - 1usize), out);
+                if ty == TermId.ty_noreturn and extra[aux_base].* == 0u32 {
+                    var divergent = false;
+                    for j in in_base..aux_base {
+                        if tys[extra[j].*.as(usize)].*.term() == TermId.ty_noreturn {
+                            divergent = true;
+                            break;
+                        }
+                    }
+                    return error IirVerifyErr.MalformedTypeRef while not divergent;
+                }
+            },
+            .return_op => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u > 1usize;
+                flags.needs_scope_check = true;
+            },
             .if_op => {
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize and n_in_u != 3usize;
                 let cond_idx = extra[in_base].*.as(usize);
                 return error IirVerifyErr.MalformedInstruction while tys[cond_idx].*.term()
                     != TermId.ty_bool;
+                for j in 1usize..n_in_u {
+                    return error IirVerifyErr.MalformedTypeRef while not fits(operand(unit, in_base + j), out);
+                }
+                return error IirVerifyErr.MalformedTypeRef while n_in_u == 2usize
+                    and not (ty matches .ty_unit or .ty_void);
             },
-            .tuple or .array or .anon_record => {},
-            .bit_slice =>
+            .tuple or .array or .anon_record =>
+                aggregate_inputs(unit, pool, op, out, in_base, n_in_u, aux_len_u)!,
+            .bit_slice => {
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
                     or aux_len_u != 2usize
-                    or extra[aux_base].* >= extra[aux_base + 1usize].*,
-            .bit_window => return error IirVerifyErr.MalformedInstruction while n_in_u != 3usize,
-            .bit_write_ptr => return error IirVerifyErr.MalformedInstruction while n_in_u < 2usize,
+                    or extra[aux_base].* >= extra[aux_base + 1usize].*;
+                let input = operand(unit, in_base);
+                let end = extra[aux_base + 1usize].*;
+                let width = bit_capacity(pool, input.core, info)!;
+                return error IirVerifyErr.MalformedTypeRef while end > width.unwrap_or(u32.MAX)
+                    or pool.tag_of(ty) != .primitive_bitvec
+                    or end - extra[aux_base].* != pool.data_of(ty);
+            },
+            .bit_window => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 3usize;
+                let width = bit_capacity(pool, operand(unit, in_base).core, info)!;
+                let start = operand(unit, in_base + 1usize);
+                return error IirVerifyErr.MalformedTypeRef while pool.tag_of(ty) != .primitive_bitvec
+                    or pool.data_of(ty) > width.unwrap_or(u32.MAX) or not integer(pool, start.core)
+                    or operand(unit, in_base + 2usize) != start;
+            },
+            .bit_write_ptr => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u < 2usize;
+                let pointee = data_child(pool, operand(unit, in_base), RawTermTag.pointer)!;
+                let width = bit_capacity(pool, pointee.core, info)!;
+                let source = operand(unit, aux_base - 1usize).core;
+                return error IirVerifyErr.MalformedTypeRef while pool.tag_of(source) != .primitive_bitvec
+                    or pool.data_of(source) > width.unwrap_or(u32.MAX);
+            },
             .loop_op =>
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
                     or aux_len_u < 2usize
                     or extra[aux_base].* == u32.MAX,
-            .variant_unit
-            or .variant_op
-            or .union_init =>
-                return error IirVerifyErr.MalformedInstruction while aux_len_u == 0usize
-                    or extra[aux_base].* == u32.MAX,
+            .variant_unit or .variant_op or .union_init =>
+                nominal_inputs(unit, pool, info, op, out, in_base, n_in_u, aux_len_u)!,
             _ => {
                 handled = false;
             },
@@ -537,6 +607,7 @@ fn check_instructions(
             let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
             view match {
                 .invalid => return error IirVerifyErr.MalformedInstruction,
+                .record_value(_) => nominal_inputs(unit, pool, info, op, out, in_base, n_in_u, aux_len_u)!,
                 .enum_variant_index(pointer) => {
                     let ptr = unit.ty_of(pointer).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
                     return error IirVerifyErr.MalformedTypeRef while ty != TermId.ty_usize
@@ -549,13 +620,27 @@ fn check_instructions(
                 .assign_place(
                     store,
                 ) => return error IirVerifyErr.InvalidLocal while store.target.index() >= locals_len,
-                .bit_assign(store)
-                or .bit_update(
-                    store,
-                ) => return error IirVerifyErr.InvalidLocal while store.local.index() >= locals_len,
-                .let_pattern(
-                    bind,
-                ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
+                .bit_assign(store) or .bit_update(store) => {
+                    return error IirVerifyErr.InvalidLocal while store.local.index() >= locals_len;
+                    return error IirVerifyErr.MalformedInstruction while aux_len_u < 5usize;
+                    let source = unit.ty_of(store.source).unwrap().term();
+                    let storage = TermId.from_raw(extra[aux_base + 1usize].*).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    return error IirVerifyErr.MalformedTypeRef while not pool.contains(storage)
+                        or pool.tag_of(source) != .primitive_bitvec;
+                    let width = bit_capacity(pool, storage, info)!;
+                    let fields = extra[aux_base + 3usize].*.as(usize);
+                    let first = aux_base + 4usize + fields * 2usize;
+                    let end = aux_base + aux_len_u;
+                    return error IirVerifyErr.MalformedInstruction while first >= end;
+                    if op == RawIirOp.bit_assign {
+                        return error IirVerifyErr.MalformedInstruction while first + 2usize != end;
+                        let lo = extra[first].*;
+                        let hi = extra[first + 1usize].*;
+                        return error IirVerifyErr.MalformedTypeRef while hi > width.unwrap_or(u32.MAX)
+                            or lo > hi or hi - lo != pool.data_of(source);
+                    }
+                },
+                .let_pattern(bind) => pattern_inputs(unit, id, bind.pat, side)!,
                 .intrinsic(call) => {
                     flags.needs_scope_check = true;
                     let first = call.bindings.start_usize();
@@ -604,9 +689,17 @@ fn check_instructions(
                     flags.needs_scope_check = true;
                     check_closure(unit, closure, types.ref)!;
                 },
-                .match_op(
-                    dispatch,
-                ) => return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch),
+                .match_op(dispatch) => {
+                    return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch);
+                    if not unit.match_leaf_drops.is_empty() {
+                        for k in 0usize..dispatch.root.as(usize) + 1usize {
+                            let node = unit.decision(dispatch, DecisionIdx.new(k).unwrap()).unwrap();
+                            if node.action is .leaf(leaf) do {
+                                let _ = leaves.insert(leaf_key(dispatch.scrutinee, leaf));
+                            }
+                        }
+                    }
+                },
                 .break_op(_) => {
                     flags.needs_label_check = true;
                 },
@@ -627,7 +720,7 @@ fn check_instructions(
                         > unit.deliveries.len();
                 },
                 .drop_call_ptr(temp) => {
-                    return error IirVerifyErr.InvalidInstruction while temp.value.index() >= id.index();
+                    side.add(id, temp.value)!;
                     return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize()
                         > unit.deliveries.len();
                 },
@@ -638,6 +731,7 @@ fn check_instructions(
 
         check_origin(op, sp)!;
     }
+    check_side_tables(unit, types.ref, info, side, leaves.ref)!;
     flags
 }
 
@@ -794,24 +888,38 @@ fn check_transfer(
     tag: RawTermTag,
     pool: *SemanticPool,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
-    let source = pool.tag_of(unit.ty_of(transfer.source).unwrap().term());
+    let input = TypeRef.with_env(
+        unit.ty_of(transfer.source).unwrap().term(),
+        unit.env_of(transfer.source).unwrap(),
+    );
+    let target = TypeRef.with_env(ty, env);
+    let source = pool.tag_of(input.core);
     return error IirVerifyErr.ErrorEffectAbiMismatch while source == RawTermTag.effect_qualified
         or tag == RawTermTag.effect_qualified;
     let compatible = transfer.kind match {
-        .error_check => source == RawTermTag.error_qualified and ty == TermId.ty_bool and env.is_empty(),
-        .error_payload => {
-            let target = unit.ty_of(transfer.source).unwrap().term();
-            source == RawTermTag.error_qualified
-                and pool.extra_word(target, 0usize) == ty.raw_u32()
-                and unit.env_of(transfer.source) == env
+        .error_check => source == .error_qualified and ty == TermId.ty_bool and env.is_empty(),
+        .error_payload =>
+            source == .error_qualified and lower_rows.row_component(pool, input, 0usize)! == target,
+        .error_new => transfer.conversion == 1u32 and lower_rows.has_error_member(pool, target, input)!,
+        .error_coerce => {
+            return error IirVerifyErr.ErrorEffectAbiMismatch while tag != .error_qualified;
+            let success = lower_rows.row_component(pool, target, 0usize)!;
+            if transfer.conversion == 0u32 {
+                success == input
+            } else {
+                return error IirVerifyErr.ErrorEffectAbiMismatch while transfer.conversion != 2u32
+                    or source != .error_qualified;
+                let payload = lower_rows.row_component(pool, input, 0usize)!;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while payload != success
+                    and payload.core != TermId.ty_noreturn;
+                for i in 2usize..pool.extra_slice(input.core).len_usize() {
+                    let member = lower_rows.row_component(pool, input, i)!;
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not lower_rows
+                        .has_error_member(pool, target, member)!;
+                }
+                true
+            }
         },
-        .error_new => tag == RawTermTag.error_qualified and transfer.conversion == 1u32,
-        .error_coerce =>
-            tag == RawTermTag.error_qualified
-                and ((transfer.conversion == 0u32
-                    and pool.extra_word(ty, 0usize)
-                        == unit.ty_of(transfer.source).unwrap().term().raw_u32())
-                    or (transfer.conversion == 2u32 and source == RawTermTag.error_qualified)),
     }
     return error IirVerifyErr.ErrorEffectAbiMismatch while not compatible;
 }
@@ -1159,6 +1267,8 @@ impl Permissions {
 -- IIR is in postorder. Visit parents first and intersect the permissions
 -- on all paths to a shared child. Closure bodies start a new boundary.
 struct Scope {
+    closure: ?IirInstId = null,
+    mixed_returns: bool = false,
     unsafe_allowed: bool,
     resume_allowed: bool,
     effects: ?usize,
@@ -1171,6 +1281,7 @@ fn scopes(
     pool: *SemanticPool,
     root: IirInstId,
     site: ?*VerificationSite,
+    side: *SideInputs,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let root_idx = root.index();
     var incoming = Vec<?Scope>.with_capacity(root_idx + 1usize);
@@ -1227,8 +1338,32 @@ fn scopes(
         continue while n_in >= p_len;
         let in_base = p_start_u + 1usize;
 
-        for j in 0usize..n_in.as(usize) {
-            let child_idx = extra[in_base + j].*.as(usize);
+        if op == RawIirOp.return_op {
+            return error IirVerifyErr.InvalidControlTarget while active.mixed_returns;
+            let actual = if n_in == 0u32 { TypeRef.pure_core(TermId.ty_void) } else { operand(unit, in_base) }
+            if active.closure is parent? do {
+                let fn_ty = TypeRef.with_env(unit.ty_of(parent).unwrap().term(), unit.env_of(parent).unwrap());
+                let target = closure_result(pool, fn_ty)!;
+                return error IirVerifyErr.MalformedTypeRef while not fits(actual, target);
+            } else {
+                let target = TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*);
+                let errors = TypeRef.with_env(unit.error_row.*.term(), unit.error_row_env.*);
+                check_return(pool, actual, target, errors)!;
+            }
+        }
+
+        var link = side.heads.get(i).unwrap_or(null);
+        var index = 0usize;
+        while index < n_in.as(usize) or link.is_some() {
+            let j = index;
+            let child_idx = if j < n_in.as(usize) {
+                index += 1usize;
+                extra[in_base + j].*.as(usize)
+            } else {
+                let edge = side.links.get(link.unwrap()).unwrap();
+                link = edge.next;
+                edge.child
+            }
             var next = active;
 
             if op == RawIirOp.unsafe_scope {
@@ -1237,7 +1372,7 @@ fn scopes(
 
             if op == RawIirOp.closure and j == 0usize {
                 let row = permissions.closure_row(pool, unit.ty_of(id).unwrap().term())!;
-                next = Scope { unsafe_allowed: false, resume_allowed: false, effects: row }
+                next = Scope { closure: id, unsafe_allowed: false, resume_allowed: false, effects: row }
             }
 
             if op == RawIirOp.effect_handle {
@@ -1286,6 +1421,7 @@ fn scopes(
             }
 
             if incoming[child_idx].* is other? do {
+                next.mixed_returns = next.mixed_returns or other.mixed_returns or next.closure != other.closure;
                 next.unsafe_allowed = next.unsafe_allowed and other.unsafe_allowed;
                 next.resume_allowed = next.resume_allowed and other.resume_allowed;
                 next.effects = permissions.intersect(pool, next.effects, other.effects);
@@ -1345,6 +1481,7 @@ impl LabelTable {
 fn check_all_labels(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     site: ?*VerificationSite,
+    side: *SideInputs,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     let n = unit.inst_count();
     var enclosing = Vec<?usize>.with_capacity(n);
@@ -1388,8 +1525,18 @@ fn check_all_labels(
             child_labels = table.push(child_labels, loop_label);
         }
         continue while child_labels.is_none();
-        for j in 0usize..n_in.as(usize) {
-            let child_idx = extra[in_base + j].*.as(usize);
+        var link = side.heads.get(i).unwrap_or(null);
+        var index = 0usize;
+        while index < n_in.as(usize) or link.is_some() {
+            let j = index;
+            let child_idx = if j < n_in.as(usize) {
+                index += 1usize;
+                extra[in_base + j].*.as(usize)
+            } else {
+                let edge = side.links.get(link.unwrap()).unwrap();
+                link = edge.next;
+                edge.child
+            }
             let merged = table.merge(enclosing[child_idx].*, child_labels);
             enclosing.set(child_idx, merged);
         }

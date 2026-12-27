@@ -1,5 +1,7 @@
 # `compiler-neo` 前中端 Stage-0 语义对齐与 M1/M2/M3 自举推进计划
 
+> **现行错误行表示**　下文保留原审查时的名称和行号。当前 `error_qualified` 的成员既可为已知错误类型，也可为返回错误列表的普通编译期调用。实参闭合后，elab 求值并合并错误成员，空行退化为成功类型。借用模式和资源检查必须保留尚未闭合的成员。IIR 的运行时结果类型不允许含待求值调用。
+
 本文档对照 `dev` 分支上近期落地的 Stage-0 关键语言语义与验证器修复（`23c275d8`..`87e68f6c`），以及 `compiler-neo/README.md` 记录的 Wave 7 M1/M2/M3 自举实测缺口，逐项映射到 `compiler-neo/{lex,syntax,resolve,hir,pool,body_ir,fcu,resolution,comptime,elab,verify,iir}/src/` 的具体模块与代码位置，并给出分阶段修复批次与验证闸门。
 
 > **信任基与资源铁律（`AGENTS.md` §1、§5、§6）**

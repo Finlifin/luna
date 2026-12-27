@@ -313,7 +313,6 @@ fn publish_upstream_cache(
     }
     let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
 
-    var alloc_meta: ?luna_resolve.FlresAllocationMeta = null;
     let ok = do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..up_files.len() {
@@ -340,9 +339,6 @@ fn publish_upstream_cache(
 
         analyze(up_fc.ref, inputs.as_slice(), opts.jobs, fuel, false, .cancel = cancel)! {
             _ => return false,
-        }
-        if standard is spkg? do {
-            alloc_meta = allocation.policy_meta(up_fc.ref, spkg, inputs.as_slice());
         }
         true
     }
@@ -418,7 +414,6 @@ fn publish_upstream_cache(
         builtin_root: builtin_root,
         attrs_root: attrs_root,
         std_pkg: standard,
-        allocation: alloc_meta,
         protocols: protocols,
         deferred_sources: deferred_sources,
         package_names: names,
@@ -560,7 +555,7 @@ where
 
     let t_elab = timings.mark_opt(prof);
 
-    -- Reconstruct links, LanguageItems, AllocationContract, and upstream file tables from `.flres`.
+    -- Reconstruct links, LanguageItems and upstream file tables from `.flres`.
     -- Guard `idx < resolved_item_count` so legacy `.up.flres` files containing derived
     -- scratch IDs (`>= tree.items.len()`) never collide with downstream `extend_package_set` items.
     var links = Vec<?DeclId>.with_capacity(resolved_item_count);
@@ -845,7 +840,7 @@ where
     }
 
     if needs_syntax {
-        -- Seed language items, allocation contract, and SIMD storage decls for elab lookup.
+        -- Seed language items and SIMD storage declarations for elab lookup.
         for i in 0usize..item_records.len() {
             let (kind, _, decl, aux) = item_records.get(i).unwrap();
             if kind <= 3u32 {
@@ -860,11 +855,6 @@ where
                     }
                 }
             }
-        }
-        if metadata.allocation is ameta? do {
-            seeds.push(ameta.decider);
-            seeds.push(ameta.default_allocator);
-            seeds.push(ameta.alloc_err_decl);
         }
         if fc.simd_storage() is simd_d? do {
             seeds.push(simd_d);
@@ -892,12 +882,6 @@ where
     }
 
     let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
-    let alloc_contract = if metadata.allocation is ameta? do {
-        allocation.from_meta(fc, ameta)
-    } else {
-        null
-    }
-
     var names = Vec<SymId>.new();
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
@@ -957,7 +941,6 @@ where
             if not user_inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(user_inputs.get(0usize).unwrap());
             }
-            output.allocation.* = alloc_contract;
         }
         projections
     }
@@ -1482,10 +1465,6 @@ fn compile_resolved(
         if bindings is output? do {
             if not inputs.is_empty() {
                 output.world.* = luna_elab.protocol_overlay<fc>(inputs.get(0usize).unwrap());
-            }
-
-            if standard is pkg? do {
-                output.allocation.* = allocation.bound_policy(fc, pkg, inputs.as_slice());
             }
         }
         projections
