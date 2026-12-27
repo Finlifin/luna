@@ -610,7 +610,13 @@ pub fn flurry_wide_shl(dst: Slice<u64>, src: Slice<u64>, shift_bits: usize) {
     let n = dst.len();
     let word_shift = shift_bits / 64usize;
     let bit_shift = (shift_bits % 64usize).as(u32);
-    for i in 0usize..n {
+    -- The first nonzero destination word consumes src[0]. Read high to
+    -- low when it overlaps or follows src[0], including in-place shifts.
+    let backward = word_shift < n and not src.is_empty() and unsafe {
+        builtin.mem.ptr_addr(dst[word_shift]) >= src.ptr().addr()
+    }
+    for step in 0usize..n {
+        let i = if backward { n - 1usize - step } else { step }
         if i < word_shift {
             dst[i].* = 0u64;
         } else {
@@ -631,7 +637,12 @@ pub fn flurry_wide_shr(dst: Slice<u64>, src: Slice<u64>, shift_bits: usize) {
     let n = dst.len();
     let word_shift = shift_bits / 64usize;
     let bit_shift = (shift_bits % 64usize).as(u32);
-    for i in 0usize..n {
+    -- In-place right shifts consume the next higher word as carry.
+    let backward = word_shift < src.len() and n != 0usize and unsafe {
+        dst.ptr().addr() > builtin.mem.ptr_addr(src[word_shift])
+    }
+    for step in 0usize..n {
+        let i = if backward { n - 1usize - step } else { step }
         let src_idx = i + word_shift;
         if src_idx >= src.len() {
             dst[i].* = 0u64;

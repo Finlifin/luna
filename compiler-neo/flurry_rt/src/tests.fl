@@ -811,6 +811,38 @@ test soft_arith_128_f16_bf16_and_wide_bitvec {
     std.panic.assert_eq(back[0usize].*, 0xFu64);
 }
 
+test wide_shifts_preserve_overlapping_sources {
+    for bits in [0usize, 1usize, 63usize, 64usize, 65usize, 127usize, 192usize, 256usize, usize.MAX] {
+        let original = [0xF000_0000_0000_0001u64, 0x12u64, 0xABCDEFu64, 0x82u64];
+        var reference = [0u64, 0u64, 0u64, 0u64];
+        for offset in 0usize..3usize {
+            var buf = [
+                0u64,
+                original[0usize].*,
+                original[1usize].*,
+                original[2usize].*,
+                original[3usize].*,
+                0u64,
+            ];
+            let src = buf.as_slice().slice(1usize, 5usize).unwrap();
+            let dst = buf.as_slice().slice(offset, offset + 4usize).unwrap();
+            flurry_wide_shl(reference.as_slice(), original.as_slice(), bits);
+            flurry_wide_shl(dst, src, bits);
+            for i in 0usize..4usize {
+                std.panic.assert_eq(dst[i].*, reference[i].*);
+            }
+            for i in 0usize..4usize {
+                src[i].* = original[i].*;
+            }
+            flurry_wide_shr(reference.as_slice(), original.as_slice(), bits);
+            flurry_wide_shr(dst, src, bits);
+            for i in 0usize..4usize {
+                std.panic.assert_eq(dst[i].*, reference[i].*);
+            }
+        }
+    }
+}
+
 test mem_ops_simd_swar_overlap_and_unaligned_edge_cases {
     -- Test every length across 0..=128 plus 300B for memcpy, memset, memcmp at unaligned offsets
     let test_lens = [
