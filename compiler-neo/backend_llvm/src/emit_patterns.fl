@@ -70,6 +70,29 @@ impl:patterns Writer {
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32, source)!;
             },
 
+            op == RawPatOp.guard => {
+                let inner = self.child_pattern(lo, id)!;
+                let guard = IirInstId.new(hi).ok_or(LlvmBackendErr.VerificationFailed)!;
+                self.pattern(inner, v, t, fail, depth + 1u32, source)!;
+                let condition = self.visit(guard)!;
+                return while self.ir.terminated.*;
+                self.test_pattern(condition, fail);
+            },
+
+            op == RawPatOp.then_op => {
+                -- Test the current subject first. Its bindings are inputs
+                -- to the next subject, which runs only on this success edge.
+                let first = self.child_pattern(lo, id)!;
+                let raw = self.frame.unit.*.pattern_word(hi.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let next = IirInstId.new(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let nested = self.frame.unit.*.pattern_word(hi.as(usize) + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let second = self.child_pattern(nested, id)!;
+                self.pattern(first, v, t, fail, depth + 1u32, source)!;
+                let value = self.visit(next)!;
+                return while self.ir.terminated.*;
+                self.pattern(second, value, self.frame.core(next)!, fail, depth + 1u32, next)!;
+            },
+
             op == RawPatOp.or_op => {
                 return error LlvmBackendErr.VerificationFailed while lo == 0u32;
                 let end = self.fresh();
