@@ -463,7 +463,8 @@ impl DepGraph {
         requires separated(changed_inputs, self.state_view()),
         outcomes modify(self) and kill(self.state_view()) and read(changed_inputs) and io_effect(),
     {
-        self.verify_changes(unit, Changes.slice(changed_inputs).ref)
+        let changes = Changes.slice(changed_inputs);
+        self.verify_changes(unit, changes.ref)
     }
 
     -- The resident driver holds a separately owned observation batch
