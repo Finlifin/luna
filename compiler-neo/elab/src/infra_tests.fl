@@ -396,6 +396,56 @@ test associated_family_distinguishes_trait_and_family_arguments {
     std.panic.assert_eq(p.extra_word(ty, 6usize), TermId.ty_u8.raw_u32());
 }
 
+test trait_type_methods_project_the_selected_receiver_before_instantiation {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "trait Convert where U { pure comptime fn Domain(name: str) -> Type; "
+            "comptime fn direct(name: str) -> Domain(name); "
+            "comptime fn qualified(name: str) -> Self.Domain(name); "
+            "comptime fn explicit(name: str) -> Self.as(Convert<U>).Domain(name); }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let iface = find(fc.ref, input, "Convert");
+    let member = infra_scopes.child_named(input, iface, fc.ref.strings.lookup("Domain").unwrap()).unwrap();
+    var pt = PerThread<fc.ref>.new(0u16);
+    let names = ["direct", "qualified", "explicit"];
+    var previous: ?TermId = null;
+    for i in 0usize..names.len() {
+        let name = fc.ref.strings.lookup(names[i].*).unwrap();
+        let method = infra_scopes.child_named(input, iface, name).unwrap();
+        let result = elaborate_decl_sig(pt.ref, input, method)# {
+            emit_diag(d) => std.panic.panic("unexpected method diagnostic {}", d.message.as_str()),
+        }
+        let sig = sigs.function_core(fc.ref, result.unwrap()).unwrap();
+        let pool = fc.ref.pool;
+        let call = TermId.from_raw(pool.extra_word(sig, 0usize).unwrap()).unwrap();
+        std.panic.assert_eq(pool.tag_of(call), RawTermTag.associated_type_call);
+        std.panic.assert_eq(pool.extra_word(call, 0usize), iface.raw_u32());
+        std.panic.assert_eq(pool.extra_word(call, 1usize), member.raw_u32());
+        std.panic.assert_eq(pool.extra_word(call, 3usize), 1u32);
+        std.panic.assert_eq(pool.extra_word(call, 4usize), 1u32);
+        if previous is earlier? do {
+            std.panic.assert_eq(call, earlier);
+        }
+        previous = call;
+    }
+
+    var code = 0u16;
+    let bad_arity =
+        "trait C { pure comptime fn Out(name: str) -> Type; comptime fn make() -> Out(); } "
+        "fn run() {}";
+    let bad_sort =
+        "trait C { pure comptime fn Out(name: str) -> Type; comptime fn make() -> Out(u32); } "
+        "fn run() {}";
+    let bad_output =
+        "trait C { pure comptime fn Out() -> u32; comptime fn make() -> Out(); } fn run() {}";
+    std.panic.assert(expr_tests.program(bad_arity, code.ref).is_err());
+    std.panic.assert(expr_tests.program(bad_sort, code.ref).is_err());
+    std.panic.assert(expr_tests.program(bad_output, code.ref).is_err());
+}
+
 test inherited_type_constraint_selects_the_method_before_impl_freeze {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
@@ -529,6 +579,29 @@ test source_inherent_call_can_precede_global_header_publication {
     std.panic.assert_eq(actual, TermId.ty_u32);
     for i in 0usize..input.range.len_usize() {
         std.panic.assert(fc.ref.decls.body(input.decl(i).unwrap()).is_none());
+    }
+}
+
+test missing_type_callee_reports_the_identifier_and_its_span {
+    let samples = ["fn f() -> Missing();", "fn f() -> Missing<u8>();", "fn f() -> Missing<u8>;"];
+    for i in 0usize..samples.len() {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let file = frontend(samples[i].*, fc.ref.strings);
+        let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+        let decl = find(fc.ref, input, "f");
+        var pt = PerThread<fc.ref>.new(0u16);
+        var count = 0usize;
+        let result = elaborate_decl_sig(pt.ref, input, decl)# {
+            emit_diag(d) => {
+                count += 1usize;
+                std.panic.assert_eq(d.code, luna_base.diag_codes.E4005);
+                std.panic.assert_eq(d.message.as_str(), "cannot find `Missing` in this scope");
+                std.panic.assert_eq(d.primary.start, 10u32);
+                std.panic.assert_eq(d.primary.len, 7u32);
+            },
+        }
+        std.panic.assert(result matches error .UnknownName);
+        std.panic.assert_eq(count, 1usize);
     }
 }
 

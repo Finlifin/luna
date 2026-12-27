@@ -248,6 +248,7 @@ impl:rows Binder {
         var types = Vec<TermId>.new();
         var decl = input.resolved(head);
         var receiver_type: ?TermId = null;
+        var projected: ?TermId = null;
         let call = hir.node(id).unwrap();
 
         if callee.element is .expr(e) do {
@@ -298,7 +299,7 @@ impl:rows Binder {
                                             .ok_or(ElabErr.InvalidType)!;
                                 }
 
-                                let projection = self.associated(subject, name, .spec_method = true)!;
+                                let projection = self.associated(subject, name, .lookup = .spec_view)!;
                                 decl = DeclId.new(fc.pool.extra_word(projection, 1usize).unwrap());
                                 types.push(subject);
 
@@ -342,7 +343,11 @@ impl:rows Binder {
                     }
                 }
 
-                if not is_view and recv_tag != .resolved_module {
+                if not is_view and recv_tag == .cast_expr {
+                    let subject = self.resolve(self.child(base, 0usize)!)!;
+                    projected = self.constraint_member(self.child(base, 1usize)!, subject, name, .lookup = .callable)!;
+                    return error ElabErr.UnknownName while projected.is_none();
+                } else if not is_view and recv_tag != .resolved_module {
                     let resolved_receiver = self.resolve(base)!;
                     if fc.pool.sort(resolved_receiver) == .comptime_val {
                         let dom = self.value_domain(base, resolved_receiver)!.ok_or(ElabErr.UnknownName)!;
@@ -367,10 +372,15 @@ impl:rows Binder {
                                 types.push(resolved_receiver);
                             },
                             error .UnknownName => {
-                                decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
-                                receiver_type = TermId.ty_type;
-                                types.push(TermId.ty_type);
-                                args.push(resolved_receiver);
+                                let candidate = self.associated(resolved_receiver, name, .lookup = .callable);
+                                if candidate matches error ElabErr.UnknownName {
+                                    decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
+                                    receiver_type = TermId.ty_type;
+                                    types.push(TermId.ty_type);
+                                    args.push(resolved_receiver);
+                                } else {
+                                    projected = candidate!;
+                                }
                             },
                             error err => return error err,
                         }
@@ -390,9 +400,11 @@ impl:rows Binder {
         }
 
         if not is_view {
-            if self.family_call(head, args.as_slice(), false)! is family? do {
+            return error ElabErr.InvalidCall while projected.is_some() and applied;
+            if self.family_call(head, args.as_slice(), false, .projected = projected)! is family? do {
                 return family;
             }
+            return error ElabErr.InvalidCall while projected.is_some();
         }
 
         if decl.is_none() {

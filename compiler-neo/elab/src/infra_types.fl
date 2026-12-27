@@ -1408,7 +1408,7 @@ impl:types Binder {
         self.owner.item_tag.* matches .struct_def or .union_def or .enum_def or .newtype_def
     }
 
-    fn binding(*self, name: SymId) -> !ElabErr ?TermId {
+    fn binding(*self, name: SymId, .callable: bool = false) -> !ElabErr ?TermId {
         let hir = self.input.hir.*;
         var position = 0u32;
         var quote_slot = 0u16;
@@ -1450,13 +1450,14 @@ impl:types Binder {
             return self.formal_term(position + i.as(u32), 2u32)!;
         }
 
-        if self.self_projection(name)! is projection? do {
+        let lookup: infra_projections.Lookup = if callable { .callable } else { .associated }
+        if self.self_projection(name, .lookup = lookup)! is projection? do {
             return projection;
         }
 
         let id? = self.parent() else { return null; }
         var outer = self.enclosing(id)!;
-        outer.binding(name)
+        outer.binding(name, .callable = callable)
     }
 
     -- A concrete method receives the enclosing impl's arguments first.
