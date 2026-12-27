@@ -1377,6 +1377,32 @@ pub struct SummaryDraft {
     pub callsite_behaviors: Vec<CallsiteBehaviorEntry>,
 }
 
+// Repeated SCC joins often compare the same large set of deep projections.
+// Index references only for large joins and keep the serialized order independent
+// of hash iteration. A no-op must leave the receiving draft untouched.
+fn join_summary_set<T: Clone + Ord + std::hash::Hash>(dst: &mut Vec<T>, src: &[T]) -> bool {
+    if src.is_empty() || dst == src {
+        return false;
+    }
+    let old_len = dst.len();
+    if src.len() <= 4 || old_len.saturating_add(src.len()) <= 32 {
+        for entry in src {
+            if !dst.contains(entry) {
+                dst.push(entry.clone());
+            }
+        }
+    } else {
+        let mut seen: std::collections::HashSet<_> = dst.iter().collect();
+        let added: Vec<_> = src.iter().filter(|e| seen.insert(*e)).cloned().collect();
+        dst.extend(added);
+    }
+    if dst.len() == old_len {
+        return false;
+    }
+    dst.sort_unstable();
+    true
+}
+
 impl SummaryDraft {
     /// Lattice bottom `⊥` for cyclic Tarjan SCC Kleene iteration (`04-downstream-no-package.md` §2.3).
     ///
@@ -1598,38 +1624,9 @@ impl SummaryDraft {
             changed = true;
         }
 
-        let old_fp_len = self.footprint.len();
-        for e in &other.footprint {
-            if !self.footprint.contains(e) {
-                self.footprint.push(e.clone());
-            }
-        }
-        if self.footprint.len() != old_fp_len {
-            self.footprint.sort_unstable();
-            changed = true;
-        }
-
-        let old_reach_len = self.reachability.len();
-        for e in &other.reachability {
-            if !self.reachability.contains(e) {
-                self.reachability.push(e.clone());
-            }
-        }
-        if self.reachability.len() != old_reach_len {
-            self.reachability.sort_unstable();
-            changed = true;
-        }
-
-        let old_text_len = self.text_regions.len();
-        for &t in &other.text_regions {
-            if !self.text_regions.contains(&t) {
-                self.text_regions.push(t);
-            }
-        }
-        if self.text_regions.len() != old_text_len {
-            self.text_regions.sort_unstable();
-            changed = true;
-        }
+        changed |= join_summary_set(&mut self.footprint, &other.footprint);
+        changed |= join_summary_set(&mut self.reachability, &other.reachability);
+        changed |= join_summary_set(&mut self.text_regions, &other.text_regions);
 
         // Join param contracts monotonically.
         for other_p in &other.param_contracts {
@@ -1652,16 +1649,7 @@ impl SummaryDraft {
             }
         }
 
-        let old_roots = self.drop_glue_roots.len();
-        for &r in &other.drop_glue_roots {
-            if !self.drop_glue_roots.contains(&r) {
-                self.drop_glue_roots.push(r);
-            }
-        }
-        if self.drop_glue_roots.len() != old_roots {
-            self.drop_glue_roots.sort_unstable();
-            changed = true;
-        }
+        changed |= join_summary_set(&mut self.drop_glue_roots, &other.drop_glue_roots);
 
         changed
     }
