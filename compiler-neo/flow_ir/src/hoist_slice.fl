@@ -1,0 +1,364 @@
+-- Price invariant subgraphs at the loop boundary. An edge entirely
+-- inside a slice never needs a register on a loop backedge.
+use graph.{FlowGraph, FlowNodeHotRow}
+use hoist_opt.{HoistReport, scalar_memory_read_width}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, NestNodeId}
+use lospre.LospreConfig;
+use luna_pool.TermId;
+use nesting.NestingTree;
+use ops.purity_rank;
+use spl_liveness.RegClass;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+fn eligible(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    hot: FlowNodeHotRow,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while not hot.flags.is_packet
+        or hot.flags.is_cold
+        or hot.flags.has_state_edge
+        or hot.flags.is_volatile
+        or not hot.flags.no_trap
+        or not hot.flags.terminates
+        or hot.flags.has_dialect_ext
+        or purity_rank(hot.flags.purity()) < 4u8;
+    let p? = graph.decode_packet(id) else { return false; }
+    return false while not p.state_in.is_empty()
+        or not p.state_out.is_empty()
+        or p.val_out_tys.len() != 1u32;
+    scalar_memory_read_width(graph, hot.op, p).is_some()
+        or if_convert.node_is_speculation_safe(graph, id, hot)
+}
+
+-- Exact global counts, including result edges, survive movement.
+-- Per-loop counters are reset only for the touched values.
+struct Use {
+    total: usize,
+    inside: usize,
+    component: usize,
+    produced: bool,
+    def: ?NestNodeId,
+    live_at: ?NestNodeId,
+    priced_at: ?NestNodeId,
+    moved: bool,
+}
+
+derive Clone, Copy for Use;
+
+fn slot(v: FlowValId, nodes: usize) -> usize {
+    if v.is_node_out() { v.slot_index() } else { nodes + v.slot_index() }
+}
+
+fn index_uses(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    uses: *Vec<Use, .A = A, .allocator = alloc>,
+) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+    let n = graph.node_count();
+    let size = n + graph.next_val_slot.*.as(usize);
+    return while uses.len() == size;
+    uses.clear();
+    uses.try_reserve(size)!;
+    for _ in 0usize..size {
+        uses
+            .try_push(
+                Use {
+                    total: 0usize,
+                    inside: 0usize,
+                    component: usize.MAX,
+                    produced: false,
+                    def: null,
+                    live_at: null,
+                    priced_at: null,
+                    moved: false,
+                },
+            )!;
+    }
+    for i in 0usize..n {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead;
+        uses[i].def.* = nesting.nest_for_region(hot.region);
+        continue while not hot.flags.is_packet;
+        let p? = graph.decode_packet(id) else { continue; }
+        for k in 0usize..p.val_in.len_usize() {
+            let v? = graph.packet_val_in(p, k) else { continue; }
+            let s = slot(v, n);
+            if s < size {
+                uses[s].total.* += 1usize;
+            }
+        }
+    }
+    for i in 0usize..graph.region_count() {
+        let r = FlowRegionId.from_index(i).unwrap();
+        let row = graph.region_row(r).unwrap();
+        for j in row.args.start_usize()..row.args.end_usize() {
+            let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+            let s = slot(v, n);
+            if s < size and v.is_region_arg() {
+                uses[s].def.* = nesting.nest_for_region(r);
+            }
+        }
+        for j in row.results.start_usize()..row.results.end_usize() {
+            let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+            let s = slot(v, n);
+            if s < size {
+                uses[s].total.* += 1usize;
+            }
+        }
+    }
+}
+
+fn reg_class(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+) -> RegClass where A :- Allocator, quote alloc: lift *A {
+    if v.is_node_out() {
+        let id = FlowNodeId.from_index(v.slot_index()).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        if not (hot.op matches .simd_mem or .simd_op) {
+            let t = hot.result_ty.term();
+            return .ignored_zst_or_state while t == TermId.ty_unit;
+            return .vec while t == TermId.ty_f32 or t == TermId.ty_f64;
+        }
+    }
+    spl_skeleton.classify_flow_val_reg_class(graph, v)
+}
+
+struct Pressure {
+    gpr: usize,
+    vec: usize,
+}
+
+derive Clone, Copy for Pressure;
+
+impl Pressure {
+    const EMPTY: Self = Self { gpr: 0usize, vec: 0usize }
+
+    fn add(*self, cls: RegClass) {
+        cls match {
+            .gpr => self.gpr.* += 1usize,
+            .vec => self.vec.* += 1usize,
+            .ignored_zst_or_state => {},
+        }
+    }
+}
+
+-- Count live-ins once across all nested arms and their result edges.
+fn live_ins(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    loop_nest: NestNodeId,
+    uses: *Vec<Use, .A = A, .allocator = alloc>,
+) -> Pressure where A :- Allocator, quote alloc: lift *A {
+    var live = Pressure.EMPTY;
+    let parent? = nesting.parent_of(loop_nest) else { return live; }
+    for i in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(i).unwrap();
+        let rn? = nesting.nest_for_region(rid) else { continue; }
+        continue while not nesting.is_ancestor(loop_nest, rn);
+        let results = graph.region_row(rid).unwrap().results;
+        let count = nesting.free_var_count(rn);
+        for j in 0usize..(count + results.len_usize()) {
+            let maybe = if j < count {
+                nesting.free_var_at(rn, j)
+            } else {
+                FlowValId.new(graph.extra_word(results.start_usize() + j - count).unwrap())
+            }
+            let v? = maybe else { continue; }
+            let s = slot(v, graph.node_count());
+            continue while s >= uses.len() or uses[s].live_at.* == loop_nest;
+            let def? = uses[s].def.* else { continue; }
+            continue while not nesting.is_ancestor(def, parent);
+            uses[s].live_at.* = loop_nest;
+            live.add(reg_class(graph, v));
+        }
+    }
+    live
+}
+
+-- Union by size. Two subgraphs that consume the same live-in must
+-- be priced together to claim its register exactly once.
+struct Group {
+    parent: usize,
+    size: usize,
+    outputs: Pressure,
+    killed: Pressure,
+    accepted: bool,
+}
+
+derive Clone, Copy for Group;
+
+fn root(groups: Slice<Group>, index: usize) -> usize {
+    var i = index;
+    while groups[i].parent.* != i {
+        i = groups[i].parent.*;
+    }
+    i
+}
+
+fn join(
+    groups: *Vec<Group, .A = A, .allocator = alloc>,
+    a: usize,
+    b: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    let x = root(groups.as_slice(), a);
+    let y = root(groups.as_slice(), b);
+    return while x == y;
+    let left = groups[x].size.*;
+    let right = groups[y].size.*;
+    if left >= right {
+        groups[y].parent.* = x;
+        groups[x].size.* = left + right;
+    } else {
+        groups[x].parent.* = y;
+        groups[y].size.* = left + right;
+    }
+}
+
+-- A non-increasing replacement is legal even if an external reserve
+-- is already saturated. A measured whole-function peak is not an
+-- external reserve: reprice the loop boundary when live-ins disappear.
+fn fits(cap: usize, live: usize, peak: usize, outputs: usize, killed: usize, measured: bool) -> bool {
+    return true while outputs == 0usize;
+    return false while cap == 0usize;
+    return true while outputs <= killed;
+    let base = if measured and killed > 0usize { live } else { peak }
+    base + (outputs - killed) <= cap
+}
+
+fn plan(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    candidates: Slice<FlowNodeId>,
+    loop_nest: NestNodeId,
+    uses: *Vec<Use, .A = A, .allocator = alloc>,
+    cfg: LospreConfig,
+    initial: Pressure,
+    peak_gpr: usize,
+    measured: bool,
+    can_read: bool,
+    moved: *Vec<u32, .A = A, .allocator = alloc>,
+    report: *HoistReport,
+) -> !AllocErr Tuple<Pressure, usize> where A :- Allocator, quote alloc: lift *A {
+    let n = graph.node_count();
+    var touched = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    var groups = Vec<Group, .A = A, .allocator = alloc>.new();
+    for i in 0usize..candidates.len() {
+        let id = candidates[i].*;
+        let hot = graph.hot_row(id).unwrap();
+        continue while not eligible(graph, id, hot);
+        let pkt = graph.decode_packet(id).unwrap();
+        continue while not can_read and scalar_memory_read_width(graph, hot.op, pkt).is_some();
+        var ready = true;
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v = graph.packet_val_in(pkt, k).unwrap();
+            let s = slot(v, n);
+            if s >= uses.len() or (not uses[s].produced.* and uses[s].live_at.* != loop_nest) {
+                ready = false;
+                break;
+            }
+        }
+        continue while not ready;
+        let index = groups.len();
+        groups
+            .try_push(
+                Group {
+                    parent: index,
+                    size: 1usize,
+                    outputs: Pressure.EMPTY,
+                    killed: Pressure.EMPTY,
+                    accepted: false,
+                },
+            )!;
+        uses[id.index()].produced.* = true;
+        uses[id.index()].component.* = index;
+        touched.try_push(FlowValId.out_at(id.raw_u32()).unwrap())!;
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v = graph.packet_val_in(pkt, k).unwrap();
+            let s = slot(v, n);
+            let owner = uses[s].component.*;
+            if owner == usize.MAX {
+                touched.try_push(v)!;
+                uses[s].component.* = index;
+            } else if uses[s].produced.* {
+                join(groups.ref, index, owner);
+            }
+            uses[s].inside.* += 1usize;
+        }
+    }
+
+    -- A retained input has no register to reclaim. Do not couple
+    -- otherwise independent slices merely because they both read it.
+    for v in touched.as_slice() {
+        let row = uses[slot(v.*, n)].*;
+        continue while not row.produced;
+        let id = FlowNodeId.from_index(v.*.slot_index()).unwrap();
+        let pkt = graph.decode_packet(id).unwrap();
+        for k in 0usize..pkt.val_in.len_usize() {
+            let input = uses[slot(graph.packet_val_in(pkt, k).unwrap(), n)].*;
+            if not input.produced and input.total == input.inside {
+                join(groups.ref, row.component, input.component);
+            }
+        }
+    }
+
+    for v in touched.as_slice() {
+        let row = uses[slot(v.*, n)].*;
+        let group = root(groups.as_slice(), row.component);
+        let cls = reg_class(graph, v.*);
+        if row.produced {
+            -- An unconsumed leaf remains a live root until DCE removes it.
+            if row.total == 0usize or row.total > row.inside {
+                groups[group].outputs.add(cls);
+            }
+        } else if row.total == row.inside {
+            groups[group].killed.add(cls);
+        }
+    }
+
+    var live = initial;
+    var peak = peak_gpr;
+    let gpr_cap = cfg.gpr_budget.saturating_sub(cfg.pressure_margin).as(usize);
+    let vec_cap = cfg.vec_budget.saturating_sub(cfg.pressure_margin).as(usize);
+
+    -- Net-freeing slices make room for subsequent independent slices.
+    for pass in 0usize..2usize {
+        for i in 0usize..groups.len() {
+            let g = groups[i].*;
+            continue while g.parent != i or g.accepted;
+            let out = g.outputs;
+            let kill = g.killed;
+            continue while pass == 0usize and (out.gpr > kill.gpr or out.vec > kill.vec);
+            continue while not fits(gpr_cap, live.gpr, peak, out.gpr, kill.gpr, measured)
+                or not fits(vec_cap, live.vec, live.vec, out.vec, kill.vec, false);
+            live.gpr = live.gpr - kill.gpr + out.gpr;
+            live.vec = live.vec - kill.vec + out.vec;
+            peak = peak - kill.gpr + out.gpr;
+            groups[i].accepted.* = true;
+        }
+    }
+
+    for v in touched.as_slice() {
+        let s = slot(v.*, n);
+        let info = uses[s].*;
+        uses[s].produced.* = false;
+        uses[s].component.* = usize.MAX;
+        uses[s].inside.* = 0usize;
+        continue while not info.produced;
+        let id = FlowNodeId.from_index(s).unwrap();
+        uses[s].priced_at.* = loop_nest;
+        let accepted = groups[root(groups.as_slice(), info.component)].accepted.*;
+        uses[s].moved.* = accepted;
+        continue while not accepted;
+        moved.try_push(id.raw_u32())!;
+        let hot = graph.hot_row(id).unwrap();
+        if scalar_memory_read_width(graph, hot.op, graph.decode_packet(id).unwrap()).is_some() {
+            report.*.separated_loads_hoisted += 1u32;
+        } else {
+            report.*.pure_hoisted += 1u32;
+        }
+    }
+    return (live, peak);
+}

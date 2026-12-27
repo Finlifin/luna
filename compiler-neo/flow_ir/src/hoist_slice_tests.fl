@@ -1,0 +1,209 @@
+use graph.FlowGraph;
+use hoist_opt.hoist_loop_invariants_with_lospre;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use loop_guard_tests.{node, region, set_region, value}
+use lospre.LospreConfig;
+use lower_iir.verify_flow_graph;
+use luna_base.SymId;
+use luna_pool.{SemanticPool, TermId, TypeId}
+use ops.{FlowFloatBinOp, FlowIntBinOp, FlowScalarConvKind, OverflowMode}
+use sroa_bce_vec_tests.stateful_node;
+use std.prelude.*;
+
+fn theta(g: *FlowGraph, root: FlowRegionId, body: FlowRegionId, ty: TypeId) -> FlowNodeId {
+    let none = Slice<StateChainId>.empty();
+    stateful_node(
+        g,
+        root,
+        .theta_loop,
+        ty,
+        Slice<FlowValId>.empty(),
+        none,
+        Slice<TypeId>.empty(),
+        none,
+        [body.raw_u32()].as_slice(),
+    )
+}
+
+test hoist_slice_prices_a_long_dependency_chain_and_external_uses {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let empty = Slice<u32>.empty();
+    let config = LospreConfig { gpr_budget: 1u16, vec_budget: 0u16, pressure_margin: 0u16 }
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(974u32), SymId.empty);
+        let arg = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [arg.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, empty);
+        let input = node(g.ref, root, .mem_load, ty, [arg].as_slice(), [0u32, 4u32].as_slice());
+        let owner = theta(g.ref, root, body, word);
+        let add_op = [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()];
+        let external_use = [value(input).raw_u32()];
+        set_region(
+            g.ref,
+            root,
+            null,
+            [input.raw_u32(), owner.raw_u32()].as_slice(),
+            if mode == 1usize { external_use.as_slice() } else { empty },
+        );
+        var nodes = Vec<u32>.new();
+        var last = input;
+        for i in 0usize..260usize {
+            last =
+                node(
+                    g.ref,
+                    body,
+                    .int_binary,
+                    ty,
+                    [value(last), value(input)].as_slice(),
+                    add_op.as_slice(),
+                );
+            nodes.push(last.raw_u32());
+        }
+        let cast =
+            node(
+                g.ref,
+                body,
+                .scalar_conv,
+                word,
+                [value(last)].as_slice(),
+                [FlowScalarConvKind.identity.code()].as_slice(),
+            );
+        nodes.push(cast.raw_u32());
+        let result = [value(last).raw_u32()];
+        set_region(
+            g.ref,
+            body,
+            owner,
+            nodes.as_slice(),
+            if mode == 2usize { result.as_slice() } else { empty },
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let report =
+            hoist_loop_invariants_with_lospre(g.ref, config, 1u16, .includes_free_vars = true).unwrap();
+        let expected = if mode == 0usize { root } else { body }
+        std.panic.assert_eq(g.region_of(last).unwrap(), expected);
+        std.panic.assert_eq(g.region_of(cast).unwrap(), expected);
+        std.panic.assert_eq(report.pure_hoisted, if mode == 0usize { 261u32 } else { 0u32 });
+        verify_flow_graph(g.ref).unwrap();
+    }
+}
+
+test hoist_slice_charges_float_and_integer_outputs_independently {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let integer = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let fp = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let empty = Slice<u32>.empty();
+    for budget in [0u16, 1u16] {
+        var g = FlowGraph.new(tests.test_phys_key(975u32), SymId.empty);
+        let a = g.alloc_region_arg_val().unwrap();
+        let b = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32()].as_slice());
+        g.root_region = root;
+        let body = region(g.ref, .theta, root, empty);
+        let owner = theta(g.ref, root, body, word);
+        set_region(g.ref, root, null, [owner.raw_u32()].as_slice(), empty);
+        let x = node(g.ref, body, .field_get, fp, [a].as_slice(), [1u32, 8u32, 8u32, 1u32].as_slice());
+        let y = node(g.ref, body, .mem_load, fp, [a].as_slice(), [0u32, 8u32].as_slice());
+        let ratio =
+            node(
+                g.ref,
+                body,
+                .float_binary,
+                fp,
+                [value(x), value(y)].as_slice(),
+                [FlowFloatBinOp.div.code(), 64u32].as_slice(),
+            );
+        let address = node(g.ref, body, .ptr_field, word, [b].as_slice(), [12u32].as_slice());
+        let field =
+            node(g.ref, body, .mem_load, integer, [value(address)].as_slice(), [0u32, 4u32].as_slice());
+        set_region(
+            g.ref,
+            body,
+            owner,
+            [x.raw_u32(), y.raw_u32(), ratio.raw_u32(), address.raw_u32(), field.raw_u32()].as_slice(),
+            empty,
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let cfg = LospreConfig { gpr_budget: 2u16, vec_budget: budget, pressure_margin: 0u16 }
+        let report =
+            hoist_loop_invariants_with_lospre(g.ref, cfg, 2u16, .includes_free_vars = true).unwrap();
+        let target = if budget == 0u16 { body } else { root }
+        std.panic.assert_eq(g.region_of(x).unwrap(), target);
+        std.panic.assert_eq(g.region_of(y).unwrap(), target);
+        std.panic.assert_eq(g.region_of(ratio).unwrap(), target);
+        std.panic.assert_eq(g.region_of(address).unwrap(), root);
+        std.panic.assert_eq(g.region_of(field).unwrap(), root);
+        std.panic.assert_eq(report.separated_loads_hoisted, if budget == 0u16 { 1u32 } else { 3u32 });
+        verify_flow_graph(g.ref).unwrap();
+    }
+}
+
+test hoist_slice_shared_retained_input_does_not_fuse_unrelated_computations {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let fp = TypeId.from_term(pool.ref, TermId.ty_f32).unwrap();
+    let empty = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(976u32), SymId.empty);
+    let a = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [a.raw_u32()].as_slice());
+    g.root_region = root;
+    let body = region(g.ref, .theta, root, empty);
+    let owner = theta(g.ref, root, body, word);
+    set_region(g.ref, root, null, [owner.raw_u32()].as_slice(), [a.raw_u32()].as_slice());
+    let x = node(g.ref, body, .mem_load, fp, [a].as_slice(), [0u32, 4u32].as_slice());
+    let y = node(g.ref, body, .mem_load, word, [a].as_slice(), [8u32, 8u32].as_slice());
+    set_region(g.ref, body, owner, [x.raw_u32(), y.raw_u32()].as_slice(), empty);
+    verify_flow_graph(g.ref).unwrap();
+    let cfg = LospreConfig { gpr_budget: 2u16, vec_budget: 0u16, pressure_margin: 0u16 }
+    let report = hoist_loop_invariants_with_lospre(g.ref, cfg, 1u16, .includes_free_vars = true).unwrap();
+    std.panic.assert_eq(g.region_of(x).unwrap(), body);
+    std.panic.assert_eq(g.region_of(y).unwrap(), root);
+    std.panic.assert_eq(report.separated_loads_hoisted, 1u32);
+    verify_flow_graph(g.ref).unwrap();
+}
+
+test hoist_slice_rejects_speculative_checked_arithmetic_and_hardware_division {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let empty = Slice<u32>.empty();
+    var g = FlowGraph.new(tests.test_phys_key(977u32), SymId.empty);
+    let a = g.alloc_region_arg_val().unwrap();
+    let b = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32()].as_slice());
+    g.root_region = root;
+    let body = region(g.ref, .theta, root, empty);
+    let owner = theta(g.ref, root, body, word);
+    set_region(g.ref, root, null, [owner.raw_u32()].as_slice(), empty);
+
+    -- Optimistic flags alone cannot authorize a hardware division or
+    -- an operation whose overflow policy can still trap.
+    let checked =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [a, b].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice(),
+        );
+    let div =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [a, b].as_slice(),
+            [FlowIntBinOp.int_udiv.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    set_region(g.ref, body, owner, [checked.raw_u32(), div.raw_u32()].as_slice(), empty);
+    verify_flow_graph(g.ref).unwrap();
+    let report = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 1u16).unwrap();
+    std.panic.assert_eq(report.pure_hoisted, 0u32);
+    std.panic.assert_eq(g.region_of(checked).unwrap(), body);
+    std.panic.assert_eq(g.region_of(div).unwrap(), body);
+    verify_flow_graph(g.ref).unwrap();
+}
