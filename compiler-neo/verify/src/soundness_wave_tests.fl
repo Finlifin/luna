@@ -14372,10 +14372,23 @@ test wave38_0102_container_write_provenance_param_global_slot1_and_dual_write {
     let global_vec = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_signature(global_vec, TypeId.from_term(pool, vec_ptr_i32.core).unwrap()));
 
-    -- 1. Negative A (`Param` target): `fn leak_param(out: *Vec<*i32>) { var x = 1; out.push(x.ref); }` -> `StackEscape` (E7306)
-    let _ = do {
+    -- 1. Storing x.ref in an external container leaks the local. Ending a
+    -- generation alone must not infer a store, even for a shared type variable.
+    for mode in 0u32..3u32 {
+        let callee = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_signature(callee, TypeId.from_term(pool, push_sig).unwrap()));
+        let dst = Place { root: .param, ordinal: 0u32 }
+        var effects = Vec<u32>.new();
+        if mode != 1u32 {
+            Fact { action: .write, place: dst }.encode(effects.ref);
+        }
+        if mode != 0u32 {
+            Fact { action: .kill, place: dst }.encode(effects.ref);
+        }
+        std.panic.assert(fc.decls.set_contract(callee, effects.as_slice()));
         let caller = fc.decls.add();
         set_fn_sig(fc, caller, [ptr_vec_ptr_i32.core].as_slice(), TermId.ty_void);
+        std.panic.assert(fc.decls.set_contract(caller, effects.as_slice()));
         var b = BodyIrBuilder.new(caller);
         let out = b.push_local(param_meta(ptr_vec_ptr_i32)).unwrap();
         let x = b.push_local(local_meta(i32_t)).unwrap();
@@ -14384,18 +14397,18 @@ test wave38_0102_container_write_provenance_param_global_slot1_and_dual_write {
         let r_out = b.local_read(out).unwrap();
         let r_x = b.local_read(x).unwrap();
         let x_addr = b.push_expr(RawOp.address_of, r_x.raw_u32().as(u64), ptr_i32_t);
-        let fn_e = b.push_expr(RawOp.function, push_decl.raw_u32().as(u64), ty(push_sig));
+        let fn_e = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(push_sig));
         let call_e = b.call(fn_e, [r_out, x_addr].as_slice(), void_t).unwrap();
         let root = b.block([bind_x].as_slice(), call_e, void_t).unwrap();
         let body = b.finish(root).unwrap();
         let cfg = build_cfg(body.ref).unwrap();
-        std
-            .panic
-            .assert(
-                verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())
-                    matches error VerifyErr.StackEscape(_),
-            );
-    };
+        let result = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if mode == 1u32 {
+            std.panic.assert(result.is_ok());
+        } else {
+            std.panic.assert(result matches error VerifyErr.StackEscape(_));
+        }
+    }
 
     -- 2. Negative B (`Global` target): `fn leak_global() { var x = 1; GLOBAL_VEC.push(x.ref); }` -> `StackEscape` (E7306)
     let _ = do {

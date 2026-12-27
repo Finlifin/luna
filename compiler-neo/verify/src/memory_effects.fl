@@ -3036,7 +3036,9 @@ impl Analysis {
     -- Parametric container-write provenance (dual of parametric element
     -- provenance for generic container mutators such as `Vec.push`,
     -- `HashMap.insert`, `VecDeque.push_back`, `builtin.mem.write`):
-    -- when a call writes/kills any pointer parameter `dst_slot` whose pointee
+    -- A kill ends a storage generation without storing any new value.
+    -- Explicit connections are handled independently, including on kills.
+    -- When a call writes any pointer parameter `dst_slot` whose pointee
     -- can hold pointers/views and shares an element type parameter with
     -- another argument `other_idx` (even when `dst_slot != 0` or `other_idx`
     -- is also written), propagate `other_idx`'s dependency origins into ALL
@@ -3058,9 +3060,7 @@ impl Analysis {
         var written_slots = Vec<usize>.new();
         for i in 0usize..d.facts.len() {
             let f = d.facts.get(i).unwrap();
-            continue while not (f.action matches .write or .kill)
-                or f.place.root != .param
-                or f.place.carried;
+            continue while f.action != .write or f.place.root != .param or f.place.carried;
             let slot = f.place.ordinal.as(usize);
             continue while slot >= count or written_slots.as_slice().contains(slot.ref);
             written_slots.push(slot);
