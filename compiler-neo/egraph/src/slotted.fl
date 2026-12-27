@@ -443,9 +443,15 @@ where
         }
     }
 
-    pub fn class_count(*self) -> usize = self.classes.len();
+    pub fn class_count(*self) -> usize
+    where
+        outcomes read(self),
+    = self.classes.len();
 
-    pub fn node_count(*self) -> usize = self.nodes.len();
+    pub fn node_count(*self) -> usize
+    where
+        outcomes read(self),
+    = self.nodes.len();
 
     pub fn extra_slots_len(*self) -> usize = self.extra_slots.len();
 
@@ -813,7 +819,10 @@ where
         }
     }
 
-    pub fn node_row(*self, id: ENodeId) -> ?ENodeRow {
+    pub fn node_row(*self, id: ENodeId) -> ?ENodeRow
+    where
+        outcomes read(self'reach) and system(),
+    {
         let idx = id.index();
         return null while idx >= self.nodes.len();
         ENodeRow {

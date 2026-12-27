@@ -7,7 +7,7 @@
       2. `PatternDomainFact`（完备 `pattern enum` 活跃变体位掩码）；
       3. `SeparatedFact`（HO-DOSL 对称 `separated` 关系）；
       4. `PurityFact`（P0..P5 单调纯度格）；
-    - 半朴素增量轮次（仅扫描 `added_iter >= prev_iter` 的增量节点）+ 严格硬预算熔断
+    - 半朴素增量轮次（新节点、重建变更及通过使用链唤醒的父匹配）+ 严格硬预算熔断
       （`max_iters` / `max_nodes` / `max_classes` / `fuel_limit`），超预算即安全停机保留等价性。
 -}
 use aegraph.{
@@ -110,6 +110,7 @@ derive Clone, Copy, Eq, Debug for PatternDomainFact;
 
 impl PatternDomainFact {
     pub pure fn merge(a: Self, b: Self) -> !EGraphErr Self {
+        return error EGraphErr.LatticeContradiction while a.enum_decl_raw != b.enum_decl_raw;
         let mask = bit_and(a.active_variant_mask, b.active_variant_mask);
         return error EGraphErr.LatticeContradiction while mask == 0u64;
         Self { class_id: a.class_id, enum_decl_raw: a.enum_decl_raw, active_variant_mask: mask }
@@ -287,6 +288,7 @@ where
     where
         outcomes self.mutate_view_outcomes(alloc, self.pattern_domain_views()),
     {
+        return error EGraphErr.LatticeContradiction while fact.active_variant_mask == 0u64;
         let idx = fact.class_id.index();
         if idx < self.pattern_domain_slot.len() {
             let slot = self.pattern_domain_slot.get(idx).unwrap_or(0u32);
@@ -2009,6 +2011,407 @@ where
     0u32
 }
 
+
+-- An inverted use list turns a change in a child class or range into a
+-- delta of parent matches. Edges out of non-roots become unreachable
+-- after a union. Newly canonicalized rows install edges on the new root.
+-- Both row and class queues are deduplicated, including cyclic e-graphs.
+struct MatchAgenda
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    heads: Vec<usize, .A = A, .allocator = allocator>,
+    users: Vec<Tuple<ENodeId, usize>, .A = A, .allocator = allocator>,
+    seen_rows: Vec<u16, .A = A, .allocator = allocator>,
+    seen_classes: Vec<u16, .A = A, .allocator = allocator>,
+    rows: Vec<ENodeId, .A = A, .allocator = allocator>,
+    changed: Vec<EClassId, .A = A, .allocator = allocator>,
+}
+
+impl MatchAgenda<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self {
+            heads: Vec<usize, .A = A, .allocator = alloc>.new(),
+            users: Vec<Tuple<ENodeId, usize>, .A = A, .allocator = alloc>.new(),
+            seen_rows: Vec<u16, .A = A, .allocator = alloc>.new(),
+            seen_classes: Vec<u16, .A = A, .allocator = alloc>.new(),
+            rows: Vec<ENodeId, .A = A, .allocator = alloc>.new(),
+            changed: Vec<EClassId, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    spec fn all_views(*self) -> MemoryView =
+        union_view(
+            self.heads.storage_view(),
+            self.users.storage_view(),
+            self.seen_rows.storage_view(),
+            self.seen_classes.storage_view(),
+            self.rows.storage_view(),
+            self.changed.storage_view(),
+        );
+
+    fn try_edge(*self, nid: ENodeId, child: ?EClassId) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, union_view(self.users.storage_view(), self.heads.storage_view()), alloc),
+    {
+        let c? = child else { return; }
+        let head = self.heads.get(c.index()).unwrap();
+        self.users.try_push((nid, head))!;
+        self.heads.set(c.index(), self.users.len());
+    }
+
+    fn try_enqueue(*self, nid: ENodeId, stamp: u16) -> !AllocErr bool
+    where
+        outcomes realloc_effect(self, union_view(self.rows.storage_view(), self.seen_rows.storage_view()), alloc),
+    {
+        return false while self.seen_rows.get(nid.index()) == stamp;
+        self.seen_rows.set(nid.index(), stamp);
+        self.rows.try_push(nid)!;
+        true
+    }
+
+    fn try_prepare(
+        *self,
+        eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+        stamp: u16,
+        rebuilt: bool,
+    ) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.all_views(), alloc) and read(eg'reach),
+    {
+        let indexed = self.seen_rows.len();
+        self.rows.truncate(0usize);
+        while self.heads.len() < eg.class_count() {
+            self.heads.try_push(0usize)!;
+            self.seen_classes.try_push(u16.MAX)!;
+        }
+        while self.seen_rows.len() < eg.node_count() {
+            self.seen_rows.try_push(u16.MAX)!;
+        }
+        let start = if rebuilt { 0usize } else { indexed }
+        for i in start..eg.node_count() {
+            continue while i < indexed and eg.nodes.col_get(.added_iter, i) != stamp;
+            let nid = ENodeId.from_index(i).unwrap();
+            let raw = eg.node_row(nid).unwrap();
+            self.try_edge(nid, raw.lhs_class)!;
+            self.try_edge(nid, raw.rhs_class)!;
+            self.try_edge(nid, raw.extra_class)!;
+            let _ = self.try_enqueue(nid, stamp)!;
+            if stamp != 0u16 {
+                self.changed.try_push(raw.parent_class)!;
+            }
+        }
+
+        -- Include ancestors for nested matches (including matches that
+        -- inspect a grandchild's immediate or prove its extension).
+        var cursor = 0usize;
+        while cursor < self.changed.len() {
+            let root = eg.find(self.changed.get(cursor).unwrap());
+            cursor += 1usize;
+            continue while self.seen_classes.get(root.index()) == stamp;
+            self.seen_classes.set(root.index(), stamp);
+            var edge = self.heads.get(root.index()).unwrap();
+            while edge != 0usize {
+                let (nid, next) = self.users.get(edge - 1usize).unwrap();
+                edge = next;
+                let fresh = self.try_enqueue(nid, stamp)!;
+                if fresh {
+                    self.changed.try_push(eg.node_row(nid).unwrap().parent_class)!;
+                }
+            }
+        }
+        self.changed.truncate(0usize);
+    }
+}
+
+fn try_fire_row(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    db: *EgglogRelDb<.A = A, .allocator = alloc>,
+    active_rules: CertifiedRuleMask,
+    raw: ENodeRow,
+    p_app: AppliedId,
+) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()),
+{
+    var rewrites = 0u32;
+    var pool_fired = 0u32;
+    let pc = p_app.class_id;
+    let row? = eg.try_instantiate_row(raw, p_app)! else { return (rewrites, pool_fired); }
+
+    if row.op.code() == FlowOpKind.const_int.code() {
+        return (rewrites, pool_fired) while eg.integers.*.mask(row.ty).is_none();
+        let constant = eg.integers.*.canonical(row.ty, row.imm);
+        db.try_assert_bit_range(BitRangeFact.exact_const(pc, constant))!;
+        return (rewrites, pool_fired);
+    }
+    return (rewrites, pool_fired) while row.is_effectful or row.is_barrier or row.bound_slot.is_some();
+    let lc? = row.lhs_class else { return (rewrites, pool_fired); }
+    let l_root = eg.find(lc);
+    if row.rhs_class.is_none() and row.extra_class.is_none() {
+        if row.sub_op.code() == AeSubOp.bit_not.code() {
+            rewrites += try_saturate_unary_not(eg, db, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots })!;
+        } else if
+            row.sub_op.code() == AeSubOp.int_neg.code()
+                or row.sub_op.code() == AeSubOp.scalar_conv.code()
+                or row.sub_op.code() == AeSubOp.ptr_field.code()
+        {
+            rewrites += try_saturate_unary_ext(eg, db, pc, p_app, row, l_root)!;
+        }
+        return (rewrites, pool_fired);
+    }
+
+    let rc? = row.rhs_class else { return (rewrites, pool_fired); }
+    let r_root = eg.find(rc);
+
+    -- 3 输入 cmov_select (`lhs = then, rhs = else, extra = cond`): 折叠同值与常量条件
+    if row.sub_op.code() == AeSubOp.cmov_select.code() {
+        if row.extra_class is xc? do {
+            let x_root = eg.find(xc);
+            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+            let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+            if
+                l_root.raw_u32() == r_root.raw_u32()
+                    and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots)
+            {
+                rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
+            } else if resolve_effective_const(eg, db, x_root) is cv? do {
+                let target = if cv == 0u64 { r_app } else { l_app }
+                rewrites += try_union_if_distinct(eg, pc, p_app, target)!;
+            }
+        }
+        return (rewrites, pool_fired);
+    }
+
+    if row.sub_op.code() == AeSubOp.scalar_cmp.code() {
+        rewrites += try_saturate_scalar_cmp(eg, db, pc, p_app, row, l_root, r_root)!;
+        return (rewrites, pool_fired);
+    }
+
+    if row.sub_op.code() == AeSubOp.ptr_elem.code() {
+        -- 必须确认高 32 位 disp == 0，严禁吞掉非零位移 `ptr_elem(p, 0, elem_sz, disp != 0)`！
+        if row.imm.wrapping_shr(32u32) == 0u64 and resolve_effective_const(eg, db, r_root) == 0u64 {
+            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+            rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
+        }
+        return (rewrites, pool_fired);
+    }
+
+    -- float_binary / simd_op：仅精确恒等 hashcons CSE，绝不触发不安全浮点重写！
+    if
+        row.sub_op.code() == AeSubOp.float_binary.code()
+            or row.sub_op.code() == AeSubOp.simd_op.code()
+    {
+        return (rewrites, pool_fired);
+    }
+
+    let eff_l = resolve_effective_const(eg, db, l_root);
+    let eff_r = resolve_effective_const(eg, db, r_root);
+    let (folded, fold_rw) =
+        try_saturate_const_fold(eg, db, pc, p_app, row.sub_op, row.ty, eff_l, eff_r)!;
+    rewrites += fold_rw;
+    return (rewrites, pool_fired) while folded;
+
+    row.sub_op match {
+        .int_mul => rewrites += try_saturate_mul(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
+        .int_udiv or .int_urem => {
+            if row.sub_op.code() == AeSubOp.int_urem.code() {
+                if eff_r is rv? do {
+                    if eg.integers.*.mask(row.ty) is ty_mask? do {
+                        let d = bit_and(rv, ty_mask);
+                        if d > 0u64 {
+                            let max_v = d - 1u64;
+                            let lz = max_v.leading_zeros();
+                            let upper_zero = when {
+                                lz == 64u32 => u64.MAX,
+                                lz == 0u32 => 0u64,
+                                else => bit_xor(u64.MAX, u64.MAX.wrapping_shr(lz)),
+                            }
+                            db
+                                .try_assert_bit_range(
+                                    BitRangeFact {
+                                        class_id: pc,
+                                        known_zero: upper_zero,
+                                        known_one: 0u64,
+                                        umin: 0u64,
+                                        umax: max_v,
+                                    },
+                                )!;
+                        }
+                    }
+                }
+            }
+            let (rw, pf) =
+                try_saturate_udiv_urem(
+                    eg,
+                    pc,
+                    p_app,
+                    row,
+                    l_root,
+                    eff_r,
+                    active_rules,
+                )!;
+            rewrites += rw;
+            pool_fired += pf;
+        },
+        .int_sdiv
+        or .int_srem => rewrites += try_saturate_sdiv_srem(eg, pc, p_app, row, l_root, eff_r)!,
+        .bit_and => {
+            let (rw, pf) =
+                try_saturate_bit_and(
+                    eg,
+                    db,
+                    active_rules,
+                    pc,
+                    p_app,
+                    row,
+                    l_root,
+                    r_root,
+                    eff_l,
+                    eff_r,
+                )!;
+            rewrites += rw;
+            pool_fired += pf;
+        },
+        .bit_sar => {
+            if active_rules.allows(.sbfx, eg.integers.*.width(row.ty)) {
+                let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots }, eff_r)!;
+                rewrites += u;
+                pool_fired += u;
+            }
+        },
+        .bit_shr => {
+            if eff_r is sh_k? do {
+                let width? = eg.integers.*.width(row.ty) else { return (rewrites, pool_fired); }
+                if sh_k > 0u64 and sh_k < width.as(u64) and not eg.integers.*.signed(row.ty) {
+                    let ty_mask? = eg.integers.*.mask(row.ty) else { return (rewrites, pool_fired); }
+                    let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
+                    db
+                        .try_assert_bit_range(
+                            BitRangeFact {
+                                class_id: pc,
+                                known_zero: bit_xor(u64.MAX, max_v),
+                                known_one: 0u64,
+                                umin: 0u64,
+                                umax: max_v,
+                            },
+                        )!;
+                }
+            }
+        },
+        .bit_or => {
+            let all_ones = eg.integers.*.mask(row.ty);
+            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+            let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+            let hit_all_ones = if all_ones is ao? do { eff_r == ao or eff_l == ao } else { false }
+            when {
+                eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
+                l_root.raw_u32() == r_root.raw_u32()
+                    and eg
+                    .slot_maps_eq(
+                        row.lhs_slots,
+                        row.rhs_slots,
+                    ) => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                hit_all_ones => {
+                    let ao_app = eg.try_add_const(row.ty, all_ones.unwrap())!;
+                    rewrites += try_union_if_distinct(eg, pc, p_app, ao_app)!;
+                },
+                else => {
+                    if eff_r is rv? do {
+                        rewrites += try_saturate_bit_or_xor_reassoc(
+                            eg,
+                            pc,
+                            p_app,
+                            .bit_or,
+                            row.ty,
+                            l_app,
+                            rv,
+                        )!;
+                    } else if eff_l is lv? do {
+                        rewrites += try_saturate_bit_or_xor_reassoc(
+                            eg,
+                            pc,
+                            p_app,
+                            .bit_or,
+                            row.ty,
+                            r_app,
+                            lv,
+                        )!;
+                    }
+                    rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_app, r_app)!;
+                    if active_rules.allows(.extr, eg.integers.*.width(row.ty)) {
+                        let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_app, r_app)!;
+                        rewrites += u;
+                        pool_fired += u;
+                    }
+                },
+            }
+        },
+        .int_add => {
+            rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!;
+            if active_rules.allows(.madd, eg.integers.*.width(row.ty)) {
+                let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+                let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_app, r_app)!;
+                let u2 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, r_app, l_app)!;
+                rewrites += u1 + u2;
+                pool_fired += u1 + u2;
+            }
+        },
+        .int_sub =>
+            rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
+        .bit_xor => {
+            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+            let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+            when {
+                l_root.raw_u32() == r_root.raw_u32()
+                    and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) => {
+                    let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                    rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
+                },
+                eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
+                else => {
+                    if eff_r is rv? do {
+                        rewrites += try_saturate_bit_or_xor_reassoc(
+                            eg,
+                            pc,
+                            p_app,
+                            .bit_xor,
+                            row.ty,
+                            l_app,
+                            rv,
+                        )!;
+                    } else if eff_l is lv? do {
+                        rewrites += try_saturate_bit_or_xor_reassoc(
+                            eg,
+                            pc,
+                            p_app,
+                            .bit_xor,
+                            row.ty,
+                            r_app,
+                            lv,
+                        )!;
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+    return (rewrites, pool_fired);
+}
+
 -- 有界半朴素等式饱和：同步推进格关系事实 + 代数/位向量重写 + Slotted rebuild()
 -- 超预算或燃料耗尽时立即冻结返回，100% 保持等价性与基准降码（Reference Lowering）兜底！
 pub fn try_run_bounded_saturation(
@@ -2030,306 +2433,57 @@ where
     var saturated = false;
     let active_rules = budget.rule_mask.unwrap_or(CertifiedRuleMask.EMPTY).for_target(budget.active_features);
 
+    var agenda = MatchAgenda<.A = A, .allocator = alloc>.new();
+    var rebuilt = eg.pending.*;
     while iters < budget.max_iters {
-        if
-            eg.node_count() >= budget.max_nodes.as(usize)
-                or eg.class_count() >= budget.max_classes.as(usize)
-                or fuel >= budget.fuel_limit
-        {
+        if eg.node_count() >= budget.max_nodes.as(usize) or eg.class_count() >= budget.max_classes.as(usize) {
             hit_budget = true;
             break;
         }
-
-        let iter_start_rewrites = rewrites;
+        if iters == 0u16 {
+            rewrites += eg.try_rebuild()!;
+            db.try_canonicalize_and_merge(eg)!;
+        }
+        agenda.try_prepare(eg, iters, rebuilt)!;
+        if agenda.rows.len() == 0usize {
+            saturated = true;
+            break;
+        }
         let snapshot_nodes = eg.node_count();
-
-        -- 半朴素增量扫描（仅对本轮及上一轮活跃节点发火）
-        for i in 0usize..snapshot_nodes {
-            if fuel >= budget.fuel_limit or eg.node_count() >= budget.max_nodes.as(usize) {
+        eg.completed_iters.* = iters + 1u16;
+        for i in 0usize..agenda.rows.len() {
+            if fuel >= budget.fuel_limit or eg.node_count() >= budget.max_nodes.as(usize)
+                or eg.class_count() >= budget.max_classes.as(usize)
+            {
                 hit_budget = true;
                 break;
             }
             fuel += 1u32;
-
-            let nid = ENodeId.from_index(i).unwrap();
+            let nid = agenda.rows.get(i).unwrap();
             let raw = eg.node_row(nid).unwrap();
             let pc = eg.find(raw.parent_class);
-            let p_app = AppliedId { class_id: pc, slots: eg.class_row(pc).unwrap().canonical_slots }
-            let row? = eg.try_instantiate_row(raw, p_app)! else { continue; }
-
-            if row.op.code() == FlowOpKind.const_int.code() {
-                continue while eg.integers.*.mask(row.ty).is_none();
-                let constant = eg.integers.*.canonical(row.ty, row.imm);
-                db.try_assert_bit_range(BitRangeFact.exact_const(pc, constant))!;
-                continue;
-            }
-            continue while row.is_effectful or row.is_barrier or row.bound_slot.is_some();
-            let lc? = row.lhs_class else { continue; }
-            let l_root = eg.find(lc);
-            if row.rhs_class.is_none() and row.extra_class.is_none() {
-                if row.sub_op.code() == AeSubOp.bit_not.code() {
-                    rewrites += try_saturate_unary_not(eg, db, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots })!;
-                } else if
-                    row.sub_op.code() == AeSubOp.int_neg.code()
-                        or row.sub_op.code() == AeSubOp.scalar_conv.code()
-                        or row.sub_op.code() == AeSubOp.ptr_field.code()
-                {
-                    rewrites += try_saturate_unary_ext(eg, db, pc, p_app, row, l_root)!;
-                }
-                continue;
-            }
-
-            let rc? = row.rhs_class else { continue; }
-            let r_root = eg.find(rc);
-
-            -- 3 输入 cmov_select (`lhs = then, rhs = else, extra = cond`): 折叠同值与常量条件
-            if row.sub_op.code() == AeSubOp.cmov_select.code() {
-                if row.extra_class is xc? do {
-                    let x_root = eg.find(xc);
-                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                    if
-                        l_root.raw_u32() == r_root.raw_u32()
-                            and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots)
-                    {
-                        rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
-                    } else if resolve_effective_const(eg, db, x_root) is cv? do {
-                        let target = if cv == 0u64 { r_app } else { l_app }
-                        rewrites += try_union_if_distinct(eg, pc, p_app, target)!;
-                    }
-                }
-                continue;
-            }
-
-            if row.sub_op.code() == AeSubOp.scalar_cmp.code() {
-                rewrites += try_saturate_scalar_cmp(eg, db, pc, p_app, row, l_root, r_root)!;
-                continue;
-            }
-
-            if row.sub_op.code() == AeSubOp.ptr_elem.code() {
-                -- 必须确认高 32 位 disp == 0，严禁吞掉非零位移 `ptr_elem(p, 0, elem_sz, disp != 0)`！
-                if row.imm.wrapping_shr(32u32) == 0u64 and resolve_effective_const(eg, db, r_root) == 0u64 {
-                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                    rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
-                }
-                continue;
-            }
-
-            -- float_binary / simd_op：仅精确恒等 hashcons CSE，绝不触发不安全浮点重写！
-            if
-                row.sub_op.code() == AeSubOp.float_binary.code()
-                    or row.sub_op.code() == AeSubOp.simd_op.code()
-            {
-                continue;
-            }
-
-            let eff_l = resolve_effective_const(eg, db, l_root);
-            let eff_r = resolve_effective_const(eg, db, r_root);
-            let (folded, fold_rw) =
-                try_saturate_const_fold(eg, db, pc, p_app, row.sub_op, row.ty, eff_l, eff_r)!;
-            rewrites += fold_rw;
-            continue while folded;
-
-            row.sub_op match {
-                .int_mul => rewrites += try_saturate_mul(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
-                .int_udiv or .int_urem => {
-                    if row.sub_op.code() == AeSubOp.int_urem.code() {
-                        if eff_r is rv? do {
-                            if eg.integers.*.mask(row.ty) is ty_mask? do {
-                                let d = bit_and(rv, ty_mask);
-                                if d > 0u64 {
-                                    let max_v = d - 1u64;
-                                    let lz = max_v.leading_zeros();
-                                    let upper_zero = when {
-                                        lz == 64u32 => u64.MAX,
-                                        lz == 0u32 => 0u64,
-                                        else => bit_xor(u64.MAX, u64.MAX.wrapping_shr(lz)),
-                                    }
-                                    db
-                                        .try_assert_bit_range(
-                                            BitRangeFact {
-                                                class_id: pc,
-                                                known_zero: upper_zero,
-                                                known_one: 0u64,
-                                                umin: 0u64,
-                                                umax: max_v,
-                                            },
-                                        )!;
-                                }
-                            }
-                        }
-                    }
-                    let (rw, pf) =
-                        try_saturate_udiv_urem(
-                            eg,
-                            pc,
-                            p_app,
-                            row,
-                            l_root,
-                            eff_r,
-                            active_rules,
-                        )!;
-                    rewrites += rw;
-                    pool_fired += pf;
-                },
-                .int_sdiv
-                or .int_srem => rewrites += try_saturate_sdiv_srem(eg, pc, p_app, row, l_root, eff_r)!,
-                .bit_and => {
-                    let (rw, pf) =
-                        try_saturate_bit_and(
-                            eg,
-                            db,
-                            active_rules,
-                            pc,
-                            p_app,
-                            row,
-                            l_root,
-                            r_root,
-                            eff_l,
-                            eff_r,
-                        )!;
-                    rewrites += rw;
-                    pool_fired += pf;
-                },
-                .bit_sar => {
-                    if active_rules.allows(.sbfx, eg.integers.*.width(row.ty)) {
-                        let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots }, eff_r)!;
-                        rewrites += u;
-                        pool_fired += u;
-                    }
-                },
-                .bit_shr => {
-                    if eff_r is sh_k? do {
-                        let width? = eg.integers.*.width(row.ty) else { continue; }
-                        if sh_k > 0u64 and sh_k < width.as(u64) and not eg.integers.*.signed(row.ty) {
-                            let ty_mask? = eg.integers.*.mask(row.ty) else { continue; }
-                            let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
-                            db
-                                .try_assert_bit_range(
-                                    BitRangeFact {
-                                        class_id: pc,
-                                        known_zero: bit_xor(u64.MAX, max_v),
-                                        known_one: 0u64,
-                                        umin: 0u64,
-                                        umax: max_v,
-                                    },
-                                )!;
-                        }
-                    }
-                },
-                .bit_or => {
-                    let all_ones = eg.integers.*.mask(row.ty);
-                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                    let hit_all_ones = if all_ones is ao? do { eff_r == ao or eff_l == ao } else { false }
-                    when {
-                        eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
-                        eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
-                        l_root.raw_u32() == r_root.raw_u32()
-                            and eg
-                            .slot_maps_eq(
-                                row.lhs_slots,
-                                row.rhs_slots,
-                            ) => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
-                        hit_all_ones => {
-                            let ao_app = eg.try_add_const(row.ty, all_ones.unwrap())!;
-                            rewrites += try_union_if_distinct(eg, pc, p_app, ao_app)!;
-                        },
-                        else => {
-                            if eff_r is rv? do {
-                                rewrites += try_saturate_bit_or_xor_reassoc(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    .bit_or,
-                                    row.ty,
-                                    l_app,
-                                    rv,
-                                )!;
-                            } else if eff_l is lv? do {
-                                rewrites += try_saturate_bit_or_xor_reassoc(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    .bit_or,
-                                    row.ty,
-                                    r_app,
-                                    lv,
-                                )!;
-                            }
-                            rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_app, r_app)!;
-                            if active_rules.allows(.extr, eg.integers.*.width(row.ty)) {
-                                let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_app, r_app)!;
-                                rewrites += u;
-                                pool_fired += u;
-                            }
-                        },
-                    }
-                },
-                .int_add => {
-                    rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!;
-                    if active_rules.allows(.madd, eg.integers.*.width(row.ty)) {
-                        let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                        let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                        let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_app, r_app)!;
-                        let u2 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, r_app, l_app)!;
-                        rewrites += u1 + u2;
-                        pool_fired += u1 + u2;
-                    }
-                },
-                .int_sub =>
-                    rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
-                .bit_xor => {
-                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                    when {
-                        l_root.raw_u32() == r_root.raw_u32()
-                            and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) => {
-                            let zero_app = eg.try_add_const(row.ty, 0u64)!;
-                            rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
-                        },
-                        eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
-                        eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
-                        else => {
-                            if eff_r is rv? do {
-                                rewrites += try_saturate_bit_or_xor_reassoc(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    .bit_xor,
-                                    row.ty,
-                                    l_app,
-                                    rv,
-                                )!;
-                            } else if eff_l is lv? do {
-                                rewrites += try_saturate_bit_or_xor_reassoc(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    .bit_xor,
-                                    row.ty,
-                                    r_app,
-                                    lv,
-                                )!;
-                            }
-                        },
-                    }
-                },
-                _ => {},
+            let cls = eg.class_row(pc).unwrap();
+            let p_app = AppliedId { class_id: pc, slots: cls.canonical_slots }
+            db.try_assert_purity(pc, cls.min_purity)!;
+            let before = db.lookup_bit_range(pc);
+            let (fires, rules) = try_fire_row(eg, db, active_rules, raw, p_app)!;
+            rewrites += fires;
+            pool_fired += rules;
+            if before != db.lookup_bit_range(pc) {
+                agenda.changed.try_push(pc)!;
             }
         }
-
-        let rebuilt = eg.try_rebuild()!;
-        db.try_canonicalize_and_merge(eg)!;
-        rewrites += rebuilt;
+        rebuilt = eg.pending.*;
+        rewrites += eg.try_rebuild()!;
+        if rebuilt { db.try_canonicalize_and_merge(eg)!; }
         iters += 1u16;
-        eg.completed_iters.* = iters;
-
-        if rewrites == iter_start_rewrites {
+        break while hit_budget;
+        if not rebuilt and eg.node_count() == snapshot_nodes and agenda.changed.len() == 0usize {
             saturated = true;
             break;
         }
     }
+    if not saturated { hit_budget = true; }
 
     SaturationReport {
         completed_iters: iters,

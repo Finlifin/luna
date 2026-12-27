@@ -6943,3 +6943,75 @@ test identifying_instances_projects_the_entire_noncyclic_orbit {
     std.panic.assert(ok_eg(eg.try_resolve(a)).slots.is_empty());
     std.panic.assert(ok_eg(eg.try_resolve(b)).slots.is_empty());
 }
+
+test saturation_revisits_a_late_range_user_without_rescanning_unrelated_rows {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let z = Digest128.ZERO;
+    for i in 100usize..260usize {
+        let _ = ok_eg(eg.try_add_const(ty, i.as(u64)));
+    }
+    let x = ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 1u64, 0u32, .p5, false, false, z));
+    let y = ok_eg(eg.try_add_node(.stack_slot, .none, ty, null, null, null, 2u64, 0u32, .p5, false, false, z));
+    let bound = ok_eg(eg.try_add_const(ty, 16u64));
+    let yes = ok_eg(eg.try_add_const(flag, 1u64));
+    -- The comparison precedes the only producer of the range fact.
+    let test_lt = ok_eg(eg.try_add_node(
+        .scalar_cmp, .scalar_cmp, flag, y, bound, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, z,
+    ));
+    let mask = ok_eg(eg.try_add_const(ty, 15u64));
+    let masked = slot_binary(eg.ref, ty, .bit_and, x, mask);
+    let _ = ok_eg(eg.try_union_applied(y, masked));
+    -- Supply the other facts up front so that the range change alone
+    -- has to wake the earlier comparison.
+    ok_eg(db.try_assert_bit_range(BitRangeFact.exact_const(bound.class_id, 16u64)));
+    ok_eg(db.try_assert_bit_range(BitRangeFact.exact_const(mask.class_id, 15u64)));
+    var budget = SaturationBudget.DEFAULT;
+    budget.fuel_limit = eg.node_count().as(u32) + 12u32;
+    let rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(rep.saturated and not rep.hit_budget);
+    std.panic.assert(rep.fuel_spent < budget.fuel_limit and rep.completed_iters >= 2u16);
+    std.panic.assert_eq(eg.find(test_lt.class_id), eg.find(yes.class_id));
+    std.panic.assert_eq(db.lookup_purity(eg.find(test_lt.class_id)).unwrap(), PurityTier.p5);
+    budget.fuel_limit = 0u32;
+    let interrupted = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(interrupted.hit_budget and not interrupted.saturated);
+    std.panic.assert_eq(interrupted.fuel_spent, 0u32);
+}
+
+test pattern_domains_have_consistent_enum_identities_across_a_union {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_const(ty, 1u64));
+    let y = ok_eg(eg.try_add_const(ty, 2u64));
+    let sum = slot_binary(eg.ref, ty, .int_add, x, x);
+    let empty = db.try_assert_pattern_domain(PatternDomainFact {
+        class_id: x.class_id, enum_decl_raw: 3u32, active_variant_mask: 0u64,
+    }) match {
+        error EGraphErr.LatticeContradiction => true,
+        _ => false,
+    }
+    std.panic.assert(empty);
+    ok_eg(db.try_assert_pattern_domain(PatternDomainFact {
+        class_id: sum.class_id, enum_decl_raw: 3u32, active_variant_mask: 0b110u64,
+    }));
+    ok_eg(db.try_assert_pattern_domain(PatternDomainFact {
+        class_id: y.class_id, enum_decl_raw: 3u32, active_variant_mask: 0b011u64,
+    }));
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    let root = eg.find(sum.class_id);
+    std.panic.assert_eq(eg.find(y.class_id), root);
+    std.panic.assert_eq(db.lookup_pattern_domain(root).unwrap().active_variant_mask, 0b010u64);
+    let refused = db.try_assert_pattern_domain(PatternDomainFact {
+        class_id: root, enum_decl_raw: 4u32, active_variant_mask: 0b010u64,
+    }) match {
+        error EGraphErr.LatticeContradiction => true,
+        _ => false,
+    }
+    std.panic.assert(refused);
+}
