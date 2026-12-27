@@ -303,6 +303,8 @@ examples=compiler-neo/driver/fixtures/wave5
 
 ### 诊断回归
 
+[Stage 1 诊断体验改进计划](docs/design/09-diagnostic-ux-plan.md)列出首条报错、修复建议和依赖阻塞的目标示例及验收方法。
+
 在仓库根目录用上一步构建的 Stage-1 执行。目录检查会逐项比较两端的
 `explain`，并扫描生产代码的码表引用。端到端检查会实际运行负例，
 单独列出还缺少 CLI 断言的诊断码。损坏的 IIR 等内部输入另由各包测试构造。
