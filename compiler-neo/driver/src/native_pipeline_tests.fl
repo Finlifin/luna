@@ -4338,6 +4338,44 @@ test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
     assert_native_tpde_and_max_opt_exit("mono-sret", source, 42i32);
 }
 
+test unmatched_error_exits_the_lexical_owner_of_a_direct_void_handler {
+    let source =
+        "enum IoErr { Eof, }\n"
+        "enum ParseErr { Bad(u32), }\n"
+        "effect ping(mode: u32);\n"
+        "\n"
+        "fn trigger(mode: u32) -> #ping void {\n"
+        "    ping(mode)#;\n"
+        "}\n"
+        "\n"
+        "fn check(mode: u32) -> ![IoErr, ParseErr] void {\n"
+        "    if mode == 1u32 { return error IoErr.Eof; }\n"
+        "    if mode == 2u32 { return error ParseErr.Bad(30u32); }\n"
+        "}\n"
+        "\n"
+        "fn run(mode: u32) -> !ParseErr u32 {\n"
+        "    trigger(mode)# {\n"
+        "        ping(x) => {\n"
+        "            check(x)! {\n"
+        "                IoErr.Eof => {},\n"
+        "            };\n"
+        "        },\n"
+        "    }\n"
+        "    6u32\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = run(0u32)! { _ => 99u32, };\n"
+        "    let b = run(1u32)! { _ => 99u32, };\n"
+        "    let c = run(2u32)! { ParseErr.Bad(v) => v, };\n"
+        "    (a + b + c).as(i32)\n"
+        "}\n";
+
+    -- The success and caught cases resume at 6. Only the unmatched
+    -- label with its payload escapes the handler's void ABI.
+    assert_native_tpde_and_max_opt_exit("err-direct-exit", source, 42i32, .sysroot = "library");
+}
+
 test wave8_error_rows_catch_and_retag_propagation {
     let source =
         "enum IoErr { Eof, Broken }\n"

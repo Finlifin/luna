@@ -208,10 +208,12 @@ impl:errors Writer {
                             next,
                         );
                     self.mark(send);
-                    self
-                        .finish(
-                            self.pack_error(target, tag_index, self.unpack_error(source, row, payload)!)!,
-                        );
+                    -- A direct handler owns a different physical return
+                    -- ABI. Forward unmatched labels to the enclosing
+                    -- function just like an unmatched named arm.
+                    let inner = self.unpack_error(source, row, payload)!;
+                    let out = self.pack_error(target, tag_index, inner)!;
+                    self.lexical_exit(null, false, out)!;
                     self.mark(next);
                 }
             }
