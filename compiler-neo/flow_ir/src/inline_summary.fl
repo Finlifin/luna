@@ -317,8 +317,13 @@ where
     var call_count: u32 = 0u32;
     var min_p = PurityTier.p5;
     var h = Blake3Hasher.new();
-    h.write_str("FLIR1.inline-summary");
-    h.write_u32(graph.physical_key.decl.*.raw_u32());
+    h.write_str("FLIR2.inline-summary");
+    let graph_digest = graph.structural_digest();
+    let content_bytes = graph_digest.bytes;
+    h.write_bytes(content_bytes.as_slice());
+    h.write_str(hint'tag_name);
+    h.write_u32(if is_recursive { 1u32 } else { 0u32 });
+    h.write_u32(max_slice_nodes);
     h.write_u64(required_features.bits);
     h.write_u32(est_frame_delta_bytes);
 
@@ -381,9 +386,6 @@ where
                 }
             }
         }
-        h.write_u32(hot.op.code().as(u32));
-        h.write_u32(hot.flags.to_u16().as(u32));
-        h.write_u64(hot.data);
     }
 
     let inst_cost = if live_count == 0u32 {
@@ -869,54 +871,10 @@ test tiny_hot_accessor_classification_and_gates {
         dispatch_hash: Digest128.ZERO,
     }
 
-    -- 1. Pure readonly tiny leaf
-    var leaf = FlowGraph.new(key, luna_base.SymId.empty);
-    let a0 = leaf.alloc_region_arg_val().unwrap();
-    let lr =
-        leaf
-            .append_region(
-                graph.FlowRegionRow {
-                    kind: .fn_region,
-                    purity_bound: .p5,
-                    owner_node: null,
-                    parent: null,
-                    args: leaf.push_extra_words([a0.raw_u32()].as_slice()),
-                    results: ExtraSlice.EMPTY,
-                    state_in: ExtraSlice.EMPTY,
-                    state_out: ExtraSlice.EMPTY,
-                    nodes: ExtraSlice.EMPTY,
-                },
-            );
-    leaf.root_region = lr;
-    let add_nid =
-        leaf
-            .append_node(
-                FlowNodeHotRow {
-                    op: .int_binary,
-                    flags: FlowNodeFlags.PURE_PACKET,
-                    region: lr,
-                    result_ty: ty_u64,
-                    data: leaf
-                        .encode_packet(
-                            [a0, a0].as_slice(),
-                            Slice<StateChainId>.empty(),
-                            [ty_u64].as_slice(),
-                            Slice<StateChainId>.empty(),
-                            [0u32].as_slice(),
-                        ),
-                },
-                FlowNodeColdRow {
-                    span: ItemRelSpan.SYNTHETIC,
-                    origin_inst: null,
-                    dialect_op: null,
-                    proof_tag: 0u32,
-                },
-                luna_pool.RuntimeEnvId.empty,
-            );
-    var lrow = leaf.region_row(lr).unwrap();
-    lrow.nodes = leaf.push_extra_words([add_nid.raw_u32()].as_slice());
-    let _ = leaf.try_update_region_row(lr, lrow);
-
+    var leaf = binary_leaf(key, ty_u64, 0u32, luna_pool.RuntimeEnvId.empty);
+    let lr = leaf.root_region.unwrap();
+    let add_nid = FlowNodeId.from_index(0usize).unwrap();
+    let a0 = leaf.packet_val_in(leaf.decode_packet(add_nid).unwrap(), 0usize).unwrap();
     var leaf_sum = build_inline_summary(leaf.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
     std.panic.assert(not leaf_sum.has_loop);
     std.panic.assert(not leaf_sum.has_mem_write);
@@ -1110,4 +1068,82 @@ test tiny_hot_accessor_classification_and_gates {
     -- Loop-bearing callee: 40 * 1 = 40 < 70 -> rejected (prevents L1i loop bloat).
     tiered.has_loop = true;
     std.panic.assert(not is_hot_inline_profitable(tiered.ref, mid_cfg, true));
+}
+
+fn binary_leaf(key: PhysicalCodegenKey, ty_u64: TypeId, opcode: u32, env: luna_pool.RuntimeEnvId) -> FlowGraph {
+    var leaf = FlowGraph.new(key, luna_base.SymId.empty);
+    let a0 = leaf.alloc_region_arg_val().unwrap();
+    let lr =
+        leaf
+            .append_region(
+                graph.FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: leaf.push_extra_words([a0.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    leaf.root_region = lr;
+    let add_nid =
+        leaf
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: lr,
+                    result_ty: ty_u64,
+                    data: leaf
+                        .encode_packet(
+                            [a0, a0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [opcode].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                env,
+            );
+    var lrow = leaf.region_row(lr).unwrap();
+    lrow.nodes = leaf.push_extra_words([add_nid.raw_u32()].as_slice());
+    let _ = leaf.try_update_region_row(lr, lrow);
+
+    leaf
+}
+
+test packet_payloads_and_runtime_environments_distinguish_inline_dependencies {
+    var pool = luna_pool.SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, luna_pool.TermId.ty_u64).unwrap();
+    let key = PhysicalCodegenKey {
+        decl: luna_base.DeclId.new(401u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
+        dispatch_hash: Digest128.ZERO,
+    }
+
+    let empty = luna_pool.RuntimeEnvId.empty;
+    var add = binary_leaf(key, ty_u64, 0u32, empty);
+    var sub = binary_leaf(key, ty_u64, 1u32, empty);
+    var copy = binary_leaf(key, ty_u64, 0u32, empty);
+    var captured = binary_leaf(key, ty_u64, 0u32, luna_pool.RuntimeEnvId.new(1u32).unwrap());
+    let id = FlowNodeId.from_index(0usize).unwrap();
+    std.panic.assert_eq(add.hot_row(id), sub.hot_row(id));
+    std.panic.assert_eq(add.structural_digest(), copy.structural_digest());
+    std.panic.assert(add.structural_digest() != sub.structural_digest());
+    std.panic.assert(add.structural_digest() != captured.structural_digest());
+    let a = build_inline_summary(add.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    let b = build_inline_summary(sub.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    let c = build_inline_summary(copy.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    std.panic.assert_eq(a.summary_hash, c.summary_hash);
+    std.panic.assert(a.summary_hash != b.summary_hash);
 }

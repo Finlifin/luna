@@ -738,26 +738,62 @@ where
         std.panic.assert(self.regions.col_set(.nodes, idx, row.nodes));
     }
 
-    -- 按内容指纹计算结构哈希（不混入 span、进程局部 lane 或指针地址）
+    -- Packet data stores a range into extra. The indexed storage also
+    -- contains region lists and secondary tables. Include its contents
+    -- without using allocation addresses or source spans.
     pub fn structural_digest(*self) -> Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("FLIR1.flow-graph");
-        h.write_u32(self.physical_key.decl.*.raw_u32());
-        h.write_u64(self.hot.len().as(u64));
-        h.write_u64(self.regions.len().as(u64));
-        h.write_u64(self.state_chains.len().as(u64));
+        h.write_str("FLIR2.flow-graph");
+        let key = self.physical_key.*;
+        h.write_u32(key.decl.raw_u32());
+        let abi_bytes = key.erased_abi_args.bytes;
+        h.write_bytes(abi_bytes.as_slice());
+        let dispatch_bytes = key.dispatch_hash.bytes;
+        h.write_bytes(dispatch_bytes.as_slice());
+        h.write_str(key.env_abi_kind'tag_name);
+        h.write_u32(if self.root_region.* is r? do { r.raw_u32() } else { u32.MAX });
+        h.write_u32(if self.sret_param.*.is_some() { 1u32 } else { 0u32 });
         if self.sret_param.* is sp? do {
             h.write_u32(sp.raw_u32());
             h.write_u32(self.sret_bytes.*);
         }
+        h.write_u64(self.state_chains.len().as(u64));
+        for i in 0usize..self.state_chains.len() {
+            let chain = self.state_chains.get(i).unwrap();
+            h.write_str(chain'tag_name);
+            chain match {
+                .mem_disjoint(n) => h.write_u32(n),
+                .effect_token(n) => h.write_u32(n),
+                _ => {},
+            }
+        }
+        h.write_u64(self.regions.len().as(u64));
+        for i in 0usize..self.regions.len() {
+            let r = self.region_row(FlowRegionId.from_index(i).unwrap()).unwrap();
+            h.write_str(r.kind.name());
+            h.write_u32(ops.purity_rank(r.purity_bound).as(u32));
+            h.write_u32(if r.owner_node is owner? do { owner.raw_u32() } else { u32.MAX });
+            h.write_u32(if r.parent is parent? do { parent.raw_u32() } else { u32.MAX });
+            for slice in [r.args, r.results, r.state_in, r.state_out, r.nodes] {
+                h.write_u32(slice.start());
+                h.write_u32(slice.len());
+            }
+        }
+        h.write_u64(self.hot.len().as(u64));
         for i in 0usize..self.hot.len() {
-            let op = self.hot.col_get(.op, i).unwrap();
-            let flags = self.hot.col_get(.flags, i).unwrap();
-            continue while flags.is_dead;
-            h.write_u32(op.code().as(u32));
-            h.write_u32(flags.to_u16().as(u32));
-            h.write_u32(self.hot.col_get(.region, i).unwrap().raw_u32());
-            h.write_u64(self.hot.col_get(.data, i).unwrap());
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = self.hot_row(nid).unwrap();
+            h.write_u32(hot.flags.to_u16().as(u32));
+            continue while hot.flags.is_dead;
+            h.write_u32(hot.op.code().as(u32));
+            h.write_u32(hot.region.raw_u32());
+            h.write_u32(hot.result_ty.term().raw_u32());
+            h.write_u32(self.env_of(nid).unwrap().raw_u32());
+            h.write_u64(hot.data);
+        }
+        h.write_u64(self.extra.len().as(u64));
+        for i in 0usize..self.extra.len() {
+            h.write_u32(self.extra.get(i).unwrap());
         }
         h.finish_128()
     }
