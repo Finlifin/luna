@@ -1196,3 +1196,80 @@ test only_inferred_function_inputs_make_ordinary_void_bodies_transparent {
     std.panic.assert(owner_for("private fn f(^tag x) -> u32 { x }", "f").is_transparent_body);
     std.panic.assert(not owner_for("private fn f(^tag x: u32) -> u32 { x }", "f").is_transparent_body);
 }
+
+fn reject_snapshot_word(
+    hir: *FileHir,
+    words: *Vec<u32>,
+    symbols: Slice<SymId>,
+    index: usize,
+    .bad: u32 = u32.MAX - 1u32,
+) {
+    let old = words.get(index).unwrap();
+    std.panic.assert(old != bad);
+    words.set(index, bad);
+    let decoded = snapshot.read_hir_words(hir.pkg.*, hir.file.*, hir.module.*, words.as_slice(), symbols);
+    std.panic.assert(decoded.is_none());
+    words.set(index, old);
+}
+
+test snapshots_reject_dangling_links_overflows_and_missing_owners {
+    var pool = StringPool.new();
+    let source =
+        "struct R { ^flag x: u32, ^flag y: u32, } "
+        "fn read(v: u32) -> u32 { let k = v'old; k }";
+    var hir = build(source, pool.ref);
+    var symbols = Vec<SymId>.new();
+    for i in 0usize..pool.len() {
+        symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    let remap = symbols.as_slice();
+    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), remap).unwrap();
+    std.panic.assert_eq(copy.member_attrs.len(), 2usize);
+    std.panic.assert_eq(copy.views.len(), 1usize);
+    std.panic.assert(copy.pat_count() > 0usize);
+
+    -- Each variable-length section starts with a one-word count.
+    let extra = 6usize + hir.line_starts.len();
+    let attrs = extra + hir.extra.len() + 3usize + 2usize * (hir.spellings.len() + hir.unresolved.len());
+    let nodes = attrs + 3usize * hir.member_attrs.len() + 2usize + 2usize * hir.origins.len();
+    let views = nodes + 7usize * hir.nodes.len() + 1usize;
+    let owners = views + 4usize * hir.views.len() + 2usize + 2usize * hir.other_spans.len();
+    let exprs = owners + 28usize * hir.owners.len() + 1usize;
+    let pats = exprs + 3usize * hir.exprs.len() + 1usize;
+
+    reject_snapshot_word(hir.ref, words.ref, remap, 0usize);
+    reject_snapshot_word(hir.ref, words.ref, remap, attrs);
+    reject_snapshot_word(hir.ref, words.ref, remap, attrs + 2usize);
+    reject_snapshot_word(hir.ref, words.ref, remap, attrs + 3usize, .bad = words.get(attrs).unwrap());
+    let root = hir.root_id().unwrap();
+    let child_at = hir.child_range(root).unwrap().start_usize();
+    reject_snapshot_word(hir.ref, words.ref, remap, extra + child_at, .bad = root.raw_u32());
+    reject_snapshot_word(hir.ref, words.ref, remap, nodes + 7usize * root.index() + 6usize);
+    for i in 0usize..hir.nodes.len() {
+        let node = hir.nodes.get(i).unwrap();
+        let .expr(e) = node.element else { continue; }
+        if hir.expr_tag(e) == HirExprTag.take_view {
+            reject_snapshot_word(hir.ref, words.ref, remap, nodes + i * 7usize + 6usize);
+        }
+        if hir.expr_tag(e) == HirExprTag.block_expr {
+            reject_snapshot_word(hir.ref, words.ref, remap, exprs + 3usize * e.index() + 2usize);
+        }
+    }
+    reject_snapshot_word(hir.ref, words.ref, remap, views + 1usize);
+    reject_snapshot_word(hir.ref, words.ref, remap, views + 3usize);
+    reject_snapshot_word(hir.ref, words.ref, remap, pats + 2usize);
+    for offset in [1usize, 2usize, 3usize, 14usize, 25usize, 27usize] {
+        reject_snapshot_word(hir.ref, words.ref, remap, owners + offset);
+    }
+
+    -- Keep all sections well-framed while deleting the entire owner
+    -- table. Item links must still be rejected before first traversal.
+    words.clear();
+    hir.owners.clear();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    std
+        .panic
+        .assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), remap).is_none());
+}

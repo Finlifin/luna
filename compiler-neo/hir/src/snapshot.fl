@@ -341,6 +341,123 @@ fn decode_modifiers(word: u32) -> FnModifiers {
     }
 }
 
+fn packed_range(data: u64) -> ?ExtraSlice {
+    ExtraSlice.new(data'bitvec[0..32].as(u32), data'bitvec[32..64].as(u32))
+}
+
+fn carries_range(tag: HirExprTag) -> bool {
+    not (tag
+        matches .path
+        or .resolved_def
+        or .resolved_module
+        or .resolved_param
+        or .resolved_clause_param
+        or .resolved_local
+        or .take_view)
+}
+
+-- Edges in a lowered file are postorder. A valid offset alone is not
+-- enough: a forward or self-edge would make traversal non-terminating.
+fn valid_edges(f: *FileHir, range: ExtraSlice, limit: usize, .kind: ?HirClauseTag = null) -> bool {
+    return false while range.end_usize() > f.extra.len();
+    for i in range.start_usize()..range.end_usize() {
+        let index = f.extra[i].*.as(usize);
+        return false while index >= limit;
+        if kind is tag? do {
+            return false while f.nodes.col_get(.element, index) != HirElement.clause(tag);
+        }
+    }
+    true
+}
+
+fn valid_snapshot(f: *FileHir) -> bool {
+    let nodes = f.nodes.len();
+    if f.root.* is root? do {
+        return false while root.index() >= nodes;
+    }
+    for i in 0usize..f.unresolved.len() {
+        let (id, _) = f.unresolved.get(i).unwrap();
+        return false while id.index() >= nodes;
+    }
+    var next = 0usize;
+    for i in 0usize..f.origins.len() {
+        let (index, _) = f.origins.get(i).unwrap();
+        return false while index < next or index >= nodes;
+        next = index + 1usize;
+    }
+    next = 0usize;
+    var available = f.extra.len();
+    for i in 0usize..f.member_attrs.len() {
+        let (id, range) = f.member_attrs.get(i).unwrap();
+        return false while id.index() < next or id.index() >= nodes;
+        next = id.index() + 1usize;
+        return false while range.len_usize() > available;
+        available -= range.len_usize();
+        return false while not valid_edges(f, range, id.index(), .kind = .attribute);
+    }
+    for i in 0usize..f.views.len() {
+        let v = f.views.get(i).unwrap();
+        return false while v.operand.index() >= f.exprs.len();
+        if v.output is output? do {
+            return false while output.index() >= f.exprs.len();
+        }
+    }
+
+    -- Each table owns at most one extra word per edge. Bound the work
+    -- even if a malformed input repeats a long slice across many rows.
+    available = f.extra.len();
+    for i in 0usize..f.owners.len() {
+        let o = f.owners.get(i).unwrap();
+        return false while o.item_id.index() != i or f.element(o.node) != HirElement.item(o.item_id);
+        if o.body is body? do {
+            return false while body.index() >= o.node.index();
+        }
+        return false while o.mount_scopes.end_usize() > f.extra.len();
+        return false while o.attrs.len_usize() > available;
+        available -= o.attrs.len_usize();
+        return false while o.configs.len_usize() > available;
+        available -= o.configs.len_usize();
+        return false while not valid_edges(f, o.attrs, o.node.index(), .kind = .attribute)
+            or not valid_edges(f, o.configs, o.node.index(), .kind = .configuration);
+    }
+    available = f.extra.len();
+    for i in 0usize..nodes {
+        let link = f.nodes.get(i).unwrap();
+        return false while link.children.len_usize() > available;
+        available -= link.children.len_usize();
+        return false while not valid_edges(f, link.children, i);
+        link.element match {
+            .expr(e) => {
+                let row? = f.exprs.get(e.index()) else { return false; }
+                if row.tag == .take_view {
+                    let slot? = link.cold else { return false; }
+                    let view? = f.views.get(slot.index()) else { return false; }
+                    return false while row.data'bitvec[0..32].as(u32) != view.kind.code().as(u32)
+                        or row.data'bitvec[32..64].as(u32) != view.operand.raw_u32();
+                } else {
+                    return false while link.cold.is_some();
+                    return false while carries_range(row.tag)
+                        and row.tag != .invalid
+                        and packed_range(row.data) != link.children;
+                }
+            },
+            .pattern(p) => {
+                let row? = f.pats.get(p.index()) else { return false; }
+                return false while link.cold.is_some() or packed_range(row.data) != link.children;
+            },
+            _ => {
+                let slot? = link.cold else { return false; }
+                return false while slot.index() >= f.other_spans.len();
+                if link.element is .item(item) do {
+                    let owner? = f.owner(item) else { return false; }
+                    return false while owner.node.index() != i;
+                }
+            },
+        }
+    }
+    true
+}
+
 pub fn read_hir_words(
     pkg: PackageId,
     file: FileId,
@@ -506,7 +623,15 @@ pub fn read_hir_words(
         let tag = HirExprTag.try_from(r.tag()?)?;
         var data = r.wide()?;
         if tag == .path {
+            return null while data >= symbols.len().as(u64);
             data = symbols.get(data.as(usize))?.raw_u32().as(u64);
+        } else if tag == .take_view {
+            let _ = take_kind(data'bitvec[0..32].as(u32))?;
+            return null while data'bitvec[32..64].as(u32).as(usize) >= exprs;
+        } else if carries_range(tag) {
+            return null while packed_range(data)?.end_usize() > f.extra.len();
+        } else {
+            return null while data >= u32.MAX.as(u64);
         }
         f.exprs.push(HirExprRow { tag: tag, data: data });
     }
@@ -515,10 +640,13 @@ pub fn read_hir_words(
     f.pats.reserve(pats);
     for _ in 0usize..pats {
         let tag = HirPatTag.try_from(r.tag()?)?;
-        f.pats.push(HirPatRow { tag: tag, data: r.wide()? });
+        let data = r.wide()?;
+        return null while packed_range(data)?.end_usize() > f.extra.len();
+        f.pats.push(HirPatRow { tag: tag, data: data });
     }
     let ne = r.spans(f.expr_spans.ref)?;
     let np = r.spans(f.pat_spans.ref)?;
     return null while ne != exprs or np != pats or r.pos != words.len() or r.bad_symbol;
+    return null while not valid_snapshot(f.ref);
     f
 }

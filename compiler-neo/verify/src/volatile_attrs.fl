@@ -653,17 +653,52 @@ fn build_snd01_test_hir(
     w.push(1u32); w.push(1u32); w.push(0u32); w.push(0u32); w.push(6u32); w.push(6u32); w.push(0u32);
     -- Node 8: item(2) MMIO_PORT, cold=other_spans[0]
     w.push(1u32); w.push(2u32); w.push(0u32); w.push(0u32); w.push(7u32); w.push(7u32); w.push(0u32);
-    -- views (0), other_spans (1 synthetic), owners (0)
+    -- views (0), other_spans (1 synthetic), owners (3)
     w.push(0u32);
     w.push(1u32);
     w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_start());
     w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_len());
-    w.push(0u32);
+    let decls = [reg_decl, mmio_decl, static_decl];
+    w.push(3u32);
+    for i in 0usize..decls.len() {
+        let ordinal = i.as(u32);
+        let kind = if i == 2usize { luna_hir.HirItemTag.static_def } else { luna_hir.HirItemTag.struct_def }
+        w.push(decls[i].raw_u32());
+        w.push(ordinal);
+        w.push(6u32 + ordinal);
+        w.push((i == 2usize).select(0u32, u32.MAX));
+        w.push(kind.as(u8).as(u32));
+        w.push(5u32 + ordinal);
+        w.push(0u32);
+        w.push(u32.MAX);
+        w.push(u32.MAX);
+        w.push(0u32);
+        w.push(0u32);
+        w.push(u32.MAX);
+        w.push(u32.MAX);
+
+        -- Empty mount scopes, transparency flag and both digests.
+        for _ in 0usize..11usize {
+            w.push(0u32);
+        }
+        w.push((i == 0usize).select(0u32, 3u32));
+        w.push((i == 0usize).select(0u32, 1u32));
+        w.push(0u32);
+        w.push(0u32);
+    }
+
     -- exprs (3): path(1) with sym 0, projection(24) x 2
     w.push(3u32);
-    w.push(1u32); w.push(0u32); w.push(0u32);
-    w.push(24u32); w.push(0u32); w.push(0u32);
-    w.push(24u32); w.push(0u32); w.push(0u32);
+    w.push(1u32);
+    w.push(0u32);
+    w.push(0u32);
+    w.push(24u32);
+    w.push(0u32);
+    w.push(1u32);
+    w.push(24u32);
+    w.push(1u32);
+    w.push(1u32);
+
     -- pats (0)
     w.push(0u32);
     -- expr_spans (3 synthetic spans = 6 words)
@@ -679,75 +714,11 @@ fn build_snd01_test_hir(
     let module = luna_base.ModuleId.new(0u32).unwrap();
     let hir = luna_hir.read_hir_words(pkg, file_id, module, w.as_slice(), syms.as_slice()).unwrap();
     let attr_range = ExtraSlice.new(3u32, 1u32).unwrap();
-    let empty_mods = luna_base.FnModifiers {
-        is_pure: false, is_comptime: false, is_inline: false, is_unsafe: false,
-        is_spec: false, is_verified: false, is_atomic: false, is_async: false,
-        is_quote: false, is_open: false, is_mutable: false, is_negative: false,
-        _reserved: 0u4,
+    for i in 0usize..decls.len() {
+        let owner = hir.owners_slice()[i].*;
+        let source = luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, file: file_id, owner: owner }
+        std.panic.assert(fc.decls.set_source(decls[i].*, source));
     }
-    let reg_owner = luna_hir.HirOwnerRecord {
-        decl_id: reg_decl,
-        item_id: luna_hir.HirItemId.new(0u32).unwrap(),
-        node: HirNodeId.new(6usize).unwrap(),
-        body: null,
-        item_tag: .struct_def,
-        name: s_reg,
-        module: module,
-        lexical_parent: null,
-        visibility: .public,
-        modifiers: empty_mods,
-        named_impl_or_derive: null,
-        mount_parent: null,
-        mount_scopes: ExtraSlice.EMPTY,
-        is_transparent_body: false,
-        header_hash: luna_base.Digest128.ZERO,
-        body_hash: luna_base.Digest128.ZERO,
-        attrs: ExtraSlice.EMPTY,
-        configs: ExtraSlice.EMPTY,
-    }
-    let mmio_owner = luna_hir.HirOwnerRecord {
-        decl_id: mmio_decl,
-        item_id: luna_hir.HirItemId.new(1u32).unwrap(),
-        node: HirNodeId.new(7usize).unwrap(),
-        body: null,
-        item_tag: .struct_def,
-        name: s_mmio,
-        module: module,
-        lexical_parent: null,
-        visibility: .public,
-        modifiers: empty_mods,
-        named_impl_or_derive: null,
-        mount_parent: null,
-        mount_scopes: ExtraSlice.EMPTY,
-        is_transparent_body: false,
-        header_hash: luna_base.Digest128.ZERO,
-        body_hash: luna_base.Digest128.ZERO,
-        attrs: attr_range,
-        configs: ExtraSlice.EMPTY,
-    }
-    let static_owner = luna_hir.HirOwnerRecord {
-        decl_id: static_decl,
-        item_id: luna_hir.HirItemId.new(2u32).unwrap(),
-        node: HirNodeId.new(8usize).unwrap(),
-        body: HirNodeId.new(0usize),
-        item_tag: .static_def,
-        name: s_port,
-        module: module,
-        lexical_parent: null,
-        visibility: .public,
-        modifiers: empty_mods,
-        named_impl_or_derive: null,
-        mount_parent: null,
-        mount_scopes: ExtraSlice.EMPTY,
-        is_transparent_body: false,
-        header_hash: luna_base.Digest128.ZERO,
-        body_hash: luna_base.Digest128.ZERO,
-        attrs: attr_range,
-        configs: ExtraSlice.EMPTY,
-    }
-    std.panic.assert(fc.decls.set_source(reg_decl, luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, file: file_id, owner: reg_owner }));
-    std.panic.assert(fc.decls.set_source(mmio_decl, luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, file: file_id, owner: mmio_owner }));
-    std.panic.assert(fc.decls.set_source(static_decl, luna_fcu.DeclSource { pkg: pkg, byte_origin: 0u32, file: file_id, owner: static_owner }));
     (hir, attr_range)
 }
 
