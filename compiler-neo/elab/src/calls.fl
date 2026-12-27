@@ -501,7 +501,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- heads intact. A nested callable owns its own instantiation.
     fn type_calls(*self, term: TermId, depth: u32, probe: bool) -> !ElabErr ?TermId {
         let tag = fc.pool.tag_of(term);
-        return null while tag == RawTermTag.primitive or fc.pool.sort(term) != .ty;
+        -- Type arguments can be arbitrary ordinary comptime values. A
+        -- closed call below a nominal, a normal form or a list contributes
+        -- its value, even when its result domain is not Type.
+        return null while tag == RawTermTag.primitive or fc.pool.sort(term) == .runtime_val;
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         self.unit.*.budgets.spend(1u64)!;
         return term while probe and tag == RawTermTag.comptime_call;
@@ -523,6 +526,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..n {
             continue while not fc.pool.extra_is_term(term, i);
             let child = TermId.from_raw(fc.pool.extra_word(term, i).unwrap()).unwrap();
+            -- The row normalizer owns list-valued splices. It merges
+            -- labels and preserves runtime identity when a row vanishes.
+            if
+                (tag == RawTermTag.error_qualified and i >= 2usize)
+                    or (tag == RawTermTag.error_row and i >= 1usize)
+                    or (tag == RawTermTag.deferred_error_result and i == 0usize)
+            {
+                continue while fc.pool.sort(child) == .comptime_val;
+            }
             let changed? = self.type_calls(child, depth + 1u32, probe)! else { continue; }
             return term while probe;
             continue while child == changed;
@@ -545,7 +557,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             fc.pool.error_result(success, errors.as_slice(), .local = self.pt.*.pool_local)
         } else {
-            fc.pool.intern(tag, 0u32, words.as_slice(), .local = self.pt.*.pool_local)
+            fc.pool.intern(tag, fc.pool.data_of(term), words.as_slice(), .local = self.pt.*.pool_local)
         }
         return self.invoke_type(updated)! while tag == RawTermTag.comptime_call;
         return null while term == updated;
@@ -1035,6 +1047,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return t while self.checking_inline.* and self.observed_types.contains(t);
         let pool = fc.pool;
         let d = DeclId.new(pool.extra_word(t, 0usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
+        let domain = self.signature_term(t, 1usize)!;
+        let type_result = domain == TermId.ty_type;
         let n = pool.extra_word(t, 2usize).unwrap().as(usize);
         let count = pool.extra_word(t, 3usize).unwrap().as(usize);
         return error ElabErr.InvalidCall while pool.extra_slice(t).len_usize() != 4usize + n + count;
@@ -1055,8 +1069,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return t while owned.flags.has_inline_control;
             if
                 not luna_pool.all_closed(pool, all_terms.as_slice())
-                    and (n != 0usize or not self.open_field_query(d, terms.as_slice()))
+                    and (not type_result or n != 0usize or not self.open_field_query(d, terms.as_slice()))
             {
+                return t while not type_result;
                 if
                     self.unfold_open_forwarding_body(owned.ref, n, all_terms.as_slice(), terms.as_slice())
                         is unfolded? do
@@ -1121,7 +1136,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.unit.*.budgets.steps.* = budget.max_steps;
             self.unit.*.deferred_diags.append(messages.ref);
             let value = result!;
-            return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
+            return error ElabErr.InvalidType while pool.sort(value) != pool.sort(t);
             return t while n != 0usize and not luna_pool.all_closed(pool, [value].as_slice());
             return value;
         }
@@ -1145,8 +1160,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         if
             not luna_pool.all_closed(pool, terms.as_slice())
-                and (n != 0usize or not self.open_field_query(d, terms.as_slice()))
+                and (not type_result or n != 0usize or not self.open_field_query(d, terms.as_slice()))
         {
+            return t while not type_result;
             var unfolded_opt: ?TermId = null;
             if sigs.load_owned_body(fc, d) is owned? do {
                 if not owned.flags.has_inline_control {
@@ -1247,7 +1263,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             caller: self.source_owner(),
             expression: self.site.*,
             callee: d,
-            domain: TermId.ty_type,
+            domain: domain,
         }
 
         var messages = Vec<luna_base.CompilerDiag>.new();
@@ -1258,7 +1274,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         u.deferred_diags.append(messages.ref);
         u.budgets.steps.* = invocation.remaining;
         result!;
-        invocation.done.get(0usize).unwrap().value
+        let value = invocation.done.get(0usize).unwrap().value;
+        return error ElabErr.InvalidType while pool.sort(value) != pool.sort(t);
+        value
     }
 
     fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ?TypeRef {
@@ -3820,4 +3838,45 @@ test explicit_whole_records_reserve_slots_before_property_routing {
         "fn accept(...a: A, ...b: B) where A, B; "
         "fn run() { accept { .a = { left: true }, flag: true, .b = { right: false } }; }";
     std.panic.assert(expr_tests.program(duplicate, code.ref) matches error ElabErr.InvalidCall);
+}
+
+test closed_value_defaults_are_reduced_before_inherent_method_selection {
+    let src =
+        "pure comptime fn stride(comptime Item: Type) -> usize { Type.align_of(Item) } "
+        "struct Buffer where Item: Type, .N: usize = stride(Item) { capacity: usize, } "
+        "impl Buffer<Item, .N = N> where Item: Type, N: usize { "
+        "fn make() -> Buffer<Item, .N = N> { Buffer<Item, .N = N> { capacity: N } } } "
+        "fn exercise() -> usize { let b = Buffer<u64>.make(); b.capacity }";
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    let range = ingest.ingest_file(fc.ref, file.ref);
+    var input = UnitInput.new(file.ref, range).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let collected = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        luna_base.emit_diag(d) => std.panic.panic("impl {} {}", d.code.number, d.message.as_str()),
+    }
+    collected.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    let run = infra_tests.find(fc.ref, input, "exercise");
+    let checked = freeze.elaborate_fn_body(pt.ref, input, run)# {
+        luna_base.emit_diag(d) => std.panic.panic("default {} {}", d.code.number, d.message.as_str()),
+    }
+    let body = checked.unwrap();
+    var saw_buffer = false;
+    for i in 0usize..body.locals_slice().len() {
+        let core = body.locals_slice()[i].ty.core.*;
+        continue while fc.ref.pool.tag_of(core) != RawTermTag.nominal;
+        let count = TermId.from_raw(fc.ref.pool.extra_word(core, 3usize).unwrap()).unwrap();
+        std.panic.assert_eq(fc.ref.pool.tag_of(count), RawTermTag.val_int);
+        std.panic.assert_eq(fc.ref.pool.data_of(count), 8u32);
+        saw_buffer = true;
+    }
+    std.panic.assert(saw_buffer);
 }

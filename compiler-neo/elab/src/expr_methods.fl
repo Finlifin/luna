@@ -1352,8 +1352,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- needs the complete binding environment. A TYPE_VALUE expression
         -- only carries the frozen core.
         if self.phase() == .runtime_phase and self.kind(origin) == .nf_call {
-            let local = self.local_type(origin)!;
-
+            let receiver = self.local_type(origin)!;
+            -- Finish closed defaults before selecting the implementation:
+            -- the receiver determines both the instance key and the
+            -- result substitution. Other local type expressions keep
+            -- their own projection and runtime-owner context.
+            let local = if
+                not self.checking_inline.*
+                    and not self.allow_open_defer.*
+                    and self.quote_scope.*.is_none()
+                    and (self.type_calls(receiver.core, 0u32, true)!).is_some()
+            {
+                self.reduce_type_call(receiver)!
+            } else {
+                receiver
+            }
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
                 let issues_mark = self.issues.len();
