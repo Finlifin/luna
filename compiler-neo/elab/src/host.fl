@@ -465,10 +465,15 @@ where
             }
             .member_names(names)
         },
-        .staged_type_id(key) => {
+        .staged_structure { key, selector } => {
             return failed() while key.owner_unit_id != unit.owner.*.raw_u32();
             let def? = unit.staged.definition(key.site_seq.as(usize)) else { return failed(); }
             return failed() while def.key != key;
+            if selector == luna_body_ir.RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) {
+                let descriptor? = def.structure(fc.pool) else { return failed(); }
+                return infra_reflect.generated_attributes(fc, descriptor.fields.len());
+            }
+            return failed() while selector != 11u32;
             let value? = infra_reflect.staged_type_id(fc, def) else { return failed(); }
             .ready(ComptimeVal.from_term_id(value))
         },

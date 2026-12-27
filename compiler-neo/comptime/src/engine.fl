@@ -119,7 +119,7 @@ pub enum HostObserveReq {
     enum_layout(TermId),
     trait_check { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice },
     reflect_type(TermId),
-    staged_type_id(luna_fcu.SynthDeclKey),
+    staged_structure { key: luna_fcu.SynthDeclKey, selector: u32 },
     member_schema(TermId),
     reflect { op: u8, selector: u32, subject: TermId, key: u32, variant: u32 },
     ensure_body(DeclId),

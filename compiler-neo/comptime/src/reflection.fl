@@ -326,8 +326,9 @@ impl:reflection Vm {
                             if selector == 6u32 or selector == 7u32 {
                                 return self.staged_members(i.ty, d.payload, selector == 7u32);
                             }
-                            if selector == 11u32 {
-                                return self.observed(.staged_type_id(def.key), i.ty)#;
+                            if selector == 11u32 or selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) {
+                                let req = HostObserveReq.staged_structure { key: def.key, selector: selector }
+                                return self.observed(req, i.ty)#;
                             }
                         }
                     }

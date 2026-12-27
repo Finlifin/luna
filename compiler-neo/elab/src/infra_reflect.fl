@@ -148,6 +148,7 @@ fn member_nodes(input: UnitInput, owner: DeclId, variants: bool) -> ?Vec<luna_hi
 -- projecting a list on an open instance.
 fn fixed_member_attributes(fc: *Fcu, input: UnitInput, subject: TermId, variants: bool) -> bool {
     let owner? = head(fc, subject) else { return false; }
+    return true while not variants and fc.decls.generated_names(owner).is_some();
     let file? = input.for_decl(owner) else { return false; }
     let nodes? = member_nodes(input, owner, variants) else { return false; }
     for i in 0usize..nodes.len() {
@@ -156,6 +157,17 @@ fn fixed_member_attributes(fc: *Fcu, input: UnitInput, subject: TermId, variants
         return false while not infra_attrs.independent_prefixes(fc, file, owner, attrs);
     }
     true
+}
+
+-- Structure and union builders carry ordered names and types, with no
+-- per-field attribute source. Their empty objects still occupy ordinals.
+fn generated_attributes(fc: *Fcu, count: usize) -> HostObserveReply {
+    let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
+    var values = Vec<ComptimeVal>.with_capacity(count);
+    for _ in 0usize..count {
+        values.push(ComptimeVal.from_term_id(empty));
+    }
+    .items(values)
 }
 
 -- Attributes share the ordinals of the field and variant queries. In
@@ -1599,8 +1611,16 @@ fn query(
             or selector == luna_comptime.SEL_UNION_FIELD_ATTRIBUTES.as(u32)
     {
         let owner? = d else { return failed(); }
+        let variants = selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32);
+        if not variants {
+            if fc.decls.generated_names(owner) is names? do {
+                let count = fc.field_count(owner);
+                return failed() while fc.pool.extra_word(names, 2usize) != count.as(u32);
+                return generated_attributes(fc, count);
+            }
+        }
         let scope? = input else { return failed(); }
-        return member_attributes(pt, scope, t, owner, selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32));
+        return member_attributes(pt, scope, t, owner, variants);
     }
     if selector == luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES.as(u32) {
         let fields? = members(fc, t, true, input) else { return failed(); }
