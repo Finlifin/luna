@@ -366,18 +366,26 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not self.proven_envs_compatible(actual, target);
         return true while self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
             matches .proved(_);
-        if
-            fc.pool.tag_of(target.core) == RawTermTag.comptime_call
-                or fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
-        {
-            let a_red = if fc.pool.tag_of(actual.core) == RawTermTag.comptime_call {
+        -- Receiver adaptation may compare the original place with a
+        -- specialized nominal containing the value of a nested call.
+        -- Use ordinary reduction on both sides, preserving both envs.
+        let concrete = self.unit.*.normalized_instance.*
+            and not self.checking_inline.*
+            and not self.allow_open_defer.*
+            and self.quote_scope.*.is_none();
+        let reduce_actual = fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
+            or (concrete and (self.type_calls(actual.core, 0u32, true)!).is_some());
+        let reduce_target = fc.pool.tag_of(target.core) == RawTermTag.comptime_call
+            or (concrete and (self.type_calls(target.core, 0u32, true)!).is_some());
+        if reduce_actual or reduce_target {
+            let a_red = if reduce_actual {
                 self.reduce_type_call(actual)! {
                     _ => actual,
                 }
             } else {
                 actual
             }
-            let t_red = if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
+            let t_red = if reduce_target {
                 self.reduce_type_call(target)! {
                     _ => target,
                 }

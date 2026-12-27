@@ -1453,6 +1453,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 .constant(.type_value(value)) => value,
                 _ => ty(self.type_at(origin)!),
             }
+        } else if
+            self.unit.*.normalized_instance.*
+                and not self.checking_inline.*
+                and not self.allow_open_defer.*
+                and self.quote_scope.*.is_none()
+                and (self.type_calls(carrier.core, 0u32, true)!).is_some()
+        {
+            -- A selected family can produce a nominal whose arguments
+            -- include a closed call. Resolve it before recording the
+            -- concrete method receiver and its implementation inputs.
+            self.reduce_type_call(carrier)!
         } else {
             carrier
         }
