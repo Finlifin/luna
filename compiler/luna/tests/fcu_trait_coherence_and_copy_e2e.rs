@@ -984,6 +984,36 @@ fn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }
 }
 
 #[test]
+fn trait_type_calls_rebind_the_member_but_preserve_its_arguments() {
+    let src = r#"
+trait Converter {
+    pure comptime fn Domain(name: str) -> Type;
+    comptime fn keep(name: str, other: str, x: Domain(name)) -> Domain(name);
+}
+struct Engine {}
+impl Converter for Engine {
+    pure comptime fn Domain(name: str) -> Type { if name == "u" { i32 } else { bool } }
+    comptime fn keep(name: str, other: str, x: Domain(name)) -> Domain(name) { x }
+}
+fn main() -> i32 { 42 }
+"#;
+    let report = check_source("trait_method_family", src);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+
+    let bad = src.replace(
+        "x: Domain(name)) -> Domain(name) { x }",
+        "x: Domain(other)) -> Domain(other) { x }",
+    );
+    let report = check_source("trait_method_family_wrong_argument", &bad);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(diagnostics.contains("incompatible type"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("return type of method"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn closure_qualifier_checks_parameter_domain() {
     let src = r#"
 fn add(x: i32) -> i32 { x + 1 }

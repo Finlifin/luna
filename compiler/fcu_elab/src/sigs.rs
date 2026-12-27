@@ -5307,7 +5307,8 @@ fn check_symbolic_call_domains(
 ) -> ElabResult<()> {
     let pool = &pt.fcu.pool;
     if !pt.fcu.decls.meta(decl).is_some_and(|m| {
-        m.kind == DeclKind::Function && m.flags.contains(DeclFlags::IS_COMPTIME)
+        matches!(m.kind, DeclKind::Function | DeclKind::Method)
+            && m.flags.contains(DeclFlags::IS_COMPTIME)
     }) || !args.iter().any(|a| {
         matches!(*a, RawTypeArg::Positional(t, _) if matches!(pool.view(t), TermData::Bound { .. } | TermData::Rigid { .. }))
     }) {
@@ -5863,15 +5864,25 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             let cv = pt.ensure_const_val(decl, exec)?;
             Ok(cv.val)
         }
-        DeclKind::Function if meta.flags.contains(DeclFlags::IS_COMPTIME) => {
+        DeclKind::Function | DeclKind::Method if meta.flags.contains(DeclFlags::IS_COMPTIME) => {
             // Never evaluate a comptime function on un-evaluable `DomainMarker(Any)` or symbolic
             // `Bound`/`Rigid` parameters; preserve a residual `ComptimeCall` for later instantiation.
             let has_any = args.iter().any(|&a| term_contains_any_marker(pool, a, 0));
             if has_any {
                 return Ok(TermId::ANY_TYPE);
             }
+            // A sibling trait method needs an implementation even if its
+            // explicit arguments are closed. Preserve the member identity
+            // until signature conformance supplies that implementation.
+            let pending_member = meta.kind == DeclKind::Method
+                && meta.parent.get().is_some_and(|parent| {
+                    pt.fcu
+                        .decls
+                        .meta(parent)
+                        .is_some_and(|p| p.kind == DeclKind::Trait)
+                });
             let has_symbolic = args.iter().any(|&a| term_contains_symbolic(pool, a, 0));
-            if has_symbolic {
+            if pending_member || has_symbolic {
                 let fn_ret_ty = pt
                     .ensure_decl_sig(decl, exec)
                     .ok()

@@ -1173,6 +1173,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             subject: TermId,
             assoc_map: &'a HashMap<fcu::SymId, TermId>,
             recipes: &'a [DeclId],
+            methods: &'a [DeclId],
             args: &'a [TermId],
             impl_params: u32,
         }
@@ -1225,6 +1226,39 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                         ..
                     } if interface == self.trait_decl && base == lift(self.subject) => {
                         self.fcu.decls.meta(member).map(|m| m.name)
+                    }
+                    TermData::ComptimeCall {
+                        decl,
+                        ty,
+                        type_args,
+                        args,
+                    } => {
+                        // Only an unqualified call to this trait's own member
+                        // uses the current witness. A call with an explicit
+                        // receiver must dispatch against that receiver.
+                        if type_args.is_empty()
+                            && let Some(meta) = self.fcu.decls.meta(decl)
+                            && meta.parent.get() == Some(self.trait_decl)
+                            && meta.kind == DeclKind::Method
+                            && meta.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+                            && let Some(&selected) = self.methods.iter().find(|id| {
+                                self.fcu.decls.meta(**id).is_some_and(|m| {
+                                    m.name == meta.name
+                                        && m.flags.contains(fcu::DeclFlags::IS_COMPTIME)
+                                })
+                            })
+                        {
+                            return pool.intern_term(
+                                self.tid,
+                                &TermKey::ComptimeCall {
+                                    decl: selected,
+                                    ty,
+                                    type_args: &type_args,
+                                    args: &args,
+                                },
+                            );
+                        }
+                        None
                     }
                     TermData::Nominal { decl, args } => {
                         if let Some(meta) = self.fcu.decls.meta(decl)
@@ -1372,6 +1406,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             subject,
             assoc_map: &assoc_map,
             recipes: &assoc_decls,
+            methods: &impl_methods,
             args: &[],
             impl_params: 0,
         };
