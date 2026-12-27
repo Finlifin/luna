@@ -132,13 +132,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 matches .comptime_function
                 or .unsafe_function
                 or .pure_function
-                or .nf_function
-                or .nf_function_collected);
-            let raw = if tag == RawTermTag.nf_function_collected {
-                self.extra_word(t, 0usize)?
-            } else {
-                self.data_of(t)
-            }
+                or .nf_function);
+            let raw = self.data_of(t);
             t = TermId.from_raw(raw)?;
         }
         null
@@ -149,13 +144,29 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     pub fn function_abi(*self, sig: TermId) -> ?SymId {
         return null while self.tag_of(sig) != RawTermTag.function;
         let n = self.extra_word(sig, 1usize)?.as(usize);
-        SymId.new(self.extra_word(sig, 2usize + n + (n + 15usize) / 16usize)?)
+        let symbol = SymId.new(self.extra_word(sig, 2usize + n + (n + 15usize) / 16usize)?)?;
+        return null while symbol == SymId.empty;
+        symbol
+    }
+
+    -- Qualifiers never change which formals are collectors.
+    pub fn is_collector(*self, signature: TermId, index: usize) -> bool {
+        let sig? = self.function_core(signature) else { return false; }
+        let arity = self.extra_word(sig, 1usize).unwrap().as(usize);
+        return false while index >= arity;
+        let offset = encoding.function_words(arity) + 1usize;
+        return false while self.extra_len(sig) <= offset + 1usize;
+        let bits = self.extra_word(sig, offset + index / 32usize).unwrap();
+        builtin.math.bit_and(bits, 1u32.wrapping_shl((index % 32usize).as(u32))) != 0u32
     }
 
     pub fn variadic_arity(*self, sig: TermId) -> ?u32 {
         return null while self.tag_of(sig) != RawTermTag.function;
         let n = self.extra_word(sig, 1usize)?.as(usize);
-        return null while self.extra_word(sig, 3usize + n + (n + 15usize) / 16usize) != 1u32;
+        let len = self.extra_len(sig);
+        return null while len < encoding.function_words(n) + 2usize;
+        let flags = self.extra_word(sig, len - 1usize)?;
+        return null while builtin.math.bit_and(flags, encoding.C_ELLIPSIS) == 0u32;
         n.as(u32)
     }
 
@@ -246,6 +257,19 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             field(words, 4usize),
             if words.is_empty() { 0u32 } else { words[words.len() - 1usize].* },
         );
+        if tag == RawTermTag.function {
+            let n = field(words, 1usize).as(usize);
+            let offset = encoding.function_words(n) + 1usize;
+            if words.len() > offset + 1usize {
+                var bits = 0u32;
+                for i in offset..words.len() - 1usize {
+                    bits = builtin.math.bit_or(bits, words[i].*);
+                }
+                return error PoolErr.InvalidPayload while not encoding.valid_collectors(
+                    n, bits, words[words.len() - 2usize].*,
+                );
+            }
+        }
         return error PoolErr.InvalidReference while data_is_term(tag) and not (self.validate_ref(data)!);
         return error PoolErr.InvalidReference while data_is_decl(tag) and DeclId.new(data).is_none();
         return error PoolErr.InvalidReference while data_is_symbol(tag) and SymId.new(data).is_none();

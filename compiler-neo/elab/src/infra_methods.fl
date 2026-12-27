@@ -75,13 +75,6 @@ fn specialize_ref(
 fn wrap_signature(fc: *Fcu, original: TermId, sig: TermId) -> !ElabErr TermId {
     let tag = fc.pool.tag_of(original);
     return sig while tag == RawTermTag.function;
-    if tag == RawTermTag.nf_function_collected {
-        let raw = fc.pool.extra_word(original, 0usize).ok_or(ElabErr.InvalidType)!;
-        let child = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
-        let slot = fc.pool.extra_word(original, 1usize).ok_or(ElabErr.InvalidType)!;
-        let wrapper = [wrap_signature(fc, child, sig)!.raw_u32(), slot];
-        return fc.pool.intern(tag, 0u32, wrapper.as_slice());
-    }
     return error ElabErr.InvalidType while tag.code() < RawTermTag.comptime_function.code()
         or tag.code() > RawTermTag.nf_function.code();
     let child = TermId.from_raw(fc.pool.data_of(original)).ok_or(ElabErr.InvalidType)!;

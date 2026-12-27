@@ -128,8 +128,8 @@ test variadic_collector_keeps_ordinary_value_and_head {
     register(input, pt.ref);
     let decl = find(fc.ref, input, "Product");
     let sig = fc.ref.decls.signature(decl).unwrap().term();
-    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.nf_function_collected);
-    std.panic.assert_eq(fc.ref.pool.extra_word(sig, 1usize), 0u32);
+    std.panic.assert_eq(fc.ref.pool.tag_of(sig), RawTermTag.nf_function);
+    std.panic.assert(fc.ref.pool.is_collector(sig, 0usize));
     let pair = fc.ref.decls.signature(find(fc.ref, input, "Pair")).unwrap().term();
     std.panic.assert_eq(fc.ref.pool.tag_of(pair), RawTermTag.normal_form_type);
     std.panic.assert_eq(fc.ref.pool.extra_word(pair, 0usize), decl.raw_u32());
@@ -2163,7 +2163,11 @@ test extended_variadic_call_collects_properties_for_comptime_const_type_and_reje
         "    if symbols.ok { u64 } else { u8 } "
         "} "
         "const Linked: Type = LinkLike { foo: fn(usize) -> usize, bar: fn() -> void }; "
-        "struct Holder { value: Linked, }";
+        "pub pure comptime fn PropsFirst(...symbols: Props<Type>, ..._ignore: Tuple<>) -> Type { "
+        "    if symbols.ok { u64 } else { u8 } "
+        "} "
+        "const Reversed: Type = PropsFirst { foo: fn(usize) -> usize }; "
+        "struct Holder { value: Linked, lead: Reversed, }";
     let file = frontend(src, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
@@ -2178,6 +2182,7 @@ test extended_variadic_call_collects_properties_for_comptime_const_type_and_reje
     register(input, pt.ref);
     let holder = find(fc.ref, input, "Holder");
     std.panic.assert_eq(fc.ref.field_type(holder, 0usize), TermId.ty_u64);
+    std.panic.assert_eq(fc.ref.field_type(holder, 1usize), TermId.ty_u64);
 
     var code = 0u16;
     let bad = "fn plain(x: u32) -> u32 { x } fn run() -> u32 { plain { a: 1u32 } }";
@@ -2304,4 +2309,191 @@ fn check_mounted_type_alias(published: bool) {
 test mounted_type_alias_is_read_only_with_or_without_hydrated_hir {
     check_mounted_type_alias(true);
     check_mounted_type_alias(false);
+}
+
+test mounted_collector_reserves_fixed_suffix_and_round_trips_empty_values {
+    let target = TargetSpec.host_x86_64_linux();
+    let temp = std.fmt.format("/tmp/luna-collector-tail-{}.flimg", std.process.id());
+    let path = temp.as_str();
+    let (digest, product, empty, pair) = do {
+        var up = Fcu.new(target);
+        let hir = frontend(
+            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub pure comptime fn Product<H: Type, ...Parts: List<Type>, Z: Type> -> Type; "
+            "pub typealias Empty = Product<u16, u64>; "
+            "pub typealias Pair = Product<u16, i32, bool, u64>;",
+            up.ref.strings,
+        );
+        var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
+        input.builtin_root = hir.module;
+        literals.prepare_literals(up.ref, input);
+        do {
+            var pt = PerThread<up.ref>.new(0u16);
+            register(input, pt.ref);
+        }
+        let head = find(up.ref, input, "Product");
+        let a = find(up.ref, input, "Empty");
+        let b = find(up.ref, input, "Pair");
+        do {
+            let pair = sigs.published_sig(up.ref, b).unwrap();
+            let pack = TermId.from_raw(up.ref.pool.extra_word(pair, 3usize).unwrap()).unwrap();
+            let slot = [up.ref.strings.lookup("Parts").unwrap()];
+            let named = [pack];
+            let fixed = [TermId.ty_u16, TermId.ty_u64];
+            var binder = sigs.Binder.open(up.ref, input, head).unwrap();
+            let direct = binder.apply_terms(head, fixed.as_slice(), slot.as_slice(), named.as_slice()).unwrap();
+            std.panic.assert_eq(direct, pair);
+            let excess = [TermId.ty_u16, TermId.ty_i32, TermId.ty_u64];
+            std.panic.assert(
+                binder.apply_terms(head, excess.as_slice(), slot.as_slice(), named.as_slice())
+                    matches error unit_elab.ElabErr.InvalidCall,
+            );
+        }
+        let key = up.export_flimg(hir.pkg, path, .include_all_bodies = true).unwrap();
+        (key, head, a, b)
+    }
+    var fc = Fcu.new(target);
+    fc.mount_upstream_flimg(path, digest).unwrap();
+    std.fs.remove_file(path).unwrap();
+    let sig = sigs.published_sig(fc.ref, product).unwrap();
+    std.panic.assert(fc.ref.pool.is_collector(sig, 1usize));
+
+    let local = frontend("fn load() {}", fc.ref.strings);
+    let input = UnitInput.new(local.ref, ingest_file(fc.ref, local.ref)).unwrap();
+    var binder = sigs.Binder.open(fc.ref, input, input.decl(0usize).unwrap()).unwrap();
+    let names = Slice<luna_base.SymId>.empty();
+    let values = Slice<TermId>.empty();
+    let short = [TermId.ty_u16, TermId.ty_u64];
+    let long = [TermId.ty_u16, TermId.ty_i32, TermId.ty_bool, TermId.ty_u64];
+    let a = binder.apply_terms(product, short.as_slice(), names, values).unwrap();
+    let b = binder.apply_terms(product, long.as_slice(), names, values).unwrap();
+    std.panic.assert_eq(a, sigs.published_sig(fc.ref, empty).unwrap());
+    std.panic.assert_eq(b, sigs.published_sig(fc.ref, pair).unwrap());
+    for term in [a, b] {
+        std.panic.assert_eq(fc.ref.pool.extra_word(term, 1usize), 3u32);
+        std.panic.assert_eq(fc.ref.pool.extra_word(term, 2usize), TermId.ty_u16.raw_u32());
+        std.panic.assert_eq(fc.ref.pool.extra_word(term, 4usize), TermId.ty_u64.raw_u32());
+        let pack = TermId.from_raw(fc.ref.pool.extra_word(term, 3usize).unwrap()).unwrap();
+        let count = if term == a { 0u32 } else { 2u32 }
+        std.panic.assert_eq(fc.ref.pool.extra_word(pack, 2usize), count);
+    }
+    std.panic.assert(binder.apply_terms(product, [TermId.ty_u16].as_slice(), names, values).is_err());
+}
+
+test ordinary_angle_application_keeps_the_positional_collector_for_the_call {
+    let target = TargetSpec.host_x86_64_linux();
+    let temp = std.fmt.format("/tmp/luna-collector-phase-{}.flimg", std.process.id());
+    let path = temp.as_str();
+    let (digest, generic, plain, tuple) = do {
+        var up = Fcu.new(target);
+        let hir = frontend(
+            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+            "pub struct Bag where T {} "
+            "pub fn first(...parts: Bag<T>) -> T where T; "
+            "pub fn fixed(...parts: Bag<u32>) -> u32;",
+            up.ref.strings,
+        );
+        var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
+        input.builtin_root = hir.module;
+        literals.prepare_literals(up.ref, input);
+        do {
+            var pt = PerThread<up.ref>.new(0u16);
+            register(input, pt.ref);
+        }
+        let generic = find(up.ref, input, "first");
+        let plain = find(up.ref, input, "fixed");
+        let tuple = find(up.ref, input, "Tuple");
+        check_collector_phase(up.ref, input, generic, plain, tuple);
+        let key = up.export_flimg(hir.pkg, path, .include_all_bodies = true).unwrap();
+        (key, generic, plain, tuple)
+    }
+    var fc = Fcu.new(target);
+    fc.mount_upstream_flimg(path, digest).unwrap();
+    std.fs.remove_file(path).unwrap();
+    let local = frontend("fn load() {}", fc.ref.strings);
+    let input = UnitInput.new(local.ref, ingest_file(fc.ref, local.ref)).unwrap();
+    std.panic.assert(input.for_decl(tuple).is_none());
+    check_collector_phase(fc.ref, input, generic, plain, tuple);
+
+    var code = 0u16;
+    let body = expr_tests.program(
+        "struct Bag where T {} fn first(...parts: Bag<T>) -> T where T; "
+        "fn run() -> u32 { first<u32>(.parts = Bag<u32> {}) }",
+        code.ref,
+    )! {
+        err => std.panic.panic("whole collector argument rejected {} {}", code, err'tag_name),
+    }
+    std.panic.assert(body.witnesses_slice().is_empty());
+}
+
+fn check_collector_phase(fc: *Fcu, input: UnitInput, generic: DeclId, plain: DeclId, tuple: DeclId) {
+    for decl in [generic, plain, tuple] {
+        let sig = sigs.published_sig(fc, decl).unwrap();
+        std.panic.assert(fc.pool.is_collector(sig, 0usize));
+        std.panic.assert_eq(fc.pool.tag_of(sig) == RawTermTag.nf_function, decl == tuple);
+    }
+    var binder = sigs.Binder.open(fc, input, input.decl(0usize).unwrap()).unwrap();
+    let names = Slice<luna_base.SymId>.empty();
+    let empty = Slice<TermId>.empty();
+    let one = [TermId.ty_u32];
+    let f = binder.apply_terms(generic, one.as_slice(), names, empty).unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(f), RawTermTag.val_fn);
+    std.panic.assert_eq(fc.pool.extra_word(f, 2usize), TermId.ty_u32.raw_u32());
+    let g = binder.apply_terms(plain, empty, names, empty).unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(g), RawTermTag.val_fn_nullary);
+    std.panic.assert_eq(fc.pool.data_of(g), plain.raw_u32());
+    let t = binder.apply_terms(tuple, one.as_slice(), names, empty).unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.normal_form_type);
+    std.panic.assert_eq(fc.pool.extra_word(t, 0usize), tuple.raw_u32());
+    let pack = TermId.from_raw(fc.pool.extra_word(t, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.pool.tag_of(pack), RawTermTag.val_nominal);
+    std.panic.assert_eq(fc.pool.extra_word(pack, 2usize), 1u32);
+    std.panic.assert_eq(fc.pool.extra_word(pack, 3usize), TermId.ty_u32.raw_u32());
+}
+
+test mounted_signatures_preserve_all_collector_slots_and_c_tail {
+    let target = TargetSpec.host_x86_64_linux();
+    let temp = std.fmt.format("/tmp/luna-collector-mask-{}.flimg", std.process.id());
+    let path = temp.as_str();
+    let (digest, pair, mixed) = do {
+        var up = Fcu.new(target);
+        let hir = frontend(
+            "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } "
+            "pub typealias Any = .Any'builtin; "
+            "pub fn route(...p: u8, fixed: bool, ...q: u16) -> u32; "
+            "pub typealias Foreign = ^attrs.abi(.c) unsafe fn(...fixed: u8, ...args: Any) -> u32;",
+            up.ref.strings,
+        );
+        var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
+        input.builtin_root = hir.module;
+        input.attrs_root = hir.module;
+        literals.prepare_literals(up.ref, input);
+        do {
+            var pt = PerThread<up.ref>.new(0u16);
+            register(input, pt.ref);
+        }
+        let pair = find(up.ref, input, "route");
+        let mixed = find(up.ref, input, "Foreign");
+        check_collector_bitmap(up.ref, pair, mixed);
+        let key = up.export_flimg(hir.pkg, path, .include_all_bodies = true).unwrap();
+        (key, pair, mixed)
+    }
+    var fc = Fcu.new(target);
+    fc.mount_upstream_flimg(path, digest).unwrap();
+    std.fs.remove_file(path).unwrap();
+    check_collector_bitmap(fc.ref, pair, mixed);
+}
+
+fn check_collector_bitmap(fc: *Fcu, pair: DeclId, mixed: DeclId) {
+    let mask = sigs.published_sig(fc, pair).unwrap();
+    std.panic.assert(fc.pool.is_collector(mask, 0usize));
+    std.panic.assert(not fc.pool.is_collector(mask, 1usize));
+    std.panic.assert(fc.pool.is_collector(mask, 2usize));
+    std.panic.assert(fc.pool.variadic_arity(mask).is_none());
+    let sig = sigs.published_sig(fc, mixed).unwrap();
+    let c = fc.pool.function_core(sig).unwrap();
+    std.panic.assert(fc.pool.is_collector(c, 0usize));
+    std.panic.assert_eq(fc.pool.variadic_arity(c), 1u32);
+    std.panic.assert_eq(fc.strings.get(fc.pool.function_abi(c).unwrap()).unwrap(), "c");
 }

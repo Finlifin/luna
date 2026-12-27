@@ -272,7 +272,7 @@ fn record_role(i: usize, count: u32, word: u32) -> Word {
 
 fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
     let is_term = tag match {
-        .nf_function_collected or .runtime_field => i == 0usize,
+        .runtime_field => i == 0usize,
         .nominal
         or .trait_object
         or .normal_form_type
@@ -388,12 +388,29 @@ impl Roles {
     }
 }
 
+-- The optional ABI symbol follows the packed parameter sorts. A C
+-- ellipsis has no parameter. Flurry collectors occupy ordinary parameter
+-- slots. A bitmap follows the ABI symbol only when there is a collector.
+-- The last word names these independent features, even for mixed ABIs.
+pub const C_ELLIPSIS: u32 = 1u32;
+pub const COLLECTORS: u32 = 2u32;
+
+pure fn function_words(arity: usize) -> usize = 2usize + arity + (arity + 15usize) / 16usize;
+
+-- Shared by checked interning and image validation, after validating
+-- the length and flags. Reject a redundant empty bitmap and stray bits
+-- above the last parameter to keep the representation unique.
+pure fn valid_collectors(arity: usize, any: u32, final_bits: u32) -> bool {
+    return false while any == 0u32;
+    let end = (arity % 32usize).as(u32);
+    end == 0u32 or final_bits.wrapping_shr(end) == 0u32
+}
+
 fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32, last: u32) -> bool {
     let first = a.as(usize);
     let second = b.as(usize);
     let expected = tag match {
-        .nf_function_collected
-        or .deferred_error_result
+        .deferred_error_result
         or .contextual_closure
         or .field_type
         or .runtime_field
@@ -414,13 +431,13 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         -- term records a surrounding match, bounded by the binder depth.
         .call_view => return n >= second + 2usize and n - (second + 2usize) <= 128usize,
         .function or .type_core => {
-            let size = second + 2usize + (second + 15usize) / 16usize;
-
-            -- An optional scalar after the ABI symbol marks a C ellipsis.
-            -- The fixed arity and sort bitmap do not include that marker.
-            return n == size
-                or (tag == RawTermTag.function
-                    and (n == size + 1usize or (n == size + 2usize and last == 1u32)));
+            let size = function_words(second);
+            return true while n == size;
+            return false while tag != RawTermTag.function;
+            return true while n == size + 1usize;
+            return last == C_ELLIPSIS while n == size + 2usize;
+            return n == size + 2usize + (second + 31usize) / 32usize
+                and (last == COLLECTORS or last == COLLECTORS + C_ELLIPSIS);
         },
 
         .effect_qualified => return n >= 2usize and second <= (n - 2usize) / 2usize,

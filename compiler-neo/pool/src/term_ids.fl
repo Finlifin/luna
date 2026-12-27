@@ -224,7 +224,7 @@ pub enum RawTermTag {
     unsafe_function = 7,
     pure_function = 8,
     nf_function = 9,
-    nf_function_collected = 10,
+    -- Wire code 10 is retired. Collectors belong to the function signature.
     nominal_nullary = 11,
     nominal = 12,
     trait_object_nullary = 13,

@@ -990,7 +990,7 @@ fn extract_sig_rows(fc: *Fcu, id: DeclId) -> ?Tuple<ErrorRowId, EffectRowId> {
             t = sig_term_at(pool, t, 1usize)?;
             continue;
         }
-        if tag matches .nf_function_collected or .closure_qualified {
+        if tag == RawTermTag.closure_qualified {
             t = sig_term_at(pool, t, 0usize)?;
             continue;
         }

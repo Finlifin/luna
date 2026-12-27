@@ -350,7 +350,7 @@ impl:projections Binder {
             while pool.tag_of(raw) matches .pure_function or .unsafe_function {
                 raw = TermId.from_raw(pool.data_of(raw)).ok_or(ElabErr.InvalidType)!;
             }
-            let is_nf = pool.tag_of(raw) matches .nf_function or .nf_function_collected;
+            let is_nf = pool.tag_of(raw) matches .nf_function;
             let core? = sigs.function_core(fc, sig.term()) else { return error ElabErr.InvalidCall; }
             return error ElabErr.InvalidCall while nf != is_nf;
             let output =

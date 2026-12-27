@@ -889,7 +889,6 @@ fn is_builtin_type_head(pool: *luna_pool.SemanticPool, term: TermId) -> bool {
             or .unsafe_function
             or .pure_function
             or .nf_function
-            or .nf_function_collected
             or .closure_qualified
             or .contextual_closure
             or .contextual_code

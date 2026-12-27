@@ -656,7 +656,6 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             or .unsafe_function
             or .pure_function
             or .nf_function
-            or .nf_function_collected
             or .function => scalar(word.as(u64), word, .niche = .non_zero),
             .lift_op =>
                 self.forward_layout(id, TermId.from_raw(d).ok_or(LayoutErr.UnsupportedIncompleteType)!),

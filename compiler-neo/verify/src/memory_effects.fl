@@ -296,14 +296,8 @@ fn is_unsafe_or_ffi_fn(pool: *SemanticPool, sig: TermId) -> bool {
             matches .comptime_function
             or .unsafe_function
             or .pure_function
-            or .nf_function
-            or .nf_function_collected);
-        let raw = if tag == RawTermTag.nf_function_collected {
-            let w? = pool.extra_word(t, 0usize) else { return false; }
-            w
-        } else {
-            pool.data_of(t)
-        }
+            or .nf_function);
+        let raw = pool.data_of(t);
         let next? = TermId.from_raw(raw) else { return false; }
         t = next;
     }

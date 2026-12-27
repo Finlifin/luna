@@ -85,24 +85,7 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
             info.is_module
         },
         14u32 => tag == RawTermTag.pointer,
-        15u32 => {
-            var core = t;
-
-            while true {
-                let k = fc.pool.tag_of(core);
-                return true while k == RawTermTag.function;
-                return false while k.code() < RawTermTag.comptime_function.code()
-                    or k.code() > RawTermTag.nf_function_collected.code();
-                let word = if k == RawTermTag.nf_function_collected {
-                    fc.pool.extra_word(core, 0usize)?
-                } else {
-                    fc.pool.data_of(core)
-                }
-
-                core = TermId.from_raw(word)?;
-            }
-            false
-        },
+        15u32 => fc.pool.function_core(t).is_some(),
         16u32 => tag == RawTermTag.primitive_bitvec,
 
         _ => null,

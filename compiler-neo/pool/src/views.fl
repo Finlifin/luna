@@ -116,7 +116,7 @@ where
             .pointer => .pointer,
             .lift_op => .lifted,
             .comptime_function or .unsafe_function or .pure_function => .fn_wrapper,
-            .nf_function or .nf_function_collected => .nf_function,
+            .nf_function => .nf_function,
             .nominal_nullary or .nominal => .nominal,
             .trait_object_nullary or .trait_object => .trait_object,
             .normal_form_type or .normal_form_value or .normal_form_runtime => .normal_form,

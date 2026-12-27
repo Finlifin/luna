@@ -951,7 +951,7 @@ impl Signature {
                 continue;
             }
 
-            if (tag matches .nf_function_collected or .closure_qualified) {
+            if (tag == RawTermTag.closure_qualified) {
                 t = term(pool, t, 0usize)!;
                 continue;
             }

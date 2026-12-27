@@ -152,8 +152,7 @@ fn verify_marker_type(
         or .pure_function
         or .unsafe_function
         or .comptime_function
-        or .nf_function
-        or .nf_function_collected => return,
+        or .nf_function => return,
         .optional or .lift_op => {
             let inner = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
             return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);

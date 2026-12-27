@@ -1028,6 +1028,46 @@ test variadic_arity_keeps_the_fixed_abi_and_validates_the_marker {
         );
 }
 
+test collector_bitmap_distinguishes_all_parameters_and_c_ellipsis {
+    var p = SemanticPool.new();
+    let t = TermId.ty_type.raw_u32();
+    let abi = luna_base.SymId.empty.raw_u32();
+    let flags = encoding.COLLECTORS;
+    let single = [t, 3u32, t, t, t, 0u32, abi, 1u32, flags];
+    let double = [t, 3u32, t, t, t, 0u32, abi, 5u32, flags];
+    let a = p.intern_checked(.function, 0u32, single.as_slice()).unwrap();
+    let b = p.intern_checked(.function, 0u32, double.as_slice()).unwrap();
+    std.panic.assert(a != b);
+    let wrapper = p.alloc_term(.pure_function, b.raw_u32());
+    std.panic.assert(p.is_collector(wrapper, 0usize) and p.is_collector(wrapper, 2usize));
+    std.panic.assert(not p.is_collector(a, 2usize) and not p.is_collector(b, 1usize));
+    std.panic.assert(not p.is_collector(b, 3usize));
+    std.panic.assert(p.function_abi(b).is_none() and p.variadic_arity(b).is_none());
+    std.panic.assert(not p.extra_is_symbol(b, 7usize) and not p.extra_is_term(b, 7usize));
+
+    let mixed = [t, 1u32, t, 0u32, 73u32, 1u32, flags + encoding.C_ELLIPSIS];
+    let sig = p.intern_checked(.function, 0u32, mixed.as_slice()).unwrap();
+    std.panic.assert_eq(p.function_abi(sig).unwrap().raw_u32(), 73u32);
+    std.panic.assert(p.is_collector(sig, 0usize));
+    std.panic.assert_eq(p.variadic_arity(sig), 1u32);
+    for invalid in [0u32, 2u32, u32.MAX] {
+        let bad = [t, 1u32, t, 0u32, abi, invalid, flags];
+        std.panic.assert(p.intern_checked(.function, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload);
+    }
+    var wide = Vec<u32>.new();
+    wide.push(t);
+    wide.push(33u32);
+    for _ in 0usize..33usize { wide.push(t); }
+    for _ in 0usize..3usize { wide.push(0u32); }
+    wide.push(abi);
+    wide.push(0x8000_0000u32);
+    wide.push(1u32);
+    wide.push(flags);
+    let row = p.intern_checked(.function, 0u32, wide.as_slice()).unwrap();
+    std.panic.assert(p.is_collector(row, 31usize) and p.is_collector(row, 32usize));
+    std.panic.assert(not p.is_collector(row, 30usize) and not p.is_collector(row, 33usize));
+}
+
 test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
     var pool = SemanticPool.new();
     let head = DeclId.new(41u32).unwrap();
@@ -1173,10 +1213,10 @@ test checked_rawtermtag_wire_codes {
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 74usize);
+            std.panic.assert(i < 74usize and code != 10u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 74usize);
+            std.panic.assert(i >= 74usize or code == 10u8);
         }
     }
 }

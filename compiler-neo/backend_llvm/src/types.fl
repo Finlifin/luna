@@ -257,7 +257,6 @@ impl:types Program {
             or .unsafe_function
             or .pure_function
             or .nf_function
-            or .nf_function_collected
             or .function => .pointer,
             .lift_op => self.kind(TermId.from_raw(data).ok_or(LlvmBackendErr.VerificationFailed)!)!,
             .effect_qualified or .type_core or .refinement => self.kind(self.child(t, 0usize)!)!,

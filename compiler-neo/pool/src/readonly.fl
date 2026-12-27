@@ -380,6 +380,20 @@ impl ReadonlyLane {
             if n == 0usize { 0u32 } else { self.raw_extra(r, n - 1usize) },
         );
 
+        if r.tag == RawTermTag.function {
+            let arity = self.raw_extra(r, 1usize).as(usize);
+            let offset = encoding.function_words(arity) + 1usize;
+            if n > offset + 1usize {
+                var bits = 0u32;
+                for i in offset..n - 1usize {
+                    bits = builtin.math.bit_or(bits, self.raw_extra(r, i));
+                }
+                return error PoolErr.InvalidPayload while not encoding.valid_collectors(
+                    arity, bits, self.raw_extra(r, n - 2usize),
+                );
+            }
+        }
+
         var roles = Roles { tag: r.tag }
         var ops = 0u32;
         for i in 0usize..n {

@@ -172,7 +172,6 @@ fn is_comptime_only_type(
         .domain_marker
         or .comptime_function
         or .nf_function
-        or .nf_function_collected
         or .lift_op
         or .contextual_code
         or .code_pattern => true,

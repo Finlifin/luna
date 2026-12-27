@@ -679,11 +679,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return false;
         }
-        if self.kind(target) == .path {
+        -- A resolved local or parameter can hold a function just as an
+        -- unresolved path can. Classification must not evaluate the head.
+        if self.kind(target) matches .path or .resolved_local or .resolved_param {
             if self.node(target).name is name? do {
                 if self.local(name) is slot? do {
                     let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
-                    return self.callable(t.core).is_some();
+                    let operand? = self.value_operand(t) else { return false; }
+                    return self.callable(operand.core).is_some();
                 }
             }
         }

@@ -280,7 +280,7 @@ impl TypePrinter {
             tag
                 == RawTermTag.val_str =>
                 out.push_str(std.fmt.format("\"{}\"", self.name(SymId.new(data))).as_str()),
-            (tag matches .nf_function_collected or .type_core) => self.child(out, children, 0usize),
+            tag == RawTermTag.type_core => self.child(out, children, 0usize),
             else => out.push_str("_"),
         }
     }
@@ -466,6 +466,9 @@ impl TypePrinter {
                 out.push_str(", ");
             }
 
+            if pool.is_collector(children.parent, i) {
+                out.push_str("...");
+            }
             self.argument_label(out, children.parent, i);
             self.child(out, children, 2usize + i);
             break while out.remaining.* == 0usize;
@@ -696,4 +699,13 @@ test object_display_separates_positional_values_from_type_metadata {
     let printer = TypePrinter { fc: fc.ref }
     let text = printer.format(TypeRef.pure_core(value));
     std.panic.assert(text.as_str() == "{flag: true, 0}");
+}
+
+test signature_display_marks_the_collected_parameter {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ty = TermId.ty_type.raw_u32();
+    let words = [ty, 3u32, ty, ty, ty, 0u32, luna_base.SymId.empty.raw_u32(), 6u32, luna_pool.COLLECTORS];
+    let sig = fc.ref.pool.intern_checked(.function, 0u32, words.as_slice()).unwrap();
+    let printer = TypePrinter { fc: fc.ref }
+    std.panic.assert(printer.format(TypeRef.pure_core(sig)).as_str() == "fn(Type, ...Type, ...Type) -> Type");
 }

@@ -22,7 +22,7 @@ Layer 1 — 无损前端（编译器 / fmt / lsp / manifest 共用）
 Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-architecture/00..04）
   pool (luna_pool)             -> base             (1+31 分页 SemanticPool + 16K 分块 Slab + TypeRef{core,env} + TermView + InferenceArena)
   body_ir (luna_body_ir)       -> base, pool       (扁平 SoA BodyIr + 懒 TypeRefColumn + Witness 槽 + BodyIrBudget)
-  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v7)
+  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v8)
   resolution (luna_resolution) -> base, pool, body_ir, fcu (唯一权威 TraitSolver + ImplOverlay + PtcSolver)
   comptime (luna_comptime)     -> base, pool, body_ir, fcu, resolution (64-bit ComptimeVal + ComptimeArena + 无指针 Slots + 32-bit Bc + 效应回调)
   elab (luna_elab)             -> base, hir, pool, body_ir, fcu, resolution, comptime (direct_passing + await_fact/BoundedStackPool + probe_candidate + Linear TrialTx)

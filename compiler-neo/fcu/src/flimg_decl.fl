@@ -1481,14 +1481,17 @@ test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
     std.panic.assert_eq(m1.builtin_callable, high_builtin_live);
     std.panic.assert(m1.abi.is_none());
 
-    -- Verify v4 format header is cleanly rejected with UnsupportedVersion.
-    bytes2[4usize].* = 4u8;
-    std
-        .panic
-        .assert(
-            image_tests.reopen(path.as_str(), bytes2.ref, abi_hash)
-                matches error FlimgErr.UnsupportedVersion,
-        );
+    -- Earlier images, including the v7 collector wrapper, must be
+    -- rebuilt before the new function signature decoder sees them.
+    for version in [4u8, 7u8] {
+        bytes2[4usize].* = version;
+        std
+            .panic
+            .assert(
+                image_tests.reopen(path.as_str(), bytes2.ref, abi_hash)
+                    matches error FlimgErr.UnsupportedVersion,
+            );
+    }
 
     std.fs.remove_file(path.as_str()).unwrap();
 }

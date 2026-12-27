@@ -173,7 +173,6 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if kind == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
                 let nested_path = path or (is_reach_refinement and i == 2usize);
-                let open_child = open_function and tag == RawTermTag.nf_function_collected and i == 0usize;
                 let w =
                     self
                         .run(
@@ -182,7 +181,6 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             args,
                             inner_depth,
                             .receiver = receiver,
-                            .open_function = open_child,
                             .path = nested_path,
                         )!
                         .raw_u32();
@@ -652,7 +650,8 @@ test opening_a_qualified_signature_consumes_only_its_outer_frame {
     var pool = SemanticPool.new();
     let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let nested = pool.intern(.function, 0u32, [local.raw_u32(), 0u32].as_slice());
-    let sig = pool.intern(.function, 0u32, [local.raw_u32(), 1u32, nested.raw_u32(), 0u32].as_slice());
+    let words = [local.raw_u32(), 1u32, nested.raw_u32(), 0u32, luna_base.SymId.empty.raw_u32(), 1u32, encoding.COLLECTORS];
+    let sig = pool.intern_checked(.function, 0u32, words.as_slice()).unwrap();
     let args = [TypeRef.pure_core(TermId.ty_i32)];
     var wrapped = sig;
     for
@@ -665,12 +664,11 @@ test opening_a_qualified_signature_consumes_only_its_outer_frame {
     {
         wrapped = pool.alloc_term(tag, wrapped.raw_u32());
     }
-    let collected = pool.intern(.nf_function_collected, 0u32, [wrapped.raw_u32(), 7u32].as_slice());
-    let closed = pool.subst_term(collected, args.as_slice());
-    std.panic.assert_eq(closed.core, collected);
+    let closed = pool.subst_term(wrapped, args.as_slice());
+    std.panic.assert_eq(closed.core, wrapped);
     let opened = pool.try_instantiate(closed, args.as_slice(), .open_function = true).unwrap();
     let bare = pool.function_core(opened.core).unwrap();
-    std.panic.assert_eq(pool.extra_word(opened.core, 1usize).unwrap(), 7u32);
+    std.panic.assert(pool.is_collector(opened.core, 0usize));
     std.panic.assert_eq(pool.extra_word(bare, 0usize).unwrap(), TermId.ty_i32.raw_u32());
     std.panic.assert_eq(pool.extra_word(bare, 2usize).unwrap(), nested.raw_u32());
 }

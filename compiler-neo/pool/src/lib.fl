@@ -17,7 +17,7 @@ pub use abi.{
     digest_to_non_zero_u128,
     non_zero_digest,
 }
-pub use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
+pub use encoding.{Info, PoolErr, Roles, Word, C_ELLIPSIS, COLLECTORS, data_is_decl, data_is_symbol, data_is_term}
 pub use layout.{NominalKind, PoolLayoutWorld}
 pub use mapped_bytes.MappedBytes;
 pub use probe.{TermProbe, term_capacity}

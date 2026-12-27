@@ -707,7 +707,7 @@ fn decode_term_in(
     }
 }
 
--- FLIM7 term-section tail. The first 16 control bytes are mirrored so
+-- FLIM8 term-section tail. The first 16 control bytes are mirrored so
 -- any group can be probed without an unaligned typed pointer or overrun.
 struct TermTable {
     ctrl: Vec<u8>,

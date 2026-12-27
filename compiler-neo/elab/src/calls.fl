@@ -36,6 +36,8 @@ struct Argument {
     defaulted: bool = false,
     by_ref: bool = false,
     via_protocol: bool = false,
+    item_start: usize = 0usize,
+    item_count: usize = 0usize,
     extended: bool = false,
     c_argument: bool = false,
     static_input: bool = false,
@@ -1288,6 +1290,186 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 matches .proved(_));
     }
 
+    -- Function values and declaration-backed calls use the same
+    -- signature. Syntax-only consumers have the original formal list.
+    fn collects_at(
+        *self,
+        signature: ?TermId,
+        input: UnitInput,
+        params: Slice<HirNodeId>,
+        index: usize,
+    ) -> bool {
+        if signature is sig? do {
+            return fc.pool.is_collector(sig, index);
+        }
+        index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16)
+    }
+
+    -- Classify a candidate without evaluating any argument or committing
+    -- a witness. An unresolved domain remains a possible destination.
+    fn property_candidate(
+        *self,
+        sig: TermId,
+        index: usize,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> !ElabErr bool {
+        let formal = self.signature_term(sig, 2usize + index)!;
+        let applied? = self.apply_type(formal, metas, env) else { return true; }
+        let tag = fc.pool.tag_of(applied.core);
+        return true while tag matches .record or .bound or .bound_large or .comptime_call or .associated_type;
+        return false while (self.product_fields(applied)!).is_some();
+        let iface? = ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector") else { return false; }
+        (self.trial_method(applied, iface, Slice<TypeRef>.empty(), false)!).is_some()
+    }
+
+    -- Direct whole arguments, a receiver, and a trailing lambda own
+    -- their formal before either collection protocol chooses a slot.
+    -- This pass looks at names only. Keep evaluation in source order.
+    fn reserved_parameters(
+        *self,
+        n: HirNode,
+        count: usize,
+        input: UnitInput,
+        params: Slice<HirNodeId>,
+        args: Slice<Argument>,
+    ) -> !ElabErr Vec<bool> {
+        var reserved = Vec<bool>.with_capacity(count);
+        for j in 0usize..count {
+            reserved.push(parameter_at(args, j));
+        }
+        for i in 1usize..n.children.len_usize() {
+            let item = self.node(self.child(n, i)!);
+            continue while not (item.element matches .clause(.named_argument));
+            var matched = false;
+            for j in 0usize..params.len().min(count) {
+                continue while input.hir.node(params[j].*).unwrap().name != item.name;
+                return error ElabErr.InvalidCall while reserved.get(j).unwrap();
+                reserved.set(j, true);
+                matched = true;
+                break;
+            }
+            return error ElabErr.InvalidCall while not matched;
+        }
+        reserved
+    }
+
+    fn property_destination(
+        *self,
+        n: HirNode,
+        sig: TermId,
+        reserved: Slice<bool>,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+    ) -> !ElabErr ?usize {
+        var properties = false;
+        for i in 1usize..n.children.len_usize() {
+            let item = self.node(self.child(n, i)!);
+            if item.element matches .clause(.property) {
+                properties = true;
+                break;
+            }
+        }
+        var total = 0usize;
+        var only: ?usize = null;
+        for i in 0usize..reserved.len() {
+            continue while reserved[i].* or not fc.pool.is_collector(sig, i);
+            only = i;
+            total += 1usize;
+        }
+        if total <= 1usize {
+            return only while properties or n.children.len_usize() == 1usize;
+            return null;
+        }
+        var selected: ?usize = null;
+        for i in 0usize..reserved.len() {
+            continue while reserved[i].* or not fc.pool.is_collector(sig, i);
+            continue while not (self.property_candidate(sig, i, metas, env)!);
+            if selected.is_some() {
+                return error self.reject(
+                    .Ambiguous, luna_base.diag_codes.E2601, "multiple collectors can receive these properties",
+                );
+            }
+            selected = i;
+        }
+        return error ElabErr.InvalidCall while properties and selected.is_none();
+        selected
+    }
+
+    -- Count only inputs whose destination is fixed without running a
+    -- producer. A single positional pack takes the remainder between
+    -- anchors. Multiple packs require widths for all but one destination.
+    fn partition_collectors(
+        *self,
+        n: HirNode,
+        sig: TermId,
+        count: usize,
+        input: UnitInput,
+        params: Slice<HirNodeId>,
+        reserved: Slice<bool>,
+        properties: ?usize,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        c_variadic: bool,
+    ) -> !ElabErr Vec<usize> {
+        var widths = Vec<usize>.with_capacity(count);
+        for j in 0usize..count {
+            widths.push(0usize);
+        }
+        var supplied = 0usize;
+        var spread = false;
+        for i in 1usize..n.children.len_usize() {
+            let item = self.node(self.child(n, i)!);
+            continue while item.element matches .clause(.property) or .clause(.named_argument);
+            if item.element matches .clause(.expand_argument) { spread = true; }
+            supplied += 1usize;
+        }
+
+        var fixed = 0usize;
+        var destinations = Vec<usize>.new();
+        for j in 0usize..count {
+            continue while reserved[j].* or properties == j;
+            if fc.pool.is_collector(sig, j) {
+                destinations.push(j);
+            } else if j >= params.len() or not has(input.hir.node(params[j].*).unwrap().flags, 4u16) {
+                fixed += 1usize;
+            }
+        }
+        let available = supplied.saturating_sub(fixed);
+        if destinations.len() == 1usize and not c_variadic {
+            widths.set(destinations.get(0usize).unwrap(), available);
+            return widths;
+        }
+        return widths while destinations.is_empty() or available == 0usize;
+        var remaining = available;
+        var open: ?usize = null;
+        for j in 0usize..destinations.len() {
+            let index = destinations.get(j).unwrap();
+            let formal = self.signature_term(sig, 2usize + index)!;
+            if self.apply_type(formal, metas, env) is domain? do {
+                if self.product_fields(domain)! is product? do {
+                    -- The producer's expanded width is checked when
+                    -- elaborating the supplied tuple. Never count a
+                    -- producer as one tuple field to guess a partition.
+                    return error ElabErr.UnresolvedMandatoryObligation while spread and product.len > 0usize;
+                    widths.set(index, product.len);
+                    remaining = remaining.checked_sub(product.len).ok_or(ElabErr.InvalidCall)!;
+                    continue;
+                }
+            }
+            if open.is_some() or c_variadic {
+                return error self.reject(
+                    .Ambiguous, luna_base.diag_codes.E2601, "ambiguous positional collector partition",
+                );
+            }
+            open = index;
+        }
+        if open is index? do {
+            widths.set(index, remaining);
+        }
+        widths
+    }
+
     fn order_args(
         *self,
         n: HirNode,
@@ -1296,40 +1478,40 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         params: Slice<HirNodeId>,
         args: *Vec<Argument>,
         items: *Vec<HirNodeId>,
+        .signature: ?TermId = null,
+        .metas: Slice<InferTermId> = Slice<InferTermId>.empty(),
+        .env: RuntimeEnvId = RuntimeEnvId.empty,
         .c_variadic: bool = false,
         .ext_call: bool = false,
         .ext_items: ?*Vec<HirNodeId> = null,
     ) -> !ElabErr void {
-        var ext_variadic: ?usize = null;
-        if ext_call {
-            var first_var: ?usize = null;
-            var last_var: ?usize = null;
-            var var_count = 0usize;
-            for j in 0usize..params.len() {
-                let param = input.hir.node(params[j].*).unwrap();
-                continue while not has(param.flags, 256u16);
-                if first_var.is_none() {
-                    first_var = j;
-                }
-                last_var = j;
-                var_count += 1usize;
-            }
-            if var_count >= 2usize {
-                ext_variadic = last_var;
-            } else if var_count == 1usize {
-                var has_property = false;
-                for i in 1usize..n.children.len_usize() {
-                    if self.node(self.child(n, i)!).element matches .clause(.property) {
-                        has_property = true;
-                        break;
-                    }
-                }
-                if has_property or n.children.len_usize() == 1usize {
-                    ext_variadic = first_var;
-                }
+        var reserved = Vec<bool>.new();
+        for i in 0usize..count {
+            if self.collects_at(signature, input, params, i) {
+                reserved = self.reserved_parameters(n, count, input, params, args.as_slice())!;
+                break;
             }
         }
+        let ext_variadic: ?usize = if ext_call {
+            self.property_destination(n, signature.ok_or(ElabErr.InvalidCall)!, reserved.as_slice(), metas, env)!
+        } else {
+            null
+        }
 
+        var has_positional_collector = false;
+        for i in 0usize..count {
+            if ext_variadic != i and reserved.get(i) != true and self.collects_at(signature, input, params, i) {
+                has_positional_collector = true;
+            }
+        }
+        var remaining = Vec<usize>.new();
+        if has_positional_collector {
+            if signature is sig? do {
+                remaining = self.partition_collectors(
+                    n, sig, count, input, params, reserved.as_slice(), ext_variadic, metas, env, c_variadic,
+                )!;
+            }
+        }
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
             var source = self.child(n, i)!;
@@ -1340,7 +1522,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if arg.element matches .clause(.property) {
                     let ext_idx? = ext_variadic else { return error ElabErr.InvalidCall; }
                     let out = ext_items.ok_or(ElabErr.InvalidCall)!;
-                    if out.is_empty() and not parameter_at(args.as_slice(), ext_idx) {
+                    if out.is_empty() {
+                        return error ElabErr.InvalidCall while parameter_at(args.as_slice(), ext_idx);
                         args
                             .push(
                                 Argument {
@@ -1357,8 +1540,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if (arg.element matches .clause(.expand_argument)) and ext_variadic.is_some() {
                     let ext_idx = ext_variadic.unwrap();
                     let out = ext_items.ok_or(ElabErr.InvalidCall)!;
-                    if not out.is_empty() or ext_idx == 0usize {
-                        if out.is_empty() and not parameter_at(args.as_slice(), ext_idx) {
+                    if not out.is_empty() or not has_positional_collector {
+                        if out.is_empty() {
+                            return error ElabErr.InvalidCall while parameter_at(args.as_slice(), ext_idx);
                             args
                                 .push(
                                     Argument {
@@ -1387,17 +1571,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 source = self.child(arg, 0usize)!;
             } else {
                 while index < count {
-                    if index < params.len() {
-                        let param = input.hir.node(params[index].*).unwrap();
-
-                        if has(param.flags, 4u16) or ext_variadic == index {
+                    if ext_variadic == index or reserved.get(index) == true or (index < params.len()
+                        and has(input.hir.node(params[index].*).unwrap().flags, 4u16))
+                    {
+                        index += 1usize;
+                        continue;
+                    }
+                    if self.collects_at(signature, input, params, index) {
+                        -- A named whole value bypasses collection. A C
+                        -- ellipsis, if present, follows every fixed input.
+                        if remaining.get(index) == 0usize {
                             index += 1usize;
                             continue;
                         }
-
-                        if has(param.flags, 256u16) {
-                            break;
-                        }
+                        break;
                     }
 
                     break while not parameter_at(args.as_slice(), index);
@@ -1411,14 +1598,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue;
                 }
 
-                if index < params.len() and has(input.hir.node(params[index].*).unwrap().flags, 256u16) {
-                    if items.is_empty() {
-                        return error ElabErr.InvalidCall while parameter_at(args.as_slice(), index);
-                        args.push(Argument { source: source, index: index, via_protocol: true });
+                if index < count and self.collects_at(signature, input, params, index) {
+                    if remaining.get(index) is available? do {
+                        remaining.set(index, available - 1usize);
+                    }
+                    if not parameter_at(args.as_slice(), index) {
+                        args.push(Argument {
+                            source: source, index: index, via_protocol: true,
+                            item_start: items.len(), item_count: 1usize,
+                        });
                     } else {
-                        -- A single collector represents one contiguous run of source arguments.
-                        return error ElabErr.InvalidCall while args.get(args.len() - 1usize).unwrap().index
-                            != index;
+                        let last = args.len() - 1usize;
+                        let prior = args.get(last).unwrap();
+                        return error ElabErr.InvalidCall while prior.index != index
+                            or not prior.via_protocol or prior.extended;
+                        args[last].item_count.* += 1usize;
                     }
 
                     items.push(source);
@@ -1434,12 +1628,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         for i in 0usize..count {
             continue while parameter_at(args.as_slice(), i);
+            if self.collects_at(signature, input, params, i) {
+                let source = if i < params.len() { params[i].* } else { self.child(n, 0usize)! }
+                args.push(Argument {
+                    source: source, index: i, via_protocol: true, extended: ext_variadic == i,
+                });
+                continue;
+            }
             return error ElabErr.InvalidCall while i >= params.len();
-
             let param = input.hir.node(params[i].*).unwrap();
-            if has(param.flags, 4u16) or has(param.flags, 256u16) {
-                let is_ext = ext_call and ext_variadic == i;
-                args.push(Argument { source: params[i].*, index: i, via_protocol: true, extended: is_ext });
+            if has(param.flags, 4u16) {
+                args.push(Argument { source: params[i].*, index: i, via_protocol: true });
                 continue;
             }
 
@@ -1935,11 +2134,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 params,
                 args.ref,
                 items.ref,
+                .signature = sig,
+                .metas = metas,
+                .env = env,
                 .c_variadic = c_variadic,
                 .ext_call = is_ext_call,
                 .ext_items = ext_items.ref,
             )! {
             err => {
+                return error err while err == ElabErr.Ambiguous;
                 let msg =
                     std.fmt.format("arguments do not match the callable signature ({} parameters)", count);
                 var d =
@@ -2187,7 +2390,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             let target_type = self.reduce_type_call(applied)!;
 
-            let param = clauses.input.hir.node(params[arg.index].*).unwrap();
             let value = if arg.extended {
                 if fc.pool.tag_of(target_type.core) == RawTermTag.record {
                     let source = self.record_items(n, ext_items.as_slice(), target_type, self.site.*)!;
@@ -2195,9 +2397,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     self.collect_extended(n, target_type, ext_items.as_slice())!
                 }
-            } else if has(param.flags, 256u16) {
-                self.collect_spread(n, target_type, items.as_slice())!
+            } else if fc.pool.is_collector(sig, arg.index) {
+                let part = items.as_slice().slice(arg.item_start, arg.item_start + arg.item_count).ok_or(ElabErr.InvalidCall)!;
+                self.collect_spread(n, target_type, part)!
             } else {
+                return error ElabErr.InvalidCall while arg.index >= params.len();
+                let param = clauses.input.hir.node(params[arg.index].*).unwrap();
                 let d = target_decl.ok_or(ElabErr.InvalidCall)!;
                 self.implicit_argument(n, target_type, param.name.ok_or(ElabErr.InvalidCall)!, d)!
             }
@@ -3479,4 +3684,89 @@ test structural_projection_does_not_require_prior_body_publication {
             err => std.panic.panic("projection failed {} {} {}", i, code, err'tag_name),
         }
     }
+}
+
+test indirect_collector_calls_use_signature_without_formal_hir {
+    var code = 0u16;
+    let src =
+        "struct Group where T {} pub const Tuple: pure comptime fn<...Es: Group<Type>> -> Type = .Tuple'builtin; "
+        "fn run(call: fn(...args: Tuple<u8,bool>) -> u32) -> u32 { call(4u8, true) }";
+    let body = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("indirect collector failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.tuple));
+}
+
+test extended_calls_reject_ambiguous_property_destinations {
+    var code = 0u16;
+    let src =
+        "fn accept(...a: A, ...b: B) where A, B; "
+        "fn run() { accept { flag: true }; }";
+    std.panic.assert(expr_tests.program(src, code.ref) matches error ElabErr.Ambiguous);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2601.number);
+}
+
+test collector_partitions_use_fixed_anchors_and_preserve_independent_packs {
+    var code = 0u16;
+    let src =
+        "struct Group where T {} pub const Tuple: pure comptime fn<...Es: Group<Type>> -> Type = .Tuple'builtin; "
+        "fn direct(...a: Tuple<u8>, fixed: u16, ...b: Tuple<bool,u32>) -> u32; "
+        "fn run(f: fn(...a: Tuple<u8>, fixed: u16, ...b: Tuple<bool,u32>) -> u32) -> u32 { "
+        "    direct(1u8, 2u16, true, 3u32) + f(4u8, 5u16, false, 6u32) "
+        "}";
+    let body = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("positional partition failed {} {}", code, err'tag_name),
+    }
+    var tuples = 0usize;
+    for i in 0usize..body.ops_slice().len() {
+        if body.ops_slice()[i].* == RawOp.tuple { tuples += 1usize; }
+    }
+    std.panic.assert_eq(tuples, 4usize);
+}
+
+test dual_collectors_route_properties_by_domain_on_direct_and_indirect_calls {
+    var code = 0u16;
+    let src =
+        "struct Group where T {} pub const Tuple: pure comptime fn<...Es: Group<Type>> -> Type = .Tuple'builtin; "
+        "struct Props {} trait ExtendedVariadicCollector {} "
+        "impl ExtendedVariadicCollector for Props { "
+        "    fn extended_variadic_init() -> u32 { 0u32 } "
+        "    fn extended_variadic_collect(tmp: *u32, properties: Ps) -> Props where Ps { Props {} } "
+        "} "
+        "fn direct(...a: Tuple<u32>, ...p: Props) -> u32; "
+        "fn run(f: fn(...p: Props, ...a: Tuple<u32>) -> u32) -> u32 { "
+        "    let alias = f; "
+        "    direct { 1u32, flag: true } + f { 2u32, flag: false } + alias { 3u32, flag: true } "
+        "}";
+    let body = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("property routing failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.witnesses_slice().len(), 3usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.tuple));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.anon_record));
+}
+
+test explicit_whole_records_reserve_slots_before_property_routing {
+    var code = 0u16;
+    let src =
+        "fn accept(...a: A, ...b: B) -> u32 where A, B; "
+        "fn run() -> u32 { "
+        "    accept { .b = { right: true }, .a = { left: 1u32 } } "
+        "    + accept { .a = { left: 2u32 }, right: false } "
+        "    + accept { left: 3u32, .b = { right: true } } "
+        "}";
+    let body = expr_tests.program(src, code.ref)! {
+        err => std.panic.panic("explicit record routing failed {} {}", code, err'tag_name),
+    }
+    var records = 0usize;
+    for i in 0usize..body.ops_slice().len() {
+        if body.ops_slice()[i].* == RawOp.anon_record { records += 1usize; }
+    }
+    std.panic.assert_eq(records, 6usize);
+    std.panic.assert(body.witnesses_slice().is_empty());
+
+    let duplicate =
+        "fn accept(...a: A, ...b: B) where A, B; "
+        "fn run() { accept { .a = { left: true }, flag: true, .b = { right: false } }; }";
+    std.panic.assert(expr_tests.program(duplicate, code.ref) matches error ElabErr.InvalidCall);
 }

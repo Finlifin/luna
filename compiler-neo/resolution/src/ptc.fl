@@ -182,8 +182,7 @@ impl PtcTypeKind {
             or .comptime_function
             or .unsafe_function
             or .pure_function
-            or .nf_function
-            or .nf_function_collected => .function,
+            or .nf_function => .function,
             .optional
             or .lift_op
             or .error_qualified

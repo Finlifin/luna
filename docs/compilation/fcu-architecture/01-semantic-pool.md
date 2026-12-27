@@ -413,8 +413,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 36 | `ComptimeFunction(Box<Term>)` | `6` `ComptimeFunction` | `inner: TermId` | `0` | `inner` 必为 `Function` |
 | 38 | `UnsafeFunction(Box<Term>)` | `7` `UnsafeFunction` | `inner: TermId` | `0` | 不可与 `PureFunction` 嵌套 |
 | 39 | `PureFunction(Box<Term>)` | `8` `PureFunction` | `inner: TermId` | `0` | 不可与 `UnsafeFunction` 嵌套 |
-| 37a | `NormalFormFunction(inner, None)` | `9` `NfFnNoCollector` | `inner: TermId` | `0` | 零变参收集器 |
-| 37b | `NormalFormFunction(inner, Some(i))` | `10` `NfFnCollected` | `extra_idx` | `[inner: TermId, collector_idx: u32]` | `collector_idx` 与值域无关 |
+| 37 | `NormalFormFunction(inner)` | `9` `NfFn` | `inner: TermId` | `0` | 由内部函数签名描述收集参数，旧标签 `10` 保留不用 |
 | 14a | `Nominal { decl, args: [] }` | `11` `NominalNullary` | `decl: DeclId` | `0` | **高频零 extra 快路径**（`Layout`/`AllocErr` 等） |
 | 14b | `Nominal { decl, args }` (`len>0`) | `12` `Nominal` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | 结构体/枚举/Newtype 通用实例化 |
 | 15a | `TraitObject { iface, args: [] }` | `13` `TraitObjNullary` | `interface: DeclId` | `0` | `dyn Trait` 零参数快路径 |
@@ -422,7 +421,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 16a | `NormalForm { head, Type, args }` | `15` `NormalFormType` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | **通用 NF 头（含 `Tuple`/`List`/`Array` 及用户 NF）** |
 | 16b | `NormalForm { head, ComptimeValue, args }` | `16` `NormalFormValue` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
 | 16c | `NormalForm { head, Runtime, args }` | `17` `NormalFormRuntime` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
-| 40 | `Function { parameters, result }` | `18` `Function` | `extra_idx` | `[result: TermId, param_len: u32, param_tys: TermId[param_len], packed_sorts: u32[ceil(param_len/16)]]` | 每参数 2-bit `Sort`，引入 1 层 de Bruijn 帧 |
+| 40 | `Function { parameters, result }` | `18` `Function` | `extra_idx` | `[result: TermId, param_len: u32, param_tys: TermId[param_len], packed_sorts: u32[ceil(param_len/16)], (abi: SymId, (collector_bits: u32[]?, flags: u32)?)?]` | 每参数 2-bit `Sort`，引入 1 层 de Bruijn 帧 |
 | 2 | `ErrorResult { errors, result }` | `19` `ErrorResult` | `extra_idx` | `[result: TermId, err_len: u32, errors: TermId[err_len]]` | 构造期扁平化嵌套、去重、按规范序排序；空行退化为 `result` |
 | 3 | `DeferredErrorResult { errors, result }` | `20` `DeferredErrorResult` | `extra_idx` | `[errors_list: TermId, result: TermId]` | 已知错误层外提至外层 `ErrorResult` |
 | 7 | `Computation { effects, result }` | `21` `Computation` | `extra_idx` | `[result: TermId, op_count: u32, (op_decl: DeclId, arg_len: u32, args: TermId[arg_len])*]` | 保留 handler 层次顺序，不无证据去重 |
@@ -475,6 +474,10 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 58 | `ClosureSnapshot { factory, args }` | `69` `ValClosureSnap` | `extra_idx` | `[factory: DeclId, len: u32, args: TermId[len]]` | 不可变捕获常量图工厂 |
 | 59 | `ClosureValue { ty, body, captures }` | `70` `ValClosure` | `extra_idx` | `[ty: TermId, body_sexpr: SymId, cap_len: u32, captures: TermId[cap_len]]` | alpha 归一化 staged 闭包值 |
 | 62 | `Value { store: u64, index: u64 }` | `71` `ValStoreHandle` | `extra_idx` | `[store_lo: u32, store_hi: u32, idx_lo: u32, idx_hi: u32]` | 仅限进程内不透明值句柄；`.flimg` 写盘明确拒绝 |
+
+FLIM v8 在普通函数签名中保存每个形参的收集标志。没有显式 ABI 且没有收集入口时省略尾部。只有收集入口时，ABI 符号使用 `SymId.empty`。重定位仅处理 ABI 符号。尾部包含位图或 C 省略号时，最后一字的第 0 位表示 C 省略号，第 1 位表示存在位图，两者互相独立。位图占 `ceil(param_len / 32)` 个标量字，第 `i` 个形参对应第 `i / 32` 个字中的第 `i % 32` 位。禁止空位图和索引超出形参数量的置位，构造与挂载使用相同的形状检查。旧版镜像需要重新构建。
+
+Flurry 收集形参保留完整的域和排序槽，C 省略号不占固定形参。类型实例化保留所有收集位。调用以实例化后的域选择位置或属性入口，签名不预先规定属性入口的顺序。对普通函数，尖括号应用只绑定子句，圆括号调用再处理位置输入。对 NF 头，尖括号应用直接提供位置形参。由常量绑定提供的 NF 头也保留声明签名，挂载时按该签名识别收集入口。
 
 ### 4.2 `Sort` 查询与 O(1) 分类
 

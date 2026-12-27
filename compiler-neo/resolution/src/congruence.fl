@@ -300,7 +300,6 @@ fn constructor(tag: RawTermTag) -> bool {
         or .unsafe_function
         or .pure_function
         or .nf_function
-        or .nf_function_collected
         or .nominal_nullary
         or .nominal
         or .trait_object_nullary

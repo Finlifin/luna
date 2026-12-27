@@ -115,7 +115,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 break;
             }
         }
-        fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+        fc.pool.tag_of(inner) matches .comptime_function or .nf_function
     }
 
     fn closure(

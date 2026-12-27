@@ -612,7 +612,6 @@ fn eval_has_field(pool: *SemanticPool, g: *TheoryGraph, tr: TypeRef, field: SymI
         or .unsafe_function
         or .pure_function
         or .nf_function
-        or .nf_function_collected
         or .trait_object_nullary
         or .trait_object
         or .error_qualified
@@ -751,7 +750,6 @@ fn eval_not_sized(pool: *SemanticPool, ty: TermId, depth: usize) -> NotSizedEval
         .domain_marker
         or .comptime_function
         or .nf_function
-        or .nf_function_collected
         or .lift_op
         or .contextual_code
         or .code_pattern => .comptime_only,

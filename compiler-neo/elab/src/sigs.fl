@@ -512,7 +512,7 @@ fn is_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
             break;
         }
     }
-    fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+    fc.pool.tag_of(inner) matches .comptime_function or .nf_function
 }
 
 fn is_pure_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
@@ -535,7 +535,7 @@ fn is_pure_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
         } else if tag == RawTermTag.unsafe_function {
             let next? = TermId.from_raw(fc.pool.data_of(inner)) else { break; }
             inner = next;
-        } else if tag matches .comptime_function or .nf_function or .nf_function_collected {
+        } else if tag matches .comptime_function or .nf_function {
             has_comptime = true;
             let next? = TermId.from_raw(fc.pool.data_of(inner)) else { break; }
             inner = next;
