@@ -54,6 +54,7 @@ struct Revision {
     reused_receivers: usize = 0usize,
     reused_indices: usize = 0usize,
     warm_revisions: usize = 0usize,
+    initial_capacity: ?luna_fcu.CapacityTelemetry = null,
     incremental: bool = false,
     -- Distinct input and output flags. A repaired contract wave can
     -- subsequently fail in body checking with a different retry point.

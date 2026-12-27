@@ -1,7 +1,7 @@
 -- Protocol stdout belongs exclusively to the selected transport.
 use arguments.Arguments;
 use cli.{ServeProtocol, Tree}
-use luna_driver.{DriverEngine, serve_stdio}
+use luna_driver.{DriverEngine, ResidentWatermarks, serve_stdio}
 use std.mem.AllocErr;
 use std.prelude.*;
 
@@ -26,6 +26,9 @@ fn dispatch(protocol: ServeProtocol, args: *Arguments, engine: *DriverEngine) ->
         .lsp_stdio => "lsp",
         .mcp_stdio => "mcp",
         .rpc_json => "rpc",
+    }
+    if mode == "lsp" {
+        engine.set_resident_watermarks(ResidentWatermarks.editor_watermarks());
     }
     serve_stdio(
         engine,

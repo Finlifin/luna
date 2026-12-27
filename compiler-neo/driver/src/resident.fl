@@ -55,6 +55,8 @@ pub struct ResidentWatermarks {
     pub max_string_bytes: usize = 536_870_912usize,
     pub max_body_ratio: usize = 4usize,
     pub max_warm_revisions: usize = 256usize,
+    pub max_growth_bytes: usize = usize.MAX,
+    pub max_pool_chunks: u32 = u32.MAX,
     pub max_slot_epoch: u32 = SLOT_EPOCH_HIGH_WATER,
 }
 
@@ -63,7 +65,23 @@ derive Copy, Clone, Eq, Debug for ResidentWatermarks;
 impl ResidentWatermarks {
     pub pure fn default_watermarks() -> Self = Self {}
 
-    pub pure fn exceeded(self, telemetry: CapacityTelemetry, warm_revisions: usize) -> bool {
+    -- Interactive edits often reuse all but a handful of interned rows.
+    -- Budget growth since the last cold world, with an age backstop for
+    -- costs outside telemetry and a separate guard for sparse writer IDs.
+    pub pure fn editor_watermarks() -> Self = Self {
+        max_warm_revisions: 2048usize,
+        max_growth_bytes: 33_554_432usize,
+        max_pool_chunks: 65_536u32,
+    }
+
+    pub pure fn exceeded(
+        self,
+        telemetry: CapacityTelemetry,
+        warm_revisions: usize,
+        .growth: usize = 0usize,
+        .chunks: u32 = 0u32,
+    ) -> bool {
+        return true while growth > self.max_growth_bytes or chunks >= self.max_pool_chunks;
         return true while telemetry.local_terms > self.max_local_terms;
         return true while telemetry.string_bytes > self.max_string_bytes;
         let body_limit = telemetry.decl_count.saturating_mul(self.max_body_ratio);
@@ -71,6 +89,18 @@ impl ResidentWatermarks {
         return true while warm_revisions >= self.max_warm_revisions;
         telemetry.max_slot_epoch >= self.max_slot_epoch
     }
+}
+
+-- Growth in exposed payload, not allocator RSS. A smaller replacement
+-- table must not offset growth in an unrelated append-only pool.
+pure fn growth_bytes(first: CapacityTelemetry, now: CapacityTelemetry) -> usize {
+    let rows = now.local_terms.saturating_sub(first.local_terms);
+    let labels = now.string_count.saturating_sub(first.string_count);
+    let words = now.summary_extra_words.saturating_sub(first.summary_extra_words);
+    now.string_bytes.saturating_sub(first.string_bytes)
+        .saturating_add(rows.saturating_mul(Type.size_of(luna_pool.Info)))
+        .saturating_add(labels.saturating_mul(Type.size_of(str)))
+        .saturating_add(words.saturating_mul(Type.size_of(u32)))
 }
 
 struct WatchedDirectory {
@@ -269,6 +299,7 @@ struct Epoch {
     root: AnalUnit,
     world: Fcu,
     warm_revisions: usize = 0usize,
+    initial_capacity: ?CapacityTelemetry = null,
     code: i32,
     messages: Vec<CompilerDiag>,
 }
@@ -581,6 +612,7 @@ fn adopt(
         }
         return;
     }
+    rev.initial_capacity.* = epoch.initial_capacity;
     let baseline_bytes = epoch.baseline_bytes;
     if rev.syntax_budget.* != 0usize {
         rev.previous_syntax.* = epoch.syntax;
@@ -863,7 +895,19 @@ impl Session {
                     and (product == .editor or product == need or (self.editor.* and product == .typed));
                 if semantic or product == need or self.editor.* {
                     picked = true;
-                    if not self.watermarks.*.exceeded(prev.world.capacity_telemetry(), prev.warm_revisions.*) {
+                    let limits = self.watermarks.*;
+                    let usage = prev.world.capacity_telemetry();
+                    let first = prev.initial_capacity.unwrap_or(usage);
+                    let growth = growth_bytes(first, usage);
+                    let chunks = prev.world.pool.allocated_chunk_count();
+                    if timings.is_enabled() {
+                        eprintln(
+                            "[resident] capacity revisions={} growth={} chunks={}",
+                            prev.warm_revisions.*, growth, chunks,
+                        );
+                    }
+                    if not limits.exceeded(usage, prev.warm_revisions.*, .growth = growth, .chunks = chunks) {
+                        prev.initial_capacity.* = first;
                         prev.front_only.* = not semantic and product != need;
                         candidate = next;
                         continue;
@@ -1064,6 +1108,7 @@ impl Session {
                     root: root,
                     world: fc,
                     warm_revisions: revision.warm_revisions,
+                    initial_capacity: revision.initial_capacity,
                     retry_from: revision.retry_from,
                     failures: if revision.retry_from.is_some() {
                         revision.failures
@@ -1188,4 +1233,50 @@ test resident_watermarks_trigger_cold_rebuild_and_reuse_body_slots {
     std
         .panic
         .assert_eq(eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies, initial_bodies);
+}
+
+test editor_watermarks_bound_growth_independently_of_revision_age {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let request = SemanticRequest { path: root.as_str() }
+    var live = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    live.ref.state.editor.* = true;
+    var limits = ResidentWatermarks.editor_watermarks();
+    live.set_resident_watermarks(limits);
+    let initial = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(initial.exit_code, 0i32);
+    let age = ResidentWatermarks.default_watermarks().max_warm_revisions;
+    for i in 0usize..(age + 1usize) {
+        let text = if i % 2usize == 0usize {
+            "pub fn other() -> bool { false }"
+        } else {
+            "pub fn other() -> bool { true }"
+        }
+        live.set_overlay(path.as_str(), text).unwrap();
+        let result = live.execute_semantic(.check_cmd, request).unwrap();
+        std.panic.assert_eq(result.exit_code, 0i32);
+    }
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 0usize);
+    std.panic.assert_eq(live.ref.state.epochs[0usize].warm_revisions.*, age + 1usize);
+
+    -- A new identifier increases the interned string payload. The next
+    -- changed revision must retire this world and start a fresh baseline.
+    live.set_overlay(path.as_str(), "pub fn distinct_after_churn() -> bool { true }").unwrap();
+    let renamed = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(renamed.exit_code, 0i32);
+    limits.max_growth_bytes = 0usize;
+    live.set_resident_watermarks(limits);
+    live.set_overlay(path.as_str(), "pub fn other() -> bool { true }").unwrap();
+    let fresh = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(fresh.exit_code, 0i32);
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 1usize);
+    std.panic.assert_eq(live.ref.state.epochs[0usize].warm_revisions.*, 0usize);
+    std.panic.assert(live.ref.state.epochs[0usize].initial_capacity.is_none());
+
+    limits.max_pool_chunks = 0u32;
+    live.set_resident_watermarks(limits);
+    live.set_overlay(path.as_str(), "pub fn other() -> bool { 1u32 }").unwrap();
+    let broken = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 2usize);
 }
