@@ -16,7 +16,11 @@ where
     quote alloc: lift *A,
     requires Id<alloc> == Id<DefaultAllocator.default>,
 {
-    fn clone(*self) -> Self {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*'reach
+    }
+
+    fn clone(*self) -> &self.*'reach Self {
         self.try_clone()
     }
 }
@@ -41,7 +45,7 @@ where
         }
         var i: usize = 0usize;
         while i < len_a {
-            let same = slot_ptr<T>(self.header.*, i).eq(slot_ptr<T>(other.header.*, i));
+            let same = T.as(Eq).eq(slot_ptr<T>(hdr_a, i), slot_ptr<T>(hdr_b, i));
             if not same {
                 return false;
             }
@@ -177,7 +181,11 @@ where
 {
     assoc Iter: Type = ThinVecIter<T, .A = A, .allocator = alloc>;
 
-    fn into_iter(self) -> ThinVecIter<T, .A = A, .allocator = alloc> {
+    spec fn iter_view(self) -> MemoryView {
+        self'reach
+    }
+
+    fn into_iter(self) -> &self'reach ThinVecIter<T, .A = A, .allocator = alloc> {
         var this = self;
         let header = this.header;
         this.header = sentinel_header();

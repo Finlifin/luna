@@ -46,7 +46,7 @@ where
         }
         var i: usize = 0usize;
         while i < len {
-            let same = slot_ptr(self.as_ptr(), i).eq(slot_ptr(other.as_ptr(), i));
+            let same = T.as(Eq).eq(slot_ptr(base_a, i), slot_ptr(base_b, i));
             if not same {
                 return false;
             }

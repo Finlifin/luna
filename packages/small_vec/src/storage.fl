@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, Layout, NonNull, RawBlock}
+use std.mem.{AllocErr, Allocator, Layout, NonNull, RawBlock, alloc_effect}
 
 {-
     Low-level typed-pointer buffer, stride, alignment, and drop helpers for `SmallVec`.
@@ -39,6 +39,7 @@ where
     T,
     A: Type,
     requires A :- Allocator,
+    outcomes alloc_effect(alloc) and modify(heap'cell, heap'reach) and read(cap'cell),
 {
     if builtin.mem.size_of(T) == 0usize or cap == 0usize {
         return;

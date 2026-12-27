@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, Layout, NonNull, RawBlock}
+use std.mem.{AllocErr, Allocator, Layout, NonNull, RawBlock, alloc_effect}
 use std.sync.{Send, Sync}
 
 {-
@@ -116,6 +116,7 @@ where
     T,
     A: Type,
     requires A :- Allocator,
+    outcomes alloc_effect(alloc) and modify(header'cell, header'reach) and read(cap'cell),
 {
     if header == sentinel_header() {
         return;

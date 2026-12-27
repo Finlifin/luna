@@ -1,6 +1,6 @@
 use builtin.mem.MaybeUninit;
 use std.collections.{Slice, Vec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, NonNull, RawBlock, deliver_alloc, realloc_effect}
 use storage.{buffer_layout, compute_growth_cap, dangling_ptr, dealloc_heap_buffer, drop_range, map_realloc_err, retire_value, slot_ptr}
 
 {-
@@ -248,7 +248,10 @@ where
         deliver_alloc<alloc>(self.reserve_exact_raw(additional))
     }
 
-    fn shrink_to_fit_raw(*self) -> !AllocErr void {
+    fn shrink_to_fit_raw(*self) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.buffer(), alloc),
+    {
         if builtin.mem.size_of(T) == 0usize {
             return;
         }
@@ -288,7 +291,10 @@ where
         self.raw_cap.* = len;
     }
 
-    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.buffer(), alloc),
+    {
         deliver_alloc<alloc>(self.shrink_to_fit_raw())
     }
 
@@ -435,7 +441,10 @@ where
         true
     }
 
-    pub fn replace(*self, index: usize, value: T) -> ?T {
+    pub fn replace(*self, index: usize, value: T) -> &self.* ?T
+    where
+        outcomes modify(self, value'cell, value'reach) and connect(value'cell, self) and kill(self.buffer()) and heap_effect(),
+    {
         if index >= self.raw_len.* {
             retire_value(value);
             return null;
@@ -444,7 +453,10 @@ where
         unsafe { builtin.mem.replace(slot, value) }
     }
 
-    pub fn set(*self, index: usize, value: T) -> bool {
+    pub fn set(*self, index: usize, value: T) -> bool
+    where
+        outcomes modify(self, value'cell, value'reach) and connect(value'cell, self) and kill(self.buffer()) and heap_effect(),
+    {
         if index >= self.raw_len.* {
             retire_value(value);
             return false;
@@ -566,7 +578,7 @@ where
         out
     }
 
-    pub fn into_vec(self) -> !DecideAllocErr(alloc) Vec<T, .A = A, .allocator = alloc> {
+    pub fn into_vec(self) -> &self'reach !DecideAllocErr(alloc) Vec<T, .A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.into_vec_raw())
     }
 }
