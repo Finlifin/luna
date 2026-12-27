@@ -52,7 +52,10 @@ where
     var current = module;
     while resolved.tree.get(current) is meta? do {
         atom(hash, strings.get(meta.name).unwrap_or(""));
-        let next? = meta.parent else { break; }
+        let next? = meta.parent else {
+            feed(hash, resolved.tree.package_identity(meta.pkg).unwrap());
+            break;
+        }
         current = next;
     }
     atom(hash, "");
@@ -120,6 +123,12 @@ where
 {
     if link.element is .expr(expr) do {
         let tag = hir.expr_tag(expr).unwrap();
+
+        -- Lexical slot numbers are local to this declaration's binder
+        -- stack. They remain stable under unrelated declaration relocation.
+        if tag matches .resolved_local or .resolved_param or .resolved_clause_param {
+            hash.write_u64(hir.expr_raw_data(expr).unwrap());
+        }
         if tag == HirExprTag.resolved_module {
             let module = ModuleId.new(hir.expr_raw_data(expr).unwrap().as(u32)).unwrap();
             return path_hash(resolved, strings, hash, module);
@@ -246,6 +255,68 @@ where
     }
 }
 
+-- A child must depend on the containing declaration's constraints,
+-- but never on unrelated methods or their implementation bodies.
+fn owner_key(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    header: *FastHasher128,
+    owner: ir.HirOwnerRecord,
+    link: Link,
+    context: Digest128,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    feed(header, context);
+    header.write_u8(owner.is_transparent_body.select(1u8, 0u8));
+    header.write_u8(1u8);
+    atom(header, kind_name_for_link(hir, link));
+    link_identity(hir, resolved, strings, header, link);
+    if link.token is key? do {
+        header.write_u8(1u8);
+        atom(header, strings.get(key).unwrap());
+    } else {
+        header.write_u8(0u8);
+    }
+    header.write_u32(link.flags.as(u32));
+    if link_view(hir, link) is v? do {
+        header.write_u8(1u8);
+        header.write_u32(v.called.select(1u32, 0u32));
+        header.write_u32(v.output.is_some().select(1u32, 0u32));
+    } else {
+        header.write_u8(0u8);
+    }
+
+    path_hash(resolved, strings, header, owner.module);
+    atom(header, owner.visibility'tag_name);
+    if owner.item_tag == HirItemTag.newtype_def {
+        atom(header, owner.repr_visibility'tag_name);
+    }
+
+    -- Mount location participates in the implementation's canonical
+    -- identity. Use paths, never module or declaration ordinals.
+    if resolved.tree.mount_of(owner.decl_id) is (site, parent)? do {
+        atom(header, "implementation-mount");
+        path_hash(resolved, strings, header, site);
+        if parent is container? do {
+            let (module, key) = resolved.tree.canonical_decl(container).unwrap();
+            path_hash(resolved, strings, header, module);
+            atom(header, strings.get(key).unwrap());
+        }
+    }
+}
+
+fn ordered_members(tag: HirItemTag) -> bool {
+    not (tag matches .mod_def or .impl_def or .impl_trait_def or .extend_def or .extend_trait_def)
+}
+
 pub fn compute_owner_hashes(
     hir: *FileHir<.A = A, .allocator = alloc>,
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
@@ -269,6 +340,38 @@ where
     var members = Vec<Digest128, .A = A, .allocator = alloc>.new();
     var bodies = Vec<Digest128, .A = A, .allocator = alloc>.new();
 
+    -- Reverse postorder visits every parent before its descendants.
+    -- Track lexical edges directly so intervening blocks do not hide
+    -- nested declarations. DeclIds select the prefix but never enter it.
+    var outer = Vec<Digest128, .A = A, .allocator = alloc>.new();
+    var parents = Vec<Tuple<DeclId, Digest128>, .A = A, .allocator = alloc>.new();
+    outer.try_reserve(hir.owners.len())!;
+    var at = hir.owners.len();
+    while at > 0usize {
+        at -= 1usize;
+        let owner = hir.owners.get(at).unwrap();
+        var inherited = Digest128.ZERO;
+        while not parents.is_empty() {
+            let (id, prefix) = parents.get(parents.len() - 1usize).unwrap();
+            if owner.lexical_parent == id {
+                inherited = prefix;
+                break;
+            }
+            let _ = parents.pop();
+        }
+        outer.try_push(inherited)!;
+        continue while at == 0usize or hir.owners.get(at - 1usize).unwrap().lexical_parent != owner.decl_id;
+        let link = hir.nodes.get(owner.node.index()).unwrap();
+        aux.reset();
+        owner_key(hir, resolved, strings, aux.ref, owner, link, inherited);
+        for i in 0usize..link.children.len_usize() {
+            let child = hir.edge(link.children, i).unwrap();
+            continue while owner.body == child or (hir.element(child) matches .item(_)?);
+            stream_subtree(hir, resolved, strings, aux.ref, stack.ref, child, false)!;
+        }
+        parents.try_push((owner.decl_id, aux.finish_128()))!;
+    }
+
     for owner_idx in 0usize..hir.owners.len() {
         var owner = hir.owners.get(owner_idx).unwrap();
         let link = hir.nodes.get(owner.node.index()).unwrap();
@@ -278,41 +381,7 @@ where
         members.clear();
         bodies.clear();
 
-        header.write_u8(1u8);
-        atom(header.ref, kind_name_for_link(hir, link));
-        link_identity(hir, resolved, strings, header.ref, link);
-        if link.token is key? do {
-            header.write_u8(1u8);
-            atom(header.ref, strings.get(key).unwrap());
-        } else {
-            header.write_u8(0u8);
-        }
-        header.write_u32(link.flags.as(u32));
-        if link_view(hir, link) is v? do {
-            header.write_u8(1u8);
-            header.write_u32(v.called.select(1u32, 0u32));
-            header.write_u32(v.output.is_some().select(1u32, 0u32));
-        } else {
-            header.write_u8(0u8);
-        }
-
-        path_hash(resolved, strings, header.ref, owner.module);
-        atom(header.ref, owner.visibility'tag_name);
-        if owner.item_tag == HirItemTag.newtype_def {
-            atom(header.ref, owner.repr_visibility'tag_name);
-        }
-
-        -- Mount location participates in the implementation's canonical
-        -- identity. Use paths, never module or declaration ordinals.
-        if resolved.tree.mount_of(owner.decl_id) is (site, parent)? do {
-            atom(header.ref, "implementation-mount");
-            path_hash(resolved, strings, header.ref, site);
-            if parent is container? do {
-                let (module, key) = resolved.tree.canonical_decl(container).unwrap();
-                path_hash(resolved, strings, header.ref, module);
-                atom(header.ref, strings.get(key).unwrap());
-            }
-        }
+        owner_key(hir, resolved, strings, header.ref, owner, link, outer.pop().unwrap());
 
         for index in 0usize..link.children.len_usize() {
             let child = hir.edge(link.children, index).unwrap();
@@ -356,7 +425,13 @@ where
         }
 
         header.write_u32(members.len().as(u32));
-        feed_sorted(header.ref, members.as_slice());
+        if ordered_members(owner.item_tag) {
+            for i in 0usize..members.len() {
+                feed(header.ref, members.get(i).unwrap());
+            }
+        } else {
+            feed_sorted(header.ref, members.as_slice());
+        }
         owner.header_hash = header.finish_128();
         hir.owners[owner_idx].* = owner;
     }

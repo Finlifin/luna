@@ -86,9 +86,13 @@ impl Builder {
         parent: ?ModuleId,
         name: SymId,
         vis: Visibility,
+        .identity: luna_base.Digest128 = luna_base.Digest128.ZERO,
     ) -> !ResolveErr ModuleId {
         deliver_domain_alloc<
-            DefaultAllocator.default>(ResolveErr, self.tree.add_module(pkg, parent, name, vis))
+            DefaultAllocator.default>(
+            ResolveErr,
+            self.tree.add_module(pkg, parent, name, vis, .identity = identity),
+        )
     }
 
     fn bind(
@@ -117,7 +121,7 @@ impl Builder {
     }
 
     fn register(*self, package: Plan) -> !ResolveErr void {
-        let root = self.module(package.pkg, null, package.name, .public)!;
+        let root = self.module(package.pkg, null, package.name, .public, .identity = package.identity)!;
         self.attach(root, package.entry)!;
         for route in package.files {
             let directory = self.walk_directories(package.pkg, root, route.dirs)!;

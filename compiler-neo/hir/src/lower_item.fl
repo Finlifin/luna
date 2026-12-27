@@ -106,7 +106,15 @@ where
             if ast.tag(child) == AstTag.param_node {
                 let focus = ast.focus_token(child).unwrap_or(ast.first_token(child).unwrap());
                 continue while ast.token_kind(focus) == TokenKind.kw_self_lower;
-                return true while ast.child_count(child) == 0usize;
+                var typed = false;
+                for j in 0usize..ast.child_count(child) {
+                    let nested = ast.child(child, j).unwrap();
+                    if ast.tag(nested) != AstTag.aux_attribute {
+                        typed = true;
+                        break;
+                    }
+                }
+                return true while not typed;
             }
             let first = ast.first_token(child).unwrap();
             continue while first.index() == 0usize;
@@ -115,7 +123,14 @@ where
                 result = true;
             }
         }
-        not result
+
+        -- A block without an arrow has the ordinary void result. Only
+        -- an expression body with omitted result can affect inference.
+        return false while result;
+        let rhs? = body else { return false; }
+        let first? = ast.first_token(rhs) else { return false; }
+        return false while first.index() == 0usize;
+        ast.token_kind(TokenId.new(first.raw_u32() - 1u32).unwrap()) == TokenKind.punct_eq
     }
 
     -- Each direct declaration child yields one edge, even when a wrapper
@@ -169,9 +184,7 @@ where
             .fn_def
             or .test_def
             or .case_def =>
-                flags.is_transparent_body()
-                    or frame.generic
-                    or (vis != Visibility.public and self.infers_signature(frame.node)),
+                flags.is_transparent_body() or frame.generic or self.infers_signature(frame.node),
             .fn_decl => flags.is_transparent_body() or frame.generic,
             _ => body.is_some(),
         }

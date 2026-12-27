@@ -155,6 +155,7 @@ struct Route {
 
 struct Plan {
     pkg: PackageId,
+    identity: luna_base.Digest128,
     name: SymId,
     entry: FileId,
     files: Vec<Route>,
@@ -196,6 +197,7 @@ impl Plan {
 
         Self {
             pkg: source.pkg.*,
+            identity: source.identity.*,
             name: source.name.*,
             entry: source.entry.*,
             files: files,

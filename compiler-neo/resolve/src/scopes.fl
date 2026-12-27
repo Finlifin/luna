@@ -144,6 +144,13 @@ struct ItemRange {
 
 derive Clone, Copy for ItemRange;
 
+struct PackageRoot {
+    module: ModuleId,
+    identity: Digest128,
+}
+
+derive Clone, Copy, Eq for PackageRoot;
+
 pub struct ModuleTree
 where
     .A: Type = DefaultAllocator,
@@ -158,7 +165,7 @@ where
     pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
     slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = allocator>,
     implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = allocator>,
-    roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = allocator>,
+    roots: OrderedMap<PackageId, PackageRoot, .A = A, .allocator = allocator>,
     globs: Vec<Glob, .A = A, .allocator = allocator>,
     glob_heads: Vec<u32, .A = A, .allocator = allocator>,
     glob_tails: Vec<u32, .A = A, .allocator = allocator>,
@@ -184,7 +191,7 @@ where
             modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(),
             slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = alloc>.new(),
             implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = alloc>.new(),
-            roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = alloc>.new(),
+            roots: OrderedMap<PackageId, PackageRoot, .A = A, .allocator = alloc>.new(),
             globs: Vec<Glob, .A = A, .allocator = alloc>.new(),
             glob_heads: Vec<u32, .A = A, .allocator = alloc>.new(),
             glob_tails: Vec<u32, .A = A, .allocator = alloc>.new(),
@@ -304,7 +311,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 
     pub fn package_root(*self, pkg: PackageId) -> ?ModuleId {
-        self.roots.get(pkg)
+        self.roots.get(pkg)?.module
+    }
+
+    pub fn package_identity(*self, pkg: PackageId) -> ?Digest128 {
+        self.roots.get(pkg)?.identity
     }
 
     -- Compare the entire resolver namespace. A changed spelling with
@@ -490,6 +501,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         parent: ?ModuleId,
         name: SymId,
         vis: Visibility,
+        .identity: Digest128 = Digest128.ZERO,
     ) -> ![AllocErr, ResolveErr] ModuleId {
         return error ResolveErr.TooManyDeclarations while self.modules.len() >= u32.MAX.as(usize);
         let id = ModuleId.new(self.modules.len().as(u32)).unwrap();
@@ -507,7 +519,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             self.declare(scope, name, BindingTarget.module_ref(id), vis)!;
         } else {
             return error ResolveErr.DuplicateName while self.roots.contains(pkg);
-            let _ = self.roots.try_insert(pkg, id)!;
+            let _ = self.roots.try_insert(pkg, PackageRoot { module: id, identity: identity })!;
         }
         self.modules.try_push(meta)!;
         id
@@ -670,7 +682,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 5u32;
+pub const FLRES_FORMAT_VERSION: u32 = 6u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -1217,6 +1229,7 @@ pub fn encode_flres(
             + tree.items.len() * 20usize
             + tree.slots.len() * 48usize
             + tree.modules.len() * 24usize
+            + tree.roots.len() * 22usize
             + tree.negative_deps.len() * 13usize
             + meta.template_symbols.len() * 4usize;
     var body = FlresWriter.with_capacity(body_est);
@@ -1360,7 +1373,9 @@ pub fn encode_flres(
         let pkg = tree.roots.key_at(i).unwrap();
         let root_mod = tree.roots.value_at(i).unwrap().*;
         body.put_u16(pkg.raw_u16());
-        body.put_u32(root_mod.raw_u32());
+        body.put_u32(root_mod.module.raw_u32());
+        var identity = root_mod.identity.bytes;
+        body.put_slice(identity.as_slice());
     }
 
     body.put_u32(tree.globs.len().as(u32));
@@ -1771,12 +1786,20 @@ where
 
     let mod_count = r.read_u32()!.as(usize);
     tree.ref.modules.reserve(mod_count);
-    for _ in 0usize..mod_count {
+    var package_count = 0usize;
+    for index in 0usize..mod_count {
         let id = r.read_module()!;
         let pkg = r.read_pkg()!;
         let parent = r.read_opt_module()!;
         let name = remap_sym(sym_slice, r.read_u32()!)!;
         let is_pkg_root = r.read_bool()!;
+        return error FlresErr.InvalidRecord while id.index() != index or is_pkg_root != parent.is_none();
+        if parent is owner? do {
+            let outer = tree.get(owner).ok_or(FlresErr.InvalidRecord)!;
+            return error FlresErr.InvalidRecord while outer.pkg != pkg;
+        } else {
+            package_count += 1usize;
+        }
         let vis = r.read_vis()!;
         let mod_files = r.read_extra()!;
         tree
@@ -1850,10 +1873,16 @@ where
     }
 
     let root_count = r.read_u32()!.as(usize);
+    return error FlresErr.InvalidRecord while root_count != package_count;
     for _ in 0usize..root_count {
         let pkg = r.read_pkg()!;
         let root_mod = r.read_module()!;
-        let _ = tree.ref.roots.insert(pkg, root_mod);
+        let identity = r.read_digest128()!;
+        let meta = tree.get(root_mod).ok_or(FlresErr.InvalidRecord)!;
+        return error FlresErr.InvalidRecord while meta.pkg != pkg
+            or not meta.is_pkg_root
+            or tree.roots.contains(pkg);
+        let _ = tree.ref.roots.insert(pkg, PackageRoot { module: root_mod, identity: identity });
     }
 
     let glob_count = r.read_u32()!.as(usize);
@@ -2115,7 +2144,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     let m_prelude = tree.ref.add_module(pkg_builtin, m_builtin, s_prelude, .public)! {
         _ => std.panic.panic("add_module prelude"),
     }
-    let m_std = tree.ref.add_module(pkg_std, null, s_std, .public)! {
+    let std_key = Digest128.hash_str("lang.flurry.std@1");
+    let m_std = tree.ref.add_module(pkg_std, null, s_std, .public, .identity = std_key)! {
         _ => std.panic.panic("add_module std"),
     }
     tree.ref.files.push(f_builtin);
@@ -2236,6 +2266,8 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     std.panic.assert_eq(loaded.ref.meta.template_words.len(), 3usize);
     std.panic.assert_eq(loaded.ref.meta.template_words[1usize].*, 0x12345678u32);
     std.panic.assert_eq(loaded.ref.meta.template_words[2usize].*, u32.MAX);
+    std.panic.assert_eq(loaded.base.tree.package_identity(pkg_std), std_key);
+    std.panic.assert_eq(loaded.base.tree.package_root(pkg_std), m_std);
     std.panic.assert_eq(loaded.base.next_decl_raw, 4u32);
     std.panic.assert_eq(loaded.base.next_scope_raw, 3u32);
     std.panic.assert(loaded.meta.standalone);

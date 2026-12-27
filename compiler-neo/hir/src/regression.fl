@@ -437,7 +437,7 @@ test semantic_hash_boundaries {
     let b = owner_for("mod m { pub fn b() {} pub fn a() {} }", "m");
     std.panic.assert_eq(a.header_hash, b.header_hash);
     let concrete = owner_for("private fn f() -> T { 1 }", "f");
-    let inferred = owner_for("private fn f() { 1 }", "f");
+    let inferred = owner_for("private fn f() = 1;", "f");
     std.panic.assert(not concrete.is_transparent_body);
     std.panic.assert(inferred.is_transparent_body);
 }
@@ -533,7 +533,7 @@ test receiver_and_nested_function_boundaries {
 
 use luna_resolve.{PackageSources, build_package_set_base}
 
-test dependency_alias_resolves_to_the_package_root {
+fn dependency_header(identity: luna_base.Digest128) -> luna_base.Digest128 {
     var map = SourceMap.new();
     var pool = StringPool.new();
     let provider = PackageId.new(0u16).unwrap();
@@ -544,7 +544,7 @@ test dependency_alias_resolves_to_the_package_root {
     let file = map.add("app/lib.fl", "pub fn f(x: dep.api.Value) -> dep.api.Value { x }")! {
         _ => std.panic.panic("app"),
     }
-    let lib_input =
+    var lib_input =
         PackageSources
             .new(
                 provider,
@@ -569,6 +569,7 @@ test dependency_alias_resolves_to_the_package_root {
             },
             provider,
         );
+    lib_input.identity = identity;
     let inputs = [lib_input, input];
     let base = build_package_set_base(inputs.as_slice(), map.ref, pool.ref)# {
         emit_diag(_) => std.panic.panic("diagnostic"),
@@ -591,6 +592,13 @@ test dependency_alias_resolves_to_the_package_root {
         }
     }
     std.panic.assert_eq(targets, 2usize);
+    hir.owners_slice()[0usize].header_hash.*
+}
+
+test dependency_alias_resolves_to_the_package_root {
+    let first = dependency_header(luna_base.Digest128.hash_str("org.first.library@1"));
+    let second = dependency_header(luna_base.Digest128.hash_str("org.second.library@1"));
+    std.panic.assert(first != second);
 }
 
 test anonymous_parameter_modes_and_jump_guard_hashes {
@@ -1141,4 +1149,50 @@ test negative_and_disjunctive_conditions_do_not_leak_match_names {
         outer += 1usize;
     }
     std.panic.assert_eq(outer, 4usize);
+}
+
+test owner_prefixes_preserve_targets_constraints_and_member_order {
+    let a = owner_for("impl Pair<T,U> where T: Type, U: Type { pub fn read(x: T) -> T { x } }", "read");
+    let b = owner_for("impl Pair<U,T> where U: Type, T: Type { pub fn read(x: T) -> T { x } }", "read");
+    let c = owner_for("impl Other<T,U> where T: Type, U: Type { pub fn read(x: T) -> T { x } }", "read");
+    let d =
+        owner_for(
+            "impl Pair<T,U> where T: Type, U: Type, requires T :- Copy { pub fn read(x: T) -> T { x } }",
+            "read",
+        );
+    std.panic.assert(a.header_hash != b.header_hash);
+    std.panic.assert(a.header_hash != c.header_hash);
+    std.panic.assert(a.header_hash != d.header_hash);
+    let left = owner_for("trait Ops { fn a(self); fn b(self); }", "Ops");
+    let right = owner_for("trait Ops { fn b(self); fn a(self); }", "Ops");
+    std.panic.assert(left.header_hash != right.header_hash);
+    let events = owner_for("effect enum Ops { a() -> u32, b() -> bool, }", "Ops");
+    let reversed = owner_for("effect enum Ops { b() -> bool, a() -> u32, }", "Ops");
+    std.panic.assert(events.header_hash != reversed.header_hash);
+    let first = owner_for("impl T { fn a(self); fn b(self); }", "");
+    let second = owner_for("impl T { fn b(self); fn a(self); }", "");
+    std.panic.assert_eq(first.header_hash, second.header_hash);
+}
+
+test local_owners_inherit_enclosing_contracts_but_skip_siblings {
+    let a = owner_for("fn f(x: T) { impl S { fn first() {} fn read() {} } }", "read");
+    let b = owner_for("fn f(x: U) { impl S { fn first() {} fn read() {} } }", "read");
+    let c = owner_for("fn f(x: T) { impl S { fn read() {} fn other(y: U) {} } }", "read");
+    std.panic.assert(a.header_hash != b.header_hash);
+    std.panic.assert_eq(a.header_hash, c.header_hash);
+}
+
+test slot_identity_changes_when_an_enclosing_binder_moves {
+    let left = owner_for("impl S where T: Type, U: Type { fn read() -> Type { T } }", "read");
+    let right = owner_for("impl S where U: Type, T: Type { fn read() -> Type { T } }", "read");
+    std.panic.assert(left.body_hash != right.body_hash);
+}
+
+test only_inferred_function_inputs_make_ordinary_void_bodies_transparent {
+    std.panic.assert(not owner_for("pub fn f() {}", "f").is_transparent_body);
+    std.panic.assert(not owner_for("private fn f() {}", "f").is_transparent_body);
+    std.panic.assert(owner_for("pub fn f() = 42;", "f").is_transparent_body);
+    std.panic.assert(not owner_for("pub fn f() -> u32 = 42;", "f").is_transparent_body);
+    std.panic.assert(owner_for("private fn f(^tag x) -> u32 { x }", "f").is_transparent_body);
+    std.panic.assert(not owner_for("private fn f(^tag x: u32) -> u32 { x }", "f").is_transparent_body);
 }
