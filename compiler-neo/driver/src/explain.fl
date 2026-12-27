@@ -89,10 +89,11 @@ static ENTRIES: Array<Entry, 188> =
             stage: "lex",
             name: "unterminated_comment",
             title: "Unterminated block comment",
-            summary: "A block comment `/* ...` reached EOF without a matching `*/`.",
-            details: "Flurry block comments nest, so every opening `/*` must have a matching closing `*/`.",
-            bad: "/* unfinished comment\nfn main() {}",
-            good: "/* finished comment */\nfn main() {}",
+            summary: "A block comment reached the end of the file without its closing `-}`.",
+            details: "Block comments nest. Pair each opening `{-` with a closing `-}`. Check where the "
+            "comment should end before adding a delimiter.",
+            bad: "{- unfinished comment\nfn run() {}",
+            good: "{- finished comment -}\nfn run() {}",
             related: "E1004",
         },
 
@@ -212,8 +213,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "The parser expected a different token at this position.",
             details: "Check for missing punctuation, mismatched keywords, "
             "or an incomplete declaration before the reported span.",
-            bad: "fn add(a: i32 b: i32) -> i32 { a + b }",
-            good: "fn add(a: i32, b: i32) -> i32 { a + b }",
+            bad: "fn add(a: i32, b: i32) -> i32 { let sum a + b; sum }",
+            good: "fn add(a: i32, b: i32) -> i32 { let sum = a + b; sum }",
             related: "E2002, E2003, E2004",
         },
 
@@ -263,12 +264,11 @@ static ENTRIES: Array<Entry, 188> =
             stage: "parse",
             name: "separated_operator",
             title: "Separated binary operator requires surrounding spaces",
-            summary: "Shift and separated operators such as `<<` and `>>` "
-            "must be separated by whitespace from their operands.",
-            details: "Flurry requires spaces around `<<` and `>>` to keep "
-            "generic/type-application angle brackets unambiguous.",
-            bad: "fn shift(x: u32) -> u32 { x<<2 }",
-            good: "fn shift(x: u32) -> u32 { x << 2 }",
+            summary: "A binary operator such as `+` needs whitespace on both sides.",
+            details: "Separate the operator from both operands. Spaces around angle brackets also "
+            "distinguish comparisons from type arguments.",
+            bad: "fn add(x: u32) -> u32 { x+2u32 }",
+            good: "fn add(x: u32) -> u32 { x + 2u32 }",
             related: "E1010, E2006",
         },
 
@@ -288,8 +288,8 @@ static ENTRIES: Array<Entry, 188> =
             "clauses (`fn id(x: T) -> T where T: Type`), not `fn id<T>(...)`.\n"
             "- Return types use `->` (not `:`), and ABI "
             "attributes use `^attrs.abi(...)` (not `extern fn`).",
-            bad: "use std::mem;\nfn inc(&mut self) {\n    let mut n = 0;\n    if a && !b { n = n + 1; }\n}",
-            good: "use std.mem;\nfn inc(*self) {\n    var n = 0;\n    if a and not b { n = n + 1; }\n}",
+            bad: "fn both(a: bool, b: bool) -> bool { a && b }",
+            good: "fn both(a: bool, b: bool) -> bool { a and b }",
             related: "E2005, E2261, E4005",
         },
 
@@ -614,11 +614,11 @@ static ENTRIES: Array<Entry, 188> =
             stage: "resolve",
             name: "module_not_found",
             title: "Module not found",
-            summary: "A module referenced in a `use` or qualified dot-path does not exist.",
-            details: "Verify the file layout and package dependencies in "
-            "`package.fl`. Remember paths use `.` (`std.mem`), never `::`.",
-            bad: "use std.nonexistent;",
-            good: "use std.mem;",
+            summary: "A declared module has no corresponding file or inline body.",
+            details: "For `mod tools;`, check the module path and file name. Define the module inline if"
+            " it belongs in the same file.",
+            bad: "mod tools;",
+            good: "mod tools {}",
             related: "E4008, E4014",
         },
 
@@ -656,8 +656,8 @@ static ENTRIES: Array<Entry, 188> =
             "explicit `use std.prelude.*;` (unlike `builtin`/`meta`/`attrs`/`build`/`verification`, "
             "`std.prelude` is NOT auto-imported). Also note Flurry "
             "has no `Option` or `Result` types — use `?T` and `!E T`.",
-            bad: "fn main() {\n    let v: Vec<i32> = Vec.new();\n}",
-            good: "use std.prelude.*;\nfn main() {\n    var v = Vec<i32>.new();\n}",
+            bad: "fn count(items: u32) -> u32 { itmes }",
+            good: "fn count(items: u32) -> u32 { items }",
             related: "E4008, E6002",
         },
 
@@ -694,8 +694,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "A segment inside a `use a.b.c;` import path does not exist in its parent module.",
             details: "Verify the exported name in the upstream module "
             "(use `luna outline <path>` to inspect public APIs).",
-            bad: "use std.mem.GLOBAL;",
-            good: "use std.mem.DefaultAllocator;",
+            bad: "mod tools { pub fn read() {} }\nuse tools.raed;",
+            good: "mod tools { pub fn read() {} }\nuse tools.read;",
             related: "E4002, E4005, E4012",
         },
 
@@ -786,8 +786,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "Flurry prohibits `pub use Path.*;` to preserve incremental compilation locality.",
             details: "Re-export items explicitly (`pub use Path.{A, B};`) "
             "or keep wildcard imports private (`use Path.*;`).",
-            bad: "pub use inner.*;",
-            good: "pub use inner.{Foo, Bar};",
+            bad: "mod inner { pub fn read() {} }\npub use inner.*;",
+            good: "mod inner { pub fn read() {} }\npub use inner.read;",
             related: "E4011",
         },
 
@@ -978,8 +978,8 @@ static ENTRIES: Array<Entry, 188> =
             "Identity<T> -> Type` preserves its normal-form head, so `Identity<T>` is distinct "
             "from `T` (unlike a `typealias`). Check implicit coercions, explicit type "
             "annotations, and whether a `typealias` vs nominal/normal-form head was intended.",
-            bad: "let x: u32 = true;",
-            good: "let x: u32 = 1;",
+            bad: "pure comptime fn Identity<T> -> Type { T }\nfn keep(x: Identity<u32>) -> u32 { x }",
+            good: "pure comptime fn Identity<T> -> Type { T }\nfn keep(x: Identity<u32>) -> Identity<u32> { x }",
             related: "E2202, E6002, E6004",
         },
 
@@ -996,8 +996,12 @@ static ENTRIES: Array<Entry, 188> =
             "Allocation APIs using `std.mem.DecideAllocErr(allocator)` erase `AllocErr` "
             "(`![] T == T`) for `std.mem.DefaultAllocator.default` (aborting on OOM "
             "via `deliver_alloc`) and preserve `![AllocErr]` for custom allocators.",
-            bad: "fn parse(s: str) -> Result<i32, ParseErr> { ... }",
-            good: "fn parse(s: str) -> !ParseErr i32 { ... }",
+            bad: "enum ParseErr { Invalid }\n"
+            "fn parse() -> !ParseErr i32 { error ParseErr.Invalid }\n"
+            "fn read() -> i32 { parse() }",
+            good: "enum ParseErr { Invalid }\n"
+            "fn parse() -> !ParseErr i32 { error ParseErr.Invalid }\n"
+            "fn read() -> !ParseErr i32 { parse() }",
             related: "E2240, E2241, E2242, E2245, E6004",
         },
 
@@ -1006,12 +1010,31 @@ static ENTRIES: Array<Entry, 188> =
             stage: "elab",
             name: "comptime_value_ref",
             title: "Comptime value-reference semantics (no comptime pointers)",
-            summary: "Comptime code cannot construct or dereference pointers (`*T`, `.ref`, `.*`).",
-            details: "In Flurry, comptime has NO pointers. Comptime methods receive `self` by "
-            "value-reference semantics (updating the receiver in place inside the comptime VM "
-            "without `*self`, `.ref`, or `.*`, and without requiring runtime `Copy`/`Clone`).",
-            bad: "comptime fn bump(*self) { self.*.count += 1; }",
-            good: "comptime fn bump(self) { self.count += 1; }",
+            summary: "A comptime method that updates its receiver needs a mutable binding.",
+            details: "Use `var` when a method updates `self`. Comptime receivers use value-reference "
+            "semantics. Taking an address with `.ref` is unavailable at comptime.",
+            bad: "struct Counter { n: u32 }\n"
+            "pure comptime trait Reset { comptime fn reset(self); }\n"
+            "comptime impl Reset for Counter {\n"
+            "    comptime fn reset(self) { self = Counter { n: 0u32 } }\n"
+            "}\n"
+            "comptime fn clear(seed: T) -> T where T :- Reset {\n"
+            "    let value = seed;\n"
+            "    value.reset();\n"
+            "    value\n"
+            "}\n"
+            "const result = clear(Counter { n: 1u32 });",
+            good: "struct Counter { n: u32 }\n"
+            "pure comptime trait Reset { comptime fn reset(self); }\n"
+            "comptime impl Reset for Counter {\n"
+            "    comptime fn reset(self) { self = Counter { n: 0u32 } }\n"
+            "}\n"
+            "comptime fn clear(seed: T) -> T where T :- Reset {\n"
+            "    var value = seed;\n"
+            "    value.reset();\n"
+            "    value\n"
+            "}\n"
+            "const result = clear(Counter { n: 1u32 });",
             related: "E2210, E2268, E6005",
         },
 
@@ -1113,9 +1136,9 @@ static ENTRIES: Array<Entry, 188> =
             name: "recursive_infinite_size",
             title: "Recursive type has infinite size",
             summary: "A struct or enum contains itself directly by value without indirection.",
-            details: "Break the cycle with a heap container (`std.boxed.Box<Self>`) or pointer (`*Self`).",
+            details: "Break the recursive layout with indirection, for example by storing a pointer to the next node.",
             bad: "struct Node { value: i32, next: ?Node }",
-            good: "struct Node { value: i32, next: ?std.boxed.Box<Node> }",
+            good: "struct Node { value: i32, next: ?*Node }",
             related: "E9001",
         },
 
@@ -1193,8 +1216,8 @@ static ENTRIES: Array<Entry, 188> =
             "(`.*`), or manipulate a raw pointer in comptime.",
             details: "Flurry comptime intentionally has NO pointer types or operations. Mutate "
             "comptime values directly through value-reference `self` parameters.",
-            bad: "comptime fn bad(x: i32) { let p = x.ref; }",
-            good: "comptime fn good(var x: i32) -> i32 { x = x + 1; x }",
+            bad: "comptime fn read(x: i32) -> i32 { let p = x.ref; x }",
+            good: "comptime fn read(x: i32) -> i32 { x }",
             related: "E6003, E2268",
         },
 
@@ -1258,8 +1281,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "An `inline` branch condition depended on a runtime value.",
             details: "Use a comptime predicate (such as `std.mem.is_default_allocator(allocator)` or a "
             "`const`) for `inline if` / `inline when`, or switch to a regular runtime `if` / `when`.",
-            bad: "fn f(cond: bool) { inline if cond { ... } }",
-            good: "fn f(cond: bool) { if cond { ... } }",
+            bad: "fn choose(cond: bool) -> u32 { inline if cond { 1u32 } else { 2u32 } }",
+            good: "fn choose(cond: bool) -> u32 { if cond { 1u32 } else { 2u32 } }",
             related: "E2231, E6008",
         },
 
@@ -1385,8 +1408,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "The numeric value does not fit within the "
             "minimum/maximum bounds of the target integer type.",
             details: "Use a wider integer type (e.g. `u16`, `i64`) or adjust the literal value.",
-            bad: "let x: u8 = 300;",
-            good: "let x: u16 = 300;",
+            bad: "fn count() -> u8 { 300 }",
+            good: "fn count() -> u16 { 300 }",
             related: "E1006",
         },
 
@@ -1426,8 +1449,12 @@ static ENTRIES: Array<Entry, 188> =
             "accept the propagated error row or optional `?T`.",
             details: "Add the error type to the enclosing function's `!ErrorRow` return type "
             "(or handle it with `! { ... }`), or return `?T` when using `?` propagation.",
-            bad: "fn f() -> i32 { may_fail()! }",
-            good: "fn f() -> !IoErr i32 { may_fail()! }",
+            bad: "enum IoErr { Failed }\n"
+            "fn may_fail() -> !IoErr i32 { error IoErr.Failed }\n"
+            "fn read() -> i32 { may_fail()! }",
+            good: "enum IoErr { Failed }\n"
+            "fn may_fail() -> !IoErr i32 { error IoErr.Failed }\n"
+            "fn read() -> !IoErr i32 { may_fail()! }",
             related: "E6002, E2245",
         },
 
@@ -1478,8 +1505,12 @@ static ENTRIES: Array<Entry, 188> =
             summary: "An error-qualified `!E T` result cannot be silently discarded.",
             details: "Propagate the error with `!`, handle it with "
             "`! { ... }`, or explicitly bind the result.",
-            bad: "fn run() -> !IoErr void {\n    write_all(buf);\n}",
-            good: "fn run() -> !IoErr void {\n    write_all(buf)!;\n}",
+            bad: "enum IoErr { Failed }\n"
+            "fn write_all() -> !IoErr void { error IoErr.Failed }\n"
+            "fn run() -> !IoErr void { write_all(); }",
+            good: "enum IoErr { Failed }\n"
+            "fn write_all() -> !IoErr void { error IoErr.Failed }\n"
+            "fn run() -> !IoErr void { write_all()!; }",
             related: "E2241, E6002",
         },
 
@@ -1592,8 +1623,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "Attempted to reassign a binding declared with `let`.",
             details: "Flurry uses `let` for immutable bindings and "
             "`var` for mutable bindings (never `let mut`).",
-            bad: "let count = 0;\ncount = count + 1;",
-            good: "var count = 0;\ncount = count + 1;",
+            bad: "fn bump() -> u32 { let count = 0u32; count = count + 1u32; count }",
+            good: "fn bump() -> u32 { var count = 0u32; count = count + 1u32; count }",
             related: "E2006",
         },
 
@@ -1652,10 +1683,11 @@ static ENTRIES: Array<Entry, 188> =
             stage: "elab",
             name: "wrong_argument_count",
             title: "Wrong number of call arguments",
-            summary: "Passed too few or too many positional/named arguments to a callable.",
-            details: "Check the callee signature with `luna query def` or `luna inspect item`.",
-            bad: "",
-            good: "",
+            summary: "The supplied arguments do not match the callable's parameters.",
+            details: "Match each argument to one parameter. Supply missing required values, use the "
+            "declared names and check for duplicate or extra arguments.",
+            bad: "fn add(x: u32, y: u32) -> u32 { x + y }\nfn run() -> u32 { add(1u32) }",
+            good: "fn add(x: u32, y: u32) -> u32 { x + y }\nfn run() -> u32 { add(1u32, 2u32) }",
             related: "E2270",
         },
 
@@ -1677,10 +1709,11 @@ static ENTRIES: Array<Entry, 188> =
             stage: "elab",
             name: "invalid_operator_operand",
             title: "Invalid operand type for operator",
-            summary: "Applied an operator (e.g. unary `-` on an unsigned integer) to an incompatible type.",
-            details: "Convert to a signed type or use a method valid for the operand's type.",
-            bad: "let x: u32 = 1;\nlet y = -x;",
-            good: "let x: i32 = 1;\nlet y = -x;",
+            summary: "An operator cannot be applied to these operand types.",
+            details: "Check the operation as well as the types. For example, combining two boolean "
+            "conditions calls for `and` or `or`, depending on the intended test.",
+            bad: "fn combine(x: bool, y: bool) -> bool { x + y }",
+            good: "fn combine(x: bool, y: bool) -> bool { x or y }",
             related: "E2202",
         },
 
@@ -2065,8 +2098,8 @@ static ENTRIES: Array<Entry, 188> =
             summary: "Returned or stored a pointer (`.ref`) to a local "
             "variable that is destroyed when the function returns.",
             details: "Return the value by move, or allocate it via an explicit allocator (`Box` / `Vec`).",
-            bad: "fn dangling() -> *i32 {\n    let x = 42;\n    x.ref\n}",
-            good: "fn value() -> i32 {\n    let x = 42;\n    x\n}",
+            bad: "fn dangling() -> *i32 { let x = 42i32; x.ref }",
+            good: "fn value() -> i32 { let x = 42i32; x }",
             related: "E7304, E7305",
         },
 
@@ -2118,8 +2151,10 @@ static ENTRIES: Array<Entry, 188> =
             details: "All types are affine (`Once`) by default in Flurry; moving a non-`Copy` "
             "value invalidates the original binding. Borrow via `.ref` if you only need "
             "read/mutate access, or explicitly `.clone()` if you need a second owned copy.",
-            bad: "let a = make_box();\nconsume(a);\nconsume(a);",
-            good: "let a = make_box();\nborrow(a.ref);\nconsume(a);",
+            bad: "struct Item { n: u32 } fn consume(x: Item) {} fn borrow(p: *Item) {} fn run(x: "
+            "Item) { consume(x); borrow(x.ref); }",
+            good: "struct Item { n: u32 } fn consume(x: Item) {} fn borrow(p: *Item) {} fn run(x: "
+            "Item) { borrow(x.ref); consume(x); }",
             related: "E7402, E7406, E7408",
         },
 
@@ -2129,9 +2164,10 @@ static ENTRIES: Array<Entry, 188> =
             name: "double_move",
             title: "Value moved more than once",
             summary: "A non-`Copy` binding was moved twice along the same execution path.",
-            details: "Move the value once, pass a pointer (`.ref`), or clone it explicitly.",
-            bad: "",
-            good: "",
+            details: "Use the new owner after the transfer. If the first consumer only needs a borrow, "
+            "pass a reference where its signature allows one.",
+            bad: "struct Item { n: u32 } fn consume(x: Item) {} fn run(x: Item) { consume(x); consume(x); }",
+            good: "struct Item { n: u32 } fn consume(x: Item) {} fn run(x: Item) { consume(x); }",
             related: "E7401",
         },
 
