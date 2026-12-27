@@ -40,7 +40,7 @@ impl:packed_layout PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Alloca
         self.widths.get(core).ok_or(LayoutErr.UnsizedType)
     }
 
-    fn bit_fields(*self, id: TermId, fields: Slice<TermId>) -> ![AllocErr, LayoutErr] TypeLayout {
+    fn bit_fields(*self, id: TermId, fields: Vec<TermId, .A = A, .allocator = alloc>) -> ![AllocErr, LayoutErr] TypeLayout {
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
         var width = 0u32;
         for i in 0usize..fields.len() {

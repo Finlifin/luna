@@ -115,10 +115,19 @@ where
             return error AllocErr.OutOfMemory;
         }
         let range = ExtraSlice.from_range(self.values.len(), input.len()).ok_or(AllocErr.OutOfMemory)!;
-        self.values.try_reserve(input.len())!;
-        self.ranges.try_reserve(1usize)!;
-        let _ = self.heads.try_insert(hash, entry_id)!;
         self.values.try_extend_from_slice(input)!;
+        self.ranges.try_reserve(1usize)! {
+            e => {
+                self.values.truncate(range.start_usize());
+                return error e;
+            },
+        }
+        let _ = self.heads.try_insert(hash, entry_id)! {
+            e => {
+                self.values.truncate(range.start_usize());
+                return error e;
+            },
+        }
         self.ranges.try_push(Entry { range: range, previous: head })!;
         entry_id.raw_u32() + 1u32
     }

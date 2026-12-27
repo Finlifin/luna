@@ -151,21 +151,23 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         return error AllocErr.InvalidLayout while start > u32.MAX.as(usize)
             or words.len() > u32.MAX.as(usize) - start;
-        let width = WORDS.max(words.len());
+        let count = words.len();
+        let width = WORDS.max(count);
         let data = self.extra.slot(start.wrapping_shr(WORD_SHIFT))!;
         if data.is_empty() {
-            data.try_reserve(width)!;
-            data.try_extend_from_slice(words)!;
-            for _ in words.len()..width {
-                data.try_push(0u32)!;
+            var page = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(width)!;
+            page.try_extend_from_slice(words)!;
+            for _ in count..width {
+                page.try_push(0u32)!;
             }
+            data.* = page;
         } else {
             let base = builtin.math.bit_and(start, WORD_MASK);
             for i in 0usize..words.len() {
                 data[base + i].* = words[i].*;
             }
         }
-        let end = start + words.len();
+        let end = start + count;
         let end_rem = builtin.math.bit_and(end, WORD_MASK);
         let padding = if width > WORDS and end_rem != 0usize { WORDS - end_rem } else { 0usize }
         self.extra_tail.* = end.checked_add(padding).unwrap_or(u32.MAX.as(usize) + 1usize);

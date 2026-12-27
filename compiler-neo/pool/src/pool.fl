@@ -841,14 +841,35 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 return hit;
             }
         }
-        shard.reserve(1usize)!;
-        let id = local match {
-            cursor_local? =>
-                self.local.append_local(self.session.*, cursor_local, tag, data, words, digest, head)!,
-            null => self.local.append_shared(tag, data, words, digest, head)!,
+        -- Shard heads are append-only between clears. Reserve before
+        -- publishing a row, staging the input only across a possible
+        -- rehash. Replacing the head of a collision chain cannot grow it.
+        let id = if head.is_none() and shard.heads.len() == shard.heads.capacity() {
+            var staged = Vec<u32, .A = A, .allocator = alloc>.new();
+            staged.try_extend_from_slice(words)!;
+            shard.reserve(1usize)!;
+            self.append_candidate(tag, data, staged.as_slice(), digest, head, local)!
+        } else {
+            self.append_candidate(tag, data, words, digest, head, local)!
         }
         shard.install_local(hash, id)!;
         id
+    }
+
+    fn append_candidate(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        digest: luna_base.Digest128,
+        head: ?TermId,
+        local: ?*PoolLocal,
+    ) -> !AllocErr TermId {
+        local match {
+            cursor_local? =>
+                self.local.append_local(self.session.*, cursor_local, tag, data, words, digest, head),
+            null => self.local.append_shared(tag, data, words, digest, head),
+        }
     }
 
     pub fn intern(

@@ -253,7 +253,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and io_effect(),
     {
         let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
-        self.members.try_reserve(fields.len())!;
+        self.members.try_extend_from_slice(fields)!;
         let def = Definition {
             kind: kind,
             fields: range,
@@ -261,8 +261,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             encoding: encoding,
             is_volatile: is_volatile,
         }
-        let previous = self.defs.try_insert(decl, def)!;
-        self.members.try_extend_from_slice(fields)!;
+        let previous = self.defs.try_insert(decl, def)! {
+            e => {
+                self.members.truncate(range.start_usize());
+                return error e;
+            },
+        }
         self.missing.* = null;
 
         -- Completed sublayouts cannot have used an absent definition.
@@ -310,7 +314,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     fn aggregate(
         *self,
         owner: ?TermId,
-        fields: Slice<TermId>,
+        fields: Vec<TermId, .A = A, .allocator = alloc>,
         kind: NominalKind,
         niche: NicheKind,
         is_volatile: bool,
@@ -336,7 +340,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let field = self.compute(field_id)! {
                 err => {
                     if self.missing.*.is_some() and self.siblings.is_empty() {
-                        self.queue_siblings(fields, i + 1usize);
+                        self.queue_siblings(fields.as_slice(), i + 1usize);
                     }
                     return error err;
                 },
@@ -520,7 +524,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 result.niche = .none;
             } else if def.niche != .none and def.niche != .discrete_sentinel {
                 result.niche = def.niche;
-            } else if repr.niche_sentinel(p) is sentinel? do {
+            } else if repr.niche_sentinel(self.pool.*) is sentinel? do {
                 result.niche = .discrete_sentinel;
                 let dn = DiscreteNiche { bit_offset: 0u32, bit_width: repr.width, sentinel: sentinel }
                 let _ = self.discrete_niches.try_insert(id, dn)!;
@@ -582,8 +586,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return shape;
         }
 
-        return self.bit_fields(id, fields.as_slice()) while def.kind == .packed_bit;
-        self.aggregate(id, fields.as_slice(), def.kind, def.niche, def.is_volatile)
+        return self.bit_fields(id, fields) while def.kind == .packed_bit;
+        self.aggregate(id, fields, def.kind, def.niche, def.is_volatile)
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -596,7 +600,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         self
             .aggregate(
                 null,
-                members.as_slice(),
+                members,
                 if tag == RawTermTag.error_qualified {
                     NominalKind.enumeration
                 } else {
