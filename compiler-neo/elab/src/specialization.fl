@@ -61,11 +61,10 @@ fn item(pool: *SemanticPool, core: TermId, index: usize) -> !SpecializationErr T
     t
 }
 
-fn subst_holes(term: TermId, repls: Slice<TermId>, depth: u32) -> !SpecializationErr TermId
+fn subst_holes(term: TermId, repls: *Vec<TermId>, depth: u32) -> !SpecializationErr TermId
 where
     quote fc: *Fcu,
-    requires separated(union_view(fc.pool, fc.pool.bindings_view()), repls),
-    outcomes modify(fc.pool, .external) and kill(fc.pool.bindings_view()) and read(repls) and heap_effect(),
+    outcomes fc.pool.intern_outcomes(std.mem.DefaultAllocator.default) and read(repls, repls.buffer()),
 {
     let pool = fc.pool;
     return error SpecializationErr.MalformedTypeRef while depth >= 128u32;
@@ -74,7 +73,7 @@ where
         let data = pool.data_of(term);
         if data / 65_536u32 == 2u32 {
             let idx = data'bitvec[0..16].as(usize);
-            return repls[idx].* while idx < repls.len();
+            return repls.get(idx).unwrap_or(term);
         }
         return term;
     }
@@ -141,7 +140,7 @@ fn merge_env_repls(
             }
             local_map.push(pool.runtime_hole(slot.as(u16)));
         }
-        cores.push(subst_holes<fc>(r.core, local_map.as_slice(), 0u32)!);
+        cores.push(subst_holes<fc>(r.core, local_map.ref, 0u32)!);
     }
     pool.intern_env(atoms.as_slice())
 }
@@ -173,7 +172,7 @@ fn canonicalize_arg_term(
             repls.push(pool.alloc_term(RawTermTag.rigid_runtime, slot.as(u32)));
         }
     }
-    subst_holes<fc>(t.core, repls.as_slice(), 0u32)!
+    subst_holes<fc>(t.core, repls.ref, 0u32)!
 }
 
 fn param_actual_index(
@@ -260,7 +259,7 @@ fn body_subst_type(
         }
         var cores = Vec<TermId>.new();
         let merged_env = merge_env_repls<fc>(repls.as_slice(), cores.ref)!;
-        let mapped_core = subst_holes<fc>(cur.core, cores.as_slice(), 0u32)!;
+        let mapped_core = subst_holes<fc>(cur.core, cores.ref, 0u32)!;
         cur = TypeRef.with_env(mapped_core, merged_env);
     }
     return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
