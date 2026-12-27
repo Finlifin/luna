@@ -625,11 +625,14 @@ impl:origins Analysis {
         if op.simd_signature() is signature? do {
             return error VerifyErr.CfgMalformed while inputs.len_usize() != signature.arity();
             if signature.reads() or signature.writes() {
-                -- Portable vector memory operations use a raw address.
-                -- An integer address retains no proof of stack provenance.
                 let address = extra_expr(self.body.*, inputs, 0usize)!;
-                return error VerifyErr.CfgMalformed while self.body.*.ty_of(address)
-                    != TypeRef.pure_core(TermId.ty_usize);
+                let input = self.body.*.ty_of(address).ok_or(VerifyErr.CfgMalformed)!;
+                if self.fc.*.pool.tag_of(input.core) == RawTermTag.pointer {
+                    self.pointers(graph, id, address, null, signature.writes())!;
+                    return true;
+                }
+                -- A raw integer address retains no proof of stack provenance.
+                return error VerifyErr.CfgMalformed while input != TypeRef.pure_core(TermId.ty_usize);
                 let fact = Fact {
                     action: if signature.reads() { .read } else { .write },
                     place: Place.EXTERNAL,

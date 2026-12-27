@@ -122,6 +122,9 @@ fn non_sync_memory_intrinsic(code: ?u32, count: usize) -> bool {
         or .mem_borrow_str
         or .mem_raw_read
         or .mem_ptr_read
+        or .simd_load_aligned
+        or .simd_load_unaligned
+        or .simd_masked_load
         or .mem_read_unaligned
         or .mem_compare_bytes
         or .mem_zeroed
@@ -630,6 +633,9 @@ test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
         .mem_borrow_str,
         .mem_raw_read,
         .mem_ptr_read,
+        .simd_load_aligned,
+        .simd_load_unaligned,
+        .simd_masked_load,
         .mem_read_unaligned,
         .mem_compare_bytes,
         .mem_zeroed,
@@ -643,6 +649,9 @@ test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
 
     let rejected = [
         luna_body_ir.IntrinsicOperation.mem_raw_write,
+        .simd_store_aligned,
+        .simd_store_unaligned,
+        .simd_masked_store,
         .mem_ptr_write,
         .mem_volatile_read,
         .mem_volatile_write,

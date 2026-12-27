@@ -1,0 +1,18 @@
+use std.prelude.*;
+use std.simd.Simd;
+
+typealias WordVec = Simd<u32, 4>;
+
+test typed_simd_access_preserves_lanes_and_adjacent_storage {
+    var words = [7u32, 11u32, 12u32, 18u32, 1u32, 3u32];
+    var out = [9u32, 0u32, 0u32, 0u32, 0u32, 4u32];
+    unsafe {
+        let lanes = WordVec.load_unaligned(words[1usize]);
+        lanes.store_unaligned(out[1usize]);
+    };
+    std.panic.assert_eq(out[0usize].*, 9u32);
+    for i in 1usize..5usize {
+        std.panic.assert_eq(out[i].*, words[i].*);
+    }
+    std.panic.assert_eq(out[5usize].*, 4u32);
+}

@@ -142,11 +142,17 @@ impl SimdSignature {
         let lane = TypeRef.pure_core(v.lane);
         let unit = TypeRef.pure_core(TermId.ty_void);
 
+        let memory = first == address or (
+            not first.has_runtime_env()
+                and pool.contains(first.core)
+                and pool.tag_of(first.core) == RawTermTag.pointer
+                and pool.data_of(first.core) == v.lane.raw_u32()
+        );
         self match {
-            .load => first == address,
-            .store => first == address and output == unit,
-            .masked_load => first == address and args[1usize].* == mask and args[2usize].* == output,
-            .masked_store => first == address and args[1usize].* == mask and output == unit,
+            .load => memory,
+            .store => memory and output == unit,
+            .masked_load => memory and args[1usize].* == mask and args[2usize].* == output,
+            .masked_store => memory and args[1usize].* == mask and output == unit,
             .splat => first == lane,
             .extract => args[1usize].* == address and output == lane,
             .insert => args[1usize].* == address and args[2usize].* == lane and output == first,
@@ -204,6 +210,12 @@ test vector_signatures_preserve_storage_identity_and_lane_constraints {
     let mask = TypeRef.pure_core(TermId.ty_u64);
     let masked = [index, mask, a];
     std.panic.assert(SimdSignature.load.accepts(p.ref, storage, address.as_slice(), a));
+    let ptr = TypeRef.pure_core(p.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32()));
+    let unit = TypeRef.pure_core(TermId.ty_void);
+    std.panic.assert(SimdSignature.load.accepts(p.ref, storage, [ptr].as_slice(), a));
+    std.panic.assert(not SimdSignature.load.accepts(p.ref, storage, [ptr].as_slice(), b));
+    std.panic.assert(SimdSignature.store.accepts(p.ref, storage, [ptr, a].as_slice(), unit));
+    std.panic.assert(not SimdSignature.store.accepts(p.ref, storage, [ptr, b].as_slice(), unit));
     std.panic.assert(SimdSignature.masked_load.accepts(p.ref, storage, masked.as_slice(), a));
     std.panic.assert(not SimdSignature.masked_store.accepts(p.ref, storage, masked.as_slice(), a));
 }
