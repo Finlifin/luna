@@ -875,3 +875,61 @@ fn stale() -> Info {
         }
     }
 }
+
+#[test]
+fn refcell_signatures_expose_only_checked_inline_addresses() {
+    let dir = TempDir::new("explicit_refcell");
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let src = r#"
+use std.prelude.*;
+struct Table { data: Vec<u32>, }
+struct Session { table: Table, }
+struct Info { table: *Table, }
+pub fn snapshot(s: *Session) -> &s.table'refcell Info { Info { table: s.table } }
+fn run(s: *Session) -> usize {
+    let result = snapshot(s);
+    s.table.data.push(42u32);
+    result.table.data.len()
+}
+"#;
+    let bad = src
+        .replace("table: *Table", "table: Slice<u32>")
+        .replace("table: s.table", "table: s.table.data.as_slice()")
+        .replace("result.table.data.len()", "result.table.len()");
+    let relay = src
+        .replace(
+            "fn run",
+            "pub fn relay(s: *Session) -> &s.table'refcell Info { snapshot(s) }\nfn run",
+        )
+        .replace("let result = snapshot(s);", "let result = relay(s);");
+    let mixed = src
+        .replace("table: *Table,", "table: *Table, body: Slice<u32>,")
+        .replace(
+            "Info { table: s.table }",
+            "Info { table: s.table, body: s.table.data.as_slice() }",
+        );
+    for (name, source, error) in [
+        ("inline", src.to_owned(), None),
+        ("forwarded", relay, None),
+        ("mixed", mixed, Some("E7304")),
+        ("buffer", bad.clone(), Some("E7304")),
+        (
+            "borrowed",
+            bad.replace("table'refcell", "table.data.buffer()"),
+            Some("E7302"),
+        ),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, source).unwrap();
+        let report = check_path_fcu(&path, &sysroot, &dir.join("cache"), 2).unwrap();
+        let diagnostics = report.diagnostics.join("\n");
+        assert_eq!(
+            report.error_count as usize,
+            usize::from(error.is_some()),
+            "{name}\n{diagnostics}"
+        );
+        if let Some(code) = error {
+            assert!(diagnostics.contains(code), "{name}\n{diagnostics}");
+        }
+    }
+}

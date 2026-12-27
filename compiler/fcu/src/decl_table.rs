@@ -633,6 +633,9 @@ pub enum SignatureGuarantee<'a> {
     ReachNested(u32),
     /// The sole result target is the allocation of an inline field.
     ReachAllocation(u32, &'a [u32]),
+    /// A sole explicit refcell target denotes an inline slot, not the
+    /// independently managed allocation of its descriptor.
+    ReachSlot(u32, &'a [u32]),
     ReachDeref(u32, &'a [u32]),
     Read(u32, &'a [u32]),
     Write(u32, &'a [u32]),
@@ -715,10 +718,12 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillAllocationPath(slot, []) => out.extend([23, slot]),
             Self::KillInteriorPath(slot, path)
             | Self::KillAllocationPath(slot, path)
-            | Self::ReachAllocation(slot, path) => {
+            | Self::ReachAllocation(slot, path)
+            | Self::ReachSlot(slot, path) => {
                 let tag = match self {
                     Self::KillInteriorPath(..) => 27,
                     Self::KillAllocationPath(..) => 28,
+                    Self::ReachSlot(..) => 43,
                     _ => 29,
                 };
                 out.extend([tag, slot, path.len() as u32]);
@@ -810,7 +815,7 @@ impl<'a> SignatureGuarantee<'a> {
                         17 => Self::GhostAlignment(slot, *words.split_off_first()?),
                         13 => Self::ReachStatic(slot),
                         14 => Self::ReachSubset(slot, *words.split_off_first()?),
-                        8..=11 | 27..=29 => {
+                        8..=11 | 27..=29 | 43 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;
                             match tag {
@@ -820,6 +825,7 @@ impl<'a> SignatureGuarantee<'a> {
                                 11 => Self::ReachDeref(slot, path),
                                 27 => Self::KillInteriorPath(slot, path),
                                 28 => Self::KillAllocationPath(slot, path),
+                                43 => Self::ReachSlot(slot, path),
                                 _ => Self::ReachAllocation(slot, path),
                             }
                         }

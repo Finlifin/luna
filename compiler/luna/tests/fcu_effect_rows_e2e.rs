@@ -980,3 +980,60 @@ pub fn main() -> i32 { 0i32 }
         "{diagnostics}"
     );
 }
+
+#[test]
+fn opaque_continuation_results_keep_the_owner_and_local_store_distinct() {
+    let src = r#"
+use std.prelude.*;
+use std.runtime.StackPool;
+effect pause(catch k: builtin.Continuation);
+enum Step { done, paused(builtin.Continuation), }
+pub fn start(pool: *P, entry: %c fn() -> #pause Step) -> &pool &entry Step
+where P: Type, requires P :- StackPool, c: Type.vars.Closure
+{
+    (entry()# { pause(k) => Step.paused(k), }).use(pool)
+}
+pub fn main() -> i32 { 0i32 }
+"#;
+    let report = check_source("opaque_entry", src);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    let src = r#"
+effect pause(catch k: builtin.Continuation);
+enum Step { done, paused(builtin.Continuation), }
+pub fn empty() -> Step { Step.done }
+fn worker() -> #pause Step { pause()#; empty() }
+fn start() -> Step { worker()# { pause(k) => Step.paused(k), } }
+pub fn main() -> i32 { let _ = start(); 0i32 }
+"#;
+    let report = check_source("opaque_wrapper", src);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    let src = r#"
+use std.prelude.*;
+struct Queue { waiters: Vec<builtin.Continuation>, ptr: ?*i32, }
+impl Queue {
+    pub fn init() -> Queue { Queue { waiters: Vec<builtin.Continuation>.new(), ptr: null } }
+    pub fn put(*self, p: *i32)
+    where outcomes modify(self) and connect(p, self)
+    {
+        self.ptr.* = p;
+    }
+}
+pub fn main() -> i32 {
+    var x = 3i32;
+    var q = Queue.init();
+    q.put(x.ref);
+    0i32
+}
+"#;
+    let report = check_source("opaque_connect", src);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    let outlives = src
+        .replace("pub fn main() -> i32 {", "fn escape() -> Queue {")
+        .replace("    0i32", "    q");
+    let report = check_source("opaque_connect_escapes", &outlives);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(
+        diagnostics.contains("E7306") && diagnostics.contains("local `x`"),
+        "{diagnostics}"
+    );
+}

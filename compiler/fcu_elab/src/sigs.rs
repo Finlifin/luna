@@ -12934,6 +12934,7 @@ fn env_param_path(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SigPathMode {
     General,
+    InlineSlot,
     AllocationOwner,
     LoadedValue,
 }
@@ -13008,6 +13009,16 @@ fn env_param_path_inner(
         ty = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args);
     }
     match mode {
+        SigPathMode::InlineSlot if path.is_empty() => {
+            if !matches!(pt.fcu.pool.view(ty), TermData::Pointer(_)) {
+                return None;
+            }
+        }
+        SigPathMode::InlineSlot
+            if !through_pointer || matches!(pt.fcu.pool.view(ty), TermData::Pointer(_)) =>
+        {
+            return None;
+        }
         SigPathMode::AllocationOwner
             if path.is_empty() || !matches!(pt.fcu.pool.view(ty), TermData::Nominal { .. }) =>
         {
@@ -14352,10 +14363,29 @@ fn collect_sig_return_reachability(
     out: &mut Vec<u32>,
 ) {
     let root_env = SigSubstEnv::root(file, params, domains, clauses);
+    let mut target_count = 0usize;
+    let mut explicit_slot = None;
     while !expr.is_none() {
         match &file.expr(expr).kind {
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
                 for &t in targets {
+                    target_count += 1;
+                    if target_count == 1
+                        && !t.is_none()
+                        && parent_trait.is_none()
+                        && let OwnedExprKind::TakeRefCell {
+                            target,
+                            range: None,
+                        } = &file.expr(t).kind
+                    {
+                        explicit_slot = env_param_path_inner(
+                            exec,
+                            pt,
+                            &root_env,
+                            *target,
+                            SigPathMode::InlineSlot,
+                        );
+                    }
                     if let Some((slot, view)) =
                         trait_receiver_view(exec, pt, file, t, trait_members, parent_trait, params)
                     {
@@ -14382,6 +14412,15 @@ fn collect_sig_return_reachability(
             }
             _ => break,
         }
+    }
+
+    // Multiple targets, including chained qualifiers, are unions. Keep
+    // ordinary reach edges there unless the complete result has one known
+    // slot. A range or loaded pointer may denote a backing allocation.
+    if target_count == 1
+        && let Some((slot, path)) = explicit_slot
+    {
+        SignatureGuarantee::ReachSlot(slot, &path).encode(out);
     }
 }
 

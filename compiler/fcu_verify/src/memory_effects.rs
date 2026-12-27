@@ -1165,6 +1165,7 @@ struct TwoGraphState {
     /// only when the corresponding capture actually reaches a return.
     caller_stack_pool: ResourceNodeId,
     caller_handler_frames: ResourceNodeId,
+    pending_handler_frames: ResourceNodeId,
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
     path_facts: SmallVec<[(PathFact, bool); 4]>,
@@ -1208,6 +1209,7 @@ impl TwoGraphState {
         let external = ResourceOrigin::RootRegion(MemoryRootKind::External);
         let caller_stack_pool = alloc_node(&mut nodes, external, false);
         let caller_handler_frames = alloc_node(&mut nodes, external, false);
+        let pending_handler_frames = alloc_node(&mut nodes, external, false);
         let root_region_nodes = [
             alloc_node(
                 &mut nodes,
@@ -1369,6 +1371,7 @@ impl TwoGraphState {
             constant_node,
             caller_stack_pool,
             caller_handler_frames,
+            pending_handler_frames,
             path_facts: SmallVec::new(),
             consumed_locals: smallvec::smallvec![false; body.locals.len()],
             leaf_branches: Vec::new(),
@@ -1962,7 +1965,7 @@ struct MemoryVerifier<'a, 'fcu> {
     write_ptr_param_kills: SmallVec<[FootprintEntry; 4]>,
     /// Stack of active enclosing `EffectHandle` frame nodes (Issue 0095): any captured
     /// `builtin.Continuation` depends on every enclosing handler frame currently installed.
-    active_handler_frames: Vec<ResourceNodeId>,
+    active_handler_frames: Vec<(ResourceNodeId, bool)>,
     /// Canonical `std.sync.Sync` trait declaration discovered once per function (if loaded),
     /// used to reject `!Sync` shared pointer captures in `EffectAbi::Async` handler arms (Issue 0087).
     sync_trait: Option<DeclId>,
@@ -2636,6 +2639,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut visited: SmallVec<[ResourceNodeId; 16]> = SmallVec::new();
         let mut worklist: SmallVec<[ResourceNodeId; 16]> = seeds.iter().map(|d| d.node).collect();
         while let Some(nid) = worklist.pop() {
+            // A suspended stack depends on these symbolic lifetimes, but
+            // storing an element into its owner cannot write through a
+            // lifetime witness to the caller's pool or handler frames.
+            if nid == state.caller_stack_pool
+                || nid == state.caller_handler_frames
+                || nid == state.pending_handler_frames
+            {
+                continue;
+            }
             if visited.contains(&nid) {
                 continue;
             }
@@ -2687,14 +2699,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    fn add_enclosing_frame_deps(&self, state: &TwoGraphState, expr: ExprId, dst: &mut DepSet) {
-        for &nid in &self.active_handler_frames {
+    fn add_enclosing_frame_deps(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        dst: &mut DepSet,
+        pending: bool,
+    ) {
+        // A result with no internal capture proof can be the suspended
+        // computation of the innermost capturing handler itself. Its own
+        // installation is rebound. Preserve every actual enclosing frame,
+        // including a direct-only boundary, and forward unresolved ownership
+        // through private wrappers until there is a handler.
+        let mut frames = self.active_handler_frames.as_slice();
+        let mut ambient = state.caller_handler_frames;
+        if pending {
+            match frames.split_last() {
+                Some(((_, true), enclosing)) => frames = enclosing,
+                Some(_) => {}
+                None => ambient = state.pending_handler_frames,
+            }
+        }
+        for &(nid, _) in frames {
             union_deps(dst, &Self::address_dependency(state, expr, nid));
         }
-        union_deps(
-            dst,
-            &Self::address_dependency(state, expr, state.caller_handler_frames),
-        );
+        union_deps(dst, &Self::address_dependency(state, expr, ambient));
     }
 
     /// A callable without a body summary can return a newly captured stack,
@@ -2711,7 +2740,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             || type_contains_continuation(self.pt.fcu, ty, 0)
         {
             self.add_stack_pool_deps(state, expr, dst);
-            self.add_enclosing_frame_deps(state, expr, dst);
+            self.add_enclosing_frame_deps(state, expr, dst, true);
         }
     }
 
@@ -6285,8 +6314,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// Only a direct inline field address proves that a buffer reallocation
     /// cannot invalidate this particular borrow. A pointer read, an indexing
     /// operation or an opaque view must retain its ordinary validity checks.
-    fn returns_inline_field(&self, slot: u32, dep: &ViewDep) -> bool {
-        if self.boundary != ContractBoundary::Private
+    fn returns_inline_field(&self, slot: u32, dep: &ViewDep, declared: bool) -> bool {
+        if (self.boundary != ContractBoundary::Private && !declared)
             || dep.indirect_deref
             || dep.loaded_ptr
             || dep.field_aliased
@@ -6296,7 +6325,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             || dep.interior_generation.is_some()
             || dep.abstract_view.is_some()
             || dep.strength != DepStrength::Alive
-            || !matches!(dep.field, Projection::Field(_) | Projection::Path(_))
+            || !(matches!(dep.field, Projection::Field(_) | Projection::Path(_))
+                || (declared && dep.field == Projection::Whole))
         {
             return false;
         }
@@ -6469,8 +6499,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(cap) = self.param_captured.get_mut(idx as usize) {
                         *cap = true;
                     }
+                    let declared_slot = self
+                        .pt
+                        .fcu
+                        .decls
+                        .sigs
+                        .get(self.body.header.decl.0)
+                        .is_some_and(|sig| {
+                            SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                            )
+                            .any(|g| {
+                                matches!(g, SignatureGuarantee::ReachSlot(slot, path)
+                                if slot == idx && Projection::fields(path).covers(&dep.field))
+                            })
+                        });
+                    let inline = self.returns_inline_field(idx, dep, declared_slot);
+                    if declared_slot
+                        && !inline
+                        && self.try_mark_reported(
+                            diag_code::UNDECLARED_RETURN_REACHABILITY,
+                            diag_ret_expr,
+                            idx,
+                        )
+                    {
+                        self.emit_error_with_notes(
+                            diag_ret_expr, None, diag_code::UNDECLARED_RETURN_REACHABILITY,
+                            format!("returned view of `{}` is not proven to borrow only the declared inline refcell", self.param_name(idx)),
+                            Vec::new(),
+                        );
+                    }
                     let edge = ReachabilityEdge {
-                        source_kind: if self.returns_inline_field(idx, dep) {
+                        source_kind: if inline {
                             ReachSourceKind::ParamSlot
                         } else {
                             ReachSourceKind::Param
@@ -6547,6 +6607,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ReachSourceKind::StackPool
                     } else if dep.node == state.caller_handler_frames {
                         ReachSourceKind::HandlerFrames
+                    } else if dep.node == state.pending_handler_frames {
+                        ReachSourceKind::PendingFrames
                     } else {
                         continue;
                     };
@@ -10184,7 +10246,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let frame_nid = state.alloc_handler_frame_node(expr);
                 let pre_comp_node_count = state.nodes.len() as u32;
                 let pre_comp_state = state.clone();
-                self.active_handler_frames.push(frame_nid);
+                self.active_handler_frames.push((frame_nid, has_capturing));
                 self.effect_comp_borrowed.push(FxHashSet::default());
                 self.effect_comp_dep_sets.push((DepSet::new(), false));
                 let mut res = self.eval_expr(state, computation);
@@ -10243,7 +10305,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // Same-layer sibling handlers are rebound at resume. Only
                     // enclosing frames, the original stack pool and actual
                     // captured storage must survive this handler's exit.
-                    self.add_enclosing_frame_deps(&pre_comp_state, expr, &mut comp_deps);
+                    self.add_enclosing_frame_deps(&pre_comp_state, expr, &mut comp_deps, false);
                     self.add_stack_pool_deps(&pre_comp_state, expr, &mut comp_deps);
                     let arm_base_state = if comp_diverged {
                         let mut s = pre_comp_state;
@@ -14259,9 +14321,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 ReachSourceKind::StackPool => {
                     self.add_stack_pool_deps(state, call_expr, &mut ret_deps)
                 }
-                ReachSourceKind::HandlerFrames => {
-                    self.add_enclosing_frame_deps(state, call_expr, &mut ret_deps)
-                }
+                ReachSourceKind::HandlerFrames | ReachSourceKind::PendingFrames => self
+                    .add_enclosing_frame_deps(
+                        state,
+                        call_expr,
+                        &mut ret_deps,
+                        edge.source_kind == ReachSourceKind::PendingFrames,
+                    ),
                 ReachSourceKind::Param | ReachSourceKind::ParamSlot => {
                     let is_parametric = edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
                         || edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD;
@@ -14683,7 +14749,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     &self.view_protocol_traits,
                                 )
                             });
-                            let slot_only = (edge.source_kind == ReachSourceKind::ParamSlot
+                            let declared_slot = SignatureGuarantee::decode(guarantees).any(|g| {
+                                matches!(g, SignatureGuarantee::ReachSlot(slot, path)
+                                    if slot == edge.param_slot && edge.field_index.indices() == Some(path)
+                                        && !edge.field_index.is_deref_value())
+                            });
+                            let slot_only = (declared_slot
+                                || edge.source_kind == ReachSourceKind::ParamSlot
                                 || (edge.field_index == Projection::Whole && is_slot_reborrow))
                                 && edge.strength == DepStrength::Alive
                                 && adep.strength == DepStrength::Alive
@@ -14805,10 +14877,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         _ => false,
                                     }
                                 });
-                            // A whole-slot reborrow inherits the source permission.
-                            // LLVM argmem classification below also accounts for the
-                            // callee's effects and cannot serve as a permission bit.
-                            if !is_by_val_unwrap {
+                            // A proven inline address was not loaded through
+                            // the field. Forward its slot proof without changing
+                            // the callee's own memory effects or permissions.
+                            let direct_slot = slot_only
+                                && arg_is_ptr
+                                && (declared_slot
+                                    || edge.source_kind == ReachSourceKind::ParamSlot);
+                            if !is_by_val_unwrap && !direct_slot {
                                 propagated.loaded_ptr |= is_parametric
                                     || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                     || !arg_is_ptr;
@@ -14835,12 +14911,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && adep.interior_generation.is_none()
                                 && !by_val_is_carried_view
                                 && !direct_allocation
+                                && !direct_slot
                             {
                                 propagated.field_aliased = true;
                             }
                             // Reachability alone cannot prove that a returned pointer
                             // still lies within the input object's bounds.
                             if !is_by_val_unwrap
+                                && !direct_slot
                                 && (self.value_receiver
                                     || contract.memory_effect != MemoryEffect::None
                                     || edge.field_index.is_deref_value()

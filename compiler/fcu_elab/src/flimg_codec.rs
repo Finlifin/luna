@@ -43,9 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Private reachability summaries distinguish inline field addresses from
-/// borrows of a field's managed storage.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B32; // "FCU_FLK2"
+/// Signatures preserve explicit refcell targets. Capture summaries distinguish
+/// an established nested boundary from a pending caller-owned suspension.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B33; // "FCU_FLK3"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

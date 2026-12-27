@@ -603,6 +603,9 @@ pub enum ReachSourceKind {
     HandlerFrames = 6,
     /// Address of a field contained directly in a pointer parameter's slot.
     ParamSlot = 7,
+    /// A callee without a capture summary may return a suspension of the
+    /// caller's current computation. Its owner is resolved at the call site.
+    PendingFrames = 8,
 }
 
 impl ReachSourceKind {
@@ -621,6 +624,7 @@ impl ReachSourceKind {
             5 => Some(Self::StackPool),
             6 => Some(Self::HandlerFrames),
             7 => Some(Self::ParamSlot),
+            8 => Some(Self::PendingFrames),
             _ => None,
         }
     }
@@ -635,6 +639,7 @@ impl ReachSourceKind {
             Self::StackPool => "stack-pool",
             Self::HandlerFrames => "handler-frames",
             Self::ParamSlot => "param-slot",
+            Self::PendingFrames => "pending-frames",
         }
     }
 }
