@@ -3129,3 +3129,13 @@ test absent_optional_payloads_are_empty_for_carried_separation {
         "fn consume(p: *u32) { use_pair(); use_pair(.x = p); use_pair(.y = p); }",
     );
 }
+
+test replace_connects_the_new_pointer_and_returns_the_old_view {
+    repair(
+        7306u16,
+        "fn escape(slot:**u32) { var x = 2u32; let _ = unsafe { builtin.mem.replace(slot,x.ref) } }",
+        "fn change(slot:**u32,ptr:*u32) -> &slot.* *u32 "
+        "where outcomes modify(slot) and connect(ptr,slot) { unsafe { builtin.mem.replace(slot,ptr) } }",
+        .sysroot = "library",
+    );
+}

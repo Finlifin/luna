@@ -303,7 +303,11 @@ pub unsafe fn swap(a: *T, b: *T) where T {
     }
 }
 
-pub unsafe fn replace(dst: *T, value: T) -> T where T {
+pub unsafe fn replace(dst: *T, value: T) -> &dst.* T
+where
+    T,
+    outcomes mem_read_eff(dst) and mem_write_eff(dst) and connect(value'cell, dst),
+{
     let old = read(dst);
     write(dst, value);
     old
