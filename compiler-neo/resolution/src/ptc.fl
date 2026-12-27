@@ -676,10 +676,22 @@ where
             return false while tree.len() != 1usize or not (first matches .test_type(_, _));
         }
 
-        -- Reuse the PTC admissibility check for all leaves. In particular,
-        -- a program predicate or a memory view cannot be stored here.
-        for i in 0usize..tree.len() {
-            tree[i].* match {
+        -- Proving reflexivity can rebuild the active forest, so consume
+        -- the source view first. Neither proof engine consults guards.
+        let start = self.guards.len();
+        self.guards.extend_from_slice(tree)!;
+        return true while self.admissible_guard_leaves(pool, start);
+        self.guards.truncate(start);
+        false
+    }
+
+    fn admissible_guard_leaves(*self, pool: *SemanticPool, start: usize) -> bool
+    where
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+    {
+        -- A program predicate or a memory view cannot be stored here.
+        for i in start..self.guards.len() {
+            self.guards.get(i).unwrap() match {
                 .either(_, _) => {},
                 .equal(a, b) or .unequal(a, b) => {
                     return false while not pool.contains(a)
@@ -695,14 +707,16 @@ where
                 .satisfies(_, _) or .applied(_, _) => return false,
             }
         }
-        self.guards.extend_from_slice(tree)!;
         true
     }
 
     -- Reflexivity validates the operand, never the equality of the two
     -- sides. A static value parameter can occur in a type-level guard
     -- without establishing any individual alternative as a fact.
-    fn guard_operand(*self, pool: *SemanticPool, term: TermId) -> bool {
+    fn guard_operand(*self, pool: *SemanticPool, term: TermId) -> bool
+    where
+        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+    {
         let prop: PtcProp = pool.sort(term) match {
             .ty => .ty_eq(term, term),
             .comptime_val => .val_eq(term, term),
@@ -724,12 +738,7 @@ where
                     self.assumptions.as_slice(),
                     self.scope_depth.*,
                     self.formula_assumptions.as_slice(),
-                    self.args.as_slice(),
-                    self.super_traits.as_slice(),
-                    self.patterns.as_slice(),
-                    self.pattern_children.as_slice(),
-                    self.formulas.as_slice(),
-                    self.formula_children.as_slice(),
+                    self,
                     prop,
                     fuel,
                 );
@@ -934,12 +943,7 @@ where
                 self.assumptions.as_slice(),
                 self.scope_depth.*,
                 self.formula_assumptions.as_slice(),
-                self.args.as_slice(),
-                self.super_traits.as_slice(),
-                self.patterns.as_slice(),
-                self.pattern_children.as_slice(),
-                self.formulas.as_slice(),
-                self.formula_children.as_slice(),
+                self,
                 formula,
                 fuel,
             )
@@ -962,12 +966,7 @@ where
                 self.assumptions.as_slice(),
                 self.scope_depth.*,
                 self.formula_assumptions.as_slice(),
-                self.args.as_slice(),
-                self.super_traits.as_slice(),
-                self.patterns.as_slice(),
-                self.pattern_children.as_slice(),
-                self.formulas.as_slice(),
-                self.formula_children.as_slice(),
+                self,
                 formula,
                 fuel,
             )

@@ -11,7 +11,7 @@ use luna_body_ir.WitnessKind;
 use luna_fcu.{BLANKET, Fcu, FlimgErr, ImplEntry, ImplPhase, NAMED}
 use luna_pool.{MetaId, RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use protocols.{Protocol, Registration}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use two_phase.phase_of;
 
@@ -171,11 +171,23 @@ where
     where
         outcomes realloc_effect(self, self.state_view(), alloc) and read(args),
     {
+        deliver_alloc<alloc>(self.try_push_assumption(value, args))
+    }
+
+    fn try_push_assumption(*self, value: CallerAssumption, args: Slice<TypeRef>) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.state_view(), alloc) and read(args),
+    {
         let range = ExtraSlice.new(self.arguments.len().as(u32), args.len().as(u32)).unwrap();
-        self.assumptions.reserve(1usize)!;
-        self.arguments.reserve(args.len())!;
-        self.arguments.extend_from_slice(args)!;
-        self.assumptions.push(Assumed { fact: value, arguments: range })
+        -- Consume the borrowed arguments before growing either table
+        -- again. An unpublished row must not leave a tail of arguments.
+        self.arguments.try_extend_from_slice(args)!;
+        self.assumptions.try_push(Assumed { fact: value, arguments: range })! {
+            err => {
+                self.arguments.truncate(range.start_usize());
+                return error err;
+            },
+        }
     }
 
     pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
@@ -532,4 +544,28 @@ test paired_candidates_preserve_order_across_layers_and_reuse {
     let first = choices.get(0usize).unwrap();
     std.panic.assert(first.kind matches .caller_assumption(9u32));
     std.panic.assert(first.entry.phase == .compile_time and first.track == iface);
+}
+
+test failed_assumption_publication_discards_arguments {
+    var storage = Array<u8, 512usize>.from_fn(|_i| 0u8);
+    var arena = std.mem.FixedBufferAllocator.from_array(storage.ref);
+    var world = ImplOverlay<.A = std.mem.FixedBufferAllocator, .allocator = arena.ref>.new();
+    let subject = TypeRef.pure_core(TermId.ty_bool);
+    let fact = CallerAssumption {
+        assumption_id: 1u32,
+        trait_decl: DeclId.new(3u32).unwrap(),
+        subject: subject,
+        phase: .runtime_phase,
+    }
+    -- Make the argument write succeed but leave no room for its header.
+    world.arguments.try_reserve(1usize).unwrap();
+    let mark = world.checkpoint();
+    let space = arena.remaining();
+    let reserved = Vec<u8, .A = std.mem.FixedBufferAllocator, .allocator = arena.ref>.try_with_capacity(space).unwrap();
+    world.push_assumption(fact, .args = [subject].as_slice()) match {
+        error std.mem.AllocErr.OutOfMemory => {},
+        _ => std.panic.panic("expected assumption allocation failure"),
+    }
+    std.panic.assert_eq(world.checkpoint(), mark);
+    std.panic.assert_eq(reserved.capacity(), space);
 }

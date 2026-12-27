@@ -8,9 +8,10 @@
 -}
 use luna_base.{DeclId, StagePhase, SymId}
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
-use ptc.{PtcCompatibilityDomain, PtcMatchDomain, PtcMatchPattern, PtcTypeKind, SuperTraitEdge}
+use ptc.{PtcCompatibilityDomain, PtcMatchDomain, PtcSolver, PtcTypeKind, SuperTraitEdge}
 use ptc_rows.{SubsetGraph, extract_error_row, is_closed_non_error_class}
 use ptc_theories.TheoryGraph;
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum RelTheoryStatus {
@@ -789,16 +790,17 @@ fn check_not_sized(pool: *SemanticPool, g: *TheoryGraph, items: *Vec<NotSizedIte
 fn eval_matches(
     pool: *SemanticPool,
     g: *TheoryGraph,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     domain: PtcMatchDomain,
     subj: usize,
     pat_id: u32,
     depth: usize,
-) -> SubEval {
+) -> SubEval
+where A :- Allocator, quote alloc: lift *A
+{
     return .budget while not g.tick();
-    return .unknown while depth >= 32usize or pat_id.as(usize) >= patterns.len();
-    let pat = patterns[pat_id.as(usize)].*;
+    return .unknown while depth >= 32usize or pat_id.as(usize) >= solver.patterns.len();
+    let pat = solver.patterns[pat_id.as(usize)].*;
     pat match {
         .wild => .yes,
         .exact(target_t) => {
@@ -840,24 +842,15 @@ fn eval_matches(
                 let tr = g.nodes.get(mi).unwrap();
                 continue while not pool.contains(tr.core);
                 let tag = pool.tag_of(tr.core);
-                var elems = Vec<TermId>.new();
-                var matched_tuple = false;
+                var elements: ?TermId = null;
 
                 if domain == .ty and tag == RawTermTag.normal_form_type and pool.extra_slice(tr.core).len_usize() == 3usize {
                     let arg0 = TermId.from_raw(pool.extra_word(tr.core, 2usize).unwrap()).unwrap();
                     if pool.contains(arg0) and pool.tag_of(arg0) == RawTermTag.val_nominal {
-                        let an = pool.extra_slice(arg0).len_usize();
-                        for k in 3usize..an {
-                            elems.push(TermId.from_raw(pool.extra_word(arg0, k).unwrap()).unwrap());
-                        }
-                        matched_tuple = true;
+                        elements = arg0;
                     }
                 } else if domain == .val and tag == RawTermTag.val_nominal {
-                    let an = pool.extra_slice(tr.core).len_usize();
-                    for k in 3usize..an {
-                        elems.push(TermId.from_raw(pool.extra_word(tr.core, k).unwrap()).unwrap());
-                    }
-                    matched_tuple = true;
+                    elements = tr.core;
                 } else if
                     domain == .ty
                         and (tag
@@ -874,16 +867,17 @@ fn eval_matches(
                     return .no;
                 }
 
-                if matched_tuple {
-                    return .no while elems.len() != expected_len;
+                if elements is payload? do {
+                    return .no while pool.extra_slice(payload).len_usize() != 3usize + expected_len;
+                    -- TheoryGraph interns every constructor child together with
+                    -- its parent. Reuse those nodes and the parent's environment
+                    -- without growing the pool while reading the pattern table.
                     var all_yes = true;
                     for k in 0usize..expected_len {
-                        let item_idx? = g.intern_type_ref(pool, TypeRef.with_env(elems.get(k).unwrap(), tr.env))
-                        else {
-                            return .budget;
-                        }
-                        let sub_pat = pat_children[slice.start_usize() + k].*;
-                        eval_matches(pool, g, patterns, pat_children, domain, item_idx, sub_pat, depth + 1usize)
+                        let item = TermId.from_raw(pool.extra_word(payload, 3usize + k).unwrap()).unwrap();
+                        let item_idx? = g.node_ids.get(TypeRef.with_env(item, tr.env)) else { return .unknown; }
+                        let sub_pat = solver.pattern_children[slice.start_usize() + k].*;
+                        eval_matches(pool, g, solver, domain, item_idx, sub_pat, depth + 1usize)
                             match {
                             .budget => return .budget,
                             .no => return .no,
@@ -900,8 +894,8 @@ fn eval_matches(
             return .no while slice.is_empty();
             var all_no = true;
             for k in 0usize..slice.len_usize() {
-                let alt = pat_children[slice.start_usize() + k].*;
-                eval_matches(pool, g, patterns, pat_children, domain, subj, alt, depth + 1usize) match {
+                let alt = solver.pattern_children[slice.start_usize() + k].*;
+                eval_matches(pool, g, solver, domain, subj, alt, depth + 1usize) match {
                     .budget => return .budget,
                     .yes => return .yes,
                     .no => {},
@@ -916,11 +910,12 @@ fn eval_matches(
 fn check_matches(
     pool: *SemanticPool,
     g: *TheoryGraph,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     items: *Vec<MatchItem>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus {
+) -> RelTheoryStatus
+where A :- Allocator, quote alloc: lift *A
+{
     return .consistent while items.is_empty();
     var head_subjs = Vec<usize>.new();
     var head_decls = Vec<DeclId>.new();
@@ -928,8 +923,8 @@ fn check_matches(
     for i in 0usize..items.len() {
         return .budget_exhausted while not g.tick();
         let item = items.get(i).unwrap();
-        return .unknown while item.pattern.as(usize) >= patterns.len();
-        let pat = patterns[item.pattern.as(usize)].*;
+        return .unknown while item.pattern.as(usize) >= solver.patterns.len();
+        let pat = solver.patterns[item.pattern.as(usize)].*;
         if item.truth {
             if pat is .head(decl) do {
                 for hi in 0usize..head_subjs.len() {
@@ -941,7 +936,7 @@ fn check_matches(
                 head_decls.push(decl);
             }
         }
-        eval_matches(pool, g, patterns, pat_children, item.domain, item.subject, item.pattern, 0usize) match {
+        eval_matches(pool, g, solver, item.domain, item.subject, item.pattern, 0usize) match {
             .budget => return .budget_exhausted,
             .yes => return .conflict while not item.truth,
             .no => return .conflict while item.truth,
@@ -965,16 +960,16 @@ fn check_relations_and_classification(
     g: *TheoryGraph,
     err_sub: *SubsetGraph,
     constraints: *RelationConstraints,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     implied_unions: *Vec<Tuple<usize, usize>>,
-) -> RelTheoryStatus {
+) -> RelTheoryStatus
+where A :- Allocator, quote alloc: lift *A
+{
     let s1 = check_subtypes(pool, g, err_sub, constraints.subtypes);
     return s1 while s1 != .consistent;
     let s2 = check_compatibles(pool, g, constraints.compatibles);
     return s2 while s2 != .consistent;
-    let s3 = check_traits(g, constraints.traits, constraints.trait_arg_nodes.as_slice(), super_traits);
+    let s3 = check_traits(g, constraints.traits, constraints.trait_arg_nodes.as_slice(), solver.super_traits.as_slice());
     return s3 while s3 != .consistent;
     let s4 = check_kinds(pool, g, constraints.kinds);
     return s4 while s4 != .consistent;
@@ -982,5 +977,5 @@ fn check_relations_and_classification(
     return s5 while s5 != .consistent;
     let s6 = check_not_sized(pool, g, constraints.not_sized);
     return s6 while s6 != .consistent;
-    check_matches(pool, g, patterns, pat_children, constraints.match_items, implied_unions)
+    check_matches(pool, g, solver, constraints.match_items, implied_unions)
 }

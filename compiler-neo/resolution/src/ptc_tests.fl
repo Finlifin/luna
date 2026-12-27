@@ -21,7 +21,11 @@ test guard_implications_are_scoped_and_require_refuted_alternatives {
     std.panic.assert(solver.assume_guard(pool.ref, guards.as_slice()));
     solver.assume(.ty_neq(x, TermId.ty_u8));
     std.panic.assert(solver.next_guard_implication(pool.ref, 0usize).is_none());
+    -- Rejecting a later leaf must leave the earlier guard untouched.
+    let rejected = [pair, a, luna_fcu.ImplRequirement.test_type(TermId.ty_memory_view, 0u32)];
+    std.panic.assert(not solver.assume_guard(pool.ref, rejected.as_slice()));
     let inner = solver.checkpoint();
+    std.panic.assert_eq(inner.guard_len, guards.len());
     solver.assume(.ty_neq(TermId.ty_u16, x));
     let (cursor, prop) = solver.next_guard_implication(pool.ref, 0usize).unwrap();
     std.panic.assert_eq(prop, ptc.PtcProp.ty_eq(TermId.ty_u64, x));
@@ -601,6 +605,14 @@ test ptc_has_field_not_sized_and_matches {
     std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_i32, pattern: ph1 }, .pool = pool.ref) matches .refuted(_));
     std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: tup_ty, pattern: ptup_ok }, .pool = pool.ref) matches .proved(_));
     std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: tup_ty, pattern: ptup_bad }, .pool = pool.ref) matches .refuted(_));
+    -- Value and type patterns share recursively interned child identities.
+    let second = solver.pat_exact(TermId.ty_bool);
+    let pair = solver.pat_tuple([pe_i32, second].as_slice());
+    let exact = solver.prove(.matches_pat { domain: .val, subject: elem_list, pattern: pair }, .pool = pool.ref);
+    std.panic.assert(exact matches .proved(_));
+    let swapped = solver.pat_tuple([second, pe_i32].as_slice());
+    let reversed = solver.prove(.matches_pat { domain: .val, subject: elem_list, pattern: swapped }, .pool = pool.ref);
+    std.panic.assert(reversed matches .refuted(_));
     std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_u32, pattern: por }, .pool = pool.ref) matches .proved(_));
     std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_bool, pattern: por }, .pool = pool.ref) matches .refuted(_));
     std.panic.assert_eq(

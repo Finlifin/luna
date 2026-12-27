@@ -81,7 +81,7 @@ where
         lane: u32,
         start: usize,
         end: usize,
-        inputs: Slice<TypeRef>,
+        inputs: *Vec<TypeRef>,
         phase: StagePhase,
         depth: u32,
     ) -> !TrialErr void {
@@ -155,7 +155,7 @@ where
         lane: u32,
         start: usize,
         end: usize,
-        inputs: Slice<TypeRef>,
+        inputs: *Vec<TypeRef>,
         phase: StagePhase,
         depth: u32,
     ) -> !TrialErr void {
@@ -178,7 +178,7 @@ where
                 return error TrialErr.InvalidImage(.InvalidRecord) while right.as(usize) > end - mid;
 
                 let stop = mid + right.as(usize);
-                if (self.caller_guard(lane, i - 1usize, stop, inputs)!) {
+                if (self.caller_guard(lane, i - 1usize, stop, inputs.as_slice())!) {
                     i = stop;
                     continue;
                 }
@@ -197,9 +197,9 @@ where
                 i = stop;
             } else {
                 if clause matches .test_type(_, _) {
-                    continue while self.caller_guard(lane, i - 1usize, i, inputs)!;
+                    continue while self.caller_guard(lane, i - 1usize, i, inputs.as_slice())!;
                 }
-                self.requirement(clause, inputs, phase, depth)!;
+                self.requirement(clause, inputs.as_slice(), phase, depth)!;
             }
         }
     }

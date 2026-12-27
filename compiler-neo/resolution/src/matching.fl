@@ -297,7 +297,7 @@ where
                 e.lane,
                 e.constraints.start_usize(),
                 e.constraints.end_usize(),
-                inputs.as_slice(),
+                inputs.ref,
                 evidence,
                 depth,
             )!;

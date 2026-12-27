@@ -9,12 +9,10 @@ use luna_pool.{ConstructorView, RawTermTag, SemanticPool, TermId, TypeRef, data_
 use ptc.{
     Assertion,
     FormulaAssumption,
-    PtcFormulaNode,
-    PtcMatchPattern,
+    PtcSolver,
     PtcOutcome,
     PtcProp,
     PtcUnknownReason,
-    SuperTraitEdge,
 }
 use ptc_integer.{BvLeItem, BvWidthEqItem, IntCmpItem, IntCongItem, IntConstraints, check_integer_and_bitvec}
 use ptc_relations.{
@@ -30,6 +28,7 @@ use ptc_relations.{
 }
 use ptc_rows.{EffectContainsItem, RowConstraints, RowPairItem, SubsetGraph, check_rows}
 use std.collections.HashMap;
+use std.mem.Allocator;
 use std.prelude.*;
 use union_find.RollbackUnionFind;
 
@@ -375,15 +374,16 @@ struct PredEntry {
 
 derive Clone, Copy for PredEntry;
 
+-- Keep the owner across proof steps. Scratch growth can invalidate a
+-- borrowed table slice, so take each view only at its point of use.
 fn check_signed_literals(
     pool: *SemanticPool,
     lits: Slice<SignedLit>,
-    args: Slice<TypeRef>,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel: u32,
-) -> SatResult {
+) -> SatResult
+where A :- Allocator, quote alloc: lift *A
+{
     var g = TheoryGraph.new(fuel);
     var int_c = IntConstraints.new();
     var row_c = RowConstraints.new();
@@ -481,7 +481,7 @@ fn check_signed_literals(
                 rel_c.compatibles.push(CompatItem { domain: domain, left: il, right: ir, truth: truth });
             },
             .trait_sat { subject, trait_decl, args: r, phase } => {
-                if r.end_usize() > args.len() {
+                if r.end_usize() > solver.args.len() {
                     return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let isubj? = g.ref.intern_type_ref(pool, subject) else {
@@ -489,7 +489,7 @@ fn check_signed_literals(
                 }
                 let start = rel_c.trait_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
-                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                    let ia? = g.ref.intern_type_ref(pool, solver.args[k].*) else {
                         return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     rel_c.trait_arg_nodes.push(ia);
@@ -508,7 +508,7 @@ fn check_signed_literals(
                     );
             },
             .trait_not_sat { subject, trait_decl, args: r, phase } => {
-                if r.end_usize() > args.len() {
+                if r.end_usize() > solver.args.len() {
                     return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let isubj? = g.ref.intern_type_ref(pool, subject) else {
@@ -516,7 +516,7 @@ fn check_signed_literals(
                 }
                 let start = rel_c.trait_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
-                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                    let ia? = g.ref.intern_type_ref(pool, solver.args[k].*) else {
                         return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     rel_c.trait_arg_nodes.push(ia);
@@ -535,12 +535,12 @@ fn check_signed_literals(
                     );
             },
             .predicate_app(decl, r) => {
-                if r.end_usize() > args.len() {
+                if r.end_usize() > solver.args.len() {
                     return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let start = pred_args.len();
                 for k in r.start_usize()..r.end_usize() {
-                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                    let ia? = g.ref.intern_type_ref(pool, solver.args[k].*) else {
                         return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     pred_args.push(ia);
@@ -658,7 +658,7 @@ fn check_signed_literals(
                 row_c.effect_disjoints.push(RowPairItem { left: il, right: ir, truth: truth });
             },
             .effect_row_contains { row, op, args: r } => {
-                if r.end_usize() > args.len() {
+                if r.end_usize() > solver.args.len() {
                     return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, row) else {
@@ -666,7 +666,7 @@ fn check_signed_literals(
                 }
                 let start = row_c.effect_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
-                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                    let ia? = g.ref.intern_type_ref(pool, solver.args[k].*) else {
                         return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     row_c.effect_arg_nodes.push(ia);
@@ -751,9 +751,7 @@ fn check_signed_literals(
             g.ref,
             err_sub.ref,
             rel_c.ref,
-            super_traits,
-            patterns,
-            pat_children,
+            solver,
             implied.ref,
         ) match {
             .consistent => {},
@@ -800,15 +798,12 @@ fn check_formula_sat_rec(
     pool: *SemanticPool,
     pending_in: Slice<SignedFormula>,
     lits: *Vec<SignedLit>,
-    args: Slice<TypeRef>,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
-    formulas: Slice<PtcFormulaNode>,
-    formula_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     fuel_in: u32,
     depth: usize,
-) -> SatResult {
+) -> SatResult
+where A :- Allocator, quote alloc: lift *A
+{
     var fuel = fuel_in;
     return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 } while depth >= 16usize or fuel == 0u32;
     let saved_lits = lits.len();
@@ -828,11 +823,11 @@ fn check_formula_sat_rec(
         fuel -= 1u32;
         let sf = work.get(wi).unwrap();
         wi += 1usize;
-        if sf.id.as(usize) >= formulas.len() {
+        if sf.id.as(usize) >= solver.formulas.len() {
             lits.truncate(saved_lits);
             return SatResult { status: .unknown(.unsupported_fragment), fuel: fuel };
         }
-        let node = formulas[sf.id.as(usize)].*;
+        let node = solver.formulas[sf.id.as(usize)].*;
         node match {
             .const_true => {
                 if not sf.truth {
@@ -851,7 +846,7 @@ fn check_formula_sat_rec(
             .and_f(r) => {
                 if sf.truth {
                     for k in r.start_usize()..r.end_usize() {
-                        work.push(SignedFormula { id: formula_children[k].*, truth: true });
+                        work.push(SignedFormula { id: solver.formula_children[k].*, truth: true });
                     }
                 } else {
                     branches.push(sf);
@@ -860,7 +855,7 @@ fn check_formula_sat_rec(
             .or_f(r) => {
                 if not sf.truth {
                     for k in r.start_usize()..r.end_usize() {
-                        work.push(SignedFormula { id: formula_children[k].*, truth: false });
+                        work.push(SignedFormula { id: solver.formula_children[k].*, truth: false });
                     }
                 } else {
                     branches.push(sf);
@@ -882,10 +877,7 @@ fn check_formula_sat_rec(
     let base_status = check_signed_literals(
         pool,
         lits.as_slice(),
-        args,
-        super_traits,
-        patterns,
-        pat_children,
+        solver,
         fuel,
     );
     if base_status.status != .consistent {
@@ -907,17 +899,17 @@ fn check_formula_sat_rec(
         tail.push(branches.get(i).unwrap());
     }
     var alts = Vec<SignedFormula>.new();
-    let split_node = formulas[split.id.as(usize)].*;
+    let split_node = solver.formulas[split.id.as(usize)].*;
     split_node match {
         .or_f(r) => {
             for k in r.start_usize()..r.end_usize() {
-                alts.push(SignedFormula { id: formula_children[k].*, truth: true });
+                alts.push(SignedFormula { id: solver.formula_children[k].*, truth: true });
             }
         },
         .and_f(r) => {
             -- Negated conjunction: ¬(A ∧ B) <=> ¬A ∨ ¬B
             for k in r.start_usize()..r.end_usize() {
-                alts.push(SignedFormula { id: formula_children[k].*, truth: false });
+                alts.push(SignedFormula { id: solver.formula_children[k].*, truth: false });
             }
         },
         .implies_f(a, b) => {
@@ -944,12 +936,7 @@ fn check_formula_sat_rec(
             pool,
             next_pending.as_slice(),
             lits,
-            args,
-            super_traits,
-            patterns,
-            pat_children,
-            formulas,
-            formula_children,
+            solver,
             fuel,
             depth + 1usize,
         );
@@ -980,15 +967,12 @@ fn prove_theory_prop(
     facts: Slice<Assertion>,
     depth: u32,
     formula_assumptions: Slice<FormulaAssumption>,
-    args: Slice<TypeRef>,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
-    formulas: Slice<PtcFormulaNode>,
-    formula_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     prop: PtcProp,
     fuel_in: u32,
-) -> PtcOutcome {
+) -> PtcOutcome
+where A :- Allocator, quote alloc: lift *A
+{
     return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
@@ -1012,12 +996,7 @@ fn prove_theory_prop(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1035,12 +1014,7 @@ fn prove_theory_prop(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1059,12 +1033,7 @@ fn prove_theory_prop(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1095,15 +1064,12 @@ fn prove_formula_in(
     facts: Slice<Assertion>,
     depth: u32,
     formula_assumptions: Slice<FormulaAssumption>,
-    args: Slice<TypeRef>,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
-    formulas: Slice<PtcFormulaNode>,
-    formula_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome {
+) -> PtcOutcome
+where A :- Allocator, quote alloc: lift *A
+{
     let p? = pool else { return .unknown(.unsupported_fragment); }
     var fuel = fuel_in;
     return .unknown(.budget_exhausted) while fuel == 0u32;
@@ -1125,12 +1091,7 @@ fn prove_formula_in(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1147,12 +1108,7 @@ fn prove_formula_in(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1170,12 +1126,7 @@ fn prove_formula_in(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel,
         0usize,
     );
@@ -1195,15 +1146,12 @@ fn is_satisfiable_in(
     facts: Slice<Assertion>,
     depth: u32,
     formula_assumptions: Slice<FormulaAssumption>,
-    args: Slice<TypeRef>,
-    super_traits: Slice<SuperTraitEdge>,
-    patterns: Slice<PtcMatchPattern>,
-    pat_children: Slice<u32>,
-    formulas: Slice<PtcFormulaNode>,
-    formula_children: Slice<u32>,
+    solver: *PtcSolver<.A = A, .allocator = alloc>,
     formula_id: u32,
     fuel_in: u32,
-) -> PtcOutcome {
+) -> PtcOutcome
+where A :- Allocator, quote alloc: lift *A
+{
     let p? = pool else { return .unknown(.unsupported_fragment); }
     return .unknown(.budget_exhausted) while fuel_in == 0u32;
 
@@ -1224,12 +1172,7 @@ fn is_satisfiable_in(
         p,
         base_formulas.as_slice(),
         base_lits.ref,
-        args,
-        super_traits,
-        patterns,
-        pat_children,
-        formulas,
-        formula_children,
+        solver,
         fuel_in,
         0usize,
     );
