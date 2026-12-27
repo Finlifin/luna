@@ -362,6 +362,43 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         n.as(u32)
     }
 
+    -- ABI identity walks children separately, while layout predicates
+    -- must preserve incomplete and unsized cases. The empty-payload
+    -- marker is distinct from the runtime type void.
+    pub fn is_comptime_only_head(*self, id: TermId) -> bool {
+        self.tag_of(id) match {
+            .primitive => {
+                let primitive? = TermId.from_raw(self.data_of(id)) else { return false; }
+                primitive matches .ty_type
+                    or .ty_object
+                    or .ty_integer
+                    or .ty_float
+                    or .ty_unit
+                    or .ty_memory_view
+                    or .ty_memory_effect
+            },
+            .domain_marker
+            or .comptime_function
+            or .nf_function
+            or .lift_op
+            or .contextual_code
+            or .code_pattern => true,
+            .function => {
+                let count = self.extra_word(id, 1usize).unwrap_or(0u32).as(usize);
+                let start = 2usize + count;
+                return false while start + (count + 15usize) / 16usize > self.extra_len(id);
+                for i in 0usize..count {
+                    let word = self.extra_word(id, start + i / 16usize).unwrap();
+                    let shift = ((i % 16usize) * 2usize).as(u32);
+                    let code = builtin.math.bit_and(word.wrapping_shr(shift), 3u32);
+                    return true while decoded_sort(code) != .runtime_val;
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
     pub fn sort(*self, id: TermId) -> Sort {
         let tag = self.tag_of(id);
         tag match {

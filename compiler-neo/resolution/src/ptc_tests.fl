@@ -545,6 +545,22 @@ test ptc_has_field_not_sized_and_matches {
     let ptr_dyn = pool.alloc_term(RawTermTag.pointer, dyn_obj.raw_u32());
     let rec_unsized =
         pool.intern(RawTermTag.record, 0u32, [2u32, fx.raw_u32(), TermId.ty_i32.raw_u32(), fy.raw_u32(), dyn_obj.raw_u32()].as_slice());
+    std.panic.assert(solver.prove(.not_sized(TermId.ty_void), .pool = pool.ref) matches .refuted(_));
+    let markers =
+        [
+            TermId.ty_unit,
+            TermId.ty_closure_context,
+            TermId.ty_effect_row,
+            TermId.ty_error_row,
+            TermId.ty_any,
+        ];
+    for i in 0usize..markers.as_slice().len() {
+        let result = solver.prove(.not_sized(markers[i].*), .pool = pool.ref);
+        std.panic.assert_eq(result, PtcOutcome.unknown(.unprovable));
+    }
+    -- Program-state terms never enter the type-only solver.
+    let forbidden = solver.prove(.not_sized(TermId.ty_reachability), .pool = pool.ref);
+    std.panic.assert_eq(forbidden, PtcOutcome.unknown(.unsupported_fragment));
     std.panic.assert(solver.prove(.not_sized(TermId.ty_i32), .pool = pool.ref) matches .refuted(_));
     std.panic.assert(solver.prove(.not_sized(ptr_dyn), .pool = pool.ref) matches .refuted(_));
     std.panic.assert(solver.prove(.not_sized(rec), .pool = pool.ref) matches .refuted(_));

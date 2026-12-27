@@ -134,52 +134,6 @@ fn runtime_field_digest(base: Digest128, field_index: u32) -> Digest128 {
     h.finish_128()
 }
 
-fn is_comptime_only_primitive(data: u32) -> bool {
-    data match {
-        0u32 or 1u32 or 6u32 or 7u32 or 8u32 or 12u32 or 13u32 => true,
-        _ => false,
-    }
-}
-
-fn function_has_non_runtime_param(
-    p: *SemanticPool<.A = A, .allocator = alloc>,
-    id: TermId,
-    extra_len: usize,
-) -> bool where A :- Allocator, quote alloc: lift *A {
-    let count = p.extra_word(id, 1usize).unwrap_or(0u32).as(usize);
-    return false while count == 0usize;
-    let bitmap_start = 2usize + count;
-    let bitmap_words = (count + 15usize) / 16usize;
-    return false while bitmap_start + bitmap_words > extra_len;
-    for k in 0usize..count {
-        let word = p.extra_word(id, bitmap_start + k / 16usize).unwrap_or(0u32);
-        let shift = (k % 16usize * 2usize).as(u32);
-        let sort_code = builtin.math.bit_and(word.wrapping_shr(shift), 3u32);
-        return true while sort_code != 2u32;
-    }
-    false
-}
-
-fn is_comptime_only_type(
-    p: *SemanticPool<.A = A, .allocator = alloc>,
-    id: TermId,
-    tag: RawTermTag,
-    data: u32,
-    extra_len: usize,
-) -> bool where A :- Allocator, quote alloc: lift *A {
-    tag match {
-        .primitive => is_comptime_only_primitive(data),
-        .domain_marker
-        or .comptime_function
-        or .nf_function
-        or .lift_op
-        or .contextual_code
-        or .code_pattern => true,
-        .function => function_has_non_runtime_param(p, id, extra_len),
-        _ => false,
-    }
-}
-
 fn is_incomplete_term(tag: RawTermTag) -> bool {
     tag match {
         .val_store_handle
@@ -467,7 +421,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 return error TypeIdErr.IncompleteType while sort_code != 2u32;
             }
             return error TypeIdErr.IncompleteType while is_incomplete_term(r.tag);
-            if visit.check_comptime and is_comptime_only_type(p, id, r.tag, r.data, r.len.as(usize)) {
+            if visit.check_comptime and p.is_comptime_only_head(id) {
                 return error TypeIdErr.ComptimeOnly;
             }
 

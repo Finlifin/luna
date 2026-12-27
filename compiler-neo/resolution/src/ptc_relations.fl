@@ -737,33 +737,9 @@ derive Clone, Copy, Eq for NotSizedEval;
 
 fn eval_not_sized(pool: *SemanticPool, ty: TermId, depth: usize) -> NotSizedEval {
     return .unknown while depth >= 64usize or not pool.contains(ty);
-    let tag = pool.tag_of(ty);
-    tag match {
-        .primitive => {
-            let d = pool.data_of(ty);
-            let is_ct = d match {
-                0u32 or 1u32 or 6u32 or 7u32 or 8u32 or 12u32 or 13u32 => true,
-                _ => false,
-            }
-            if is_ct { .comptime_only } else { .known(false) }
-        },
-        .primitive_bitvec or .primitive_application => .known(false),
-        .domain_marker
-        or .comptime_function
-        or .nf_function
-        or .lift_op
-        or .contextual_code
-        or .code_pattern => .comptime_only,
-        .function => {
-            let count = pool.extra_word(ty, 1usize).unwrap_or(0u32).as(usize);
-            let bstart = 2usize + count;
-            for k in 0usize..count {
-                let w = pool.extra_word(ty, bstart + k / 16usize).unwrap_or(0u32);
-                let shift = ((k % 16usize) * 2usize).as(u32);
-                return .comptime_only while builtin.math.bit_and(w.wrapping_shr(shift), 3u32) != 2u32;
-            }
-            .known(false)
-        },
+    return .comptime_only while pool.is_comptime_only_head(ty);
+    pool.tag_of(ty) match {
+        .primitive or .primitive_bitvec or .primitive_application or .function => .known(false),
         .unsafe_function or .pure_function or .optional => {
             let inner = TermId.from_raw(pool.data_of(ty)).unwrap();
             eval_not_sized(pool, inner, depth + 1usize)

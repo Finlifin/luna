@@ -1899,6 +1899,7 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
             TermId.ty_unit,
             TermId.ty_memory_view,
             TermId.ty_memory_effect,
+            TermId.ty_closure_context,
             TermId.ty_any,
             TermId.ty_effect_row,
             TermId.ty_error_row,
@@ -1908,6 +1909,8 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
         let ct = comptime_prims[i].*;
         std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct)) matches error TypeIdErr.ComptimeOnly);
     }
+
+    std.panic.assert(world.abi_type_id_u128(TypeRef.pure_core(TermId.ty_void)).unwrap() != 0u128);
 
     -- Comptime-only wrapper constructors (comptime_function, lift_op, contextual_code) rejected.
     std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct_fn)) matches error TypeIdErr.ComptimeOnly);
