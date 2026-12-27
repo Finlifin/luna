@@ -1,0 +1,29 @@
+use std.prelude.*;
+
+struct Host where E {
+    value: E,
+}
+
+struct Label where E, T, name: str, .keys: meta.List<Symbol> = [] {
+    source: *Host<E>,
+}
+
+impl Host<E> where E {
+    pub fn label(*self, comptime T: Type, comptime name: str) -> &self defer Label<E, T, name> {
+        Label<E, T, name> { source: self }
+    }
+}
+
+fn apply(comptime T: Type, f: defer (fn(T) -> T), arg: defer T) -> defer T {
+    f(arg)
+}
+
+fn inc(n: i32) -> i32 {
+    n + 1i32
+}
+
+pub fn main() -> i32 {
+    var host = Host<i32> { value: 41i32 }
+    let label = host.label(u32, "item");
+    apply(i32, inc, label.source.value.*)
+}

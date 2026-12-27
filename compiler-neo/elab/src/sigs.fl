@@ -353,6 +353,7 @@ struct Binder {
     reach_signature: ?TermId = null,
     pattern_owner: bool = false,
     in_param_type: bool = false,
+    defer_type_calls: bool = false,
     frames: u32 = 0u32,
     scope_start: usize = 0usize,
     params: Vec<CallableParam>,

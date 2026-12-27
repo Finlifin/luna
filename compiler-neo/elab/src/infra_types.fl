@@ -1062,12 +1062,14 @@ impl:types Binder {
 
             .defer_expr => {
                 let child = self.child(id, 0usize)!;
-                let .expr(deferred) = input.hir.element(child).unwrap() else {
-                    return error ElabErr.InvalidType;
-                }
-
-                return error ElabErr.InvalidType while input.hir.expr_tag(deferred) != .call;
-                let recipe = self.recipe(child, false, .deferred = true)!;
+                -- Build the ordinary type structure now. Delay applications
+                -- of comptime functions inside it until their inputs are
+                -- substituted, including calls nested below a nominal head.
+                let previous = self.defer_type_calls.*;
+                self.defer_type_calls.* = true;
+                let resolved = self.resolve(child);
+                self.defer_type_calls.* = previous;
+                let recipe = resolved!;
                 return error ElabErr.InvalidType while pool.sort(recipe) != .ty;
                 recipe
             },
@@ -1136,7 +1138,7 @@ impl:types Binder {
             },
 
             .nf_call => self.apply(id),
-            .call => self.recipe(id, false),
+            .call => self.recipe(id, false, .deferred = self.defer_type_calls.*),
             .ty_dyn => {
                 let head = self.resolve(self.child(id, 0usize)!)!;
                 let tag = pool.tag_of(head);

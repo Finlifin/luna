@@ -809,6 +809,38 @@ test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
     std.panic.assert_eq(pool.tag_of(result), RawTermTag.comptime_call);
 }
 
+test deferred_types_retain_nested_calls_and_validate_the_outer_structure {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pure comptime fn Choose(flag: bool) -> Type { if flag { u64 } else { bool } } "
+            "struct Wrap where T { value: T } "
+            "typealias Later = defer Wrap<Choose(true)>; "
+            "typealias Now = Wrap<Choose(true)>;",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    let later = registered_signature(fc.ref, input, "Later");
+    let now = registered_signature(fc.ref, input, "Now");
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.tag_of(later), RawTermTag.nominal);
+    std.panic.assert_eq(pool.extra_word(later, 0usize), pool.extra_word(now, 0usize));
+    let delayed = TermId.from_raw(pool.extra_word(later, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(delayed), RawTermTag.comptime_call);
+    std.panic.assert_eq(pool.extra_word(now, 2usize), TermId.ty_u64.raw_u32());
+
+    var code = 0u16;
+    let ok =
+        "struct Label where T, name: str { item: T } "
+        "fn label(comptime T: Type, comptime name: str, value: T) -> defer Label<T, name> { "
+        "Label<T, name> { item: value } }";
+    let _ = expr_tests.program(ok, code.ref).unwrap();
+    let invalid = "struct Label where T { item: T } fn bad(x: defer Label<u8,bool>) {}";
+    std.panic.assert(expr_tests.program(invalid, code.ref).is_err());
+    std.panic.assert(expr_tests.program("fn bad(x: defer 1u32) {}", code.ref).is_err());
+}
+
 test effect_and_quote_lookup_switch_to_the_defining_file {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var files = Vec<luna_hir.FileHir>.new();

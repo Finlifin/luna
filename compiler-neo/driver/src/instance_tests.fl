@@ -215,6 +215,12 @@ test physical_instances_retain_owner_cleanup_and_runtime_addresses {
     assert_instance_exit(source.as_str(), "cleanup");
 }
 
+test deferred_composite_signatures_bind_values_and_callback_parameters {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/deferred_types.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "deferred_types");
+}
+
 test implicit_cleanup_preserves_the_runtime_quote_field_projection {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/projected_cleanup.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
