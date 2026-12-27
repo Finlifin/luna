@@ -329,8 +329,17 @@ impl:control Lower {
     -- its payload. Preserve the normal decision DAG whenever evaluation
     -- may observe a projection, bind a value, run a view or test a guard.
     fn frozen_arm(*self, scrutinee: ExprId, id: MatchPlanIdx) -> !IirVerifyErr ?ExprId {
-        let body = self.body.*;
-        let view = luna_body_ir.BodyExprView<.body = body> { id: scrutinee }
+        -- A local read can denote the same frozen discriminant. Only
+        -- immutable comptime bindings enter frozen at their definition.
+        let source = self.body.*;
+        let use_site = luna_body_ir.BodyExprView<.body = source> { id: scrutinee }
+        let defining = if use_site is .local_read(slot) do {
+            let init? = self.frozen.get(slot.index()).unwrap_or(null) else { return null; }
+            init
+        } else {
+            scrutinee
+        }
+        let view = luna_body_ir.BodyExprView<.body = source> { id: defining }
         let .constant(value) = view else { return null; }
         let term = value match {
             .term(t) => t,
@@ -357,6 +366,7 @@ impl:control Lower {
                 return null while expr == scrutinee;
             }
         }
+        let body = self.body.*;
         let plan = body.plan_of(id).ok_or(IirVerifyErr.InvalidControlTarget)!;
         return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
         var current = plan.root_decision.as(usize);
@@ -990,7 +1000,12 @@ test frozen_error_switch_skips_unobserved_payloads {
     check_result_switch(false, .frozen = false);
 }
 
-fn check_result_switch(nested: bool, .frozen: ?bool = null) {
+test frozen_local_switch_skips_unobserved_payloads {
+    check_result_switch(false, .frozen = true, .via_local = true);
+    check_result_switch(false, .frozen = false, .via_local = true);
+}
+
+fn check_result_switch(nested: bool, .frozen: ?bool = null, .via_local: bool = false) {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let labels = [TermId.ty_u32];
@@ -1013,12 +1028,12 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null) {
                     ty: input,
                     is_mutable: false,
                     is_env_param: false,
-                    is_comptime: false,
-                    is_param: true,
+                    is_comptime: via_local,
+                    is_param: not via_local,
                 },
             )
             .unwrap();
-    let read = if frozen is ok? do {
+    let literal = if frozen is ok? do {
         let term = if ok {
             let words = [row.raw_u32(), TermId.val_int_0.raw_u32()];
             fc.pool.intern(RawTermTag.val_err_success, 0u32, words.as_slice())
@@ -1026,10 +1041,12 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null) {
             let words = [row.raw_u32(), labels[0usize].*.raw_u32(), TermId.val_int_0.raw_u32()];
             fc.pool.intern(RawTermTag.val_err_label, 0u32, words.as_slice())
         }
-        b.push_expr(RawOp.lit_term, term.raw_u32().as(u64), input)
+        let op = if via_local { RawOp.comptime_value } else { RawOp.lit_term }
+        b.push_expr(op, term.raw_u32().as(u64), input)
     } else {
         b.local_read(local).unwrap()
     }
+    let read = if via_local { b.local_read(local).unwrap() } else { literal }
     let wild = b.push_pattern(RawPatOp.wild, 0u64);
     let failed =
         b
@@ -1081,7 +1098,18 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null) {
         b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap()
     }
     let value = b.match_expr(read, plan, t).unwrap();
-    let body = b.finish(value).unwrap();
+    let result = if via_local {
+        let bind = b.push_expr(
+            RawOp.let_op,
+            luna_body_ir.pack2(local.raw_u32(), literal.raw_u32()),
+            TypeRef.pure_core(TermId.ty_void),
+        );
+        let steps = [bind];
+        b.block(steps.as_slice(), value, t).unwrap()
+    } else {
+        value
+    }
+    let body = b.finish(result).unwrap();
     let certificate = lower_tests.certificate();
     let ir =
         lower
@@ -1097,13 +1125,20 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null) {
             .unwrap();
     let root = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
     if frozen is ok? do {
-        let .block(selected) = root else { std.panic.panic("missing selected arm"); }
+        let selected_id = if via_local {
+            let .block(scope) = root else { std.panic.panic("missing scope"); }
+            ir.input(scope.statements, 1usize).unwrap()
+        } else {
+            ir.root.unwrap()
+        }
+        let selected_view = views.IirInstView<.unit = ir.ref> { id: selected_id }
+        let .block(selected) = selected_view else { std.panic.panic("missing selected arm"); }
         std.panic.assert(selected.has_result);
         std.panic.assert_eq(selected.statements.len(), 1usize);
         let chosen = views.IirInstView<.unit = ir.ref> { id: ir.input(selected.statements, 0usize).unwrap() }
         let .lit_i64(n) = chosen else { std.panic.panic("expected selected arm constant"); }
         std.panic.assert_eq(n, if ok { 5i64 } else { 3i64 });
-        std.panic.assert_eq(ir.inst_count(), 2usize);
+        std.panic.assert_eq(ir.inst_count(), if via_local { 4usize } else { 2usize });
         return;
     }
     let .match_op(dispatch) = root else { std.panic.panic("missing match"); }
