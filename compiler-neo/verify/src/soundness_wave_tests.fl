@@ -15232,3 +15232,67 @@ test transport_checks_view_contract_before_excluding_independent_storage {
         std.panic.assert_eq(independent, case_index >= 2usize);
     }
 }
+
+test replayed_layout_guards_match_callee_slots_after_substitution {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let owner = fc.decls.add();
+    let iface = fc.decls.add();
+    var b = BodyIrBuilder.new(owner);
+    let u = ty(TermId.ty_u32);
+    let v = ty(TermId.ty_u64);
+    let witness =
+        b
+            .install_witness(
+                witness_rec(u, iface),
+                [v, u].as_slice(),
+                Slice<luna_body_ir.RuntimeDelivery>.empty(),
+            )
+            .unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+    let actuals = [u, v];
+    let site = calls.Call { witness: witness, arguments: ExtraSlice.EMPTY }
+    let enc = outcome_cases.Encoding { pool: pool, actuals: actuals.as_slice(), call: site }
+    let first = ty(pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let second = ty(pool.try_bound(0u32, 1u32, 0u32).unwrap());
+    let outer = ty(pool.try_bound(1u32, 0u32, 0u32).unwrap());
+    let missing = ty(pool.try_bound(0u32, 2u32, 0u32).unwrap());
+    std.panic.assert(enc.layout_parameter(body.ref, first) == 1u32);
+    std.panic.assert(enc.layout_parameter(body.ref, second) == 0u32);
+    std.panic.assert(enc.layout_parameter(body.ref, outer).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, missing).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, ty(TermId.ty_bool)).is_none());
+}
+
+test replayed_impl_origins_require_the_current_owner_and_exact_slot {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let owner = fc.decls.add();
+    let other = fc.decls.add();
+    let t = ty(TermId.ty_u32);
+    let lifted = pool.alloc_term(RawTermTag.lift_op, TermId.ty_u32.raw_u32());
+    var b = BodyIrBuilder.new(owner);
+    b.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 1u32, quotes: 1u32, nested: true }
+    for i in 0u16..2u16 {
+        let slot = b.push_local(param_meta(ty(lifted), .env = true)).unwrap();
+        b.push_env_param(RuntimeEnvParam { local: slot, hole_index: i, by_pointer: false, ty: lifted }).unwrap();
+    }
+    let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+    let source = Place { root: .impl_quote, ordinal: 1u32 }.project(3u32, root).unwrap();
+    let target = Place { root: .env_param, ordinal: 1u32 }.project(3u32, root).unwrap();
+    let hole = pool.runtime_hole(0u16);
+    for mode in 0u32..3u32 {
+        let who = if mode == 1u32 { other } else { owner }
+        let which = if mode == 2u32 { 2u32 } else { 1u32 }
+        let atom = RuntimeAtom { kind: .rigid_param, payload_a: who.raw_u32(), payload_b: which }
+        let value = TypeRef.with_env(hole, pool.intern_env([atom].as_slice()));
+        let args = [t, value];
+        let bindings = memory_effects.InstanceBindings { actuals: args.as_slice() }
+        let result = bindings.place(pool, body.ref, source, root).unwrap();
+        std.panic.assert(result == if mode == 0u32 { target } else { source });
+    }
+}

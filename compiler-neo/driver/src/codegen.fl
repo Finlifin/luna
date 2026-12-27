@@ -355,6 +355,7 @@ fn specialize(
             .hir = input.hir,
             .assumptions = scope.ref,
             .runtime = bound.runtime,
+            .actuals = actuals,
         )# {
         luna_base.emit_diag(diag) => {
             if diag.severity == .error_sev {

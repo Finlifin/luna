@@ -101,6 +101,7 @@ fn solve(
     .checks: ?*callbacks.CallbackChecks = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> !VerifyErr Certified {
     let memory =
@@ -120,6 +121,7 @@ fn solve(
             .drop_trait = proof.drop_trait.*,
             .copy_locals = proof.cleanup.copy_locals.as_slice(),
             .runtime = runtime,
+            .actuals = actuals,
             .hir = hir,
         )!;
     let required =
@@ -431,6 +433,7 @@ pub fn verify_fn_unit(
     .hir: ?*FileHir = null,
     .assumptions: ?*BodyAssumptions = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
 ) -> #emit_diag !VerifyErr VerifyOutput
 where
     quote fc: *Fcu,
@@ -454,6 +457,7 @@ where
             false,
             .ptc = ptc,
             .runtime = runtime,
+            .actuals = actuals,
             .hir = volatile_attrs.HirLookup.single(hir),
         )! {
             e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,

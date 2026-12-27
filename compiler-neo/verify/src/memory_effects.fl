@@ -32,6 +32,7 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
+    instance: InstanceBindings = InstanceBindings {},
     bounds: outcome_cases.Bounds = outcome_cases.Bounds {},
     drop_calls: ?*drop_effects.DropCalls = null,
     guard_facts: Vec<outcome_cases.Predicate> = Vec<outcome_cases.Predicate>.new(),
@@ -2048,7 +2049,7 @@ impl Analysis {
         -- refine that draft. An opaque default is never evidence.
         if not d.default_bound and cfg.reachable(id) {
             let forwarded =
-                outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice(), at_entry)!;
+                outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice(), at_entry, .actuals = self.instance.actuals.*)!;
             if forwarded is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
@@ -2141,6 +2142,7 @@ impl Analysis {
         let bounds = self.output.resources.obligations;
         let mark = bounds.len();
         bounds.extend_from_slice(selected.allowed.as_slice());
+        self.instance.append(self.fc.*.pool, self.body.*, bounds, id, mark)!;
 
         -- Preserve all unconditional facts and preconditions. Only
         -- remove effects belonging exclusively to the opposite case.
@@ -3138,6 +3140,7 @@ fn run_region(
 
             if has_bounds {
                 ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
+                ctx.instance.append(ctx.fc.*.pool, ctx.body.*, ctx.output.resources.obligations, id, 0usize)!;
                 state.entry_preserved = state.entry_preserved and preserves_entry(ctx.body.*, id);
             }
             ctx.step(state.ref, id, cfg)!;
@@ -3182,46 +3185,64 @@ fn run_region(
     }
 }
 
--- When verifying a specialized body whose `quote` env parameters were
--- instantiated to global value or address atoms, callers of the
--- generic declaration already discharged its preconditions and bounds for
--- those globals. Mirror matching `env_param` obligations onto the concrete
--- global roots while keeping the original symbolic obligations for direct
--- `local_read` references inside the body.
-fn specialize_env_place(
-    pool: *SemanticPool,
-    runtime: luna_pool.RuntimeEnvId,
-    p: Place,
-    id: ExprId,
-) -> !VerifyErr Place {
-    return p while p.root != .env_param or runtime.is_empty();
-    let slot = p.ordinal.as(usize);
-    let atom? = pool.env_atom(runtime, slot) else { return p; }
-    return p while not atom.is_global();
-    let global = Place { root: .global, ordinal: atom.payload_a }
-    p.rebase(global, id)
+-- Contract roots belong to the declaration. Specialization adds unnamed
+-- locals before the lexical quote slots. Recover the physical coordinates
+-- only from the actual substitution, never from matching carrier types.
+struct InstanceBindings {
+    runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
 }
 
-fn append_specialized_obligations(
-    pool: *SemanticPool,
-    body: *BodyIr,
-    runtime: luna_pool.RuntimeEnvId,
-    obligations: *Vec<Fact>,
-    id: ExprId,
-) -> !VerifyErr void {
-    return while runtime.is_empty() or pool.env_len(runtime) != body.env_params_slice().len();
-    let base_len = obligations.len();
-    for i in 0usize..base_len {
-        let f = obligations.get(i).unwrap();
-        let mp = specialize_env_place(pool, runtime, f.place, id)!;
-        let target_is_place = f.action matches .connect or .separated or .sub_view or .call_argument;
-        let mt = if target_is_place { specialize_env_place(pool, runtime, f.target, id)! } else { f.target }
-        continue while mp == f.place and mt == f.target;
-        continue while f.action == .separated and mp.overlaps(mt);
-        obligations.push(Fact { action: f.action, place: mp, target: mt });
-        if mp != f.place and mt != f.target {
-            obligations.push(Fact { action: f.action, place: mp, target: f.target });
-            obligations.push(Fact { action: f.action, place: f.place, target: mt });
+impl InstanceBindings {
+    fn place(*self, pool: *SemanticPool, body: *BodyIr, p: Place, id: ExprId) -> !VerifyErr Place {
+        if p.root == .impl_quote and not self.actuals.is_empty() {
+            let frame? = body.impl_frame.* else { return p; }
+            return p while p.ordinal < frame.ordinary or p.ordinal - frame.ordinary >= frame.quotes;
+            let value? = self.actuals.get(p.ordinal.as(usize)) else { return p; }
+            return p while pool.sort(value.core) != .runtime_val;
+            let tag = pool.tag_of(value.core);
+            if tag.is_runtime_global() {
+                return p.rebase(Place { root: .global, ordinal: pool.data_of(value.core) }, id);
+            }
+            return p while tag != .hole;
+            let index = pool.data_of(value.core)'bitvec[0..16].as(usize);
+            let atom? = pool.env_atom(value.env, index) else { return p; }
+            if atom.is_global() {
+                return p.rebase(Place { root: .global, ordinal: atom.payload_a }, id);
+            }
+            return p while atom.kind != .rigid_param or atom.payload_a != body.owner.*.raw_u32()
+                or atom.payload_b.as(usize) >= body.env_params_slice().len();
+            return p.rebase(Place { root: .env_param, ordinal: atom.payload_b }, id);
+        }
+        return p while p.root != .env_param or self.runtime.is_empty();
+        let atom? = pool.env_atom(self.runtime.*, p.ordinal.as(usize)) else { return p; }
+        return p while not atom.is_global();
+        p.rebase(Place { root: .global, ordinal: atom.payload_a }, id)
+    }
+
+    fn append(
+        *self,
+        pool: *SemanticPool,
+        body: *BodyIr,
+        obligations: *Vec<Fact>,
+        id: ExprId,
+        start: usize,
+    ) -> !VerifyErr void {
+        return while self.runtime.is_empty() and self.actuals.is_empty();
+        return while pool.env_len(self.runtime.*) != body.env_params_slice().len();
+        let end = obligations.len();
+        for i in start..end {
+            let f = obligations.get(i).unwrap();
+            let mp = self.place(pool, body, f.place, id)!;
+            let target_is_place = f.action matches .connect or .separated or .sub_view or .call_argument;
+            let mt = if target_is_place { self.place(pool, body, f.target, id)! } else { f.target }
+            continue while mp == f.place and mt == f.target;
+            continue while f.action == .separated and mp.overlaps(mt);
+            obligations.push(Fact { action: f.action, place: mp, target: mt });
+            if mp != f.place and mt != f.target {
+                obligations.push(Fact { action: f.action, place: mp, target: f.target });
+                obligations.push(Fact { action: f.action, place: f.place, target: mt });
+            }
         }
     }
 }
@@ -3242,6 +3263,7 @@ fn analyze(
     .drop_trait: ?DeclId = null,
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     .specialize_depth: u32 = 0u32,
 ) -> !VerifyErr MemoryEffects {
@@ -3342,7 +3364,8 @@ fn analyze(
             }
         }
     }
-    append_specialized_obligations(fc.pool, body, runtime, resources.obligations.ref, cfg.entry.*)!;
+    let instance = InstanceBindings { runtime: runtime, actuals: actuals }
+    instance.append(fc.pool, body, resources.obligations.ref, cfg.entry.*, 0usize)!;
 
     let count = body.expr_count();
     let output = MemoryEffects {
@@ -3352,6 +3375,7 @@ fn analyze(
     }
 
     var ctx = Analysis {
+        instance: instance,
         fc: fc,
         body: body,
         oracle: oracle,

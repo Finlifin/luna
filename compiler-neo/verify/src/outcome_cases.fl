@@ -788,6 +788,7 @@ fn encode_projection(path: Place, encoding: *Encoding, out: *Vec<u32>) -> bool {
 -- comparing declarations, name each layout query by the callee's
 -- formal type parameter after checking the actual type substitution.
 struct Encoding {
+    actuals: Slice<TypeRef> = Slice<TypeRef>.empty(),
     choices: bool = true,
     methods: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
     external: bool = false,
@@ -803,8 +804,19 @@ impl Encoding {
             let args = site.instance_args(body)! {
                 _ => return null,
             }
+            -- Contract terms use the flat declaration binder. A replayed
+            -- call, however, already carries its concrete type arguments.
+            -- Compare the complete type, including the runtime environment.
+            let pool = self.pool.*;
+            var subject = ty;
+            if not self.actuals.is_empty() and (pool.tag_of(ty.core) matches .bound or .bound_large) {
+                let (depth, index, sort) = pool.bound_parts(ty.core);
+                return null while depth != 0u32 or sort != 0u32 or ty.has_runtime_env();
+                subject = self.actuals.get(index.as(usize))?;
+                return null while pool.sort(subject.core) != .ty;
+            }
             for i in 0usize..args.len() {
-                return i.as(u32) while args.get(body.extra_slice(), i) == ty;
+                return i.as(u32) while args.get(body.extra_slice(), i) == subject;
             }
             return null;
         }
@@ -959,6 +971,7 @@ fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> 
         pool: outer.pool.*,
         inputs: outer.inputs.*,
         call: outer.call.*,
+        actuals: outer.actuals.*,
     }
     let bound? = lower_limit(body, id, context.ref) else { return false; }
     return false while not encode_projection(bound.source, context.ref, out);
@@ -1235,6 +1248,7 @@ impl Recipe {
                     pool: encoding.pool.*,
                     inputs: encoding.inputs.*,
                     call: encoding.call.*,
+                    actuals: encoding.actuals.*,
                 }
                 return true while self.same(body, id, exact.ref);
             }
@@ -1311,6 +1325,7 @@ fn forwarding(
     site: calls.Call,
     facts: Slice<Predicate>,
     at_entry: bool,
+    .actuals: Slice<TypeRef> = Slice<TypeRef>.empty(),
 ) -> !VerifyErr ?Forward {
     return null while site.dynamic or site.witness.is_some();
     let outer? = split(body) else { return null; }
@@ -1355,7 +1370,7 @@ fn forwarding(
         bits: fc.target.pointer_bits.*,
         words: data.slice(first, last).ok_or(VerifyErr.CfgMalformed)!,
     }
-    var encoding = Encoding { pool: fc.pool, inputs: inputs.as_slice(), call: site }
+    var encoding = Encoding { pool: fc.pool, inputs: inputs.as_slice(), call: site, actuals: actuals }
     var same = recipe.ref.same(body, outer.condition, encoding.ref);
     if not same {
         encoding.facts = facts;
