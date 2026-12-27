@@ -3060,6 +3060,21 @@ test array_literal_storage_is_separate_from_a_grown_local_buffer {
     repair(7307u16, bad.as_str(), good.as_str(), .sysroot = "library");
 }
 
+test carried_array_elements_remain_visible_after_borrowing_the_descriptor_table {
+    let head =
+        "use std.prelude.*; "
+        "fn check(dst:*Vec<u32>, inputs:Slice<Slice<u32>>) "
+        "where requires separated(dst.buffer(), inputs'reach) {} "
+        "pub fn run() { var out = Vec<u32>.new(); out.push(1u32); "
+        "var other = Vec<u32>.new(); other.push(2u32); ";
+    let named_bad = assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_ok = assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let direct_bad = assemble(head, "check(out.ref, [other.as_slice(), out.as_slice()]", ".as_slice()); }");
+    let direct_ok = assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
+    repair(7307u16, named_bad.as_str(), named_ok.as_str(), .sysroot = "library");
+    repair(7307u16, direct_bad.as_str(), direct_ok.as_str(), .sysroot = "library");
+}
+
 test loop_forks_reset_arm_results_but_preserve_escaped_copies {
     let bad =
         "pub fn carried(n:u32) -> u32 { var total=0u32; var i=0u32; var saved=total.ref; "

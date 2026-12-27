@@ -3092,6 +3092,17 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
                 or literal);
     return false while not direct_ok;
     var sp = PlaceStorage {}
+    if buf_place.indirect > 1u32 and not whole_stack
+        and local_place.depth == 0u32 and local_place.projection.is_none() and not local_place.carried
+        and (buf_place.root != .stack or buf_place.ordinal != local_place.ordinal)
+        and (literal or inline_array_local(fc, body, local_place))
+    {
+        -- The outer handle can be shared. A proven inner allocation
+        -- cannot be the inline array itself. Links carried by its
+        -- elements still require a separate proof for each source.
+        let dt? = drop_trait else { return false; }
+        return projected_owned_storage(fc, body, buf_place, dt, scope, sp.ref);
+    }
     return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true, .scope = scope);
     let .typed_buffer { owner: p_owner } = sp.region else { return false; }
 
@@ -3351,6 +3362,18 @@ fn distinct_stack_owning_buffers(
         -- Two independent pointer formals can alias. A local owner and
         -- a caller owner cannot share a directly owned allocation.
         return false while not same_root and a.root != .stack and b.root != .stack;
+        if not same_root and (a.indirect > 1u32 or b.indirect > 1u32) {
+            let dt? = drop_trait else { return false; }
+            -- The stack descriptor is direct. A caller may share the
+            -- other handle, so compare the closed element layouts.
+            if a.root == .stack and b.root == .param {
+                return projected_owned_buffers(fc, body, a, b, dt, scope);
+            }
+            if b.root == .stack and a.root == .param {
+                return projected_owned_buffers(fc, body, b, a, dt, scope);
+            }
+            return false;
+        }
         if same_root {
             -- Prove divergence before either address field. Two
             -- projections of one descriptor are insufficient.

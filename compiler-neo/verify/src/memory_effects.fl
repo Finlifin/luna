@@ -1571,6 +1571,33 @@ impl Analysis {
         (value, left)
     }
 
+    -- Taking the address of an array preserves its inline storage. A
+    -- constraint on carried views also depends on each packed element.
+    -- Keep both, including after the array is bound to a named local.
+    fn include_array_elements(*self, graph: *DependencyGraph, id: ExprId, paths: *Vec<Place>) -> !VerifyErr void {
+        let body = self.body.*;
+        var next = 0usize;
+        while next < paths.len() {
+            let p = paths.get(next).unwrap();
+            next += 1usize;
+            continue while p.depth != 0u32 or p.indirect != 0u32 or p.projection.is_some();
+            let slot = if alias_domain.inline_array_local(self.fc.*, body, p) {
+                Slot.local(LocalIdx.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!)
+            } else if p.root == .temporary and body.ops_slice().get(p.ordinal.as(usize)) == RawOp.array {
+                Slot.register(ExprId.new(p.ordinal).ok_or(VerifyErr.CfgMalformed)!)
+            } else {
+                continue;
+            }
+            let elements = graph.origins(slot, id)!;
+            for j in 0usize..elements.len() {
+                let element = elements.get(j).unwrap();
+                continue while paths.as_slice().contains(element.ref);
+                return error VerifyErr.MemoryBudgetExceeded(id) while paths.len() >= 4096usize;
+                paths.push(element);
+            }
+        }
+    }
+
     fn origins(
         *self,
         graph: *DependencyGraph,
@@ -1857,6 +1884,29 @@ impl Analysis {
         element_origins.dependency_free(self.fc.*, ty)
     }
 
+    -- A global address carried by a closed value remains a dependency.
+    -- It cannot designate a separate owned allocation. Do not apply
+    -- this proof to a pointer loaded from a global, a projected borrow,
+    -- an open element or a local allocator.
+    fn global_carrier_separate(*self, site: Call, path: Place, other: Slice<Place>) -> !VerifyErr bool {
+        return false while not path.carried or path.root != .param or path.depth != 0u32
+            or path.projection.is_some() or other.is_empty();
+        let body = self.body.*;
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+        let fc = self.fc.*;
+        return false while not element_origins.dependency_free(fc, ty, .transported = true, .addresses = true);
+        let dt? = self.output.resources.drop_trait.* else { return false; }
+        for i in 0usize..other.len() {
+            let p = other.get(i).unwrap();
+            var storage = alias_domain.PlaceStorage {}
+            return false while not alias_domain.resolve_place_storage(
+                fc, body, p, storage.ref, .allow_stack = true, .drop_trait = dt, .scope = self.output.resources.scope.*,
+            ) or not alias_domain.direct_owned_buffer(fc, body, p, storage.ref, dt);
+        }
+        true
+    }
+
     -- A connection of a loaded pointer retains the value held by the
     -- field. It does not take the address of its enclosing local. Only
     -- actual pointer fields qualify: an integer-backed allocation still
@@ -1944,7 +1994,7 @@ impl Analysis {
                 return while evidence.includes(id, f.place, member);
             }
         }
-        let from = if
+        var from = if
             elements
                 and f.action == .returned
                 and f.place.root == .param
@@ -1980,7 +2030,13 @@ impl Analysis {
         if f.action == .sub_view {
             return while self.empty_carried(site, f.place)!;
         }
-        let to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
+        var to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
+        if f.action == .separated {
+            if f.place.carried { self.include_array_elements(graph, id, from.ref)!; }
+            if f.target.carried { self.include_array_elements(graph, id, to.ref)!; }
+            return while from.is_empty() and self.global_carrier_separate(site, f.place, to.as_slice())!;
+            return while to.is_empty() and self.global_carrier_separate(site, f.target, from.as_slice())!;
+        }
 
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.

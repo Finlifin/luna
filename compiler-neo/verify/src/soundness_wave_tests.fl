@@ -5081,6 +5081,17 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_global, .transported = false));
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_rg, .transported = false));
 
+    -- An allocation can be distinct from a global address. Loading a
+    -- pointer from a global does not give that proof.
+    let value_env =
+        pool.intern_env([RuntimeAtom { kind: .global_val, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }].as_slice());
+    let vec_global_value = TypeRef.with_env(vec_u8_global.core, value_env);
+    std.panic.assert(element_origins.dependency_free(fc, vec_u8_global, .transported = true, .addresses = true));
+    std.panic.assert(element_origins.dependency_free(fc, vec_u8_rg, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_global_value, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_ptr_global, .transported = true, .addresses = true));
+
     -- Adversarial B: local-slot allocator handle MUST return `false` even when `transported == true`.
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true));
 
