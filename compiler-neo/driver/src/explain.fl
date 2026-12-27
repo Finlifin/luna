@@ -718,8 +718,8 @@ static ENTRIES: Array<Entry, 188> =
             title: "Invalid package dependency graph",
             summary: "Package identities or dependency edges in `package.fl` "
             "/ workspace manifests are invalid or cyclic.",
-            details: "Check `[dependencies]` and sysroot package ordering (`builtin`, "
-            "`meta`, `attrs` -> `build` -> `std` -> `verification`).",
+            details: "Check `[dependencies]` and sysroot package ordering (`attrs` -> "
+            "`verification` -> `builtin` -> `meta` -> `build` -> `std`).",
             bad: "",
             good: "",
             related: "E4006",

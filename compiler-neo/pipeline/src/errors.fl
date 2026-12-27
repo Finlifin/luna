@@ -72,26 +72,24 @@ pub enum HydrateGraphErr {
 
 derive Clone, Copy, Eq, Debug for HydrateGraphErr;
 
-pure fn err_code(number: u16) -> DiagCode = DiagCode { prefix: .error_code, number: number }
-
 impl PipelineErr {
     pub pure fn diagnostic_code(self) -> DiagCode {
         self match {
-            .ConflictingRoute or .UnknownDomain => err_code(8301u16),
-            .InvalidPassAnchor => err_code(8302u16),
-            .InvalidProfileMode or .InvalidJointRaMode => err_code(8303u16),
-            .InvalidSectionName => err_code(8304u16),
-            .InvalidSectionAlign => err_code(8305u16),
-            .InvalidFrameBound or .RelaxedFrameBound => err_code(8306u16),
-            .DuplicateScalarAttr => err_code(8308u16),
-            .CyclicPassDag or .DuplicatePassNode or .StageMismatch => err_code(8320u16),
-            .InterfaceHashMutated => err_code(8321u16),
+            .ConflictingRoute or .UnknownDomain => diag_codes.PipelineRule.conflicting_route.diagnostic(),
+            .InvalidPassAnchor => diag_codes.PipelineRule.invalid_anchor.diagnostic(),
+            .InvalidProfileMode or .InvalidJointRaMode => diag_codes.PipelineRule.invalid_profile.diagnostic(),
+            .InvalidSectionName => diag_codes.PipelineRule.invalid_section.diagnostic(),
+            .InvalidSectionAlign => diag_codes.PipelineRule.invalid_alignment.diagnostic(),
+            .InvalidFrameBound or .RelaxedFrameBound => diag_codes.PipelineRule.invalid_frame_bound.diagnostic(),
+            .DuplicateScalarAttr => diag_codes.PipelineRule.duplicate_attribute.diagnostic(),
+            .CyclicPassDag or .DuplicatePassNode or .StageMismatch => diag_codes.PipelineRule.invalid_pass_graph.diagnostic(),
+            .InterfaceHashMutated => diag_codes.PipelineRule.mutated_interface.diagnostic(),
             .PluginSandboxTrap
             or .PluginFuelExhausted
             or .PluginMemoryExceeded
-            or .PassExecutionFailed => err_code(8322u16),
-            .PluginTierUnauthorized => err_code(8323u16),
-            .MissingProofCert => err_code(8324u16),
+            or .PassExecutionFailed => diag_codes.PipelineRule.pass_execution.diagnostic(),
+            .PluginTierUnauthorized => diag_codes.PipelineRule.unauthorized_plugin.diagnostic(),
+            .MissingProofCert => diag_codes.PipelineRule.missing_certificate.diagnostic(),
         }
     }
 
@@ -126,12 +124,12 @@ impl PipelineErr {
 impl ComplianceErr {
     pub pure fn diagnostic_code(self) -> DiagCode {
         self match {
-            .UnsupportedIntrinsic => err_code(8310u16),
-            .ForbiddenHostOperation => err_code(8311u16),
-            .HostLayoutLeaked => err_code(8312u16),
-            .UnsupportedTargetFeature => err_code(8313u16),
-            .CrossFeatureInlineForbidden => err_code(8314u16),
-            .UnsupportedPointerWidth or .UnsupportedAddressSpace => err_code(8315u16),
+            .UnsupportedIntrinsic => diag_codes.PipelineRule.unsupported_intrinsic.diagnostic(),
+            .ForbiddenHostOperation => diag_codes.PipelineRule.forbidden_host_operation.diagnostic(),
+            .HostLayoutLeaked => diag_codes.PipelineRule.host_layout_leaked.diagnostic(),
+            .UnsupportedTargetFeature => diag_codes.PipelineRule.unsupported_feature.diagnostic(),
+            .CrossFeatureInlineForbidden => diag_codes.PipelineRule.cross_feature_inline.diagnostic(),
+            .UnsupportedPointerWidth or .UnsupportedAddressSpace => diag_codes.PipelineRule.unsupported_pointer.diagnostic(),
         }
     }
 
@@ -154,13 +152,13 @@ impl ReflectErr {
     pub pure fn diagnostic_code(self) -> DiagCode {
         self match {
             .CyclicReflection => diag_codes.E9001,
-            .BoundExceeded => err_code(8331u16),
-            .CertifiedBoundViolated => err_code(8332u16),
+            .BoundExceeded => diag_codes.PipelineRule.bound_exceeded.diagnostic(),
+            .CertifiedBoundViolated => diag_codes.PipelineRule.certificate_violation.diagnostic(),
             .UnboundedRecursion
             or .UnboundedDynamicCall
             or .UnboundedExternCall
             or .MissingTargetAtom
-            or .BackendFactsUnavailable => err_code(8333u16),
+            or .BackendFactsUnavailable => diag_codes.PipelineRule.unavailable_facts.diagnostic(),
         }
     }
 
@@ -182,16 +180,16 @@ impl ReflectErr {
 impl HydrateGraphErr {
     pub pure fn diagnostic_code(self) -> DiagCode {
         self match {
-            .CyclicHydrationGraph or .InvalidNodeHandle => err_code(8340u16),
-            .DanglingImportSymbol or .DuplicateExportSymbol => err_code(8341u16),
+            .CyclicHydrationGraph or .InvalidNodeHandle => diag_codes.PipelineRule.invalid_hydration_graph.diagnostic(),
+            .DanglingImportSymbol or .DuplicateExportSymbol => diag_codes.PipelineRule.invalid_linkage.diagnostic(),
             .InterfaceContractMismatch
             or .CertifiedBoundViolated
             or .LayoutContractMismatch
-            or .TargetFeatureGateFailed => err_code(8342u16),
+            or .TargetFeatureGateFailed => diag_codes.PipelineRule.target_contract.diagnostic(),
             .DomainFormatMismatch
             or .DuplicateEmitPath
             or .EmptyEmitManifest
-            or .AtomicPublishFailed => err_code(8343u16),
+            or .AtomicPublishFailed => diag_codes.PipelineRule.invalid_output.diagnostic(),
         }
     }
 

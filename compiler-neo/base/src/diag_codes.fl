@@ -386,3 +386,63 @@ pub const W2901: DiagCode = DiagCode { prefix: .warning_code, number: 2901u16 }
 pub const W2902: DiagCode = DiagCode { prefix: .warning_code, number: 2902u16 }
 
 pub const W2903: DiagCode = DiagCode { prefix: .warning_code, number: 2903u16 }
+
+-- Pipeline rules have a separate, closed numbering space. They are
+-- not entries of the public Stage-0 explain catalog.
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum PipelineRule {
+    conflicting_route = 8301,
+    invalid_anchor = 8302,
+    invalid_profile = 8303,
+    invalid_section = 8304,
+    invalid_alignment = 8305,
+    invalid_frame_bound = 8306,
+    duplicate_attribute = 8308,
+    unsupported_intrinsic = 8310,
+    forbidden_host_operation = 8311,
+    host_layout_leaked = 8312,
+    unsupported_feature = 8313,
+    cross_feature_inline = 8314,
+    unsupported_pointer = 8315,
+    invalid_pass_graph = 8320,
+    mutated_interface = 8321,
+    pass_execution = 8322,
+    unauthorized_plugin = 8323,
+    missing_certificate = 8324,
+    bound_exceeded = 8331,
+    certificate_violation = 8332,
+    unavailable_facts = 8333,
+    invalid_hydration_graph = 8340,
+    invalid_linkage = 8341,
+    target_contract = 8342,
+    invalid_output = 8343,
+}
+
+impl PipelineRule {
+    pub pure fn diagnostic(self) -> DiagCode =
+        DiagCode { prefix: .error_code, number: self'bitvec.as(u16) }
+}
+
+-- The cache stores the warning number separately from severity. Keep
+-- the unnumbered user message intact and reject unknown wire values.
+pub pure fn warning(number: u32) -> ?DiagCode {
+    number match {
+        0u32 => DiagCode.USER_MESSAGE,
+        2302u32 => W2302,
+        2901u32 => W2901,
+        2902u32 => W2902,
+        2903u32 => W2903,
+        _ => null,
+    }
+}
+
+test cached_warning_numbers_are_closed {
+    for known in [W2302, W2901, W2902, W2903, DiagCode.USER_MESSAGE] {
+        std.panic.assert(warning(known.number.as(u32)) == known);
+    }
+    std.panic.assert(warning(2202u32).is_none());
+    std.panic.assert(warning(65536u32).is_none());
+    std.panic.assert_eq(PipelineRule.invalid_pass_graph.diagnostic().number, 8320u16);
+}

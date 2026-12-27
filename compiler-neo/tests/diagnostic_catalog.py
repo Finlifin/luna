@@ -86,9 +86,11 @@ def compare_cli(stage1):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", type=Path, default=ORACLE, help="Rust Luna used for reference diagnostics")
     parser.add_argument("--stage1", type=Path)
     parser.add_argument("--require-complete", action="store_true")
     args = parser.parse_args()
+    ORACLE = args.stage0.resolve()
     missing = verify_static()
     if args.stage1:
         compare_cli(args.stage1.resolve())

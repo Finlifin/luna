@@ -36,7 +36,7 @@ use builtin.math.{bit_and, bit_or}
 use luna_base.{
     CompilerDiag,
     DeclId,
-    DiagCode,
+    diag_codes,
     DiagSpan,
     Digest128,
     Digest256,
@@ -1471,7 +1471,7 @@ where
     for i in 0usize..diagnostics.len() {
         let d = diagnostics[i];
         return false while d.severity.* != .warning
-            or d.code.prefix.* != .warning_code
+            or diag_codes.warning(d.code.number.*.as(u32)) != d.code.*
             or not push_warning_span(buf, d.primary.*, files);
         push_u32_le(buf, d.code.number.*.as(u32));
         push_str_le(buf, d.message.as_str());
@@ -1515,13 +1515,12 @@ fn read_warnings(record: Slice<u8>, sources: *SourceMap) -> ?Vec<CompilerDiag> {
     let count = read_u32_cur(cur.ref)?;
     for _ in 0u32..count {
         let span = read_warning_span(cur.ref, sources)?;
-        let code = read_u32_cur(cur.ref)?;
-        return null while code > u16.MAX.as(u32);
+        let code = diag_codes.warning(read_u32_cur(cur.ref)?)?;
         let msg = read_str_cur(cur.ref)?;
         var d =
             CompilerDiag
                 .new(
-                    DiagCode { prefix: .warning_code, number: code.as(u16) },
+                    code,
                     .warning,
                     span,
                     msg.as_str(),
