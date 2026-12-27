@@ -3295,7 +3295,24 @@ fn observation(
     let node = BodyExprView<.body = body> { id: value }
     return value while node matches .call_witness(_);
     return value while call.args.len() != call.indexed.select(2u32, 1u32);
-    let file? = state.input.*.for_decl(call.func) else { return value; }
+    let file? = state.input.*.for_decl(call.func) else {
+        -- A mounted observation stays symbolic. Only its checked, single
+        -- receiver signature can participate in a public scalar equation.
+        let list? = state.scalar_specs.* else { return value; }
+        return value while fc.upstream(call.func).is_none();
+        let md = fc.metadata(call.func)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return value while not md.is_spec
+            or not md.public_member
+            or not md.inherent_member
+            or md.has_quote_params;
+        let sig? = sigs.published_sig(fc, call.func) else { return value; }
+        let core? = sigs.function_core(fc, sig) else { return value; }
+        return value while fc.pool.extra_word(core, 1usize) != 1u32;
+        list.push(call.func);
+        return value;
+    }
     let owner? = file.owner(call.func) else { return value; }
     return value while not receiver_spec(fc, file, owner);
     if state.scalar_specs.* is list? do {

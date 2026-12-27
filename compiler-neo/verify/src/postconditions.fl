@@ -150,6 +150,24 @@ fn present_test(body: *BodyIr, id: ExprId, result: LocalIdx) -> bool {
     return (y matches .constant(.boolean(true))) and (n matches .constant(.boolean(false)));
 }
 
+-- A defining module can reason about its own representation. Every other
+-- caller, including a mounted import without source HIR, gets only the
+-- relocated public observation.
+fn exit_rule(fc: *Fcu, body: *BodyIr, target: DeclId) -> ?Rule {
+    if fc.decls.source(target) is callee? do {
+        let caller = fc.decls.source(body.owner.*)?;
+        if caller.pkg == callee.pkg and caller.owner.module == callee.owner.module {
+            let words = fc.decls.proven_exit(target)?;
+            return Rule.decode(words.as_slice(), 0usize);
+        }
+    }
+    let visible = fc.public_exit(target)! {
+        _ => return null,
+    }
+    let words? = visible else { return null; }
+    Rule.decode(words.as_slice(), 0usize)
+}
+
 struct Context {
     fc: *Fcu,
     body: *BodyIr,
@@ -247,11 +265,7 @@ impl Context {
         let site? = checked else { return null; }
         return null while site.dynamic or site.witness.is_some() or not site.environments.is_empty();
         let target = site.callee?;
-        let words = fc.decls.proven_exit(target)?;
-        let caller = fc.decls.source(body.owner.*)?;
-        let callee = fc.decls.source(target)?;
-        let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
-        let rule = Rule.decode(words.as_slice(), local.select(0usize, Rule.WIDTH))?;
+        let rule = exit_rule(fc, body, target)?;
         let left = self.substitute(site, rule.left, depth)?;
         let right = if rule.mask == 0u8 { left } else { self.substitute(site, rule.right, depth)? }
         Rule { mask: rule.mask, left: left, right: right }
@@ -297,8 +311,9 @@ impl Context {
         let body = self.body.*;
         let v = BodyExprView<.body = body> { id: id }
         v match {
-            .control_flow(.ret(value?)) or .control_flow(.scope { child: value, ... }) =>
-                self.proves(value, rule, domain, depth + 1u32),
+            .control_flow(.ret(value?))
+            or .control_flow(.scope { child: value, ... }) => self
+                .proves(value, rule, domain, depth + 1u32),
             .control_flow(.block { statements, result, ... }) => {
                 var remaining = domain;
                 for i in 0usize..statements.len_usize() {
@@ -357,8 +372,10 @@ fn outer_exit(graph: *cfg.Cfg, body: *BodyIr, id: ExprId) -> bool {
         let view = BodyExprView<.body = body> { id: parent }
         view match {
             .control_flow(.branch { yes, no, ... }) => return false while child != yes and no != child,
-            .control_flow(.block { ... }) or .control_flow(.scope { ... })
-            or .control_flow(.select_arm { ... }) or .control_flow(.cycle { ... }) => {},
+            .control_flow(.block { ... })
+            or .control_flow(.scope { ... })
+            or .control_flow(.select_arm { ... })
+            or .control_flow(.cycle { ... }) => {},
             _ => return false,
         }
         child = parent;
@@ -393,9 +410,12 @@ fn transparent(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> bool {
         if view is .local_write(.bind { local, ... }) do {
             let row? = locals.get(local.index()) else { return false; }
             let ty = row.ty.core;
-            return false while row.is_mutable or (fc.pool.tag_of(ty) != .pointer
-                and ty != TermId.ty_bool and ty != TermId.ty_usize and ty != TermId.ty_isize
-                and fc.pool.integer_shape(ty).is_none());
+            return false while row.is_mutable
+                or (fc.pool.tag_of(ty) != .pointer
+                    and ty != TermId.ty_bool
+                    and ty != TermId.ty_usize
+                    and ty != TermId.ty_isize
+                    and fc.pool.integer_shape(ty).is_none());
             continue;
         }
         return false while view matches .local_write(_);
@@ -410,7 +430,7 @@ fn transparent(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> bool {
             let decl? = call.callee else { return false; }
             return false while call.witness.is_some()
                 or call.dynamic
-                or fc.decls.proven_exit(decl).is_none();
+                or exit_rule(fc, body, decl).is_none();
         }
     }
     true
@@ -598,9 +618,13 @@ test normal_exits_check_all_clauses_before_publishing_a_relation {
         let result = b.push_local(meta).unwrap();
         let temp = b.push_local(meta).unwrap();
         let at_entry = b.local_read(x).unwrap();
-        let snapshot = b.push_expr(
-            RawOp.let_op, luna_body_ir.pack2(old.raw_u32(), at_entry.raw_u32()), nothing,
-        );
+        let snapshot =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(old.raw_u32(), at_entry.raw_u32()),
+                    nothing,
+                );
         let output = b.local_read(result).unwrap();
         let current = b.local_read(x).unwrap();
         let eq = b.binary(RawOp.int_eq, output, current, flag).unwrap();
@@ -637,9 +661,8 @@ test normal_exits_check_all_clauses_before_publishing_a_relation {
         let body = b.finish(root).unwrap();
         let findings = check_exits(fc, body.ref, body.ref, Slice<DeclId>.empty(), false);
         let ok = findings match {
-            error VerifyErr.UnprovedAssertion(at) => if mode == 3u32 { at == claim } else {
-                mode != 0u32 and at == eq
-            },
+            error VerifyErr.UnprovedAssertion(at) =>
+                if mode == 3u32 { at == claim } else { mode != 0u32 and at == eq },
             error _ => false,
             proof! => mode == 0u32 and proof.is_some(),
         }
@@ -668,11 +691,13 @@ test signed_abs_result_stays_related_to_its_snapshot_without_assuming_nonnegativ
         let old = b.push_local(meta).unwrap();
         let result = b.push_local(meta).unwrap();
         let entry = b.local_read(x).unwrap();
-        let init = b.push_expr(
-            RawOp.let_op,
-            luna_body_ir.pack2(old.raw_u32(), entry.raw_u32()),
-            luna_pool.TypeRef.pure_core(TermId.ty_void),
-        );
+        let init =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(old.raw_u32(), entry.raw_u32()),
+                    luna_pool.TypeRef.pure_core(TermId.ty_void),
+                );
         let left = b.local_read(result).unwrap();
         let start = b.local_read(old).unwrap();
         let positive = b.binary(RawOp.int_eq, left, start, flag).unwrap();

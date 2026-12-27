@@ -61,8 +61,14 @@ const SPEC_DECL: u32 = 65536u32;
 -- Preserve the source constructor independently of its storage layout.
 const STRUCT_DECL: u32 = 131072u32;
 
-fn check_roles(attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * STRUCT_DECL;
+-- An inherent receiver is distinct from a free or witness-dispatched
+-- declaration even when all three share the same signature.
+const INHERENT_MEMBER: u32 = 262144u32;
+
+fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
+    return error FlimgErr.InvalidRecord while raw_attributes >= 2u32 * INHERENT_MEMBER;
+    let attributes = raw_attributes % INHERENT_MEMBER;
+    return error FlimgErr.InvalidRecord while raw_attributes >= INHERENT_MEMBER and flags % 2u32 == 1u32;
     return error FlimgErr.InvalidRecord while flags >= 128u32;
     return error FlimgErr.InvalidRecord while flags >= 64u32
         and (attributes >= SPEC_DECL
@@ -235,18 +241,23 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
     }
 }
 
-fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !FlimgErr void {
+fn append_recipe_column(
+    table: *DeclColumns,
+    out: *Section,
+    plan: *TermPlan,
+    exits: bool,
+) -> !FlimgErr void {
     var payload = Vec<u32>.new();
     var rows = Vec<u32>.new();
     for i in 0usize..table.len() {
         let span = table.contracts.get(i).unwrap() match {
-            contract? => contract.conditions,
+            contract? => if exits { contract.proven_exit } else { contract.conditions },
             null => null,
         }
         let recipe = if span is range? do {
             let words =
                 table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
-            case_recipe.portable(words)!
+            if exits { case_recipe.public_exit(words)! } else { case_recipe.portable(words)! }
         } else {
             Vec<u32>.new()
         }
@@ -260,7 +271,11 @@ fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !Fl
         rows.push(base.as(u32));
         rows.push(recipe.len().as(u32));
         payload.extend_from_slice(recipe.as_slice());
-        let refs = case_recipe.references(recipe.as_slice())!;
+        let refs = if exits {
+            case_recipe.exit_references(recipe.as_slice())!
+        } else {
+            case_recipe.references(recipe.as_slice())!
+        }
         for k in 0usize..refs.len() {
             let item = refs.get(k).unwrap();
             let raw = recipe.get(item.index).unwrap();
@@ -287,7 +302,7 @@ fn declarations(
     pkg: luna_base.PackageId,
 ) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.with_capacity(.decl_table, table.len(), table.len() * (STRIDE + 56usize));
+    var out = Section.with_capacity(.decl_table, table.len(), table.len() * (STRIDE + 64usize));
 
     -- Repack live ranges by DeclId. Worker publication order and obsolete
     -- storage from earlier generations must never affect the image.
@@ -419,6 +434,9 @@ fn declarations(
         if row.is_struct {
             kind += STRUCT_DECL;
         }
+        if row.inherent_member {
+            kind += INHERENT_MEMBER;
+        }
         check_roles(kind, flags, abi_sym, row.fields.len())!;
         out.word(kind);
         out.word(fields);
@@ -483,7 +501,8 @@ fn declarations(
     -- distinct from both the member's own outcomes and the generic bound.
     append_outcomes(table, out.ref, plan.ref, false)!;
     append_outcomes(table, out.ref, plan.ref, true)!;
-    append_conditions(table, out.ref, plan.ref)!;
+    append_recipe_column(table, out.ref, plan.ref, false)!;
+    append_recipe_column(table, out.ref, plan.ref, true)!;
 
     -- Forwarded view recipes (`Some([])` encodes `proved_empty`, distinct
     -- from `null` encoded as `(u32.MAX, 0)`) and direct view roots follow
@@ -633,8 +652,8 @@ fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);
 
 struct DeclTailOffsets {
     end: u64,
-    cols: Array<usize, 6usize>,
-    totals: Array<u32, 6usize>,
+    cols: Array<usize, 7usize>,
+    totals: Array<u32, 7usize>,
     direct_start: usize,
     members_base: usize,
     member_count: u32,
@@ -692,12 +711,14 @@ impl:decl_access MappedFlimg {
         -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
-        var cols = Array<usize, 6usize>.from_repeat(0usize);
-        var totals = Array<u32, 6usize>.from_repeat(0u32);
+        var cols = Array<usize, 7usize>.from_repeat(0usize);
+        var totals = Array<u32, 7usize>.from_repeat(0u32);
         var fwd_end = end;
-        for i in 0usize..5usize {
+        for i in 0usize..6usize {
             let words = self.word(.decl_table, fwd_end.as(usize))!;
-            return error FlimgErr.InvalidRecord while i % 2usize != 0usize and words % 3u32 != 0u32;
+            return error FlimgErr.InvalidRecord while (i == 1usize or i == 3usize) and words % 3u32 != 0u32;
+            return error FlimgErr.InvalidRecord while i == 5usize
+                and words.as(usize) % case_recipe.EXIT_WORDS != 0usize;
             cols[i].* = (fwd_end + 4u64).as(usize);
             totals[i].* = words;
             fwd_end += 4u64 + d.entry_count * 8u64 + 4u64 * words.as(u64);
@@ -706,8 +727,8 @@ impl:decl_access MappedFlimg {
         let fwd_min = fwd_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
-        cols[5usize].* = (fwd_end + 4u64).as(usize);
-        totals[5usize].* = fwd_count;
+        cols[6usize].* = (fwd_end + 4u64).as(usize);
+        totals[6usize].* = fwd_count;
         let direct_start = fwd_min + 4u64 * fwd_count.as(u64);
         let members_end = direct_start + 4u64 * d.entry_count;
         let members_min = members_end + 4u64 + d.entry_count * 8u64;
@@ -740,7 +761,7 @@ impl:decl_access MappedFlimg {
     }
 
     -- Indexed arrays in wire order: public words and projections,
-    -- applied words and projections, public cases, then forwarding recipes.
+    -- applied words and projections, public cases, public exits, then forwarding recipes.
     fn contract_column_info(*self, v: ReadView, skip: usize) -> !FlimgErr Tuple<usize, u32> {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return (cached.cols[skip].*, cached.totals[skip].*);
@@ -793,7 +814,7 @@ impl:decl_access MappedFlimg {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return cached.direct_start;
         }
-        let (base, words) = self.contract_column_info(v, 5usize)!;
+        let (base, words) = self.contract_column_info(v, 6usize)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         base + 8usize * count + 4usize * words.as(usize)
     }
@@ -841,18 +862,22 @@ impl:decl_access MappedFlimg {
         result
     }
 
-    pub fn conditional_effects(
+    pub fn scalar_recipe(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         index: u32,
+        exits: bool,
     ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, total) = self.contract_column_info(v, 4usize)!;
+        let (base, total) = self.contract_column_info(v, exits.select(5usize, 4usize))!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
+        return error FlimgErr.InvalidRecord while exits
+            and (len.as(usize) != case_recipe.EXIT_WORDS
+                or start.as(usize) % case_recipe.EXIT_WORDS != 0usize);
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
         return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
         let data =
@@ -866,7 +891,11 @@ impl:decl_access MappedFlimg {
         for k in 0usize..range.len_usize() {
             result.push(col(data, k));
         }
-        let refs = case_recipe.references(result.as_slice())!;
+        let refs = if exits {
+            case_recipe.exit_references(result.as_slice())!
+        } else {
+            case_recipe.references(result.as_slice())!
+        }
         for k in 0usize..refs.len() {
             let item = refs.get(k).unwrap();
             let raw = result.get(item.index).unwrap();
@@ -893,7 +922,7 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, _) = self.contract_column_info(v, 5usize)!;
+        let (base, _) = self.contract_column_info(v, 6usize)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -1069,7 +1098,8 @@ impl:decl_access MappedFlimg {
             public_member: public_member,
             is_spec: is_spec,
             is_final: flags >= 64u32,
-            is_struct: raw_attrs >= STRUCT_DECL,
+            is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
+            inherent_member: raw_attrs >= INHERENT_MEMBER,
             abi: if op == 7u8 { null } else { abi },
             builtin_callable: if op == 7u8 { abi } else { null },
             c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
@@ -1352,6 +1382,10 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
 
 test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(INHERENT_MEMBER + SPEC_DECL + PUBLIC_MEMBER, 0u32, u32.MAX, 0u32).unwrap();
+    std
+        .panic
+        .assert(check_roles(INHERENT_MEMBER, 1u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, u32.MAX, 0u32).unwrap();
     check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
     check_roles(SPEC_DECL + PUBLIC_MEMBER + PACKAGE_SOURCE, 2u32, u32.MAX, 0u32).unwrap();
@@ -1360,7 +1394,7 @@ test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 1u32, 70_000_000u32, 0u32).unwrap();
     check_roles(C_VARIADIC, 1u32, 0x7FFF_FFFEu32, 0u32).unwrap();
     let invalid = [
-        STRUCT_DECL * 2u32,
+        INHERENT_MEMBER * 2u32,
         STRUCT_DECL + SPEC_DECL,
         STRUCT_DECL + MODULE,
         STRUCT_DECL + role(.enumeration),
@@ -1438,8 +1472,8 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
     }
 
     -- Public and applied contracts each have words and projections,
-    -- followed by the forwarded view column.
-    for _ in 0usize..6usize {
+    -- followed by cases, public exits and forwarded views.
+    for _ in 0usize..7usize {
         decls.word(0u32);
         for row in 0usize..2usize {
             decls.word(u32.MAX);
@@ -1541,6 +1575,46 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
             );
         std.panic.assert(up.ref.decls.set_contract(plain, words.as_slice()));
         std.panic.assert(up.ref.decls.set_contract(empty_impl, Slice<u32>.empty(), .proved_empty = true));
+        let ty = TermId.ty_usize.raw_u32();
+        let accessor = member.raw_u32() + 1u32;
+        let exits = [
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            1u32,
+            3u32,
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            1u32,
+            3u32,
+            0u32,
+            0u32,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            0u32,
+            0u32,
+            accessor,
+            ty,
+            1u32,
+            6u32,
+            0u32,
+            0u32,
+            0u32,
+            accessor,
+        ];
+        let private_path = exits.as_slice().slice(0usize, 15usize).unwrap();
+        std.panic.assert(case_recipe.exit_references(private_path) matches error FlimgErr.InvalidRecord);
+        std.panic.assert(up.ref.decls.set_proven_exit(plain, private_path));
+        std.panic.assert(up.ref.decls.set_proven_exit(method, exits.as_slice()));
+        std.panic.assert(up.ref.public_exit(plain).unwrap().is_none());
+        std.panic.assert_eq(up.ref.public_exit(method).unwrap().unwrap().get(7usize), accessor);
         up.export_flimg(luna_base.PackageId.new(1u16).unwrap(), target_path.as_str()).unwrap()
     }
 
@@ -1556,6 +1630,12 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
     std.panic.assert(fc.direct_view(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let mounted = DeclId.new(5u32).unwrap();
     std.panic.assert(fc.contract_words(DeclId.new(6u32).unwrap(), .trait_bound = true).unwrap().is_none());
+    let exposed = fc.public_exit(mounted).unwrap().unwrap();
+    std.panic.assert_eq(exposed.len(), 15usize);
+    std.panic.assert_eq(exposed.get(1usize), TermId.ty_usize.raw_u32());
+    std.panic.assert_eq(exposed.get(7usize), 5u32);
+    std.panic.assert_eq(exposed.get(14usize), 5u32);
+    std.panic.assert(fc.public_exit(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let cases = fc.conditional_effects(mounted).unwrap().unwrap();
     std.panic.assert_eq(cases.len(), 20usize);
     std.panic.assert_eq(cases.get(1usize), 10u32);

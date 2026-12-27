@@ -349,9 +349,19 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         image.contract_words(self.pool, id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
+    pub fn public_exit(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else {
+            let words? = self.decls.proven_exit(id) else { return null; }
+            let result = case_recipe.public_exit(words.as_slice())!;
+            return null while result.is_empty();
+            return result;
+        }
+        image.scalar_recipe(self.pool, id.raw_u32() - image.decl_base.*, true)
+    }
+
     pub fn conditional_effects(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
         let image? = self.upstream(id) else { return self.decls.conditional_effects(id); }
-        image.conditional_effects(self.pool, id.raw_u32() - image.decl_base.*)
+        image.scalar_recipe(self.pool, id.raw_u32() - image.decl_base.*, false)
     }
 
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
@@ -497,8 +507,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> &self.decls !AllocErr BodyRead
     where
-        outcomes modify(self, body'cell) and kill(self.decls.storage.payload().mounted_body_buffers())
-            and connect(body'cell, self) and io_effect(),
+        outcomes
+            modify(self, body'cell)
+                and kill(self.decls.storage.payload().mounted_body_buffers())
+                and connect(body'cell, self)
+                and io_effect(),
     {
         let writer = self.decls.storage.write();
 
@@ -514,7 +527,13 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     -- table owns the newly acquired guard across that replacement.
     pub fn body_or_load(*self, id: DeclId) -> &self.decls !FlimgErr ?BodyRead
     where
-        outcomes realloc_effect(self, union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool), alloc) and io_effect(),
+        outcomes
+            realloc_effect(
+            self,
+            union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool),
+            alloc,
+        )
+                and io_effect(),
     {
         if self.cached_body(id) is hit? do {
             return hit;
