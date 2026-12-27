@@ -724,6 +724,68 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn forwarded_allocation_element_excludes_loaded_pointer_fields() {
+    let dir = fresh_temp_dir("separated-element-address");
+    let source = r#"use std.prelude.*;
+struct Field { address: *u8 }
+struct Pair { left: Vec<Field>, right: Vec<Field>, }
+fn sink(value: *Field, out: *T)
+where T, requires separated(value, out)
+{}
+fn forward(pair: *Pair, out: *T)
+where T, requires separated(pair.left.buffer(), out)
+{
+    let field? = pair.left.get_ref(0usize) else { return; }
+    sink(field, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "field", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        ("sibling", source.replace("pair.left.get_ref", "pair.right.get_ref")),
+        ("descriptor", source.replace("pair.left.buffer()", "pair.left")),
+        (
+            "loaded",
+            source
+                .replace("value: *Field", "value: *u8")
+                .replace("sink(field, out)", "sink(field.address.*, out)"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_allocation_of_by_value_formal_keeps_its_entry_path() {
+    let dir = fresh_temp_dir("separated-inline-value");
+    let source = r#"use std.prelude.*;
+
+struct Pair { left: String, right: String, }
+struct Payload { text: str, tag: str, }
+fn send(input: Payload, out: *T)
+where T, requires separated(input'reach, out)
+{}
+fn forward(pair: Pair, out: *T)
+where
+    T,
+    requires separated(pair.left.buffer(), out),
+    requires out.ghost.mutability == .writable,
+{
+    send(Payload { text: pair.left.as_str(), tag: "x" }, out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "owned", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let alias = source.replace("text: pair.left", "text: pair.right");
+    let (errors, diagnostics) = check_case(&dir, "sibling", &alias);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;

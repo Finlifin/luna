@@ -16395,6 +16395,59 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         false
     }
 
+    // A by-value formal has local storage for its descriptor. Its
+    // inline fields' allocations can still be named by an explicit
+    // entry precondition until the descriptor changes.
+    fn by_value_allocation_slot(&self, state: &TwoGraphState, dep: &ViewDep) -> Option<u32> {
+        let node = state.nodes.get(dep.node.0 as usize)?;
+        let ResourceOrigin::Local(local) = node.origin else {
+            return None;
+        };
+        (local.index() < self.body.header.param_count as usize
+            && !type_is_pointer(self.pt.fcu, self.body.locals[local.index()].ty.core)
+            && dep.buffer_depth == 1
+            && dep.interior_generation == Some(0)
+            && dep.indirect_deref
+            && !dep.field_aliased
+            && !dep.from_connect
+            && (!dep.loaded_ptr || dep.projected_allocation)
+            && node.generation == 0
+            && node.interior_generation == 0
+            && node.rebind_generation == 0
+            && node.layout_epoch == 0)
+            .then_some(local.0)
+    }
+
+    // A reference to an element may inherit separation of its own
+    // backing allocation. A pointer loaded from that element may not.
+    fn allocation_element_pointer(&self, slot: u32, dep: &ViewDep, expr: ExprId) -> bool {
+        if dep.loaded_ptr || !dep.indirect_deref {
+            return false;
+        }
+        let fcu = self.pt.fcu;
+        let semantic_pool::TermData::Pointer(element) = fcu.pool.view(self.body.ty(expr).core)
+        else {
+            return false;
+        };
+        let Some(param) = self.body.locals.get(slot as usize) else {
+            return false;
+        };
+        let root = match fcu.pool.view(param.ty.core) {
+            semantic_pool::TermData::Pointer(inner) => inner,
+            _ => param.ty.core,
+        };
+        let Some(owner) = dep
+            .field
+            .indices()
+            .and_then(|path| inline_projection_type(self.pt, root, path))
+        else {
+            return false;
+        };
+        element != TermId::ANY_TYPE
+            && has_owned_storage(fcu, owner, 0)
+            && container_owns_buffer_of_elem(fcu, owner, element, &[], 0)
+    }
+
     /// A slot pair in the signature admits a lookup, not a proof. When a
     /// range parameter is forwarded, match each required region against
     /// the caller's exact declarations, including its actual receiver path.
@@ -16431,6 +16484,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && owned(left)
                     && !owned(right)
                     && (c.carried_a
+                        || self.allocation_element_pointer(a, left, c.arg_a_expr)
                         || self
                             .separation_element(self.body.ty(c.arg_a_expr).core)
                             .is_some()) =>
@@ -16442,6 +16496,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && owned(right)
                     && !owned(left)
                     && (c.carried_b
+                        || self.allocation_element_pointer(b, right, c.arg_b_expr)
                         || self
                             .separation_element(self.body.ty(c.arg_b_expr).core)
                             .is_some()) =>
@@ -16978,6 +17033,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             ))
                 {
                     continue;
+                }
+                if let Some(c) = call_ctx {
+                    let slots = match (l_orig, r_orig) {
+                        (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Param(b))) => {
+                            self.by_value_allocation_slot(state, ld).map(|a| (a, b))
+                        }
+                        (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Local(_))) => {
+                            self.by_value_allocation_slot(state, rd).map(|b| (a, b))
+                        }
+                        _ => None,
+                    };
+                    if let Some((a, b)) = slots
+                        && a != b
+                        && self.forwarded_range_separated(c, a, ld, b, rd) == Some(true)
+                    {
+                        continue;
+                    }
                 }
                 match (l_orig, r_orig) {
                     (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b)))
