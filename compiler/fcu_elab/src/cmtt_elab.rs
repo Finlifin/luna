@@ -639,19 +639,28 @@ pub fn elaborate_code_splice(
     // `inline if`/`inline for` template fallback, splice its `BodyFragment` hygienically right now!
     if !elab.in_symbolic_inline_fallback {
         if let Some(handle) = resolve_expr_code_handle(elab, code_ir) {
-            if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
-                if !code_ty_is_unsafe
-                    && fragment_contains_unsafe(elab.pool(), &frag.ir)
-                    && !crate::exprs::is_in_unsafe_or_exempt(elab)
-                    && !elab.undo.in_speculative_probe()
-                {
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2262),
-                        "splicing `unsafe` code fragment requires an `unsafe` block or function",
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
+            let fragment = elab.code_store.get_expr(handle).ok().cloned();
+            if !code_ty_is_unsafe
+                && fragment
+                    .as_ref()
+                    .is_some_and(|frag| fragment_contains_unsafe(elab.pool(), &frag.ir))
+                && !crate::exprs::is_in_unsafe_or_exempt(elab)
+                && !elab.undo.in_speculative_probe()
+            {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2262),
+                    "splicing `unsafe` code fragment requires an `unsafe` block or function",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            // An inner quote with free comptime locals is still a template.
+            // The generator VM must bind those captures in the original
+            // lexical frame before composing it into the surrounding quote.
+            if let Some(frag) = fragment
+                && (frag.capture_outer_locals.is_empty()
+                    || !elab.modal.contains(crate::undo::UnitModalFlags::IN_QUOTE))
+            {
                 let mut effective_bindings: SmallVec<[PortBinding; 8]> =
                     port_bindings.iter().copied().collect();
                 let mut writes = SmallVec::<[(LocalIdx, body_ir::LocalFlags); 4]>::new();

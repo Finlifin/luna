@@ -5619,6 +5619,23 @@ impl LocalInitValue {
     }
 }
 
+/// Both temporary initializer bodies and explicit comptime blocks preserve
+/// the enclosing local indices. Populate only live staged slots. Keep runtime
+/// locals uninitialized so an out-of-stage read cannot synthesize a value.
+fn code_local_inputs(locals: &crate::locals::LocalTable) -> Vec<comptime_vm::ComptimeVal> {
+    let mut inputs = Vec::new();
+    for i in 0..locals.slots.len() {
+        if let Some(handle) = locals
+            .extra(LocalIdx(i as u32))
+            .and_then(|extra| extra.code_handle)
+        {
+            inputs.resize(i, comptime_vm::ComptimeVal::UNINIT);
+            inputs.push(comptime_vm::ComptimeVal::code(handle));
+        }
+    }
+    inputs
+}
+
 fn eval_const_local_init_impl(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -5758,8 +5775,9 @@ fn eval_const_local_init_impl(
     // Use the ordinary VM and preserve the live handle instead of
     // attempting to intern it as a TermId.
     let eval_res = if code {
+        let inputs = code_local_inputs(&elab.locals);
         std::mem::swap(&mut vm.code_store, &mut elab.code_store);
-        let result = vm.eval_body_val(&ct_body, &[]);
+        let result = vm.eval_body_val(&ct_body, &inputs);
         std::mem::swap(&mut vm.code_store, &mut elab.code_store);
         match result {
             Ok(value) => {
@@ -6018,6 +6036,7 @@ fn elaborate_comptime_block_expr(
 
     let start = elab.staged_synth.checkpoint();
     let mut diags = Vec::new();
+    let code = matches!(elab.pool().view(ty.core), TermData::CodeExpr { .. });
     let eval_res = {
         let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
         let mut vm = ComptimeVm::new(
@@ -6027,7 +6046,46 @@ fn elaborate_comptime_block_expr(
             &mut elab.staged_synth,
             &mut diags,
         );
-        vm.eval_body(&ct_body, &[])
+        if code {
+            let inputs = code_local_inputs(&elab.locals);
+            std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+            let result = vm.eval_body_val(&ct_body, &inputs);
+            std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+            match result {
+                Ok(value) => {
+                    if !elab.undo.in_speculative_probe()
+                        && let Some(diag) = crate::unit_elab::flush_vm_diagnostics(
+                            elab.pt.fcu,
+                            elab.unit,
+                            elab.file,
+                            span,
+                            diags,
+                        )
+                    {
+                        elab.staged_synth.rollback(start);
+                        return Err(ElabError::Failed(diag));
+                    }
+                    let Some(handle) = value.as_code() else {
+                        elab.staged_synth.rollback(start);
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        return Err(ElabError::Failed(elab.emit_error(
+                            span,
+                            Some(2501),
+                            "comptime block did not produce the required code fragment",
+                        )));
+                    };
+                    crate::impl_scope::commit_generated(exec, elab, start, TermId::VAL_UNIT, span)?;
+                    let expr = elab.body.emit_unit(ty, range);
+                    elab.expr_code_handles.insert(expr, handle);
+                    return Ok((expr, ty));
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            vm.eval_body(&ct_body, &[])
+        }
     };
     let term_val = match eval_res {
         Ok(t) => {

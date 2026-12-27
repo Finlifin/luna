@@ -1154,6 +1154,59 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn generator_match_keeps_previous_local_handles_and_rejects_runtime_inputs() {
+    let source = r#"use std.prelude.*;
+
+fn select(comptime flag: bool, n: u32) -> u32 {
+    const first: < x: u32 |- u32 > = '(x + 1u32);
+    const second: < x: u32 |- u32 > = '(x + 2u32);
+    const code: < x: u32 |- u32 > = do {
+        flag match {
+            true => first,
+            false => second,
+        }
+    }
+    ~[x = n]<code>
+}
+
+pub fn main() -> i32 {
+    (select(true, 1u32) * 10u32 + select(false, 1u32)).as(i32)
+}
+"#;
+    let block = source.replace("= do {", "= comptime {");
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("choose_local", source, level), 23);
+        assert_eq!(build_and_run_opt("choose_block", &block, level), 23);
+    }
+    assert_check_rejects(
+        "runtime_selector",
+        &source.replace("flag match", "(n != 0u32) match"),
+        &["E2268"],
+    );
+}
+
+#[test]
+fn generator_resolves_nested_splices_in_their_lexical_frame() {
+    let source = r#"
+comptime fn compose(inner: < x: u32 |- u32 >) -> < x: u32 |- u32 > {
+    let step = '(~[x = x]<inner> + 2u32);
+    '(~[x = x]<step> * 3u32)
+}
+
+pub fn main() -> i32 {
+    const initial: < x: u32 |- u32 > = '(x + 1u32);
+    const code = do { compose(initial) }
+    let n = 11u32;
+    let result = ~[x = n]<code>;
+    result.as(i32)
+}
+"#;
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("nested_local", source, level), 42);
+    }
+}
+
+#[test]
 fn issue_0334_generator_errors_prevent_splicing_trailing_quotes() {
     assert_check_rejects(
         "generator_assert",
