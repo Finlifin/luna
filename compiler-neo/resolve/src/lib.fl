@@ -25,6 +25,7 @@ pub use macros.{
 pub use manifest.{
     DepSpec,
     ManifestErr,
+    ManifestIssue,
     NamedTarget,
     PackageManifest,
     ResolvedPackage,

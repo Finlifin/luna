@@ -7,7 +7,7 @@ use literals.integer;
 use luna_base.{ExtraSlice, StringPool, SymId, emit_diag}
 use luna_lex.{LexErr, TokenId, TokenKind, TokenStream, decode_string_literal, tokenize_file}
 use luna_syntax.{AstId, AstTag, AstTree, parse_file}
-use manifest.ManifestErr;
+use manifest.{ManifestErr, ManifestIssue}
 use ordered_map.OrderedMap;
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
@@ -23,6 +23,7 @@ derive Clone, Copy for State;
 struct Evaluator where quote map: *SourceMap, quote file: FileId {
     doc: *Document,
     ast: *AstTree<map, file>,
+    issue: ?*ManifestIssue,
     constants: OrderedMap<SymId, AstId>,
     states: OrderedMap<AstId, State>,
 }
@@ -53,13 +54,14 @@ where
     }
 }
 
-fn evaluate(source: str, path: str) -> !ManifestErr Document {
+fn evaluate(source: str, path: str, .issue: ?*ManifestIssue = null) -> !ManifestErr Document {
     var doc = Document.new();
-    evaluate_into(source, path, doc.ref)!;
+    evaluate_into(source, path, doc.ref, issue)!;
     doc
 }
 
-fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
+fn evaluate_into(source: str, path: str, doc: *Document, issue: ?*ManifestIssue) -> !ManifestErr void {
+    if issue is out? do { out.* = ManifestIssue {} }
     var map = SourceMap.new();
     let file = map.add(path, source)! {
         _ => return error ManifestErr.ParseFailed,
@@ -74,6 +76,7 @@ fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
     var evaluator = Evaluator<map.ref, file> {
         doc: doc,
         ast: ast.ref,
+        issue: issue,
         constants: OrderedMap<SymId, AstId>.new(),
         states: OrderedMap<AstId, State>.new(),
     }
@@ -81,12 +84,32 @@ fn evaluate_into(source: str, path: str, doc: *Document) -> !ManifestErr void {
 }
 
 impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
+    fn reject(*self, node: AstId, err: ManifestErr) -> ManifestErr {
+        let out? = self.issue.* else { return err; }
+        let tok = if err == ManifestErr.InvalidLiteral {
+            self.ast.*.last_token(node)
+        } else {
+            self.ast.*.first_token(node)
+        }
+        let id? = tok else { return err; }
+        let span? = self.ast.*.token_span(id) else { return err; }
+        out.* = ManifestIssue {
+            path: String.from_str(map.name(file).unwrap()),
+            source: String.from_str(map.text(file).unwrap()),
+            start: span.start,
+            len: span.len,
+        }
+        err
+    }
+
     fn run(*self) -> !ManifestErr void {
         let count = self.ast.*.top_levels().len();
         var root: ?SymId = null;
         for i in 0usize..count {
             let node = self.ast.*.top_levels()[i].node.*;
-            continue while self.ast.*.tag(node) != AstTag.item_const;
+            if self.ast.*.tag(node) != AstTag.item_const {
+                return error self.reject(node, .UnsupportedConstruct);
+            }
             let key = self.name(node)!;
             let expr? = self.ast.*.body(node) else { return error ManifestErr.ParseFailed; }
             let old = self.constants.insert(key, expr);
@@ -99,7 +122,12 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
             self.doc.*.is_package.* = name == "PACKAGE";
         }
         let id? = root else { return error ManifestErr.ParseFailed; }
-        let value = self.compute(self.constants.get(id).unwrap())!;
+        -- A helper declaration is part of the manifest even when no
+        -- selected field references it. Shared subexpressions stay memoized.
+        for i in 0usize..self.constants.len() {
+            let _ = self.compute(self.constants.value_at(i).unwrap().*)!;
+        }
+        let value = self.value(self.constants.get(id).unwrap())!;
         self.doc.*.root.* = value.object_range()!;
     }
 
@@ -160,6 +188,17 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
     fn literal(*self, node: AstId) -> !ManifestErr Value {
         let id? = self.ast.*.first_token(node) else { return error ManifestErr.ParseFailed; }
         let kind? = self.ast.*.token_kind(id) else { return error ManifestErr.ParseFailed; }
+        if self.ast.*.symbol(node) is suffix? do {
+            let integer_token = kind matches .lit_int_dec or .lit_int_hex or .lit_int_bin or .lit_int_oct;
+            -- The manifest evaluator has no user LiteralInto environment.
+            -- Accept the integer spellings supported by the bootstrap loader.
+            let numeric = self.doc.*.text(suffix) match {
+                "u8" or "u16" or "u32" or "u64" or "u128" or "usize"
+                or "i8" or "i16" or "i32" or "i64" or "i128" or "isize" => true,
+                _ => false,
+            }
+            return error self.reject(node, .InvalidLiteral) while not integer_token or not numeric;
+        }
         kind match {
             .kw_true => Value.boolean(true),
             .kw_false => Value.boolean(false),

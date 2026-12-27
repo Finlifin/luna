@@ -21,6 +21,7 @@ use luna_fcu.compiler_abi_hash;
 use luna_hir.FileHir;
 use luna_resolve.{
     ManifestErr,
+    ManifestIssue,
     PackageSources,
     ParsedAstCache,
     ResolvedPackage,
@@ -538,6 +539,8 @@ fn load_package(
 fn graph_reason(err: ManifestErr) -> str =
     err match {
         .ParseFailed => "invalid manifest or conflicting dependency requirements",
+        .UnsupportedConstruct => "manifests only accept constant declarations",
+        .InvalidLiteral => "the literal suffix is not supported in a manifest",
         .ExpansionLimit => "manifest evaluation exceeded its expansion budget",
         .CyclicConstant => "a manifest constant depends on itself",
         .UnknownField => "the manifest contains an unknown field",
@@ -558,6 +561,7 @@ fn graph_error(
     path: str,
     err: ManifestErr,
     cycle: str,
+    .issue: ?*ManifestIssue = null,
 ) -> DriverErr {
     let failure = if err == .MissingSysroot { DriverErr.SysrootNotFound } else { DriverErr.ManifestError }
     let out? = sink else { return failure; }
@@ -574,14 +578,21 @@ fn graph_error(
         }
     }
 
-    let file = map.load(manifest.as_str())! {
-        _ => map.add(manifest.as_str(), ""),
+    let located = err == .InvalidLiteral or err == .UnsupportedConstruct;
+    let span = if located and issue.is_some() {
+        let detail = issue.unwrap();
+        let file = map.add(detail.path.as_str(), detail.source.as_str());
+        DiagSpan.new(file, detail.start.*, detail.len.*)
+    } else {
+        let file = map.load(manifest.as_str())! {
+            _ => map.add(manifest.as_str(), ""),
+        }
+        DiagSpan.new(file, 0u32, 0u32)
     }
-
-    let span = DiagSpan.new(file, 0u32, 0u32);
     let message = std.fmt.format("invalid package dependency graph: {}", graph_reason(err));
     var diag = CompilerDiag.new(diag_codes.E4010, .error_sev, span, message.as_str());
-    diag.try_add_label(span, "dependency resolution started here", .is_primary = true).unwrap();
+    let label = if located { "unsupported manifest syntax" } else { "dependency resolution started here" }
+    diag.try_add_label(span, label, .is_primary = true).unwrap();
 
     if not cycle.is_empty() {
         diag.try_add_note(cycle).unwrap();
@@ -667,6 +678,7 @@ fn read_project(
     }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
     var cycle = String.new();
+    var issue = ManifestIssue {}
 
     let graph = resolve_workspace_graph(
         path,
@@ -675,7 +687,7 @@ fn read_project(
         .workspace_all = opts.workspace_all,
         .standalone = single,
         .include_dev = tests,
-        .cycle_path = cycle.ref,
+        .cycle_path = cycle.ref, .issue = issue.ref,
     )! {
         .MissingSysroot => {
             return error graph_error(
@@ -695,13 +707,13 @@ fn read_project(
                 .workspace_all = opts.workspace_all,
                 .standalone = single,
                 .include_dev = tests,
-                .cycle_path = cycle.ref,
+                .cycle_path = cycle.ref, .issue = issue.ref,
             )! {
-                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
+                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), .issue = issue.ref),
             }
         },
 
-        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
+        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), .issue = issue.ref),
     }
     var hash = Blake3Hasher.new();
     hash.write_str("semantic-input/v5");

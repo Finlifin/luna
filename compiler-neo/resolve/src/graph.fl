@@ -87,6 +87,7 @@ struct Graph {
     sysroot_count: usize,
     pending: Vec<usize>,
     disk: Vfs,
+    issue: ?*manifest.ManifestIssue = null,
 }
 
 impl Graph {
@@ -172,7 +173,7 @@ impl Graph {
         let source = self.disk.read_text(path_buf.as_str())! {
             _ => return error ManifestErr.MissingMember,
         }
-        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str())!;
+        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str(), .issue = self.issue.*)!;
         self.register_package(key, pkg)
     }
 

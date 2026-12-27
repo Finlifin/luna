@@ -21,8 +21,20 @@ use paths.parent;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
 
+-- The parser owns a private source map. Keep the failed snapshot and
+-- byte offsets together so the driver can rebase them without re-reading
+-- a possibly changed dependency from disk.
+pub struct ManifestIssue {
+    pub path: String = String.new(),
+    pub source: String = String.new(),
+    pub start: u32 = 0u32,
+    pub len: u32 = 0u32,
+}
+
 pub enum ManifestErr {
     ParseFailed,
+    UnsupportedConstruct,
+    InvalidLiteral,
     ExpansionLimit,
     CyclicConstant,
     UnknownField,
@@ -162,13 +174,14 @@ pub pure fn is_builtin_impl_exempt_pkg(name: str) -> bool {
 pub fn parse_package_manifest(
     source: str,
     manifest_path: str,
+    .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr PackageManifest<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var doc = evaluate(source, manifest_path)!;
+    var doc = evaluate(source, manifest_path, .issue = issue)!;
     let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
     deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
 }
@@ -176,13 +189,14 @@ where
 pub fn parse_umbrella_manifest(
     source: str,
     manifest_path: str,
+    .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr UmbrellaManifest<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var doc = evaluate(source, manifest_path)!;
+    var doc = evaluate(source, manifest_path, .issue = issue)!;
     let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
     deliver_domain_alloc<allocator>(ManifestErr, decoder.umbrella())
 }
@@ -204,13 +218,14 @@ pub fn resolve_workspace_graph(
     .member: ?str = null,
     .workspace_all: bool = false,
     .cycle_path: ?*String = null,
+    .issue: ?*ManifestIssue = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr WorkspaceGraph<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
     outcomes
-        modify(cycle_path)
+        modify(cycle_path, issue)
             and alloc_effect(allocator)
             and read(input_path, sysroot, member)
             and kill(cycle_path_view(cycle_path))
@@ -218,6 +233,8 @@ where
 {
     var graph = Graph.new();
     graph.manifest_only = manifest_only;
+    graph.issue = issue;
+    if issue is out? do { out.* = ManifestIssue {} }
     return error ManifestErr.ParseFailed while manifest_only and (standalone or sysroot.is_some());
     if sysroot is path? do {
         graph.load_sysroot(path)!;

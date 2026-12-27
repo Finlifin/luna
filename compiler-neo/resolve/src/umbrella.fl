@@ -184,7 +184,7 @@ impl:workspace_graph Graph {
                     _ => return error ManifestErr.IoFailed,
                 }
 
-                var doc = evaluate(source.as_str(), path.as_str())!;
+                var doc = evaluate(source.as_str(), path.as_str(), .issue = self.issue.*)!;
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<
                         DefaultAllocator,
