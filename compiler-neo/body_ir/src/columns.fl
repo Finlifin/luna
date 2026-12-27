@@ -21,10 +21,20 @@ impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     pub fn pat_count(*self) -> usize = self.patterns.hot.len();
 
     ^attrs.compilation.inline_always
-    pub fn pat_op(*self, id: PatId) -> ?RawPatOp = self.patterns.hot.col_get(.op, id.index());
+    pub fn pat_op(*self, id: PatId) -> ?RawPatOp
+    where
+        outcomes read(self),
+    {
+        self.patterns.hot.col_get(.op, id.index())
+    }
 
     ^attrs.compilation.inline_always
-    pub fn pat_data(*self, id: PatId) -> ?u64 = self.patterns.hot.col_get(.data, id.index());
+    pub fn pat_data(*self, id: PatId) -> ?u64
+    where
+        outcomes read(self),
+    {
+        self.patterns.hot.col_get(.data, id.index())
+    }
 
     ^attrs.compilation.inline_always
     pub fn plan_of(*self, id: MatchPlanIdx) -> ?CompactMatchPlan = self.match_plans.get(id.index());

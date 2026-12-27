@@ -411,19 +411,37 @@ where
     }
 
     ^attrs.compilation.inline_always
-    pub fn expr_count(*self) -> usize = self.hot.len();
+    pub fn expr_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.hot.len()
+    }
 
     ^attrs.compilation.inline_always
     pub fn ops_slice(*self) -> &self.hot_view() Slice<RawOp> = self.hot.col(.op);
 
     ^attrs.compilation.inline_always
-    pub fn op_of(*self, id: ExprId) -> ?RawOp = self.hot.col_get(.op, id.index());
+    pub fn op_of(*self, id: ExprId) -> ?RawOp
+    where
+        outcomes read(self),
+    {
+        self.hot.col_get(.op, id.index())
+    }
 
     ^attrs.compilation.inline_always
-    pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.hot.col_get(.data, id.index());
+    pub fn raw_data_of(*self, id: ExprId) -> ?u64
+    where
+        outcomes read(self),
+    {
+        self.hot.col_get(.data, id.index())
+    }
 
     ^attrs.compilation.inline_always
-    pub fn ty_of(*self, id: ExprId) -> ?TypeRef {
+    pub fn ty_of(*self, id: ExprId) -> ?TypeRef
+    where
+        outcomes read(self),
+    {
         let idx = id.index();
         let core? = self.hot.col_get(.core_ty, idx) else { return null; }
         let env = if self.envs.len() > idx {
