@@ -457,65 +457,57 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.unfold_open_forwarding_body(body.ref, n, all.as_slice(), all.as_slice().subslice_from(n)?)
     }
 
-    fn open_comptime_call_compatible(*self, raw_actual: TypeRef, raw_target: TypeRef) -> bool {
-        return false while not self.checking_inline.*
-            and not self.allow_open_defer.*
-            and self.quote_scope.*.is_none();
+    -- A generic inline body is checked with a symbolic index, then
+    -- elaborated again with each concrete substitution. Preserve the
+    -- operand and its required type as non-executable inline control.
+    -- Neither an explicit defer nor a quoted expression proves equality.
+    fn pending_inline_equality(*self, raw_actual: TypeRef, raw_target: TypeRef) -> !ElabErr bool {
+        return false while not self.checking_inline.*;
         var actual = raw_actual;
         var target = raw_target;
-        for depth in 0usize..16usize {
+        var depth = 0usize;
+        while true {
+            self.unit.*.budgets.spend(1u64)!;
             let a? = self.value_operand(actual) else { return false; }
             let t? = self.value_operand(target) else { return false; }
             return false while a.env != t.env;
             let a_tag = fc.pool.tag_of(a.core);
             let t_tag = fc.pool.tag_of(t.core);
+            if a_tag == t_tag and (a_tag matches .pointer or .optional) {
+                let a_inner? = TermId.from_raw(fc.pool.data_of(a.core)) else { return false; }
+                let t_inner? = TermId.from_raw(fc.pool.data_of(t.core)) else { return false; }
+                actual = self.component(a, a_inner);
+                target = self.component(t, t_inner);
+                depth += 1usize;
+                continue;
+            }
+
             let a_open =
                 a_tag == RawTermTag.comptime_call
                     and not luna_pool.all_closed(fc.pool, [a.core].as_slice());
             let t_open =
                 t_tag == RawTermTag.comptime_call
                     and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
-            if a_open and t_open {
-                return true;
-            }
-            if (a_open or t_open) and self.allow_open_defer.* {
-                return true;
-            }
+            return false while not a_open and not t_open;
             if a_open and t_tag == RawTermTag.pointer and self.open_pointer_cycle(a.core, t.core) {
                 return false;
             }
             if t_open and a_tag == RawTermTag.pointer and self.open_pointer_cycle(t.core, a.core) {
                 return false;
             }
-            if (a_open or t_open) and (self.checking_inline.* or self.quote_scope.*.is_some()) {
-                let other = if a_open { t.core } else { a.core }
-                let other_tag = fc.pool.tag_of(other);
-                if (other_tag matches .bound or .bound_large)
-                    or (self.frame_dependent(other, 0u32)! { _ => false })
-                {
-                    return true;
-                }
-            }
-            if
-                (a_open or t_open)
-                    and depth == 0usize
-                    and self.checking_inline_loop.*
-                    and not self.unit.*.type_tests.is_empty()
-            {
-                return not (self.unit.*.ptc.prove(.ty_eq(a.core, t.core), .pool = fc.pool)
-                    matches .refuted(_));
-            }
-            if
-                (a_tag == RawTermTag.pointer and t_tag == RawTermTag.pointer)
-                    or (a_tag == RawTermTag.optional and t_tag == RawTermTag.optional)
-            {
-                let a_inner? = TermId.from_raw(fc.pool.data_of(a.core)) else { return false; }
-                let t_inner? = TermId.from_raw(fc.pool.data_of(t.core)) else { return false; }
-                actual = self.component(a, a_inner);
-                target = self.component(t, t_inner);
-                continue;
-            }
-            return false;
+            return false while self.unit.*.ptc.prove(.ty_eq(a.core, t.core), .pool = fc.pool)
+                matches .refuted(_);
+            return true while a_open and t_open;
+            let other = if a_open { t.core } else { a.core }
+            return true while fc.pool.tag_of(other) matches .bound or .bound_large;
+            return true while self.frame_dependent(other, 0u32)!;
+
+            -- A checked inline selector may distinguish the result by
+            -- equality or exclusion. Its remaining cases need replay,
+            -- never an equality proof inferred from an unrelated fact.
+            return depth == 0usize
+                and self.checking_inline_loop.*
+                and not self.unit.*.type_tests.is_empty();
         }
         false
     }
@@ -569,10 +561,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
         }
-        if self.open_comptime_call_compatible(actual, target) {
-            return self.unit.*.body.block(Slice<ExprId>.empty(), e, target, .span = n.span)! {
-                _ => return error ElabErr.InvalidExpression,
-            }
+        if (self.pending_inline_equality(actual, target)!) {
+            return self.emit(n, RawOp.inline_control, e.raw_u32().as(u64), target);
         }
 
         if target == ty(TermId.ty_memory_view) and self.in_spec_context() {
@@ -1154,6 +1144,15 @@ test reachability_qualified_value_satisfies_trait_refinement {
             expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test defer_does_not_supply_an_unproven_coercion {
+    var code = 0u16;
+    let source =
+        "pure comptime fn Select(flag: bool) -> Type { if flag { u32 } else { bool } } "
+        "fn bad(comptime flag: bool, n: u64) -> defer Select(flag) { defer n }";
+    std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
 
 test open_comptime_call_coercion_peels_matching_pointer_wrappers_in_inline_loops {

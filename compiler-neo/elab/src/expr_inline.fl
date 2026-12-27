@@ -1635,6 +1635,16 @@ test empty_inline_for_still_checks_the_unselected_branch {
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
 
+test empty_inline_for_checks_nested_unselected_branches {
+    var code = 0u16;
+    let source =
+        "fn broken() { inline for i in 0usize..0usize { "
+        "    inline if false { inline if i == 0usize { let x: bool = 3u32; } } "
+        "} }";
+    std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
 test inline_is_do_folds_symbols_and_booleans_but_checks_unselected_arms {
     var code = 0u16;
     let src =
