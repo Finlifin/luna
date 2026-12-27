@@ -201,7 +201,14 @@ impl Clone for FlowOpKind {
 impl Copy for FlowOpKind {}
 
 impl Eq for FlowOpKind {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.code() == other.*.code()
+    }
 }
 
 impl Ord for FlowOpKind {

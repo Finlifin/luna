@@ -386,6 +386,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph, graph.all_views()),
 {
     let hot = graph.hot_row(nid)?;
     return null while hot.flags.is_dead or not hot.flags.is_packet or hot.flags.is_volatile;
@@ -476,13 +477,15 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph, graph.all_views()),
 {
     let shot? = graph.hot_row(slot_nid) else { return false; }
     return false while shot.flags.is_dead or shot.op != .stack_slot or shot.flags.is_volatile;
 
     -- Track a small bounded set of derived address nodes (slot + ptr_field/ptr_elem).
     -- If more than 32 derived addresses exist, fall back conservatively to escaped.
-    var derived = Array<u32, 32usize>.from_repeat(0u32);
+    const EMPTY = Array<u32, 32usize>.comptime_from_fn(|i: usize| -> u32 { 0u32 });
+    var derived = EMPTY;
     var derived_len: usize = 1usize;
     derived[0usize].* = slot_nid.raw_u32();
 
@@ -596,6 +599,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph, graph.all_views()),
 {
     let ha? = graph.hot_row(nid_a) else { return false; }
     let hb? = graph.hot_row(nid_b) else { return false; }
