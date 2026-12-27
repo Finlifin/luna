@@ -38,6 +38,8 @@ pub struct DeclMeta {
     pub intrinsic_enum: bool = false,
     pub builtin_callable: ?SymId = null,
     pub encoding: ?luna_pool.EnumRepr = null,
+    pub minimum_alignment: u32 = 1u32,
+    pub has_field_alignment: bool = false,
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
     pub is_final: bool = false,
@@ -550,12 +552,14 @@ impl DenseDeclTable {
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
         .public_fields: Slice<bool> = Slice<bool>.empty(),
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes self.mutate_outcomes() and read(field_alignments),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -565,6 +569,8 @@ impl DenseDeclTable {
                 fields,
                 .names = names,
                 .public_fields = public_fields,
+                .minimum_alignment = minimum_alignment,
+                .field_alignments = field_alignments,
                 .kind = kind,
                 .encoding = encoding,
                 .has_quote_params = has_quote_params,
@@ -576,13 +582,19 @@ impl DenseDeclTable {
     -- Name and type come from the same published version.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
         let row = self.published.get(id)?;
-        let (name, ty, _) = row.fields.get(index)?;
+        let (name, ty, _, _) = row.fields.get(index)?;
         (name, ty)
+    }
+
+    pub fn field_alignment(*self, id: DeclId, index: usize) -> ?u32 {
+        let row = self.published.get(id)?;
+        let (_, _, _, alignment) = row.fields.get(index)?;
+        alignment
     }
 
     pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
         let row? = self.published.get(id) else { return false; }
-        let (_, _, visible)? = row.fields.get(index) else { return false; }
+        let (_, _, visible, _)? = row.fields.get(index) else { return false; }
         visible
     }
 

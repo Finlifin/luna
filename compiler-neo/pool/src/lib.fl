@@ -28,7 +28,7 @@ pub use encoding.{
     data_is_symbol,
     data_is_term,
 }
-pub use layout.{NominalKind, PoolLayoutWorld}
+pub use layout.{NominalKind, PoolLayoutWorld, valid_minimum_alignment}
 pub use mapped_bytes.MappedBytes;
 pub use probe.{TermProbe, term_capacity}
 pub use readonly.ReadonlyLane;

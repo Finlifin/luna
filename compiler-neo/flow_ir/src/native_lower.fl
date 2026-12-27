@@ -62,7 +62,10 @@ where
         let f_end = row.fields.end_usize();
         continue while f_end > all_fields.len();
         let fields = all_fields.slice(f_start, f_end).unwrap();
-        world.register(decl, row.kind, fields, .niche = row.niche, .encoding = row.encoding);
+        world.register(
+            decl, row.kind, fields, .niche = row.niche, .encoding = row.encoding,
+            .minimum_alignment = row.minimum_alignment, .field_alignments = info.field_alignments(row),
+        );
     }
 }
 
@@ -75,11 +78,11 @@ fn layout_type_size_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
     layout.size.as(u32)
 }
 
-fn layout_type_align_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
+fn layout_tagged_payload_offset(world: *PoolLayoutWorld, term: TermId) -> u32 {
     let layout = world.layout_of(term)! {
         _ => return 8u32,
     }
-    layout.align.max(1u32)
+    layout.tagged_payload_offset().max(1u32)
 }
 
 fn error_row_tag_for(pool: *SemanticPool, row: TermId, err_ty: TermId) -> ?u32 {

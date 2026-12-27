@@ -66,9 +66,10 @@ fn snapshot(
         }
     }
     var fields = Vec<TermId>.new();
+    var alignments = Vec<u32>.new();
     var hash = Blake3Hasher.new();
     if compute_digest {
-        hash.write_str("luna.codegen.inputs.v10");
+        hash.write_str("luna.codegen.inputs.v11");
     }
 
     while true {
@@ -105,6 +106,7 @@ fn snapshot(
             hash.write_str(name);
             hash.write_str(meta.kind'tag_name);
             hash.write_str(niche'tag_name);
+            hash.write_u32(meta.minimum_alignment);
             if meta.encoding is repr? do {
                 hash.write_u64(fc.pool.content_hash(repr.base));
                 hash.write_u64(fc.pool.content_hash(repr.bits));
@@ -129,7 +131,17 @@ fn snapshot(
             hash.write_u64(count.as(u64));
         }
 
+        let alignment_start = alignments.len();
         for j in 0usize..count {
+            let alignment = if meta.has_field_alignment {
+                fc.field_alignment(id, j).ok_or(DriverErr.CacheCorrupted)!
+            } else { 1u32 }
+            if meta.has_field_alignment {
+                alignments.push(alignment);
+            }
+            if compute_digest {
+                hash.write_u32(alignment);
+            }
             let field = fc.field_type(id, j).ok_or(DriverErr.CacheCorrupted)!;
             fields.push(field);
             if compute_digest {
@@ -144,6 +156,10 @@ fn snapshot(
             kind: meta.kind,
             niche: niche,
             encoding: meta.encoding,
+            minimum_alignment: meta.minimum_alignment,
+            alignments: ExtraSlice.from_range(alignment_start, alignments.len() - alignment_start)
+                .ok_or(DriverErr.CompilationFailed)!,
+
             fields: range,
             value: null,
             signature: null,
@@ -292,6 +308,7 @@ fn snapshot(
         selected: selected,
         positions: positions,
         fields: fields,
+        alignments: alignments,
         digest: digest,
     }
 }

@@ -448,7 +448,7 @@ impl SynthDefinition {
         let packed = entry(pool, packet, 4usize)?;
         return null while packed != TermId.val_true and packed != TermId.val_false;
         return null while alignment != 0u32
-            and (packed == TermId.val_true or not alignment.is_power_of_two());
+            and (packed == TermId.val_true or not luna_pool.valid_minimum_alignment(alignment));
         var seen = std.collections.HashSet<SymId>.new();
         var fields = Vec<TermId>.new();
 
@@ -939,6 +939,7 @@ fn materialize(
                     id,
                     descriptor.fields.as_slice(),
                     .kind = if descriptor.byte_packed { .packed_byte } else { .structure },
+                    .minimum_alignment = descriptor.alignment.max(1u32),
                 ),
         );
 

@@ -124,8 +124,7 @@ impl GlobalLinkPlan {
 
 fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
     let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
-    let clamped_log2 = if toc.align_log2 > 16u8 { 16u8 } else { toc.align_log2 }
-    builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(min_align)
+    builtin.math.wrapping_shl(1u64, toc.align_log2.as(u32)).max(min_align)
 }
 
 pub fn compute_hot_text_order(
@@ -275,6 +274,9 @@ struct RelativeSectionOffsets {
     rodata_size: u64,
     data_size: u64,
     bss_size: u64,
+    rodata_align: u64,
+    data_align: u64,
+    bss_align: u64,
 }
 
 fn assign_relative_section_offsets(
@@ -402,23 +404,30 @@ fn assign_relative_section_offsets(
         text_cold_size = text_cursor - text_cold_offset;
     }
 
-    -- .rodata / .data / .bss
+    -- Relative offsets alone cannot satisfy a stronger alignment than the
+    -- output section base. Retain the largest requirement in each class.
+    var rodata_align = 64u64;
+    var data_align = 64u64;
+    var bss_align = 64u64;
     for gidx in 0usize..total_secs {
         let p = placed[gidx].*;
         continue while not p.alive or p.leader_sec.index() != gidx;
         let al = section_align_bytes(headers, p, 1u64);
         p.kind match {
             .rodata or .eh_frame or .flurry_meta or .custom_named => {
+                rodata_align = rodata_align.max(al);
                 rodata_cursor = align_up(rodata_cursor, al);
                 sec_rel_off.set(gidx, rodata_cursor);
                 rodata_cursor += p.byte_len.as(u64);
             },
             .data_rw => {
+                data_align = data_align.max(al);
                 data_cursor = align_up(data_cursor, al);
                 sec_rel_off.set(gidx, data_cursor);
                 data_cursor += p.byte_len.as(u64);
             },
             .bss_zero => {
+                bss_align = bss_align.max(al);
                 bss_cursor = align_up(bss_cursor, al);
                 sec_rel_off.set(gidx, bss_cursor);
                 bss_cursor += p.byte_len.as(u64);
@@ -437,6 +446,9 @@ fn assign_relative_section_offsets(
         rodata_size: rodata_cursor,
         data_size: data_cursor,
         bss_size: bss_cursor,
+        rodata_align: rodata_align,
+        data_align: data_align,
+        bss_align: bss_align,
     }
 }
 
@@ -606,6 +618,7 @@ where
         for s in 0usize..h.section_tocs.len() {
             let gidx = sec_base + s;
             let toc = h.section_tocs.get(s).unwrap();
+            return error HydrateErr.CorruptProductFormat while toc.align_log2 > 29u8;
             let alive = sec_alive.get(gidx).unwrap();
             if not alive {
                 gc_dead_count += 1usize;
@@ -821,6 +834,9 @@ where
             entry_offset_in_text,
             config.is_pie,
             .dyn_sizes = dyn_sizes,
+            .rodata_align = rels.rodata_align,
+            .data_align = rels.data_align,
+            .bss_align = rels.bss_align,
             .text_cold_offset = rels.text_cold_offset,
             .text_cold_size = rels.text_cold_size,
             .arch = config.arch,

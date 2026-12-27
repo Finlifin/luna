@@ -127,6 +127,7 @@ struct DeclColumns {
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     field_public: Vec<bool>,
+    field_alignments: Vec<u32>,
     associated: Vec<DeclId>,
     summary_extra: Vec<u32>,
 }
@@ -160,6 +161,7 @@ impl DeclColumns {
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             field_public: Vec<bool>.new(),
+            field_alignments: Vec<u32>.new(),
             associated: Vec<DeclId>.new(),
             summary_extra: Vec<u32>.new(),
         }
@@ -411,6 +413,8 @@ impl DeclColumns {
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
         .public_fields: Slice<bool> = Slice<bool>.empty(),
+        .minimum_alignment: u32 = 1u32,
+        .field_alignments: Slice<u32> = Slice<u32>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
@@ -419,11 +423,25 @@ impl DeclColumns {
         outcomes
             self
             .mutate_heap(
-                union_view(self.fields.buffer(), self.field_names.buffer(), self.field_public.buffer()),
-            ),
+                union_view(
+                    self.fields.buffer(),
+                    self.field_names.buffer(),
+                    self.field_public.buffer(),
+                    self.field_alignments.buffer(),
+                ),
+            ) and read(field_alignments),
     {
         let i? = self.local_index(id) else { return false; }
         return false while not public_fields.is_empty() and public_fields.len() != fields.len();
+        return false while not luna_pool.valid_minimum_alignment(minimum_alignment)
+            or (minimum_alignment != 1u32 and (kind matches .packed_bit or .packed_byte))
+            or (not field_alignments.is_empty()
+                and (kind != .structure or field_alignments.len() != fields.len()));
+        var requested = Vec<u32>.new();
+        requested.extend_from_slice(field_alignments);
+        for k in 0usize..requested.len() {
+            return false while not luna_pool.valid_minimum_alignment(requested[k].*);
+        }
         return false while not names.is_empty() and names.len() != fields.len();
         return false while encoding.is_some() and kind != .enumeration;
         return false while self.fields.len() > u32.MAX.as(usize)
@@ -453,6 +471,16 @@ impl DeclColumns {
         } else {
             self.field_public.extend_from_slice(public_fields);
         }
+        let aligned_fields = not requested.is_empty();
+        if aligned_fields {
+            self.field_alignments.extend_from_slice(requested.as_slice());
+        } else {
+            for _ in 0usize..r.len_usize() {
+                self.field_alignments.push(1u32);
+            }
+        }
+        self.meta[i].minimum_alignment.* = minimum_alignment;
+        self.meta[i].has_field_alignment.* = aligned_fields;
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;

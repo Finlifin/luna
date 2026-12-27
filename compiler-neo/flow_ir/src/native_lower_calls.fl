@@ -56,7 +56,7 @@ use native_lower.{
     is_void_or_unit_term,
     layout_field_byte_offset,
     layout_member_term,
-    layout_type_align_bytes,
+    layout_tagged_payload_offset,
     nominal_decl_for_term,
     region_ends_with_exit,
     ret_abi_for_term,
@@ -3997,7 +3997,7 @@ impl:calls FlowLowerer {
                 self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag_v, exp_v, span, inst);
             let run_rid = self.alloc_child_region(rid, .gamma);
             let skip_rid = self.alloc_child_region(rid, .gamma);
-            let off = layout_type_align_bytes(self.layouts.*, cur_term);
+            let off = layout_tagged_payload_offset(self.layouts.*, cur_term);
             let vin = [cur_ptr];
             let aux = [off];
             let next_ptr =
@@ -4068,7 +4068,7 @@ impl:calls FlowLowerer {
                     self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag_v, exp_v, span, inst);
                 let run_rid = self.alloc_child_region(rid, .gamma);
                 let skip_rid = self.alloc_child_region(rid, .gamma);
-                let off = layout_type_align_bytes(self.layouts.*, cur_term);
+                let off = layout_tagged_payload_offset(self.layouts.*, cur_term);
                 let vin = [cur_ptr];
                 let aux = [off];
                 let next_ptr =

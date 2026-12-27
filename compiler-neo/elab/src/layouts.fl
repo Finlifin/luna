@@ -222,12 +222,14 @@ fn unpublished_fields(
     fc: *Fcu,
     decl: DeclId,
     source: UnitInput,
+    minimum: *u32,
+    alignments: *Vec<u32>,
 ) -> ?Tuple<Vec<TermId>, luna_pool.NominalKind, ?luna_pool.EnumRepr> {
     return null while fc.decls.local_index(decl).is_none() or fc.decls.signature(decl).is_some();
     let file = source.for_decl(decl)?;
     let owner = file.owner(decl)?;
     if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
-        return infra_headers.source_fields(fc, file, decl)! {
+        return infra_headers.source_fields(fc, file, decl, .alignments = alignments, .minimum_alignment = minimum)! {
             _ => return null,
         }
     }
@@ -252,9 +254,12 @@ fn load_one(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) 
 
     if md.fields.len_usize() == 0usize {
         if input is source? do {
-            if unpublished_fields(fc, decl, source) is result? do {
+            var minimum = 1u32;
+            var alignments = Vec<u32>.new();
+            if unpublished_fields(fc, decl, source, minimum.ref, alignments.ref) is result? do {
                 let (terms, kind, encoding) = result;
-                world.register(decl, kind, terms.as_slice(), .encoding = encoding);
+                world.register(decl, kind, terms.as_slice(), .encoding = encoding,
+                    .minimum_alignment = minimum, .field_alignments = alignments.as_slice());
                 return;
             }
         }
@@ -263,7 +268,14 @@ fn load_one(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) 
     for j in 0usize..md.fields.len_usize() {
         fields.push(fc.field_type(decl, j).ok_or(ElabErr.InvalidType)!);
     }
-    world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding);
+    var requested = Vec<u32>.new();
+    if md.has_field_alignment {
+        for j in 0usize..md.fields.len_usize() {
+            requested.push(fc.field_alignment(decl, j).ok_or(ElabErr.InvalidType)!);
+        }
+    }
+    world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding,
+        .minimum_alignment = md.minimum_alignment, .field_alignments = requested.as_slice());
 }
 
 fn layout_failure(fc: *Fcu, world: *PoolLayoutWorld, core: TermId) -> !ElabErr ?LayoutErr {

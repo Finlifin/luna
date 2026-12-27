@@ -51,7 +51,7 @@ use native_lower.{
     layout_elem_stride_bytes,
     layout_field_byte_offset,
     layout_member_term,
-    layout_type_align_bytes,
+    layout_tagged_payload_offset,
     needs_word_parts,
     nominal_decl_for_term,
     region_ends_with_exit,
@@ -1011,7 +1011,7 @@ impl:aggregates FlowLowerer {
         let decl =
             nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(LoweringErr.InvalidLowering)!;
         let repr? = decl.encoding else {
-            let pay_off = layout_type_align_bytes(self.layouts.*, enum_term).as(i32);
+            let pay_off = layout_tagged_payload_offset(self.layouts.*, enum_term).as(i32);
             if is_ptr {
                 let m_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, member);
                 if m_sz > 8u32 {
@@ -1225,7 +1225,7 @@ impl:aggregates FlowLowerer {
         }
         let ptr_term = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
         let ptr_ty = TypeId.from_term(pool, ptr_term).unwrap_or(self.ty_u64.*);
-        let off = layout_type_align_bytes(self.layouts.*, row).as(i32);
+        let off = layout_tagged_payload_offset(self.layouts.*, row).as(i32);
         let addr = self.emit_ptr_offset(rid, v, off, ptr_ty, span, origin);
         (addr, ptr_term)
     }
@@ -2540,7 +2540,7 @@ impl:aggregates FlowLowerer {
                 _ => return error LoweringErr.InvalidLowering,
             }
             let payload = layout_member_term(self.fc.*, self.info.*, owner, variant.as(usize));
-            var offset = layout.align.as(u64);
+            var offset = layout.tagged_payload_offset().as(u64);
             if decl.encoding is repr? do {
                 -- A range binding observes the representation itself. A
                 -- sub-byte capture cannot be addressed as a payload slot.
@@ -3023,7 +3023,7 @@ impl:aggregates FlowLowerer {
             256u32
         }
         let tag_bytes = discriminant_bytes(domain);
-        let base_pay_off = layout_type_align_bytes(self.layouts.*, ty.term());
+        let base_pay_off = layout_tagged_payload_offset(self.layouts.*, ty.term());
         let payload_term = layout_member_term(self.fc.*, self.info.*, ty.term(), variant_idx.as(usize));
         let payload_is_record = self.fc.*.pool.tag_of(payload_term) == RawTermTag.record;
         let tag_v = self.emit_const_int(rid, self.ty_u64.*, variant_idx.as(u64), span);

@@ -103,7 +103,7 @@ impl:constants Writer {
                 if k.is_bytes() {
                     let slot = self.ir.zero_bytes_slot(k);
                     let total = k.byte_size(m.bits());
-                    let base_bytes = if has_tag { m.layout(core)!.align.as(u64) } else { 0u64 }
+                    let base_bytes = if has_tag { m.layout(core)!.tagged_payload_offset().as(u64) } else { 0u64 }
                     if has_tag {
                         let tag_bytes = base_bytes.min(4u64).min(total);
                         let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
@@ -127,7 +127,7 @@ impl:constants Writer {
                     }
                     return self.ir.slot_value(slot);
                 }
-                let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
+                let base = if has_tag { m.layout(core)!.tagged_payload_offset() * 8u32 } else { 0u32 }
                 var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 for i in 0usize..count.as(usize) {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }

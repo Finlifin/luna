@@ -151,6 +151,8 @@ pub struct CodegenDecl {
     pub kind: NominalKind,
     pub niche: luna_pool.NicheKind = .none,
     pub encoding: ?luna_pool.EnumRepr = null,
+    pub minimum_alignment: u32 = 1u32,
+    pub alignments: ExtraSlice = ExtraSlice.EMPTY,
     pub fields: ExtraSlice,
     pub value: ?TermId,
     pub signature: ?TermId,
@@ -269,10 +271,15 @@ pub struct CodegenInfo {
     pub strings: *StringPool,
     pub declarations: Vec<CodegenDecl>,
     pub fields: Vec<TermId>,
+    pub alignments: Vec<u32> = Vec<u32>.new(),
     pub digest: Digest256,
 }
 
 impl CodegenInfo {
+    pub fn field_alignments(*self, row: CodegenDecl) -> &self Slice<u32> {
+        self.alignments.as_slice().slice(row.alignments.start_usize(), row.alignments.end_usize()).unwrap()
+    }
+
     pub fn declaration(*self, id: DeclId) -> ?CodegenDecl {
         if self.selected.is_empty() {
             return self.declarations.get(id.index());

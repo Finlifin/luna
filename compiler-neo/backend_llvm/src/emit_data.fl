@@ -147,10 +147,10 @@ impl:data Writer {
         if k.is_bytes() {
             let slot = self.ir.zero_bytes_slot(k);
             let total = k.byte_size(self.frame.module.*.bits());
-            let tag_bytes = layout.align.as(u64).min(4u64).min(total);
+            let tag_bytes = layout.tagged_payload_offset().as(u64).min(4u64).min(total);
             let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
             self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, code.as(u64)), 0u64)!;
-            var byte_off = layout.align.as(u64);
+            var byte_off = layout.tagged_payload_offset().as(u64);
             for i in 0usize..c.fields.len() {
                 let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let val = self.visit(child)!;
@@ -163,7 +163,7 @@ impl:data Writer {
             return self.ir.slot_value(slot);
         }
         var result = self.ir.number(k, code.as(u64));
-        var offset = layout.align * 8u32;
+        var offset = layout.tagged_payload_offset() * 8u32;
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let val = self.visit(child)!;
@@ -203,7 +203,7 @@ impl:data Writer {
                 let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
                 let addr =
-                    emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.align.as(u64) + byte_off));
+                    emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.tagged_payload_offset().as(u64) + byte_off));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
             if self.frame.field_byte_offset(stored, p.index.as(usize))! is byte_off? do {

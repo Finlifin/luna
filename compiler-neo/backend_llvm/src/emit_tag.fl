@@ -349,7 +349,7 @@ impl:tagged Writer {
                             }
                             continue;
                         }
-                        var offset = m.layout(enum_ty)!.align;
+                        var offset = m.layout(enum_ty)!.tagged_payload_offset();
                         if m.pool.*.tag_of(member) == RawTermTag.record {
                             let child = self.frame.member(member, field)!;
                             let bits = self.frame.field_offset(member, field)!;

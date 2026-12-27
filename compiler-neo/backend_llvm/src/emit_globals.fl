@@ -267,10 +267,10 @@ impl:globals FnCtx {
                         return false;
                     }
                 }
-                if out.add(at, layout.align * 8u32, code.as(u64)) matches error _ {
+                if out.add(at, layout.tagged_payload_offset() * 8u32, code.as(u64)) matches error _ {
                     return false;
                 }
-                var offset = layout.align * 8u32;
+                var offset = layout.tagged_payload_offset() * 8u32;
                 for i in 0usize..c.fields.len() {
                     let unit = m.cgu.*.units[unit_index];
                     let child? = unit.input(c.fields, i) else { return false; }
@@ -478,7 +478,7 @@ impl:globals FnCtx {
                     return;
                 }
             }
-            let off = m.layout(ty)!.align * 8u32;
+            let off = m.layout(ty)!.tagged_payload_offset() * 8u32;
             out.add(base, off, index.as(u64))!;
             base += off;
             core = m.member(ty, index.as(usize))!;

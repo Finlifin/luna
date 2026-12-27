@@ -256,11 +256,17 @@ fn render(
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             world
                 .register(
-                    DeclId.new(j.as(u32)).unwrap(),
+                    if info.selected.is_empty() {
+                        DeclId.new(j.as(u32)).unwrap()
+                    } else {
+                        info.selected.get(j).ok_or(LlvmBackendErr.VerificationFailed)!
+                    },
                     definition.kind,
                     fields,
                     .niche = definition.niche,
                     .encoding = definition.encoding,
+                    .minimum_alignment = definition.minimum_alignment,
+                    .field_alignments = info.field_alignments(definition),
                 );
         }
     }

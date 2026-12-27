@@ -31,7 +31,7 @@ use native_lower.{
     layout_elem_stride_bytes,
     layout_field_byte_offset,
     layout_member_term,
-    layout_type_align_bytes,
+    layout_tagged_payload_offset,
     needs_word_parts,
     nominal_decl_for_term,
     ret_abi_for_term,
@@ -363,7 +363,7 @@ impl:state FlowLowerer {
             self.emit_mem_store(rid, slot, zero, word, 8i32, false, span, origin);
         }
         if width != 0u32 {
-            let off = disp + layout_type_align_bytes(self.layouts.*, row).as(i32);
+            let off = disp + layout_tagged_payload_offset(self.layouts.*, row).as(i32);
             let val = self.emit_mem_load(rid, base, off, word, vol, span, origin, .raw_bytes = width);
             self.emit_mem_store(rid, slot, val, word, 8i32, false, span, origin, .raw_bytes = width);
         }
@@ -392,7 +392,7 @@ impl:state FlowLowerer {
         }
         self.emit_mem_store(rid, base, tag, tag_ty, disp, vol, span, origin);
         if value is payload? do {
-            let off = disp + layout_type_align_bytes(self.layouts.*, row).as(i32);
+            let off = disp + layout_tagged_payload_offset(self.layouts.*, row).as(i32);
             self.emit_mem_store(rid, base, payload, word, off, vol, span, origin, .raw_bytes = width);
         }
     }
@@ -800,7 +800,7 @@ impl:state FlowLowerer {
         var payload_is_record = false;
         if tag_opt is tag_val? do {
             self.initialize_tag_word(rid, slot, tag_val, span, origin);
-            base_payload_off = layout_type_align_bytes(self.layouts.*, agg_term).as(i32);
+            base_payload_off = layout_tagged_payload_offset(self.layouts.*, agg_term).as(i32);
             payload_term = layout_member_term(self.fc.*, self.info.*, agg_term, tag_val.as(usize));
             payload_is_record = self.fc.*.pool.tag_of(payload_term) == RawTermTag.record;
         }

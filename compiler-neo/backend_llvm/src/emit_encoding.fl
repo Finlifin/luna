@@ -179,7 +179,7 @@ impl:discrete Writer {
         let m = self.frame.module.*;
         let decl = m.nominal(owner).ok_or(LlvmBackendErr.VerificationFailed)!;
         let repr? = decl.encoding else {
-            return self.ir.take(input, m.layout(owner)!.align * 8u32, m.kind(member)!);
+            return self.ir.take(input, m.layout(owner)!.tagged_payload_offset() * 8u32, m.kind(member)!);
         }
         let pool = m.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;

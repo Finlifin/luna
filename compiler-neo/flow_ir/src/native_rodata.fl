@@ -6,7 +6,7 @@ use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pool.{EnumRepr, LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId}
-use native_lower.{layout_member_term, nominal_decl_for_term, sequence_stride}
+use native_lower.{layout_member_term, layout_tagged_payload_offset, nominal_decl_for_term, sequence_stride}
 use std.prelude.*;
 
 pub struct DataRelocEntry {
@@ -178,7 +178,10 @@ impl RodataTable {
     ) -> !LoweringErr SymId {
         let digest = do {
             var h = Blake3Hasher.new();
-            h.write_str("luna.rodata.blob.v2");
+            h.write_str("luna.rodata.blob.v3");
+            -- Identical bytes can be loaded through differently aligned views.
+            -- The symbol must carry the required placement across object files.
+            h.write_u32(align_bytes);
             h.write_u64(bytes.len().as(u64));
             h.write_bytes(bytes.as_slice());
             h.write_u64(relocs.len().as(u64));
@@ -499,8 +502,7 @@ impl FrozenImageEncoder {
                     return;
                 }
             }
-            let (_, align) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
-            let off_bits = align * 8u32;
+            let off_bits = layout_tagged_payload_offset(self.col.*.layouts.*, ty) * 8u32;
             write_le_bits(self.bytes, base, off_bits.min(64u32), variant_idx.as(u64));
             base += off_bits;
             core = layout_member_term(self.col.*.fc.*, self.col.*.info.*, ty, variant_idx.as(usize));
@@ -732,6 +734,25 @@ impl FrozenImageEncoder {
             _ => {},
         }
     }
+}
+
+test rodata_identity_includes_minimum_alignment {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var table = RodataTable.new();
+    let alignments = [8u32, 32u32, 8u32];
+    var symbols = Vec<SymId>.new();
+    for i in 0usize..alignments.len() {
+        var bytes = Vec<u8>.new();
+        bytes.push(9u8);
+        let name = table.intern_ro_blob(
+            fc.ref, "__flurry_const_", bytes, Vec<DataRelocEntry>.new(), alignments[i].*,
+        ).unwrap();
+        symbols.push(name);
+    }
+    std.panic.assert_eq(table.entries.len(), 2usize);
+    std.panic.assert_eq(symbols.get(0usize), symbols.get(2usize));
+    std.panic.assert(symbols.get(0usize) != symbols.get(1usize));
+    std.panic.assert_eq(table.entries[1usize].align_bytes.*, 32u32);
 }
 
 impl RodataTable {

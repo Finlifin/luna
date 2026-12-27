@@ -430,6 +430,13 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         name
     }
 
+    pub fn field_alignment(*self, id: DeclId, index: usize) -> ?u32 {
+        if self.upstream(id) is img? do {
+            return img.field_alignment(id.raw_u32() - img.decl_base.*, index).ok();
+        }
+        self.decls.field_alignment(id, index)
+    }
+
     pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
         if self.upstream(id) is img? do {
             let (_, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {

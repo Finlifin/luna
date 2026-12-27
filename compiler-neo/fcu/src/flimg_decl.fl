@@ -65,10 +65,27 @@ const STRUCT_DECL: u32 = 131072u32;
 -- declaration even when all three share the same signature.
 const INHERENT_MEMBER: u32 = 262144u32;
 
+-- Keep member term/name pairs and the fixed declaration stride intact.
+-- An aligned declaration appends one (minimum, reserved) pair per
+-- declaration and field. Old readers reject the nonzero role bit.
+const ALIGNMENT: u32 = 1048576u32;
+
+fn alignment_words(count: u32) -> !FlimgErr u32 {
+    let n = count.checked_add(1u32).ok_or(FlimgErr.ImageTooLarge)!;
+    n.checked_mul(2u32).ok_or(FlimgErr.ImageTooLarge)!
+}
+
 fn check_roles(raw_attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while raw_attributes >= 2u32 * INHERENT_MEMBER;
-    let attributes = raw_attributes % INHERENT_MEMBER;
-    return error FlimgErr.InvalidRecord while raw_attributes >= INHERENT_MEMBER and flags % 2u32 == 1u32;
+    let roles = raw_attributes % ALIGNMENT;
+    return error FlimgErr.InvalidRecord while roles >= 2u32 * INHERENT_MEMBER or raw_attributes >= 2u32 * ALIGNMENT;
+    let attributes = roles % INHERENT_MEMBER;
+    return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER and flags % 2u32 == 1u32;
+    if raw_attributes >= ALIGNMENT {
+        let code = attributes % PACKAGE_SOURCE;
+        return error FlimgErr.InvalidRecord while roles >= INHERENT_MEMBER
+            or (code != ENCODED_ENUM and code != role(.enumeration) and code != role(.transparent)
+                and (code != role(.structure) or attributes < STRUCT_DECL));
+    }
     return error FlimgErr.InvalidRecord while flags >= 128u32;
     return error FlimgErr.InvalidRecord while flags >= 64u32
         and (attributes >= SPEC_DECL
@@ -161,7 +178,8 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(niche_code(l.niche));
     out.word(l.fields.start());
     out.word(l.fields.len());
-    out.word(l.is_zst.select(1u32, 0u32));
+    let offset = if l.payload_log2.is_some() { l.tagged_payload_offset() } else { 0u32 }
+    out.word(offset * 2u32 + l.is_zst.select(1u32, 0u32));
 }
 
 fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
@@ -320,6 +338,9 @@ fn declarations(
             field_end
                 .checked_add(row.fields.len().checked_mul(FIELD_WORDS).ok_or(FlimgErr.ImageTooLarge)!)
                 .ok_or(FlimgErr.ImageTooLarge)!;
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            field_end = field_end.checked_add(alignment_words(row.fields.len())!).ok_or(FlimgErr.ImageTooLarge)!;
+        }
         assoc_len = assoc_len.checked_add(row.associated.len()).ok_or(FlimgErr.ImageTooLarge)!;
 
         if table.layouts.get(i).unwrap() is layout? do {
@@ -437,10 +458,16 @@ fn declarations(
         if row.inherent_member {
             kind += INHERENT_MEMBER;
         }
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            kind += ALIGNMENT;
+        }
         check_roles(kind, flags, abi_sym, row.fields.len())!;
         out.word(kind);
         out.word(fields);
         fields += row.fields.len() * FIELD_WORDS;
+        if kind >= ALIGNMENT {
+            fields += alignment_words(row.fields.len())!;
+        }
         out.word(row.fields.len());
         out.word(items);
         items += row.associated.len();
@@ -480,6 +507,14 @@ fn declarations(
             let name = plan.symbol(table.field_names.get(j).unwrap().raw_u32())!;
             let visible = table.field_public.get(j).unwrap();
             out.word(name + visible.select(FIELD_PUBLIC, 0u32));
+        }
+        if row.minimum_alignment != 1u32 or row.has_field_alignment {
+            out.word(row.minimum_alignment);
+            out.word(row.has_field_alignment.select(1u32, 0u32));
+            for j in span.start_usize()..span.end_usize() {
+                out.word(table.field_alignments.get(j).unwrap());
+                out.word(0u32);
+            }
         }
     }
 
@@ -1085,7 +1120,16 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
-        let raw_attrs = col(v, 4usize);
+        let raw_attrs = col(v, 4usize) % ALIGNMENT;
+        var minimum_alignment = 1u32;
+        var has_field_alignment = false;
+        if col(v, 4usize) >= ALIGNMENT {
+            let (requested, flag) = self.alignment_pair(v, 0usize)!;
+            return error FlimgErr.InvalidRecord while flag > 1u32
+                or (flag == 1u32 and (kind != .structure or fields.is_empty()));
+            minimum_alignment = requested;
+            has_field_alignment = flag == 1u32;
+        }
         let is_spec = raw_attrs % STRUCT_DECL >= SPEC_DECL;
         let without_spec = raw_attrs % SPEC_DECL;
         let public_member = without_spec >= PUBLIC_MEMBER;
@@ -1099,6 +1143,8 @@ impl:decl_access MappedFlimg {
             is_spec: is_spec,
             is_final: flags >= 64u32,
             is_struct: raw_attrs % INHERENT_MEMBER >= STRUCT_DECL,
+            minimum_alignment: minimum_alignment,
+            has_field_alignment: has_field_alignment,
             inherent_member: raw_attrs >= INHERENT_MEMBER,
             abi: if op == 7u8 { null } else { abi },
             builtin_callable: if op == 7u8 { abi } else { null },
@@ -1145,6 +1191,30 @@ impl:decl_access MappedFlimg {
         let term = decode_term_in(pool, self.image_idx.*, raw)!;
         let valid? = luna_pool.TypeId.from_term(pool, term) else { return error FlimgErr.InvalidRecord; }
         valid
+    }
+
+    fn alignment_pair(*self, v: ReadView, pair: usize) -> !FlimgErr Tuple<u32, u32> {
+        let end = col(v, 17usize).as(usize);
+        let field_span = span(v, 5usize, col(v, 17usize))!;
+        let count = field_span.len_usize();
+        let first = field_span.start_usize();
+        return error FlimgErr.InvalidRecord while pair > count or count > (end - first) / 2usize;
+        let pos = first + count * 2usize;
+        return error FlimgErr.InvalidRecord while count >= (end - pos) / 2usize;
+        let bytes = self.section(.decl_table).entry_count.as(usize) * STRIDE + (pos + pair * 2usize) * 4usize;
+        let alignment = self.word(.decl_table, bytes)!;
+        let flag = self.word(.decl_table, bytes + 4usize)!;
+        return error FlimgErr.InvalidRecord while not luna_pool.valid_minimum_alignment(alignment);
+        (alignment, flag)
+    }
+
+    pub fn field_alignment(*self, index: u32, i: usize) -> !FlimgErr u32 {
+        let v = self.decl_view(index)!;
+        return error FlimgErr.InvalidHandle while i >= col(v, 6usize).as(usize);
+        return 1u32 while col(v, 4usize) < ALIGNMENT;
+        let (value, flag) = self.alignment_pair(v, i + 1usize)!;
+        return error FlimgErr.InvalidRecord while flag != 0u32;
+        value
     }
 
     pub fn field_identity(
@@ -1205,12 +1275,16 @@ impl:decl_access MappedFlimg {
             5u32 => .discrete_sentinel,
             _ => return error FlimgErr.InvalidRecord,
         }
+        let offset = col(v, 16usize) / 2u32;
+        return error FlimgErr.InvalidRecord while offset != 0u32
+            and (offset >= alignment or not luna_pool.valid_minimum_alignment(offset));
         TypeLayout {
             size: uint(v, 44usize, 8usize),
+            payload_log2: if offset == 0u32 { null } else { offset.trailing_zeros().as(u8) },
             align: alignment,
             niche: niche,
             fields: span(v, 14usize, col(v, 19usize))!,
-            is_zst: col(v, 16usize) != 0u32,
+            is_zst: col(v, 16usize) % 2u32 != 0u32,
         }
     }
 
@@ -1314,12 +1388,30 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let symbol = upstream.ref.strings.intern("try_integer_convert").unwrap();
         std.panic.assert(upstream.ref.decls.set_builtin_callable(binding, symbol));
         std.panic.assert(not upstream.ref.decls.set_builtin_callable(binding, c));
+        let aligned = upstream.ref.decls.add();
+        -- Reproduce the source constructor flag set by register_hir.
+        do {
+            let guard = upstream.ref.decls.storage.write();
+            let cols = guard.as_ptr();
+            cols.meta[cols.local_index(aligned).unwrap()].is_struct.* = true;
+        }
+        std.panic.assert(not upstream.ref.decls.set_fields(aligned, fields.as_slice(),
+            .kind = .packed_byte, .minimum_alignment = 32u32));
+        std.panic.assert(upstream.ref.decls.set_fields(aligned, [TermId.ty_u8, TermId.ty_u16].as_slice(),
+            .kind = .structure, .minimum_alignment = 32u32,
+            .field_alignments = [1u32, 16u32].as_slice()));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();
+    let aligned = DeclId.new(10u32).unwrap();
+    std.panic.assert_eq(fc.metadata(aligned).unwrap().minimum_alignment, 32u32);
+    std.panic.assert(fc.metadata(aligned).unwrap().has_field_alignment);
+    std.panic.assert_eq(fc.field_alignment(aligned, 0usize), 1u32);
+    std.panic.assert_eq(fc.field_alignment(aligned, 1usize), 16u32);
+    std.panic.assert(fc.field_alignment(aligned, 2usize).is_none());
     let binding = fc.metadata(DeclId.new(9u32).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.strings.get(binding.builtin_callable.unwrap()), "try_integer_convert");
     std.panic.assert(binding.abi.is_none() and binding.operation_abi.is_none());

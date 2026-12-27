@@ -1189,6 +1189,9 @@ impl Elf64DynData {
 pub struct Elf64ImageLayout {
     pub arch: ElfArch = ElfArch.x86_64,
     pub page_size: u64 = ELF_PAGE_SIZE,
+    pub rodata_align: u64 = 64u64,
+    pub data_align: u64 = 64u64,
+    pub bss_align: u64 = 64u64,
     pub is_pie: bool,
     pub is_dynamic: bool,
     pub entry_vaddr: u64,
@@ -1248,6 +1251,25 @@ pub struct Elf64ImageLayout {
 
 derive Clone, Copy, Eq, Debug for Elf64ImageLayout;
 
+test elf64_explicit_data_alignment_respects_image_base_and_section_offsets {
+    let base = 0x401000u64;
+    for dynamic_sizes in [Elf64DynSizes.NONE, Elf64DynSizes { interp_size: 32u64, dynamic_size: 128u64 }] {
+        let layout = compute_elf64_layout(
+            base, 11u64, 13u64, 7u64, 3u64, 0u64, 0u64, 0u64, 0u64, false,
+            .dyn_sizes = dynamic_sizes,
+            .rodata_align = 131072u64, .data_align = 65536u64, .bss_align = 262144u64,
+        );
+        std.panic.assert_eq(layout.rodata_vaddr % 131072u64, 0u64);
+        std.panic.assert_eq(layout.data_vaddr % 65536u64, 0u64);
+        std.panic.assert_eq(layout.bss_vaddr % 262144u64, 0u64);
+        std.panic.assert_eq(layout.rodata_vaddr, base + layout.rodata_file_off);
+        std.panic.assert_eq(layout.data_vaddr, base + layout.data_file_off);
+        std.panic.assert(layout.text_vaddr >= layout.rodata_vaddr + layout.rodata_size);
+        std.panic.assert(layout.data_vaddr >= layout.text_vaddr + layout.text_size);
+        std.panic.assert(layout.bss_vaddr >= layout.data_vaddr + layout.data_size);
+    }
+}
+
 pub struct Elf64SymEntry {
     pub name_off: u32,
     pub info: u8,
@@ -1279,11 +1301,17 @@ pub fn compute_elf64_layout(
     entry_offset_in_text: u64,
     is_pie: bool,
     .dyn_sizes: Elf64DynSizes = Elf64DynSizes.NONE,
+    .rodata_align: u64 = 64u64,
+    .data_align: u64 = 64u64,
+    .bss_align: u64 = 64u64,
     .text_cold_offset: u64 = 0u64,
     .text_cold_size: u64 = 0u64,
     .arch: ElfArch = ElfArch.x86_64,
 ) -> Elf64ImageLayout {
     let page_size = arch.max_page_size();
+    let ro_align = rodata_align.max(64u64);
+    let rw_align = data_align.max(64u64);
+    let zero_align = bss_align.max(64u64);
     let has_cold = text_cold_size > 0u64;
     if not dyn_sizes.is_enabled() {
         -- Program headers: 3 PT_LOAD (RO, RX, RW) + PT_NOTE (Build-ID) + PT_GNU_STACK = 5
@@ -1294,7 +1322,7 @@ pub fn compute_elf64_layout(
         -- Align `.rodata` to 64B so AVX2 (32B) and AVX-512 (64B) constant tables are always aligned.
         let note_off = align_up(headers_end, 4u64);
         let build_id_payload_off = note_off + 16u64;
-        let rodata_off = align_up(note_off + 48u64, 64u64);
+        let rodata_off = align_up(base_vaddr + note_off + 48u64, ro_align) - base_vaddr;
         let rodata_vaddr = base_vaddr + rodata_off;
         let ro_seg_end = rodata_off + rodata_size;
 
@@ -1307,10 +1335,10 @@ pub fn compute_elf64_layout(
         let rx_seg_end = text_off + text_size.max(1u64);
 
         -- RW segment on next target page boundary; align `.bss` to 64B after `.data`
-        let data_off = align_up(rx_seg_end, page_size);
+        let data_off = align_up(base_vaddr + rx_seg_end, page_size.max(rw_align)) - base_vaddr;
         let data_vaddr = base_vaddr + data_off;
         let bss_vaddr = if bss_size > 0u64 {
-            align_up(data_vaddr + data_size, 64u64)
+            align_up(data_vaddr + data_size, zero_align)
         } else {
             data_vaddr + data_size
         }
@@ -1329,6 +1357,9 @@ pub fn compute_elf64_layout(
         return Elf64ImageLayout {
             arch: arch,
             page_size: page_size,
+            rodata_align: ro_align,
+            data_align: rw_align,
+            bss_align: zero_align,
             is_pie: is_pie,
             is_dynamic: false,
             entry_vaddr: entry_vaddr,
@@ -1403,7 +1434,7 @@ pub fn compute_elf64_layout(
     let dynstr_vaddr = base_vaddr + dynstr_off;
     let rela_dyn_off = align_up(dynstr_off + dyn_sizes.dynstr_size, 8u64);
     let rela_dyn_vaddr = base_vaddr + rela_dyn_off;
-    let rodata_off = align_up(rela_dyn_off + dyn_sizes.rela_dyn_size, 64u64);
+    let rodata_off = align_up(base_vaddr + rela_dyn_off + dyn_sizes.rela_dyn_size, ro_align) - base_vaddr;
     let rodata_vaddr = base_vaddr + rodata_off;
     let ro_seg_end = rodata_off + rodata_size;
 
@@ -1420,10 +1451,10 @@ pub fn compute_elf64_layout(
     -- RW segment: `.dynamic` (8B-aligned) + `.data`/`.got` (64B-aligned) + `.bss` (64B-aligned)
     let dynamic_off = align_up(rx_seg_end, page_size);
     let dynamic_vaddr = base_vaddr + dynamic_off;
-    let data_off = align_up(dynamic_off + dyn_sizes.dynamic_size, 64u64);
+    let data_off = align_up(base_vaddr + dynamic_off + dyn_sizes.dynamic_size, rw_align) - base_vaddr;
     let data_vaddr = base_vaddr + data_off;
     let bss_vaddr = if bss_size > 0u64 {
-        align_up(data_vaddr + data_size, 64u64)
+        align_up(data_vaddr + data_size, zero_align)
     } else {
         data_vaddr + data_size
     }
@@ -1442,6 +1473,9 @@ pub fn compute_elf64_layout(
     Elf64ImageLayout {
         arch: arch,
         page_size: page_size,
+        rodata_align: ro_align,
+        data_align: rw_align,
+        bss_align: zero_align,
         is_pie: is_pie,
         is_dynamic: true,
         entry_vaddr: entry_vaddr,
@@ -1625,7 +1659,11 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
     write_u16_le_at(buf, 62usize, layout.shstrndx)!;
 
     -- 2. Program Headers (5 entries for static pure-Flurry; 8 entries for dynamic extern-C)
-    let page_align = if layout.page_size > 0u64 { layout.page_size } else { layout.arch.max_page_size() }
+    let page = if layout.page_size > 0u64 { layout.page_size } else { layout.arch.max_page_size() }
+    -- A PIE may be relocated. Publish the placement requirement through
+    -- PT_LOAD as well as sh_addralign whenever the base permits congruence.
+    let required = page.max(layout.rodata_align).max(layout.data_align).max(layout.bss_align);
+    let page_align = if layout.is_pie and base_vaddr % required == 0u64 { required } else { page }
     let ro_filesz = layout.rodata_file_off + layout.rodata_size;
     if not layout.is_dynamic {
         let rx_filesz = if layout.text_size == 0u64 { 1u64 } else { layout.text_size }
@@ -1858,7 +1896,7 @@ fn write_elf64_section_headers(
             layout.rodata_size,
             0u32,
             0u32,
-            64u64,
+            layout.rodata_align,
             0u64,
         )!;
         write_shdr_at(
@@ -1906,7 +1944,7 @@ fn write_elf64_section_headers(
             layout.data_size,
             0u32,
             0u32,
-            64u64,
+            layout.data_align,
             0u64,
         )!;
         write_shdr_at(
@@ -1920,7 +1958,7 @@ fn write_elf64_section_headers(
             layout.bss_size,
             0u32,
             0u32,
-            64u64,
+            layout.bss_align,
             0u64,
         )!;
         write_shdr_at(
@@ -2065,7 +2103,7 @@ fn write_elf64_section_headers(
         layout.rodata_size,
         0u32,
         0u32,
-        64u64,
+        layout.rodata_align,
         0u64,
     )!;
     write_shdr_at(
@@ -2141,7 +2179,7 @@ fn write_elf64_section_headers(
         layout.data_size,
         0u32,
         0u32,
-        64u64,
+        layout.data_align,
         0u64,
     )!;
     write_shdr_at(
@@ -2155,7 +2193,7 @@ fn write_elf64_section_headers(
         layout.bss_size,
         0u32,
         0u32,
-        64u64,
+        layout.bss_align,
         0u64,
     )!;
     write_shdr_at(

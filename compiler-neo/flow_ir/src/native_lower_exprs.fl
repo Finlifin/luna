@@ -40,7 +40,7 @@ use native_lower.{
     is_unsigned_int_term,
     layout_field_byte_offset,
     layout_member_term,
-    layout_type_align_bytes,
+    layout_tagged_payload_offset,
     map_float_binary_subop,
     map_int_binary_subop,
     map_scalar_cmp_cc,
@@ -217,7 +217,7 @@ impl:exprs FlowLowerer {
                 256u32
             }
             let tag_bytes = discriminant_bytes(domain);
-            let base_pay_off = layout_type_align_bytes(self.layouts.*, target_core);
+            let base_pay_off = layout_tagged_payload_offset(self.layouts.*, target_core);
             let tag_v = self.emit_const_int(rid, self.ty_u64.*, variant_idx.as(u64), span);
             var pack_in = Vec<FlowValId>.with_capacity(1usize + fvals.len());
             var pack_aux = Vec<u32>.with_capacity(3usize + fvals.len());

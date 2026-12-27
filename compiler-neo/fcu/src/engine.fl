@@ -542,7 +542,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v10");
+        h.write_str("luna.decl-signature.v11");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
@@ -594,10 +594,12 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             h.write_u32(code.width);
             h.write_u32(code.exhaustive.select(1u32, 0u32));
         }
+        h.write_u32(m.minimum_alignment);
         h.write_u32(m.fields.len());
         for i in 0usize..m.fields.len_usize() {
             if published is r? do {
-                let (name, ty, visible) = r.fields.get(i).unwrap();
+                let (name, ty, visible, alignment) = r.fields.get(i).unwrap();
+                h.write_u32(alignment);
                 h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));
@@ -605,6 +607,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
                 let ty = self.field_type(id, i).ok_or(flimg.FlimgErr.InvalidHandle)!;
                 let img = self.upstream(id).ok_or(flimg.FlimgErr.InvalidHandle)!;
                 let (name, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, i)!;
+                h.write_u32(img.field_alignment(id.raw_u32() - img.decl_base.*, i)!);
                 h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));

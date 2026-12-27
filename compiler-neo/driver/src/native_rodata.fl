@@ -40,7 +40,7 @@ fn align_bytes_log2(align_bytes: u32) -> u8 {
     let a = align_bytes.max(1u32);
     var p = 0u8;
     var v = 1u32;
-    while v < a and p < 12u8 {
+    while v < a and p < 31u8 {
         v = v * 2u32;
         p += 1u8;
     }

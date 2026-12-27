@@ -152,7 +152,7 @@ impl:patterns Writer {
                 return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
                     or decl.encoding.is_some()
                     or kind_of(v) != .pointer;
-                base = emit_fn.pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.align));
+                base = emit_fn.pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.tagged_payload_offset()));
             } else {
                 base = self.variant_payload(v, owner, target, kind)!;
             }
