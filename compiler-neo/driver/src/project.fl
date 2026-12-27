@@ -238,6 +238,8 @@ fn feed_package_tier(
     .metadata_only: bool = false,
 ) {
     feed(hash, pkg.name.as_str());
+    var identity = pkg.identity.*.bytes;
+    hash.write_bytes(identity.as_slice());
     feed(hash, pkg.entry_file.as_str());
     hash.write_u32(pkg.auto_prelude.*.select(1u32, 0u32));
     hash.write_u64(pkg.dep_ids.len().as(u64));
@@ -511,6 +513,8 @@ fn load_package(
     }
 
     feed(hash, pkg.name.as_str());
+    var identity = pkg.identity.*.bytes;
+    hash.write_bytes(identity.as_slice());
     feed(hash, entry.as_str());
     hash.write_u32(pkg.auto_prelude.*.select(1u32, 0u32));
     hash.write_u64(pkg.dep_ids.len().as(u64));

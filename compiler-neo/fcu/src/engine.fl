@@ -128,6 +128,35 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         }
     }
 
+    -- Only after joining the declaration workers and before admitting
+    -- any consumer of verified contracts. Change the terminal generation
+    -- without replacing the dependency list gathered by header elaboration.
+    pub fn finalize_declaration(*self, id: DeclId) -> !QueryErr void
+    where
+        outcomes modify(self) and kill(self.scratch()) and io_effect(),
+    {
+        let key = AnalUnit.of(.decl_sig, id.raw_u32());
+        let entry? = fcu.units.lookup(key) else { return; }
+        let observed = entry.load();
+        return error QueryErr.Busy while decode(observed) == .in_progress;
+        return while decode(observed) != .done;
+        let published? = fcu.decls.published.get(id) else { return error QueryErr.InvalidUnit; }
+        return while published.contract_ptr().is_none();
+        let prior? = entry.result(observed)! else { return error QueryErr.Busy; }
+        let core = TermId.from_raw(prior.handle).ok_or(QueryErr.InvalidUnit)!;
+        let digest = fcu.declaration_digest(id, core)! {
+            _ => return error QueryErr.Failed,
+        }
+        return while digest == prior.digest;
+        return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
+        return error QueryErr.Busy while not fcu.units.reset_if(entry, observed);
+        let claim? = entry.claim(entry.load(), self.tid.*) else { return error QueryErr.Busy; }
+        let guard = InFlightGuard<fcu>.claimed(key, entry, claim);
+        let changes = [Observation { dependee: Dependee.of(key), digest: digest }];
+        let _ = fcu.deps.verify_or_invalidate(key, changes.as_slice());
+        return error QueryErr.Busy while not guard.publish_done(prior.handle, .digest = digest);
+    }
+
     fn finish(
         *self,
         unit: AnalUnit,
@@ -381,6 +410,23 @@ fn optional_words(data: *?Vec<u32>) -> &data ?Slice<u32> {
 }
 
 impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn hash_facts(*self, h: *Blake3Hasher, data: ?Slice<u32>) -> !flimg.FlimgErr void {
+        let words? = data else {
+            h.write_u64(u64.MAX);
+            return;
+        }
+        h.write_u64(words.len().as(u64));
+        for j in 0usize..words.len() {
+            let value = words[j].*;
+            if j > 0usize and verify_summary.fact_decl(j, words[j - 1usize].*) {
+                let decl = DeclId.new(value).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                hash_key(h, self.pool.canonical_decl_key(decl));
+            } else {
+                h.write_u32(value);
+            }
+        }
+    }
+
     fn hash_views(*self, h: *Blake3Hasher, data: ?Slice<u32>) -> !flimg.FlimgErr void {
         let words? = data else {
             h.write_u64(u64.MAX);
@@ -415,8 +461,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
 
     fn hash_contract(*self, h: *Blake3Hasher, c: *headers.PublishedContract) -> !flimg.FlimgErr void {
         h.write_u32(1u32);
-        contract_words(h, c.words.as_slice());
-        contract_words(h, optional_words(c.trait_bound));
+        self.hash_facts(h, c.words.as_slice())!;
+        self.hash_facts(h, optional_words(c.trait_bound))!;
         self.hash_views(h, optional_words(c.effect_views))!;
         self.hash_views(h, optional_words(c.trait_bound_views))!;
         self.hash_recipes(h, c.forwarding, c.direct_view.*);
@@ -530,8 +576,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             let applied = self.effect_views(id, .trait_bound = true)!;
             let forwarding = self.forwarded_views(id)!;
             h.write_u32(1u32);
-            contract_words(h.ref, data.as_slice());
-            contract_words(h.ref, optional_words(bound.ref));
+            self.hash_facts(h.ref, data.as_slice())!;
+            self.hash_facts(h.ref, optional_words(bound.ref))!;
             self.hash_views(h.ref, optional_words(views.ref))!;
             self.hash_views(h.ref, optional_words(applied.ref))!;
             self.hash_recipes(h.ref, forwarding.ref, self.direct_view(id)!);
@@ -602,4 +648,86 @@ test provisional_signature_tracks_clauses_before_verification {
     source.owner.header_hash = luna_base.Digest128.hash_str("changed contract");
     std.panic.assert(fc.refresh_source(id, source));
     std.panic.assert(original != fc.declaration_digest(id, TermId.ty_u32).unwrap());
+}
+
+test late_contract_replaces_header_digest_and_keeps_source_observations {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = fc.ref.decls.add();
+    let core = TermId.ty_u32;
+    let signature = luna_pool.TypeId.from_term(fc.ref.pool, core).unwrap();
+    std.panic.assert(fc.ref.decls.set_signature(id, signature));
+    let key = AnalUnit.of(.decl_sig, id.raw_u32());
+    let caller = AnalUnit.of(.fn_body, 8u32);
+    let header = luna_base.Digest128.hash_str("initial header");
+    var pt = PerThread<fc.ref>.new(1u16);
+    let fresh = UnitResult { handle: core.raw_u32(), digest: fc.declaration_digest(id, core).unwrap() }
+    let _ =
+        pt
+            .ensure_unit(
+                key,
+                |p, _k|
+                    do {
+                        p.observe(Observation.new(.src_header_hash, 0u64, header));
+                        fresh
+                    },
+            )
+            .unwrap();
+    let _ = pt.ensure_unit(caller, |p, _k| p.ensure_unit(key, |_q, _k| error QueryErr.Failed)).unwrap();
+    std.panic.assert(fc.ref.decls.set_contract(id, [12u32].as_slice()));
+    pt.finalize_declaration(id).unwrap();
+    std.panic.assert(fc.ref.deps.maybe_dirty(caller));
+    let installed = pt.ensure_unit(key, |_p, _k| error QueryErr.Failed).unwrap();
+    std.panic.assert_eq(installed.handle, fresh.handle);
+    std.panic.assert(installed.digest != fresh.digest);
+    std.panic.assert_eq(installed.digest, fc.declaration_digest(id, core).unwrap());
+    let generation = fc.ref.units.max_slot_epoch();
+    pt.finalize_declaration(id).unwrap();
+    std.panic.assert_eq(generation, fc.ref.units.max_slot_epoch());
+    let changed = [Observation.new(.src_header_hash, 0u64, luna_base.Digest128.hash_str("edited"))];
+    std.panic.assert(not fc.ref.deps.verify_or_invalidate(key, changed.as_slice()));
+}
+
+test module_binding_distinguishes_different_manifests_with_the_same_name {
+    var first = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var second = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let a = [first.ref.strings.intern("lib.types").unwrap()];
+    let b = [second.ref.strings.intern("lib.types").unwrap()];
+    let older = [luna_base.Digest128.hash_str("example.lib@1")];
+    let newer = [luna_base.Digest128.hash_str("example.lib@2")];
+    first.ref.decls.bind_module_paths(a.as_slice(), .packages = older.as_slice());
+    second.ref.decls.bind_module_paths(b.as_slice(), .packages = newer.as_slice());
+    let x = first.ref.decls.add(.name = first.ref.strings.intern("Thing").unwrap());
+    let y = second.ref.decls.add(.name = second.ref.strings.intern("Thing").unwrap());
+    std.panic.assert(first.ref.pool.canonical_decl_key(x) != second.ref.pool.canonical_decl_key(y));
+}
+
+fn fact_signature(
+    .padding: bool = false,
+    .target: str = "counter",
+    .root: u32 = 3u32,
+) -> luna_base.Digest128 {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let paths =
+        [
+            fc.ref.strings.intern("api").unwrap(),
+            fc.ref.strings.intern("state").unwrap(),
+            fc.ref.strings.intern("other").unwrap(),
+        ];
+    fc.ref.decls.bind_module_paths(paths.as_slice());
+    if padding {
+        let _ = fc.ref.decls.add(.module = 2u32);
+    }
+    let id = fc.ref.decls.add(.module = 0u32);
+    let global = fc.ref.decls.add(.module = 1u32, .name = fc.ref.strings.intern(target).unwrap());
+    let facts = [0u32, root, global.raw_u32(), 0u32, 0u32, 4u32, global.raw_u32(), 0u32, 0u32];
+    std.panic.assert(fc.ref.decls.set_contract(id, facts.as_slice(), .trait_bound = facts.as_slice()));
+    fc.declaration_digest(id, TermId.ty_u32).unwrap()
+}
+
+test signature_facts_use_logical_global_and_tls_identities {
+    let base = fact_signature();
+    std.panic.assert_eq(base, fact_signature(.padding = true));
+    std.panic.assert(base != fact_signature(.target = "changed"));
+    std.panic.assert(base != fact_signature(.root = 4u32));
+    std.panic.assert(fact_signature(.root = 1u32) != fact_signature(.padding = true, .root = 1u32));
 }

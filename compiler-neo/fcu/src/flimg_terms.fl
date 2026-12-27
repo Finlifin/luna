@@ -61,6 +61,7 @@ struct TermPlan {
     decls: OrderedMap<u32, u32>,
     symbols: OrderedMap<u32, u32>,
     local_base: u32,
+    discovering: bool = false,
 }
 
 fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
@@ -71,16 +72,54 @@ fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
 }
 
 impl TermPlan {
+    -- During discovery only the unique local operands are needed.
+    -- Keep them in the same relocation dictionary used by term() so
+    -- that every schema encoder and its effect contract stay identical.
+    fn discovery(local_base: u32) -> Self {
+        Self {
+            order: Vec<TermId>.new(),
+            anchored: Vec<TermId>.new(),
+            positions: HashMap<TermId, u32>.new(),
+            external: OrderedMap<TermId, u32>.new(),
+            decls: OrderedMap<u32, u32>.new(),
+            symbols: OrderedMap<u32, u32>.new(),
+            local_base: local_base,
+            discovering: true,
+        }
+    }
+
+    fn reachable(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+        var discovered = self;
+        var roots = Vec<TermId>.with_capacity(discovered.external.len());
+        for i in 0usize..discovered.external.len() {
+            roots.push(discovered.external.key_at(i).unwrap());
+        }
+        Self.from_roots(pool, discovered.local_base, roots.as_slice())
+    }
+
+    -- Low-level pool-only image fixtures have no declaration tables.
+    -- The production writer instead discovers the active image roots.
     fn make(
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         local_base: u32,
     ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
         var roots = Vec<TermId>.new();
         pool.collect_local_terms(roots.ref);
+        Self.from_roots(pool, local_base, roots.as_slice())
+    }
+
+    fn from_roots(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        local_base: u32,
+        roots: Slice<TermId>,
+    ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
         var keyed = Vec<SortRoot>.with_capacity(roots.len());
         for i in 0usize..roots.len() {
-            let id = roots.get(i).unwrap();
-            return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.val_store_handle;
+            let id = roots[i].*;
+            return error FlimgErr.InvalidTerm while pool.row_info(id).is_none();
             keyed.push(SortRoot { hash: pool.canonical_term_digest(id), id: id });
         }
 
@@ -251,6 +290,8 @@ impl TermPlan {
         }
 
         let row? = pool.row_info(id) else { return error FlimgErr.InvalidTerm; }
+        return error FlimgErr.NonPersistentTerm while row.tag == RawTermTag.val_store_handle;
+        return error FlimgErr.ImageTooLarge while self.positions.len() >= 0x8000_0000usize - 64usize;
         if row.tag == RawTermTag.rigid_type and row.data >= 0x8000_0000u32 {
             self.index(id, EPHEMERAL_MARK);
             return;
@@ -294,6 +335,12 @@ impl TermPlan {
         outcomes modify(self) and kill(self.external_view()) and heap_effect(),
     {
         return id.raw_u32() while id.is_preinterned();
+        if self.discovering.* {
+            if not id.is_mounted() {
+                let _ = self.external.insert(id, 0u32);
+            }
+            return 0u32;
+        }
         if not id.is_mounted() {
             let pos? = self.positions.get(id) else { return error FlimgErr.InvalidHandle; }
             return error FlimgErr.InvalidHandle while pos == EPHEMERAL_MARK;

@@ -93,7 +93,7 @@ struct DeclColumns {
     base: u32,
     decl_keys: ?luna_pool.DeclKeys = null,
     symbols: ?luna_base.SymbolKeys = null,
-    module_paths: Vec<SymId> = Vec<SymId>.new(),
+    module_keys: Vec<luna_base.Digest128> = Vec<luna_base.Digest128>.new(),
     member_counts: Vec<usize> = Vec<usize>.new(),
     headers: Vec<Box<headers.Row>>,
     retired: Vec<Box<headers.Row>>,
@@ -222,8 +222,7 @@ impl DeclColumns {
         self.body_indices.try_reserve(1usize)!;
         if self.decl_keys is keys? do {
             let symbols? = self.symbols else { return error AllocErr.InvalidLayout; }
-            let path = self.module_paths.get(module.as(usize)).unwrap_or(SymId.empty);
-            let namespace = symbols.get(path).unwrap_or(luna_base.Digest128.ZERO);
+            let namespace = self.module_keys.get(module.as(usize)).unwrap_or(luna_base.Digest128.ZERO);
             let member = symbols.get(name).unwrap_or(luna_base.Digest128.ZERO);
             let ordinal = self.member_counts.get(module.as(usize));
             keys.publish(local_idx, namespace, member, .member_ordinal = ordinal)!;

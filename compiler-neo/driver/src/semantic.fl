@@ -237,7 +237,9 @@ fn publish_upstream_cache(
     var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
     var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
 
-    up_fc.ref.decls.bind_module_paths(paths.as_slice());
+    bind_module_identities<up_scope.ref>(up_fc.ref, project, paths.as_slice())! {
+        _ => return false,
+    }
     for i in 0usize..up_files.len() {
         let range = ingest_file(up_fc.ref, up_files[i]);
         let input = UnitInput.new(up_files[i], range).unwrap();
@@ -740,7 +742,7 @@ where
     var seeds = Vec<DeclId>.new();
     var ref_names = std.collections.HashMap<SymId, bool>.new();
 
-    fc.decls.bind_module_paths(paths.as_slice());
+    bind_module_identities<scope.ref>(fc, project, paths.as_slice())!;
     for i in pre_user_count..all_files.len() {
         let range = ingest_file(fc, all_files[i]);
         let input = UnitInput.new(all_files[i], range).unwrap();
@@ -1103,6 +1105,20 @@ fn mounted_structural_markers(
     out
 }
 
+fn bind_module_identities(
+    fc: *Fcu,
+    project: *Project,
+    paths: Slice<SymId>,
+) -> !DriverErr void where quote scope: *luna_resolve.ResolvedPackageSet {
+    var keys = Vec<luna_base.Digest128>.with_capacity(paths.len());
+    for i in 0usize..paths.len() {
+        let node = scope.tree.modules.get(i).ok_or(DriverErr.CompilationFailed)!;
+        let package = project.packages.get_ref(node.pkg.index()).ok_or(DriverErr.CompilationFailed)!;
+        keys.push(package.identity.*);
+    }
+    fc.decls.bind_module_paths(paths, .packages = keys.as_slice());
+}
+
 fn module_paths(fc: *Fcu) -> !DriverErr Vec<SymId> where quote scope: *luna_resolve.ResolvedPackageSet {
     var paths = Vec<SymId>.new();
     for i in 0usize..scope.tree.modules.len() {
@@ -1241,7 +1257,7 @@ fn compile_resolved(
     if revision is edit? do {
         edit.prepare(fc, files.ref);
     }
-    fc.decls.bind_module_paths(paths.as_slice());
+    bind_module_identities<scope>(fc, project, paths.as_slice())!;
 
     for i in 0usize..files.len() {
         let range = if revision is edit? do {

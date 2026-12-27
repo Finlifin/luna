@@ -79,7 +79,7 @@ const SNAP_MAGIC_0: u8 = 70u8; -- 'F'
 const SNAP_MAGIC_1: u8 = 76u8; -- 'L'
 const SNAP_MAGIC_2: u8 = 72u8; -- 'H'
 const SNAP_MAGIC_3: u8 = 80u8; -- 'P'
-const SNAP_VERSION: u32 = 6u32;
+const SNAP_VERSION: u32 = 7u32;
 
 const SNAP_OFF_FLPATCH_DIGEST: usize = 40usize;
 const SNAP_OFF_SAVED_SEC: usize = 56usize;
@@ -208,6 +208,7 @@ struct HotpatchSnapshot {
     single_no_sysroot: bool,
     primary_pkg_raw: u16,
     primary_pkg_name: String,
+    primary_identity: Digest128,
     primary_entry_path: String,
     manifest_path: String,
     manifest_hash: Digest128,
@@ -1042,6 +1043,7 @@ fn serialize_snapshot(snap: *HotpatchSnapshot, owners: Slice<SnapOwner>) -> Vec<
     buf.push(snap.single_no_sysroot.*.select(1u8, 0u8));
     push_u32_le(buf.ref, snap.primary_pkg_raw.*.as(u32));
     push_str_le(buf.ref, snap.primary_pkg_name.as_str());
+    push_d128(buf.ref, snap.primary_identity.*);
     push_str_le(buf.ref, snap.primary_entry_path.as_str());
     push_str_le(buf.ref, snap.manifest_path.as_str());
     push_d128(buf.ref, snap.manifest_hash.*);
@@ -1112,6 +1114,7 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
     let primary_pkg_raw_u32 = read_u32_cur(cur.ref)?;
     return null while primary_pkg_raw_u32 >= 0xFFFFu32;
     let primary_pkg_name = read_str_cur(cur.ref)?;
+    let primary_identity = read_d128_cur(cur.ref)?;
     let primary_entry_path = read_str_cur(cur.ref)?;
     let manifest_path = read_str_cur(cur.ref)?;
     let manifest_hash = read_d128_cur(cur.ref)?;
@@ -1192,6 +1195,7 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
         single_no_sysroot: single_no_sysroot,
         primary_pkg_raw: primary_pkg_raw_u32.as(u16),
         primary_pkg_name: primary_pkg_name,
+        primary_identity: primary_identity,
         primary_entry_path: primary_entry_path,
         manifest_path: manifest_path,
         manifest_hash: manifest_hash,
@@ -1932,6 +1936,7 @@ fn persist_hotpatch_snapshot(
         single_no_sysroot: isolated,
         primary_pkg_raw: primary_pkg.raw_u16(),
         primary_pkg_name: String.from_str(primary_pkg_name),
+        primary_identity: primary_src.identity.*,
         primary_entry_path: String.from_str(primary_entry_path),
         manifest_path: manifest_path,
         manifest_hash: manifest_hash,
@@ -2005,6 +2010,7 @@ fn dirty_files_are_patchable_modules(snap: *HotpatchSnapshot, dirty_files: Slice
 fn build_dirty_module_project(
     entry_path: str,
     pkg_name: str,
+    identity: Digest128,
     pkg_id: PackageId,
     file_path: str,
     file_text: str,
@@ -2050,6 +2056,7 @@ fn build_dirty_module_project(
     let root_fid = mini_sources.add(entry_path, root_text.as_str());
     var pkg_src =
         PackageSources.new(pkg_id, pkg_name_sym, root_fid, .is_sysroot = false, .auto_prelude = false);
+    pkg_src.identity = identity;
 
     if part_spans.len() > 1usize {
         var dir_rel = String.new();
@@ -2128,6 +2135,9 @@ fn surgical_elaborate_leaf_subset(
         names.push(proj.packages[i].name.*);
     }
     let paths = semantic.module_paths<scope>(fc)! {
+        _ => return null,
+    }
+    semantic.bind_module_identities<scope>(fc, proj, paths.as_slice())! {
         _ => return null,
     }
 
@@ -2219,6 +2229,12 @@ fn surgical_elaborate_leaf_subset(
         if ok {
             for ci in 0usize..changed_decls.len() {
                 let mdecl = changed_decls.get(ci).unwrap();
+                pt.finalize_declaration(mdecl)! {
+                    _ => {
+                        ok = false;
+                        break;
+                    },
+                }
                 let _ = providers.ensure_fn_body(pt.ref, target_input, mdecl)! {
                     _ => {
                         ok = false;
@@ -2322,6 +2338,7 @@ fn compile_dirty_file_patches(
     let built? = build_dirty_module_project(
         snap.primary_entry_path.as_str(),
         snap.primary_pkg_name.as_str(),
+        snap.primary_identity.*,
         pkg_id,
         file_path,
         file_text,

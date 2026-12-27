@@ -678,6 +678,19 @@ fn analyze_inputs(
     run_units(fc, inputs, pool, contracts.as_slice(), .contracts, invalid_contract.share())!;
     return error DriverErr.CompilationFailed while invalid_contract.any();
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
+
+    -- The complete, checked contract can differ from the provisional header
+    -- even when its syntax did not change (for example, an applied bound).
+    for i in 0usize..specs.len() {
+        pt.finalize_declaration(specs[i].decl.*)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+    for i in 0usize..contracts.len() {
+        pt.finalize_declaration(contracts[i].decl.*)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
     verify_synthesized(fc, inputs)!;
 
     if not skipped_decls.is_empty() {

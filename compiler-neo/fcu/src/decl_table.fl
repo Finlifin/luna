@@ -191,17 +191,30 @@ impl DenseDeclTable {
 
     -- Resolve the full package-qualified path before the first local
     -- declaration is exposed. A reused table keeps its old namespace.
-    pub fn bind_module_paths(*self, paths: Slice<SymId>)
+    pub fn bind_module_paths(
+        *self,
+        paths: Slice<SymId>,
+        .packages: Slice<luna_base.Digest128> = Slice<luna_base.Digest128>.empty(),
+    )
     where
-        outcomes self.mutate_outcomes() and read(paths),
+        outcomes self.mutate_outcomes() and read(paths, packages),
     {
         let guard = self.storage.write();
         let columns = guard.as_ptr();
         return while columns.len() != 0usize;
-        columns.module_paths.clear();
-        columns.module_paths.extend_from_slice(paths);
+        let symbols? = columns.symbols else { return; }
+        std.panic.assert(packages.is_empty() or packages.len() == paths.len());
+        columns.module_keys.clear();
         columns.member_counts.clear();
-        for _ in 0usize..paths.len() {
+        for i in 0usize..paths.len() {
+            var text = symbols.get(paths[i].*).unwrap().bytes;
+            let pkg = if packages.is_empty() { luna_base.Digest128.ZERO } else { packages[i].* }
+            var coords = pkg.bytes;
+            var hash = luna_base.Blake3Hasher.new();
+            hash.write_str("luna.module.v7");
+            hash.write_bytes(coords.as_slice());
+            hash.write_bytes(text.as_slice());
+            columns.module_keys.push(hash.finish_128());
             columns.member_counts.push(0usize);
         }
     }

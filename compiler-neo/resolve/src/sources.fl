@@ -18,6 +18,7 @@ struct SourcePath {
 
 pub struct PackageSources {
     pub pkg: PackageId,
+    pub identity: luna_base.Digest128 = luna_base.Digest128.ZERO,
     pub name: SymId,
     pub is_sysroot: bool,
     pub auto_prelude: bool,
@@ -93,6 +94,7 @@ impl PackageSources {
                     .is_sysroot = package.is_sysroot.*,
                     .auto_prelude = package.auto_prelude.*,
                 )!;
+        result.identity = package.identity.*;
         for i in 0usize..package.dep_ids.len() {
             let key = strings.intern(package.dep_aliases[i].as_str())! {
                 _ => return error ResolveErr.TooManyDeclarations,

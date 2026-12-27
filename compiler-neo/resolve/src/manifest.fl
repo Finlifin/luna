@@ -112,6 +112,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub id: PackageId,
+    pub identity: luna_base.Digest128,
     pub name: String<.A = A, .allocator = allocator>,
     pub root_dir: String<.A = A, .allocator = allocator>,
     pub entry_file: String<.A = A, .allocator = allocator>,

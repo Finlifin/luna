@@ -520,3 +520,46 @@ test mounting_over_200_independent_flimg_images_with_o1_lookup_and_dedup {
         std.fs.remove_file(paths[i].as_str()).unwrap();
     }
 }
+
+test only_published_term_closures_affect_the_image {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-fcu-roots-{}.flimg", std.process.id());
+    var producer = fcu.Fcu.new(target);
+    let id = producer.ref.decls.add(.exported = true);
+    let leaf = producer.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let top = producer.ref.pool.alloc_term(RawTermTag.optional, leaf.raw_u32());
+    std
+        .panic
+        .assert(
+            producer
+                .ref
+                .decls
+                .set_signature(id, luna_pool.TypeId.from_term(producer.ref.pool, top).unwrap()),
+        );
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let reference = producer.export_flimg(pkg, path.as_str()).unwrap();
+    let _ = producer.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_i64.raw_u32());
+    let data = [1u32, 0u32, 2u32, 0u32];
+    let transient = producer.ref.pool.intern(RawTermTag.val_store_handle, 2u32, data.as_slice());
+    let linked = producer.ref.pool.alloc_term(RawTermTag.optional, transient.raw_u32());
+    std.panic.assert_eq(reference, producer.export_flimg(pkg, path.as_str()).unwrap());
+    var consumer = fcu.Fcu.new(target);
+    consumer.mount_upstream_flimg(path.as_str(), reference).unwrap();
+    let imported = consumer.signature(id).unwrap().unwrap().term();
+    std
+        .panic
+        .assert_eq(
+            producer.ref.pool.canonical_term_digest(top),
+            consumer.ref.pool.canonical_term_digest(imported),
+        );
+    std
+        .panic
+        .assert(
+            producer
+                .ref
+                .decls
+                .set_signature(id, luna_pool.TypeId.from_term(producer.ref.pool, linked).unwrap()),
+        );
+    std.panic.assert(producer.export_flimg(pkg, path.as_str()) matches error FlimgErr.NonPersistentTerm);
+    std.fs.remove_file(path.as_str()).unwrap();
+}

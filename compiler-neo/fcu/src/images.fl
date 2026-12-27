@@ -187,6 +187,16 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         out.finish()
     }
 
+    fn reachable_terms(*self, table: *DeclColumns, pkg: PackageId, all_bodies: bool) -> !FlimgErr TermPlan {
+        let start = TermPlan.discovery(table.first_local());
+        let (p1, _) = declarations(table, start, pkg)!;
+        let (p2, _) = encode_impls(self.impl_index, p1)!;
+        let (p3, _) = self.summaries(table, p2)!;
+        let (p4, _) = self.bodies(table, p3, .include_all_bodies = all_bodies)!;
+        let (plan, _) = cold_meta(table, p4)!;
+        plan.reachable(self.pool)
+    }
+
     pub fn export_flimg(
         *self,
         pkg: PackageId,
@@ -199,7 +209,11 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     {
         let snapshot = self.decls.storage.read();
         let table = unsafe { snapshot.as_ptr() }
-        let start = TermPlan.make(self.pool, table.first_local())!;
+
+        -- Run the section codecs once to discover the exact published
+        -- operands. A scratch term becomes persistent only if an emitted
+        -- declaration, contract, implementation or body references it.
+        let start = self.reachable_terms(table, pkg, include_all_bodies)!;
         let (p1, terms) = start.encode(table.len(), self.pool)!;
         let (p2, decls) = declarations(table, p1, pkg)!;
         let (p3, impls) = encode_impls(self.impl_index, p2)!;
