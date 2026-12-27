@@ -485,6 +485,39 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn explicit_empty_result_discharges_only_carried_separation() {
+    let dir = fresh_temp_dir("empty-carried-call");
+    let source = r#"use std.prelude.*;
+fn deliver(rows: Slice<Slice<u8>>, out: *Vec<u8>)
+where requires separated(rows'reach, out.buffer())
+{}
+fn absent() -> &empty_view() Slice<Slice<u8>> {
+    Slice<Slice<u8>>.empty()
+}
+fn caller(out: *Vec<u8>) {
+    deliver(absent(), out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "empty", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let direct = source.replace("rows'reach", "rows");
+    let (errors, diagnostics) = check_case(&dir, "descriptor", &direct);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+
+    let opaque = source.replace("&empty_view() ", "");
+    let (errors, diagnostics) = check_case(&dir, "unspecified", &opaque);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+
+    let invalid = r#"use std.prelude.*;
+fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
+    rows
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "invalid_bound", invalid);
+    assert!(errors > 0 && diagnostics.contains("E7304"), "{diagnostics}");
+}
+
+#[test]
 fn nested_owned_batches_require_every_connected_origin() {
     let dir = fresh_temp_dir("nested-owned-batches");
     let source = r#"use std.prelude.*;

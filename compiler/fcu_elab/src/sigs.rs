@@ -1491,7 +1491,8 @@ fn elaborate_fn_sig_data(
                     | SignatureGuarantee::CallViewParam(..)
             )
         };
-        let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
+        let has_own_reach = SignatureGuarantee::decode(&guarantee_words)
+            .any(|g| is_reach(g) || g == SignatureGuarantee::ReachEmpty);
         let has_own_trait_effect = SignatureGuarantee::decode(&guarantee_words)
             .any(|g| matches!(g, SignatureGuarantee::TraitEffect(_)));
         if let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
@@ -14576,6 +14577,20 @@ fn collect_sig_return_reachability(
             | OwnedExprKind::EffectQualifiedType(_, res) => expr = *res,
             _ => break,
         }
+    }
+
+    // No recorded origin is also possible for an opaque result. Preserve
+    // a positive proof only for the protocol declaration and the whole union.
+    if let [target] = targets.as_slice()
+        && !target.is_none()
+        && let OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args) = &file.expr(*target).kind
+        && args.is_empty()
+        && let Some(decl) = resolve_expr_to_decl(pt, file, *head)
+        && Some(decl) == pt.fcu.protocols.empty_view
+    {
+        SignatureGuarantee::ReachEmpty.encode(out);
+        return;
     }
 
     if targets.len() > 1

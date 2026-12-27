@@ -626,6 +626,8 @@ pub enum SignatureGuarantee<'a> {
     Kill(u32),
     Reach(u32, &'a [u32]),
     Empty,
+    /// The entire result has an explicitly empty reachability bound.
+    ReachEmpty,
     KillInterior(u32),
     KillAllocation(u32),
     KillInteriorPath(u32, &'a [u32]),
@@ -713,6 +715,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
             Self::Empty => out.push(5),
+            Self::ReachEmpty => out.push(45),
             Self::KillAllocation(slot) => out.extend([23, slot]),
             Self::ReachNested(slot) => out.extend([24, slot]),
             Self::KillInterior(slot) => out.extend([6, slot]),
@@ -767,6 +770,7 @@ impl<'a> SignatureGuarantee<'a> {
             Some(match tag {
                 2 => Self::System,
                 5 => Self::Empty,
+                45 => Self::ReachEmpty,
                 _ => {
                     let (&slot, rest) = words.split_first()?;
                     words = rest;
@@ -1334,6 +1338,7 @@ fn allocation_paths_preserve_independent_depths() {
         ReachAllocation(0, &[3, 4]),
         ReachNestedPath(0, &[3, 44]),
         ReachNested(1),
+        ReachEmpty,
         System,
     ];
     let mut words = Vec::new();

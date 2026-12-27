@@ -391,7 +391,7 @@ impl Slice<T> where T {
         modify(self) and kill(self.*) and io_effect()
     }
 
-    pub pure fn empty() -> Self {
+    pub pure fn empty() -> &empty_view() Self {
         Slice<T> { raw_addr: 0, raw_len: 0 }
     }
 

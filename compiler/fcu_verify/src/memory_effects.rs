@@ -16238,6 +16238,36 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
     }
 
+    // Absence of recorded origins alone is not evidence of an empty
+    // view. A direct call with an explicit, exclusively empty result
+    // contract can supply that evidence for its carried dependencies.
+    fn declares_empty_result_view(&mut self, mut value: ExprId) -> bool {
+        for _ in 0..16 {
+            if value.is_none() || value.index() >= self.body.node_count() {
+                return false;
+            }
+            match self.body.expr_view(value) {
+                ExprView::CallPrep { result, .. } | ExprView::UnsafeScope(result) => value = result,
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let Some(decl) = extract_direct_callee_decl(self.body, callee) else {
+                        return false;
+                    };
+                    return self
+                        .provider
+                        .resolve_decl_sig(self.pt, decl)
+                        .is_some_and(|sig| {
+                            SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                            )
+                            .any(|g| g == SignatureGuarantee::ReachEmpty)
+                        });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -16270,6 +16300,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let right_empty_carried = arg_pair.is_some_and(|(_, be)| {
             self.is_proven_empty_carried_operand(be, call_ctx.is_some_and(|c| c.carried_b))
         });
+        if let Some(c) = call_ctx
+            && ((c.carried_a && left.is_empty() && self.declares_empty_result_view(c.arg_a_expr))
+                || (c.carried_b
+                    && right.is_empty()
+                    && self.declares_empty_result_view(c.arg_b_expr)))
+        {
+            return;
+        }
         if left_empty_carried || right_empty_carried {
             return;
         }

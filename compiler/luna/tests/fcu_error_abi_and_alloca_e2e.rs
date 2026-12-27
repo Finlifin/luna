@@ -615,12 +615,13 @@ pub fn main() -> i32 {
 
     // FCU_FLJ8 predates elaboration of erased preconditions. FCU_FLK3
     // lacks typed requirement nodes. FCU_FLK4 predates path-specific
-    // allocation depth. Replace only the lookup path, preserving the
-    // original content-addressed hard link.
+    // allocation depth. FCU_FLK5 lacks explicit empty reachability. Replace
+    // only the lookup path, preserving the original content-addressed hard link.
     for (label, legacy_abi) in [
         ("recovered_flj8", 0x4643_555F_464C_4A38),
         ("recovered_flk3", 0x4643_555F_464C_4B33),
         ("recovered_flk4", 0x4643_555F_464C_4B34),
+        ("recovered_flk5", 0x4643_555F_464C_4B35),
     ] {
         let mut header = *MappedFlimg::open_standalone(path).unwrap().header();
         header.compiler_abi_hash = legacy_abi;
