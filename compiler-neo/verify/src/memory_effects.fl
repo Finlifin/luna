@@ -3324,7 +3324,7 @@ fn run_region(
             return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
 
             if has_bounds {
-                ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
+                ctx.bounds.install(ctx.body.*, cfg, id, ctx.output.resources, ctx.guard_facts)!;
                 ctx.instance.append(ctx.fc.*.pool, ctx.body.*, ctx.output.resources.obligations, id, 0usize)!;
                 state.entry_preserved = state.entry_preserved and preserves_entry(ctx.body.*, id);
             }

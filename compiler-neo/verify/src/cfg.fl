@@ -341,6 +341,11 @@ enum PatternMiss {
 derive Clone, Copy for PatternMiss;
 
 impl PatternMiss {
+    fn guards(self) -> !VerifyErr *Vec<ExprId> {
+        let .next_arms(items) = self else { return error VerifyErr.CfgMalformed; }
+        items
+    }
+
     fn edge(self, target: ExprId, .success: EdgeKind = .normal) -> EdgeKind {
         if self is .retry(paths, attempt) do {
             if attempt is arm? do {
@@ -484,7 +489,6 @@ impl Builder {
                 starts.extend_from_slice(later.as_slice());
                 return;
             }
-            let .next_arms(misses) = miss else { return error VerifyErr.CfgMalformed; }
             var choices = Vec<ExprId>.new();
             var later = Vec<ExprId>.new();
 
@@ -494,7 +498,7 @@ impl Builder {
                     entries.push(starts[j].*);
                 }
 
-                let begin = misses.len();
+                let begin = (miss.guards()!).len();
                 self
                     .pattern_entries(
                         body,
@@ -503,9 +507,13 @@ impl Builder {
                         miss,
                         depth + 1usize,
                     )!;
-                for j in begin..misses.len() {
+                -- Nested alternatives can grow the guard list. Read one
+                -- source by value before adding edges to all later entries.
+                let end = (miss.guards()!).len();
+                for j in begin..end {
+                    let source = (miss.guards()!).get(j).unwrap();
                     for k in 0usize..later.len() {
-                        self.link(misses[j].*, later[k].*, .normal);
+                        self.link(source, later[k].*, .normal);
                     }
                 }
 

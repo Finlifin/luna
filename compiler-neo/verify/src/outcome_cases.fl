@@ -801,6 +801,21 @@ struct Encoding {
 }
 
 impl Encoding {
+    -- A limit cannot recursively introduce choices or rely on the
+    -- predicate it is encoding. Borrow the current comparison inputs
+    -- separately at each step, preserving absolute recipe positions.
+    fn limit_context(*self) -> Encoding {
+        Encoding {
+            choices: false,
+            expected: self.expected.*,
+            methods: self.methods.*,
+            pool: self.pool.*,
+            inputs: self.inputs.*,
+            call: self.call.*,
+            actuals: self.actuals.*,
+        }
+    }
+
     fn comparing(*self, expected: Slice<u32>) -> Encoding {
         Encoding {
             expected: expected,
@@ -990,20 +1005,12 @@ fn lower_limit(body: *BodyIr, id: ExprId, encoding: *Encoding) -> ?Limit {
 
 fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> bool {
     return false while not outer.choices.* or outer.external.*;
-    -- Keep the actual type substitution stable across recipe writes.
-    var actuals = Vec<TypeRef>.new();
-    actuals.extend_from_slice(outer.actuals.*);
-    let context = Encoding {
-        choices: false,
-        expected: outer.expected.*,
-        methods: outer.methods.*,
-        pool: outer.pool.*,
-        inputs: outer.inputs.*,
-        call: outer.call.*,
-        actuals: actuals.as_slice(),
+    let lowered = do {
+        let context = outer.limit_context();
+        lower_limit(body, id, context.ref)
     }
-    let bound? = lower_limit(body, id, context.ref) else { return false; }
-    return false while not encode_projection(bound.source, context.ref, out);
+    let bound? = lowered else { return false; }
+    return false while not encode_projection(bound.source, outer, out);
     var limit = bound.ceiling;
     let node = BodyExprView<.body = body> { id: limit }
     if node is .arithmetic(.convert { conversion, value }) do {
@@ -1015,10 +1022,14 @@ fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> 
     } else {
         out.push(0u32);
     }
-    let value? = operand(body, limit, null, 0u32, context.ref) else { return false; }
-    return false while not encode_operand(body, value, context.ref, out);
+    do {
+        let context = outer.limit_context();
+        let value? = operand(body, limit, null, 0u32, context.ref) else { return false; }
+        return false while not encode_operand(body, value, context.ref, out);
+    }
     out.push(bound.exception.is_some().select(1u32, 0u32));
     if bound.exception is condition? do {
+        let context = outer.limit_context();
         return encode_condition(body, condition, out, 0u32, context.ref);
     }
     true
@@ -1478,7 +1489,7 @@ impl Bounds {
         body: *BodyIr,
         graph: *Cfg,
         site: ExprId,
-        out: *Vec<Fact>,
+        resources: *graphs.ResourceGraph,
         facts: *Vec<Predicate>,
     ) -> !VerifyErr void {
         facts.clear();
@@ -1486,17 +1497,17 @@ impl Bounds {
         let mark = self.entry.facts.len();
         self.entry.at_site(body, graph, site)!;
         facts.extend_from_slice(self.entry.facts.as_slice());
-        out.clear();
+        resources.obligations.clear();
         for i in 0usize..self.original.len() {
             let fact = self.original.get(i).unwrap();
             if fact.action matches .sub_view or .separated or .capability or .returned {
-                out.push(fact);
+                resources.obligations.push(fact);
             }
         }
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            self.entry.append(body, id, out)!;
+            self.entry.append(body, id, resources.obligations)!;
         }
         self.entry.facts.truncate(mark);
     }
