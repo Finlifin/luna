@@ -901,6 +901,34 @@ impl Analysis {
         LocalIdx.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)
     }
 
+    -- A closure's reach includes the addresses of its pointer captures.
+    -- Forward the descriptor proof only for a literal closure which
+    -- directly retains this same immutable pointer, with no synthesized
+    -- initializer, field projection, or indirect origin.
+    fn forwards_capture(*self, actual: ExprId, direct: Place) -> bool {
+        return false while direct.root != .env_param or direct.indirect != 0u32
+            or direct.depth != 0u32 or direct.projection.is_some() or direct.carried;
+        let body = self.body.*;
+        let view = BodyExprView<.body = body> { id: actual }
+        let .closure(c) = view else { return false; }
+        let outer = self.capture(direct.ordinal)! {
+            _ => return false,
+        }
+        let words = body.extra_slice();
+        let packet = c.captures;
+        return false while packet.len_usize() % 4usize != 0usize or packet.end_usize() > words.len();
+        var found = false;
+        for i in 0usize..packet.len_usize() / 4usize {
+            let pos = packet.start_usize() + 4usize * i;
+            return false while ExprId.new(words[pos + 3usize].*).is_some();
+            let slot? = LocalIdx.new(words[pos].*) else { return false; }
+            let local? = body.locals_slice().get(slot.index()) else { return false; }
+            return false while local.is_mutable or self.fc.*.pool.tag_of(local.ty.core) != .pointer;
+            found = found or outer == slot;
+        }
+        found
+    }
+
     fn closure(*self, graph: *DependencyGraph, id: ExprId, packet: ExtraSlice) -> !VerifyErr void {
         let words = self.body.*.extra_slice();
         var pos = packet.start_usize();
@@ -2263,7 +2291,11 @@ impl Analysis {
                         formal.root == .param
                             and formal.depth == 0u32
                             and formal.projection.is_none()
-                            and not formal.carried;
+                            and (not formal.carried
+                                or self.forwards_capture(
+                                    site.argument(self.body.*, formal.ordinal.as(usize))!,
+                                    if p.indirect == 0u32 { p } else { t },
+                                ));
                     let isolated_sep =
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))

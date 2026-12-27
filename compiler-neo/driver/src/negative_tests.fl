@@ -148,6 +148,24 @@ test a_captured_descriptor_distinguishes_storage_from_its_generic_argument {
     repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
 }
 
+test a_nested_closure_forwards_only_a_direct_captured_pointer {
+    let head = "use std.prelude.*; struct Counter where T { address: usize, len: usize } ";
+    let body =
+        "struct Log { entries: Vec<Entry> } "
+        "fn apply(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f) { f(log); } "
+        "fn inner(log: *Log, f: %c fn(*Log)) "
+        "where c: Type.vars.Closure, requires nonescaping_args(f), "
+        "requires separated(f'reach, log.entries.buffer()) { f(log); } "
+        "fn run(log: *Log, counter: *Counter<u64>) { apply(log, |outer: *Log| { "
+        "inner(outer, |nested: *Log| { let _ = counter.len.*; }); }); }";
+    let independent = "struct Entry { address: usize, version: u64 } ";
+    let embedded = "struct Entry { counter: Counter<u64>, version: u64 } ";
+    let invalid = std.fmt.format("{}{}{}", head, embedded, body);
+    let valid = std.fmt.format("{}{}{}", head, independent, body);
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test a_closure_capture_cannot_overlap_an_element_or_its_field {
     let valid =
         "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
