@@ -143,6 +143,34 @@ where
         deliver_alloc<alloc>(Self.try_new(code, severity, primary, message))
     }
 
+    -- Diagnostics reported by effects live in the handler arm. A queue
+    -- or resident cache must own every string it retains after the arm.
+    pub fn try_clone(*self) -> !AllocErr Self {
+        var item = Self.try_new(self.code.*, self.severity.*, self.primary.*, self.message.as_str())!;
+        item.pending_decl = self.pending_decl.*;
+        item.pending_at = self.pending_at.*;
+        for i in 0usize..self.labels.len() {
+            let label = self.labels[i];
+            item.try_add_label(label.span.*, label.message.as_str(), .is_primary = label.is_primary.*)!;
+        }
+        for i in 0usize..self.notes.len() {
+            item.try_add_note(self.notes[i].as_str())!;
+        }
+        for i in 0usize..self.helps.len() {
+            item.try_add_help(self.helps[i].as_str())!;
+        }
+        for i in 0usize..self.suggestions.len() {
+            let fix = self.suggestions[i];
+            item.try_add_suggestion(
+                fix.span.*,
+                fix.replacement.as_str(),
+                fix.message.as_str(),
+                .applicability = fix.applicability.as_str(),
+            )!;
+        }
+        item
+    }
+
     pub fn try_add_label(*self, span: DiagSpan, message: str, .is_primary: bool = false) -> !AllocErr void
     where
         outcomes realloc_effect(self, self.labels.buffer(), alloc),
@@ -560,4 +588,33 @@ test unavailable_codegen_location_does_not_label_the_first_source {
     std.panic.assert_eq(owner.resolve_item(4u32, span.ItemRelSpan.SYNTHETIC), owner);
     let point = span.ItemRelSpan.direct(3u32, 0u32).unwrap();
     std.panic.assert_eq(owner.resolve_item(4u32, point), DiagSpan.new(first, 7u32, 0u32));
+}
+
+test retained_diagnostics_own_all_text_and_pending_source_information {
+    use diag_codes;
+    var sources = SourceMap.new();
+    let site = DiagSpan.new(sources.add("site.fl", "old"), 0u32, 3u32);
+    let decl = ids.DeclId.from_index(1usize).unwrap();
+    let at = span.ItemRelSpan.direct(1u32, 2u32).unwrap();
+    var original = CompilerDiag.new(diag_codes.E2202, .error_sev, site, "mismatch");
+    original.pending_decl = decl;
+    original.pending_at = at;
+    original.try_add_label(site, "parameter", .is_primary = true).unwrap();
+    original.try_add_note("required").unwrap();
+    original.try_add_help("try this").unwrap();
+    original.try_add_suggestion(site, "new", "change", .applicability = "maybe").unwrap();
+    let kept = original.try_clone().unwrap();
+    std.mem.drop(original);
+    std.panic.assert_eq(kept.code, diag_codes.E2202);
+    std.panic.assert_eq(kept.primary, site);
+    std.panic.assert_eq(kept.pending_decl.unwrap(), decl);
+    std.panic.assert_eq(kept.pending_at, at);
+    std.panic.assert_eq(kept.message.as_str(), "mismatch");
+    std.panic.assert_eq(kept.labels[0usize].message.as_str(), "parameter");
+    std.panic.assert(kept.labels[0usize].is_primary.*);
+    std.panic.assert_eq(kept.notes[0usize].as_str(), "required");
+    std.panic.assert_eq(kept.helps[0usize].as_str(), "try this");
+    std.panic.assert_eq(kept.suggestions[0usize].replacement.as_str(), "new");
+    std.panic.assert_eq(kept.suggestions[0usize].message.as_str(), "change");
+    std.panic.assert_eq(kept.suggestions[0usize].applicability.as_str(), "maybe");
 }

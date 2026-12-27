@@ -444,43 +444,7 @@ struct Session {
 }
 
 fn copy_diagnostic(d: *CompilerDiag) -> CompilerDiag {
-    var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
-    item.pending_decl = d.pending_decl.*;
-    item.pending_at = d.pending_at.*;
-
-    for j in 0usize..d.labels.len() {
-        let l = d.labels[j];
-        std
-            .mem
-            .deliver_alloc<std.mem.DefaultAllocator.default>(
-                item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
-            );
-    }
-
-    for j in 0usize..d.notes.len() {
-        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
-    }
-
-    for j in 0usize..d.helps.len() {
-        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
-    }
-
-    for j in 0usize..d.suggestions.len() {
-        let fix = d.suggestions[j];
-        std
-            .mem
-            .deliver_alloc<std.mem.DefaultAllocator.default>(
-                item
-                    .try_add_suggestion(
-                        fix.span.*,
-                        fix.replacement.as_str(),
-                        fix.message.as_str(),
-                        .applicability = fix.applicability.as_str(),
-                    ),
-            );
-    }
-
-    item
+    std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(d.try_clone())
 }
 
 fn copy_diagnostics(from: *Vec<CompilerDiag>, to: *Vec<CompilerDiag>) {
