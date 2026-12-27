@@ -1,0 +1,22 @@
+-- Set FLURRY_ENV_FIXTURE to "水 file" and leave FLURRY_ENV_ABSENT unset.
+use std.env.EnvErr;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let text = std.env.env_var("FLURRY_ENV_FIXTURE")! {
+        _ => return 1i32,
+    }
+    return 2i32 while not text.equals_str("水 file");
+    let raw = std.env.env_var_bytes("FLURRY_ENV_FIXTURE")! {
+        _ => return 3i32,
+    }
+    return 4i32 while raw.len() != text.len();
+    for i in 0usize..raw.len() {
+        return 5i32 while raw.get(i).unwrap() != text.as_bytes().get(i).unwrap();
+    }
+    std.env.env_var("FLURRY_ENV_ABSENT") match {
+        error EnvErr.NotPresent => 0i32,
+        error _ => 6i32,
+        _ => 7i32,
+    }
+}
