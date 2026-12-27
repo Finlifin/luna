@@ -627,6 +627,16 @@ impl Builder {
         }
     }
 
+    -- These operands are mandatory and have no alternate completion path.
+    -- In particular, discarding a never value cannot produce a void result.
+    ^attrs.compilation.inline_always
+    fn eager_operand(*self, value: ExprId) -> !VerifyErr void {
+        self.append(value)!;
+        if self.terminal[value.index()].* {
+            self.terminal[self.current.*.index()].* = true;
+        }
+    }
+
     fn instruction(
         *self,
         body: *BodyIr,
@@ -637,10 +647,26 @@ impl Builder {
         self.current.* = id;
         self.first.push(id);
         self.parent.push(null);
-        self.terminal.push(false);
+
+        -- A never result has no normal continuation, irrespective of
+        -- whether the opcode uses an inline payload or a decoded view.
+        self.terminal.push(body.cores_slice()[id.index()].* == TermId.ty_noreturn);
         self.loops.push(null);
         self.tail.* = null;
 
+        self.operands(body, id, comptime_bools, pool)!;
+        if self.tail.* is last? do {
+            self.link(last, id, .normal);
+        }
+    }
+
+    fn operands(
+        *self,
+        body: *BodyIr,
+        id: ExprId,
+        comptime_bools: Slice<ComptimeBoolBinding>,
+        pool: ?*SemanticPool,
+    ) -> !VerifyErr void {
         -- Fast-path common inline-encoded ops directly from `ops_slice`/`data_slice` while
         -- preserving every `BodyExprView` malformed-payload validation verbatim.
         let idx = id.index();
@@ -677,10 +703,7 @@ impl Builder {
                     or x.as(usize) >= body.locals_slice().len()
                     or y == u32.MAX
                     or y.as(usize) >= exprs;
-                self.append(ExprId.new(y).unwrap())!;
-                if self.tail.* is last? do {
-                    self.link(last, id, .normal);
-                }
+                self.eager_operand(ExprId.new(y).unwrap())!;
                 return;
             },
             .int_add
@@ -714,11 +737,8 @@ impl Builder {
                     or x.as(usize) >= exprs
                     or y == u32.MAX
                     or y.as(usize) >= exprs;
-                self.append(ExprId.new(x).unwrap())!;
-                self.append(ExprId.new(y).unwrap())!;
-                if self.tail.* is last? do {
-                    self.link(last, id, .normal);
-                }
+                self.eager_operand(ExprId.new(x).unwrap())!;
+                self.eager_operand(ExprId.new(y).unwrap())!;
                 return;
             },
             .int_neg
@@ -739,31 +759,22 @@ impl Builder {
             or .unsafe_scope
             or .inline_control => {
                 return error VerifyErr.CfgMalformed while x == u32.MAX or x.as(usize) >= exprs;
-                self.append(ExprId.new(x).unwrap())!;
-                if self.tail.* is last? do {
-                    self.link(last, id, .normal);
-                }
+                self.eager_operand(ExprId.new(x).unwrap())!;
                 return;
             },
             .unary_conv or .error_convert => {
                 return error VerifyErr.CfgMalformed while x > 255u32
                     or y == u32.MAX
                     or y.as(usize) >= exprs;
-                self.append(ExprId.new(y).unwrap())!;
-                if self.tail.* is last? do {
-                    self.link(last, id, .normal);
-                }
+                self.eager_operand(ExprId.new(y).unwrap())!;
                 return;
             },
             .return_op => {
                 if x != u32.MAX {
                     return error VerifyErr.CfgMalformed while x.as(usize) >= exprs;
-                    self.append(ExprId.new(x).unwrap())!;
+                    self.eager_operand(ExprId.new(x).unwrap())!;
                 }
                 self.terminal[idx].* = true;
-                if self.tail.* is last? do {
-                    self.link(last, id, .normal);
-                }
                 return;
             },
             _ => {},
@@ -861,15 +872,6 @@ impl Builder {
             },
             .spec_op(.union_views(items)) => self.series(body, items, 1usize)!,
             _ => {},
-        }
-
-        if self.tail.* is last? do {
-            self.link(last, id, .normal);
-        }
-        if body.ty_of(id) is t? do {
-            if t.core == luna_pool.TermId.ty_noreturn {
-                self.terminal[idx].* = true;
-            }
         }
     }
 
@@ -1173,6 +1175,119 @@ test cfg_if_return_and_unreachable_suffix {
     std.panic.assert_eq(graph.outgoing(otherwise)[0usize].to.*, branch);
     std.panic.assert(graph.reachable(n));
     std.panic.assert(graph.reachable(branch));
+}
+
+fn parameter(ty: TypeRef) -> luna_body_ir.LocalMeta =
+    luna_body_ir.LocalMeta {
+        name: luna_base.SymId.empty,
+        ty: ty,
+        is_param: true,
+        is_mutable: false,
+        is_env_param: false,
+        is_comptime: false,
+    }
+
+test cfg_never_propagation_keeps_the_operand_but_stops_normal_completion {
+    var pool = SemanticPool.new();
+    let err = pool.alloc_term(.nominal_nullary, 1u32);
+    for success in [TermId.ty_noreturn, TermId.ty_u32] {
+        var b = BodyIrBuilder.new(DeclId.new(2u32).unwrap());
+        let result = pool.error_result(success, [err].as_slice());
+        let input = b.push_local(parameter(TypeRef.pure_core(result))).unwrap();
+        let read = b.local_read(input).unwrap();
+        let value = b.push_expr(.error_propagate, read.raw_u32().as(u64), TypeRef.pure_core(success));
+        let unit = TypeRef.pure_core(TermId.ty_void);
+        let discard = b.push_expr(.discard_op, value.raw_u32().as(u64), unit);
+        let suffix = b.push_expr(.unit, 0u64, unit);
+        let root = b.block([discard].as_slice(), suffix, unit).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        std.panic.assert_eq(graph.entry, read);
+        std.panic.assert_eq(graph.outgoing(read)[0usize].to.*, value);
+        std.panic.assert(graph.reachable(value));
+        let completes = success != TermId.ty_noreturn;
+        std.panic.assert_eq(graph.outgoing(value).is_empty(), not completes);
+        std.panic.assert_eq(graph.outgoing(discard).is_empty(), not completes);
+        std.panic.assert_eq(graph.reachable(suffix), completes);
+        std.panic.assert_eq(graph.reachable(root), completes);
+    }
+}
+
+test cfg_never_load_does_not_cut_off_a_sibling_branch {
+    var pool = SemanticPool.new();
+    let never_ty = TypeRef.pure_core(TermId.ty_noreturn);
+    let pointer_ty = TypeRef.pure_core(pool.alloc_term(.pointer, never_ty.core.raw_u32()));
+    let result = TypeRef.pure_core(TermId.ty_u32);
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    let p = b.push_local(parameter(pointer_ty)).unwrap();
+    let flag = b.push_local(parameter(TypeRef.pure_core(TermId.ty_bool))).unwrap();
+    let condition = b.local_read(flag).unwrap();
+    let address = b.local_read(p).unwrap();
+    let load = b.push_expr(.read_ptr, address.raw_u32().as(u64), never_ty);
+    let scoped = b.push_expr(.unsafe_scope, load.raw_u32().as(u64), never_ty);
+    let other = b.push_expr(.lit_u64, 17u64, result);
+    let args = [BodyOperand.expr(scoped), BodyOperand.expr(other)];
+    let root = b.packet_expr(.if_op, .expr(condition), args.as_slice(), result).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert_eq(graph.outgoing(condition).len(), 2usize);
+    std.panic.assert_eq(graph.outgoing(address)[0usize].to.*, load);
+    std.panic.assert(graph.reachable(load) and graph.outgoing(load).is_empty());
+    std.panic.assert(not graph.reachable(scoped));
+    std.panic.assert_eq(graph.outgoing(other)[0usize].to.*, root);
+    std.panic.assert(graph.reachable(other) and graph.reachable(root));
+}
+
+test cfg_never_local_is_terminal_even_in_a_closure {
+    var b = BodyIrBuilder.new(DeclId.new(3u32).unwrap());
+    let slot = b.push_local(parameter(TypeRef.pure_core(TermId.ty_noreturn))).unwrap();
+    let value = b.local_read(slot).unwrap();
+    let unit = TypeRef.pure_core(TermId.ty_void);
+    let suffix = b.push_expr(.unit, 0u64, unit);
+    let inner = b.block([value].as_slice(), suffix, unit).unwrap();
+    var pool = SemanticPool.new();
+    let words = [TermId.ty_void.raw_u32(), 1u32, TermId.ty_noreturn.raw_u32(), 2u32];
+    let signature = TypeRef.pure_core(pool.intern(.function, 0u32, words.as_slice()));
+    let packet = [BodyOperand.word(1u32), .word(0u32), .local(slot)];
+    let root = b.packet_expr(.closure, .expr(inner), packet.as_slice(), signature).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(graph.reachable(root) and not graph.reachable(value));
+    std.panic.assert(graph.reachable_including_closures(value));
+    std.panic.assert(graph.outgoing(value).is_empty());
+    std.panic.assert(not graph.reachable_including_closures(suffix));
+}
+
+test cfg_never_break_preserves_its_explicit_loop_exit {
+    var b = BodyIrBuilder.new(DeclId.new(4u32).unwrap());
+    let unit = TypeRef.pure_core(TermId.ty_void);
+    var slot = parameter(unit);
+    slot.is_param = false;
+    let label = b.push_local(slot).unwrap();
+    let jump =
+        b
+            .push_expr(
+                .break_op,
+                luna_body_ir.pack2(label.raw_u32(), 0u32),
+                TypeRef.pure_core(TermId.ty_noreturn),
+            );
+    let scope = b.push_expr(.discard_op, jump.raw_u32().as(u64), unit);
+    let cycle = b.push_expr(.loop_op, luna_body_ir.pack2(label.raw_u32(), scope.raw_u32()), unit);
+    let suffix = b.push_expr(.unit, 0u64, unit);
+    let root = b.block([cycle].as_slice(), suffix, unit).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert_eq(graph.outgoing(jump).len(), 1usize);
+    std.panic.assert_eq(graph.outgoing(jump)[0usize].to.*, cycle);
+    std.panic.assert(not graph.reachable(scope));
+    std.panic.assert(graph.reachable(suffix) and graph.reachable(root));
+}
+
+test cfg_never_still_validates_operands {
+    var b = BodyIrBuilder.new(DeclId.new(5u32).unwrap());
+    let bad = b.push_expr(.error_propagate, u32.MAX.as(u64), TypeRef.pure_core(TermId.ty_noreturn));
+    let body = b.finish(bad).unwrap();
+    std.panic.assert(build_cfg(body.ref) matches error VerifyErr.CfgMalformed);
 }
 
 test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
