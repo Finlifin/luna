@@ -70,6 +70,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes out.grow_effect(alloc),
 {
     let bytes = word.to_le_bytes();
     out.try_extend_from_slice(bytes.as_slice())
@@ -172,6 +173,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(task, out.buffer()),
     outcomes out.grow_effect(alloc) and read(task, steps),
 {
     let needed = 8usize + task.len() + 12usize * steps.len();
@@ -210,6 +212,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(task, out.buffer()),
     outcomes out.grow_effect(alloc) and read(task, steps),
 {
     deliver_alloc<alloc>(try_encode_v1_proof_into(task, steps, out))
@@ -233,4 +236,17 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     deliver_alloc<allocator>(try_encode_v1_proof<.A = A, .allocator = allocator>(task, steps))
+}
+
+test proof_append_preserves_existing_bytes_across_growth {
+    let task = [4u8, 6u8, 9u8];
+    let steps = [V1Step.fact(3u32), V1Step.refl(1u32)];
+    let expected = encode_v1_proof(task.as_slice(), steps.as_slice());
+    var output = Vec<u8>.with_capacity(1usize);
+    output.push(99u8);
+    encode_v1_proof_into(task.as_slice(), steps.as_slice(), output.ref);
+    std.panic.assert(output.len() == expected.len() + 1usize and output[0usize].* == 99u8);
+    for i in 0usize..expected.len() {
+        std.panic.assert(output[i + 1usize].* == expected[i].*);
+    }
 }

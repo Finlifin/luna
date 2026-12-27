@@ -121,7 +121,9 @@ where
         }
     }
 
-    fn load(*self, formulas: Slice<Formula>, limits: Limits) -> ![AllocErr, ReplayErr] void {
+    fn load(*self, formulas: Slice<Formula>, limits: Limits) -> ![AllocErr, ReplayErr] void
+    where requires separated(formulas, self.terms.buffer())
+    {
         return error ReplayErr.Budget while formulas.len() > limits.nodes;
         var seen = HashMap<Formula, usize, .A = A, .allocator = alloc>.new();
         self.terms.try_reserve(formulas.len())!;
