@@ -1235,6 +1235,24 @@ impl Vm {
             or 51u8..=55u8
             or 127u8..=129u8
             or 158u8..=160u8 => self.collection(f, i, tail.as_slice()),
+            107u8 => {
+                return error ComptimeErr.InvalidBody while i.ty != TermId.ty_type or x > 2u32;
+                let tag = x match {
+                    0u32 => RawTermTag.optional,
+                    1u32 => RawTermTag.pointer,
+                    _ => RawTermTag.primitive_bitvec,
+                }
+                let data = if x == 2u32 {
+                    self.bit_operand(f, y)!.as(u32)
+                } else {
+                    -- A generated type has no published TermId yet. Keep
+                    -- the predecessor edge for the descriptor remapper.
+                    let inner = self.impl_type_term(self.get(f, y)!)!;
+                    inner.raw_u32()
+                }
+                let result = self.pool.*.alloc_term(tag, data, .local = self.pool_local.*);
+                ComptimeVal.from_term_id(result)
+            },
             112u8 or 115u8 or 116u8 => self.application(f, i, tail.as_slice())#,
             118u8..=126u8
             or 130u8..=132u8

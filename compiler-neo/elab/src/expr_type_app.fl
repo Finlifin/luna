@@ -139,6 +139,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return not self.bound_type_literal(n) while k == .resolved_local;
             return true while k
                 matches .resolved_param
+                or .self_value
                 or .index_expr
                 or .call
                 or .if_expr

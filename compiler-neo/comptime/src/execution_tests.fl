@@ -758,6 +758,33 @@ test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
     }
 }
 
+test unary_type_constructors_evaluate_the_operand_in_both_tiers {
+    var pool = SemanticPool.new();
+    let budget = VmBudget.default_budget();
+    let t = ty(TermId.ty_type);
+    let pointer = pool.ref.alloc_term(.pointer, TermId.ty_i32.raw_u32());
+    let expected = pool.ref.alloc_term(.optional, pointer.raw_u32());
+    let bits = pool.ref.alloc_term(.primitive_bitvec, 19u32);
+    var b = builder();
+    let inner = b.push_expr(.type_value, TermId.ty_i32.raw_u32().as(u64), t);
+    let ptr = b.push_expr(.type_unary, pack2(1u32, inner.raw_u32()), t);
+    let outer = b.push_expr(.type_unary, pack2(0u32, ptr.raw_u32()), t);
+    let body = b.finish(outer).unwrap();
+    var c = builder();
+    let width = c.push_expr(.lit_u64, 19u64, ty(TermId.ty_usize));
+    let vector = c.push_expr(.type_unary, pack2(2u32, width.raw_u32()), t);
+    let bv = c.finish(vector).unwrap();
+    var d = builder();
+    let invalid = d.push_expr(.lit_bool, 1u64, ty(TermId.ty_bool));
+    let wrong = d.push_expr(.type_unary, pack2(0u32, invalid.raw_u32()), t);
+    let bad = d.finish(wrong).unwrap();
+    for i in 0usize..2usize {
+        std.panic.assert_eq(eval(pool.ref, body.ref, i == 1usize, budget).unwrap(), expected);
+        std.panic.assert_eq(eval(pool.ref, bv.ref, i == 1usize, budget).unwrap(), bits);
+        std.panic.assert(eval(pool.ref, bad.ref, i == 1usize, budget) matches error ComptimeErr.InvalidValue);
+    }
+}
+
 test application_rejects_values_masquerading_as_types {
     var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();

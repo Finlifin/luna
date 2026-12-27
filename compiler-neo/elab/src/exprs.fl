@@ -1102,6 +1102,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .nf_call => self.type_application(id, n)!,
             .itself_expr => self.itself_value.*.ok_or(ElabErr.InvalidExpression)!,
             .ty_self => self.named_type_value(id, n, self.type_at(id)!)!,
+            .ty_ptr or .ty_opt if self.phase() == .comptime_phase and (self.computed_input(id, 0u32)!) => {
+                -- A field, list element or invocation supplies its Type
+                -- only when this expression runs in the comptime VM.
+                let inner = self.check(self.child(n, 0usize)!, ty(TermId.ty_type))!;
+                let kind = (self.kind(id) == .ty_ptr).select(1u32, 0u32);
+                self.emit(n, RawOp.type_unary, pack2(kind, inner.raw_u32()), ty(TermId.ty_type))
+            },
             .ctx_expr_ty
             or .ctx_pat_ty
             or .ty_ptr

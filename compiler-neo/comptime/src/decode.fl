@@ -97,7 +97,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             },
 
             118u8 if x == RawOp.DECL_ATTRIBUTES => {},
-            28u8 or 30u8 or 91u8 or 118u8..=126u8 or 142u8 or 157u8 => self.visit(y)#!,
+            28u8 or 30u8 or 91u8 or 107u8 or 118u8..=126u8 or 142u8 or 157u8 => self.visit(y)#!,
             159u8 or 160u8 => {
                 if op == 159u8 {
                     self.visit(other)#!;
