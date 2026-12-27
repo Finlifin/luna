@@ -2252,7 +2252,9 @@ test error_alternatives_across_members_share_only_compatible_bindings {
     std
         .panic
         .assert(
-            expr_tests.program(std.fmt.format("{}{}", defs, names).as_str(), code.ref)
+            expr_tests.program(
+                std.fmt.format("{}{}", defs, names).as_str(), code.ref, .expect_binding_error = true,
+            )
                 matches error ElabErr.InvalidPattern,
         );
 }

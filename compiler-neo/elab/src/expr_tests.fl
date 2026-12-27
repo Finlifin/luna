@@ -16,7 +16,7 @@ use source_map.{FileId, SourceMap}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
-fn frontend(text: str, strings: *StringPool) -> FileHir {
+fn lower_frontend(text: str, strings: *StringPool) -> #emit_diag FileHir {
     var sources = SourceMap.new();
     let file = sources.add("expression.fl", text)! {
         _ => std.panic.panic("source"),
@@ -35,7 +35,11 @@ fn frontend(text: str, strings: *StringPool) -> FileHir {
     }
     var scope = resolved.unwrap();
     let module = scope.tree.module_for_file(file).unwrap();
-    lower_file_to_hir(tree.ref, scope.ref, strings, package, module)# {
+    lower_file_to_hir(tree.ref, scope.ref, strings, package, module)#
+}
+
+fn frontend(text: str, strings: *StringPool) -> FileHir {
+    lower_frontend(text, strings)# {
         emit_diag(_) => std.panic.panic("lower"),
     }
 }
@@ -120,9 +124,24 @@ fn program(
     .publish_comptime: bool = true,
     .resumed: ?*u64 = null,
     .nested_owner: bool = false,
+    .expect_binding_error: bool = false,
 ) -> !ElabErr BodyIr {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    let hir = frontend(text, fc.ref.strings);
+
+    -- Negative binding fixtures verify both stages. Check the precise HIR
+    -- diagnostic and continue with the recovered HIR so the elaborator
+    -- must independently reject the inconsistent alternatives.
+    var invalid_pattern = false;
+    let hir = lower_frontend(text, fc.ref.strings)# {
+        emit_diag(d) => {
+            std.panic.assert(expect_binding_error and not invalid_pattern);
+            std.panic.assert(d.severity == .error_sev);
+            std.panic.assert_eq(d.code, luna_base.diag_codes.E5011);
+            std.panic.assert_eq(d.message.as_str(), "each alternative of an or-pattern must bind the same names");
+            invalid_pattern = true;
+        },
+    }
+    std.panic.assert_eq(invalid_pattern, expect_binding_error);
     let range = fc.ref.decls.register_hir(hir.ref);
     var input = UnitInput.new(hir.ref, range).unwrap();
 
@@ -679,6 +698,7 @@ test alternative_slots_payload_names_and_diverging_let_else {
             "enum Choice { one(u32), two(u32), } fn run(a: Choice) -> u32 { a match { .one(x) or "
             ".two(y) => x, } }",
             code.ref,
+            .expect_binding_error = true,
         );
     std.panic.assert(missing matches error ElabErr.InvalidPattern);
     let wrong =
