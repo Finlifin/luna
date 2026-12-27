@@ -15624,14 +15624,18 @@ test public_trait_call_keeps_write_and_return_bounds_after_certification {
 }
 
 test transport_checks_view_contract_before_excluding_independent_storage {
-    for case_index in 0usize..6usize {
+    for case_index in 0usize..9usize {
         var unit = Fcu.new(TargetSpec.host_x86_64_linux());
         let fc = unit.ref;
         let owner = fc.decls.add();
         let implementation = fc.decls.add();
         let member = fc.decls.add();
         let subject = make_nominal(fc, owner, Slice<TermId>.empty());
-        let formal = if case_index == 3usize { ptr_of(fc, subject).core } else { subject }
+        let formal = if case_index == 3usize or case_index == 7usize {
+            ptr_of(fc, subject).core
+        } else {
+            subject
+        }
         std.panic.assert(fc.decls.set_fields(owner, [TermId.ty_usize].as_slice()));
         set_fn_sig(fc, member, [formal].as_slice(), TermId.ty_memory_view);
         std.panic.assert(fc.decls.mark_spec(member));
@@ -15665,9 +15669,10 @@ test transport_checks_view_contract_before_excluding_independent_storage {
         } else if case_index != 2usize {
             let at = ExprId.new(0u32).unwrap();
             var path = Place { root: .param, ordinal: 0u32 }
-            if case_index == 4usize {
+            if case_index == 4usize or case_index == 8usize {
                 path = path.project(0u32, at).unwrap().pointee(at).unwrap();
             }
+            path.carried = case_index >= 6usize;
             var words = Vec<u32>.new();
             Fact { action: .returned, place: path }.encode(words.ref);
             std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
@@ -15675,7 +15680,7 @@ test transport_checks_view_contract_before_excluding_independent_storage {
         std.panic.assert(alias_domain.decl_has_direct_memory_view_spec(fc, owner));
         let independent =
             alias_domain.nominal_has_memory_view_spec(fc, subject, Slice<TermId>.empty(), 0u32);
-        std.panic.assert_eq(independent, case_index >= 2usize);
+        std.panic.assert_eq(independent, case_index >= 2usize and case_index != 6usize);
     }
 }
 

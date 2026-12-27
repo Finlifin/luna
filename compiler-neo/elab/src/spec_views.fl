@@ -540,11 +540,9 @@ fn forwarded_view(
     let head = h.child(id, 0usize)?;
     let .expr(e)? = h.element(head) else { return null; }
 
-    if not cell and binder.carried_operand(id).is_some() {
-        return binder.reach(id)! {
-            _ => return null,
-        }
-    }
+    -- A plain path cannot encode the distinction between the address
+    -- and the dependencies carried by the loaded value. Use view_decision.
+    return null while not cell and binder.carried_operand(id).is_some();
     if not cell and call.children.len() == 1u32 and h.expr_tag(e) == .resolved_def {
         return empty_projection(fc, input, id);
     }
@@ -1404,13 +1402,7 @@ fn transparent_paths(
             .block_expr or .return_expr => {},
             .take_view => {
                 let view? = row.view else { return false; }
-                if not cell and view.kind == .take_reach {
-                    let reached = binder.ref.reach(id)! {
-                        _ => return false,
-                    }
-                    out.push(reached);
-                    return true;
-                }
+                -- The typed decision retains the carried bit of a reach view.
                 return false while cell or view.kind != .take_ref_cell;
                 cell = true;
             },

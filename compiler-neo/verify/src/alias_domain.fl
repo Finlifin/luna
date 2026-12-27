@@ -3924,11 +3924,15 @@ fn content_view(fc: *luna_fcu.Fcu, member: DeclId, core: TermId, subject: TermId
     }
     let words? = saved else { return false; }
     return false while words.is_empty() or words.len() % places.Fact.WIDTH != 0usize;
+    -- The typed view decoder marks an explicit reach as carried.
+    -- For a whole by-value subject this names exactly its contents.
+    -- Keep the complete path and target checks for every alternative.
     let receiver = Place { root: .param, ordinal: 0u32 }
+    let carried = Place { root: .param, ordinal: 0u32, carried: true }
     for i in 0usize..words.len() / places.Fact.WIDTH {
         let fact? = places.Fact.decode(words.as_slice(), i * places.Fact.WIDTH) else { return false; }
         return false while fact.action != .returned
-            or fact.place != receiver
+            or (fact.place != receiver and fact.place != carried)
             or fact.target != Place.EXTERNAL;
     }
     true
