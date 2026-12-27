@@ -986,6 +986,10 @@ fn main() -> i32 {{
             "let pair = Sources { left: a.ref, right: b.ref } let alias = pair.ref;",
         ),
         (
+            "written_directly",
+            "let pair = Sources { left: a.ref, right: b.ref } pair.right = a.ref;",
+        ),
+        (
             "written",
             "let pair = Sources { left: a.ref, right: b.ref } let old = read<pair.right>(); pair.ref.right.* = a.ref;",
         ),

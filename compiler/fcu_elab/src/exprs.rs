@@ -24854,6 +24854,33 @@ fn emit_ptr_projection_step(
     (fptr, field_ty)
 }
 
+/// Track which place is being written even when closure capture turns a
+/// local place into a pointer before the field ordinals are available.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssignmentPath {
+    Whole,
+    Field,
+    Indexed,
+}
+
+impl AssignmentPath {
+    fn through_field(self) -> Self {
+        match self {
+            Self::Indexed => Self::Indexed,
+            Self::Whole | Self::Field => Self::Field,
+        }
+    }
+
+    fn writes_storage(self, flags: LocalSlotFlags) -> bool {
+        self == Self::Field
+            && !flags.intersects(
+                LocalSlotFlags::COMPTIME
+                    | LocalSlotFlags::ENV_PARAM
+                    | LocalSlotFlags::PATTERN_OBSERVE,
+            )
+    }
+}
+
 fn resolve_assign_place(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -24862,7 +24889,15 @@ fn resolve_assign_place(
     lhs_span: SourceSpan,
     range: SourceRange,
 ) -> ElabResult<AssignPlace> {
-    let place = resolve_assign_place_inner(exec, elab, file, lhs_id, lhs_span, range, false)?;
+    let place = resolve_assign_place_inner(
+        exec,
+        elab,
+        file,
+        lhs_id,
+        lhs_span,
+        range,
+        AssignmentPath::Whole,
+    )?;
     if let Some(ty) = place.expected_rhs_ty()
         && let TermData::Nominal { decl, .. } = elab.pool().view(ty.core)
     {
@@ -24878,10 +24913,10 @@ fn resolve_assign_place_inner(
     lhs_id: OwnedExprId,
     lhs_span: SourceSpan,
     range: SourceRange,
-    is_projection_base: bool,
+    path: AssignmentPath,
 ) -> ElabResult<AssignPlace> {
     let local_assign_ty = |elab: &UnitElab<'_, '_, '_>, local: LocalIdx| -> TypeRef {
-        if is_projection_base {
+        if path != AssignmentPath::Whole {
             elab.current_local_ty(local)
         } else {
             // Direct assignment (`x = null`) writes to the declared slot type, NOT any
@@ -24905,16 +24940,17 @@ fn resolve_assign_place_inner(
                     .captures
                     .iter()
                     .any(|c| local.index() < c.outer_local_cutoff);
-            let is_ptr_projection_base =
-                is_projection_base && matches!(elab.pool().view(ty.core), TermData::Pointer(_));
+            let is_ptr_projection_base = path != AssignmentPath::Whole
+                && matches!(elab.pool().view(ty.core), TermData::Pointer(_));
             if crosses_closure {
                 elab.check_local_initialized(local, lhs_span)?;
             }
             if crosses_closure && !is_ptr_projection_base {
-                // Issue 0112: Assigning to an outer `var` local (or its fields) from inside a closure
-                // MUST capture the outer local by pointer (`*T`) and write through `WritePtr` rather
-                // than emitting a raw `Assign(outer_local)` against an uninitialized shadow slot!
-                check_local_mutable(elab, local, name, lhs_span)?;
+                // Capture the original storage before emitting a write in the
+                // closure. A field update does not rebind its owner.
+                if !path.writes_storage(elab.locals.slots[local.index()].flags) {
+                    check_local_mutable(elab, local, name, lhs_span)?;
+                }
                 let (cap_loc, ptr_ty) = ensure_mut_ptr_capture(elab, local);
                 elab.mark_local_address_taken(local);
                 let ptr_e = elab.body.emit_local(cap_loc, ptr_ty, range);
@@ -25157,13 +25193,27 @@ fn resolve_assign_place_inner(
                 | OwnedExprKind::Deref(_)
                 | OwnedExprKind::MultiDeref(_)
                 | OwnedExprKind::Projection(_, _)
-                | OwnedExprKind::Index(_, _) => {
-                    resolve_assign_place_inner(exec, elab, file, *base_id, base_span, range, true)?
-                }
+                | OwnedExprKind::Index(_, _) => resolve_assign_place_inner(
+                    exec,
+                    elab,
+                    file,
+                    *base_id,
+                    base_span,
+                    range,
+                    path.through_field(),
+                )?,
                 OwnedExprKind::Path { segments, .. }
                     if segments.len() == 1 && segments[0].args.is_empty() =>
                 {
-                    resolve_assign_place_inner(exec, elab, file, *base_id, base_span, range, true)?
+                    resolve_assign_place_inner(
+                        exec,
+                        elab,
+                        file,
+                        *base_id,
+                        base_span,
+                        range,
+                        path.through_field(),
+                    )?
                 }
                 _ => {
                     let (base_e, base_ty) = elaborate_expr(exec, elab, file, *base_id, None)?;
@@ -25344,13 +25394,25 @@ fn resolve_assign_place_inner(
                 | OwnedExprKind::MultiDeref(_)
                 | OwnedExprKind::Projection(_, _)
                 | OwnedExprKind::Index(_, _) => Some(resolve_assign_place_inner(
-                    exec, elab, file, *base_id, base_span, range, true,
+                    exec,
+                    elab,
+                    file,
+                    *base_id,
+                    base_span,
+                    range,
+                    AssignmentPath::Indexed,
                 )?),
                 OwnedExprKind::Path { segments, .. }
                     if segments.len() == 1 && segments[0].args.is_empty() =>
                 {
                     Some(resolve_assign_place_inner(
-                        exec, elab, file, *base_id, base_span, range, true,
+                        exec,
+                        elab,
+                        file,
+                        *base_id,
+                        base_span,
+                        range,
+                        AssignmentPath::Indexed,
                     )?)
                 }
                 _ => None,
@@ -25529,7 +25591,13 @@ fn commit_assign_place(
             fields,
             target_ty,
         } => {
-            check_local_mutable(elab, root, &root_name, lhs_span)?;
+            if fields.is_empty()
+                || !AssignmentPath::Field.writes_storage(elab.locals.slots[root.index()].flags)
+            {
+                check_local_mutable(elab, root, &root_name, lhs_span)?;
+            } else {
+                elab.check_local_initialized(root, lhs_span)?;
+            }
             if elab
                 .captures
                 .iter()
@@ -36188,17 +36256,19 @@ fn pre_capture_mutated_outer_locals(
         elab: &mut UnitElab<'_, '_, '_>,
         file: &OwnedFileHir,
         lhs_id: OwnedExprId,
-        is_proj_base: bool,
+        path: AssignmentPath,
     ) -> Option<LocalIdx> {
         if lhs_id.is_none() {
             return None;
         }
         let resolve_if_mut = |elab: &UnitElab<'_, '_, '_>, loc: LocalIdx| -> Option<LocalIdx> {
             let slot = elab.locals.get(loc)?;
-            if slot.flags.contains(LocalSlotFlags::IMMUTABLE) {
+            if slot.flags.contains(LocalSlotFlags::IMMUTABLE) && !path.writes_storage(slot.flags) {
                 return None;
             }
-            if is_proj_base && matches!(elab.pool().view(slot.ty.core), TermData::Pointer(_)) {
+            if path != AssignmentPath::Whole
+                && matches!(elab.pool().view(slot.ty.core), TermData::Pointer(_))
+            {
                 return None;
             }
             Some(loc)
@@ -36228,8 +36298,11 @@ fn pre_capture_mutated_outer_locals(
                 let loc = elab.locals.lookup_name(s)?;
                 resolve_if_mut(elab, loc)
             }
-            OwnedExprKind::Projection(base, _) | OwnedExprKind::Index(base, _) => {
-                root_mutated_local(elab, file, *base, true)
+            OwnedExprKind::Projection(base, _) => {
+                root_mutated_local(elab, file, *base, path.through_field())
+            }
+            OwnedExprKind::Index(base, _) => {
+                root_mutated_local(elab, file, *base, AssignmentPath::Indexed)
             }
             _ => None,
         }
@@ -36264,7 +36337,7 @@ fn pre_capture_mutated_outer_locals(
         }
         match &file.expr(eid).kind {
             OwnedExprKind::Assign(lhs, rhs) | OwnedExprKind::AssignOp(_, lhs, rhs) => {
-                if let Some(loc) = root_mutated_local(elab, file, *lhs, false)
+                if let Some(loc) = root_mutated_local(elab, file, *lhs, AssignmentPath::Whole)
                     && loc.index() < outer_cutoff
                     && !mutated.contains(&loc)
                 {
