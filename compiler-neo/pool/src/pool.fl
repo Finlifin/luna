@@ -27,7 +27,7 @@ use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
-use std.sync.{AtomicU64, RwLock}
+use std.sync.{AtomicU64, RwLock, RwLockWriteGuard}
 use storage.{LocalSlab, MountedTable, PoolLocal, Shard}
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 
@@ -267,18 +267,25 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 return error PoolErr.InvalidReference while not self.contains(id);
             }
         }
-        self.install_image(0usize, image)
+        self.install_image(image)
     }
 
-    -- Mounts are rare. Acquire the fixed set of 64 shard guards in ascending
-    -- order so no local intern or sibling mount can publish between prefix
-    -- canonicalization and image publication. All fallible allocations finish
-    -- before any slot or shard entry becomes visible to lock-free readers.
-    fn install_image(*self, index: usize, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] MountedHandle {
-        if index < self.shards.len() {
+    {-
+        Allocate guard storage before taking the first shard. Acquire in
+        ascending order and let Vec retire the guards in reverse order on
+        every exit. Holding a single image frame bounds the mounting thread's
+        stack usage independently of the shard count.
+
+        Local interns and sibling mounts cannot publish between prefix
+        canonicalization and image publication. All fallible allocations
+        finish before a slot or shard entry becomes visible to readers.
+    -}
+    fn install_image(*self, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] MountedHandle {
+        let count = self.shards.len();
+        var guards = Vec<RwLockWriteGuard<usize>, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        for index in 0usize..count {
             let shard = self.shards.get_ref(index).unwrap();
-            let guard = shard.lock.write();
-            return self.install_image(index + 1usize, incoming);
+            guards.try_push(shard.lock.write())!;
         }
         var image = incoming;
         let base = self.mounted.next_base.load(.relaxed);

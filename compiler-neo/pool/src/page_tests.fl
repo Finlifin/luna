@@ -3,6 +3,7 @@
     concurrent chunked allocation, and simultaneous sibling image mounts
     using actual worker threads.
 -}
+use encoding.PoolErr;
 use luna_base.SymId;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use pool.SemanticPool;
@@ -113,6 +114,23 @@ struct MountJob {
 
 unsafe impl Send for MountJob {}
 
+fn mount_fixture(symbol: SymId) -> ReadonlyLane {
+    var table = Vec<SymId>.new();
+    table.push(SymId.empty);
+    table.push(symbol);
+
+    ReadonlyLane
+        .new(
+            symbol_image(RawTermTag.val_symbol),
+            66usize,
+            3usize,
+            Vec<TermId>.new(),
+            .indexed_prefix = 66u32,
+            .symbol_remap = table,
+        )
+        .unwrap()
+}
+
 impl Task for MountJob {
     fn run(self, worker: usize) -> Control
     where
@@ -135,21 +153,7 @@ impl Task for MountJob {
 
             return Control.proceed;
         }
-        var table = Vec<SymId>.new();
-        table.push(SymId.empty);
-        table.push(symbol);
-
-        let image =
-            ReadonlyLane
-                .new(
-                    symbol_image(tag),
-                    66usize,
-                    3usize,
-                    Vec<TermId>.new(),
-                    .indexed_prefix = 66u32,
-                    .symbol_remap = table,
-                )
-                .unwrap();
+        let image = mount_fixture(symbol);
         let handle = pool.mount_readonly_image(image)! {
             _ => std.panic.panic("mount image"),
         }
@@ -165,6 +169,25 @@ impl Task for MountJob {
             );
         Control.proceed
     }
+}
+
+test mounting_failure_releases_every_shard_before_retry {
+    let symbol = SymId.new(18u32).unwrap();
+    var pool = SemanticPool.new();
+    -- Simulate a nearly exhausted mounted ID range. The two new rows
+    -- cannot fit, so installation must fail after taking all the guards.
+    pool.ref.mounted.next_base.store(TermId.MOUNTED_SPACE_LIMIT - 1u32, .release);
+    std.panic.assert(pool.mount_readonly_image(mount_fixture(symbol)) matches error PoolErr.LaneOccupied);
+    std.panic.assert_eq(pool.mounted_image_count(), 0usize);
+    for i in 0usize..pool.shards.len() {
+        let guard = pool.shards.get_ref(i).unwrap().lock.try_write().unwrap();
+    }
+    pool.ref.mounted.next_base.store(TermId.MOUNTED_SPACE_BASE, .release);
+    let mounted = pool.mount_readonly_image(mount_fixture(symbol))! {
+        _ => std.panic.panic("retry mount"),
+    }
+    std.panic.assert_eq(mounted.image_id, 0u32);
+    std.panic.assert_eq(pool.mounted_image_count(), 1usize);
 }
 
 test mounting_sibling_images_and_interning_choose_one_identity {
