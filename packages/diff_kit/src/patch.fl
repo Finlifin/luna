@@ -96,9 +96,9 @@ struct PatchCursor {
 fn apply_hunk_raw(
     hdr: ParsedHunkHeader,
     old_text: str,
-    old_s: Slice<LineSpan>,
+    old_s: *Vec<LineSpan, .A = A, .allocator = alloc>,
     patch: str,
-    patch_s: Slice<LineSpan>,
+    patch_s: *Vec<LineSpan, .A = A, .allocator = alloc>,
     cur: *PatchCursor,
     out_lines: *Vec<OutLine, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, DiffErr] void
@@ -106,7 +106,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes read(old_text, patch, old_s'cell, patch_s'cell) and modify(cur) and out_lines.grow_effect(alloc),
+    outcomes read(old_text, patch, old_s, patch_s) and modify(cur) and out_lines.grow_effect(alloc),
 {
     let old_cnt = old_s.len();
     let p_cnt = patch_s.len();
@@ -163,7 +163,7 @@ where
         let body = body_span.as_str(patch);
 
         if prefix == 32 {
-            verify_old_line(old_text, old_s, cur.old_cursor.*, body)!;
+            verify_old_line(old_text, old_s.as_slice(), cur.old_cursor.*, body)!;
             out_lines.push(OutLine.from_patch(body_span))!;
             cur.old_cursor.* = cur.old_cursor.* + 1;
             seen_old = seen_old + 1;
@@ -171,7 +171,7 @@ where
             cur.final_has_nl.* = true;
             last_kind = 1;
         } else if prefix == 45 {
-            verify_old_line(old_text, old_s, cur.old_cursor.*, body)!;
+            verify_old_line(old_text, old_s.as_slice(), cur.old_cursor.*, body)!;
             cur.old_cursor.* = cur.old_cursor.* + 1;
             seen_old = seen_old + 1;
             last_kind = 2;
@@ -304,7 +304,7 @@ where
         let hdr = parse_hunk_header(hdr_str)!;
         saw_hunk = true;
         cur.pi = cur.pi + 1;
-        apply_hunk_raw<A, alloc>(hdr, old_text, old_s, patch, patch_s, cur.ref, out_lines.ref)!;
+        apply_hunk_raw<A, alloc>(hdr, old_text, old_lines.ref, patch, patch_lines.ref, cur.ref, out_lines.ref)!;
     }
 
     if not saw_hunk {
