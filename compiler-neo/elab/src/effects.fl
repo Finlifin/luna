@@ -1100,9 +1100,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let computation = self.child(n, 0usize)!;
         let provider = self.child(n, 1usize)!;
         let work = self.check(computation, null)!;
-        let row = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
+        let source = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
 
-        if fc.pool.tag_of(row.core) != RawTermTag.error_qualified {
+        if fc.pool.tag_of(source.core) != RawTermTag.error_qualified {
             return error self
                 .reject(
                     .InvalidCall,
@@ -1113,6 +1113,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
+        -- A row producer is a comptime list, not an error payload. Build
+        -- dispatches for the same finite domain as ordinary catch arms.
+        -- The source operand retains its delayed row for specialization.
+        let row = self.handler_domain(source)!;
         let ok_ty = self.component(row, self.signature_term(row.core, 0usize)!);
         let unit = self.unit.*;
         let handler_type = self.value_type(root.value);
@@ -1120,6 +1124,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var dispatches = Vec<ErrorDispatch>.new();
         var out_errors = Vec<TermId>.new();
         var handled = false;
+        var forwarded = Vec<TermId>.new();
 
         for i in 2usize..count {
             let term = self.signature_term(row.core, i)!;
@@ -1147,7 +1152,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                 }
             } else {
-                push_unique_term(out_errors.ref, term);
+                forwarded.push(term);
             }
 
             dispatches
@@ -1180,6 +1185,38 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     "catch",
                     .at = self.input.*.span(provider),
                 );
+        }
+
+        -- Forward an untouched producer verbatim so that specialization
+        -- can still erase its row. If only part of the possible domain
+        -- survives, include just those unhandled alternatives in the bound.
+        for i in 2usize..fc.pool.extra_slice(source.core).len_usize() {
+            let term = self.signature_term(source.core, i)!;
+            if fc.pool.sort(term) != .comptime_val {
+                if forwarded.contains(term) {
+                    push_unique_term(out_errors.ref, term);
+                }
+                continue;
+            }
+            let flags = unit.body.body.flags;
+            flags.has_residual_comptime.* = true;
+            let recipe = TypeRef.with_env(term, source.env);
+            var members = Vec<TermId>.new();
+            self.recipe_members(recipe, members.ref)!;
+            var untouched = true;
+            for k in 0usize..members.len() {
+                untouched = untouched and forwarded.contains(members.get(k).unwrap());
+            }
+            if untouched {
+                push_unique_term(out_errors.ref, term);
+            } else {
+                for k in 0usize..members.len() {
+                    let member = members.get(k).unwrap();
+                    if forwarded.contains(member) {
+                        push_unique_term(out_errors.ref, member);
+                    }
+                }
+            }
         }
 
         let setup = [root.binding];
@@ -1224,12 +1261,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return self.finish_steps(n, setup.as_slice(), value);
         }
 
-        let out_ty =
-            TypeRef
-                .with_env(
-                    fc.pool.error_result(ok_ty.core, out_errors.as_slice(), .local = self.pt.*.pool_local),
-                    ok_ty.env,
-                );
+        -- Row-only origins need not occur in the success payload.
+        -- Build under the source numbering before compacting unused holes.
+        let payload = self.signature_term(source.core, 0usize)!;
+        let out_row = fc.pool.error_result(payload, out_errors.as_slice(), .local = self.pt.*.pool_local);
+        let out_ty = self.component(source, out_row);
         var domains = PatternDomains {}
         var arms = Vec<luna_body_ir.MatchArm>.new();
         var row_errors = Vec<TermId>.new();

@@ -1,5 +1,5 @@
 use std.prelude.*;
-use std.mem.{Allocator, AllocErr, DefaultAllocator};
+use std.mem.{Allocator, AllocErr, DecideAllocErr, DefaultAllocator, deliver_domain_alloc};
 
 enum InputErr { Failed }
 enum OutputErr { Failed }
@@ -39,5 +39,36 @@ test error_handler_delivers_a_dependent_success_type {
     decode(true) match {
         error OutputErr.Failed => {},
         _ => std.panic.panic("input error was not translated"),
+    }
+}
+
+fn delayed_input(mode: u8) -> !DecideAllocErr(allocator) !InputErr u32
+where quote .allocator: lift *DefaultAllocator = DefaultAllocator.default
+{
+    let raw: ![AllocErr, InputErr] u32 = mode match {
+        0u8 => 42u32,
+        1u8 => error InputErr.Failed,
+        _ => error AllocErr.OutOfMemory,
+    }
+    deliver_domain_alloc<allocator>(InputErr, raw)
+}
+
+fn delayed_decode(mode: u8) -> !DecideAllocErr(allocator) !OutputErr u32
+where quote .allocator: lift *DefaultAllocator = DefaultAllocator.default
+{
+    delayed_input<.allocator = allocator>(mode).use(adapt)
+}
+
+test error_handler_preserves_unhandled_row_producers {
+    let closed: !OutputErr u32 = delayed_decode(0u8);
+    std.panic.assert_eq(closed.unwrap(), 42u32);
+    delayed_decode(1u8) match {
+        error OutputErr.Failed => {},
+        _ => std.panic.panic("handler did not translate the domain error"),
+    }
+    var local = DefaultAllocator {}
+    delayed_decode<.allocator = local.ref>(2u8) match {
+        error AllocErr.OutOfMemory => {},
+        _ => std.panic.panic("unhandled allocator error was lost"),
     }
 }
