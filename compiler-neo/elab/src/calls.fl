@@ -418,7 +418,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let a = args[j].*;
                     continue while a.index != i or a.via_protocol;
 
-                    let resolved_ty = if a.defaulted {
+                    let input = if a.defaulted {
                         let t = sigs.resolve_type(fc, source, decl.ok_or(ElabErr.InvalidCall)!, a.source)! {
                             _ => break,
                         }
@@ -434,11 +434,25 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         TypeRef.pure_core(t)
                     }
 
-                    break while fc.pool.sort(resolved_ty.core) != (if is_type {
+                    break while fc.pool.sort(input.core) != (if is_type {
                         luna_pool.Sort.ty
                     } else {
                         luna_pool.Sort.comptime_val
                     });
+                    -- The signature and the physical instance key must use
+                    -- the same value. A type argument may itself be a call
+                    -- closed by specializing the outer function. Preserve
+                    -- open terms and runtime identities through the ordinary
+                    -- type reducer instead of freezing the callee too early.
+                    let resolved_ty = if a.static_input
+                        and is_type
+                        and not self.checking_inline.*
+                        and self.type_calls(input.core, 0u32, true)!.is_some()
+                    {
+                        self.reduce_type_call(input)!
+                    } else {
+                        input
+                    }
                     args[j].semantic.* = resolved_ty;
                     if resolved_ty.has_runtime_env() {
                         -- Positional types extend the signature environment.
