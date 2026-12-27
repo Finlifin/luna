@@ -1098,6 +1098,9 @@ where
                     rflags_live = true;
                 }
 
+                -- The alias update can grow the transaction log, or
+                -- fail and leave this instruction live. Reload its operands.
+                let ops = func.inst_operands(iid);
                 -- Backward physical register transfer: defs/clobbers kill first, then uses mark live.
                 for oi in 0usize..ops.len() {
                     let op = ops[oi].*;
