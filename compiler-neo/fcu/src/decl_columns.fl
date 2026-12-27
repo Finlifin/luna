@@ -165,13 +165,21 @@ impl DeclColumns {
 
     fn first_local(*self) -> u32 = self.base.*;
 
-    fn len(*self) -> usize = self.meta.len();
+    fn len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.meta.len()
+    }
 
     fn body_count(*self) -> usize = self.bodies.len();
 
     fn summary_extra_len(*self) -> usize = self.summary_extra.len();
 
-    fn local_index(*self, id: DeclId) -> ?usize {
+    fn local_index(*self, id: DeclId) -> ?usize
+    where
+        outcomes read(self) and system(),
+    {
         return null while id.raw_u32() < self.base.*;
         let i = (id.raw_u32() - self.base.*).as(usize);
         return null while i >= self.len();
@@ -509,11 +517,26 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> ?Arc<BodyIr> {
+    fn body(*self, id: DeclId) -> ?Arc<BodyIr>
+    where
+        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()) and io_effect(),
+    {
         let i? = self.local_index(id) else { return null; }
+        let stored? = self.local_body_at(i) else { return null; }
+        stored.acquire_reader()
+    }
+
+    -- A borrowed slot is valid only under the declaration read guard.
+    -- Callers that outlive the guard must acquire an independent reader.
+    fn local_body_at(*self, i: usize) -> &self.bodies.buffer() ?*StoredBody
+    where
+        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()),
+    {
         let slot_opt? = self.body_indices.get(i) else { return null; }
         let k? = slot_opt else { return null; }
-        self.body_arc(k)
+        let cell? = self.bodies.get_ref(k.index()) else { return null; }
+        if cell is stored? do { return stored; }
+        null
     }
 
     fn cached_body_slot(*self, id: DeclId) -> ?BodySlotId {
@@ -523,7 +546,10 @@ impl DeclColumns {
         self.upstream_body_slot(id)
     }
 
-    fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr> {
+    fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr>
+    where
+        outcomes read(self, self.bodies.buffer()) and io_effect(),
+    {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
             return present.acquire_reader();

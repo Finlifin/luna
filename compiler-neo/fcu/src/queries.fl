@@ -851,3 +851,33 @@ test global_terms_deliveries_and_environment_dictionaries_follow_the_mounted_dec
     std.fs.remove_file(p.as_str()).unwrap();
     std.fs.remove_file(q.as_str()).unwrap();
 }
+
+test image_body_storage_does_not_change_the_published_digest {
+    let path = std.fmt.format("/tmp/luna-fcu-body-storage-{}.flimg", std.process.id());
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    var archived: ?luna_base.Digest256 = null;
+    for cap in [0usize, 1_048_576usize] {
+        var src = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        do {
+            let writer = src.ref.decls.storage.write();
+            writer.as_ptr().budget.* = luna_body_ir.BodyIrBudget.new(.cap_bytes = cap);
+        }
+        let name = src.ref.strings.intern("stored").unwrap();
+        let decl = src.ref.decls.add(.name = name, .exported = true);
+        var builder = luna_body_ir.BodyIrBuilder.new(decl);
+        let root = builder.push_expr(luna_body_ir.RawOp.lit_i64, 37u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        std.panic.assert(src.ref.decls.set_body(decl, builder.finish(root).unwrap(), .transparent = true));
+        let key = src.export_flimg(pkg, path.as_str(), .durability_fsync = false).unwrap();
+        do {
+            let reader = src.ref.decls.storage.read();
+            let charged = unsafe { reader.as_ptr() }.budget.in_flight_bytes();
+            std.panic.assert((charged == 0usize) == (cap == 0usize));
+        }
+        if archived is expected? do {
+            std.panic.assert_eq(key, expected);
+        } else {
+            archived = key;
+        }
+        std.fs.remove_file(path.as_str()).unwrap();
+    }
+}

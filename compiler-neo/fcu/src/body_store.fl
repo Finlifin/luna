@@ -72,6 +72,19 @@ impl StoredBody {
         }
     }
 
+    fn decode_archive(owner: DeclId, handle: *Arc<Mapping>) -> BodyIr
+    where
+        outcomes read(handle) and io_effect(),
+    {
+        let image = unsafe { handle.as_ptr() }
+        var mut_reader = Reader { view: image.view() }
+        let decoded = BodyIr.read_words(mut_reader.ref)! {
+            _ => std.panic.panic("invalid private body image"),
+        }
+        std.panic.assert(decoded.owner == owner and mut_reader.offset == image.len());
+        decoded
+    }
+
     fn acquire_reader(*self) -> Arc<BodyIr>
     where
         outcomes read(self) and io_effect(),
@@ -79,13 +92,7 @@ impl StoredBody {
         self match {
             .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
             .archived { owner, image: handle, ... } => {
-                let image = unsafe { handle.as_ptr() }
-                var mut_reader = Reader { view: image.view() }
-                let decoded = BodyIr.read_words(mut_reader.ref)! {
-                    _ => std.panic.panic("invalid private body image"),
-                }
-                std.panic.assert(decoded.owner == owner.* and mut_reader.offset == image.len());
-                Arc<BodyIr>.new(decoded)
+                Arc<BodyIr>.new(Self.decode_archive(owner.*, handle))
             },
         }
     }
