@@ -3408,7 +3408,10 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     }
 
     fn emit_dispatch_loop(&mut self) {
-        // flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %root_ctx) -> ptr
+        // flurry_cont_dispatch_loop(ptr %cont, ptr %out_b_ptr, ptr %caller_ctx) -> ptr
+        // A handler may itself suspend its parent stack, e.g. to forward a
+        // request. Keep the rebindable caller context across every switch
+        // and resolve its root only when we need the current root's fields.
         let f = self.fns.dispatch_loop;
         let entry = self.sink.append_block(f, "entry");
         let loop_bb = self.sink.append_block(f, "loop_head");
@@ -3427,7 +3430,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         let cont = self.sink.fn_param(f, 0);
         let out_b_ptr = self.sink.fn_param(f, 1);
-        let root_ctx = self.sink.fn_param(f, 2);
+        let caller_ctx = self.sink.fn_param(f, 2);
 
         self.sink.position_at_end(entry);
         let resumed_slot = self.sink.build_alloca(self.t.i8_ty, "resumed_slot");
@@ -3498,7 +3501,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         let h_ctrl = self.sink.build_indirect_call(
             hf,
-            &[he, ap, cont, rp, out_b_ptr, resumed_slot, root_ctx],
+            &[he, ap, cont, rp, out_b_ptr, resumed_slot, caller_ctx],
             self.t.ptr_ty,
             "h_ctrl",
         );
@@ -3522,6 +3525,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_unreachable();
 
         self.sink.position_at_end(do_switch_bb);
+        let root_ctx = self.sink.build_call(
+            self.fns.ctx_root,
+            &[caller_ctx],
+            self.t.ptr_ty,
+            "resume_root",
+        );
         let st_run = self.sink.const_int(self.t.i32_ty, STATUS_RUNNING, false);
         self.sink.build_store_aligned(st_run, status_p, 4);
         let _ = self
@@ -3553,6 +3562,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_ret(h_ctrl);
 
         self.sink.position_at_end(finished_bb);
+        let root_ctx = self.sink.build_call(
+            self.fns.ctx_root,
+            &[caller_ctx],
+            self.t.ptr_ty,
+            "finish_root",
+        );
         let ctrl_p = self.cont_field(cont, F_CTRL, "ctrl_p");
         let ctrl = self
             .sink
@@ -4021,7 +4036,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         );
         let ctrl = self.sink.build_call(
             self.fns.dispatch_loop,
-            &[cont, out_b_ptr, root],
+            &[cont, out_b_ptr, caller_ctx],
             self.t.ptr_ty,
             "ctrl",
         );
@@ -4237,9 +4252,12 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let out_ptr = self
             .sink
             .build_int_to_ptr(out_addr, self.t.ptr_ty, "out_ptr");
+        let dispatch_ctx = self
+            .sink
+            .build_select(has_ctx, caller_ctx, fb_ctx, "dispatch_ctx");
         let ctrl = self.sink.build_call(
             self.fns.dispatch_loop,
-            &[cont, out_ptr, root],
+            &[cont, out_ptr, dispatch_ctx],
             self.t.ptr_ty,
             "ctrl",
         );

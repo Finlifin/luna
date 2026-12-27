@@ -4368,7 +4368,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         arm_k_locals.insert(kl);
                     }
                 }
-                let cap_arm_roots: Vec<IirId> = cap_hdl.arms.iter().map(|a| a.body).collect();
+                let cap_arm_roots: Vec<IirId> = cap_hdl
+                    .arms
+                    .iter()
+                    .flat_map(|a| [a.guard, a.body])
+                    .collect();
                 self.setup_osdc_frame(
                     &mut hdl_ctx,
                     &cap_arm_roots,
@@ -4386,7 +4390,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let lbl = self.fresh_label("cap_arm");
                         self.sink.append_block(hdl_fn, &lbl)
                     } else {
-                        let lbl = self.fresh_label("cap_trap");
+                        let lbl = self.fresh_label("cap_forward");
                         self.sink.append_block(hdl_fn, &lbl)
                     };
                     self.sink.position_at_end(cur_test_bb);
@@ -4394,7 +4398,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     hdl_ctx.terminated = false;
                     let mut used_fail = false;
 
-                    // Determine if this arm binds `k` to a local variable.
+                    // Pattern bindings do not own the request until every
+                    // parameter matches and the guard has succeeded.
+                    hdl_ctx
+                        .initialized_locals
+                        .clone_from(&cap_hdl.initialized_locals);
+                    hdl_ctx.deferred_osdc_live_locals = Some(smallvec::SmallVec::new());
                     let k_local = extract_k_local_from_pat(unit, arm.pattern, incoming_args.len());
 
                     if incoming_args.len() == 1 {
@@ -4434,10 +4443,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         )?;
                     }
 
+                    let bindings = hdl_ctx.deferred_osdc_live_locals.take().unwrap_or_default();
                     hdl_ctx.capturing_resume = Some(CapturingResumeCtx {
                         y_out_ptr,
                         y_term: cap_hdl.y_term,
-                        resumed_out_ptr,
                         resume_exit_bb,
                         unconsumed_k_slot,
                         k_local,
@@ -4463,6 +4472,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
 
                     if !hdl_ctx.terminated {
+                        for local in bindings {
+                            self.emit_osdc_set_local_live(&hdl_ctx, local);
+                        }
                         let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
                         if k_local.is_some() {
                             hdl_ctx.enclosing_unconsumed_ks.pop();
@@ -4493,9 +4505,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.position_at_end(next_fail_bb);
                         hdl_ctx.current_bb = next_fail_bb;
                         if used_fail {
-                            self.sink.build_trap();
+                            // This handler runs on the parent stack with its own
+                            // evidence disabled. Suspend that stack to the next
+                            // owner, preserving the original argument and answer
+                            // slots. The OSDCU frame still owns the suspended
+                            // child and aborts it if the parent is abandoned.
+                            let y_bytes = if self.is_void_term(cap_hdl.y_term) {
+                                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                                self.sink.const_int(i64_ty, 0, false)
+                            } else {
+                                let y_ty = self.lower_type(cap_hdl.y_term);
+                                self.sink.build_sizeof(y_ty, "forward_y_bytes")
+                            };
+                            self.emit_capturing_request(
+                                caller_ctx,
+                                cap_hdl.op_key,
+                                args_ptr,
+                                y_out_ptr,
+                                y_bytes,
+                            );
+                            self.sink.build_br(resume_exit_bb);
+                        } else {
+                            self.sink.build_unreachable();
                         }
-                        self.sink.build_unreachable();
                     } else if !used_fail {
                         self.sink.position_at_end(next_fail_bb);
                         self.sink.build_unreachable();
@@ -4506,6 +4538,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
 
                 self.sink.position_at_end(resume_exit_bb);
+                // Both a local resume and a resumed forward hand ownership
+                // back to the dispatcher. Only now can this entry run again.
+                self.sink.build_store(one_i8, resumed_out_ptr);
+                let null_p = self.sink.const_null(ptr_ty);
+                self.sink.build_store(null_p, unconsumed_k_slot);
+                let _ = self.emit_ev_set_disabled(ev_entry, old_disabled);
                 self.emit_fn_epilogue_cleanup(&hdl_ctx);
                 let null_ctrl = self.sink.const_null(ptr_ty);
                 self.sink.build_ret(null_ctrl);
@@ -11386,12 +11424,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         Ok(self.sink.build_load(inst_ty, val_ptr, "dp_val"))
                     }
                     EffectAbi::Capturing => {
-                        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                         let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
                         let exec_ctx = ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty));
                         let op_key = self.effect_op_key(op_decl, op_args);
-                        let (hdl_fn_opt, hdl_env) = self.emit_ev_lookup(exec_ctx, op_key, true);
-                        let hdl_fn = hdl_fn_opt.expect("capturing handler fn");
 
                         let args_ptr = if vals.is_empty() {
                             self.sink.const_null(ptr_ty)
@@ -11428,20 +11463,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             (slot, sz)
                         };
 
-                        let suspend_fn = self.declare_runtime_fn(
-                            "flurry_cont_suspend",
-                            &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty],
-                            i8_ty,
-                        );
-                        // OSDCU (Proposal 0004 §3.4): cancellation unwinds out-of-stack on S0
-                        // and never switches back into S, so `flurry_cont_suspend` only returns
-                        // on normal resume — ZERO post-suspend abort branches or CFG splitting!
-                        let _ = self.sink.build_call(
-                            suspend_fn,
-                            &[exec_ctx, hdl_fn, hdl_env, args_ptr, y_ptr, y_bytes],
-                            i8_ty,
-                            "cap_resumed_flag",
-                        );
+                        self.emit_capturing_request(exec_ctx, op_key, args_ptr, y_ptr, y_bytes);
                         if inst_ty_term == TermId::NEVER {
                             self.sink.build_trap();
                             self.sink.build_unreachable();
@@ -11813,6 +11835,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                             ctx.pending_capturing_handlers
                                 .push(PendingCapturingHandler {
+                                    op_key: op_key_u64,
                                     symbol: hdl_sym,
                                     arg_terms,
                                     y_term,
@@ -12292,14 +12315,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         )?;
                     }
                     if !ctx.terminated {
-                        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
-                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                        let one_i8 = self.sink.const_int(i8_ty, 1, false);
-                        self.sink.build_store(one_i8, cr.resumed_out_ptr);
-                        let null_p = self.sink.const_null(ptr_ty);
-                        self.sink.build_store(null_p, cr.unconsumed_k_slot);
-                        // Re-enable our capturing handler before resuming the suspended body!
-                        let _ = self.emit_ev_set_disabled(cr.ev_entry, cr.old_disabled);
                         self.sink.build_br(cr.resume_exit_bb);
                         ctx.terminated = true;
                     }
@@ -15618,6 +15633,35 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .build_call(lookup_fn, &[exec_ctx, key_val, null_p], ptr_ty, "ev_dp");
             (None, env_ptr)
         }
+    }
+
+    fn emit_capturing_request(
+        &mut self,
+        exec_ctx: LlvmValId,
+        op_key: u64,
+        args_ptr: LlvmValId,
+        y_ptr: LlvmValId,
+        y_bytes: LlvmValId,
+    ) {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let (hdl_fn_opt, hdl_env) = self.emit_ev_lookup(exec_ctx, op_key, true);
+        let hdl_fn = hdl_fn_opt.expect("capturing handler fn");
+        let suspend_fn = self.declare_runtime_fn(
+            "flurry_cont_suspend",
+            &[ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty],
+            i8_ty,
+        );
+        // OSDCU (Proposal 0004 §3.4): cancellation unwinds out-of-stack on S0
+        // and never switches back into S, so `flurry_cont_suspend` only returns
+        // on normal resume — ZERO post-suspend abort branches or CFG splitting!
+        let _ = self.sink.build_call(
+            suspend_fn,
+            &[exec_ctx, hdl_fn, hdl_env, args_ptr, y_ptr, y_bytes],
+            i8_ty,
+            "cap_resumed_flag",
+        );
     }
 
     fn emit_ev_set_disabled(&mut self, ev_entry: LlvmValId, val: LlvmValId) -> LlvmValId {
@@ -19352,6 +19396,7 @@ struct PendingCapturingBody {
 }
 
 struct PendingCapturingHandler {
+    op_key: u64,
     symbol: String,
     arg_terms: Vec<TermId>,
     y_term: TermId,
@@ -19369,7 +19414,6 @@ struct PendingCapturingHandler {
 struct CapturingResumeCtx {
     y_out_ptr: LlvmValId,
     y_term: TermId,
-    resumed_out_ptr: LlvmValId,
     resume_exit_bb: LlvmBlockId,
     unconsumed_k_slot: LlvmValId,
     k_local: Option<LocalIdx>,
