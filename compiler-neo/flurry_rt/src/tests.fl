@@ -537,6 +537,7 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     let first = d2.prev;
     let stop = d1.prev;
     var log_sum: usize = 0usize;
+    let log = log_sum.ref;
     let count =
         unsafe {
             flurry_osdc_unwind_with(
@@ -544,9 +545,9 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
                 NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
                 null,
                 |thunk, frame, mask, current| {
-                    let expected = if log_sum == 0usize { first } else { stop }
+                    let expected = if log.* == 0usize { first } else { stop }
                     std.panic.assert_eq(current.cleanup_head.*, expected);
-                    log_sum += thunk + frame + mask.as(usize);
+                    log.* += thunk + frame + mask.as(usize);
                 },
             )
         }
