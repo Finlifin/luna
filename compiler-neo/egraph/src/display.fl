@@ -84,20 +84,34 @@ pub fn write_slotted_egraph_sexpr(
                 std
                     .fmt
                     .format(
-                        "\n    (enode n{} (op {}) (ty {}) (state {})",
+                        "\n    (enode n{} (op {}) (sub-op {}) (ty {}) (state {})",
                         nid.index(),
                         nrow.op.name(),
+                        nrow.sub_op'tag_name,
                         ty_h,
                         nrow.state_mask,
                     );
             output.write_str(n_head.as_str())!;
-            if nrow.lhs_class is lc? do {
-                let ls = std.fmt.format(" (lhs e{})", eg.find(lc).index());
-                output.write_str(ls.as_str())!;
+            output.write_str(" (placement ")!;
+            write_slot_map_sexpr(eg, output, nrow.parent_slots)!;
+            output.write_str(")")!;
+            if nrow.lhs_class is child? do {
+                let label = std.fmt.format(" (lhs e{} ", eg.find(child).index());
+                output.write_str(label.as_str())!;
+                write_slot_map_sexpr(eg, output, nrow.lhs_slots)!;
+                output.write_str(")")!;
             }
-            if nrow.rhs_class is rc? do {
-                let rs = std.fmt.format(" (rhs e{})", eg.find(rc).index());
-                output.write_str(rs.as_str())!;
+            if nrow.rhs_class is child? do {
+                let label = std.fmt.format(" (rhs e{} ", eg.find(child).index());
+                output.write_str(label.as_str())!;
+                write_slot_map_sexpr(eg, output, nrow.rhs_slots)!;
+                output.write_str(")")!;
+            }
+            if nrow.extra_class is child? do {
+                let label = std.fmt.format(" (third e{} ", eg.find(child).index());
+                output.write_str(label.as_str())!;
+                write_slot_map_sexpr(eg, output, nrow.third_slots)!;
+                output.write_str(")")!;
             }
             if nrow.op.is_inline_const() {
                 let ims = std.fmt.format(" (imm {})", nrow.imm);

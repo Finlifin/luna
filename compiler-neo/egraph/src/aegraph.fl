@@ -80,6 +80,7 @@ pub enum AeSubOp {
     csinc_select,
     csinv_select,
     csneg_select,
+    slot_var,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
@@ -389,6 +390,7 @@ impl AeSubOp {
             .csinc_select => 49u16,
             .csinv_select => 50u16,
             .csneg_select => 51u16,
+            .slot_var => 52u16,
         }
     }
 
@@ -401,7 +403,7 @@ impl AeSubOp {
 
     pub pure fn op_cost(self) -> u16 {
         self match {
-            .none or .union_node => 0u16,
+            .none or .union_node or .slot_var => 0u16,
             .int_add
             or .int_sub
             or .int_neg

@@ -250,7 +250,7 @@ test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
 
     -- 2. 无捕获替换（闭合常量替换移除 target_slot，绝不误捕获 $s0！）
     let pair_app = AppliedId { class_id: e_a.class_id, slots: SmallSlotMap.from_pair(3u8, 7u8) }
-    let subst_closed = SlottedEGraph.substitute_slot(pair_app, 3u8, c1);
+    let subst_closed = ok_eg(eg.try_substitute_slot(pair_app, 3u16, c1));
     std.panic.assert_eq(subst_closed.slots.len, 1u8);
     std.panic.assert_eq(subst_closed.slots.get(0usize).unwrap(), 7u8);
 
@@ -6745,4 +6745,201 @@ test word_decider_checks_all_variables_guards_and_field_origins {
     var invalid = correct;
     invalid.rhs = RuleExpr { op: .int_udiv, a: .x, b: .y }
     std.panic.assert(verify_word_rule(invalid, arch).contains_err(RulePkgErr.SolverUnknown));
+}
+
+test slot_maps_preserve_ternary_binding_and_spilled_identifiers {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let stack = ok_eg(
+        eg.try_add_node(.stack_slot, .none, ty, null, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
+    );
+    let x = ok_eg(eg.try_add_slot_var(ty, 0u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+    let z = ok_eg(eg.try_add_slot_var_id(ty, SlotId.new(65534u16).unwrap()));
+    std.panic.assert(stack.class_id != x.class_id);
+    std.panic.assert(eg.class_row(stack.class_id).unwrap().canonical_slots.is_empty());
+    std.panic.assert_eq(eg.slot_at(z.slots, 0usize).unwrap(), 65534u16);
+    let high = ok_eg(eg.try_add_slot_var(ty, 254u8));
+    std.panic.assert_eq(eg.slot_at(high.slots, 0usize).unwrap(), 254u16);
+    let xyz = ok_eg(
+        eg.try_add_ternary_node(.int_binary, .int_madd, ty, x, y, z, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
+    );
+    let xyx = ok_eg(
+        eg.try_add_ternary_node(.int_binary, .int_madd, ty, x, y, x, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
+    );
+    std.panic.assert(xyz.class_id != xyx.class_id);
+    std.panic.assert_eq(xyz.slots.len_usize(), 3usize);
+    let row = eg.node_row(eg.class_row(xyz.class_id).unwrap().ref_node).unwrap();
+    let third = ok_eg(eg.try_compose_slots(xyz.slots, row.third_slots));
+    std.panic.assert(eg.slot_maps_eq(third, z.slots));
+    let wide = ok_eg(eg.try_identity_slot_map(17usize));
+    var reverse = Vec<SlotId>.new();
+    for i in 0u16..17u16 { reverse.push(SlotId.new(16u16 - i).unwrap()); }
+    let reversed = ok_eg(eg.try_slot_map(reverse.as_slice()));
+    let combined = ok_eg(eg.try_compose_slots(reversed, reversed));
+    std.panic.assert_eq(combined.len_usize(), 17usize);
+    std.panic.assert(eg.slot_maps_eq(combined, wide));
+    var invalid_slot = false;
+    let _ = eg.try_compose_slots(x.slots, wide)! {
+        EGraphErr.InvalidSlotId => { invalid_slot = true; SmallSlotMap.EMPTY },
+        _ => std.panic.panic("unexpected composition failure"),
+    }
+    std.panic.assert(invalid_slot);
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert(eg.find(xyz.class_id) != eg.find(xyx.class_id));
+}
+
+fn slot_binary(eg: *SlottedEGraph, ty: TypeId, op: AeSubOp, x: AppliedId, y: AppliedId) -> AppliedId {
+    ok_eg(eg.try_add_node(.int_binary, op, ty, x, y, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO))
+}
+
+fn has_sub_op(eg: *SlottedEGraph, root: AppliedId, op: AeSubOp) -> bool {
+    var cur = eg.class_row(root.class_id).unwrap().node_head;
+    while cur is id? do {
+        let node = eg.node_row(id).unwrap();
+        return true while node.sub_op == op;
+        cur = node.next_in_class;
+    }
+    false
+}
+
+test slot_permutation_and_parent_shrink_survive_rebuild_and_rollback {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let z = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    let diff = slot_binary(eg.ref, ty, .int_sub, x, y);
+    let reverse = slot_binary(eg.ref, ty, .int_sub, y, x);
+    let negated = ok_eg(
+        eg.try_add_node(.int_unary, .int_neg, ty, reverse, null, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
+    );
+    let p = slot_binary(eg.ref, ty, .int_mul, negated, z);
+    let q = slot_binary(eg.ref, ty, .int_mul, diff, z);
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    let killed = slot_binary(eg.ref, ty, .int_mul, y, zero);
+    let parent = slot_binary(eg.ref, ty, .int_add, killed, x);
+    let equivalent = slot_binary(eg.ref, ty, .int_add, zero, x);
+    let tx = eg.begin_tx();
+    let _ = ok_eg(eg.try_union_applied(diff, negated));
+    let _ = ok_eg(eg.try_union_applied(killed, zero));
+    let _ = ok_eg(eg.try_rebuild());
+    let aligned = ok_eg(eg.try_resolve(negated));
+    std.panic.assert(eg.slot_maps_eq(aligned.slots, diff.slots));
+    std.panic.assert_eq(eg.find(p.class_id), eg.find(q.class_id));
+    let rp = ok_eg(eg.try_resolve(p));
+    let rq = ok_eg(eg.try_resolve(q));
+    std.panic.assert(eg.slot_maps_eq(rp.slots, rq.slots));
+    let replay = slot_binary(eg.ref, ty, .int_mul, negated, z);
+    std.panic.assert_eq(replay.class_id, rp.class_id);
+    std.panic.assert(eg.slot_maps_eq(replay.slots, rp.slots));
+    let reduced = ok_eg(eg.try_resolve(parent));
+    std.panic.assert_eq(reduced.class_id, eg.find(equivalent.class_id));
+    std.panic.assert(eg.slot_maps_eq(reduced.slots, x.slots));
+    tx.rollback(eg.ref);
+    std.panic.assert(eg.find(p.class_id) != eg.find(q.class_id));
+    std.panic.assert(eg.find(parent.class_id) != eg.find(equivalent.class_id));
+    std.panic.assert_eq(ok_eg(eg.try_resolve(parent)).slots.len_usize(), 2usize);
+    std.panic.assert_eq(slot_binary(eg.ref, ty, .int_mul, negated, z), p);
+}
+
+test nested_rewrites_compare_slot_instantiations_before_fusing {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let one = ok_eg(eg.try_add_const(ty, 1u64));
+    let k = ok_eg(eg.try_add_const(ty, 6u64));
+    let r = ok_eg(eg.try_add_const(ty, 26u64));
+    let dec = slot_binary(eg.ref, ty, .int_sub, y, one);
+    let good = slot_binary(eg.ref, ty, .bit_and, y, dec);
+    let bad = slot_binary(eg.ref, ty, .bit_and, x, dec);
+    let left = slot_binary(eg.ref, ty, .bit_shl, x, k);
+    let right = slot_binary(eg.ref, ty, .bit_shr, y, r);
+    let mixed = slot_binary(eg.ref, ty, .bit_or, left, right);
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features.bmi1 = true;
+    let rules = build_phase1_certified_rule_pool(budget.active_features).unwrap();
+    budget.rule_mask = rules.activation_mask();
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    std.panic.assert(has_sub_op(eg.ref, good, .bit_blsr));
+    std.panic.assert(not has_sub_op(eg.ref, bad, .bit_blsr));
+    std.panic.assert(not has_sub_op(eg.ref, mixed, .bit_rotl));
+    std.panic.assert_eq(ok_eg(eg.try_resolve(bad)).slots.len_usize(), 2usize);
+}
+
+test nested_madd_instantiates_all_three_children_in_caller_order {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 8u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 17u8));
+    let acc = ok_eg(eg.try_add_slot_var(ty, 42u8));
+    let mul = slot_binary(eg.ref, ty, .int_mul, x, y);
+    let add = slot_binary(eg.ref, ty, .int_add, acc, mul);
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features = IsaFeatureMask.AARCH64_BASELINE;
+    let rules = build_phase1_certified_rule_pool(budget.active_features).unwrap();
+    budget.rule_mask = rules.activation_mask();
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+    var cur = eg.class_row(add.class_id).unwrap().node_head;
+    var saw = false;
+    while cur is nid? do {
+        let raw = eg.node_row(nid).unwrap();
+        cur = raw.next_in_class;
+        continue while raw.sub_op != .int_madd;
+        let fused = ok_eg(eg.try_instantiate_row(raw, add)).unwrap();
+        std.panic.assert(eg.slot_maps_eq(fused.lhs_slots, x.slots));
+        std.panic.assert(eg.slot_maps_eq(fused.rhs_slots, y.slots));
+        std.panic.assert(eg.slot_maps_eq(fused.third_slots, acc.slots));
+        saw = true;
+    }
+    std.panic.assert(saw);
+}
+
+test path_compression_keeps_old_occurrences_and_reverses_with_the_transaction {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    var cur = x;
+    for _ in 0usize..12usize {
+        let step = slot_binary(eg.ref, ty, .int_add, cur, zero);
+        let _ = ok_eg(eg.try_union_applied(step, cur));
+        cur = step;
+    }
+    let original_parent = eg.uf_parent.get(x.class_id.index()).unwrap();
+    let tx = eg.begin_tx();
+    let _ = ok_eg(eg.try_rebuild());
+    let rep = ok_eg(eg.try_resolve(x));
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), rep.class_id.raw_u32());
+    std.panic.assert(eg.slot_maps_eq(rep.slots, x.slots));
+    tx.rollback(eg.ref);
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), original_parent);
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert_eq(eg.uf_parent.get(x.class_id.index()).unwrap(), eg.find(x.class_id).raw_u32());
+}
+
+test identifying_instances_projects_the_entire_noncyclic_orbit {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    let x = ok_eg(eg.try_add_slot_var(ty, 3u8));
+    let y = ok_eg(eg.try_add_slot_var(ty, 7u8));
+    let z = ok_eg(eg.try_add_slot_var(ty, 9u8));
+    -- If f(x,y) = f(y,z) for every x,y,z, then f is closed. Intersecting
+    -- just once leaves y in different argument positions on opposite sides.
+    let a = slot_binary(eg.ref, ty, .int_sub, x, y);
+    let b = slot_binary(eg.ref, ty, .int_sub, y, z);
+    std.panic.assert_eq(a.class_id, b.class_id);
+    let _ = ok_eg(eg.try_union_applied(a, b));
+    let _ = ok_eg(eg.try_rebuild());
+    std.panic.assert(ok_eg(eg.try_resolve(a)).slots.is_empty());
+    std.panic.assert(ok_eg(eg.try_resolve(b)).slots.is_empty());
 }

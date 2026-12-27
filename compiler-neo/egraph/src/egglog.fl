@@ -811,7 +811,8 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    return 0u32 while eg.find(target.class_id).raw_u32() == pc.raw_u32();
+    return 0u32 while eg.find(target.class_id) == eg.find(pc);
+    return 0u32 while class_type_of(eg, pc) != class_type_of(eg, target.class_id);
     let _ = eg.try_union_applied(p_app, target)!;
     1u32
 }
@@ -837,7 +838,7 @@ fn try_saturate_unary_not(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    l_root: EClassId,
+    l_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
     A: Type,
@@ -845,6 +846,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
+    let l_root = eg.find(l_app.class_id);
     if class_const_val(eg, l_root) is raw_a? do {
         if eg.integers.*.mask(ty) is ty_mask? do {
             let fv = eg.integers.*.canonical(ty, bit_xor(bit_and(raw_a, ty_mask), ty_mask));
@@ -860,8 +862,9 @@ where
     var added: u32 = 0u32;
     var cur_ln = lcrow.node_head;
     while cur_ln is lnid? do {
-        let lnr = eg.node_row(lnid).unwrap();
-        cur_ln = lnr.next_in_class;
+        let source = eg.node_row(lnid).unwrap();
+        cur_ln = source.next_in_class;
+        let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
         continue while lnr.sub_op.code() != AeSubOp.bit_not.code();
         let inner_c? = lnr.lhs_class else { continue; }
         let inner_app = AppliedId { class_id: eg.find(inner_c), slots: lnr.lhs_slots }
@@ -958,12 +961,12 @@ where
     }
     var added: u32 = 0u32;
     if eff_r is rv? do {
-        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, l_root, rv)!;
+        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, l_app, rv)!;
         added += try_saturate_mul_const(eg, pc, p_app, row.ty, l_app, rv)!;
         return added;
     }
     if eff_l is lv? do {
-        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, r_root, lv)!;
+        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, r_app, lv)!;
         added += try_saturate_mul_const(eg, pc, p_app, row.ty, r_app, lv)!;
         return added;
     }
@@ -976,7 +979,7 @@ fn try_saturate_mul_reassoc(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    side_root: EClassId,
+    side_app: AppliedId,
     c2_raw: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
@@ -985,6 +988,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let side_root = eg.find(side_app.class_id);
     let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
     return 0u32 while c2 <= 1u64;
@@ -992,8 +996,9 @@ where
     var added: u32 = 0u32;
     var cur = scrow.node_head;
     while cur is snid? do {
-        let snr = eg.node_row(snid).unwrap();
-        cur = snr.next_in_class;
+        let source = eg.node_row(snid).unwrap();
+        cur = source.next_in_class;
+        let snr? = eg.try_instantiate_row(source, side_app)! else { continue; }
         continue while snr.sub_op.code() != AeSubOp.int_mul.code();
         let sl_c? = snr.lhs_class else { continue; }
         let sr_c? = snr.rhs_class else { continue; }
@@ -1133,7 +1138,7 @@ fn try_saturate_bmi1_bextr(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    l_root: EClassId,
+    l_app: AppliedId,
     mask_c: u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
@@ -1142,13 +1147,15 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let l_root = eg.find(l_app.class_id);
     let bit_len? = cont_low_mask_len(mask_c) else { return 0u32; }
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
     var added: u32 = 0u32;
     var cur_ln = lcrow.node_head;
     while cur_ln is lnid? do {
-        let lnr = eg.node_row(lnid).unwrap();
-        cur_ln = lnr.next_in_class;
+        let source = eg.node_row(lnid).unwrap();
+        cur_ln = source.next_in_class;
+        let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
         continue while lnr.sub_op.code() != AeSubOp.bit_shr.code();
         let ix_c? = lnr.lhs_class else { continue; }
         let is_c? = lnr.rhs_class else { continue; }
@@ -1169,7 +1176,7 @@ fn try_saturate_bmi1_and_side(
     p_app: AppliedId,
     ty: TypeId,
     other_app: AppliedId,
-    side_root: EClassId,
+    side_app: AppliedId,
     all_ones: ?u64,
     allow_andn: bool,
     allow_blsr: bool,
@@ -1180,12 +1187,14 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let side_root = eg.find(side_app.class_id);
     let scrow? = eg.class_row(side_root) else { return 0u32; }
     var added: u32 = 0u32;
     var cur = scrow.node_head;
     while cur is snid? do {
-        let snr = eg.node_row(snid).unwrap();
-        cur = snr.next_in_class;
+        let source = eg.node_row(snid).unwrap();
+        cur = source.next_in_class;
+        let snr? = eg.try_instantiate_row(source, side_app)! else { continue; }
         let sl_c? = snr.lhs_class else { continue; }
         if allow_andn and snr.sub_op.code() == AeSubOp.bit_not.code() {
             let y_app = AppliedId { class_id: eg.find(sl_c), slots: snr.lhs_slots }
@@ -1196,6 +1205,7 @@ where
         let sr_c? = snr.rhs_class else { continue; }
         if allow_blsr and snr.sub_op.code() == AeSubOp.int_sub.code() {
             continue while eg.find(sl_c).raw_u32() != other_app.class_id.raw_u32()
+                or not eg.slot_maps_eq(snr.lhs_slots, other_app.slots)
                 or class_const_val(eg, sr_c) != 1u64;
             let blsr_app = try_add_pure_unary(eg, .bit_blsr, ty, other_app)!;
             added += try_union_if_distinct(eg, pc, p_app, blsr_app)!;
@@ -1265,7 +1275,7 @@ where
             }
         }
         if rules.allows(.bextr, eg.integers.*.width(row.ty)) {
-            let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, eff_mask)!;
+            let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_app, eff_mask)!;
             added += u;
             fired += u;
         }
@@ -1281,7 +1291,7 @@ where
                 p_app,
                 row.ty,
                 l_app,
-                r_root,
+                r_app,
                 all_ones,
                 allow_andn,
                 allow_blsr,
@@ -1293,7 +1303,7 @@ where
                 p_app,
                 row.ty,
                 r_app,
-                l_root,
+                l_app,
                 all_ones,
                 allow_andn,
                 allow_blsr,
@@ -1310,7 +1320,7 @@ fn try_saturate_int_madd_side(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    mul_root: EClassId,
+    mul_app: AppliedId,
     acc_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
@@ -1319,12 +1329,14 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let mul_root = eg.find(mul_app.class_id);
     let mcrow? = eg.class_row(mul_root) else { return 0u32; }
     var added: u32 = 0u32;
     var cur = mcrow.node_head;
     while cur is mnid? do {
-        let mnr = eg.node_row(mnid).unwrap();
-        cur = mnr.next_in_class;
+        let source = eg.node_row(mnid).unwrap();
+        cur = source.next_in_class;
+        let mnr? = eg.try_instantiate_row(source, mul_app)! else { continue; }
         continue while mnr.sub_op.code() != AeSubOp.int_mul.code();
         let a_c? = mnr.lhs_class else { continue; }
         let b_c? = mnr.rhs_class else { continue; }
@@ -1357,7 +1369,7 @@ fn try_saturate_bit_sbfx(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    l_root: EClassId,
+    l_app: AppliedId,
     eff_r: ?u64,
 ) -> ![AllocErr, EGraphErr] u32
 where
@@ -1366,6 +1378,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let l_root = eg.find(l_app.class_id);
     let r_amt? = eff_r else { return 0u32; }
     let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
@@ -1374,8 +1387,9 @@ where
     var added: u32 = 0u32;
     var cur = lcrow.node_head;
     while cur is lnid? do {
-        let lnr = eg.node_row(lnid).unwrap();
-        cur = lnr.next_in_class;
+        let source = eg.node_row(lnid).unwrap();
+        cur = source.next_in_class;
+        let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
         continue while lnr.sub_op.code() != AeSubOp.bit_shl.code();
         let ix_c? = lnr.lhs_class else { continue; }
         let il_c? = lnr.rhs_class else { continue; }
@@ -1398,8 +1412,8 @@ fn try_saturate_bit_or_extr(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    l_root: EClassId,
-    r_root: EClassId,
+    l_app: AppliedId,
+    r_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
     A: Type,
@@ -1407,6 +1421,8 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let r_root = eg.find(r_app.class_id);
+    let l_root = eg.find(l_app.class_id);
     let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
@@ -1414,8 +1430,9 @@ where
     var added: u32 = 0u32;
     var cur_ln = lcrow.node_head;
     while cur_ln is lnid? do {
-        let lnr = eg.node_row(lnid).unwrap();
-        cur_ln = lnr.next_in_class;
+        let source = eg.node_row(lnid).unwrap();
+        cur_ln = source.next_in_class;
+        let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
         continue while lnr.sub_op.code() != AeSubOp.bit_shr.code();
         let lx_c? = lnr.lhs_class else { continue; }
         let lk_c? = lnr.rhs_class else { continue; }
@@ -1424,12 +1441,14 @@ where
         let lx_root = eg.find(lx_c);
         var cur_rn = rcrow.node_head;
         while cur_rn is rnid? do {
-            let rnr = eg.node_row(rnid).unwrap();
-            cur_rn = rnr.next_in_class;
+            let source = eg.node_row(rnid).unwrap();
+            cur_rn = source.next_in_class;
+            let rnr? = eg.try_instantiate_row(source, r_app)! else { continue; }
             continue while rnr.sub_op.code() != AeSubOp.bit_shl.code();
             let rx_c? = rnr.lhs_class else { continue; }
             let rk_c? = rnr.rhs_class else { continue; }
-            continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32();
+            continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32()
+                or not eg.slot_maps_eq(lnr.lhs_slots, rnr.lhs_slots);
             let rv? = class_const_val(eg, rk_c) else { continue; }
             continue while rv != w64 - kv;
             let lx_app = AppliedId { class_id: lx_root, slots: lnr.lhs_slots }
@@ -1447,8 +1466,8 @@ fn try_saturate_bit_or_rotl(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    l_root: EClassId,
-    r_root: EClassId,
+    l_app: AppliedId,
+    r_app: AppliedId,
 ) -> ![AllocErr, EGraphErr] u32
 where
     A: Type,
@@ -1456,6 +1475,8 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let r_root = eg.find(r_app.class_id);
+    let l_root = eg.find(l_app.class_id);
     let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
@@ -1463,8 +1484,9 @@ where
     var added: u32 = 0u32;
     var cur_ln = lcrow.node_head;
     while cur_ln is lnid? do {
-        let lnr = eg.node_row(lnid).unwrap();
-        cur_ln = lnr.next_in_class;
+        let source = eg.node_row(lnid).unwrap();
+        cur_ln = source.next_in_class;
+        let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
         continue while lnr.sub_op.code() != AeSubOp.bit_shl.code();
         let lx_c? = lnr.lhs_class else { continue; }
         let lk_c? = lnr.rhs_class else { continue; }
@@ -1473,12 +1495,14 @@ where
         let lx_root = eg.find(lx_c);
         var cur_rn = rcrow.node_head;
         while cur_rn is rnid? do {
-            let rnr = eg.node_row(rnid).unwrap();
-            cur_rn = rnr.next_in_class;
+            let source = eg.node_row(rnid).unwrap();
+            cur_rn = source.next_in_class;
+            let rnr? = eg.try_instantiate_row(source, r_app)! else { continue; }
             continue while rnr.sub_op.code() != AeSubOp.bit_shr.code();
             let rx_c? = rnr.lhs_class else { continue; }
             let rk_c? = rnr.rhs_class else { continue; }
-            continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32();
+            continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32()
+                or not eg.slot_maps_eq(lnr.lhs_slots, rnr.lhs_slots);
             let rv? = class_const_val(eg, rk_c) else { continue; }
             continue while rv != w64 - kv;
             let lx_app = AppliedId { class_id: lx_root, slots: lnr.lhs_slots }
@@ -1495,7 +1519,7 @@ fn try_saturate_add_sub_reassoc(
     pc: EClassId,
     p_app: AppliedId,
     ty: TypeId,
-    side_root: EClassId,
+    side_app: AppliedId,
     c2_raw: u64,
     outer_is_sub: bool,
 ) -> ![AllocErr, EGraphErr] u32
@@ -1505,6 +1529,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    let side_root = eg.find(side_app.class_id);
     let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
     return 0u32 while c2 == 0u64;
@@ -1512,8 +1537,9 @@ where
     var added: u32 = 0u32;
     var cur = scrow.node_head;
     while cur is snid? do {
-        let snr = eg.node_row(snid).unwrap();
-        cur = snr.next_in_class;
+        let source = eg.node_row(snid).unwrap();
+        cur = source.next_in_class;
+        let snr? = eg.try_instantiate_row(source, side_app)! else { continue; }
         let inner_is_add = snr.sub_op.code() == AeSubOp.int_add.code();
         let inner_is_sub = snr.sub_op.code() == AeSubOp.int_sub.code();
         continue while not inner_is_add and not inner_is_sub;
@@ -1604,7 +1630,7 @@ where
             return try_union_if_distinct(eg, pc, p_app, zero_app)!;
         }
         if eff_r is rv? do {
-            return try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_root, rv, true)!;
+            return try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_app, rv, true)!;
         }
         return 0u32;
     }
@@ -1616,9 +1642,9 @@ where
     }
     var added: u32 = 0u32;
     if eff_r is rv? do {
-        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_root, rv, false)!;
+        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_app, rv, false)!;
     } else if eff_l is lv? do {
-        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, r_root, lv, false)!;
+        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, r_app, lv, false)!;
     }
     added
 }
@@ -1647,8 +1673,9 @@ where
     var added: u32 = 0u32;
     var cur = scrow.node_head;
     while cur is snid? do {
-        let snr = eg.node_row(snid).unwrap();
-        cur = snr.next_in_class;
+        let source = eg.node_row(snid).unwrap();
+        cur = source.next_in_class;
+        let snr? = eg.try_instantiate_row(source, side_app)! else { continue; }
         continue while snr.sub_op.code() != sub.code();
         let sl_c? = snr.lhs_class else { continue; }
         let sr_c? = snr.rhs_class else { continue; }
@@ -1751,8 +1778,9 @@ where
         if eg.class_row(l_root) is lcrow? do {
             var cur = lcrow.node_head;
             while cur is lnid? do {
-                let lnr = eg.node_row(lnid).unwrap();
-                cur = lnr.next_in_class;
+                let source = eg.node_row(lnid).unwrap();
+                cur = source.next_in_class;
+                let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
                 continue while lnr.sub_op.code() != AeSubOp.int_neg.code();
                 if lnr.lhs_class is inner_c? do {
                     let inner_app = AppliedId { class_id: eg.find(inner_c), slots: lnr.lhs_slots }
@@ -1776,8 +1804,9 @@ where
         if eg.class_row(l_root) is lcrow? do {
             var cur = lcrow.node_head;
             while cur is lnid? do {
-                let lnr = eg.node_row(lnid).unwrap();
-                cur = lnr.next_in_class;
+                let source = eg.node_row(lnid).unwrap();
+                cur = source.next_in_class;
+                let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
                 continue while lnr.sub_op.code() != AeSubOp.scalar_conv.code()
                     or lnr.ty.term().raw_u32() != row.ty.term().raw_u32()
                     or lnr.imm != row.imm;
@@ -1797,8 +1826,9 @@ where
         if eg.class_row(l_root) is lcrow? do {
             var cur = lcrow.node_head;
             while cur is lnid? do {
-                let lnr = eg.node_row(lnid).unwrap();
-                cur = lnr.next_in_class;
+                let source = eg.node_row(lnid).unwrap();
+                cur = source.next_in_class;
+                let lnr? = eg.try_instantiate_row(source, l_app)! else { continue; }
                 continue while lnr.sub_op.code() != AeSubOp.ptr_field.code();
                 let base_c? = lnr.lhs_class else { continue; }
                 let base_app = AppliedId { class_id: eg.find(base_c), slots: lnr.lhs_slots }
@@ -2022,8 +2052,10 @@ where
             fuel += 1u32;
 
             let nid = ENodeId.from_index(i).unwrap();
-            let row = eg.node_row(nid).unwrap();
-            let pc = eg.find(row.parent_class);
+            let raw = eg.node_row(nid).unwrap();
+            let pc = eg.find(raw.parent_class);
+            let p_app = AppliedId { class_id: pc, slots: eg.class_row(pc).unwrap().canonical_slots }
+            let row? = eg.try_instantiate_row(raw, p_app)! else { continue; }
 
             if row.op.code() == FlowOpKind.const_int.code() {
                 continue while eg.integers.*.mask(row.ty).is_none();
@@ -2031,13 +2063,12 @@ where
                 db.try_assert_bit_range(BitRangeFact.exact_const(pc, constant))!;
                 continue;
             }
-            continue while row.is_effectful;
+            continue while row.is_effectful or row.is_barrier or row.bound_slot.is_some();
             let lc? = row.lhs_class else { continue; }
             let l_root = eg.find(lc);
-            let p_app = AppliedId { class_id: pc, slots: eg.class_row(pc).unwrap().canonical_slots }
             if row.rhs_class.is_none() and row.extra_class.is_none() {
                 if row.sub_op.code() == AeSubOp.bit_not.code() {
-                    rewrites += try_saturate_unary_not(eg, db, pc, p_app, row.ty, l_root)!;
+                    rewrites += try_saturate_unary_not(eg, db, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots })!;
                 } else if
                     row.sub_op.code() == AeSubOp.int_neg.code()
                         or row.sub_op.code() == AeSubOp.scalar_conv.code()
@@ -2162,7 +2193,7 @@ where
                 },
                 .bit_sar => {
                     if active_rules.allows(.sbfx, eg.integers.*.width(row.ty)) {
-                        let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, l_root, eff_r)!;
+                        let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, AppliedId { class_id: l_root, slots: row.lhs_slots }, eff_r)!;
                         rewrites += u;
                         pool_fired += u;
                     }
@@ -2226,9 +2257,9 @@ where
                                     lv,
                                 )!;
                             }
-                            rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!;
+                            rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_app, r_app)!;
                             if active_rules.allows(.extr, eg.integers.*.width(row.ty)) {
-                                let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_root, r_root)!;
+                                let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_app, r_app)!;
                                 rewrites += u;
                                 pool_fired += u;
                             }
@@ -2240,8 +2271,8 @@ where
                     if active_rules.allows(.madd, eg.integers.*.width(row.ty)) {
                         let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
                         let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                        let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_root, r_app)!;
-                        let u2 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, r_root, l_app)!;
+                        let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_app, r_app)!;
+                        let u2 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, r_app, l_app)!;
                         rewrites += u1 + u2;
                         pool_fired += u1 + u2;
                     }
