@@ -288,7 +288,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         u.scheduler.commit(pending);
         u.ptc.rollback(evidence);
-        if not tail and fc.pool.tag_of(self.value_type(result).core) == RawTermTag.error_qualified {
+        if not tail {
+            self.check_unused_error(result)!;
+        }
+        result
+    }
+
+    fn check_unused_error(*self, result: ExprId) -> !ElabErr void {
+        let t = self.value_operand(self.value_type(result)).unwrap_or(self.value_type(result));
+        if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
             return error self
                 .reject(
                     .InvalidExpression,
@@ -297,7 +305,16 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     .hint = "propagate it with `!` or handle the error explicitly",
                 );
         }
-        result
+    }
+
+    -- An if without an alternative produces void on both paths.
+    -- Preserve evaluation and cleanup of a discarded value, while
+    -- requiring explicit handling of an error result as in a statement.
+    fn effect_only_arm(*self, n: HirNode, result: ExprId) -> !ElabErr ExprId {
+        let t = self.value_type(result);
+        return result while t.core == TermId.ty_void or t.core == TermId.ty_noreturn;
+        self.check_unused_error(result)!;
+        self.emit(n, RawOp.discard_op, result.raw_u32().as(u64), ty(TermId.ty_void))
     }
 
     fn block(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
@@ -823,7 +840,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        let result = if no is e? do { self.joined(yes, e)! } else { ty(TermId.ty_void) }
+        let result = if no is e? do {
+            self.joined(yes, e)!
+        } else {
+            yes = self.effect_only_arm(n, yes)!;
+            ty(TermId.ty_void)
+        }
         let items = [BodyOperand.expr(yes), BodyOperand.word(encoded(no))];
         self
             .unit
@@ -867,7 +889,11 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let expected = if two { want } else { null }
 
         if self.selected_condition(condition) is chosen? do {
-            return self.check(success, expected) while chosen;
+            if chosen {
+                let value = self.check(success, expected)!;
+                return value while two;
+                return self.effect_only_arm(n, value);
+            }
             return self.check(self.child(n, 2usize)!, want) while two;
 
             return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -1475,6 +1501,15 @@ test pattern_loops_dispatch_once_and_break_on_failure {
     std.panic.assert(wrong matches error _);
     let ordinary = expr_tests.program("fn run(n:?u32) { while n { break; } }", code.ref);
     std.panic.assert(ordinary matches error ElabErr.TypeMismatch);
+}
+
+test one_armed_conditionals_discard_values_but_require_error_handling {
+    var code = 0u16;
+    let value = expr_tests.program("fn run(c:bool) { if c { 3u32 } }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(value.ref, RawOp.discard_op));
+    let bad = "enum SendErr { Failed } fn send() -> !SendErr void; fn run(c:bool) { if c { send() } }";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
+    std.panic.assert_eq(code, 2245u16);
 }
 
 test if_else_bidirectional_null_inference_lifts_payload_and_optional {

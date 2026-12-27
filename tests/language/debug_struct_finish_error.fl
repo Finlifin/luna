@@ -1,0 +1,29 @@
+use builtin.fmt.{ByteWriter, Formatter, FormatErr}
+use std.prelude.*;
+
+enum OutputErr { Closed }
+struct ClosingWriter { rejected: bool }
+
+impl ByteWriter for ClosingWriter {
+    assoc Err: Type = OutputErr;
+
+    fn write_byte(*self, byte: u8) -> !OutputErr void {
+        if byte == 125u8 {
+            self.rejected.* = true;
+            return error OutputErr.Closed;
+        }
+    }
+}
+
+test debug_struct_propagates_the_closing_brace_failure {
+    var output = ClosingWriter { rejected: false }
+    var formatter = Formatter<ClosingWriter>.new(output.ref);
+    var item = formatter.debug_struct("Record");
+    let value = 7u32;
+    let _ = item.field("id", value.ref);
+    let failed = item.finish() match {
+        _! => false,
+        error err => err == FormatErr.WriteFailed,
+    }
+    std.panic.assert(failed and output.rejected);
+}

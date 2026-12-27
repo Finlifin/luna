@@ -549,9 +549,9 @@ where
                     f.indent.* = f.indent.* - 1;
                 }
                 f.write_indent()!;
-                f.write_str("}")
+                f.write_str("}")!;
             } else {
-                f.write_str(" }")
+                f.write_str(" }")!;
             }
         }
     }
