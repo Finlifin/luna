@@ -55,6 +55,49 @@ fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: Optimizat
 }
 
 #[test]
+fn trait_default_associated_calls_keep_the_member_contract() {
+    let dir = fresh_temp_dir("trait-default-associated-call");
+    let source = r#"use std.prelude.*;
+
+pub trait Lookup {
+    fn by_name(name: str) -> usize
+    where
+        outcomes read(name);
+
+    fn by_tag(comptime field: Symbol) -> usize
+    where
+        outcomes empty_effect(),
+    {
+        Self.by_name(field'tag_name)
+    }
+
+    fn forward(input: str) -> usize
+    where
+        outcomes read(input),
+    {
+        Self.by_name(input)
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "observe", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let system = source.replace("read(name)", "system()");
+    let (errors, diagnostics) = check_case(&dir, "system", &system);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("system()"),
+        "{diagnostics}"
+    );
+
+    let omitted = source.replace("read(input)", "empty_effect()");
+    let (errors, diagnostics) = check_case(&dir, "missing_read", &omitted);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("read(input)"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn typed_range_params_track_the_killed_buffer_projection() {
     let dir = fresh_temp_dir("typed-range-params");
     let pair = "use std.prelude.*;\nstruct Pair { left: Vec<u32>, right: Vec<u32> }\n";
