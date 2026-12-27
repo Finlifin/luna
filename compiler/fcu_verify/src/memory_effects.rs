@@ -14222,8 +14222,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // compact list of physical holes, possibly shared or elided.
                     let mut relocated = fp.clone();
                     let pool = &self.pt.fcu.pool;
-                    if let ExprView::FunctionInstance { arguments, .. } =
-                        self.body.expr_view(callee_expr)
+                    // Trait members store the same canonical clause inputs as
+                    // function instances. The receiver is not a clause input.
+                    let arguments = match self.body.expr_view(callee_expr) {
+                        ExprView::FunctionInstance { arguments, .. } => Some(arguments),
+                        ExprView::TraitMethod {
+                            member,
+                            method_arguments,
+                            ..
+                        } if member == callee_decl => Some(method_arguments),
+                        _ => None,
+                    };
+                    if let Some(arguments) = arguments
                         && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
                         && let Some((index, _)) =
                             fcu_tyres::decode_param_decls(pool, sig.type_params)

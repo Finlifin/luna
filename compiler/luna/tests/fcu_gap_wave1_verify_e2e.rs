@@ -1419,3 +1419,45 @@ fn delegated_trait_effects_preserve_unrelated_reads() {
         "the callee's independent read still needs a declared outcome",
     );
 }
+
+#[test]
+fn delegated_trait_effects_relocate_runtime_clause_arguments() {
+    let source = r#"use std.mem.{Allocator, DefaultAllocator, alloc_effect}
+
+pub trait Sink {
+    fn put(value: u8) -> void
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes alloc_effect(allocator);
+}
+
+pub fn write_byte(value: u8) -> void
+where
+    T :- Sink,
+    outcomes heap_effect(),
+{
+    T.as(Sink).put(value);
+}
+"#;
+    let implicit = check_source("effect_trait_allocator_default", source);
+    assert_eq!(implicit.error_count, 0, "{:?}", implicit.diagnostics);
+    let custom = source
+        .replace(
+            "T :- Sink,",
+            "T :- Sink, A :- Allocator, quote alloc: lift *A,",
+        )
+        .replace("put(value);", "put<.A = A, .allocator = alloc>(value);");
+    let invalid = check_source("effect_trait_allocator_unbound", &custom);
+    assert_has_error_code(
+        &invalid,
+        7301,
+        "a non-default allocator still needs its own state effect",
+    );
+    let valid = check_source(
+        "effect_trait_allocator_bound",
+        &custom.replace("outcomes heap_effect()", "outcomes alloc_effect(alloc)"),
+    );
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+}
