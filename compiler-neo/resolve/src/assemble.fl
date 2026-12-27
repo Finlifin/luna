@@ -10,6 +10,7 @@ use expansion.{Changes, expand_file}
 use imports.{Import, collect_import, link_imports}
 use luna_base.{
     CompilerDiag,
+    DeclId,
     DiagSpan,
     ExtraSlice,
     ModuleId,
@@ -87,11 +88,12 @@ impl Builder {
         name: SymId,
         vis: Visibility,
         .identity: luna_base.Digest128 = luna_base.Digest128.ZERO,
+        .container: ?DeclId = null,
     ) -> !ResolveErr ModuleId {
         deliver_domain_alloc<
             DefaultAllocator.default>(
             ResolveErr,
-            self.tree.add_module(pkg, parent, name, vis, .identity = identity),
+            self.tree.add_module(pkg, parent, name, vis, .identity = identity, .container = container),
         )
     }
 
@@ -212,6 +214,27 @@ impl Builder {
         mounts
     }
 
+    fn static_type(
+        ast: *AstTree<map, file>,
+        node: AstId,
+    ) -> bool where quote map: *SourceMap, quote file: FileId {
+        return false while not (ast.tag(node) matches .item_struct? or .item_enum? or .item_union?);
+        for i in 0usize..ast.child_count(node) {
+            let child = ast.child(node, i).unwrap();
+            if
+                ast.tag(child)
+                    matches .clause_param?
+                    or .clause_requires?
+                    or .clause_ensures?
+                    or .clause_decreases?
+                    or .clause_outcomes?
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn item(
         *self,
         ast: *AstTree<map, file>,
@@ -278,9 +301,15 @@ impl Builder {
             _ => BindingTarget.decl(id),
         }
 
-        self.bind(module, sym, target, vis)!;
+        var inner: ?ModuleId = null;
+        if Self.static_type(ast, node) {
+            let pkg = self.tree.modules[module.index()].pkg.*;
+            inner = self.module(pkg, module, sym, vis, .container = id)!;
+        } else {
+            self.bind(module, sym, target, vis)!;
+        }
         self.tree.items[id.index()].canonical.* = ExportSlotKey { module: module, name: sym }
-        null
+        inner
     }
 
     fn report_error(*self, diag: CompilerDiag) -> #emit_diag void {
@@ -347,8 +376,8 @@ impl Builder {
                 name_site = tree.token_span(focus).unwrap_or(span);
             }
 
-            -- Only module items enter the queue. Inspect direct children of
-            -- nominal declarations here without adding their members to it.
+            -- Mounts are owned by the nominal declaration even when the
+            -- container is generic and has no independent static scope.
             let tag = tree.tag(node);
             if not self.tree.expansions.is_empty() {
                 let view = AstNodeView<map, file, .tree = tree> { id: node }
@@ -442,7 +471,11 @@ impl Builder {
 
             let inner? = result else { continue; }
             for j in 0usize..tree.child_count(node) {
-                queue.push((inner, tree.child(node, j).unwrap(), origin));
+                let child = tree.child(node, j).unwrap();
+                let view = AstNodeView<map, file, .tree = tree> { id: child }
+                let .item(_) = view else { continue; }
+                continue while tag != AstTag.item_mod and tree.tag(child) == AstTag.item_impl_use;
+                queue.push((inner, child, origin));
             }
         }
 

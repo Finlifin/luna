@@ -59,7 +59,7 @@ where
         }
         if frame.tag == AstTag.expr_projection and node.name.is_some() {
             if self.child_expr(node.children, 0usize) is source? do {
-                if self.qualifier(source) is module? do {
+                if self.qualifier(source, node.name.unwrap()) is module? do {
                     return self.static_name(frame, node.name.unwrap(), module);
                 }
             }

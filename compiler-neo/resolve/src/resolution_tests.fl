@@ -1382,3 +1382,89 @@ test template_and_construction_rounds_preserve_parser_warnings_once {
     std.panic.assert_eq(issues[0usize].code.*, diag_codes.W2901);
     std.panic.assert_eq(issues[0usize].primary.start.*, text.find("(x)").unwrap().as(u32));
 }
+
+test nominal_imports_preserve_declaration_identity_and_parent_scopes {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let name = sym(strings.ref, "example");
+    let file =
+        sources
+            .add(
+                "lib.fl",
+                "pub struct Token {} pub struct Outer { pub struct Token {} "
+                "pub enum Inner { ready, pub use .Token as Parent; "
+                "pub union Payload { pub use ..Token as Grand; bits: u32, } } } "
+                "use Outer as Alias; use Alias.Inner.Parent as First; use Outer.Inner.Payload.Grand as Second;",
+            );
+    let packages = [PackageSources.new(pkg, name, file)];
+    let resolved = build(packages.as_slice(), sources.ref, strings.ref)! {
+        _ => std.panic.panic("nested import"),
+    }
+    let tree = resolved.ref.tree;
+    let root = tree.package_root(pkg).unwrap();
+    let first = tree.local(root, sym(strings.ref, "First")).unwrap().target;
+    let second = tree.local(root, sym(strings.ref, "Second")).unwrap().target;
+    let token = sym(strings.ref, "Token");
+    std.panic.assert(first == second and first != tree.local(root, token).unwrap().target);
+    let .decl(id) = first else { std.panic.panic("lost nominal identity"); }
+    let (scope, original) = tree.canonical_decl(id).unwrap();
+    std.panic.assert(original == token and tree.get(scope).unwrap().parent == root);
+    std.panic.assert(tree.local(root, sym(strings.ref, "Inner")).is_none());
+
+    let meta = scopes.FlresMeta {
+        abi_hash: luna_base.Digest128.ZERO,
+        upstream_key: luna_base.Digest256.blake3_str("static paths"),
+        flimg_merkle: luna_base.Digest256.blake3_str("static paths image"),
+        standalone: true,
+        sysroot_count: 0u32,
+        upstream_decl_end: resolved.next_decl_raw,
+        protocols: Vec<scopes.FlresProtocolEntry>.new(),
+        deferred_sources: Vec<scopes.FlresDeferredSource>.new(),
+        package_names: Vec<SymId>.new(),
+        module_paths: Vec<SymId>.new(),
+    }
+    let bytes = scopes.encode_flres(resolved.ref, meta.ref, sources.ref, strings.ref).unwrap();
+    var pool = StringPool.new();
+    var remap = SourceMap.new();
+    var cached = scopes.decode_flres(bytes.as_slice(), remap.ref, pool.ref).unwrap();
+    let route = [sym(pool.ref, "Alias"), sym(pool.ref, "Inner"), sym(pool.ref, "Parent")];
+    let hit = cached.base.tree.resolve_path(root, PathAnchor.local_anchor, route.as_slice()).unwrap();
+    std.panic.assert_eq(hit.unwrap(), first);
+}
+
+test generic_containers_and_private_members_are_not_public_import_paths {
+    for
+        (source, expected) in [
+            ("struct Box where T { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
+            ("struct Box where requires true { struct Item {} } use Box.Item;", ResolveErr.InvalidPath),
+            ("struct Box { private struct Item {} } use Box.Item.*;", ResolveErr.PrivateImport),
+        ]
+    {
+        var sources = SourceMap.new();
+        var strings = StringPool.new();
+        let file = sources.add("lib.fl", source);
+        let packages =
+            [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "example"), file)];
+        let _ = build(packages.as_slice(), sources.ref, strings.ref)! {
+            err => {
+                std.panic.assert(err == expected);
+                continue;
+            },
+        }
+        std.panic.panic("invalid import accepted {}", source);
+    }
+}
+
+test private_nominal_leaf_reports_access_error_during_recovery {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    let file = sources.add("lib.fl", "struct Box { private struct Item {} } use Box.Item;");
+    let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "example"), file)];
+    var diags = Vec<CompilerDiag>.new();
+    let _ = build_package_set_base(packages.as_slice(), sources.ref, strings.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    std.panic.assert_eq(diags.len(), 1usize);
+    std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
+}

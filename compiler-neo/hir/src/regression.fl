@@ -1357,3 +1357,43 @@ test block_imports_report_invalid_paths_and_delay_glob_conflicts_until_use {
         std.panic.assert(lower_issues(source.as_str()).is_empty());
     }
 }
+
+test nested_type_relative_imports_bind_the_inner_token_and_keep_impl_projections {
+    var strings = StringPool.new();
+    let hir =
+        build(
+            "struct Token {} struct Outer { struct Token {} struct Inner { use .Token; "
+            "fn token() -> Token { Token {} } } } "
+            "fn read() { use Outer as Scope; use Scope.Token as T; let _ = T; "
+            "let _ = Outer.Token; let _ = Outer.method(); }",
+            strings.ref,
+        );
+    let token = strings.lookup("Token").unwrap();
+    var nested: ?u64 = null;
+    for owner in hir.owners_slice() {
+        if owner.*.name == token and owner.*.lexical_parent.is_some() {
+            nested = owner.*.decl_id.raw_u32().as(u64);
+        }
+    }
+    var hits = 0usize;
+    var alias = false;
+    var projection = false;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        let tag = hir.expr_tag(expr).unwrap();
+        if node.name == strings.lookup("method") {
+            projection = tag == .projection;
+        }
+        continue while tag != .resolved_def;
+        if node.name == token or node.name == strings.lookup("T") {
+            std.panic.assert_eq(hir.expr_raw_data(expr).unwrap(), nested.unwrap());
+            if node.name == token {
+                hits += 1usize;
+            } else {
+                alias = true;
+            }
+        }
+    }
+    std.panic.assert(hits >= 3usize and alias and projection);
+}

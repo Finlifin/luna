@@ -217,17 +217,12 @@ where
                 return null;
             }
             if i + 1usize < route.len() {
-                current = item match {
-                    .module_ref(child) => child,
-                    .package_ref(pkg) => {
-                        let root? = tree.package_root(pkg) else { return null; }
-                        root
-                    },
+                current = tree.as_module(item)! {
                     _ => {
                         self
                             .complain(
                                 stmt,
-                                "expected a module in the import path",
+                                "expected a static container in the import path",
                                 .code = diag_codes.E4003,
                             )!;
                         return null;
@@ -399,14 +394,14 @@ where
             let target? = self.local_use_target(frame, stmt, dots, route.as_slice())! else { continue; }
             let glob? = wildcard else { continue; }
             if glob {
-                let scope = target match {
-                    .module_ref(child) => child,
-                    .package_ref(pkg) => {
-                        let root? = self.resolved.*.tree.package_root(pkg) else { continue; }
-                        root
-                    },
+                let scope = self.resolved.*.tree.as_module(target)! {
                     _ => {
-                        self.complain(stmt, "wildcard import requires a module", .code = diag_codes.E4003)!;
+                        self
+                            .complain(
+                                stmt,
+                                "wildcard import requires a static container",
+                                .code = diag_codes.E4003,
+                            )!;
                         continue;
                     },
                 }
@@ -600,9 +595,18 @@ where
         self.static_name(frame, name, null)
     }
 
-    fn qualifier(*self, id: HirExprId) -> ?ModuleId {
-        return null while self.hir.*.expr_tag(id) != HirExprTag.resolved_module;
-        ModuleId.new(self.hir.*.expr_raw_data(id)?.as(u32))
+    fn qualifier(*self, id: HirExprId, name: SymId) -> ?ModuleId {
+        let tag = self.hir.*.expr_tag(id)?;
+        let raw = self.hir.*.expr_raw_data(id)?.as(u32);
+        return ModuleId.new(raw) while tag == HirExprTag.resolved_module;
+        return null while tag != HirExprTag.resolved_def;
+        let tree = self.resolved.*.tree;
+        let scope = tree.member_scope(luna_base.DeclId.new(raw)?)?;
+
+        -- An absent member can still be supplied by an impl, or be an
+        -- enum variant. Leave such projections for type-directed lookup.
+        return null while tree.local(scope, name).is_none();
+        scope
     }
 
     fn remember_scope(*self, module: ModuleId) -> !AllocErr void {

@@ -186,9 +186,10 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
         }
     }
 
-    fn as_module(*self, target: BindingTarget) -> !ResolveErr ModuleId {
+    pub fn as_module(*self, target: BindingTarget) -> !ResolveErr ModuleId {
         target match {
             .module_ref(id) => id,
+            .decl(id) => self.member_scope(id).ok_or(ResolveErr.InvalidPath),
             .package_ref(pkg) => self.package_root(pkg).ok_or(ResolveErr.UnknownModule),
             _ => error ResolveErr.InvalidPath,
         }

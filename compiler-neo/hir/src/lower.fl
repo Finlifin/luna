@@ -303,6 +303,8 @@ where
 
             if tag == AstTag.item_mod {
                 scope = self.inner_module(node, module);
+            } else if decl is id? do {
+                scope = self.resolved.*.tree.member_scope(id).unwrap_or(module);
             }
         }
 
@@ -324,7 +326,9 @@ where
                 or .item_impl_trait
                 or .item_trait
         {
-            self.bind_storage(node)!;
+            if scope == module {
+                self.bind_storage(node)!;
+            }
         }
 
         if decl.is_some() or tag == AstTag.expr_lambda or tag == AstTag.expr_ty_fn {

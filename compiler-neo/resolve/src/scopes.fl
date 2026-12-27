@@ -131,6 +131,7 @@ derive Clone, Copy, Eq, Debug for ModuleMeta;
 struct SourceItem {
     first_token: TokenId,
     canonical: ?ExportSlotKey,
+    member_scope: ?ModuleId = null,
     mount_scope: ?ModuleId = null,
     mount_parent: ?DeclId = null,
 }
@@ -326,6 +327,12 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         (key.module, key.name)
     }
 
+    -- A static type remains a declaration even when reached through an alias.
+    pub fn member_scope(*self, decl: DeclId) -> ?ModuleId {
+        let item? = self.items.get(decl.index()) else { return null; }
+        item.member_scope
+    }
+
     -- Mounts belong to the original declaration even through an alias.
     pub fn mount_of(*self, decl: DeclId) -> ?Tuple<ModuleId, ?DeclId> {
         let item = self.items.get(decl.index())?;
@@ -397,6 +404,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         for i in 0usize..self.items.len() {
             let a = self.items.get(i).unwrap();
             let b = prior.items.get(i).unwrap();
+            return null while a.member_scope != b.member_scope;
             return null while a.mount_scope != b.mount_scope or a.mount_parent != b.mount_parent;
             if a.canonical != b.canonical {
                 let lhs = a.canonical?;
@@ -562,6 +570,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         name: SymId,
         vis: Visibility,
         .identity: Digest128 = Digest128.ZERO,
+        .container: ?DeclId = null,
     ) -> ![AllocErr, ResolveErr] ModuleId {
         return error ResolveErr.TooManyDeclarations while self.modules.len() >= u32.MAX.as(usize);
         let id = ModuleId.new(self.modules.len().as(u32)).unwrap();
@@ -576,7 +585,12 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         }
         self.modules.try_reserve(1usize)!;
         if parent is scope? do {
-            self.declare(scope, name, BindingTarget.module_ref(id), vis)!;
+            if container is decl? do {
+                self.declare(scope, name, BindingTarget.decl(decl), vis)!;
+                self.items[decl.index()].member_scope.* = id;
+            } else {
+                self.declare(scope, name, BindingTarget.module_ref(id), vis)!;
+            }
         } else {
             return error ResolveErr.DuplicateName while self.roots.contains(pkg);
             let _ = self.roots.try_insert(pkg, PackageRoot { module: id, identity: identity })!;
@@ -742,7 +756,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 8u32;
+pub const FLRES_FORMAT_VERSION: u32 = 9u32;
 
 pub enum FlresErr {
     InvalidMagic,
@@ -1355,6 +1369,7 @@ pub fn encode_flres(
             },
             null => body.put_u8(0u8),
         }
+        body.put_opt_module(item.member_scope);
         body.put_opt_module(item.mount_scope);
         body.put_opt_decl(item.mount_parent);
     }
@@ -1819,6 +1834,7 @@ where
         } else {
             null
         }
+        let member_scope = r.read_opt_module()!;
         let mount_scope = r.read_opt_module()!;
         let mount_parent = r.read_opt_decl()!;
         tree
@@ -1828,6 +1844,7 @@ where
                 SourceItem {
                     first_token: first_token,
                     canonical: canonical,
+                    member_scope: member_scope,
                     mount_scope: mount_scope,
                     mount_parent: mount_parent,
                 },
@@ -1921,7 +1938,20 @@ where
                         imported: imported,
                         recovered: recovered,
                     },
-                ));
+                ),
+        );
+    }
+
+    for index in 0usize..item_count {
+        let item = tree.items[index].*;
+        let inner? = item.member_scope else { continue; }
+        let key = item.canonical.ok_or(FlresErr.InvalidRecord)!;
+        let scope = tree.get(inner).ok_or(FlresErr.InvalidRecord)!;
+        let binding = tree.local(key.module, key.name).ok_or(FlresErr.InvalidRecord)!;
+        return error FlresErr.InvalidRecord while scope.parent != key.module
+            or scope.name != key.name
+            or not scope.files.is_empty()
+            or binding.target != BindingTarget.decl(DeclId.new(index.as(u32)).unwrap());
     }
 
     let imp_count = r.read_u32()!.as(usize);
@@ -2450,7 +2480,7 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     raw.set(last, 255u8);
 
     -- Bad version
-    raw.as_slice()[4usize].* = 9u8;
+    raw.as_slice()[4usize].* = builtin.math.bit_xor(FLRES_FORMAT_VERSION.as(u8), 1u8);
     std
         .panic
         .assert(
