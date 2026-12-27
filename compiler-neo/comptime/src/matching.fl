@@ -277,7 +277,7 @@ impl:tests Vm {
 
             return self.binary(81u8, value, rhs, TermId.ty_bool)#;
         }
-        if (op matches .nominal_type or .normal_form) {
+        if op matches .nominal_type or .normal_form {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }
             let tag = self.pool.*.tag_of(term);
 

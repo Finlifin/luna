@@ -422,7 +422,7 @@ fn truth(
     return null while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
-        if (op matches .and_op or .or_op) {
+        if op matches .and_op or .or_op {
             let decisive = op == RawOp.or_op;
             let a = truth(body, left, facts, depth + 1u32, pool);
             return decisive while a == decisive;

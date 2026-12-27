@@ -1244,7 +1244,7 @@ impl Permissions {
                 }
 
                 return error IirVerifyErr.InvalidTableIndex while at != end;
-            } else if (tag matches .pure_function or .unsafe_function) {
+            } else if tag matches .pure_function or .unsafe_function {
                 current = TermId.from_raw(pool.data_of(current)).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 continue;
             } else if tag == RawTermTag.contextual_closure {

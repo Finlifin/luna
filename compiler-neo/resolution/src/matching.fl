@@ -137,7 +137,7 @@ where
         let b = value.core;
         let tag = pool.tag_of(a);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, _) = pool.bound_parts(a);
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
             if level == binders {

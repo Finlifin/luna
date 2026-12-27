@@ -85,7 +85,7 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
         let hi = data'bitvec[32..64].as(u32);
         var at = hi.as(usize);
 
-        if (op matches .wild or .unit) {
+        if op matches .wild or .unit {
             return true;
         }
 
@@ -128,7 +128,7 @@ impl:binding Walk<A, a> where A :- Allocator, quote a: lift *A {
             return true;
         }
 
-        if (op matches .guard or .then_op) {
+        if op matches .guard or .then_op {
             let success = self.try_binding(i, self.inner(id, lo)!, path, failures, depth + 1u32)#!;
             return false while not success;
 

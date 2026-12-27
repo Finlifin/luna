@@ -71,7 +71,7 @@ fn closure_fields(
 fn representation(fc: *Fcu, subject: TypeRef, .local: ?*PoolLocal = null) -> !ResourceErr Representation {
     let pool = fc.pool;
     let tag = pool.tag_of(subject.core);
-    if (tag matches .contextual_closure or .closure_qualified or .closure_context_value) {
+    if tag matches .contextual_closure or .closure_qualified or .closure_context_value {
         return closure_fields(fc, subject, .local = local);
     }
 
@@ -206,7 +206,7 @@ where
     }
 
     let tag = fc.pool.tag_of(owner.core);
-    if (tag matches .normal_form_type or .nominal) {
+    if tag matches .normal_form_type or .nominal {
         let decl = DeclId.new(fc.pool.extra_word(owner.core, 0usize)?)?;
         let meta = fc.metadata(decl)! {
             _ => return null,

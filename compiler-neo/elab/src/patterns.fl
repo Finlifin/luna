@@ -3618,7 +3618,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let op = body.pat_op(pat).unwrap();
         let data = body.pat_data(pat).unwrap();
         let hi = data'bitvec[32..64].as(u32);
-        if (op matches .binding or .observe) {
+        if op matches .binding or .observe {
             return self.collect_keys(PatId.new(hi).unwrap(), keys, depth + 1usize);
         }
         if op == RawPatOp.or_op {

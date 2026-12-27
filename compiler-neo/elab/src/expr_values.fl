@@ -1344,7 +1344,7 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
     var calls = 0usize;
     for i in 0usize..omitted.expr_count() {
         let op = omitted.ops_slice()[i].*;
-        if (op matches .call_simple or .call) {
+        if op matches .call_simple or .call {
             calls += 1usize;
         }
     }

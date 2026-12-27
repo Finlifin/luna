@@ -157,7 +157,7 @@ impl Interface {
         let pool = self.scope.*.fc.*.pool;
         let tag = pool.tag_of(term);
 
-        if (tag matches .associated_type or .associated_value) {
+        if tag matches .associated_type or .associated_value {
             if self.evidence.* is facts? do {
                 let value = resolve_projection(self.scope.*, facts, term)!;
                 return term while value == term;

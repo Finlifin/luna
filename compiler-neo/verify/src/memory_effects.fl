@@ -72,7 +72,7 @@ fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
     var t = ty;
     for _ in 0usize..64usize {
         let tag = pool.tag_of(t);
-        if (tag matches .optional or .lift_op) {
+        if tag matches .optional or .lift_op {
             t = TermId.from_raw(pool.data_of(t)).unwrap();
             continue;
         }
@@ -127,12 +127,12 @@ where
         or element_origins.open_parameter(fc.pool, ty.core)
         or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
-    if (tag matches .optional or .lift_op) {
+    if tag matches .optional or .lift_op {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
 
         return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32, .ptc = ptc);
     }
-    if (tag matches .error_qualified or .effect_qualified or .refinement) {
+    if tag matches .error_qualified or .effect_qualified or .refinement {
         for i in 0usize..fc.pool.extra_slice(ty.core).len_usize() {
             continue while not fc.pool.extra_is_term(ty.core, i);
 

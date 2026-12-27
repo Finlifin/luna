@@ -259,7 +259,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     ) -> !ElabErr TermId {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return t while level < depth;
 
@@ -346,7 +346,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn value_positions(*self, t: TermId, first: usize, depth: u32, used: *Vec<bool>) -> !ElabErr void {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return while sort != 1u32 or level != depth or index.as(usize) < first;
             let at = index.as(usize) - first;

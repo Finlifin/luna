@@ -692,7 +692,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pool = fc.pool;
         let tag = pool.tag_of(term);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = pool.bound_parts(term);
             return false while level != 0u32 or sort > 1u32;
 
