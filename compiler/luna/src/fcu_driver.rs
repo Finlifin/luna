@@ -1011,8 +1011,17 @@ fn prepare_fcu_session_once(
         build_ctx,
         lang_items_digest.as_ref(),
     )?;
-    let upstream_count = graph.packages.len().saturating_sub(1);
-    let primary_idx = upstream_count;
+    // Prelude providers may refer to one another even when the explicit
+    // package edges are acyclic. Keep the whole prelude group visible to
+    // the resolver when checking one of its members directly.
+    let primary_idx = graph
+        .sysroot_primary
+        .unwrap_or_else(|| graph.packages.len().saturating_sub(1));
+    let upstream_count = primary_idx;
+    let split_resolution = graph
+        .preludes
+        .iter()
+        .all(|&id| (id as usize) < upstream_count);
     let upstream_resolve_key = compute_upstream_resolve_key(&graph, &pkg_merkles, upstream_count);
     let discover_ms = elapsed_ms(t_disc);
 
@@ -1088,7 +1097,8 @@ fn prepare_fcu_session_once(
         let _ = fs::remove_file(&flres_path);
     }
     let t_flres = Instant::now();
-    let cached_resolve_base = if all_upstream_flimg_hit && flres_path.is_file() {
+    let cached_resolve_base = if split_resolution && all_upstream_flimg_hit && flres_path.is_file()
+    {
         let decoded = fs::read(&flres_path)
             .ok()
             .and_then(|bytes| resolve::decode_package_set_base(&bytes).ok())
@@ -1320,7 +1330,7 @@ fn prepare_fcu_session_once(
             e.emit(&diag_ctx, rustc_span::BytePos(0));
             reject_frontend("package resolution")
         })?
-    } else if upstream_count > 0 {
+    } else if split_resolution && upstream_count > 0 {
         let upstream_edges: Vec<resolve::DependencyEdge> = graph
             .dependencies
             .iter()
@@ -5855,6 +5865,7 @@ struct FcuPackageGraph {
     builtin_res_id: Option<u32>,
     preludes: Vec<u32>,
     sysroot_count: usize,
+    sysroot_primary: Option<usize>,
 }
 
 fn discover_fcu_package_graph(
@@ -5874,7 +5885,15 @@ fn discover_fcu_package_graph(
     let mut name_to_new_id: BTreeMap<String, u32> = BTreeMap::new();
     let mut preludes: Vec<u32> = Vec::new();
 
-    // 1. Add the 6 sysroot packages first in canonical layered order.
+    // A direct check of a sysroot entry uses that package as the primary.
+    // Compare full paths to distinguish unrelated user files named lib.fl.
+    let bare_entry = if manifest_graph.is_none() && entry.is_file() {
+        fs::canonicalize(entry).ok()
+    } else {
+        None
+    };
+    let mut sysroot_primary = None;
+    // 1. Add the sysroot packages in canonical layered order.
     for name in CANONICAL_SYSROOT_ORDER {
         let dir = sysroot.join(name);
         if !dir.exists() && dir.symlink_metadata().is_err() && name != "builtin" {
@@ -5886,6 +5905,11 @@ fn discover_fcu_package_graph(
                 "sysroot package '{name}' requires '{}'",
                 lib_entry.display()
             ));
+        }
+        if bare_entry.as_ref().is_some_and(|path| {
+            lib_entry == *path || fs::canonicalize(&lib_entry).as_ref().ok() == Some(path)
+        }) {
+            sysroot_primary = Some(packages.len());
         }
         let res_id = packages.len() as u32;
         let identity = fcu_elab::ingest::stable_pkg_semantic_id(name);
@@ -6010,7 +6034,7 @@ fn discover_fcu_package_graph(
                 }
             }
         }
-    } else {
+    } else if sysroot_primary.is_none() {
         // Bare source file.
         if !entry.is_file() {
             return Err(format!("entry path '{}' does not exist", entry.display()));
@@ -6066,6 +6090,7 @@ fn discover_fcu_package_graph(
         builtin_res_id,
         preludes,
         sysroot_count,
+        sysroot_primary,
     })
 }
 
