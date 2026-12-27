@@ -18,6 +18,26 @@ test source_positions {
 
 fn fail() -> NoReturn = std.process.abort();
 
+test scalar_positions_at_insertion_boundaries {
+    var map = SourceMap.new();
+    for text in ["水😀\n", "水😀\r\n", "水😀\r", "水😀\x{2028}"] {
+        let file = map.add("input.fl", text);
+        let before? = map.byte_to_scalar_position(file, 7usize) else { fail() }
+        let end? = map.byte_to_scalar_position(file, text.len()) else { fail() }
+        assumes before.line == 0usize and before.column == 2usize;
+        assumes end.line == 1usize and end.column == 0usize;
+        std.panic.assert(map.line_count(file).contains(1usize));
+        std.panic.assert(map.byte_to_scalar_position(file, 4usize).is_none());
+        std.panic.assert(map.byte_to_scalar_position(file, text.len() + 1usize).is_none());
+    }
+    let file = map.add("plain.fl", "水😀");
+    let end? = map.byte_to_scalar_position(file, 7usize) else { fail() }
+    assumes end.line == 0usize and end.column == 2usize;
+    let empty = map.add("empty.fl", "");
+    let start? = map.byte_to_scalar_position(empty, 0usize) else { fail() }
+    assumes start.line == 0usize and start.column == 0usize;
+}
+
 test source_editor_positions {
     var map = SourceMap.new(.line_breaks = .editor);
     let file = map.add("file", "a水😀\r\nb\n");
