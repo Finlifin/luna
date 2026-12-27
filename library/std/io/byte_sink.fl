@@ -368,6 +368,10 @@ impl VecByteSink {
 impl ByteWriter for VecByteSink {
     assoc Err: Type = AllocErr;
 
+    spec fn sink_effect(*self) -> MemoryEffect {
+        self.write_effect() and kill(self.buffer_view(), self.spare_view())
+    }
+
     spec fn spare_view(*self) -> MemoryView {
         self.cur.*
     }

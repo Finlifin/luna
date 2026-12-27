@@ -1095,6 +1095,10 @@ where
 {
     assoc Err: Type = AllocErr;
 
+    spec fn sink_effect(*self) -> MemoryEffect {
+        self.grow_effect(alloc)
+    }
+
     spec fn spare_view(*self) -> MemoryView {
         self.buffer()
     }

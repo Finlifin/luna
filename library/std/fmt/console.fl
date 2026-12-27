@@ -146,6 +146,10 @@ where
 {
     assoc Err: Type = E;
 
+    spec fn sink_effect(*self) -> MemoryEffect {
+        modify(self, console) and io_effect()
+    }
+
     fn write_byte(*self, byte: u8) -> !E void {
         if self.len.* >= CONSOLE_STACK_BUF_CAP {
             self.flush()!;
