@@ -167,7 +167,7 @@ fn encoded_facts(
         if item.action == .returned == reach {
             if members is projections? do {
                 if item.place.projection is member? do {
-                    if item.action matches .read or .write or .kill or .separated {
+                    if item.action matches .read or .write or .kill or .separated or .connect {
                         let index = ((out.len() - start) / Fact.WIDTH).as(u32);
                         projections.push(index);
                         projections.push(member.raw_u32());
@@ -511,7 +511,6 @@ impl EmptyViews {
     }
 
     fn includes(*self, site: ExprId, place: places.Place, member: DeclId) -> bool {
-        return false while place.depth != 0u32;
         for i in 0usize..self.sites.len() {
             return true while self.sites.get(i) == site
                 and self.receivers.get(i) == place
@@ -901,9 +900,33 @@ fn empty_override(
     let paths_opt = fc.forwarded_views(candidate)! {
         _ => return error VerifyErr.CfgMalformed,
     }
-    let paths? = paths_opt else { return false; }
-    let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
-    selected.is_empty()
+    if paths_opt is paths? do {
+        let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
+        return selected.is_empty();
+    }
+
+    -- A carried view can denote no storage once its receiver is closed.
+    -- Only the loaded value qualifies. An address into the same field
+    -- still carries the receiver even if the field contains a scalar.
+    return false while not signatures.types_closed_for_view(fc.pool, subject);
+    let words_opt = fc.contract_words(candidate)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = words_opt else { return false; }
+    return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+    let pointer = fc.pool.alloc_term(luna_pool.RawTermTag.pointer, subject.core.raw_u32());
+    let receiver = luna_pool.TypeRef.with_env(pointer, subject.env);
+    var found = false;
+    for j in 0usize..words.len() / Fact.WIDTH {
+        let f = Fact.decode(words.as_slice(), j * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        continue while f.action != .returned;
+        let p = f.place;
+        return false while p.root != .param or p.ordinal != 0u32 or not p.carried;
+        let value? = signatures.project_place_type(fc, receiver, p) else { return false; }
+        return false while not element_origins.dependency_free(fc, value);
+        found = true;
+    }
+    found
 }
 
 -- A generic return qualifier names a particular trait view. After re-elaboration
@@ -1439,7 +1462,11 @@ fn site_receiver_subject(
             return null while slot >= site.count();
             let actual = site.argument(body, slot)!;
             let ty? = body.ty_of(actual) else { return null; }
-            pointer_subject(fc, ty.core)
+            if place.depth == 0u32 {
+                return pointer_subject(fc, ty.core);
+            }
+            let receiver? = signatures.project_place_type(fc, ty, place) else { return null; }
+            signatures.pointer_subject_ref(fc, receiver)
         },
         _ => null,
     }
@@ -1456,7 +1483,8 @@ fn check_empty_view_fact(
     iface: DeclId,
     out: *EmptyViews,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    return while not (fact.action matches .read or .write or .kill) or fact.place.depth != 0u32;
+    return while not (fact.action matches .read or .write or .kill or .connect);
+    return while fact.place.depth != 0u32 and fact.place.root != .param;
     var receiver = fact.place;
     receiver.projection = member;
     return while out.includes(id, receiver, member);
@@ -1668,4 +1696,20 @@ fn select_drop_empty_views(
             }
         }
     }
+}
+
+test empty_effect_view_keeps_the_projected_receiver {
+    let parent = Place { root: .param, ordinal: 0u32 }
+    let member = DeclId.new(13u32).unwrap();
+    let call = ExprId.new(0u32).unwrap();
+    var left = parent.project(1u32, call).unwrap();
+    left.projection = member;
+    var right = parent.project(2u32, call).unwrap();
+    right.projection = member;
+    var views = EmptyViews {}
+    views.add(call, left, member);
+    std.panic.assert(views.includes(call, left, member));
+    std.panic.assert(not views.includes(call, right, member));
+    std.panic.assert(not views.includes(call, parent, member));
+    std.panic.assert(not views.includes(ExprId.new(1u32).unwrap(), left, member));
 }

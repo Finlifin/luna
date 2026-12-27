@@ -2267,7 +2267,7 @@ fn contract_data(
                 }
             } else if
                 (f.place.root matches .param or .impl_quote or .env_param)
-                    and (f.action matches .read or .write or .kill or .sub_view)
+                    and (f.action matches .read or .write or .kill or .sub_view or .connect)
             {
                 let _ = append_projection(body, views.ref, i, member);
             }
@@ -2611,7 +2611,17 @@ test separated_contracts_preserve_each_checked_projection {
     let reversed = b.push_expr(RawOp.mem_separated, pack2(plain_x.raw_u32(), cy.raw_u32()), bit);
     let both = b.push_expr(RawOp.mem_separated, pack2(ax.raw_u32(), cy.raw_u32()), bit);
     let plain = b.push_expr(RawOp.mem_separated, pack2(plain_x.raw_u32(), plain_y.raw_u32()), bit);
+    let link =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(Action.connect.tag()),
+                [BodyOperand.expr(ax), .expr(plain_y)].as_slice(),
+                TypeRef.pure_core(TermId.ty_memory_effect),
+            )
+            .unwrap();
     var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs([link].as_slice()).unwrap();
     contract.requires_exprs = b.push_exprs([single, reversed, both, plain].as_slice()).unwrap();
     b.set_contracts(contract).unwrap();
     let body = b.finish(x).unwrap();
@@ -2622,7 +2632,7 @@ test separated_contracts_preserve_each_checked_projection {
     let q = Place { root: .param, ordinal: 1u32 }
     let ap = Place { root: .param, ordinal: 0u32, projection: first }
     let cq = Place { root: .param, ordinal: 1u32, projection: second }
-    std.panic.assert_eq(decoded.facts.len(), 4usize);
+    std.panic.assert_eq(decoded.facts.len(), 5usize);
     std
         .panic
         .assert_eq(decoded.facts.get(0usize).unwrap(), Fact { action: .separated, place: ap, target: q });
@@ -2632,6 +2642,10 @@ test separated_contracts_preserve_each_checked_projection {
     std
         .panic
         .assert_eq(decoded.facts.get(3usize).unwrap(), Fact { action: .separated, place: p, target: q });
+    let published = Fact { action: .connect, place: ap, target: q }
+    std.panic.assert_eq(decoded.facts.get(4usize).unwrap(), published);
+    let raw = Fact { action: .connect, place: p, target: q }
+    std.panic.assert(not raw.permits_bound(decoded.facts.as_slice()));
     let two = decoded.facts.get(2usize).unwrap();
     let pair = [two];
     std.panic.assert(view_relations.separated(pair.as_slice(), cq, ap));
@@ -2649,6 +2663,8 @@ test separated_contracts_preserve_each_checked_projection {
     var restored = oracle.Draft.seed();
     restored.decode(physical.as_slice(), .views = members.ref).unwrap();
     std.panic.assert_eq(restored.facts.get(2usize).unwrap(), two);
+    std.panic.assert_eq(restored.facts.get(4usize).unwrap(), published);
+    std.panic.assert(not raw.permits_bound(restored.facts.as_slice()));
     members.push(2u32);
     members.push(first.raw_u32());
     var invalid = oracle.Draft.seed();
