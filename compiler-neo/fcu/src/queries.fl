@@ -42,13 +42,12 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
         decode_term_in(self.pool.*, self.mapped.*.image_idx, raw)
     }
 
+    spec fn relocate_effect(*self) -> MemoryEffect =
+        self.pool.*.bindings_outcomes(alloc) and modify(self) and kill(self.env_cache.buffer());
+
     fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
     where
-        outcomes
-            realloc_effect(self.pool.*, self.pool.*.bindings_view(), alloc)
-                and modify(self)
-                and kill(self.env_cache.buffer())
-                and io_effect(),
+        outcomes Self.as(BodyWordSource).relocate_effect(self),
     {
         return RuntimeEnvId.empty while raw == 0u32;
         let slot = (raw - 1u32).as(usize);

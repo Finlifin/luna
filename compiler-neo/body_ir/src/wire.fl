@@ -37,7 +37,7 @@ use builder.{BodyErr, pack2}
 use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId, ItemRelSpan, StagePhase, SymId, deliver_domain_alloc}
 use luna_pool.{EnvDeliverySource, RuntimeEnvId, TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm}
-use std.mem.{Allocator, DecideAllocErr, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, alloc_effect, deliver_alloc}
 use std.prelude.*;
 use wire_tags.Word;
 
@@ -64,7 +64,13 @@ pub trait BodyWordSource {
 
     fn resolve_term(*self, raw: u32) -> !Err TermId;
 
-    fn resolve_env(*self, raw: u32) -> !Err RuntimeEnvId;
+    -- Most readers only advance their cursor. Mapped readers may
+    -- intern relocated runtime identities and grow their own cache.
+    spec fn relocate_effect(*self) -> MemoryEffect = modify(self) and system();
+
+    fn resolve_env(*self, raw: u32) -> !Err RuntimeEnvId
+    where
+        outcomes Self.as(BodyWordSource).relocate_effect(self);
 
     fn resolve_decl(*self, raw: u32) -> !Err DeclId;
 
@@ -293,7 +299,11 @@ fn decode_word(
     src: *S,
     value: u32,
     kind: Word,
-) -> !S.as(BodyWordSource).Err !BodyErr u32 where S :- BodyWordSource {
+) -> !S.as(BodyWordSource).Err !BodyErr u32
+where
+    S :- BodyWordSource,
+    outcomes modify(src) and system() and S.as(BodyWordSource).relocate_effect(src),
+{
     kind match {
         .raw => value,
         .symbol => src.resolve_symbol(value)!.raw_u32(),
@@ -619,7 +629,11 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
     pub fn read_words(
         src: *S,
-    ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self where S :- BodyWordSource {
+    ) -> !DecideAllocErr(alloc) !S.as(BodyWordSource).Err !BodyErr Self
+    where
+        S :- BodyWordSource,
+        outcomes modify(src) and system() and S.as(BodyWordSource).relocate_effect(src) and alloc_effect(alloc),
+    {
         let magic = src.get()!;
         return error BodyErr.InvalidWireData while magic != BODY_WIRE_MAGIC;
         let owner = src.resolve_decl(src.get()!)!;
