@@ -2512,6 +2512,7 @@ test normal_form_arguments_run_the_comptime_collector_before_interning {
         "} "
         "pub pure comptime fn Pack<...elements: Batch> -> Type; "
         "typealias Static = Pack<u8, bool>; "
+        "fn runtime_pack() -> Pack<u8, bool>; "
         "typealias Empty = Pack<>; "
         "comptime fn Make(t: Type) -> Type { Pack<t, bool> } "
         "const Computed: Type = Make(u8); "
@@ -2539,6 +2540,9 @@ test normal_form_arguments_run_the_comptime_collector_before_interning {
     register(input, pt.ref);
     let direct = sigs.published_sig(fc.ref, find(fc.ref, input, "Static")).unwrap();
     let empty = sigs.published_sig(fc.ref, find(fc.ref, input, "Empty")).unwrap();
+    let runtime_sig = sigs.published_sig(fc.ref, find(fc.ref, input, "runtime_pack")).unwrap();
+    let core = sigs.function_core(fc.ref, runtime_sig).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(core, 0usize), direct.raw_u32());
     std.panic.assert_eq(fc.ref.pool.tag_of(direct), RawTermTag.normal_form_type);
     std.panic.assert_eq(fc.ref.pool.extra_word(direct, 1usize), 1u32);
     let carrier = TermId.from_raw(fc.ref.pool.extra_word(direct, 2usize).unwrap()).unwrap();

@@ -3,7 +3,7 @@
     are fully handled before touching the caller's diagnostic channel.
 -}
 use freeze.{Audit, Frozen}
-use host.{Event, failure, initial_span, run}
+use host.{EvalRoot, Event, failure, initial_span, run}
 use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, emit_diag}
 use luna_body_ir.BodyIr;
@@ -219,6 +219,7 @@ pub fn eval_frozen(
     .input: ?UnitInput = null,
     .caller: ?DeclId = null,
     .next_site: ?*u32 = null,
+    .root: EvalRoot = .declaration,
     .instance: ?TermId = null,
 ) -> #emit_diag !ElabErr TermId
 where
@@ -240,7 +241,7 @@ where
     let span = body_span(scoped_input, body.owner.*, origin);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref, .instance = instance);
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref, .root = root, .instance = instance);
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();

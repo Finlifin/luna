@@ -567,6 +567,16 @@ where
     ComptimeVal.UNIT
 }
 
+-- A frozen expression has an enclosing declaration for diagnostics and
+-- dependency tracking, but it is not an invocation of that declaration.
+-- Only a declaration body is eligible for the declaration memo key.
+enum EvalRoot {
+    declaration,
+    expression,
+}
+
+derive Clone, Copy, Eq for EvalRoot;
+
 fn execute(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -575,19 +585,20 @@ fn execute(
     memo: ?*ComptimeMemo,
     session: ?*luna_comptime.MetaSession,
     generated: *?luna_fcu.SynthDefinition,
+    .root: EvalRoot = .declaration,
     .instance: ?TermId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where quote fc: *Fcu {
     let id = body.owner.*;
     if fc.decls.source(id) is src? do {
         let flags = src.owner.modifiers;
-        return error ComptimeErr.PhaseMismatch while src.owner.item_tag == .fn_def
-            and not flags.is_comptime;
+        return error ComptimeErr.PhaseMismatch while root == .declaration
+            and src.owner.item_tag == .fn_def and not flags.is_comptime;
         let deps =
             [
                 Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
                 Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
             ];
-        if flags.is_pure and flags.is_comptime and session.is_none() {
+        if root == .declaration and flags.is_pure and flags.is_comptime and session.is_none() {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
             }
@@ -697,6 +708,7 @@ fn run(
     events: *Vec<Event>,
     input: ?UnitInput,
     generated: *?luna_fcu.SynthDefinition,
+    .root: EvalRoot = .declaration,
     .instance: ?TermId = null,
 ) -> !ComptimeErr TermId
 where
@@ -716,7 +728,7 @@ where
     }
     let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
     if instance.is_some() { active = null; }
-    let outcome = execute(pt, body, args, cap.ref, active, session, generated, .instance = instance)# {
+    let outcome = execute(pt, body, args, cap.ref, active, session, generated, .root = root, .instance = instance)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;
