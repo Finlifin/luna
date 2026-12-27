@@ -376,6 +376,7 @@ impl:origins Analysis {
             if target is id? do {
                 graph.transfer(.register(arm.body), .register(id), id)!;
             } else {
+                graph.reset(.register(arm.body));
                 self.bind(graph, arm.pattern, source, 0usize)!;
             }
         }
@@ -441,9 +442,19 @@ impl:origins Analysis {
         let parent? = cfg.parent(id) else { return; }
         let body = self.body.*;
         let pop = body.ops_slice()[parent.index()].*;
-        return while not (pop matches .let_pattern or .match_op or .error_elim or .effect_handle);
+        return while not (pop matches .if_op or .let_pattern or .match_op or .error_elim or .effect_handle);
         let v = BodyExprView<.body = body> { id: parent }
         v match {
+            -- Arm results are temporaries of this evaluation. A loop back
+            -- edge can carry a stale result for a different arm into the
+            -- join. Discard those registers at the fork, preserving all
+            -- copies already stored into loop-carried places.
+            .control_flow(.branch { condition, yes, no }) if id == condition => {
+                graph.reset(.register(yes));
+                if no is other? do {
+                    graph.reset(.register(other));
+                }
+            },
             .local_write(.pattern { value, pattern, ... })
                 if id == value => self.bind(graph, pattern, id, 0usize)!,
             .control_flow(.select_arm { scrutinee, plan, ... })

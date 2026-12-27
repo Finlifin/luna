@@ -2839,3 +2839,15 @@ test array_literal_storage_is_separate_from_a_grown_local_buffer {
     let good = std.fmt.format("{}append(out.ref, [42u32].as_slice()); }}", setup);
     repair(7307u16, bad.as_str(), good.as_str(), .sysroot = "library");
 }
+
+test loop_forks_reset_arm_results_but_preserve_escaped_copies {
+    let bad =
+        "pub fn carried(n:u32) -> u32 { var total=0u32; var i=0u32; var saved=total.ref; "
+        "while i < n { var x=i; var y=2u32; total+=saved.*; "
+        "saved=if i==0u32 { x.ref } else { y.ref } i+=1u32; } total }";
+    let good =
+        "pub fn choose(n:u32) -> u32 { var total=0u32; var i=0u32; "
+        "while i < n { var x=i; var y=2u32; let p=if i==0u32 { x.ref } else { y.ref } "
+        "total+=p.*; let q=i match { 0u32 => y.ref, _ => x.ref, } total+=q.*; i+=1u32; } total }";
+    repair(7302u16, bad, good);
+}
