@@ -1954,10 +1954,34 @@ where
     quote alloc: lift *A,
     outcomes doc.mutate_effect(doc.pool.buffer(), alloc),
 {
+    unescape_work(doc, doc.source.as_slice(), .source, 0usize, lo, hi)
+}
+
+-- A decoded destination belongs to the document pool. An unchanged
+-- range retains its source offset when one exists. Allocate scratch
+-- only on demand and retire it as soon as that range is interned.
+fn unescape_work(
+    doc: *MarkdownDoc<.A = A, .allocator = alloc>,
+    work: Slice<u8>,
+    origin: TextOrigin,
+    base_offset: usize,
+    lo: usize,
+    hi: usize,
+) -> !MarkdownErr TextSlice
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes doc.mutate_effect(doc.pool.buffer(), alloc) and read(work),
+{
     return TextSlice.empty() while hi <= lo;
-    var scratch = Vec<u8>.new();
-    let changed = unescape_into(doc.source.as_slice(), lo, hi, scratch.ref).use(alloc_to_markdown_err)!;
-    if changed { doc.try_intern_bytes(scratch.as_slice()).use(alloc_to_markdown_err) } else { TextSlice.from_source(lo, hi - lo) }
+    var scratch = Vec<u8, .A = A, .allocator = alloc>.new();
+    let changed = unescape_into(work, lo, hi, scratch.ref).use(alloc_to_markdown_err)!;
+    if changed {
+        doc.try_intern_bytes(scratch.as_slice()).use(alloc_to_markdown_err)
+    } else {
+        slice_from_work(doc, work, origin, base_offset, lo, hi)
+    }
 }
 
 fn register_unique_slug(doc: *MarkdownDoc<.A = A, .allocator = alloc>, title: TextSlice) -> !MarkdownErr TextSlice
@@ -1999,12 +2023,21 @@ where
 
     -- Copy target bytes to a local slice buffer so interning into `doc.pool`
     -- never invalidates our read slice.
-    var work = Vec<u8>.with_capacity(raw.byte_len());
+    var work = Vec<u8, .A = A, .allocator = alloc>.new();
     let view = str_bytes(doc.slice_str(raw));
-    for k in 0usize..view.len() {
-        work.push(view[k].*);
-    }
-    parse_inlines_bytes(doc, work.as_slice(), raw.origin, raw.start.as(usize), opts, depth, InlineStyleBits.plain(), null)
+    work.try_extend_from_slice(view).use(alloc_to_markdown_err)!;
+    parse_inlines_bytes(
+        doc,
+        work.ref,
+        0usize,
+        work.len(),
+        raw.origin,
+        raw.start.as(usize),
+        opts,
+        depth,
+        InlineStyleBits.plain(),
+        null,
+    )
 }
 
 fn slice_from_work(
@@ -2030,7 +2063,9 @@ where
 
 fn parse_inlines_bytes(
     doc: *MarkdownDoc<.A = A, .allocator = alloc>,
-    bytes: Slice<u8>,
+    work: *Vec<u8, .A = A, .allocator = alloc>,
+    work_start: usize,
+    work_end: usize,
     origin: TextOrigin,
     base_offset: usize,
     opts: ParseOptions,
@@ -2042,8 +2077,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(doc) and alloc_effect(alloc) and read(bytes) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
+    requires separated(work.buffer(), union_view(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer())),
+    outcomes modify(doc) and alloc_effect(alloc) and read(work, work.buffer()) and kill(doc.pool.buffer(), doc.inlines.buffer(), doc.links.buffer()),
 {
+    let bytes = sub_bytes(work.as_slice(), work_start, work_end);
     let n = bytes.len();
     return while n == 0usize;
     if depth > opts.max_depth {
@@ -2462,19 +2499,8 @@ where
                 -- 7a. Inline destination `[label](url "title")`
                 if after_br < n and bytes[after_br].* == 40u8 {
                     if scan_inline_dest(bytes, after_br, n) is (u_lo, u_hi, t_lo, t_hi, next_p)? do {
-                        var tmp = Vec<u8>.new();
-                        let u_changed = unescape_into(bytes, u_lo, u_hi, tmp.ref).use(alloc_to_markdown_err)!;
-                        let url_sl = if u_changed {
-                            doc.try_intern_bytes(tmp.as_slice()).use(alloc_to_markdown_err)!
-                        } else {
-                            slice_from_work(doc, bytes, origin, base_offset, u_lo, u_hi)!
-                        }
-                        let t_changed = unescape_into(bytes, t_lo, t_hi, tmp.ref).use(alloc_to_markdown_err)!;
-                        let title_sl = if t_changed {
-                            doc.try_intern_bytes(tmp.as_slice()).use(alloc_to_markdown_err)!
-                        } else {
-                            slice_from_work(doc, bytes, origin, base_offset, t_lo, t_hi)!
-                        }
+                        let url_sl = unescape_work(doc, bytes, origin, base_offset, u_lo, u_hi)!;
+                        let title_sl = unescape_work(doc, bytes, origin, base_offset, t_lo, t_hi)!;
                         resolved = (url_sl, title_sl, next_p);
                     }
                 }
@@ -2766,7 +2792,18 @@ where
                 let sub_hi = sub_lo + tok.text.len.as(usize);
                 var link_style = active_style;
                 link_style.link = true;
-                parse_inlines_bytes(doc, sub_bytes(bytes, sub_lo, sub_hi), origin, base_offset + sub_lo, opts, depth + 1usize, link_style, tok.link)!;
+                parse_inlines_bytes(
+                    doc,
+                    work,
+                    work_start + sub_lo,
+                    work_start + sub_hi,
+                    origin,
+                    base_offset + sub_lo,
+                    opts,
+                    depth + 1usize,
+                    link_style,
+                    tok.link,
+                )!;
             },
             .link_end => {},
             .style_on => {

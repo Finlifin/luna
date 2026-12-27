@@ -72,6 +72,7 @@ pub fn emit_scene_to_stream(
 ) -> !MarkdownErr GpuRenderStats
 where
     requires render_inputs_separated(scene, stream, shaper, atlas),
+    requires separated(selection_rects, stream.command_buffer()),
     outcomes modify(scene, stream, shaper, atlas) and read(selection_rects) and kill(stream, shaper, atlas) and heap_effect(),
 {
     let scroll =
@@ -102,6 +103,7 @@ fn emit_scene_inner(
 ) -> !MarkdownErr GpuRenderStats
 where
     requires render_inputs_separated(scene, stream, shaper, atlas),
+    requires separated(selection_rects, stream.command_buffer()),
 {
     return error MarkdownErr.InvalidViewport while viewport.width <= 0.0f32 or viewport.height <= 0.0f32 or scale <= 0.0f32;
 

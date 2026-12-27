@@ -404,6 +404,8 @@ where
 
     pub spec fn command_view(*self) -> MemoryView = self.commands.live_view();
 
+    pub spec fn command_buffer(*self) -> MemoryView = self.commands.buffer();
+
     spec fn cmd_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.commands.buffer(), allocator)
     }

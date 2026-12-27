@@ -575,13 +575,11 @@ where
     -- Internal arena mutators (package-visible for `parser.fl`)
     fn try_set_source(*self, bytes: Slice<u8>) -> !AllocErr void
     where
+        requires separated(bytes, self.source.storage_view()),
         outcomes self.mutate_effect(self.source.storage_view(), alloc) and read(bytes),
     {
         self.source.clear();
-        self.source.try_reserve(bytes.len())!;
-        for i in 0usize..bytes.len() {
-            self.source.try_push(bytes[i].*)!;
-        }
+        self.source.try_extend_from_slice(bytes)!;
     }
 
     fn try_intern_bytes(*self, bytes: Slice<u8>) -> !AllocErr TextSlice
@@ -590,11 +588,9 @@ where
     {
         return TextSlice.empty() while bytes.len() == 0usize;
         let start = self.pool.len();
-        self.pool.try_reserve(bytes.len())!;
-        for i in 0usize..bytes.len() {
-            self.pool.try_push(bytes[i].*)!;
-        }
-        TextSlice.from_pool(start, bytes.len())
+        let length = bytes.len();
+        self.pool.try_extend_from_slice(bytes)!;
+        TextSlice.from_pool(start, length)
     }
 
     fn try_intern_str(*self, s: str) -> !AllocErr TextSlice
@@ -681,7 +677,10 @@ pub fn str_bytes(s: str) -> &s Slice<u8> {
     unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(s.ptr()), s.len()) }
 }
 
-pub fn sub_bytes(bytes: Slice<u8>, lo: usize, hi: usize) -> &bytes Slice<u8> {
+pub fn sub_bytes(bytes: Slice<u8>, lo: usize, hi: usize) -> &bytes Slice<u8>
+where
+    outcomes read(bytes),
+{
     bytes.slice(lo, hi).unwrap_or(Slice<u8>.empty())
 }
 
