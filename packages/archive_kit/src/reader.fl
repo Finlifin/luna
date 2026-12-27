@@ -16,13 +16,19 @@ derive Clone, Copy, Eq, Debug for ArchiveErr;
 
 const MAGIC: str = "!<arch>\n";
 
-fn range(data: Slice<u8>, start: usize, len: usize) -> &data !ArchiveErr Slice<u8> {
+fn range(data: Slice<u8>, start: usize, len: usize) -> &data !ArchiveErr Slice<u8>
+where
+    outcomes read(data) and system(),
+{
     let end? = start.checked_add(len) else { return error ArchiveErr.Overflow; }
     let bytes? = data.slice(start, end) else { return error ArchiveErr.Truncated; }
     bytes
 }
 
-fn equals(data: Slice<u8>, text: str) -> bool {
+fn equals(data: Slice<u8>, text: str) -> bool
+where
+    outcomes read(data, text) and system(),
+{
     return false while text.len() != data.len();
     for i in 0usize..data.len() {
         return false while data.get(i).unwrap_or(0u8) != text.byte(i.as(u64)).unwrap_or(0u8);
@@ -30,7 +36,10 @@ fn equals(data: Slice<u8>, text: str) -> bool {
     true
 }
 
-fn decimal(field: Slice<u8>) -> !ArchiveErr usize {
+fn decimal(field: Slice<u8>) -> !ArchiveErr usize
+where
+    outcomes read(field) and system(),
+{
     var value = 0usize;
     var done = false;
     for i in 0usize..field.len() {
@@ -74,14 +83,22 @@ impl AsCell for Member {
 }
 
 impl Member {
-    pub fn named(self, text: str) -> bool = equals(self.name, text);
+    pub fn named(self, text: str) -> bool
+    where
+        outcomes read(self.name, text) and system(),
+    {
+        equals(self.name, text)
+    }
     pub fn name(self) -> &self Slice<u8> = self.name;
     pub fn bytes(self) -> &self Slice<u8> = self.data;
     pub fn offset(self) -> usize = self.offset;
     pub fn next_offset(self) -> usize = self.next;
 }
 
-fn header(input: Slice<u8>, pos: usize) -> &input !ArchiveErr Member {
+fn header(input: Slice<u8>, pos: usize) -> &input !ArchiveErr Member
+where
+    outcomes read(input) and system(),
+{
     let raw = range(input, pos, 60usize)!;
     return error ArchiveErr.Header while not equals(range(raw, 58usize, 2usize)!, "`\n");
     let size = decimal(range(raw, 48usize, 10usize)!)!;
@@ -100,7 +117,10 @@ fn header(input: Slice<u8>, pos: usize) -> &input !ArchiveErr Member {
 }
 
 impl Archive {
-    pub fn parse(input: Slice<u8>) -> &input !ArchiveErr Self {
+    pub fn parse(input: Slice<u8>) -> &input !ArchiveErr Self
+    where
+        outcomes read(input) and system(),
+    {
         return error ArchiveErr.Magic while not equals(range(input, 0usize, 8usize)!, MAGIC);
         var first = 8usize;
         var index = Slice<u8>.empty();
@@ -122,7 +142,10 @@ impl Archive {
 
     pub fn first_offset(self) -> usize = self.first;
 
-    pub fn member_at(self, offset: usize) -> &self !ArchiveErr ?Member {
+    pub fn member_at(self, offset: usize) -> &self !ArchiveErr ?Member
+    where
+        outcomes read(self'cell, self) and system(),
+    {
         return null while offset == self.input.len();
         return error ArchiveErr.Index while offset < self.first or offset % 2usize != 0usize;
         let entry = header(self.input, offset)!;
@@ -144,7 +167,10 @@ impl Archive {
         Member { name: label, data: entry.data, offset: offset, next: entry.next }
     }
 
-    pub fn find(self, name: str) -> &self !ArchiveErr ?Member {
+    pub fn find(self, name: str) -> &self !ArchiveErr ?Member
+    where
+        outcomes read(self, name) and system(),
+    {
         var pos = self.first;
         while pos < self.input.len() {
             let member? = self.member_at(pos)! else { return null; }
@@ -155,7 +181,10 @@ impl Archive {
     }
 
     -- The GNU 32-bit index stores big-endian member offsets followed by C strings.
-    pub fn lookup(self, symbol: str) -> &self !ArchiveErr ?Member {
+    pub fn lookup(self, symbol: str) -> &self !ArchiveErr ?Member
+    where
+        outcomes read(self'cell, self, symbol) and system(),
+    {
         return null while self.index.is_empty();
         let cursor = Cursor.new(self.index, .endian = .big);
         let count = cursor.read(4usize)! {

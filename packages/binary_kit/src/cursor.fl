@@ -28,7 +28,10 @@ impl AsCell for Cursor {
 }
 
 impl Cursor {
-    pub fn new(data: Slice<u8>, .endian: Endian = .little) -> &data Self {
+    pub fn new(data: Slice<u8>, .endian: Endian = .little) -> &data Self
+    where
+        outcomes empty_effect(),
+    {
         Cursor { bytes: data, offset: 0usize, order: endian }
     }
 
@@ -47,9 +50,13 @@ impl Cursor {
         self.offset.* += gap;
     }
 
-    pub fn view(*self, offset: usize, count: usize) -> &self.* !BinaryErr Slice<u8> {
+    pub fn view(*self, offset: usize, count: usize) -> &self.* !BinaryErr Slice<u8>
+    where
+        outcomes verification.read(self) and system(),
+    {
         let end? = offset.checked_add(count) else { return error BinaryErr.Bounds; }
-        let data? = self.bytes.slice(offset, end) else { return error BinaryErr.Bounds; }
+        let bytes = self.bytes.*;
+        let data? = bytes.slice(offset, end) else { return error BinaryErr.Bounds; }
         data
     }
 
@@ -72,7 +79,10 @@ impl Cursor {
         self.offset.* += input.len();
     }
 
-    fn shift(*self, i: usize, width: usize) -> u32 {
+    fn shift(*self, i: usize, width: usize) -> u32
+    where
+        outcomes verification.read(self) and system(),
+    {
         let byte = self.order.* match {
             .little => i,
             .big => width - 1usize - i,
@@ -80,7 +90,10 @@ impl Cursor {
         byte.as(u32) * 8u32
     }
 
-    pub fn read_at(*self, offset: usize, width: usize) -> !BinaryErr u64 {
+    pub fn read_at(*self, offset: usize, width: usize) -> !BinaryErr u64
+    where
+        outcomes verification.read(self, self.*'cell) and system(),
+    {
         return error BinaryErr.Width while width == 0usize or width > 8usize;
         let input = self.view(offset, width)!;
         var value = 0u64;
@@ -91,7 +104,10 @@ impl Cursor {
         value
     }
 
-    pub fn read(*self, width: usize) -> !BinaryErr u64 {
+    pub fn read(*self, width: usize) -> !BinaryErr u64
+    where
+        outcomes modify(self.offset) and verification.read(self, self.*'cell) and system(),
+    {
         let value = self.read_at(self.offset.*, width)!;
         self.offset.* += width;
         value
