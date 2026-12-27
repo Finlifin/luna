@@ -1486,7 +1486,7 @@ where
                     let file = input.for_decl(at.decl).unwrap();
 
                     if err == ElabErr.UnknownName {
-                        emit_diag(diagnostics.unknown(fc, file, at.node, Slice<SymId>.empty()))#;
+                        emit_diag(diagnostics.unknown(fc, file, at.node, Slice<SymId>.empty(), true))#;
                     } else {
                         if at.associated {
                             diagnostic(

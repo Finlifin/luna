@@ -48,6 +48,25 @@ struct Argument {
 
 derive Clone, Copy for Argument;
 
+-- Preserve the first binding failure before returning from the binder.
+-- Speculative callers can omit the output without publishing a diagnostic.
+enum ArgumentIssue {
+    unclassified,
+    missing(usize),
+    extra(HirNodeId),
+    unknown(HirNodeId),
+    duplicate { at: HirNodeId, index: usize },
+}
+
+derive Clone, Copy for ArgumentIssue;
+
+fn invalid_argument(out: ?*ArgumentIssue, issue: ArgumentIssue) -> ElabErr {
+    if out is target? do {
+        target.* = issue;
+    }
+    ElabErr.InvalidCall
+}
+
 -- Keep a producer slot per written argument, not per eventual tuple
 -- field. One spread can supply many fields but runs exactly once.
 struct SourceOrder {
@@ -1397,23 +1416,26 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         input: UnitInput,
         params: Slice<HirNodeId>,
         args: Slice<Argument>,
+        issue: ?*ArgumentIssue,
     ) -> !ElabErr Vec<bool> {
         var reserved = Vec<bool>.with_capacity(count);
         for j in 0usize..count {
             reserved.push(parameter_at(args, j));
         }
         for i in 1usize..n.children.len_usize() {
-            let item = self.node(self.child(n, i)!);
+            let written = self.child(n, i)!;
+            let item = self.node(written);
             continue while not (item.element matches .clause(.named_argument));
             var matched = false;
             for j in 0usize..params.len().min(count) {
                 continue while input.hir.node(params[j].*).unwrap().name != item.name;
-                return error ElabErr.InvalidCall while reserved.get(j).unwrap();
+                return error invalid_argument(issue, .duplicate { at: written, index: j })
+                    while reserved.get(j).unwrap();
                 reserved.set(j, true);
                 matched = true;
                 break;
             }
-            return error ElabErr.InvalidCall while not matched;
+            return error invalid_argument(issue, .unknown(written)) while not matched;
         }
         reserved
     }
@@ -1549,6 +1571,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .ext_call: bool = false,
         .ext_items: ?*Vec<HirNodeId> = null,
         .order: ?*SourceOrder = null,
+        .issue: ?*ArgumentIssue = null,
     ) -> !ElabErr void {
         if order is plan? do {
             for i in 1usize..n.children.len_usize() { plan.bindings.push(null); }
@@ -1556,7 +1579,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var reserved = Vec<bool>.new();
         for i in 0usize..count {
             if self.collects_at(signature, input, params, i) {
-                reserved = self.reserved_parameters(n, count, input, params, args.as_slice())!;
+                reserved = self.reserved_parameters(n, count, input, params, args.as_slice(), issue)!;
                 break;
             }
         }
@@ -1582,7 +1605,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         var next = 0usize;
         for i in 1usize..n.children.len_usize() {
-            var source = self.child(n, i)!;
+            let written = self.child(n, i)!;
+            var source = written;
             let arg = self.node(source);
             var index = next;
 
@@ -1697,7 +1721,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                 next = index + 1usize;
             }
-            return error ElabErr.InvalidCall while index >= count or parameter_at(args.as_slice(), index);
+            if index >= count {
+                return error invalid_argument(issue, .unknown(written))
+                    while arg.element matches .clause(.named_argument);
+                return error invalid_argument(issue, .extra(written));
+            }
+            return error invalid_argument(issue, .duplicate { at: written, index: index })
+                while parameter_at(args.as_slice(), index);
             args.push(Argument { source: source, index: index, position: i - 1usize });
         }
 
@@ -1717,7 +1747,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            return error ElabErr.InvalidCall while param.children.len() < 2u32;
+            return error invalid_argument(issue, .missing(i)) while param.children.len() < 2u32;
             args
                 .push(
                     Argument {
@@ -2219,6 +2249,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             false
         }
         let c_variadic = fc.pool.variadic_arity(sig).is_some();
+        var issue = ArgumentIssue.unclassified;
         self
             .order_args(
                 n,
@@ -2233,9 +2264,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 .c_variadic = c_variadic,
                 .ext_call = is_ext_call,
                 .ext_items = ext_items.ref,
+                .issue = issue.ref,
             )! {
             err => {
                 return error err while err == ElabErr.Ambiguous;
+                if self.argument_issue(issue, candidate, clauses.input, sig, args.as_slice()) is d? do {
+                    self.issues.push(d);
+                    return error err;
+                }
                 let msg =
                     std.fmt.format("arguments do not match the callable signature ({} parameters)", count);
                 var d =
@@ -2455,6 +2491,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if target_decl is d? do {
+            var failure: ?requirements.Unsatisfied = null;
             let req_res = requirements
                 .call(
                     self.pt.*,
@@ -2465,10 +2502,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     metas,
                     clauses.env,
                     args.as_slice(),
+                    failure.ref,
                 );
             req_res! {
                 .UnresolvedMandatoryObligation if self.allow_open_defer.* => {},
-                err => return error err,
+                err => {
+                    if failure is cause? do {
+                        self.unsatisfied(candidate, cause);
+                    }
+                    return error err;
+                },
             }
         }
 
@@ -2624,7 +2667,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn check_argument(*self, arg: Argument, expected: ?TypeRef, source: UnitInput) -> !ElabErr ExprId {
-        return self.check(arg.source, expected) while not arg.defaulted and not arg.static_input;
+        let origin = diagnostics.ArgumentOrigin { owner: source.default_owner, index: arg.index }
+        return self.check(arg.source, expected, .argument = origin) while not arg.defaulted and not arg.static_input;
         let previous = self.input.*;
         let site = self.site.*;
         let mark = self.scope_start.*;
@@ -2638,7 +2682,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- The failure site belongs to the callee. Keep its file selected
         -- until the enclosing checker has resolved the diagnostic span.
-        let checked = self.check(arg.source, expected);
+        let checked = self.check(arg.source, expected, .argument = origin);
         self.spec_call.* = bound;
         let result = checked!;
         if arg.defaulted and self.value_type(result).core == TermId.ty_noreturn {

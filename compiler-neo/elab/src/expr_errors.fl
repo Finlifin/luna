@@ -1244,6 +1244,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let operand = self.value_operand(row).ok_or(ElabErr.InvalidType)!;
         if not (fc.pool.tag_of(operand.core) matches .error_qualified) {
             return value while self.erased_row_operand(n, operand, .error_propagate)!;
+            let found = self.printer().format(operand);
+            let msg = std.fmt.format("`!` requires an error result, found `{}`", found.as_str());
+            return error self.reject(
+                .InvalidType, luna_base.diag_codes.E2241, msg.as_str(),
+                .hint = "check the operand and whether it can produce an error",
+            );
         }
         if
             self.returns.*.is_none()
@@ -1254,9 +1260,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             frame.pending.push(Propagation { site: self.site.*, row: row });
         } else {
             self.accepts_row(self.returns.*, row)! {
-                err =>
-                    return error self
-                        .propagate_failure(err, "cannot propagate `!` into the enclosing return type"),
+                err => {
+                    let actual = self.printer().format(row);
+                    let msg = std.fmt.format(
+                        "cannot propagate `!` from `{}` into the enclosing return type", actual.as_str(),
+                    );
+                    return error self.propagate_failure(err, msg.as_str());
+                },
             }
         }
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
@@ -1474,8 +1484,22 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A constructed error and a propagated label require the same
         -- membership proof. An open recipe alone cannot grant a label.
-        return error ElabErr.TypeMismatch while not self.accepts_member(result, err)
-            and not (self.guarantees_member(result, err)!);
+        if not self.accepts_member(result, err) and not (self.guarantees_member(result, err)!) {
+            let key = self.printer().format(err);
+            let expected = self.printer().format(result);
+            let msg = std.fmt.format(
+                "error `{}` is not covered by the expected type `{}`", key.as_str(), expected.as_str(),
+            );
+            var d = luna_base.CompilerDiag.new(
+                luna_base.diag_codes.E2202, .error_sev, self.input.*.span(source), msg.as_str(),
+            );
+            if self.result_context.* and self.frames.is_empty() {
+                self.declared_result(d.ref);
+            }
+            diagnostics.help(d.ref, "check the error constructor and the expected error row");
+            self.issues.push(d);
+            return error ElabErr.TypeMismatch;
+        }
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 

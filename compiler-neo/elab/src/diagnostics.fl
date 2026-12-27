@@ -14,6 +14,18 @@ use std.prelude.*;
 use type_display.{TypePrinter, param}
 use unit_elab.ElabErr;
 
+struct ArgumentOrigin {
+    owner: ?DeclId,
+    index: usize,
+}
+
+derive Clone, Copy for ArgumentOrigin;
+
+fn primary_label(d: *CompilerDiag, text: str) {
+    let span = d.primary.*;
+    deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, text, .is_primary = true));
+}
+
 fn label(d: *CompilerDiag, span: DiagSpan, text: str) {
     deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, text));
 }
@@ -87,7 +99,22 @@ fn signature_issue(
     d
 }
 
-fn unknown(fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>) -> CompilerDiag {
+-- HIR spelling candidates include types, modules and macros. In a value
+-- expression only suggest a declaration that can actually provide a value.
+fn value_candidate(fc: *Fcu, file: UnitInput, name: SymId, type_context: bool) -> bool {
+    let decl? = sigs.lookup(fc, file, name) else { return false; }
+    let source? = file.for_decl(decl) else { return false; }
+    let item? = source.owner(decl) else { return false; }
+    if type_context {
+        return item.item_tag matches .struct_def or .enum_def or .union_def
+            or .newtype_def or .typealias_def or .trait_def or .nf_head;
+    }
+    item.item_tag matches .fn_def or .fn_decl or .static_def or .const_def
+}
+
+fn unknown(
+    fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>, type_context: bool,
+) -> CompilerDiag {
     let node = file.hir.node(id).unwrap();
     let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
     let msg = std.fmt.format("cannot find `{}` in this scope", name);
@@ -99,8 +126,10 @@ fn unknown(fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>) -> Co
         }
     }
     if file.hir.closest_name(id, fc.strings) is candidate? do {
-        if fc.strings.get(candidate) is key? do {
-            names.push(key);
+        if value_candidate(fc, file, candidate, type_context) {
+            if fc.strings.get(candidate) is key? do {
+                names.push(key);
+            }
         }
     }
     spelling(d.ref, name, names.as_slice());
@@ -156,7 +185,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         err
     }
 
-    fn failure(*self, err: ElabErr) {
+    fn failure(*self, err: ElabErr, .expected: ?TypeRef = null) {
         let id = self.site.*;
         let file = self.input.*;
         if
@@ -164,11 +193,14 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 and (self.kind(id) matches .path or .resolved_local or .resolved_param or .resolved_def)
         {
             var locals = Vec<SymId>.new();
+            let type_context = expected == exprs.ty(TermId.ty_type);
             for i in self.scope_start.*..self.unit.*.slots.len() {
                 let slot = self.unit.*.slots.get(i).unwrap();
-                locals.push(self.unit.*.body.body.locals_slice()[slot.index()].name.*);
+                let local = self.unit.*.body.body.locals_slice()[slot.index()].*;
+                continue while type_context != (local.ty.core == TermId.ty_type);
+                locals.push(local.name);
             }
-            self.issues.push(unknown(fc, file, id, locals.as_slice()));
+            self.issues.push(unknown(fc, file, id, locals.as_slice(), type_context));
             return;
         }
         self.issues.push(err.diagnostic(file.span(id)));
@@ -378,27 +410,115 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         err
     }
 
-    fn parameter_label(*self, decl: ?DeclId, index: usize, expected: ?TypeRef, mark: usize) {
-        let id? = decl else { return; }
-        let t? = expected else { return; }
-        let file? = self.input.*.for_decl(id) else { return; }
-        let source? = param(file, id, .argument, index) else { return; }
+    fn unsatisfied(*self, call: HirNodeId, cause: requirements.Unsatisfied) {
         let printer = self.printer();
-        let parameter = printer.parameter_name(id, .argument, index);
-        let function = printer.decl_name(id.raw_u32());
-        let msg =
-            std
-                .fmt
-                .format(
-                    "parameter `{}` of `{}` expects `{}`",
-                    parameter,
-                    function,
-                    printer.format(t).as_str(),
-                );
-        let span = file.span(source);
-        for i in mark..self.issues.len() {
-            label(self.issues[i], span, msg.as_str());
+        let name = printer.decl_name(cause.owner.raw_u32());
+        let msg = if cause.bound is bound? do {
+            let subject = printer.format(bound.actual);
+            let iface = printer.decl_name(bound.iface.raw_u32());
+            std.fmt.format(
+                "cannot prove `{} :- {}` for call to `{}`", subject.as_str(), iface, name,
+            )
+        } else {
+            std.fmt.format("cannot prove a required condition for call to `{}`", name)
         }
+        var d = CompilerDiag.new(
+            diag_codes.E2202, .error_sev, self.input.*.span(call), msg.as_str(),
+        );
+        primary_label(d.ref, "the supplied arguments must satisfy this requirement");
+        label(d.ref, cause.span, "required here");
+        help(d.ref, "check the supplied types and the constraints available to the caller");
+        self.issues.push(d);
+    }
+
+    fn argument_issue(
+        *self,
+        issue: calls.ArgumentIssue,
+        call: HirNodeId,
+        file: UnitInput,
+        sig: TermId,
+        args: Slice<calls.Argument>,
+    ) -> ?CompilerDiag {
+        let owner = file.default_owner?;
+        let printer = TypePrinter { fc: fc, owner: owner, input: file }
+        let function = printer.decl_name(owner.raw_u32());
+        let code = diag_codes.E2267;
+        let input = self.input.*;
+        issue match {
+            .unclassified => null,
+            .missing(index) => {
+                let formal = param(file, owner, .argument, index)?;
+                let t = self.signature_term(sig, 2usize + index).ok()?;
+                let name = printer.parameter_name(owner, .argument, index);
+                let msg = std.fmt.format(
+                    "missing required argument `{}: {}` in call to `{}`",
+                    name, printer.format(exprs.ty(t)).as_str(), function,
+                );
+                var d = CompilerDiag.new(code, .error_sev, input.span(call), msg.as_str());
+                primary_label(d.ref, "supply the missing argument in this call");
+                label(d.ref, file.span(formal), "required parameter declared here");
+                d
+            },
+            .extra(at) => {
+                let msg = std.fmt.format("unexpected positional argument in call to `{}`", function);
+                var d = CompilerDiag.new(code, .error_sev, input.span(at), msg.as_str());
+                primary_label(d.ref, "no remaining positional parameter accepts this argument");
+                help(d.ref, "check the order of the arguments and remove any extra value");
+                d
+            },
+            .unknown(at) => {
+                let name = fc.strings.get(input.hir.node(at)?.name?)?;
+                let msg = std.fmt.format("`{}` has no parameter named `{}`", function, name);
+                var d = CompilerDiag.new(code, .error_sev, input.span(at), msg.as_str());
+                primary_label(d.ref, "unknown argument name");
+                var names = Vec<str>.new();
+                for i in 0usize..fc.pool.extra_word(sig, 1usize)?.as(usize) {
+                    continue while calls.parameter_at(args, i);
+                    let id = param(file, owner, .argument, i)?;
+                    if file.hir.node(id)?.name is key? do {
+                        names.push(fc.strings.get(key)?);
+                    }
+                }
+                if luna_base.best_did_you_mean(name, names.as_slice()) is index? do {
+                    let hint = std.fmt.format("did you mean `.{}`?", names.get(index).unwrap());
+                    help(d.ref, hint.as_str());
+                } else {
+                    help(d.ref, "check the parameter names in the declaration");
+                }
+                d
+            },
+            .duplicate { at, index } => {
+                let name = printer.parameter_name(owner, .argument, index);
+                let msg = std.fmt.format("argument `{}` supplied twice to `{}`", name, function);
+                var d = CompilerDiag.new(code, .error_sev, input.span(at), msg.as_str());
+                primary_label(d.ref, "duplicate argument");
+                for i in 0usize..args.len() {
+                    let prior = args[i].*;
+                    continue while prior.index != index;
+                    label(d.ref, input.span(prior.source), "already supplied here");
+                    break;
+                }
+                help(d.ref, "supply this parameter only once");
+                d
+            },
+        }
+    }
+
+    -- Only a failed coercion to this formal justifies a parameter label.
+    -- Errors raised while synthesizing a nested expression have their own cause.
+    fn parameter_label(*self, d: *CompilerDiag, origin: ArgumentOrigin, t: TypeRef) {
+        let id? = origin.owner else { return; }
+        let file? = self.input.*.for_decl(id) else { return; }
+        let source? = param(file, id, .argument, origin.index) else { return; }
+        let printer = self.printer();
+        let parameter = printer.parameter_name(id, .argument, origin.index);
+        let function = printer.decl_name(id.raw_u32());
+        let msg = std.fmt.format(
+            "parameter `{}` of `{}` expects `{}`",
+            parameter, function, printer.format(t).as_str(),
+        );
+        primary_label(d, std.fmt.format("argument for `{}`", parameter).as_str());
+        label(d, file.span(source), msg.as_str());
     }
 
     fn type_parameter(*self, d: *CompilerDiag, t: TypeRef) {
@@ -453,7 +573,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn mismatch(*self, expected: TypeRef, found: TypeRef) {
+    fn mismatch(*self, expected: TypeRef, found: TypeRef, .argument: ?ArgumentOrigin = null) {
         let printer = self.printer();
         let left = printer.format(expected);
         let right = printer.format(found);
@@ -462,7 +582,9 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let code = mismatch_code(fc, expected, found);
         var d = CompilerDiag.new(code, .error_sev, self.input.*.span(self.site.*), message.as_str());
 
-        if self.result_context.* {
+        if argument is origin? do {
+            self.parameter_label(d.ref, origin, expected);
+        } else if self.result_context.* {
             self.declared_result(d.ref);
         }
 

@@ -710,7 +710,46 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             and not v.children.is_empty();
         let encoded_positional =
             not named and v.named and kind == .app_tuple and decl_meta.encoding.is_some();
-        return error ElabErr.InvalidPattern while not bare and named != v.named and not encoded_positional;
+        if not bare and named != v.named and not encoded_positional {
+            let hint = if v.named {
+                "use braces and name the fields of this variant"
+            } else {
+                "use parentheses for a positional payload"
+            }
+            return error self.reject(
+                .InvalidPattern, luna_base.diag_codes.E2202,
+                "variant pattern uses the wrong payload syntax",
+                .at = self.input.*.span(id), .hint = hint,
+            );
+        }
+        -- A bare tag can ignore the payload. Only positional patterns
+        -- bind all the fields, and a view supplies its own payload above.
+        if not named and not bare and n.children.len_usize() != v.children.len() + 1usize {
+            let variant = fc.strings.get(name).unwrap_or("_");
+            let supplied = n.children.len_usize() - 1usize;
+            let msg = if v.children.is_empty() {
+                std.fmt.format("variant `.{}` has no payload", variant)
+            } else {
+                std.fmt.format(
+                    "payload arity mismatch for `.{}`: expected {}, found {}",
+                    variant, v.children.len(), supplied,
+                )
+            }
+            var d = luna_base.CompilerDiag.new(
+                luna_base.diag_codes.E2202, .error_sev, self.input.*.span(id), msg.as_str(),
+            );
+            if target_leaf is leaf? do {
+                diagnostics.label(d.ref, scope.span(leaf), "variant declared here");
+            }
+            let hint = if v.children.is_empty() {
+                "match the variant without a payload pattern"
+            } else {
+                "supply one pattern per payload field, using `_` for unused values"
+            }
+            diagnostics.help(d.ref, hint);
+            self.issues.push(d);
+            return error ElabErr.InvalidPattern;
+        }
         var fields = Vec<?PatId>.new();
 
         for i in 0usize..v.children.len() {
