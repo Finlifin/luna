@@ -759,9 +759,24 @@ fn witnessed_pointer(
     return error VerifyErr.CfgMalformed while member != required and member != concrete;
     return error VerifyErr.CfgMalformed while (conformance.requirement(fc, concrete)!) != required;
     let sig = signatures.Signature.read(fc, required, .implementation = concrete)!;
-    return error VerifyErr.CfgMalformed while not sig.declares_reach
+    schedule_pointer_roots(body, id, call, sig.ref, depth, jobs, expansions)!
+}
+
+-- Pointer-returning specifications use the result's reachability
+-- qualifier. Rebasing only the receiver would lose intermediate fields
+-- such as a protected payload between two buffer projections.
+fn schedule_pointer_roots(
+    body: *BodyIr,
+    id: ExprId,
+    call: calls.Call,
+    sig: *signatures.Signature,
+    depth: u32,
+    jobs: *Vec<ViewJob>,
+    expansions: *Vec<ViewExpansion>,
+) -> !VerifyErr void {
+    return error VerifyErr.CfgMalformed while not sig.declares_reach.*
         or not sig.views.is_empty()
-        or (sig.returns.is_empty() and not sig.proved_empty);
+        or (sig.returns.is_empty() and not sig.proved_empty.*);
     var i = sig.returns.len();
     return error VerifyErr.MemoryBudgetExceeded(id) while i > 65536usize;
     while i > 0usize {
@@ -1209,6 +1224,19 @@ fn view_one(
                 and not out_is_pointer;
             let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while call.count() == 0usize;
+            if out_is_pointer {
+                if fc is unit? do {
+                    if call.callee is callee? do {
+                        if oracle.is_spec_decl(unit, callee) {
+                            let sig = signatures.Signature.read(unit, callee)!;
+                            if sig.declares_reach and sig.views.is_empty() and not sig.returns.is_empty() {
+                                schedule_pointer_roots(body, id, call, sig.ref, depth, jobs, expansions)!;
+                                return null;
+                            }
+                        }
+                    }
+                }
+            }
             if out_ty == TermId.ty_memory_view and call.count() == 1usize {
                 if fc is unit? do {
                     if call.callee is callee? do {

@@ -1906,6 +1906,18 @@ impl Analysis {
             }
             return true;
         }
+        -- A direct call can have a stronger contract than its result
+        -- type. Only a resolved, explicitly empty return view suffices.
+        if view is .call(_) do {
+            if (Call.read(body, actual)!) is producer? do {
+                if not producer.dynamic and producer.witness.is_none() {
+                    if producer.callee is decl? do {
+                        let sig = Signature.read(self.fc.*, decl)!;
+                        return true while sig.proved_empty and sig.views.is_empty() and sig.returns.is_empty();
+                    }
+                }
+            }
+        }
         let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
 
         -- An empty graph alone cannot discharge an abstract or

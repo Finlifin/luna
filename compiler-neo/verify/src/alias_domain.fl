@@ -3534,6 +3534,58 @@ fn projected_owned_storage(
     true
 }
 
+-- A caller's nested owner cannot contain a directly owned stack buffer
+-- when each address transition follows an owned inline element. Validate
+-- the declared payload projection at every intermediate descriptor. A
+-- shared handle with a header or a borrowed pointer breaks this proof.
+fn owned_element_chain(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    nested: Place,
+    dt: DeclId,
+    scope: ?graphs.ClosureScope,
+) -> bool {
+    return false while nested.root != .param
+        or nested.projection.is_some()
+        or nested.carried
+        or nested.indirect <= 1u32
+        or builtin.math.bit_and(nested.indirect, 1u32) == 0u32;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    for offset in 0u32..nested.depth {
+        continue while builtin.math.bit_and(nested.indirect.wrapping_shr(offset), 1u32) == 0u32;
+        return false while offset + 1u32 >= nested.depth
+            or nested.field_from_end(offset) != 0u32
+            or builtin.math.bit_and(nested.indirect.wrapping_shr(offset + 1u32), 1u32) != 0u32;
+        let prefix = nested.prefix(nested.depth - offset, site)! {
+            _ => return false,
+        }
+        var storage = PlaceStorage {}
+        return false while not resolve_place_storage(
+            fc,
+            body,
+            prefix,
+            storage.ref,
+            .drop_trait = dt,
+            .scope = scope,
+        )
+            or storage.traversed_non_owning
+            or storage.elems.len() != 1usize;
+        let .typed_buffer { owner } = storage.region else { return false; }
+        let paths = owned_allocations(fc, dt, owner)! {
+            _ => return false,
+        }
+        return false while paths.len() != 1usize
+            or paths.get(0usize).unwrap().field_from_end(1u32) != nested.field_from_end(offset + 1u32);
+        if offset != 0u32 {
+            let element = storage.elems.get(0usize).unwrap();
+            var args = Vec<TermId>.new();
+            return false while not resolve_nominal_args(fc.pool, owner, storage.elem_env.as_slice(), args.ref)
+                or payload_suffix(fc, owner, nested, offset, element, args.as_slice()) != 0u32;
+        }
+    }
+    true
+}
+
 -- Compare a direct stack owner to an allocation in another owner's
 -- typed payload. The payload handle itself may be shared. Never infer
 -- two such handles are independent from their different local ordinals.
@@ -3581,6 +3633,7 @@ fn projected_owned_buffers(
             or not direct_owned_buffer(fc, body, direct, left.ref, dt);
     }
     return false while left.elems.len() != 1usize;
+    return true while direct.root == .stack and owned_element_chain(fc, body, nested, dt, scope);
     var right = PlaceStorage {}
     return false while not projected_owned_storage(fc, body, nested, dt, scope, right.ref);
     -- This compares two complete allocation descriptors, not an arbitrary
@@ -4802,7 +4855,8 @@ fn check_payload_projection(direct: bool) {
     let rows_ty = pool.alloc_term(.nominal_nullary, rows.raw_u32());
     let holder = pool.application(.nominal, decl, [rows_ty].as_slice());
     var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
-    let params = [holder, TermId.ty_u32, TermId.ty_u64];
+    let level = pool.application(.nominal, decl, [holder].as_slice());
+    let params = [holder, TermId.ty_u32, TermId.ty_u64, level];
     for i in 0usize..params.len() {
         let ptr = pool.alloc_term(.pointer, params[i].raw_u32());
         let _ =
@@ -4824,11 +4878,18 @@ fn check_payload_projection(direct: bool) {
     let target = payload.project(1u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
     var storage = PlaceStorage {}
     std.panic.assert(not projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
+    let outer =
+        Place { root: .param, ordinal: 3u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let chain = target.rebase(outer, site).unwrap();
+    std.panic.assert(not owned_element_chain(fc, body.ref, chain, drop, null));
     var whole = Vec<u32>.new();
     places
         .Fact { action: .returned, place: receiver_addr, target: Place.ALLOC_ONLY_KILL }
         .encode(whole.ref);
     std.panic.assert(fc.decls.set_contract(allocation, whole.as_slice()));
+    std.panic.assert_eq(owned_element_chain(fc, body.ref, target, drop, null), direct);
+    std.panic.assert_eq(owned_element_chain(fc, body.ref, chain, drop, null), direct);
+    std.panic.assert(not owned_element_chain(fc, body.ref, chain, destructor, null));
     std.panic.assert(projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
     std.panic.assert(storage.traversed_non_owning);
     std.panic.assert_eq(storage.elems.get(0usize).unwrap(), TermId.ty_u64);

@@ -3104,3 +3104,16 @@ test loop_forks_reset_arm_results_but_preserve_escaped_copies {
         "total+=p.*; let q=i match { 0u32 => y.ref, _ => x.ref, } total+=q.*; i+=1u32; } total }";
     repair(7302u16, bad, good);
 }
+
+test carried_separation_requires_a_proven_empty_result {
+    repair(
+        7307u16,
+        "use std.prelude.*; fn consume(items:Slice<Slice<u8>>, out:*Vec<u8>) "
+        "where requires separated(items'reach, out.buffer()) {} "
+        "fn caller(out:*Vec<u8>) { let items = [out.as_slice()]; consume(items.as_slice(),out); }",
+        "use std.prelude.*; fn consume(items:Slice<Slice<u8>>, out:*Vec<u8>) "
+        "where requires separated(items'reach, out.buffer()) {} "
+        "fn caller(out:*Vec<u8>) { consume(Slice<Slice<u8>>.empty(),out); }",
+        .sysroot = "library",
+    );
+}
