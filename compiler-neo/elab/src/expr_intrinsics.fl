@@ -975,6 +975,8 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let sig = self.staged_signature(n, d, 1usize)!;
         let out = ty(self.signature_term(sig, 0usize)!);
         return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type;
+        return error ElabErr.InvalidDeclaration while selector == luna_comptime.SEL_PRODUCT_LENGTH
+            and out != self.optional_of(ty(TermId.ty_usize));
         let mark = self.unit.*.body.checkpoint();
         let before = self.staging.*;
         self.staging.* = true;
@@ -989,6 +991,11 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn staged_packed_reflect(*self, n: HirNode, d: DeclId, selector: u8, arity: usize) -> !ElabErr ExprId {
         let sig = self.staged_signature(n, d, arity)!;
         let out = ty(self.signature_term(sig, 0usize)!);
+        if selector == luna_comptime.SEL_PRODUCT_ELEMENT {
+            return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type
+                or self.signature_term(sig, 3usize)! != TermId.ty_usize
+                or out != self.optional_of(ty(TermId.ty_type));
+        }
         let mark = self.unit.*.body.checkpoint();
         let before = self.staging.*;
         self.staging.* = true;
@@ -1191,6 +1198,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             "struct_field_attributes" =>
                 return self.metadata_list_call(n, d, RawOp.STRUCT_FIELD_ATTRIBUTES),
             "record_field_types" => return self.metadata_list_call(n, d, 8u8),
+            "tuple_len" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_PRODUCT_LENGTH),
+            "tuple_elem" =>
+                return self.staged_packed_reflect(n, d, luna_comptime.SEL_PRODUCT_ELEMENT, 2usize),
             "record_field_names" => return self.metadata_list_call(n, d, RECORD_NAMES),
             "comptime_array_from_list" => return self.comptime_array_from_list_call(n, d),
             "implicit_src" => return self.implicit_src_call(n, d),

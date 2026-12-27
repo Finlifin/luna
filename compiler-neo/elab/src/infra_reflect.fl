@@ -1478,6 +1478,49 @@ fn struct_field_default_entry(
     .ready(ComptimeVal.from_term_id(rec))
 }
 
+-- Inspect only the registered product layout. Its arguments are normal
+-- comptime values, and each may expand to a sequence of field types.
+fn product_observation(fc: *Fcu, subject: TermId, index: ?usize) -> HostObserveReply {
+    return failed() while fc.pool.sort(subject) != .ty;
+    let element = if index.is_some() { TermId.ty_type } else { TermId.ty_usize }
+    let optional = fc.pool.alloc_term(RawTermTag.optional, element.raw_u32());
+    var count = 0usize;
+    var selected: ?TermId = null;
+    if not reflection_products.empty(subject) {
+        if fc.pool.tag_of(subject) != .normal_form_type {
+            return .ready(ComptimeVal.null_of(optional));
+        }
+        let owner? = head(fc, subject) else { return failed(); }
+        let meta = fc.metadata(owner)! {
+            _ => return failed(),
+        }
+        return .ready(ComptimeVal.null_of(optional)) while meta.kind != .product;
+        let end = fc.pool.extra_slice(subject).len_usize();
+        return failed() while end < 2usize or fc.pool.extra_word(subject, 1usize) != (end - 2usize).as(u32);
+        for i in 2usize..end {
+            let arg? = TermId.from_raw(fc.pool.extra_word(subject, i).unwrap()) else { return failed(); }
+            let fields = fc.pool.product_items(arg)! {
+                _ => return failed(),
+            }
+            if index is at? do {
+                if at >= count and at - count < fields.len() {
+                    selected = fields.get(at - count);
+                }
+            }
+            count += fields.len();
+        }
+    }
+    let value = if index.is_none() {
+        encode_u64_term(fc, count.as(u64))
+    } else {
+        let field? = selected else { return .ready(ComptimeVal.null_of(optional)); }
+        field
+    }
+    let words = [optional.raw_u32(), value.raw_u32()];
+    let some = fc.pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice());
+    .ready(ComptimeVal.from_term_id(some))
+}
+
 fn query(
     pt: *PerThread<fc>,
     op: u8,
@@ -1514,6 +1557,14 @@ fn query(
         }
     }
 
+    if op == RawOp.reflect_unary.code() {
+        if selector == luna_comptime.SEL_PRODUCT_LENGTH.as(u32) {
+            return product_observation(fc, t, null);
+        }
+        if selector == luna_comptime.SEL_PRODUCT_ELEMENT.as(u32) {
+            return product_observation(fc, t, key.as(usize));
+        }
+    }
     if op == RawOp.type_layout.code() {
         let size? = layout(fc, t, selector, key, .input = input) else { return failed(); }
         if selector == type_members.HAS_NICHE {

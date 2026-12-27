@@ -44,6 +44,8 @@ pub const SEL_BUILD_FUNCTION: u8 = 71u8;
 pub const SEL_BUILD_TYPE_ALIAS: u8 = 72u8;
 pub const SEL_BUILD_MODULE: u8 = 73u8;
 pub const SEL_BUILD_TRAIT_IMPL: u8 = 74u8;
+pub const SEL_PRODUCT_LENGTH: u8 = 75u8;
+pub const SEL_PRODUCT_ELEMENT: u8 = 76u8;
 
 struct Staged {
     key: ComptimeVal,
@@ -413,14 +415,24 @@ impl:reflection Vm {
         if
             i.op == RawOp.reflect_unary.code()
                 and (selector == SEL_STRUCT_FIELD_IS_VISIBLE.as(u32)
-                    or selector == SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32))
+                    or selector == SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32)
+                    or selector == SEL_PRODUCT_ELEMENT.as(u32))
         {
             let tuple = self.object(mut_input)!;
             let trow = self.arena.row(tuple)!;
             return error ComptimeErr.InvalidValue while trow.count < 2usize;
             let subj_val = self.arena.field(tuple, 0usize)!;
             let subj = subj_val.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
-            let idx = self.index_of(self.arena.field(tuple, 1usize)!)!;
+            let raw_index = self.arena.field(tuple, 1usize)!;
+            if selector == SEL_PRODUCT_ELEMENT.as(u32) {
+                return error ComptimeErr.InvalidBody while trow.count != 2usize;
+                let index? = self.arena.int_value(raw_index) else { return error ComptimeErr.InvalidValue; }
+                return error ComptimeErr.InvalidValue while index < 0i128;
+                -- Product columns are indexed by u32. A valid wider usize
+                -- cannot designate a field and must not wrap around to one.
+                return ComptimeVal.null_of(i.ty) while index >= u32.MAX.as(i128);
+            }
+            let idx = self.index_of(raw_index)!;
             if selector == SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
                 var pkg_sym = 0u32;
                 var mod_sym = 0u32;

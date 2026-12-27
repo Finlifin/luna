@@ -221,6 +221,12 @@ test implicit_packs_preserve_heterogeneous_elements_and_method_receivers {
     assert_instance_exit(source.as_str(), "pack_inference");
 }
 
+test tuple_reflection_uses_registered_products_and_preserves_type_identity {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/tuple_queries.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "tuple_queries");
+}
+
 test product_lowering_preserves_operand_effects_and_empty_products {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/product_effects.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
