@@ -485,6 +485,59 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn direct_range_separation_preserves_the_declared_receiver() {
+    let dir = fresh_temp_dir("direct-range-separation");
+    let base = r#"use std.prelude.*;
+struct Pair { left: String, right: String, }
+fn sink(src: str, dst: *T) where T, requires separated(src, dst) {}
+fn bytes(src: Slice<u8>, dst: *T) where T, requires separated(src, dst) {}
+fn raw(src: *u8, dst: *T) where T, requires separated(src, dst) {}
+"#;
+    let valid = r#"
+fn pass(text: str, dst: *T) where T, requires separated(text, dst) {
+    sink(text, dst);
+    if text.byte_length() != 0u64 {
+        unsafe { raw(text.ptr(), dst); }
+    }
+}
+fn project(pair: *Pair, dst: *T) where T, requires separated(pair.left.buffer(), dst) {
+    sink(pair.left.as_str(), dst);
+    bytes(pair.left.as_bytes(), dst);
+}
+fn forward(src: Slice<u8>, dst: *T) where T, requires separated(src, dst) {
+    bytes(src, dst);
+}
+fn literal() {
+    var n = 0u8;
+    sink("static", n.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "valid", &format!("{base}{valid}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "sibling",
+            "fn bad(p: *Pair, dst: *T) where T, requires separated(p.left.buffer(), dst) { sink(p.right.as_str(), dst); }",
+        ),
+        (
+            "receiver",
+            "fn bad(p: *Pair, dst: *T) where T, requires separated(p.left, dst) { sink(p.left.as_str(), dst); }",
+        ),
+        ("same", "fn bad(src: *String) { sink(src.as_str(), src); }"),
+        (
+            "loaded",
+            "fn bad(src: Slice<*u8>, dst: *T) where T, requires separated(src, dst) { raw(src[0usize].*, dst); }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;

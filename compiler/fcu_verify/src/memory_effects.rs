@@ -2180,6 +2180,8 @@ struct ReachFacts {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum RangeTarget {
+    /// The descriptor itself, as opposed to a named region it owns.
+    Direct,
     Accessor(DeclId),
     ViewArgument,
 }
@@ -16322,6 +16324,77 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         transported
     }
 
+    /// The primitive string also denotes a byte range for AsCell. Do not
+    /// present it as a nominal MemoryView implementation to other analyses.
+    fn separation_element(&mut self, ty: TermId) -> Option<TermId> {
+        if ty == TermId::STR {
+            Some(TermId::U8)
+        } else {
+            self.range_element(ty)
+        }
+    }
+
+    fn separation_source(&self, slot: u32) -> Option<TermId> {
+        if self
+            .body
+            .locals
+            .get(slot as usize)
+            .is_some_and(|l| l.ty.core == TermId::STR)
+        {
+            Some(TermId::U8)
+        } else {
+            self.range_elements.get(&slot).copied()
+        }
+    }
+
+    /// A declared pointer into the range is distinct from an arbitrary
+    /// pointer loaded from one of its elements. Only a direct source with
+    /// non-carrying elements can provide this evidence.
+    fn direct_range_borrow(&mut self, mut expr: ExprId, source: u32) -> bool {
+        let Some(element) = self.separation_source(source) else {
+            return false;
+        };
+        if element == TermId::ANY_TYPE
+            || type_may_carry_view(self.pt.fcu, element, &self.view_protocol_traits)
+        {
+            return false;
+        }
+        for _ in 0..16 {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                return false;
+            }
+            match self.body.expr_view(expr) {
+                ExprView::CallPrep { result, .. } | ExprView::UnsafeScope(result) => expr = result,
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let args = view_call_args(self.body, expr);
+                    let &[(0, arg)] = args.as_slice() else {
+                        return false;
+                    };
+                    if !matches!(self.body.expr_view(arg), ExprView::Local(slot) if slot.0 == source)
+                        || !matches!(self.pt.fcu.pool.view(self.body.ty(expr).core),
+                            semantic_pool::TermData::Pointer(t) if t == element)
+                    {
+                        return false;
+                    }
+                    let Some(decl) = extract_direct_callee_decl(self.body, callee) else {
+                        return false;
+                    };
+                    return self
+                        .provider
+                        .resolve_decl_sig(self.pt, decl)
+                        .is_some_and(|sig| {
+                            SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                            )
+                            .any(|g| matches!(g, SignatureGuarantee::Reach(0, [])))
+                        });
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// A slot pair in the signature admits a lookup, not a proof. When a
     /// range parameter is forwarded, match each required region against
     /// the caller's exact declarations, including its actual receiver path.
@@ -16342,14 +16415,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             dep.buffer_depth == 1
                 && dep.interior_generation.is_some()
                 && !dep.from_connect
-                && !dep.loaded_ptr
+                && (!dep.loaded_ptr || dep.projected_allocation)
                 && !dep.field_aliased
                 && !dep.nested
                 && !dep.field.is_deref_value()
         };
         let (source, range, view_formal, owner, receiver, owner_formal) = match (
-            self.range_elements.contains_key(&a),
-            self.range_elements.contains_key(&b),
+            self.separation_source(a).is_some(),
+            self.separation_source(b).is_some(),
         ) {
             (true, false) => (a, left, c.param_a, b, right, c.param_b),
             (false, true) => (b, right, c.param_b, a, left, c.param_a),
@@ -16358,7 +16431,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && owned(left)
                     && !owned(right)
                     && self
-                        .range_element(self.body.ty(c.arg_a_expr).core)
+                        .separation_element(self.body.ty(c.arg_a_expr).core)
                         .is_some() =>
             {
                 (a, left, c.param_a, b, right, c.param_b)
@@ -16368,7 +16441,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && owned(right)
                     && !owned(left)
                     && self
-                        .range_element(self.body.ty(c.arg_b_expr).core)
+                        .separation_element(self.body.ty(c.arg_b_expr).core)
                         .is_some() =>
             {
                 (b, right, c.param_b, a, left, c.param_a)
@@ -16386,8 +16459,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
-        let allocation = !self.range_elements.contains_key(&source);
-        let loaded = range.loaded_ptr || range.field_aliased || range.indirect_deref;
+        let allocation = self.separation_source(source).is_none();
+        let loaded = (range.loaded_ptr || range.field_aliased || range.indirect_deref)
+            && !(explicit
+                && range.field == Projection::Whole
+                && !range.field_aliased
+                && self.direct_range_borrow(
+                    if source == a {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    },
+                    source,
+                ));
         if (!allocation && !matches!(range.field, Projection::Whole | Projection::DerefValue))
             || (range.field == Projection::DerefValue && !loaded)
             || range.abstract_view.is_some()
@@ -16793,6 +16877,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         Some(ResourceOrigin::GlobalStatic(b)),
                     ) if a != b && both_direct => {
                         // Distinct static globals with direct addresses are provably disjoint.
+                    }
+                    (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Local(_)))
+                    | (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Constant))
+                        if both_direct
+                            && !ld.from_connect
+                            && !rd.from_connect
+                            && ld.interior_generation.is_none()
+                            && rd.interior_generation.is_none() =>
+                    {
+                        // Immutable constant storage cannot contain the fresh
+                        // local slot. Loaded pointers do not inherit this fact.
                     }
                     (
                         Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
@@ -17652,7 +17747,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             return;
         };
-        if !self.range_elements.contains_key(&q) {
+        if self.separation_source(q).is_none() {
             return;
         }
         let mut paths = Vec::new();
@@ -17693,6 +17788,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return complete;
             }
             ExprView::MemoryViewRoot(_) | ExprView::LitSym(_) => return true,
+            ExprView::Local(local)
+                if local.index() < body.header.param_count as usize
+                    && matches!(
+                        self.pt.fcu.pool.view(body.ty(expr).core),
+                        semantic_pool::TermData::Pointer(_)
+                    ) =>
+            {
+                out.push(RangeView {
+                    slot: local.0,
+                    path: Projection::Whole,
+                    target: RangeTarget::Direct,
+                });
+                return true;
+            }
             // A named effect helper can take the affected region as a
             // MemoryView value. Keep its formal until the call is rebased.
             ExprView::Local(local)
