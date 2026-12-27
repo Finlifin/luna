@@ -1162,6 +1162,19 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
     }
 }
 
+// A write to a known inline field supersedes that field's stored
+// pointers. Whole also represents unclassified connections, so only
+// discard dependencies with an explicit, covered storage path.
+fn store_inline_field(dst: &mut DepSet, target: &Projection, mut src: DepSet, definite: bool) {
+    if definite && let Some(prefix) = target.indices().filter(|p| !p.is_empty()) {
+        dst.retain(|d| !d.stored_at.indices().is_some_and(|p| p.starts_with(prefix)));
+    }
+    for d in &mut src {
+        d.stored_at = target.project(&d.stored_at);
+    }
+    union_deps(dst, &src);
+}
+
 fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
     if src.len() < 8 || dst.len() + src.len() < 32 {
         for d in src {
@@ -2167,6 +2180,14 @@ struct SeparatedCallContext {
     arg_b_expr: ExprId,
     carried_a: bool,
     carried_b: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeparationOperand {
+    slot: u16,
+    carried: bool,
+    // Each path is relative to the pointer read by the preceding step.
+    loads: SmallVec<[Projection; 2]>,
 }
 
 #[derive(Default)]
@@ -7143,6 +7164,87 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.eval_value(state, expr, false)
     }
 
+    // Used both by ordinary pointer loads and by callee preconditions
+    // instantiated in the caller's memory state.
+    fn loaded_view_deps(&self, state: &TwoGraphState, ptr_deps: &[ViewDep]) -> DepSet {
+        let mut loaded_deps = DepSet::new();
+        for dep in ptr_deps {
+            let local_origin = state
+                .nodes
+                .get(dep.node.0 as usize)
+                .and_then(|n| match n.origin {
+                    ResourceOrigin::Local(loc) => Some(loc),
+                    _ => None,
+                });
+            if let Some(loc) = local_origin {
+                if let Some(slot_deps) = state
+                    .local_deps
+                    .get(loc.index())
+                    .filter(|sd| !sd.is_empty())
+                {
+                    for inner in slot_deps {
+                        let mut propagated = inner.clone();
+                        // The field that stores a pointer and the
+                        // address that pointer holds are distinct
+                        // paths. Only exact inline addressing can
+                        // exclude values in sibling fields.
+                        if !dep.loaded_ptr
+                            && !dep.indirect_deref
+                            && !dep.field_aliased
+                            && !dep.from_connect
+                            && dep.interior_generation.is_none()
+                            && !dep.field.is_deref_value()
+                            && let Some(path) = dep.field.indices()
+                            && let Some(storage) = inner.stored_at.indices()
+                        {
+                            if inner.stored_at.disjoint(&dep.field) {
+                                continue;
+                            }
+                            propagated.stored_at =
+                                Projection::fields(storage.strip_prefix(path).unwrap_or_default());
+                        } else {
+                            propagated.stored_at = Projection::Whole;
+                        }
+                        let inner_is_local =
+                            state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
+                                matches!(
+                                    n.origin,
+                                    ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                                )
+                            });
+                        if dep.indirect_deref
+                            || !inner_is_local
+                            || self.active_closure_param_nodes.contains(&dep.node)
+                        {
+                            propagated.indirect_deref = true;
+                        }
+                        insert_dep(&mut loaded_deps, propagated);
+                    }
+                }
+                // Otherwise `loc` holds no stored view provenance (for a view-carrying
+                // parameter, `local_deps[loc]` already contains `Param(loc)`). Reading
+                // through a pointer derived from `loc` (e.g. `loc.ref.*` or
+                // `field_ptr(loc.ref, key).*`) cannot fabricate a pointer to `loc`'s
+                // own stack slot unless `loc` already holds one.
+            } else {
+                let mut propagated = dep.clone();
+                // Preserve the distinction from taking the address
+                // of this same field, including across branch joins.
+                if !dep.indirect_deref
+                    && !dep.loaded_ptr
+                    && let Some(path) = dep.field.indices()
+                {
+                    propagated.field = Projection::deref_fields(path);
+                }
+                propagated.indirect_deref = true;
+                propagated.loaded_ptr = true;
+                propagated.field_aliased = true;
+                insert_dep(&mut loaded_deps, propagated);
+            }
+        }
+        loaded_deps
+    }
+
     /// Keep input product paths only for operations preserving the value's
     /// structure. Conversions, containers, callbacks and opaque results may
     /// rearrange fields and must conservatively forget these paths.
@@ -7659,7 +7761,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::AssignPlace { place, value } => {
-                let mut val_deps = self.eval_product(state, value);
+                let val_deps = self.eval_product(state, value);
                 self.record_comp_local_node(state, place.root, expr);
                 if !state.diverged {
                     self.check_scheduled_drops_at_expr(state, expr);
@@ -7692,10 +7794,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
                         let path: SmallVec<[u32; 4]> = place.fields().map(|f| f.index).collect();
                         let target = Projection::fields(&path);
-                        for dep in &mut val_deps {
-                            dep.stored_at = target.project(&dep.stored_at);
-                        }
-                        union_deps(slot, &val_deps);
+                        store_inline_field(slot, &target, val_deps, true);
                     }
                     let cb_borrows = self.callable_borrows_of_expr(state, value);
                     if let Some(slot) = state.local_callable_borrows.get_mut(place.root.index()) {
@@ -8332,63 +8431,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if type_may_carry_view(self.pt.fcu, res_ty, &self.view_protocol_traits)
                     || type_may_contain_closure(self.pt.fcu, res_ty, 0)
                 {
-                    let mut loaded_deps = DepSet::new();
-                    for dep in &ptr_deps {
-                        let local_origin =
-                            state
-                                .nodes
-                                .get(dep.node.0 as usize)
-                                .and_then(|n| match n.origin {
-                                    ResourceOrigin::Local(loc) => Some(loc),
-                                    _ => None,
-                                });
-                        if let Some(loc) = local_origin {
-                            if let Some(slot_deps) = state
-                                .local_deps
-                                .get(loc.index())
-                                .filter(|sd| !sd.is_empty())
-                            {
-                                for inner in slot_deps {
-                                    let mut propagated = inner.clone();
-                                    let inner_is_local =
-                                        state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
-                                            matches!(
-                                                n.origin,
-                                                ResourceOrigin::Local(_)
-                                                    | ResourceOrigin::Temporary(_)
-                                            )
-                                        });
-                                    if dep.indirect_deref
-                                        || !inner_is_local
-                                        || self.active_closure_param_nodes.contains(&dep.node)
-                                    {
-                                        propagated.indirect_deref = true;
-                                    }
-                                    insert_dep(&mut loaded_deps, propagated);
-                                }
-                            }
-                            // Otherwise `loc` holds no stored view provenance (for a view-carrying
-                            // parameter, `local_deps[loc]` already contains `Param(loc)`). Reading
-                            // through a pointer derived from `loc` (e.g. `loc.ref.*` or
-                            // `field_ptr(loc.ref, key).*`) cannot fabricate a pointer to `loc`'s
-                            // own stack slot unless `loc` already holds one.
-                        } else {
-                            let mut propagated = dep.clone();
-                            // Preserve the distinction from taking the address
-                            // of this same field, including across branch joins.
-                            if !dep.indirect_deref
-                                && !dep.loaded_ptr
-                                && let Some(path) = dep.field.indices()
-                            {
-                                propagated.field = Projection::deref_fields(path);
-                            }
-                            propagated.indirect_deref = true;
-                            propagated.loaded_ptr = true;
-                            propagated.field_aliased = true;
-                            insert_dep(&mut loaded_deps, propagated);
-                        }
-                    }
-                    loaded_deps
+                    self.loaded_view_deps(state, &ptr_deps)
                 } else if ty_is_concrete_nominal(self.pt.fcu, res_ty) {
                     let mut loaded_deps = DepSet::new();
                     for dep in &ptr_deps {
@@ -8555,7 +8598,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 state, &val_deps, dst_depth, expr, &dst_desc,
                             );
                             if let Some(slot) = state.local_deps.get_mut(loc.index()) {
-                                union_deps(slot, &val_deps);
+                                if !dep.indirect_deref
+                                    && !dep.loaded_ptr
+                                    && !dep.from_connect
+                                    && !dep.field_aliased
+                                    && dep.interior_generation.is_none()
+                                    && !dep.field.is_deref_value()
+                                    && dep.field.indices().is_some_and(|p| !p.is_empty())
+                                {
+                                    store_inline_field(
+                                        slot,
+                                        &dep.field,
+                                        val_deps.clone(),
+                                        ptr_deps.len() == 1,
+                                    );
+                                } else {
+                                    union_deps(slot, &val_deps);
+                                }
                             }
                         }
                         if dep.strength != DepStrength::LayoutStable {
@@ -12934,6 +12993,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 };
                 self.verify_separated(state, &la, &rb, call_expr, Some(ctx), None);
             }
+            self.verify_separation_loads(state, callee_decl, arg_deps, arg_exprs, call_expr);
         }
 
         // Relocate callee footprints from `Param(k)` to caller's actual argument `ViewDep`s!
@@ -17116,6 +17176,169 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         )
     }
 
+    fn separation_loads(
+        &self,
+        body: BodyIrRef<'_>,
+    ) -> SmallVec<[(SeparationOperand, SeparationOperand); 2]> {
+        let mut result = SmallVec::new();
+        let mut work = SmallVec::<[ExprId; 4]>::new();
+        for (idx, &op) in body.ops.iter().enumerate() {
+            if op == body_ir::RawOp::PREDICATE
+                && let ExprView::Predicate {
+                    kind: body_ir::PredicateKind::Require,
+                    role: None,
+                    condition,
+                } = body.expr_view(ExprId(idx as u32))
+            {
+                work.push(condition);
+            }
+        }
+        while let Some(condition) = work.pop() {
+            if let ExprView::And(l, r) = body.expr_view(condition) {
+                work.extend([l, r]);
+                continue;
+            }
+            let Some((l, r)) = self.range_condition(body, condition) else {
+                continue;
+            };
+            let operand = |expr| {
+                let reach = self.carried_view_operand_in(body, expr);
+                let mut value = reach.unwrap_or(expr);
+                let mut loads = SmallVec::new();
+                loop {
+                    match body.expr_view(value) {
+                        ExprView::ReadPtr(mut ptr)
+                            if type_is_pointer(self.pt.fcu, body.ty(value).core) =>
+                        {
+                            let mut path = SmallVec::<[u32; 4]>::new();
+                            while let ExprView::PtrField { pointer, index, .. }
+                            | ExprView::PtrAnonField { pointer, index, .. } =
+                                body.expr_view(ptr)
+                            {
+                                path.push(index);
+                                ptr = pointer;
+                            }
+                            path.reverse();
+                            loads.push(Projection::fields(&path));
+                            value = ptr;
+                        }
+                        ExprView::Local(local)
+                            if local.index() < body.header.param_count as usize =>
+                        {
+                            loads.reverse();
+                            return Some(SeparationOperand {
+                                slot: local.0 as u16,
+                                carried: reach.is_some(),
+                                loads,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            if let (Some(a), Some(b)) = (operand(l), operand(r))
+                && (!a.loads.is_empty() || !b.loads.is_empty())
+            {
+                result.push((a, b));
+            }
+        }
+        result
+    }
+
+    // Slot-level separation does not establish separation of addresses
+    // stored in those slots. Replay the pointer projections in the
+    // callee's precondition, before applying any call effects.
+    fn verify_separation_loads(
+        &mut self,
+        state: &TwoGraphState,
+        decl: DeclId,
+        args: &[DepSet],
+        exprs: &[ExprId],
+        site: ExprId,
+    ) {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
+            return;
+        };
+        let body = arc.as_ref().as_ref();
+        for (a, b) in self.separation_loads(body) {
+            // An unchanged caller precondition can be forwarded, but
+            // neither a root-only bound nor a different field suffices.
+            let entry = |operand: &SeparationOperand| {
+                let [dep] = args.get(operand.slot as usize)?.as_slice() else {
+                    return None;
+                };
+                let node = state.nodes.get(dep.node.0 as usize)?;
+                let ResourceOrigin::Param(slot) = node.origin else {
+                    return None;
+                };
+                let arg = *exprs.get(operand.slot as usize)?;
+                if arg.is_none()
+                    || !matches!(self.body.expr_view(arg),ExprView::Local(l) if l.0 == slot)
+                    || dep.origin_expr != self.body.root
+                    || dep.field != Projection::Whole
+                    || dep.indirect_deref
+                    || dep.loaded_ptr
+                    || dep.from_connect
+                    || node.layout_epoch != 0
+                    || node.generation != 0
+                    || node.interior_generation != 0
+                {
+                    return None;
+                }
+                Some(SeparationOperand {
+                    slot: slot as u16,
+                    ..operand.clone()
+                })
+            };
+            if let (Some(pa), Some(pb)) = (entry(&a), entry(&b))
+                && !state.nodes.iter().any(|n| {
+                    matches!(
+                        n.origin,
+                        ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)
+                    ) && n.layout_epoch != 0
+                })
+                && self
+                    .separation_loads(self.body)
+                    .iter()
+                    .any(|(l, r)| (*l == pa && *r == pb) || (*l == pb && *r == pa))
+            {
+                continue;
+            }
+            let instantiate = |operand: &SeparationOperand| {
+                let slot = operand.slot as usize;
+                let deps = args.get(slot)?;
+                let actual = *exprs.get(slot)?;
+                if operand.loads.is_empty() {
+                    return Some((deps.clone(), actual));
+                }
+                let mut pointers = self.address_origins(state, deps, Some(actual));
+                for path in &operand.loads {
+                    pointers.retain(|d| !d.env_witness);
+                    for d in &mut pointers {
+                        d.field = d.field.project(path);
+                    }
+                    pointers = self.loaded_view_deps(state, &pointers);
+                }
+                Some((pointers, actual))
+            };
+            let (Some((left, arg_a_expr)), Some((right, arg_b_expr))) =
+                (instantiate(&a), instantiate(&b))
+            else {
+                continue;
+            };
+            let context = SeparatedCallContext {
+                callee: decl,
+                param_a: a.slot,
+                param_b: b.slot,
+                arg_a_expr,
+                arg_b_expr,
+                carried_a: a.carried,
+                carried_b: b.carried,
+            };
+            self.verify_separated(state, &left, &right, site, Some(context), None);
+        }
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -17343,8 +17566,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Local(_)))
                     | (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Constant))
                         if both_direct
-                            && !ld.from_connect
-                            && !rd.from_connect
+                            && (!ld.from_connect || l_orig == Some(ResourceOrigin::Constant))
+                            && (!rd.from_connect || r_orig == Some(ResourceOrigin::Constant))
                             && !ld.nested
                             && !rd.nested
                             && (ld.interior_generation.is_none()
@@ -17354,9 +17577,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 || r_orig == Some(ResourceOrigin::Constant)
                                     && rd.buffer_depth == 1) =>
                     {
-                        // An immutable constant and its own byte range cannot
-                        // contain a fresh local slot. A pointer loaded from a
-                        // constant or a local buffer does not inherit this fact.
+                        // A direct immutable origin remains disjoint from a
+                        // fresh local even when transported as a container
+                        // element. A pointer loaded from either storage does
+                        // not inherit this fact.
                     }
                     (
                         Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),

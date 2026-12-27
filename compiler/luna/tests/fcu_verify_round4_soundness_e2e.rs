@@ -568,6 +568,17 @@ pub fn main() {
 "#;
     let (errors, diagnostics) = check_case(&dir, "independent", independent);
     assert_eq!(errors, 0, "{diagnostics}");
+    // A connected literal must not need a stale direct dependency
+    // from a previous assignment of the same report field.
+    let fresh = independent
+        .replace("    var report = Report { labels: labels.as_slice() }", "")
+        .replace("    write(report, writer.ref);\n    var many", "    var many")
+        .replace(
+            "report.labels = many.as_slice();",
+            "let report = Report { labels: many.as_slice() }",
+        );
+    let (errors, diagnostics) = check_case(&dir, "fresh", &fresh);
+    assert_eq!(errors, 0, "{diagnostics}");
     let borrowed = r#"use std.prelude.*;
 
 struct Sink { calls: usize, }
@@ -1113,6 +1124,122 @@ fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
 "#;
     let (errors, diagnostics) = check_case(&dir, "invalid_bound", invalid);
     assert!(errors > 0 && diagnostics.contains("E7304"), "{diagnostics}");
+}
+
+#[test]
+fn separated_pointer_loads_follow_stored_addresses_through_updates() {
+    let dir = fresh_temp_dir("separated-pointer-loads");
+    let source = r#"use std.prelude.*;
+struct Value { borrowed: *u32 }
+struct Context { target: *Value, sibling: *Value }
+fn render(ctx: *Context, source: ?*Value)
+where requires separated(source'reach, ctx.target.*'reach)
+{}
+fn run(input: *u32) {
+    var dst = Value { borrowed: input }
+    var ctx = Context { target: dst.ref, sibling: dst.ref }
+    let src = Value { borrowed: input }
+    UPDATE
+    render(ctx.ref, src.ref);
+}
+"#;
+    for (label, update, valid) in [
+        ("distinct", "", true),
+        ("sibling", "ctx.sibling = src.ref;", true),
+        ("direct", "ctx.target = src.ref;", false),
+        (
+            "branch",
+            "if input.* != 0u32 { ctx.target = src.ref; }",
+            false,
+        ),
+        (
+            "overwrite",
+            "ctx.target = src.ref; ctx.target = dst.ref;",
+            true,
+        ),
+        ("indirect", "let p = ctx.ref; p.target.* = src.ref;", false),
+        (
+            "indirect_sibling",
+            "let p = ctx.ref; p.sibling.* = src.ref;",
+            true,
+        ),
+        (
+            "indirect_overwrite",
+            "let p = ctx.ref; p.target.* = src.ref; p.target.* = dst.ref;",
+            true,
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &source.replace("UPDATE", update));
+        if valid {
+            assert_eq!(errors, 0, "{label}: {diagnostics}");
+        } else {
+            assert!(
+                errors > 0 && diagnostics.contains("E7307"),
+                "{label}: {diagnostics}"
+            );
+        }
+    }
+    let plain = source
+        .replace("UPDATE", "")
+        .replace("?*Value", "*Value")
+        .replace("'reach", "")
+        .replace("ctx.ref, src.ref", "ctx.ref, dst.ref");
+    let (errors, diagnostics) = check_case(&dir, "plain", &plain);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    let nested = source
+        .replace("UPDATE", "")
+        .replace("?*Value", "Value")
+        .replace("ctx.ref, src.ref", "ctx.ref, src")
+        .replace("ctx.target.*'reach", "ctx.target.*.borrowed.*'reach");
+    let (errors, diagnostics) = check_case(&dir, "nested", &nested);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    let distinct = nested.replace(
+        "let src = Value { borrowed: input }",
+        "var local = 0u32; let src = Value { borrowed: local.ref }",
+    );
+    let (errors, diagnostics) = check_case(&dir, "distinct_nested", &distinct);
+    assert_eq!(errors, 0, "{diagnostics}");
+}
+
+#[test]
+fn separated_pointer_load_forwarding_requires_unchanged_paths() {
+    let dir = fresh_temp_dir("separated-pointer-forwarding");
+    let source = r#"use std.prelude.*;
+struct Context { target: *u32, sibling: *u32 }
+fn render(ctx: *Context, source: *u32)
+where requires separated(source, ctx.target.*)
+{}
+fn relay(ctx: *Context, source: *u32)
+where requires separated(ctx.target.*, source)
+{
+    render(ctx, source);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "exact", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, invalid) in [
+        (
+            "sibling",
+            source.replace("ctx.target.*, source", "ctx.sibling.*, source"),
+        ),
+        (
+            "root",
+            source.replace("ctx.target.*, source", "ctx, source"),
+        ),
+        (
+            "write",
+            source.replace(
+                "render(ctx, source);",
+                "ctx.target.* = source; render(ctx, source);",
+            ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
 }
 
 #[test]
