@@ -2200,25 +2200,28 @@ use std.runtime.{BoundedStackPool, StackPool, StackPoolErr, StackSlot}
 struct TaggedPool {
     inner: *BoundedStackPool<65536>,
     releases: usize,
+    original_token: ?usize,
 }
 
 unsafe impl StackPool for TaggedPool {
     fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot {
+        return error StackPoolErr.PoolExhausted while self.original_token.*.is_some();
         let raw = self.inner.*.as(StackPool).acquire_stack(min_bytes)!;
         unsafe {
-            StackSlot.from_raw_parts(
-                raw.base_addr(), raw.top_addr(), raw.size_bytes(), raw.owner_pool_id(), 73usize,
-            )
+            let (base, top, bytes, owner, token) = raw.into_raw_parts();
+            self.original_token.* = token;
+            StackSlot.from_raw_parts(base, top, bytes, owner, 73usize)
         }
     }
 
     unsafe fn release_stack(*self, slot: StackSlot) {
-        if slot.raw_token() == 73usize and slot.owner_pool_id() == self.inner.*.as(StackPool).pool_id() {
+        let (base, top, bytes, owner, token) = slot.into_raw_parts();
+        if token == 73usize and owner == self.inner.*.as(StackPool).pool_id() {
             self.releases.* = self.releases.* + 1usize;
         }
-        let inner = StackSlot.from_raw_parts(
-            slot.base_addr(), slot.top_addr(), slot.size_bytes(), slot.owner_pool_id(), slot.base_addr(),
-        );
+        let original = self.original_token.*.unwrap();
+        self.original_token.* = null;
+        let inner = StackSlot.from_raw_parts(base, top, bytes, owner, original);
         self.inner.*.as(StackPool).release_stack(inner);
     }
 
@@ -2239,7 +2242,7 @@ fn work() -> #pause u32 {
 
 fn main() -> i32 {
     var backing = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };
-    var pool = TaggedPool { inner: backing.ref, releases: 0usize };
+    var pool = TaggedPool { inner: backing.ref, releases: 0usize, original_token: null };
     let value = (work()# {
         pause(k) => { resume; },
     }).use(pool.ref);
@@ -2369,20 +2372,48 @@ pub fn main() -> i32 { 0i32 }
         "expected unsafe impl diagnostic for StackPool, got:\n{err_impl}"
     );
 
-    // 4. GuardedStackPool with a custom allocator MUST fail with GuardPageSetupFailed
-    //    instead of silently dropping hardware guard pages.
+    // 4. GuardedStackPool uses the custom allocator for cache metadata.
+    // Check an actual stack mapping on Linux, and reject silent fallback
+    // to unprotected slots where the OS cannot install a guard page.
     let guarded_custom = r#"
 use std.mem.ArenaAllocator;
-use std.runtime.{GuardedStackPool, StackPoolErr};
+use std.runtime.{GuardedStackPool, StackPool, StackPoolErr};
 
 pub fn main() -> i32 {
     var arena = ArenaAllocator.with_chunk_size(65536usize)! {
         _ => return 10i32,
     };
-    GuardedStackPool<.A = ArenaAllocator, .allocator = arena.ref>.new(16384usize) match {
-        _! => 20i32,
-        error StackPoolErr.GuardPageSetupFailed(_) => 0i32,
-        error _ => 30i32,
+    var pool = GuardedStackPool<.A = ArenaAllocator, .allocator = arena.ref>.new(16384usize)! {
+        StackPoolErr.GuardPageSetupFailed(_) => return unsupported(),
+        _ => return 12i32,
+    };
+    let slot = pool.ref.as(StackPool).acquire_stack(16384usize)! {
+        StackPoolErr.GuardPageSetupFailed(_) => return unsupported(),
+        _ => return 14i32,
+    };
+    let base = slot.base_addr();
+    let guard = pool.ref.guard_size_bytes();
+    let size = slot.size_bytes();
+    let mapped = check_pages(base, guard);
+    unsafe { pool.ref.as(StackPool).release_stack(slot); }
+    if not mapped or guard == 0usize or size < 16384usize { return 20i32; }
+    if pool.ref.active_slots() != 0usize or pool.ref.cached_slots() != 1usize { return 21i32; }
+    0i32
+}
+
+fn unsupported() -> i32 {
+    inline if build.target.is_unix() or build.target.is_windows() { 11i32 } else { 0i32 }
+}
+
+fn check_pages(base: usize, guard: usize) -> bool {
+    if guard != std.hal.runtime_page_size() or base < guard { return false; }
+    inline if build.target.is_linux() {
+        let pages = std.fs.read_to_string("/proc/self/maps")! { _ => return false };
+        let hidden = std.fmt.format("{format: .hex}-{format: .hex} ---", base - guard, base);
+        let usable = std.fmt.format("{format: .hex}-", base);
+        pages.contains(hidden.as_str()) and pages.contains(usable.as_str())
+    } else {
+        build.target.is_unix() or build.target.is_windows()
     }
 }
 "#;
