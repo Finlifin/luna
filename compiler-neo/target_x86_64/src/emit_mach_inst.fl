@@ -663,7 +663,9 @@ where
                 )!;
             true
         },
-        .lea_disp or .lea_disp32 => {
+        -- A cleanup anchor is a real pointer definition. Its address
+        -- follows the same frame placement rules as an ordinary local.
+        .lea_disp or .lea_disp32 or .osdc_drop_anchor => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
@@ -2174,7 +2176,7 @@ where
     let op? = X86MachOp.from_code(row.opcode) else { return error X86CodegenErr.UnsupportedMachOpcode; }
     let previous = scratch.*;
     scratch.* = ScalarScratch {}
-    return while op == .nop or op == .osdc_drop_anchor;
+    return while op == .nop;
     let ops = func.inst_operands(inst_id);
 
     if op == .float_binary {

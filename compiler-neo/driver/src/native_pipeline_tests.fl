@@ -5922,3 +5922,43 @@ test native_float_patterns_use_ordered_equality_across_signed_zero {
         "}\n";
     assert_native_tpde_and_max_opt_exit("float-pattern-eq", source, 42i32, .sysroot = "library");
 }
+
+test native_escaped_continuation_cancellation_drops_each_suspended_frame_once {
+    let source =
+        "use std.prelude.*;\n"
+        "static var TRACE: i32 = 0i32;\n"
+        "fn trace() -> i32 { unsafe { TRACE.ref.* } }\n"
+        "struct Token { digit: i32 }\n"
+        "impl Drop for Token {\n"
+        "    fn drop(*self) {\n"
+        "        let prev = trace();\n"
+        "        unsafe { TRACE.ref.* = prev * 10i32 + self.digit.*; }\n"
+        "    }\n"
+        "}\n"
+        "effect pause(v: i32, catch k: Continuation) -> i32;\n"
+        "enum State { done(i32), suspended(i32, Continuation) }\n"
+        "fn inner() -> #pause State {\n"
+        "    let second = Token { digit: 2i32 }\n"
+        "    let third = Token { digit: 3i32 }\n"
+        "    let v = pause(42i32)#;\n"
+        "    State.done(v)\n"
+        "}\n"
+        "fn outer() -> #pause State {\n"
+        "    let first = Token { digit: 1i32 }\n"
+        "    inner()#\n"
+        "}\n"
+        "fn spawn() -> State {\n"
+        "    outer()# { pause(v, k) => State.suspended(v, k), }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    spawn() match {\n"
+        "        .suspended(v, k) => {\n"
+        "            let before = trace();\n"
+        "            unsafe { k.abort_raw(); }\n"
+        "            if before == 0i32 and trace() == 321i32 { v } else { 1i32 }\n"
+        "        },\n"
+        "        .done(_) => 2i32,\n"
+        "    }\n"
+        "}\n";
+    assert_native_tpde_and_max_opt_exit("cancel-unwind", source, 42i32, .sysroot = "library");
+}

@@ -287,7 +287,7 @@ where
             continue;
         }
         total += op match {
-            .nop or .osdc_drop_anchor => 0usize,
+            .nop => 0usize,
             .ret => 1usize,
             .ud2 or .jmp or .jcc_z or .jcc_nz or .jcc_cc => 2usize,
             .call_sym or .jmp_sym or .mov_ri32 => 5usize,
