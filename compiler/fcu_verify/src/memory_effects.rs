@@ -15901,8 +15901,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // A private callee reports actual capture sources through its
         // reachability edges. Requesting an effect does not by itself make
         // every normal return value borrow the caller's handler.
-        if contract.from_interface_only
-            || contract.flags.contains(VerifyFlags::CONSERVATIVE_FALLBACK)
+        // Only a verified, explicitly empty result rules out a capture in
+        // an otherwise opaque payload. Inferred edges and fallback summaries
+        // remain authoritative even when the caller expects an owned value.
+        if contract.flags.contains(VerifyFlags::CONSERVATIVE_FALLBACK)
+            || (contract.from_interface_only
+                && !SignatureGuarantee::decode(guarantees)
+                    .any(|g| g == SignatureGuarantee::ReachEmpty))
         {
             self.add_opaque_capture_deps(state, call_expr, call_ret_ty, &mut ret_deps);
         }
@@ -25216,6 +25221,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let signature = self
                 .provider
                 .resolve_decl_sig(self.pt, self.body.header.decl);
+            // A parked continuation borrows the dynamic stack pool and
+            // enclosing handlers even if its payload refers to no parameter.
+            // Check the body before consumers can rely on `&empty_view()`.
+            if self.output.reachability.iter().any(|edge| {
+                matches!(
+                    edge.source_kind,
+                    ReachSourceKind::StackPool
+                        | ReachSourceKind::HandlerFrames
+                        | ReachSourceKind::PendingFrames
+                )
+            }) && signature.as_ref().is_some_and(|sig| {
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                    .any(|g| g == SignatureGuarantee::ReachEmpty)
+            }) {
+                self.emit_error_with_notes(
+                    self.tail_return_expr(self.body.root),
+                    None,
+                    diag_code::UNDECLARED_RETURN_REACHABILITY,
+                    "return value may borrow a continuation stack or handler frame despite declaring `&empty_view()`".to_string(),
+                    Vec::new(),
+                );
+            }
             let direct_allocation = signature.as_ref().is_some_and(|sig| {
                 SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees)).any(
                     |g| {

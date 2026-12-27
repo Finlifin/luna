@@ -4541,3 +4541,62 @@ pub fn main() -> i32 {
         "a fresh local cannot alias the incoming tuple:\n{diag}"
     );
 }
+
+#[test]
+fn handler_frame_reachability_honors_checked_empty_result_contracts() {
+    let dir = fresh_temp_dir("handler_frame_result");
+    let owned = r#"use std.prelude.*;
+pub effect report(n: u32);
+pub enum BuildErr { Failed }
+pub struct Unit {
+    parked: ?builtin.Continuation = null,
+    items: Vec<u32>,
+}
+pub fn build() -> #report &empty_view() !BuildErr Unit {
+    var out = Unit { items: Vec<u32>.new() }
+    out.items.push(7u32);
+    report(1u32)#;
+    out
+}
+fn consume() -> usize {
+    let checked = build()# {
+        report(_) => {},
+    }
+    var unit = checked! { _ => std.panic.panic("no"), }
+    unit.ref.items.len()
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "owned_result", owned);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let unknown = owned.replace("&empty_view() ", "");
+    let (errors, diagnostics) = check_case(&dir, "opaque_result", &unknown);
+    assert!(errors > 0 && diagnostics.contains("E7302"), "{diagnostics}");
+
+    let captured = r#"use std.prelude.*;
+effect paused(catch k: builtin.Continuation) -> u32;
+pub fn issue() -> &empty_view() ?builtin.Continuation {
+    do {
+        let _ = paused()#;
+        null
+    }# {
+        paused(k) => k,
+    }
+}
+"#;
+    for (label, src) in [
+        ("direct_capture", captured.to_owned()),
+        ("private_capture", captured.replace("pub fn", "fn")),
+        (
+            "forward_capture",
+            captured.replace("pub fn issue() -> &empty_view() ", "pub fn source() -> ")
+                + "pub fn issue() -> &empty_view() ?builtin.Continuation { source() }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &src);
+        assert!(
+            errors > 0 && diagnostics.contains("E7304"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
