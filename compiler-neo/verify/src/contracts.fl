@@ -758,7 +758,7 @@ fn witnessed_pointer(
     let concrete = selected.ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.CfgMalformed while member != required and member != concrete;
     return error VerifyErr.CfgMalformed while (conformance.requirement(fc, concrete)!) != required;
-    let sig = signatures.Signature.read(fc, required, .implementation = concrete)!;
+    let sig = signatures.Signature.resolved_shape(fc, required, .implementation = concrete)!.info;
     schedule_pointer_roots(body, id, call, sig.ref, depth, jobs, expansions)!
 }
 
@@ -1228,7 +1228,7 @@ fn view_one(
                 if fc is unit? do {
                     if call.callee is callee? do {
                         if oracle.is_spec_decl(unit, callee) {
-                            let sig = signatures.Signature.read(unit, callee)!;
+                            let sig = signatures.Signature.resolved_shape(unit, callee)!.info;
                             if sig.declares_reach and sig.views.is_empty() and not sig.returns.is_empty() {
                                 schedule_pointer_roots(body, id, call, sig.ref, depth, jobs, expansions)!;
                                 return null;

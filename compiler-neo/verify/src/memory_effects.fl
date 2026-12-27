@@ -2131,6 +2131,25 @@ impl Analysis {
             return while to.is_empty() and self.global_carrier_separate(site, f.target, from.as_slice())!;
         }
 
+        -- A closed carrier may have only static quote addresses and no
+        -- other storage origins. Check every transported element as well
+        -- as the descriptor. Keep nonempty paths for normal relocation.
+        if
+            f.action == .sub_view
+                and f.target.root == .immortal
+                and f.target.depth == 0u32
+                and f.place.root == .param
+                and f.place.carried
+                and f.place.depth == 0u32
+                and f.place.projection.is_none()
+                and from.is_empty()
+        {
+            let ir = self.body.*;
+            let actual = site.argument(ir, f.place.ordinal.as(usize))!;
+            let ty = ir.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+            return while element_origins.dependency_free(self.fc.*, ty, .transported = true, .addresses = true);
+        }
+
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
         if
@@ -3420,7 +3439,10 @@ fn run_region(
     region: Region,
     table: *FlowTable,
     work: *Worklist,
-) -> !VerifyErr void {
+) -> !VerifyErr void
+where
+    requires separated(table.incoming'reach, ctx.fc.*.pool.intern_view()),
+{
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
     ctx.output.resources.aliases.reset_active();
@@ -3604,9 +3626,6 @@ fn analyze(
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     .specialize_depth: u32 = 0u32,
 ) -> !VerifyErr MemoryEffects {
-    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
-    let id = body.owner.*;
-    let requirement = conformance.requirement(fc, id)!;
     -- Every region shares these frozen cleanup coordinates. Snapshot
     -- them once before any analysis can grow the effect tables.
     var frozen_copy = Vec<bool>.with_capacity(copy_locals.len());
@@ -3615,6 +3634,9 @@ fn analyze(
     frozen_paths.extend_from_slice(paths);
     var frozen_drops = Vec<Fact>.with_capacity(projected_drops.len());
     frozen_drops.extend_from_slice(projected_drops);
+    let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
+    let id = body.owner.*;
+    let requirement = conformance.requirement(fc, id)!;
     sig.missing.clear();
 
     let is_interface = if fc.decls.metadata(id).is_some() {

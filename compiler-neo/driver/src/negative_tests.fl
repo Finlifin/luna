@@ -687,6 +687,29 @@ test variant_payload_addresses_require_the_enclosing_layout_to_survive {
     );
 }
 
+test optional_aggregate_buffer_kills_follow_the_element_type {
+    repair(
+        luna_base.diag_codes.E7302.number,
+        "use std.prelude.*; struct Slot { tag: u32, } struct Captures { start: usize, locals: "
+        "*Vec<Slot>, } derive Clone, Copy for Captures; struct Binder { captures: ?Captures = "
+        "null, slot: *Slot, } impl Captures { fn include(self) { self.locals.push(Slot { tag: "
+        "1u32 }); } } fn include(b: *Binder) { if b.captures.* is c? do { c.include(); } } fn "
+        "read_slot(b: *Binder) -> u32 { let slot = b.slot.*; include(b); slot.tag.* } pub fn "
+        "main() -> i32 { var items = Vec<Slot>.new(); items.push(Slot { tag: 42u32 }); var b = "
+        "Binder { captures: Captures { start: 0usize, locals: items.ref }, slot: items[0usize] "
+        "} read_slot(b.ref).as(i32) }",
+        "use std.prelude.*; struct Slot { tag: u32, } struct Captures { start: usize, locals: "
+        "*Vec<u32>, } derive Clone, Copy for Captures; struct Binder { captures: ?Captures = "
+        "null, slot: *Slot, } impl Captures { fn include(self) { self.locals.push(42u32); } } "
+        "fn include(b: *Binder) { if b.captures.* is c? do { c.include(); } } fn read_slot(b: "
+        "*Binder) -> u32 { let slot = b.slot.*; include(b); slot.tag.* } pub fn main() -> i32 { "
+        "var slot = Slot { tag: 42u32 } var items = Vec<u32>.new(); var b = Binder { captures: "
+        "Captures { start: 0usize, locals: items.ref }, slot: slot.ref } "
+        "read_slot(b.ref).as(i32) }",
+        .sysroot = "library",
+    );
+}
+
 test inferred_locals_track_actual_borrows_without_importing_formal_paths {
     repair(
         luna_base.diag_codes.E7305.number,

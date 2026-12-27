@@ -549,22 +549,8 @@ impl Signature {
     -- syntactically absent qualifier inherits the requirement. A spec
     -- expression that has no direct Place must not grant extra roots.
     fn read(fc: *Fcu, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr Self {
-        var sig = Self.declared(fc, id)!;
-        var inherited = implementation.is_some();
-        if not sig.declares_reach and sig.result.is_some() {
-            if (conformance.requirement(fc, id)!) is method? do {
-                let requirement = Self.declared(fc, method)!;
-                inherited = true;
-                sig.declares_reach = requirement.declares_reach;
-                sig.returns.extend_from_slice(requirement.returns.as_slice());
-                sig.views.extend_from_slice(requirement.views.as_slice());
-            }
-        }
-        let member = implementation.unwrap_or(id);
-        if inherited and sig.views.len() == 1usize {
-            sig.inherited_roots(fc, member)!;
-        }
-        sig.resolve_views(fc, member, .inherited = inherited)!;
+        let shape = Self.resolved_shape(fc, id, .implementation = implementation)!;
+        var sig = shape.finish(fc.pool)!;
         if
             not sig.declares_reach
                 and sig.result.is_some()
@@ -578,7 +564,7 @@ impl Signature {
                 -- interface. Its formal types expose the actual fields
                 -- behind Self. No implementation facts or annotations are
                 -- imported into the requirement.
-                let concrete = Self.declared(fc, provided)!;
+                let concrete = Self.declared_shape(fc, provided)!.info;
                 callable = concrete.function.ok_or(VerifyErr.CfgMalformed)!;
                 result = concrete.result.ok_or(VerifyErr.CfgMalformed)!;
             }
@@ -590,7 +576,7 @@ impl Signature {
             -- Use the same applied signature as the structural walk.
             -- Only automatic element sources contribute here. Neither
             -- spec projections nor implementation effects are bounds.
-            let declared = fc.contract_words(member)! {
+            let declared = fc.contract_words(implementation.unwrap_or(id))! {
                 _ => return error VerifyErr.CfgMalformed,
             }
             if declared is words? do {
@@ -610,6 +596,29 @@ impl Signature {
             sig.returns.extend_from_slice(transported.as_slice());
         }
         sig
+    }
+
+    -- Only consumers of concrete effect/error rows need to intern them.
+    -- Reachability paths are fully resolved on the inspected signature.
+    fn resolved_shape(fc: *Fcu, id: DeclId, .implementation: ?DeclId = null) -> !VerifyErr SignatureShape {
+        let shape = Self.declared_shape(fc, id)!;
+        var sig = shape.info;
+        var inherited = implementation.is_some();
+        if not sig.declares_reach and sig.result.is_some() {
+            if (conformance.requirement(fc, id)!) is method? do {
+                let requirement = Self.declared_shape(fc, method)!.info;
+                inherited = true;
+                sig.declares_reach = requirement.declares_reach;
+                sig.returns.extend_from_slice(requirement.returns.as_slice());
+                sig.views.extend_from_slice(requirement.views.as_slice());
+            }
+        }
+        let member = implementation.unwrap_or(id);
+        if inherited and sig.views.len() == 1usize {
+            sig.inherited_roots(fc, member)!;
+        }
+        sig.resolve_views(fc, member, .inherited = inherited)!;
+        SignatureShape { info: sig, rows: shape.rows }
     }
 
     -- Ordinary methods carry a return template only for the single

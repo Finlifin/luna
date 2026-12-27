@@ -2117,7 +2117,22 @@ fn resolve_place_storage(
                         out.traversed_non_owning.* = traversed_non_owning;
                         return true;
                     }
-                    return false;
+                    -- A matched optional can expose its aggregate payload
+                    -- through an indirect step. Keep walking its inline fields
+                    -- before interpreting any nested allocation as a buffer.
+                    return false while step + 1u32 >= place.depth
+                        or builtin.math.bit_and(place.indirect.wrapping_shr(place.depth - 2u32 - step), 1u32) != 0u32
+                        or not (pool.tag_of(r_in) matches .nominal or .nominal_nullary or .record);
+                    cur = r_in;
+                    if rep_in {
+                        cur_env.clear();
+                    }
+                    captured_env.clear();
+                    parent_nominal = null;
+                    parent_args.clear();
+                    parent_args_env.clear();
+                    step += 1u32;
+                    continue;
                 }
                 cur = r_in;
                 if rep_in {
@@ -4553,7 +4568,7 @@ fn kill_may_invalidate_view(
         alloc_only
             and not same_param
             and p_is_ptr
-            and p.root == .param
+            and (p.root matches .param or .env_param)
             and p.indirect > 1u32
             and projected_owned_storage(fc, body, p, dt, scope, sp.ref)
     } else {

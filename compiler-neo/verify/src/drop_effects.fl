@@ -25,7 +25,10 @@ pub struct LateDropEffect {
 derive Clone, Copy, Eq for LateDropEffect;
 
 impl LateDropEffect {
-    pub fn selected(fc: *Fcu, method: DeclId) -> !VerifyErr Vec<Self> {
+    pub fn selected(fc: *Fcu, method: DeclId) -> !VerifyErr Vec<Self>
+    where
+        outcomes passes.fcu_verify_outcomes(fc),
+    {
         let draft = oracle.Draft.from_declaration(fc, method)!;
         var effects = Vec<Self>.new();
         for i in 0usize..draft.facts.len() {
@@ -43,7 +46,10 @@ impl LateDropEffect {
 
     -- A default signature or a private inferred summary cannot discharge
     -- an operation it did not know when the open body was checked.
-    pub fn check(self, fc: *Fcu, owner: DeclId) -> !VerifyErr ?bool {
+    pub fn check(self, fc: *Fcu, owner: DeclId) -> !VerifyErr ?bool
+    where
+        outcomes passes.fcu_verify_outcomes(fc),
+    {
         let bound = oracle.Draft.from_declaration(fc, owner)!;
         if bound.default_bound {
             return false while bound.declared_bound and (self.fact.place.root matches .global or .tls);
@@ -66,14 +72,20 @@ impl LateDropEffect {
 
 -- A verified drop projection covers its own value at the actual cleanup
 -- point. It does not cover another parameter or an unrelated branch.
-pub fn projected_cleanup(fc: *Fcu, body: *BodyIr, site: CleanupSite, paths: Slice<u32>) -> !VerifyErr bool {
+pub fn projected_cleanup(fc: *Fcu, body: *BodyIr, site: CleanupSite, paths: Slice<u32>) -> !VerifyErr bool
+where
+    outcomes passes.fcu_verify_outcomes(fc) and read(body, paths),
+{
     return false while body.contracts.outcomes_exprs.*.is_empty();
+    -- Materializing the declaration's rows may move pool storage.
+    var cleanup_paths = Vec<u32>.new();
+    cleanup_paths.extend_from_slice(paths);
     let bound = oracle.Draft.from_declaration(fc, body.owner.*)!;
     for i in 0usize..bound.facts.len() {
         continue while bound.facts.get(i).unwrap().action != .drop_outcomes;
         let graph = cfg.build_cfg(body, .pool = fc.pool)!;
         let sources = aliases(body, graph.ref);
-        let allowed = permission(fc, body, graph.ref, site, paths, sources.as_slice(), site.site_expr)!;
+        let allowed = permission(fc, body, graph.ref, site, cleanup_paths.as_slice(), sources.as_slice(), site.site_expr)!;
         return allowed.is_some();
     }
     false

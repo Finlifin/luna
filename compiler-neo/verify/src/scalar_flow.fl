@@ -249,8 +249,8 @@ fn reference_root(body: *BodyIr, site: Call, index: usize) -> ?u32 {
 fn callee_known_pure(fc: ?*Fcu, callee: ?DeclId) -> bool {
     let unit? = fc else { return false; }
     let target? = callee else { return false; }
-    if signatures.Signature.declared(unit, target) is sig! do {
-        return sig.pure_call;
+    if signatures.Signature.declared_shape(unit, target) is sig! do {
+        return sig.info.pure_call;
     }
     false
 }
@@ -1648,7 +1648,7 @@ impl Prover {
             .control_flow(.block { statements, result, ... }) => {
                 for i in 0usize..statements.len_usize() {
                     return while env.unreachable.*;
-                    if extra_expr(body, statements, i) is stmt! do {
+                    if extra_expr(self.body.*, statements, i) is stmt! do {
                         let _ = self.walk_expr(env, stmt);
                     }
                 }
@@ -1672,18 +1672,18 @@ impl Prover {
             },
             .control_flow(.select_arm { scrutinee, plan, ... }) => {
                 let value = self.walk_expr(env, scrutinee);
-                let p = body.plan_of(plan).unwrap();
+                let p = self.body.*.plan_of(plan).unwrap();
                 for i in p.arms.start_usize()..p.arms.end_usize() {
-                    let arm = body.arms_slice()[i].*;
+                    let arm = self.body.*.arms_slice()[i].*;
                     continue while not arm.reachable;
-                    if value.tag is known? and discriminant(body, i.as(u32)) is expected? do {
+                    if value.tag is known? and discriminant(self.body.*, i.as(u32)) is expected? do {
                         continue while known != expected;
                     }
                     var branch = env.copy();
                     if arm.guard is guard? do {
                         let checked = self.walk_expr(branch.ref, guard);
                         continue while checked.iv.as_exact() == 0i128;
-                        refine_env_with_expr(self.pool.*, body, branch.ref, guard, true);
+                        refine_env_with_expr(self.pool.*, self.body.*, branch.ref, guard, true);
                     }
                     self.walk_exit(branch.ref, arm.body);
                 }
@@ -1696,9 +1696,9 @@ impl Prover {
             .call(.intrinsic { checked_op, inputs, ... })
                 if checked_op == luna_body_ir.IntrinsicOperation.scalar_abs.code()
                     and inputs.len() == 1u32 => {
-                let input = extra_expr(body, inputs, 0usize).unwrap();
+                let input = extra_expr(self.body.*, inputs, 0usize).unwrap();
                 let original = self.walk_expr(env, input);
-                if body.ty_of(input) != body.ty_of(id) {
+                if self.body.*.ty_of(input) != self.body.*.ty_of(id) {
                     let unknown = ValInfo {}
                     self.normal_exit(env, unknown.ref);
                     return;
@@ -1743,14 +1743,14 @@ impl Prover {
                     },
                     .absent => ValInfo { iv: range, tag: 0u32 },
                     .term(t) =>
-                        if decode_comptime_scalar(pool, t) is exact? do {
+                        if decode_comptime_scalar(self.pool.*, t) is exact? do {
                             ValInfo.exact(exact)
                         } else {
                             ValInfo { iv: range }
                         },
                     .comptime_value(tr)
                         if tr.env.is_empty() =>
-                        if decode_comptime_scalar(pool, tr.core) is exact? do {
+                        if decode_comptime_scalar(self.pool.*, tr.core) is exact? do {
                             ValInfo.exact(exact)
                         } else {
                             ValInfo { iv: range }
@@ -1798,7 +1798,7 @@ impl Prover {
             .control_flow(.block { op: _, statements, result }) => {
                 for i in 0usize..statements.len_usize() {
                     break while env.unreachable.*;
-                    if extra_expr(body, statements, i) is stmt! do {
+                    if extra_expr(self.body.*, statements, i) is stmt! do {
                         let _ = self.walk_expr(env, stmt);
                     }
                 }
@@ -1842,15 +1842,15 @@ impl Prover {
 
             .control_flow(.select_arm { scrutinee, plan, ... }) => {
                 let sv = self.walk_expr(env, scrutinee);
-                let p? = body.plan_of(plan) else { return ValInfo { iv: range }; }
+                let p? = self.body.*.plan_of(plan) else { return ValInfo { iv: range }; }
                 var joined = ArithEnv.unreachable_env();
                 var out_iv: ?Interval = null;
                 var all_nz = true;
                 for i in p.arms.start_usize()..p.arms.end_usize() {
-                    let arm = body.arms_slice()[i].*;
+                    let arm = self.body.*.arms_slice()[i].*;
                     continue while not arm.reachable;
                     if sv.tag is known_tag? do {
-                        if discriminant(body, i.as(u32)) is required? do {
+                        if discriminant(self.body.*, i.as(u32)) is required? do {
                             continue while known_tag != required;
                         }
                     }
@@ -1918,7 +1918,7 @@ impl Prover {
 
             .aggregate(.sequence { op: _, items }) => {
                 for i in 0usize..items.len_usize() {
-                    if extra_expr(body, items, i) is item! do {
+                    if extra_expr(self.body.*, items, i) is item! do {
                         let _ = self.walk_expr(env, item);
                     }
                 }
@@ -1927,7 +1927,7 @@ impl Prover {
 
             .aggregate(.variant { decl: _, index, fields }) => {
                 for i in 0usize..fields.len_usize() {
-                    if extra_expr(body, fields, i) is f! do {
+                    if extra_expr(self.body.*, fields, i) is f! do {
                         let _ = self.walk_expr(env, f);
                     }
                 }
@@ -1936,7 +1936,7 @@ impl Prover {
 
             .aggregate(.record { decl: _, fields }) => {
                 for i in 0usize..fields.len_usize() {
-                    if extra_expr(body, fields, i) is f! do {
+                    if extra_expr(self.body.*, fields, i) is f! do {
                         let _ = self.walk_expr(env, f);
                     }
                 }
@@ -1963,9 +1963,9 @@ impl Prover {
                         let _ = self.walk_expr(env, value);
                         let s = self.walk_expr(env, start);
                         let e = self.walk_expr(env, end);
-                        let src_ty = body.ty_of(value).unwrap().core;
-                        if pool.tag_of(src_ty) == RawTermTag.primitive_bitvec {
-                            let width = pool.data_of(src_ty).as(i128);
+                        let src_ty = self.body.*.ty_of(value).unwrap().core;
+                        if self.pool.*.tag_of(src_ty) == RawTermTag.primitive_bitvec {
+                            let width = self.pool.*.data_of(src_ty).as(i128);
                             let start_le_end = if s.ref.lin is sl? and e.ref.lin is el? do {
                                 env.eval_cmp_linexpr(RawOp.int_le, sl, el)
                             } else {
@@ -2050,9 +2050,9 @@ impl Prover {
             .spec_op(.condition_check { role, condition }) => {
                 let cv = self.walk_expr(env, condition);
                 let proven_true =
-                    cv.is_nonzero() or eval_bool_predicate(pool, body, env, condition) == true;
+                    cv.is_nonzero() or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == true;
                 let proven_false =
-                    cv.iv.as_exact() == 0i128 or eval_bool_predicate(pool, body, env, condition) == false;
+                    cv.iv.as_exact() == 0i128 or eval_bool_predicate(self.pool.*, self.body.*, env, condition) == false;
                 if not self.in_probe.* {
                     role match {
                         .assertion => {
@@ -2076,26 +2076,26 @@ impl Prover {
                     }
                 }
                 if role matches .assertion or .assumption or .checked or .loop_invariant {
-                    refine_env_with_expr(pool, body, env, condition, true);
+                    refine_env_with_expr(self.pool.*, self.body.*, env, condition, true);
                 }
                 ValInfo { iv: range }
             },
 
             .call(_) or .call_witness(_) => {
-                if Call.read(body, id) is found! do {
+                if Call.read(self.body.*, id) is found! do {
                     if found is site? do {
                         if site.function is fexpr? do {
                             let _ = self.walk_expr(env, fexpr);
                         }
                         var arg_vals = Vec<ValInfo>.with_capacity(site.count());
                         for k in 0usize..site.count() {
-                            if site.argument(body, k) is aexpr! do {
+                            if site.argument(self.body.*, k) is aexpr! do {
                                 arg_vals.push(self.walk_expr(env, aexpr));
                             }
                         }
                         if site.callee is callee_decl? do {
-                            if callee_decl == body.owner.* {
-                                self.check_callee_requires_in_body(env, id, body, arg_vals.as_slice());
+                            if callee_decl == self.body.*.owner.* {
+                                self.check_callee_requires_in_body(env, id, self.body.*, arg_vals.as_slice());
                                 self.check_self_recursion(env, id, arg_vals.as_slice());
                             } else if self.fc.* is unit? do {
                                 if unit.upstream(callee_decl).is_none() {
@@ -2115,7 +2115,7 @@ impl Prover {
                         -- Only after that point can a receiver have been rebound.
                         if site.indexed {
                             for j in 0usize..site.arguments.len_usize() / 2usize {
-                                if reference_root(body, site, j) is local? do {
+                                if reference_root(self.body.*, site, j) is local? do {
                                     env.havoc_var(local);
                                 }
                             }
@@ -2127,7 +2127,7 @@ impl Prover {
                 -- Intrinsic / other call forms: walk inputs conservatively.
                 if view is .call(.intrinsic { inputs, ... }) do {
                     for i in 0usize..inputs.len_usize() {
-                        if extra_expr(body, inputs, i) is a! do {
+                        if extra_expr(self.body.*, inputs, i) is a! do {
                             let _ = self.walk_expr(env, a);
                         }
                     }
@@ -2162,7 +2162,7 @@ impl Prover {
 
             .effect_op(.request { arguments, ... }) => {
                 for i in 0usize..arguments.len_usize() {
-                    if extra_expr(body, arguments, i) is a! do {
+                    if extra_expr(self.body.*, arguments, i) is a! do {
                         let _ = self.walk_expr(env, a);
                     }
                 }
@@ -2185,8 +2185,8 @@ fn prepare(
     let n = body.expr_count();
     var is_comptime_body = false;
     if fc is unit? do {
-        if signatures.Signature.declared(unit, body.owner.*) is decl_sig! do {
-            is_comptime_body = decl_sig.comptime_phase;
+        if signatures.Signature.declared_shape(unit, body.owner.*) is decl_sig! do {
+            is_comptime_body = decl_sig.info.comptime_phase;
         }
     }
     var p = Prover {
