@@ -260,6 +260,34 @@ fn range(out: *String, start: Position, end: Position) {
 
 fn origin() -> Position = Position { line: 0usize, column: 0usize }
 
+fn hidden(code: luna_base.DiagCode, ignore_resolve_errors: bool) -> bool {
+    ignore_resolve_errors and code.prefix == .error_code and (code.number matches 4000u16..=4999u16)
+}
+
+-- Compiler source maps follow terminal line breaks, including Unicode
+-- separators and no trailing blank line. LSP uses only CR, LF and CRLF.
+-- Lazily index each referenced snapshot once, including related files.
+struct EditorPositions {
+    map: SourceMap = SourceMap.new(.line_breaks = .editor),
+    ids: std.collections.HashMap<usize, FileId> = std.collections.HashMap<usize, FileId>.new(),
+}
+
+impl EditorPositions {
+    fn locate(*self, original: *SourceMap, file: FileId, byte: usize) -> ?Position
+    where
+        requires separated(self, original),
+    {
+        let local = if self.ids.get(file.index()) is cached? do {
+            cached
+        } else {
+            let id = self.map.add(original.name(file)?, original.text(file)?);
+            let _ = self.ids.insert(file.index(), id);
+            id
+        }
+        byte_to_utf16(self.map, local, byte)
+    }
+}
+
 fn diagnostics(
     reply: *DriverResponse,
     only_file: ?str,
@@ -271,20 +299,22 @@ fn diagnostics(
     var out = String.from_str("[");
     var count = 0usize;
     let map = reply.sources;
+    var positions = EditorPositions {}
+    var barrier = reply.analysis.blocked_at.*;
 
     let n = if indices is batch? do { batch.len() } else { reply.diagnostics.len() }
     for k in 0usize..n {
         break while count == limit;
         let i = if indices is batch? do { batch[k].* } else { k }
         let d = reply.diagnostics[i];
-        continue while ignore_resolve_errors and d.code.prefix.* == .error_code
-            and (d.code.number.* matches 4000u16..=4999u16);
+        continue while hidden(d.code.*, ignore_resolve_errors);
         let span = d.primary.*;
         let name = map.name(span.file).unwrap_or("");
         continue while only_file.is_some() and only_file != name;
 
-        let start = byte_to_utf16(map, span.file, span.start.as(usize)).unwrap_or(origin());
-        let end = byte_to_utf16(map, span.file, span.start.as(usize) + span.len.as(usize)).unwrap_or(start);
+        let start = positions.locate(map, span.file, span.start.as(usize)).unwrap_or(origin());
+        let end =
+            positions.locate(map, span.file, span.start.as(usize) + span.len.as(usize)).unwrap_or(start);
         let level = d.severity.* match {
             .error_sev => 1u8,
             .warning => 2u8,
@@ -310,7 +340,29 @@ fn diagnostics(
         }
 
         out.push_str(",\"message\":");
-        json_quote(out.ref, d.message.as_str());
+
+        -- Attach the check status once to a visible local error, never
+        -- to a warning or a synthetic position in an unaffected buffer.
+        let incomplete = only_file.is_some() and level == 1u8 and barrier.is_some();
+        let advice = only_file.is_some() and not d.suggestions.is_empty()
+            and not d.message.as_str().contains(d.suggestions[0usize].message.as_str());
+        if advice or incomplete {
+            var message = String.from_str(d.message.as_str());
+            if advice {
+                message.push_str("\n");
+                message.push_str(d.suggestions[0usize].message.as_str());
+            }
+            if incomplete {
+                std.fmt.format_into(
+                    message.ref,
+                    "\nCheck incomplete: {} failed. The function body pass did not run.",
+                    barrier.take().unwrap().description(),
+                );
+            }
+            json_quote(out.ref, message.as_str());
+        } else {
+            json_quote(out.ref, d.message.as_str());
+        }
         if only_file.is_none() {
             out.push_str(json_output.diagnostic_details(map, d).as_str());
         } else {
@@ -337,8 +389,8 @@ fn diagnostics(
 
                     let pos = label.span.*;
                     let file? = map.name(pos.file) else { continue; }
-                    let from? = byte_to_utf16(map, pos.file, pos.start.as(usize)) else { continue; }
-                    let to? = byte_to_utf16(map, pos.file, pos.end().as(usize)) else { continue; }
+                    let from? = positions.locate(map, pos.file, pos.start.as(usize)) else { continue; }
+                    let to? = positions.locate(map, pos.file, pos.end().as(usize)) else { continue; }
 
                     if written {
                         out.push_char(',');

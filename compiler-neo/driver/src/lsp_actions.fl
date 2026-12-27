@@ -1,0 +1,138 @@
+{-
+    A quick fix is an edit of one checked buffer, never a speculative
+    workspace patch. Clients without version guards still see the advice
+    in the diagnostic itself.
+-}
+use engine.DriverEngine;
+use json_output.json_quote;
+use requests.SemanticRequest;
+use rpc.Session;
+use rpc_json.Json;
+use rpc_status.RpcErr;
+use rpc_text.{byte_to_utf16, position, project_root, range, utf16_to_byte}
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+fn supported(json: *Json, p: usize) -> bool {
+    let caps? = json.field(p, "capabilities") else { return false; }
+    let workspace? = json.field(caps, "workspace") else { return false; }
+    let edit? = json.field(workspace, "workspaceEdit") else { return false; }
+    json.boolean(edit, "documentChanges") == true
+}
+
+fn requested(json: *Json, p: usize) -> !RpcErr bool {
+    let context? = json.field(p, "context") else { return true; }
+    let only? = json.field(context, "only") else { return true; }
+    return error RpcErr.InvalidParams while json.kind(only) != .array;
+    var next = json.first(only);
+    while next is item? do {
+        let kind = json.string(item).ok_or(RpcErr.InvalidParams)!;
+        return true while kind.is_empty() or kind == "quickfix";
+        next = json.next(only, item);
+    }
+    false
+}
+
+struct Selection {
+    start: usize,
+    end: usize,
+}
+
+impl Selection {
+    fn read(json: *Json, p: usize, source: *SourceMap, file: FileId) -> ?Self {
+        let r = json.field(p, "range")?;
+        let start = utf16_to_byte(source, file, position(json, json.field(r, "start")?)?)?;
+        let end = utf16_to_byte(source, file, position(json, json.field(r, "end")?)?)?;
+        return null while start > end;
+        Self { start, end }
+    }
+
+    -- Nonempty ranges are half-open. A cursor or insertion can still
+    -- match the beginning of a range, including another zero-width edit.
+    fn intersects(*self, start: usize, end: usize) -> bool {
+        return true while self.start.* == start;
+        self.start.* < end and start < self.end.*
+    }
+}
+
+fn handle(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+    file: str,
+    current: str,
+) -> !RpcErr String {
+    let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
+    let name = json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!;
+    let index? = lsp.find(session, file) else { return String.from_str("[]"); }
+    let owner = session.documents[index];
+    return String.from_str("[]") while owner.client_uri.as_str() != name;
+    let version = owner.version.*;
+    if json.field(doc, "version") is supplied? do {
+        let raw = json.number(supplied).ok_or(RpcErr.InvalidParams)!;
+        let expected = i64.from_str(raw).ok().ok_or(RpcErr.InvalidParams)!;
+        return error RpcErr.ContentModified while expected != version;
+    }
+    return String.from_str("[]") while not session.workspace.versioned_edits.* or not (requested(json, p)!);
+    var source = SourceMap.new(.line_breaks = .editor);
+    let local = source.add(file, current);
+    let selection = Selection.read(json, p, source.ref, local).ok_or(RpcErr.InvalidParams)!;
+    let req = SemanticRequest {
+        path: project_root(file, .vfs = engine.fs),
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let checked = engine.execute_semantic(.check_cmd, req)! {
+        _ => return error RpcErr.RequestFailed,
+    }
+    let snapshot? = checked.sources.latest(file) else { return String.from_str("[]"); }
+    return error RpcErr.ContentModified while checked.sources.text(snapshot) != current;
+    var out = String.from_str("[");
+    var first = true;
+    for i in 0usize..checked.diagnostics.len() {
+        let diag = checked.diagnostics[i];
+        continue while diag.primary.file.* != snapshot or diag.primary.expansion.is_some();
+        continue while rpc_text.hidden(diag.code.*, session.ignore_resolve_errors.*);
+        for si in 0usize..diag.suggestions.len() {
+            let fix = diag.suggestions[si];
+            let span = fix.span.*;
+            continue while span.file != snapshot or span.expansion.is_some();
+            let start = span.start.as(usize);
+            let end = start + span.len.as(usize);
+            continue while not selection.intersects(start, end);
+            let before? = source.slice_bytes(local, start, end) else { continue; }
+            continue while before == fix.replacement.as_str();
+            let from? = byte_to_utf16(source.ref, local, start) else { continue; }
+            let to? = byte_to_utf16(source.ref, local, end) else { continue; }
+
+            -- CRLF has no addressable midpoint in the editor.
+            continue while utf16_to_byte(source.ref, local, from) != start
+                or utf16_to_byte(source.ref, local, to) != end;
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            out.push_str("{\"title\":");
+            if fix.applicability.as_str() == "machine-applicable" {
+                json_quote(out.ref, fix.message.as_str());
+            } else {
+                let title = std.fmt.format("Review: {}", fix.message.as_str());
+                json_quote(out.ref, title.as_str());
+            }
+            out
+                .push_str(
+                    ",\"kind\":\"quickfix\",\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":",
+                );
+            json_quote(out.ref, name);
+            std.fmt.format_into(out.ref, ",\"version\":{}", version);
+            out.push_str("},\"edits\":[{\"range\":");
+            range(out.ref, from, to);
+            out.push_str(",\"newText\":");
+            json_quote(out.ref, fix.replacement.as_str());
+            out.push_str("}]}]}}");
+        }
+    }
+    out.push_str("]");
+    out
+}

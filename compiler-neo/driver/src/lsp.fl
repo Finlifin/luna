@@ -141,6 +141,9 @@ fn resolution_setting(json: *Json, root: usize) -> ?bool {
 
 fn configure(session: *Session, json: *Json, params: ?usize, initial: bool) {
     let p? = params else { return; }
+    if initial {
+        session.workspace.versioned_edits.* = lsp_actions.supported(json, p);
+    }
     let options? = json.field(p, if initial { "initializationOptions" } else { "settings" }) else {
         return;
     }
@@ -160,7 +163,7 @@ fn initialize() -> String {
     String
         .from_str(
             "{\"capabilities\":{\"positionEncoding\":\"utf-16\","
-            "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}},"
+            "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}},"
             "\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,"
             "\"typeDefinitionProvider\":true,\"implementationProvider\":true,"
             "\"referencesProvider\":true,\"documentHighlightProvider\":true,"
@@ -278,6 +281,9 @@ where
 
     if method == "textDocument/didClose" {
         let index = existing.ok_or(RpcErr.InvalidParams)!;
+        -- Equivalent spellings (e.g. file://localhost/...) normalize
+        -- to the same path. Clear the URI used for the original push.
+        let opened = String.from_str(session.documents[index].client_uri.as_str());
         let _ = session.documents.swap_remove(index);
         let _ = engine.clear_overlay(file);
         session.workspace.changed(file, .vfs = engine.fs);
@@ -285,7 +291,7 @@ where
             let _ = lsp_sync.flush(session, engine);
         }
 
-        return publish(name, null, "[]");
+        return publish(opened.as_str(), null, "[]");
     }
     if method == "textDocument/didSave" {
         -- A save cannot open a buffer. For unopened files the persisted
@@ -295,13 +301,9 @@ where
             session.workspace.changed(file, .vfs = engine.fs);
             return String.new();
         }
-        if json.text(p, "text") is saved_text? do {
-            engine.set_overlay(file, saved_text)! {
-                _ => return error RpcErr.RequestFailed,
-            }
-        } else {
-            engine.state.invalidate_inputs();
-        }
+        -- didSave has no version. Re-reading dependencies is legitimate,
+        -- replacing the text behind an outstanding versioned edit is not.
+        engine.state.invalidate_inputs();
         var version: ?i64 = null;
         if existing is index? do {
             version = session.documents[index].version.*;
@@ -1078,69 +1080,6 @@ fn handle_semantic_tokens(file: str, current: str) -> !RpcErr String {
     out
 }
 
-fn handle_code_action(
-    session: *Session,
-    engine: *DriverEngine,
-    json: *Json,
-    p: usize,
-    file: str,
-) -> !RpcErr String {
-    var req_start = 0usize;
-    var req_end = usize.MAX;
-    if json.field(p, "range") is rng? do {
-        if json.field(rng, "start") is st? do {
-            req_start = json.natural(st, "line").unwrap_or(0usize);
-        }
-        if json.field(rng, "end") is en? do {
-            req_end = json.natural(en, "line").unwrap_or(usize.MAX);
-        }
-    }
-    let req = SemanticRequest {
-        path: project_root(file, .vfs = engine.fs),
-        cache_dir: session.cache_dir.as_str(),
-        sysroot: session.sysroot.as_str(),
-    }
-    let checked = engine.execute_semantic(.check_cmd, req)! {
-        _ => return String.from_str("[]"),
-    }
-    let file_uri = client_uri(file, session.documents);
-    var out = String.from_str("[");
-    var first = true;
-    for i in 0usize..checked.diagnostics.len() {
-        let diag = checked.diagnostics.get_ref(i).unwrap();
-        for si in 0usize..diag.suggestions.len() {
-            let fix = diag.suggestions[si];
-            let sname = checked.sources.name(fix.span.file.*).unwrap_or("");
-            continue while sname != file;
-            let start_pos? = byte_to_utf16(checked.ref.sources, fix.span.file.*, fix.span.start.*.as(usize))
-                else { continue; }
-            let end_pos? =
-                byte_to_utf16(
-                    checked.ref.sources,
-                    fix.span.file.*,
-                    (fix.span.start.* + fix.span.len.*).as(usize),
-                )
-                else { continue; }
-            continue while end_pos.line < req_start or start_pos.line > req_end;
-            if not first {
-                out.push_str(",");
-            }
-            first = false;
-            out.push_str("{\"title\":");
-            json_quote(out.ref, fix.message.as_str());
-            out.push_str(",\"kind\":\"quickfix\",\"edit\":{\"changes\":{");
-            json_quote(out.ref, file_uri.as_str());
-            out.push_str(":[{\"range\":");
-            range(out.ref, start_pos, end_pos);
-            out.push_str(",\"newText\":");
-            json_quote(out.ref, fix.replacement.as_str());
-            out.push_str("}]}}}");
-        }
-    }
-    out.push_str("]");
-    out
-}
-
 fn route(
     session: *Session,
     engine: *DriverEngine,
@@ -1224,7 +1163,7 @@ where
             return handle_inlay_hint(session, engine, json, p, file.as_str(), current.as_str());
         }
         if method == "textDocument/codeAction" {
-            return handle_code_action(session, engine, json, p, file.as_str());
+            return lsp_actions.handle(session, engine, json, p, file.as_str(), current.as_str());
         }
         let pos =
             position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!)
