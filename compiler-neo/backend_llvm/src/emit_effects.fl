@@ -237,6 +237,14 @@ impl:effects Writer {
             let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
             let forwarded = arm.dispatch_direct(ret, tag, slot.abi, args)!;
             arm.finish(forwarded);
+        } else if slot.fallback.is_some() {
+            -- Yield the original answer slot through the suspended parent.
+            -- A returning handoff has already prepared this continuation.
+            let token = arm.rt.continuation.unwrap();
+            let child = arm.ir.load(.pointer, token);
+            let pair = [pointer(arm.rt.active.unwrap()), child];
+            let _ = arm.simple(.unit_type, "flurry_cont_forward", pair.as_slice(), .c)!;
+            arm.finish_resumption(token);
         } else {
             arm.trap();
         }
@@ -261,10 +269,14 @@ impl:effects Writer {
         let n = kind_of(y).byte_size(self.frame.module.*.bits());
         let args = [k, pointer(ptr), self.ir.number(.integer(64u32), n)];
         let _ = self.simple(.unit_type, "flurry_cont_prepare", args.as_slice(), .c)!;
+        self.finish_resumption(cell);
+        null
+    }
+
+    fn finish_resumption(*self, cell: PtrRef) {
         self.ir.store(cell, self.ir.number(.pointer, 0u64));
         let unused = self.ir.number(self.frame.returns.*, 0u64);
         self.finish(unused);
-        null
     }
 
     fn effect_slot(*self, ty: LlvmTypeKind) -> PtrRef {

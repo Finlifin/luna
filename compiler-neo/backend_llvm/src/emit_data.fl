@@ -323,6 +323,7 @@ fn execute(pool: *SemanticPool, unit: IirUnit, expected: i32, .info: ?*luna_iir.
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
+    cfg.include_runtime = unit.behavior.has_capturing_effect;
     var units = Vec<IirUnit>.new();
     units.push(unit);
     let plan = CguPlan.build(units, cfg, pool);

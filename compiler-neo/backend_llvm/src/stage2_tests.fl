@@ -1577,60 +1577,81 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
 test partial_direct_handlers_forward_to_the_outer_installation {
     for abi in [0u32, 1u32] {
         for accepts in [false, true] {
-            var pool = SemanticPool.new();
-            var u = emit_data.test_unit(pool.ref);
-            let e = RuntimeEnvId.empty;
-            let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
-            let number = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
-            let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
-            let signature = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
-            let op = 1u32;
-            let pat = push_pat(u.ref, RawPatOp.tuple, 0u64, s);
-            let request = [op, abi, 0u32, 0u32, signature.raw_u32(), 0u32];
-            let data = u.encode(Slice<luna_iir.IirInstId>.empty(), request.as_slice());
-            let ask = u.append(.effect_request, data, number, e, s);
-            let guard = u.append(.lit_bool, accepts.select(1u64, 0u64), flag, e, s);
-            let inner_value = u.append(.lit_u64, 17u64, number, e, s);
-            let partial =
-                [
-                    1u32,
-                    1u32,
-                    op,
-                    0u32,
-                    abi,
-                    0u32,
-                    signature.raw_u32(),
-                    0u32,
-                    1u32,
-                    pat.raw_u32(),
-                    1u32,
-                    2u32,
-                    op,
-                    0u32,
-                ];
-            let inner_data = u.encode([ask, guard, inner_value].as_slice(), partial.as_slice());
-            let inner = u.append(.effect_handle, inner_data, number, e, s);
-            let outer_value = u.append(.lit_u64, 42u64, number, e, s);
-            let complete =
-                [
-                    1u32,
-                    0u32,
-                    op,
-                    0u32,
-                    abi,
-                    u32.MAX,
-                    signature.raw_u32(),
-                    0u32,
-                    1u32,
-                    pat.raw_u32(),
-                    u32.MAX,
-                    1u32,
-                ];
-            let outer_data = u.encode([inner, outer_value].as_slice(), complete.as_slice());
-            u.root = u.append(.effect_handle, outer_data, number, e, s);
-            u.refresh_hash(pool.ref);
-            luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
-            emit_data.execute(pool.ref, u, accepts.select(17i32, 42i32));
+            nested_handler(abi, accepts, false);
         }
     }
+}
+
+test partial_capturing_handlers_forward_resumption_and_abandonment {
+    for abi in [2u32, 3u32] {
+        nested_handler(abi, true, false);
+        nested_handler(abi, false, false);
+        nested_handler(abi, false, true);
+    }
+}
+
+fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
+    var pool = SemanticPool.new();
+    var u = emit_data.test_unit(pool.ref);
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let number = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let signature = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let op = 1u32;
+    let pat = push_pat(u.ref, RawPatOp.tuple, 0u64, s);
+    let request = [op, abi, 0u32, 0u32, signature.raw_u32(), 0u32];
+    let data = u.encode(Slice<luna_iir.IirInstId>.empty(), request.as_slice());
+    let ask = u.append(.effect_request, data, number, e, s);
+    let guard = u.append(.lit_bool, accepts.select(1u64, 0u64), flag, e, s);
+    let inner_value = u.append(.lit_u64, 17u64, number, e, s);
+    let partial =
+        [
+            1u32,
+            1u32,
+            op,
+            0u32,
+            abi,
+            0u32,
+            signature.raw_u32(),
+            0u32,
+            1u32,
+            pat.raw_u32(),
+            1u32,
+            2u32,
+            op,
+            0u32,
+        ];
+
+    -- The addition can run only when the outer handler resumes
+    -- the suspended request rather than abandoning its stack.
+    let computation = if abi >= 2u32 {
+        let one = u.append(.lit_u64, 1u64, number, e, s);
+        let words = [RawOp.int_add.code().as(u32), 0u32];
+        let add = u.encode([ask, one].as_slice(), words.as_slice());
+        u.append(.int_binary, add, number, e, s)
+    } else {
+        ask
+    }
+    let inner_data = u.encode([computation, guard, inner_value].as_slice(), partial.as_slice());
+    let inner = u.append(.effect_handle, inner_data, number, e, s);
+    let answer = u.append(.lit_u64, 42u64, number, e, s);
+    let outer_value = if resumes {
+        let resume_data = u.encode([answer].as_slice(), Slice<u32>.empty());
+        u.append(.effect_resume, resume_data, number, e, s)
+    } else {
+        answer
+    }
+    let complete =
+        [1u32, 0u32, op, 0u32, abi, u32.MAX, signature.raw_u32(), 0u32, 1u32, pat.raw_u32(), u32.MAX, 1u32];
+    let outer_data = u.encode([inner, outer_value].as_slice(), complete.as_slice());
+    u.root = u.append(.effect_handle, outer_data, number, e, s);
+    if abi >= 2u32 {
+        u.non_direct_effect_verified = true;
+        u.behavior.has_capturing_effect = true;
+    }
+    u.refresh_hash(pool.ref);
+    luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
+    let expected = if resumes { 43i32 } else { accepts.select(17i32, 42i32) }
+    emit_data.execute(pool.ref, u, expected);
 }
