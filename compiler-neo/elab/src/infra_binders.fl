@@ -26,6 +26,71 @@ fn address_at(addresses: Slice<AddressArgument>, named: bool, position: usize) -
     null
 }
 
+-- An exported runtime function can be emitted without a call only when
+-- its static frame can be supplied independently. Runtime parameters,
+-- including quote slots, remain inputs of the exported ABI.
+pub fn standalone_arguments(
+    fc: *luna_fcu.Fcu,
+    input: input.UnitInput,
+    decl: DeclId,
+) -> !ElabErr ?Vec<TypeRef>
+where
+    outcomes unit_elab.fcu_elab_outcomes(fc) and read(input'reach),
+{
+    var caller = Binder.open(fc, input, decl)!;
+    let owner = caller.owner;
+    let hir = input.hir;
+    let root = hir.node(owner.node).ok_or(ElabErr.InvalidDeclaration)!;
+    var actuals = Vec<TypeRef>.new();
+    var defaults = Vec<HirNodeId>.new();
+    var clauses = false;
+    for i in 0usize..root.children.len_usize() {
+        let id = caller.ref.child(owner.node, i)!;
+        let node = hir.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+        node.element match {
+            .clause(.clause_parameter) if not has(node.flags, 1u16) => {
+                return null while not has(node.flags, 256u16)
+                    and (not has(node.flags, 128u16) or node.children.len() < 2u32);
+                clauses = true;
+            },
+            .clause(.parameter) if has(node.flags, 2u16) => {
+                return null while node.children.len() < 2u32;
+                defaults.push(caller.ref.child(id, 1usize)!);
+            },
+            _ => {},
+        }
+    }
+
+    if clauses {
+        var binder = caller.ref.nested(decl)!;
+        var values = Vec<TypeRef>.new();
+        caller.ref.bind_arguments(
+            binder.ref,
+            owner.node,
+            false,
+            Slice<TermId>.empty(),
+            Slice<SymId>.empty(),
+            Slice<TermId>.empty(),
+            values.ref,
+            actuals.ref,
+            .runtime_inputs = true,
+        )!;
+        requirements.application(caller.ref, binder.ref, owner.node, actuals.as_slice())!;
+    }
+
+    -- Positional comptime values follow the ordinary clause arguments,
+    -- exactly as at an explicit use of the declaration.
+    for i in 0usize..defaults.len() {
+        let value = caller.ref.resolve(defaults.get(i).unwrap())!;
+        let actual = fc.pool.try_instantiate(TypeRef.pure_core(value), actuals.as_slice())! {
+            _ => return error ElabErr.InvalidCall,
+        }
+        return error ElabErr.InvalidCall while fc.pool.sort(actual.core) == .runtime_val;
+        actuals.push(actual);
+    }
+    actuals
+}
+
 impl:binders Binder {
     fn parameter(*self, id: HirNodeId) -> !ElabErr TermId {
         let hir = self.input.hir.*;
@@ -408,6 +473,7 @@ impl:binders Binder {
         values: *Vec<TypeRef>,
         substitutions: *Vec<TypeRef>,
         .subject: ?TermId = null,
+        .runtime_inputs: bool = false,
         .addresses: Slice<AddressArgument> = Slice<AddressArgument>.empty(),
     ) -> !ElabErr void
     where
@@ -439,7 +505,7 @@ impl:binders Binder {
             let edge = scope.hir.child(formal_owner, i).unwrap();
             let parameter = scope.hir.node(edge).unwrap();
             let relevant = parameter.element match {
-                .clause(.clause_parameter) => true,
+                .clause(.clause_parameter) => not runtime_inputs or not has(parameter.flags, 1u16),
                 .clause(.parameter) => include_params,
                 _ => false,
             }
@@ -463,7 +529,7 @@ impl:binders Binder {
                         for j in i + 1usize..member.children.len_usize() {
                             let tail = scope.hir.node(scope.hir.child(formal_owner, j).unwrap()).unwrap();
                             let positional = tail.element match {
-                                .clause(.clause_parameter) => true,
+                                .clause(.clause_parameter) => not runtime_inputs or not has(tail.flags, 1u16),
                                 .clause(.parameter) => include_params,
                                 _ => false,
                             }

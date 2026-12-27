@@ -141,8 +141,12 @@ fn failure(
     DriverErr.CompilationFailed
 }
 
-fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
-    let _ = queue.root(id)! {
+fn root(
+    queue: *MonoQueue<fc>,
+    id: DeclId,
+    .arguments: ?Slice<luna_pool.TypeRef> = null,
+) -> !DriverErr void where quote fc: *Fcu {
+    let _ = queue.root(id, .arguments = arguments)! {
         .MissingBody =>
             return error failure(
                 fc,
@@ -698,6 +702,18 @@ fn instances(
             continue while not is_test
                 and not meta.exported
                 and fc.strings.get(meta.name).unwrap_or("") != "main";
+            if not is_test and meta.exported {
+                if bindings.pipeline.sources is sources? do {
+                    if sources.input(id) is input? do {
+                        let resolved = luna_elab.standalone_arguments(fc, input, id)! {
+                            err => return error failure(fc, id, "default argument binding", err'tag_name),
+                        }
+                        let actuals? = resolved else { continue; }
+                        root(queue.ref, id, .arguments = actuals.as_slice())!;
+                        continue;
+                    }
+                }
+            }
             root(queue.ref, id)!;
         }
     }
@@ -890,4 +906,36 @@ test external_declaration_cannot_supply_a_codegen_root {
     let fixed = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
     std.panic.assert_eq(fixed.exit_code, 0i32);
     std.panic.assert(not fixed.payload.is_empty());
+}
+
+
+test automatic_roots_bind_defaults_and_wait_for_concrete_generic_calls {
+    use engine.DriverEngine;
+    let path = std.fmt.format("/tmp/luna-codegen-roots-{}.fl", std.process.id());
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let src =
+        "pub fn open(value: T) -> T where T { value } "
+        "pub fn fallback(value: U) -> U where .T: Type = u32, .U: Type = T { value } "
+        "pub fn concrete() -> u32 { open(42u32) } "
+        "pub fn ordinary(x: u64) -> u64 { x } "
+        "pub fn symbolic(comptime n: u32) -> u32 { n } "
+        "pub fn constant(comptime .n: u32 = 7u32) -> u32 { n }";
+    engine.set_overlay(req.path, src).unwrap();
+    let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let ir = dump.payload.as_str();
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_fallback"));
+    std.panic.assert(ir.contains("define fastcc i64 @_FL3FZN8_ordinary"));
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_constant"));
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_concrete"));
+    std.panic.assert(not ir.contains("@_FL3FZN8_symbolic"));
+    var instances = 0usize;
+    for line in ir.split("\n") {
+        if line.starts_with("define fastcc i32 @_FL3FZN4_open") {
+            std.panic.assert(line.contains("(i32 "));
+            instances += 1usize;
+        }
+    }
+    std.panic.assert_eq(instances, 1usize);
 }

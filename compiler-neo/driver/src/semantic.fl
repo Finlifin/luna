@@ -1801,6 +1801,8 @@ fn process(
         p13_dump
             or (cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
     let use_p13_stack = p13_dump or (native and opts.backend != .llvm);
+    -- Automatic roots need the original binders for omitted arguments.
+    let keep_codegen_sources = use_p13_stack or (entry.is_empty() and native_build.emits_module(cmd, req));
     var bindings = codegen.Bindings {}
     var expansions = Vec<luna_resolve.ExpansionRecord>.new();
 
@@ -1911,7 +1913,7 @@ fn process(
                     mount_dir.as_str(),
                     opts.target,
                     .read_only = mount_ro,
-                    .keep_sources = use_p13_stack,
+                    .keep_sources = keep_codegen_sources,
                     .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
@@ -2004,7 +2006,7 @@ fn process(
                                 published_dir.as_str(),
                                 opts.target,
                                 .read_only = published_ro,
-                                .keep_sources = use_p13_stack,
+                                .keep_sources = keep_codegen_sources,
                                 .cancel = cancel,
                                 .prof = prof.ref,
                                 .inc_ctx = maybe_inc_ctx,
@@ -2054,7 +2056,7 @@ fn process(
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .navigation = if editor { navigation.ref } else { null },
             .inputs = if cmd == .check_cmd and state.is_some() { external_paths.ref } else { null },
-            .keep_sources = use_p13_stack,
+            .keep_sources = keep_codegen_sources,
             .cancel = cancel,
             .prof = prof.ref,
             .inc_ctx = maybe_inc_ctx,
@@ -2121,7 +2123,7 @@ fn process(
                         active_mount_dir.as_str(),
                         opts.target,
                         .read_only = active_mount_ro,
-                        .keep_sources = use_p13_stack,
+                        .keep_sources = keep_codegen_sources,
                         .cancel = cancel,
                         .prof = prof.ref,
                         .inc_ctx = maybe_inc_ctx,
@@ -2156,7 +2158,7 @@ fn process(
                     } else {
                         null
                     },
-                    .keep_sources = use_p13_stack,
+                    .keep_sources = keep_codegen_sources,
                     .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
@@ -2235,7 +2237,7 @@ fn process(
             maybe_bindings,
             expansions.ref,
             .vfs = vfs,
-            .keep_sources = use_p13_stack,
+            .keep_sources = keep_codegen_sources,
             .cancel = cancel,
             .prof = prof.ref,
         )! {

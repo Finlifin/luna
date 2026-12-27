@@ -169,6 +169,16 @@ fn file_kind(cmd: DriverCommand) -> !DriverErr Tuple<ArtifactKind, str> {
     }
 }
 
+-- A module request with no selector enumerates exports. Both source
+-- retention and the native product builder must use this same boundary.
+fn emits_module(cmd: DriverCommand, req: SemanticRequest) -> bool =
+    req.emit_only
+        or (cmd
+            matches .dump_cmd(_)
+            or .build_cmd(.thinlto_bitcode)
+            or .build_cmd(.llvm_ir_text)
+            or .build_cmd(.target_asm));
+
 fn execute(
     host: *LlvmBackend,
     pkg: PackageId,
@@ -200,14 +210,7 @@ fn execute(
 
     return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
     let main = find_main(fc, pkg)!;
-    if
-        req.emit_only
-            or (cmd
-                matches .dump_cmd(_)
-                or .build_cmd(.thinlto_bitcode)
-                or .build_cmd(.llvm_ir_text)
-                or .build_cmd(.target_asm))
-    {
+    if emits_module(cmd, req) {
         let (kind, suffix) = file_kind(cmd)!;
         let wrapper = if selected.is_none() or main == selected { main } else { null }
         let bytes = build.products<fc>(selected, wrapper, kind, true)!;

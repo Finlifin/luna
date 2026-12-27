@@ -12,6 +12,7 @@ pub use freeze.{
     elaborate_verified_instance,
 }
 pub use infra_attrs.{PipelineAttrs, pipeline_attributes}
+pub use infra_binders.standalone_arguments;
 pub use infra_contracts.body_assumptions;
 pub use infra_headers.{
     elaborate_decl_sig,
