@@ -474,12 +474,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let schedule = u.scheduler;
         let first = schedule.answers.len();
 
-        var staged = false;
+        let staged = self.comptime_callee(source, target);
         if target is d? do {
             self.schedule_bounds(source, d, metas)!;
-            if source.owner(d) is declaration? do {
-                staged = declaration.modifiers.is_comptime;
-            }
         }
 
         -- Keep packet order. Gather independent evidence before defaulting

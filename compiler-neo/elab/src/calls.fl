@@ -2081,6 +2081,47 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         shape
     }
 
+    fn comptime_callee(*self, source: UnitInput, target: ?DeclId) -> bool {
+        let decl? = target else { return false; }
+        if source.owner(decl) is owner? do {
+            return owner.modifiers.is_comptime;
+        }
+        sigs.is_comptime_decl(fc, decl)
+    }
+
+    -- Collect in the argument phase and restore the caller before
+    -- checking the result or propagating a diagnostic.
+    fn collect_parameter(
+        *self,
+        n: HirNode,
+        items: Slice<HirNodeId>,
+        domain: ?TypeRef,
+        extended: bool,
+        staged: bool,
+    ) -> !ElabErr ExprId {
+        let previous = self.staging.*;
+        self.staging.* = previous or staged;
+        let result = if domain is target? do {
+            if not extended {
+                self.collect_spread(n, target, items)
+            } else if fc.pool.tag_of(target.core) == RawTermTag.record {
+                self.record_items(n, items, target, self.site.*)
+            } else {
+                self.collect_extended(n, target, items)
+            }
+        } else {
+            self.record_items(n, items, null, self.site.*)
+        }
+        self.staging.* = previous;
+        let value = result!;
+        if domain is target? do {
+            if extended and fc.pool.tag_of(target.core) == RawTermTag.record {
+                return self.coerce(n, value, target);
+            }
+        }
+        value
+    }
+
     fn collect_spread(
         *self,
         n: HirNode,
@@ -2632,6 +2673,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
+        let comptime_call = self.comptime_callee(clauses.input, target_decl);
         var has_ext_protocol = false;
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
@@ -2697,7 +2739,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let idx = unsolved_ext.get(k).unwrap();
                     let arg = args.get(idx).unwrap();
                     let formal = self.signature_term(sig, 2usize + arg.index)!;
-                    let source = self.record_items(n, ext_items.as_slice(), null, self.site.*)!;
+                    let staged = comptime_call or arg.static_input;
+                    let source = self.collect_parameter(n, ext_items.as_slice(), null, true, staged)!;
                     let inferred = self.value_type(source);
                     self.infer_argument(formal, inferred, metas, env)!;
                     args[idx].value.* = source;
@@ -2754,20 +2797,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             let target_type = self.reduce_type_call(applied)!;
 
+            let staged = comptime_call or arg.static_input;
             let value = if arg.extended {
-                if fc.pool.tag_of(target_type.core) == RawTermTag.record {
-                    let source = self.record_items(n, ext_items.as_slice(), target_type, self.site.*)!;
-                    self.coerce(n, source, target_type)!
-                } else {
-                    self.collect_extended(n, target_type, ext_items.as_slice())!
-                }
+                self.collect_parameter(n, ext_items.as_slice(), target_type, true, staged)!
             } else if fc.pool.is_collector(sig, arg.index) {
                 let part =
                     items
                         .as_slice()
                         .slice(arg.item_start, arg.item_start + arg.item_count)
                         .ok_or(ElabErr.InvalidCall)!;
-                self.collect_spread(n, target_type, part)!
+                self.collect_parameter(n, part, target_type, false, staged)!
             } else {
                 return error ElabErr.InvalidCall while arg.index >= params.len();
                 let param = clauses.input.hir.node(params[arg.index].*).unwrap();
@@ -2866,24 +2905,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let call =
             self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
-        if self.phase() == .runtime_phase and target_decl.is_some() {
-            let decl = target_decl.unwrap();
-            let is_comptime = if clauses.input.owner(decl) is owner? do {
-                owner.modifiers.is_comptime
-            } else {
-                sigs.is_comptime_decl(fc, decl)
-            }
-            if is_comptime {
-                return self
-                    .fold_call(
-                        n,
-                        call,
-                        mark,
-                        .open_receiver = selected.open_receiver,
-                        .failure = luna_base.diag_codes.E2502,
-                        .at = self.input.*.span(candidate),
-                    );
-            }
+        if self.phase() == .runtime_phase and comptime_call {
+            return self
+                .fold_call(
+                    n,
+                    call,
+                    mark,
+                    .open_receiver = selected.open_receiver,
+                    .failure = luna_base.diag_codes.E2502,
+                    .at = self.input.*.span(candidate),
+                );
         }
         if (self.checking_contract.* or self.spec_depth.* != 0u32) and out.core == TermId.ty_memory_effect {
             return spec_views.effect_result(self, call);

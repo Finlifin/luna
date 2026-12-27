@@ -257,6 +257,12 @@ test implicit_cleanup_preserves_the_runtime_quote_field_projection {
     assert_instance_exit(source.as_str(), "projection");
 }
 
+test collect_variadic_inputs_in_the_parameter_phase {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/collect_phase.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "collect_phase");
+}
+
 test implicit_cleanup_uses_the_specialized_impl_quote_slot {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/inherited_cleanup.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

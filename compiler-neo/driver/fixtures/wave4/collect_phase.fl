@@ -1,0 +1,14 @@
+pure comptime fn total(...items: meta.List<i32>) -> i32 {
+    var sum = 0i32;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+fn add(input: i32) -> i32 {
+    let delta = total(10i32, 11i32, 20i32);
+    input + delta + total()
+}
+
+pub fn main() -> i32 { add(1i32) }
