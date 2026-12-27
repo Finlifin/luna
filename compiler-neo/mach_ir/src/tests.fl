@@ -6346,3 +6346,37 @@ test stack_operands_share_hazards_with_edits_despite_disjoint_source_chains {
         std.panic.assert(graph.has_edge(5usize, 6usize));
     }
 }
+
+test stack_copy_cycles_keep_saved_values_and_already_written_destinations_live {
+    let r0 = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let scratch = PReg.gp(11u8).unwrap();
+    let second = PReg.gp(10u8).unwrap();
+    let r11 = PhysLoc.from_reg(scratch);
+    let r10 = PhysLoc.from_reg(second);
+    let s0 = PhysLoc.from_stack(0u32).unwrap();
+    let s1 = PhysLoc.from_stack(1u32).unwrap();
+    let cycle = [
+        ParallelMove { src: s0, dst: s1, reg_class: .gpr64 },
+        ParallelMove { src: s1, dst: s0, reg_class: .gpr64 },
+    ];
+    let seq = lower_parallel_moves(cycle.as_slice(), scratch, null, .gpr_scratch2 = second).unwrap();
+    std.panic.assert_eq(seq.len(), 4usize);
+    std.panic.assert_eq(seq.get(0usize).unwrap(), SeqMove.copy_move { src: s0, dst: r11, reg_class: .gpr64 });
+    std.panic.assert_eq(seq.get(1usize).unwrap(), SeqMove.copy_move { src: s1, dst: r10, reg_class: .gpr64 });
+    std.panic.assert_eq(seq.get(2usize).unwrap(), SeqMove.copy_move { src: r10, dst: s0, reg_class: .gpr64 });
+    std.panic.assert_eq(seq.get(3usize).unwrap(), SeqMove.copy_move { src: r11, dst: s1, reg_class: .gpr64 });
+    let dest = [
+        ParallelMove { src: r0, dst: r11, reg_class: .gpr64 },
+        ParallelMove { src: s0, dst: s1, reg_class: .gpr64 },
+    ];
+    let later = lower_parallel_moves(dest.as_slice(), scratch, null, .gpr_scratch2 = second).unwrap();
+    std.panic.assert_eq(later.len(), 3usize);
+    std.panic.assert_eq(later.get(1usize).unwrap(), SeqMove.copy_move { src: s0, dst: r10, reg_class: .gpr64 });
+    let source = [
+        ParallelMove { src: s0, dst: s1, reg_class: .gpr64 },
+        ParallelMove { src: r11, dst: r0, reg_class: .gpr64 },
+    ];
+    let first = lower_parallel_moves(source.as_slice(), scratch, null).unwrap();
+    std.panic.assert_eq(first.len(), 3usize);
+    std.panic.assert_eq(first.get(0usize).unwrap(), SeqMove.copy_move { src: r11, dst: r0, reg_class: .gpr64 });
+}
