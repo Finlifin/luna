@@ -165,7 +165,7 @@ impl Member {
                 or body.flags.*.has_capturing_effect
                 or body.flags.*.has_async_effect;
         let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
-        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
+        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle)!;
         self.draft.* = Draft {
             behavior: behavior,
             facts: resources.facts,
