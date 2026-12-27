@@ -822,13 +822,23 @@ where
     true
 }
 
+pub enum BodyPublicationErr {
+    InvalidOwner,
+    AlreadyPublished,
+    SynthConflict,
+    OutOfMemory,
+    ArchiveFailed,
+}
+
+derive Clone, Copy, Eq, Debug for BodyPublicationErr;
+
 fn freeze(
     cols: *DeclColumns,
     id: DeclId,
     body: BodyIr,
     keys: Slice<SynthDefinition>,
     transparent: bool,
-) -> bool
+) -> !BodyPublicationErr void
 where
     outcomes
         cols.mutate_io(union_view(cols.synth.buffer(), cols.bodies.buffer()))
@@ -837,18 +847,28 @@ where
             and connect(body'cell, cols),
 {
     let mark = cols.synth.len();
-    return false while not stage_definitions(cols, id, keys);
-    -- set_body validates ownership, rejects duplicates and acquires all
-    -- storage (including a spill mapping) before it publishes any body.
+    return error BodyPublicationErr.SynthConflict while not stage_definitions(cols, id, keys);
+    -- Check under the same write guard as installation. No error branch
+    -- may leave synthetic definitions without their owning body.
+    if body.owner != id or cols.local_index(id).is_none() {
+        cols.synth.truncate(mark);
+        return error BodyPublicationErr.InvalidOwner;
+    }
+    if cols.cached_body_slot(id).is_some() {
+        cols.synth.truncate(mark);
+        return error BodyPublicationErr.AlreadyPublished;
+    }
     let stored = cols.set_body(id, body, .transparent = transparent)! {
-        _ => false,
+        _ => {
+            cols.synth.truncate(mark);
+            return error BodyPublicationErr.OutOfMemory;
+        },
     }
     if not stored {
         cols.synth.truncate(mark);
-        return false;
+        return error BodyPublicationErr.ArchiveFailed;
     }
     commit_definitions(cols, mark);
-    true
 }
 
 fn materialize(
@@ -1245,11 +1265,26 @@ impl:synth_products DenseDeclTable {
     where
         outcomes self.body_outcomes(body'cell) and read(keys),
     {
+        self.publish_frozen_definitions(id, body, keys, .transparent = transparent)! {
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn publish_frozen_definitions(
+        *self,
+        id: DeclId,
+        body: BodyIr,
+        keys: Slice<SynthDefinition>,
+        .transparent: bool = false,
+    ) -> !BodyPublicationErr void
+    where
+        outcomes self.body_outcomes(body'cell) and read(keys),
+    {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
-        return false while not freeze(cols, id, body, keys, transparent);
+        freeze(cols, id, body, keys, transparent)!;
         self.published.publish(cols, id);
-        true
     }
 }
 
@@ -1387,6 +1422,9 @@ test frozen_body_rejection_rolls_back_staged_sites_and_allows_a_retry {
     second.site_seq = 2u32;
     let sites = [second, pending];
     std.panic.assert(table.publish_synth([prior].as_slice()));
+    let records = identities(sites.as_slice());
+    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(other), records.as_slice())
+        matches error BodyPublicationErr.InvalidOwner);
     -- Both new sites pass staging, but this body belongs to another owner.
     std.panic.assert(not table.set_frozen_body(id, BodyIr.new(other), sites.as_slice(), .transparent = true));
     std.panic.assert(not table.has_cached_body(id) and not table.has_cached_body(other));
@@ -1400,6 +1438,14 @@ test frozen_body_rejection_rolls_back_staged_sites_and_allows_a_retry {
     std.panic.assert_eq(table.synth_key(2usize), prior);
     var extra = prior;
     extra.site_seq = 0u32;
+    let another = identities([extra].as_slice());
+    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(id), another.as_slice())
+        matches error BodyPublicationErr.AlreadyPublished);
+    var conflicting = prior;
+    conflicting.canonical_hash = Digest128.hash_str("different");
+    let clash = identities([conflicting].as_slice());
+    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(id), clash.as_slice())
+        matches error BodyPublicationErr.SynthConflict);
     std.panic.assert(not table.set_frozen_body(id, BodyIr.new(id), [extra].as_slice()));
     std.panic.assert(table.has_cached_body(id) and table.metadata(id).unwrap().transparent);
     std.panic.assert_eq(table.synth_count(), 3usize);

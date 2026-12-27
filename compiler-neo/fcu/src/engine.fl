@@ -268,6 +268,13 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             .cached(hit) => return hit,
         }
         let guard = InFlightGuard<fcu>.claimed(unit, slot, word);
+        -- Resetting a slot alone leaves the previous frozen product live.
+        -- Only the worker that won the new generation may withdraw it.
+        if guard.generation != 0u32 and unit.kind == AnalUnitKind.fn_body.code() {
+            if DeclId.new(unit.id) is id? do {
+                fcu.decls.retire_body_product(id);
+            }
+        }
         let mark = self.observed.len();
         let parent = self.active_unit.*;
         self.stack.as_ptr().enter(self.depth.*, unit);
@@ -657,7 +664,8 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
     let signature = luna_pool.TypeId.from_term(fc.ref.pool, core).unwrap();
     std.panic.assert(fc.ref.decls.set_signature(id, signature));
     let key = AnalUnit.of(.decl_sig, id.raw_u32());
-    let caller = AnalUnit.of(.fn_body, 8u32);
+    let owner = fc.ref.decls.add();
+    let caller = AnalUnit.of(.fn_body, owner.raw_u32());
     let header = luna_base.Digest128.hash_str("initial header");
     var pt = PerThread<fc.ref>.new(1u16);
     let fresh = UnitResult { handle: core.raw_u32(), digest: fc.declaration_digest(id, core).unwrap() }
@@ -673,6 +681,8 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
             )
             .unwrap();
     let _ = pt.ensure_unit(caller, |p, _k| p.ensure_unit(key, |_q, _k| error QueryErr.Failed)).unwrap();
+    std.panic.assert(fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+    std.panic.assert_eq(fc.ref.decls.body(owner).unwrap().ref.view().owner.*, owner);
     std.panic.assert(fc.ref.decls.set_contract(id, [12u32].as_slice()));
     pt.finalize_declaration(id).unwrap();
     std.panic.assert(fc.ref.deps.maybe_dirty(caller));
@@ -680,6 +690,17 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
     std.panic.assert_eq(installed.handle, fresh.handle);
     std.panic.assert(installed.digest != fresh.digest);
     std.panic.assert_eq(installed.digest, fc.declaration_digest(id, core).unwrap());
+    let again = pt.ensure_unit(caller, |p, _k| do {
+        let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
+        std.panic.assert(not fc.ref.decls.has_cached_body(owner));
+        std.panic.assert(fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+        result
+    }).unwrap();
+    std.panic.assert_eq(again.digest, installed.digest);
+    std.panic.assert(not fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+    let warm = pt.ensure_unit(caller, |_p, _k| error QueryErr.Failed).unwrap();
+    std.panic.assert_eq(warm.digest, installed.digest);
+    std.panic.assert(fc.ref.decls.has_cached_body(owner));
     let generation = fc.ref.units.max_slot_epoch();
     pt.finalize_declaration(id).unwrap();
     std.panic.assert_eq(generation, fc.ref.units.max_slot_epoch());

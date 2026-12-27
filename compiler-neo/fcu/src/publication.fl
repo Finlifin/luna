@@ -267,6 +267,26 @@ where
 }
 
 impl:verified_products DenseDeclTable {
+    -- Called by the owner of a replacement body query. A contract can
+    -- change after an initializer has already requested this body. Keep
+    -- the new contract and any outstanding readers of the old snapshot.
+    fn retire_body_product(*self, id: DeclId)
+    where
+        outcomes self.mutate_outcomes(),
+    {
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let i? = cols.local_index(id) else { return; }
+        if cols.body_indices.get(i).unwrap().is_some() {
+            std.panic.assert(cols.vacate_body_for_reuse(id));
+        }
+        cols.summaries[i].* = null;
+        cols.verified_ranges[i].* = null;
+        cols.effect_members[i].* = ExtraSlice.EMPTY;
+        cols.meta[i].transparent.* = false;
+        self.published.publish(cols, id);
+    }
+
     pub fn discard_body(*self, id: DeclId) -> bool
     where
         outcomes self.mutate_outcomes(),
