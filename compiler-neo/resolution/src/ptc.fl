@@ -786,7 +786,7 @@ where
                 .unequal(a, b) if pool.sort(a) == .ty => PtcProp.ty_neq(a, b),
                 _ => return null,
             }
-            self.prove_in(prop, pool, 4096u32).outcome match {
+            self.prove(prop, .pool = pool, .fuel = 4096u32) match {
                 .refuted(_) => {},
                 .unknown(.unprovable) if pending.is_none() => pending = prop,
                 _ => return null,
