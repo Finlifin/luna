@@ -199,6 +199,29 @@ impl:drops Writer {
         }
     }
 
+    -- The dispatcher's remaining obligation follows the binding's actual
+    -- moves and drops. A fully moved binding need not have a drop site, so
+    -- give it a live bit even when prepare_drops did not allocate one.
+    fn continuation_binding(*self, local: u32, owned: PtrRef) -> !LlvmBackendErr void {
+        for i in 0usize..self.drops.cells.len() {
+            var cell = self.drops.cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != local or self.drops.step_count(cell) != 0usize;
+            cell.alive = owned;
+            self.drops.cells.set(i, cell);
+            return;
+        }
+        let address = self.frame.slot(local.as(usize))!.ptr;
+        self.drops.cells.push(DropCell {
+            subject: local,
+            field: u32.MAX,
+            path: ExtraSlice.EMPTY,
+            temporary: false,
+            address: address,
+            alive: owned,
+            ty: TermId.ty_continuation,
+        });
+    }
+
     fn save_temp(*self, id: IirInstId, value: Operand) {
         return while self.ir.terminated.* or self.drops.cells.is_empty();
         var saved = false;

@@ -16,6 +16,10 @@ pub enum EffectAbi {
 }
 
 impl EffectAbi {
+    -- Async arms dispatch a spawn thunk and deliver its handle to
+    -- the caller. Suspension happens when awaiting the handle.
+    pub pure fn captures_continuation(self) -> bool = self matches .capturing;
+
     pub fn decode(raw: u32) -> ?Self {
         raw match {
             0u32 => .direct,

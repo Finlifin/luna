@@ -474,6 +474,17 @@ impl:calls Lower {
             .intrinsic { family, variant, checked_op, inputs } => {
                 p.word(family.raw_u32());
                 p.word(variant);
+                if checked_op is code? do {
+                    if luna_body_ir.IntrinsicOperation.from_code(code) is operation? do {
+                        if operation.is_continuation() {
+                            var flags = self.out.*.behavior.*;
+                            flags.has_capturing_effect = true;
+                            flags.no_free = false;
+                            flags.no_sync = false;
+                            self.out.*.behavior.* = flags;
+                        }
+                    }
+                }
                 p.word(checked_op.unwrap_or(u32.MAX));
                 p.word(f.elided.select(1u32, 0u32));
                 self.inputs(p.ref, inputs)!;

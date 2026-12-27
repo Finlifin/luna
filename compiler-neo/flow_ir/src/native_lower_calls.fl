@@ -241,44 +241,6 @@ fn effect_op_key(fc: *luna_fcu.Fcu, operation: DeclId, op_args: u32) -> u64 {
     if acc == 0u64 { 1u64 } else { acc }
 }
 
-fn type_may_contain_continuation(pool: *SemanticPool, term: TermId) -> bool {
-    let eff = unwrap_effect_term(pool, term);
-    return true while eff == TermId.ty_continuation;
-    return false while is_void_or_unit_term(eff)
-        or eff == TermId.ty_bool
-        or eff == TermId.ty_char
-        or eff == TermId.ty_str
-        or eff == TermId.ty_i8
-        or eff == TermId.ty_i16
-        or eff == TermId.ty_i32
-        or eff == TermId.ty_i64
-        or eff == TermId.ty_i128
-        or eff == TermId.ty_isize
-        or eff == TermId.ty_u8
-        or eff == TermId.ty_u16
-        or eff == TermId.ty_u32
-        or eff == TermId.ty_u64
-        or eff == TermId.ty_u128
-        or eff == TermId.ty_usize
-        or eff == TermId.ty_f32
-        or eff == TermId.ty_f64;
-    let tag = pool.tag_of(eff);
-    not (tag == RawTermTag.primitive_bitvec or tag == RawTermTag.pointer)
-}
-
-fn pattern_binds_local(u: *IirUnit, pat: PatId, depth: u32) -> bool {
-    return false while depth >= 64u32;
-    let op? = u.pattern_op(pat) else { return false; }
-    return true while op == RawPatOp.binding;
-    return false while op == RawPatOp.wild or op == RawPatOp.unit;
-    if op == RawPatOp.observe {
-        let raw? = u.pattern_data(pat) else { return false; }
-        let child? = PatId.new(raw'bitvec[32..64].as(u32)) else { return false; }
-        return pattern_binds_local(u, child, depth + 1u32);
-    }
-    false
-}
-
 -- A binding may itself wrap a refutable pattern. Only follow
 -- well-founded binding chains that end in an unconditional match.
 fn unconditional_argument(u: *IirUnit, pat: PatId) -> bool {
@@ -1827,7 +1789,7 @@ impl:calls FlowLowerer {
         let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
-        let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+        let is_cap = slot.abi.captures_continuation();
         let word_argument = self.direct_argument(slot).is_some();
 
         var child =
@@ -1888,7 +1850,6 @@ impl:calls FlowLowerer {
             let p_count = pat_raw'bitvec[0..32].as(usize);
             let p_start = pat_raw'bitvec[32..64].as(usize);
             var ordinary = 0u32;
-            var binds_cont = false;
             var straight = not is_cap and n_arms == 1usize and row.guard.is_none();
 
             for pi in 0usize..p_count {
@@ -1918,8 +1879,9 @@ impl:calls FlowLowerer {
                             origin,
                             0u32,
                         )!;
-                    if pattern_binds_local(self.unit.*, arg_pat, 0u32) {
-                        binds_cont = true;
+                    if u.continuation_local(arg_pat) is binding? do {
+                        let owned = child.ref.emit_ptr_offset(crid, cont_arg, 8i32, child.ty_u64, span, origin);
+                        child.ref.continuation_binding(binding, owned);
                     }
                     continue;
                 }
@@ -1965,28 +1927,7 @@ impl:calls FlowLowerer {
                 .commit_pattern_bindings(hit_rid, row.pattern, null, path.ref, false, span, origin, 0u32);
             let body_val = child.ref.lower_inst(hit_rid, row.body)!;
             if not region_ends_with_exit(child.ref, hit_rid) {
-                -- 3-state `cont_cell` protocol: if the arm returned normally (did NOT call `resume`)
-                -- and its pattern explicitly bound `k: Continuation`, transfer ownership (`*cont_cell = 1`)
-                -- AFTER `row.body` so `resume` still reads the live `ContFrame*` and escaping `k` is not aborted.
-                if
-                    is_cap
-                        and binds_cont
-                        and type_may_contain_continuation(self.fc.*.pool, arm_ret_ty.term())
-                {
-                    let owned_sentinel = child.ref.emit_const_int(hit_rid, child.ty_u64, 1u64, span);
-                    child
-                        .ref
-                        .emit_mem_store(
-                            hit_rid,
-                            cont_arg,
-                            owned_sentinel,
-                            child.ty_u64,
-                            0i32,
-                            false,
-                            span,
-                            origin,
-                        );
-                }
+                child.ref.clear_move_flag(hit_rid, row.body, span, row.body);
                 child.ref.emit_store_to_out_ptr(hit_rid, out_arg, body_val, arm_ret_ty, span, row.body)!;
                 child.ref.emit_early_exit(hit_rid, .ret_val, null, child.ty_unit, span, row.body);
             }
@@ -2132,7 +2073,7 @@ impl:calls FlowLowerer {
 
     -- Structured RVSDG OSDC capturing dispatcher (`theta_loop`) handling:
     -- normal completion, arbitrarily deep `resume` chains, outer-handler forwarding,
-    -- escaping `Continuation` transfer (`*token == 1`), and early-return OSDCU cancellation (`flurry_cont_abort`).
+    -- ownership transfer and cancellation of unconsumed continuations.
     fn emit_capture_dispatch(
         *self,
         rid: FlowRegionId,
@@ -2149,7 +2090,7 @@ impl:calls FlowLowerer {
         let body_addr = self.emit_inline(rid, .fn_addr, self.ty_u64.*, body_imp.as(u64), span, origin);
 
         let slot = self.alloc_root_stack_slot(out_bytes.max(8u32), span);
-        let token_slot = self.alloc_root_stack_slot(8u32, span);
+        let token_slot = self.alloc_root_stack_slot(16u32, span);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         let out_len_v = self.emit_const_int(rid, self.ty_u64.*, out_bytes.as(u64), span);
 
@@ -2211,7 +2152,10 @@ impl:calls FlowLowerer {
                 );
         self.emit_mem_store(fwd_rid, token_slot, fwd_next, self.ty_u64.*, 0i32, false, span, origin);
 
-        -- Local handler path: invoke arm thunk with outer evidence and check 3-state `token_slot`.
+        -- Resume and ownership are independent. The live bit is shared
+        -- with the continuation binding through ordinary moves and drops.
+        let live = self.emit_const_int(loc_rid, self.ty_u64.*, 1u64, span);
+        self.emit_mem_store(loc_rid, token_slot, live, self.ty_u64.*, 8i32, false, span, origin);
         let entry_ptr =
             self.emit_mem_load(loc_rid, binding, OSDC_EV_ENTRY_OFF, self.ty_u64.*, false, span, origin);
         let env_ptr =
@@ -2249,22 +2193,13 @@ impl:calls FlowLowerer {
             self.emit_apply_direct(resume_rid, cont_sym, self.ty_u64.*, cont_args.as_slice(), span, origin);
         self.emit_mem_store(resume_rid, token_slot, next_k, self.ty_u64.*, 0i32, false, span, origin);
 
-        -- Stop path: `retained == 1` means ownership of `k` escaped into `slot`; otherwise abort `k`.
-        let one_stop = self.emit_const_int(stop_rid, self.ty_u64.*, 1u64, span);
+        let owned = self.emit_mem_load(stop_rid, token_slot, 8i32, self.ty_u64.*, false, span, origin);
         let need_abort =
-            self
-                .emit_scalar_cmp(
-                    stop_rid,
-                    FlowCmpKind.ne,
-                    self.ty_bool.*,
-                    retained,
-                    one_stop,
-                    span,
-                    origin,
-                );
+            self.emit_scalar_cmp(stop_rid, FlowCmpKind.ne, self.ty_bool.*, owned, z_loc, span, origin);
         let do_abort_rid = self.alloc_child_region(stop_rid, .gamma);
         let keep_k_rid = self.alloc_child_region(stop_rid, .gamma);
         let abort_sym = self.runtime_symbol("flurry_cont_abort")!;
+        self.emit_mem_store(do_abort_rid, token_slot, z_loc, self.ty_u64.*, 8i32, false, span, origin);
         let abort_args = [k_v, ctx];
         let _ =
             self
@@ -2559,7 +2494,7 @@ impl:calls FlowLowerer {
 
         for i in 0usize..slot_count {
             let slot = self.unit.*.handler_slot(h, i).ok_or(LoweringErr.InvalidLowering)!;
-            let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+            let is_cap = slot.abi.captures_continuation();
             if is_cap {
                 any_capturing = true;
             }
@@ -3056,7 +2991,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let is_cap = er.abi == .capturing or er.abi == .async_request;
+        let is_cap = er.abi.captures_continuation();
         self.mark_uses_effect_rt(is_cap);
         let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
         let op_k = effect_op_key(self.fc.*, er.operation, er.operation_arguments);
@@ -3293,6 +3228,23 @@ impl:calls FlowLowerer {
                     },
                 );
         }
+    }
+
+    fn continuation_binding(*self, local: u32, owned: FlowValId) {
+        for i in 0usize..self.drop_cells.len() {
+            var cell = self.drop_cells.get(i).unwrap();
+            continue while cell.temporary or cell.subject != local or self.drop_cell_step_count(cell) != 0usize;
+            cell.flag_slot = owned;
+            self.drop_cells.set(i, cell);
+            return;
+        }
+        self.drop_cells.push(FlowDropCell {
+            subject: local,
+            field: u32.MAX,
+            path: ExtraSlice.EMPTY,
+            temporary: false,
+            flag_slot: owned,
+        });
     }
 
     fn set_local_drop_flags(
@@ -4303,6 +4255,11 @@ impl:calls FlowLowerer {
 }
 
 test native_partial_handler_async_forwarding_edge {
+    partial_handler_forwarding(2u32, 1usize);
+    partial_handler_forwarding(3u32, 0usize);
+}
+
+fn partial_handler_forwarding(abi: u32, suspensions: usize) {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let symbol = fc.strings.intern("async_handler_probe").unwrap();
     let owner = fc.decls.add(.name = symbol, .exported = true);
@@ -4327,7 +4284,6 @@ test native_partial_handler_async_forwarding_edge {
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let sig = fc.pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice()).raw_u32();
     let pat = u.append_pattern(RawPatOp.tuple, 0u64, s).raw_u32();
-    let abi = 3u32;
     let request = [op, abi, 0u32, 0u32, sig, 0u32];
     let data = u.encode(Slice<IirInstId>.empty(), request.as_slice());
     let ask = u.append(.effect_request, data, number, e, s);
@@ -4386,7 +4342,7 @@ test native_partial_handler_async_forwarding_edge {
         forwards += yields.select(1usize, 0usize);
     }
     std.panic.assert_eq(arms, 2usize);
-    std.panic.assert_eq(forwards, 1usize);
+    std.panic.assert_eq(forwards, suspensions);
 }
 
 test closed_runtime_primitives_distinguish_user_calls {

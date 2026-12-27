@@ -571,6 +571,7 @@ where
     -- The authenticated vector constructor, shared by this instance's
     -- intrinsic checks before and after optimization.
     pub simd_storage: ?DeclId = null,
+    pub async_spawn_task: ?DeclId = null,
     pub owner_pkg: PackageId,
     pub owner_module: ModuleId,
     pub symbol: SymId,

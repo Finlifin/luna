@@ -43,6 +43,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub target: TargetSpec,
+    -- Set by the driver from the trusted language items before workers start.
+    pub async_spawn_task: ?luna_base.DeclId = null,
     pub units: UnitTable,
     pub deps: DepGraph,
     pub wait_graph: WaitGraph,

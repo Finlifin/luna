@@ -47,7 +47,7 @@ impl:calls Writer {
         let u = self.frame.unit.*;
         let module = self.frame.module.*;
         let call = u.direct_call(c).ok_or(LlvmBackendErr.VerificationFailed)!;
-        let values? = self.arguments(id, call)! else { return null; }
+        var values? = self.arguments(id, call)! else { return null; }
         let key = u.callee_for(id);
 
         var conv = luna_iir.CallConv.c_abi;
@@ -63,6 +63,12 @@ impl:calls Writer {
         }
 
         return error LlvmBackendErr.UnsupportedIirOp while name.is_empty();
+        if module.hidden_context(c.target)
+            and module.pool.*.tag_of(self.frame.core(id)!) != RawTermTag.effect_qualified
+        {
+            let ctx = if self.rt.active.* is active? do { active } else { self.root_context() }
+            values.push(emit_fn.pointer(ctx));
+        }
         var reps = Vec<backend.CAbiParamPlan>.new();
         for i in 0usize..values.len() {
             reps.push(abi.direct(kind_of(values.get(i).unwrap())));
@@ -375,7 +381,8 @@ impl:references FnCtx {
         }
 
         let requested = self.signature_cc(sig)!;
-        if requested == conv {
+        let bridge = not ctx and m.hidden_context(decl);
+        if requested == conv and not bridge {
             let target =
                 m
                     .declare(
@@ -444,6 +451,10 @@ impl:references FnCtx {
             args.push(val);
         }
 
+        if bridge {
+            args.push(emit_fn.pointer(thunk.root_context()));
+            plans.push(abi.direct(.pointer));
+        }
         let output =
             thunk
                 .invoke_abi(null, name.as_str(), conv, null, ret, args.as_slice(), plans.as_slice(), null)!;

@@ -1688,11 +1688,15 @@ test partial_direct_handlers_forward_to_the_outer_installation {
 }
 
 test partial_capturing_handlers_forward_resumption_and_abandonment {
-    for abi in [2u32, 3u32] {
-        nested_handler(abi, true, false);
-        nested_handler(abi, false, false);
-        nested_handler(abi, false, true);
-    }
+    nested_handler(2u32, true, false);
+    nested_handler(2u32, false, false);
+    nested_handler(2u32, false, true);
+}
+
+test async_dispatch_returns_the_task_value_without_exposing_resume {
+    nested_handler(3u32, true, false);
+    nested_handler(3u32, false, false);
+    nested_handler(3u32, false, true);
 }
 
 fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
@@ -1727,8 +1731,8 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
         0u32,
     ];
 
-    -- The addition can run only when the outer handler resumes
-    -- the suspended request rather than abandoning its stack.
+    -- The addition observes whether the request returned normally.
+    -- Capturing arms must resume, async arms return the task directly.
     let computation = if abi >= 2u32 {
         let one = u.append(.lit_u64, 1u64, number, e, s);
         let words = [RawOp.int_add.code().as(u32), 0u32];
@@ -1755,7 +1759,19 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
         u.behavior.has_capturing_effect = true;
     }
     u.refresh_hash(pool.ref);
+    if abi == 3u32 and resumes {
+        std.panic.assert(
+            luna_iir.verify_iir_unit(u.ref, pool.ref) matches error luna_iir.IirVerifyErr.UnverifiedEffect,
+        );
+        return;
+    }
     luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
-    let expected = if resumes { 43i32 } else { accepts.select(17i32, 42i32) }
+    let expected = if abi == 3u32 {
+        accepts.select(18i32, 43i32)
+    } else if resumes {
+        43i32
+    } else {
+        accepts.select(17i32, 42i32)
+    }
     emit_data.execute(pool.ref, u, expected);
 }

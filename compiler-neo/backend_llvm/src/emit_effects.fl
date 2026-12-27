@@ -280,7 +280,7 @@ impl:effects Writer {
         let result = self.frame.kind(id)!;
         let args = self.pack_args(req)!;
         let tag = key(self.frame.module.*.pool.*, req.operation.raw_u32(), req.operation_arguments)!;
-        if req.abi == .capturing or req.abi == .async_request {
+        if req.abi.captures_continuation() {
             let answer = if result == .unit_type {
                 self.effect_array(1usize)
             } else {
@@ -333,6 +333,9 @@ impl:effects Writer {
     ) -> !LlvmBackendErr Operand {
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
         let saved = self.ir.load(.pointer, head);
+        let caller = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).caller_head().unwrap());
+        let prior = self.ir.load(.pointer, caller);
+        self.ir.store(caller, saved);
         self.ir.store(head, prev);
         if result.is_bytes() {
             let out = self.ir.alloc_slot(result);
@@ -341,11 +344,13 @@ impl:effects Writer {
             full.push(pointer(out.ptr));
             let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
             self.ir.store(head, saved);
+            self.ir.store(caller, prior);
             self.check_transfer(ctx)!;
             return self.ir.slot_value(out);
         }
         let v = self.call_ptr(result, entry, args, .c)!;
         self.ir.store(head, saved);
+        self.ir.store(caller, prior);
         self.check_transfer(ctx)!;
         v
     }
@@ -369,7 +374,11 @@ impl:effects Writer {
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
             if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
-                let k_val = self.ir.load(.pointer, self.rt.continuation.*.unwrap());
+                let token = self.rt.continuation.*.unwrap();
+                let k_val = self.ir.load(.pointer, token);
+                if u.continuation_local(arg) is binding? do {
+                    self.continuation_binding(binding, self.ir.at_offset(token, 8u32))!;
+                }
                 self.pattern(arg, k_val, term, failed, 0u32, null)!;
                 continue;
             }
@@ -406,12 +415,12 @@ impl:effects Writer {
         if indirect_ret {
             arm.frame.result_address = addr_of(arm.ir.param(.pointer, 4u32));
         }
-        if slot.abi == .capturing or slot.abi == .async_request {
+        if slot.abi.captures_continuation() {
             arm.rt.continuation = addr_of(arm.ir.param(.pointer, 3u32));
         }
 
         arm.recover_frame(addr_of(frame), self);
-        if slot.abi == .direct or slot.abi == .direct_passing {
+        if not slot.abi.captures_continuation() {
             arm.frame.error_return = self.frame.error_return.*;
             let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
             arm.rt.inherited = self.rt.destinations.len();
@@ -434,11 +443,12 @@ impl:effects Writer {
             let result = arm.visit(row.body)!;
             if not arm.ir.terminated {
                 return error LlvmBackendErr.VerificationFailed while kind_of(result) != ret;
+                arm.consume_local(row.body);
                 arm.finish(result);
             }
             arm.mark(failed);
         }
-        if slot.fallback.is_some() and (slot.abi matches .direct or .direct_passing) {
+        if slot.fallback.is_some() and not slot.abi.captures_continuation() {
             let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
             let forwarded = arm.dispatch_direct(ret, tag, slot.abi, args)!;
             arm.finish(forwarded);
@@ -526,7 +536,11 @@ impl:effects Writer {
 
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
-        let token = self.effect_slot(.pointer);
+        -- Keep the resume channel independent from ownership. A parked
+        -- continuation still has a non-null pointer, but after moving it
+        -- into a result the dispatcher no longer owns its cancellation.
+        let token = self.effect_array(2usize);
+        let owned = self.ir.at_offset(token, 8u32);
         let n = result.byte_size(m.bits());
         let start = [
             pointer(body),
@@ -576,6 +590,7 @@ impl:effects Writer {
         let env = self.ir.read_pointer(record.env().unwrap());
         let prev = self.ir.read_pointer(record.prev().unwrap());
         let args = self.simple(.pointer, "flurry_cont_args", single.as_slice(), .c)!;
+        self.ir.store(owned, self.ir.number(.integer(1u32), 1u64));
         let request = [env, pointer(ctx), args, pointer(token)];
         let val = self.call_arm(result, entry, request.as_slice(), ctx, prev)!;
         let retained = self.ir.load(.pointer, token);
@@ -589,6 +604,10 @@ impl:effects Writer {
         self.jump(check);
         self.mark(abandon);
         self.ir.store(slot, val);
+        let unconsumed = self.fresh();
+        self.branch(self.ir.load(.integer(1u32), owned), unconsumed, complete);
+        self.mark(unconsumed);
+        self.ir.store(owned, self.ir.number(.integer(1u32), 0u64));
         let cancel = [k, pointer(ctx)];
         let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
         self.jump(complete);
@@ -750,7 +769,7 @@ impl:effects Writer {
         let output = self.frame.kind(id)!;
         for i in 0usize..size {
             let slot = self.frame.unit.*.handler_slot(h, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let result = if slot.abi == .capturing or slot.abi == .async_request {
+            let result = if slot.abi.captures_continuation() {
                 capturing = true;
                 output
             } else {

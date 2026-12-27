@@ -334,6 +334,7 @@ fn publish_upstream_cache(
             input.module_name = paths.get(up_files[i].module.*.index());
             if i == 0usize {
                 items = luna_elab.LanguageItems.collect(up_fc.ref, input);
+                up_fc.async_spawn_task = items.ref.async_spawn_task();
             }
             input.language_items = items.ref;
             inputs.push(input);
@@ -573,7 +574,7 @@ where
     var deriver_starts = std.collections.HashMap<u32, bool>.new();
     for i in 0usize..bundle.meta.protocols.len() {
         let p = bundle.meta.protocols.get(i).unwrap();
-        if p.kind <= 5u32 {
+        if luna_elab.LanguageItems.is_record(p.kind) {
             item_records.push((p.kind, p.key, p.decl, p.aux));
         } else if p.kind == UP_PROTO_LINK {
             let idx = p.aux.as(usize);
@@ -889,6 +890,7 @@ where
     }
 
     let items = luna_elab.LanguageItems.from_records(metadata.standalone, item_records.as_slice());
+    fc.async_spawn_task.* = items.ref.async_spawn_task();
     var names = Vec<SymId>.new();
     for i in 0usize..project.packages.len() {
         names.push(project.packages[i].name.*);
@@ -1486,6 +1488,7 @@ fn compile_resolved(
             -- Build the shared index before publishing any borrow of it.
             if i == 0usize {
                 items = luna_elab.LanguageItems.collect(fc, input);
+                fc.async_spawn_task.* = items.ref.async_spawn_task();
             }
             input.language_items = items.ref;
             inputs.push(input);

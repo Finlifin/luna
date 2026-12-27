@@ -3,7 +3,7 @@ use runtime_abi.RuntimeTypes;
 use std.prelude.*;
 
 -- Keep the aligned frame and switch trampoline above usable stack space.
-const FRAME_RESERVE: u64 = 256u64;
+const FRAME_RESERVE: u64 = 320u64;
 const STACK_MARGIN: u64 = 512u64;
 const ALIGN_DOWN_16: u64 = 0xfffffffffffffff0u64;
 
@@ -166,7 +166,12 @@ fn inherit_context(
     let inner = t.exec_ctx(b, addr)!;
     b.store(inner.active_cont()!, frame)!;
     b.store(inner.task_id()!, b.load(outer.task_id()!)!)!;
-    b.store(inner.evidence_head()!, b.load(outer.evidence_head()!)!)!;
+    -- Keep a stable link between this stack's lexical bindings and
+    -- the caller chain. A resumption only replaces the link's successor.
+    let inherited = t.cont_frame(b, frame)!.inherited()!.address();
+    b.store(t.evidence(b, inherited)!.next()!, b.load(outer.evidence_head()!)!)!;
+    b.store(inner.evidence_head()!, inherited)!;
+    b.store(inner.ancestor()!, b.load(outer.ancestor()!)!)!;
 }
 
 -- Validate both the mapping and the pool receipt before computing any

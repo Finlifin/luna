@@ -3,8 +3,8 @@
     once before dispatching the operation to its native lowering.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.Writer;
-use ir_helpers.{Operand, kind_of}
+use emit_fn.{Writer, pointer}
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_iir.{Call, IirInstId, IntrinsicOperation}
 use std.prelude.*;
 use types.LlvmTypeKind;
@@ -79,8 +79,131 @@ impl IntrinsicCall {
         w.frame.core(input)
     }
 
+    fn continuation_operation(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        return error LlvmBackendErr.UnsupportedTarget while w.frame.module.*.bits() != 64u32;
+        let op = self.op.*;
+        let args = self.arguments.*;
+        let first = args[0usize].*;
+        let zero = w.ir.number(.pointer, 0u64);
+        let word = LlvmTypeKind.integer(64u32);
+
+        if op matches .cont_origin_thread_id or .cont_crosses_c_frame {
+            -- These two methods borrow a handle slot. A moved-out slot
+            -- has no owner and there are no frames to examine.
+            let handle = w.ir.load(.pointer, addr_of(first));
+            let ty = self.ty.*;
+            let result = w.effect_slot(ty);
+            w.ir.store(result, w.ir.number(ty, 0u64));
+            let inspect = w.fresh();
+            let done = w.fresh();
+            w.branch(w.ir.cmp(.ne, handle, zero), inspect, done);
+            w.mark(inspect);
+            let params = [handle];
+            let value = if op == .cont_origin_thread_id {
+                w.simple(word, "flurry_cont_origin_thread_id", params.as_slice(), .c)!
+            } else {
+                w.simple(.integer(1u32), "flurry_cont_crosses_c_frame", params.as_slice(), .c)!
+            }
+            w.ir.store(result, w.ir.transfer(value, ty));
+            w.jump(done);
+            w.mark(done);
+            return w.ir.load(ty, result);
+        }
+
+        if op == .cont_ev_capture_slice {
+            let out_cont = addr_of(first);
+            let out_head = addr_of(args[1usize].*);
+            let none = w.ir.number(word, 0u64);
+            w.ir.store(out_cont, none);
+            w.ir.store(out_head, none);
+            let ctx? = w.rt.active.* else { return null; }
+            let active = w.ir.read_pointer(w.rt.context(w.ir, ctx).active_cont().unwrap());
+            let head = w.ir.read_pointer(w.rt.context(w.ir, ctx).caller_head().unwrap());
+            let inspect = w.fresh();
+            let capture = w.fresh();
+            let done = w.fresh();
+            let both = w.ir.math(.bit_and, w.ir.cmp(.ne, active, zero), w.ir.cmp(.ne, head, zero));
+            w.branch(both, inspect, done);
+            w.mark(inspect);
+            let owner = w.ir.read_pointer(w.rt.evidence(w.ir, addr_of(head)).owner().unwrap());
+            w.branch(w.ir.cmp(.eq, owner, pointer(ctx)), capture, done);
+            w.mark(capture);
+            w.ir.store(out_cont, w.ir.transfer(active, word));
+            w.ir.store(out_head, w.ir.transfer(head, word));
+            w.jump(done);
+            w.mark(done);
+            return null;
+        }
+        if op == .cont_ev_swap_ancestor {
+            let ctx? = w.rt.active.* else { return w.ir.number(word, 0u64); }
+            let slot = w.ir.struct_field_ptr(w.rt.context(w.ir, ctx).ancestor().unwrap());
+            let previous = w.ir.load(.pointer, slot);
+            w.ir.store(slot, w.ir.transfer(first, .pointer));
+            return w.ir.transfer(previous, word);
+        }
+
+        let ctx = if w.rt.active.* is active? do { active } else { w.root_context() }
+        let handle = w.ir.transfer(first, .pointer);
+        if op == .cont_abort_raw {
+            let cancel = w.fresh();
+            let done = w.fresh();
+            w.branch(w.ir.cmp(.ne, handle, zero), cancel, done);
+            w.mark(cancel);
+            let params = [handle, pointer(ctx)];
+            let _ = w.simple(.unit_type, "flurry_cont_abort", params.as_slice(), .c)!;
+            w.jump(done);
+            w.mark(done);
+            return null;
+        }
+        return error LlvmBackendErr.VerificationFailed while op != .cont_resume_raw;
+        let answer = w.ir.transfer(args[1usize].*, .pointer);
+        let out = w.ir.transfer(args[2usize].*, .pointer);
+        w.emit_cond_trap(w.ir.cmp(.ne, handle, zero));
+        let frame = w.rt.types.*.cont_frame(w.ir.builder, w.ir.resolve_value(handle)).unwrap();
+        let bytes = w.ir.load(word, w.ir.struct_field_ptr(frame.answer_bytes().unwrap()));
+        let empty = w.ir.cmp(.eq, bytes, w.ir.number(word, 0u64));
+        w.emit_cond_trap(w.ir.math(.bit_or, empty, w.ir.cmp(.ne, answer, zero)));
+        let prepare = [handle, answer, bytes];
+        let _ = w.simple(.unit_type, "flurry_cont_prepare", prepare.as_slice(), .c)!;
+
+        -- Prepare once. Forwarding through an enclosing handler prepares
+        -- the next suspension itself, so re-enter at the drive step.
+        let current = w.effect_slot(.pointer);
+        w.ir.store(current, handle);
+        let drive = w.fresh();
+        let forward = w.fresh();
+        let done = w.fresh();
+        w.jump(drive);
+        w.mark(drive);
+        let k = w.ir.load(.pointer, current);
+        let inner = w.rt.types.*.cont_frame(w.ir.builder, w.ir.resolve_value(k)).unwrap().inner().unwrap();
+        let child = w.ir.struct_field_ptr(inner);
+        let head = w.ir.read_pointer(w.rt.context(w.ir, ctx).evidence_head().unwrap());
+        let task = w.ir.load(word, w.ir.struct_field_ptr(w.rt.context(w.ir, ctx).task_id().unwrap()));
+        let record = w.rt.types.*.cont_frame(w.ir.builder, w.ir.resolve_value(k)).unwrap();
+        let inherited = record.inherited().unwrap().address();
+        w.ir.write_field(w.rt.types.*.evidence(w.ir.builder, inherited).unwrap().next().unwrap(), head);
+        let ancestor = w.ir.read_pointer(w.rt.context(w.ir, ctx).ancestor().unwrap());
+        w.ir.write_field(w.rt.context(w.ir, child).ancestor().unwrap(), ancestor);
+        w.ir.write_field(w.rt.context(w.ir, child).task_id().unwrap(), task);
+        let params = [k, out, pointer(ctx)];
+        let next = w.simple(.pointer, "flurry_cont_continue", params.as_slice(), .c)!;
+        let parent = w.ir.read_pointer(w.rt.context(w.ir, ctx).active_cont().unwrap());
+        let pending = w.ir.math(.bit_and, w.ir.cmp(.ne, next, zero), w.ir.cmp(.ne, parent, zero));
+        w.branch(pending, forward, done);
+        w.mark(forward);
+        let pair = [pointer(ctx), next];
+        let _ = w.simple(.unit_type, "flurry_cont_forward", pair.as_slice(), .c)!;
+        w.ir.store(current, next);
+        w.jump(drive);
+        w.mark(done);
+        w.ir.transfer(next, word)
+    }
+
     fn emit(*self) -> !LlvmBackendErr Operand {
         let op = self.op.*;
+        return self.continuation_operation() while op.is_continuation();
         return self.vector_operation() while op.simd_signature().is_some();
         op match {
             .abort or .control_panic => {

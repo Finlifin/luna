@@ -143,6 +143,9 @@ derive Clone, Copy, Eq, Debug for DebugLevel;
 -- Frozen declaration inputs for a code generation session. A backend
 -- borrows this snapshot and never enters an FCU query or reads a body.
 pub struct CodegenDecl {
+    -- The body may read the execution context even when its surface
+    -- signature has no explicit effect row (e.g. a continuation bridge).
+    pub hidden_context: bool = false,
     pub owner_pkg: ?PackageId = null,
     pub owner_module: u32 = 0u32,
     pub source_path: ?SymId = null,

@@ -222,7 +222,8 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         layout.types.push(k);
     }
 
-    layout.needs_ctx = unit.effect_row.*.term() != TermId.val_empty_effect_row;
+    layout.needs_ctx = unit.effect_row.*.term() != TermId.val_empty_effect_row
+        or module.hidden_context(unit.key.decl.*);
     if layout.needs_ctx {
         layout.params.push(.pointer);
     }
@@ -416,6 +417,10 @@ fn is_provably_safe_divisor(u: *IirUnit, right: IirInstId, width: u32, signed: b
 }
 
 fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
+    if op.is_continuation() {
+        out.mark_opaque();
+        return;
+    }
     op match {
         .abort
         or .control_panic

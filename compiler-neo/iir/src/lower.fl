@@ -479,6 +479,7 @@ where
     let param_cap = if local_n < 8usize { local_n } else { 8usize }
     ir.reserve_for_body(expr_n, body.extra_slice().len() + expr_n * 2usize, local_n, param_cap);
     ir.simd_storage = fc.simd_storage();
+    ir.async_spawn_task = fc.async_spawn_task.*;
     ir.root =
         materialize(
             ir.ref,

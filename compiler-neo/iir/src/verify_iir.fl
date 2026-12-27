@@ -1116,6 +1116,13 @@ where
             != RawTermTag.function;
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            -- Never replay an arm that returns the worker's value in
+            -- place of the asynchronous operation's declared handle.
+            if slot.abi == .async_request {
+                let value = unit.ty_of(arm.body).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                return error IirVerifyErr.ErrorEffectAbiMismatch while pool.extra_word(slot.signature.core, 0usize)
+                    != value.term().raw_u32();
+            }
             if arm.guard is cond? do {
                 return error IirVerifyErr.MalformedInstruction while unit.ty_of(cond).unwrap().term()
                     != TermId.ty_bool;
@@ -1375,6 +1382,7 @@ impl Permissions {
 struct Scope {
     closure: ?IirInstId = null,
     mixed_returns: bool = false,
+    task_entry: bool = false,
     unsafe_allowed: bool,
     resume_allowed: bool,
     effects: ?usize,
@@ -1476,13 +1484,32 @@ fn scopes(
                 edge.child
             }
             var next = active;
+            next.task_entry = false;
+            -- Only the work argument passed directly to the registered
+            -- runtime entry inherits evidence. Nested or shared closures
+            -- must still be valid on every path reaching them.
+            if op == RawIirOp.call_direct and j < n_in.as(usize) and ops[child_idx].* == RawIirOp.closure {
+                let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+                let .call_direct(call) = view else { return error IirVerifyErr.MalformedInstruction; }
+                if unit.async_spawn_task.* == call.target {
+                    let details = unit.direct_call(call).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    if details.arguments.len() == 2usize and j < details.arguments.len() {
+                        let arg = unit.argument(details, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                        next.task_entry = arg.parameter == 1u32;
+                    }
+                }
+            }
 
             if op == RawIirOp.unsafe_scope {
                 next.unsafe_allowed = true;
             }
 
             if op == RawIirOp.closure and j == 0usize {
-                let row = permissions.closure_row(pool, unit.ty_of(id).unwrap().term())!;
+                let row = if active.task_entry {
+                    active.effects
+                } else {
+                    permissions.closure_row(pool, unit.ty_of(id).unwrap().term())!
+                }
                 next = Scope { closure: id, unsafe_allowed: false, resume_allowed: false, effects: row }
             }
 
@@ -1522,7 +1549,7 @@ fn scopes(
                         continue;
                     }
 
-                    continue while slot.abi == .direct_passing;
+                    continue while slot.abi matches .direct_passing or .async_request;
                     for a in 0usize..slot.arms.len_usize() / 3usize {
                         if extra[slot.arms.start_usize() + 3usize * a + 2usize].* == j.as(u32) {
                             next.resume_allowed = true;
@@ -1536,6 +1563,7 @@ fn scopes(
                     next.mixed_returns or other.mixed_returns or next.closure != other.closure;
                 next.unsafe_allowed = next.unsafe_allowed and other.unsafe_allowed;
                 next.resume_allowed = next.resume_allowed and other.resume_allowed;
+                next.task_entry = next.task_entry and other.task_entry;
                 next.effects = permissions.intersect(pool, next.effects, other.effects);
             }
 
