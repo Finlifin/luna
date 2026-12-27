@@ -85,6 +85,22 @@ fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
     true
 }
 
+-- Only a scalar carried by value can shed the origin unconditionally.
+-- In particular this never unwraps an error, pointer or view qualifier.
+fn scalar_carrier(pool: *SemanticPool, t: TermId) -> bool {
+    pool.integer_shape(t).is_some()
+        or pool.tag_of(t) == RawTermTag.primitive_bitvec
+        or (t
+            matches .ty_bool
+            or .ty_char
+            or .ty_usize
+            or .ty_isize
+            or .ty_f16
+            or .ty_bf16
+            or .ty_f32
+            or .ty_f64)
+}
+
 fn proven_scalar(pool: *SemanticPool, ty: TermId, ptc: ?*luna_resolution.PtcSolver) -> bool {
     let solver? = ptc else { return false; }
     return false while not element_origins.open_parameter(pool, ty);
@@ -1078,7 +1094,15 @@ impl Analysis {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .constant(.term(term)) if self.fc.*.pool.sort(term) == .runtime_val => {
-                graph.depend(reg, quote_origins.body_origin(body, self.fc.*.pool, term)!);
+                -- A quote is a runtime identity even when the expression
+                -- reads an independent copy of its scalar carrier. Still
+                -- validate the binder before deciding whether it borrows.
+                let pool = self.fc.*.pool;
+                let origin = quote_origins.body_origin(body, pool, term)!;
+                let carrier = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
+                if not scalar_carrier(pool, carrier) and not proven_scalar(pool, carrier, self.ptc.*) {
+                    graph.depend(reg, origin);
+                }
             },
             .local_read(l) => {
                 graph.transfer(.local(l), reg, id, .preserve = true)!;
@@ -3402,19 +3426,7 @@ fn analyze(
     if sig.function.* is signature? do {
         let raw = fc.pool.extra_word(signature, 0usize).ok_or(VerifyErr.CfgMalformed)!;
         let out = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
-        if
-            fc.pool.integer_shape(out).is_some()
-                or fc.pool.tag_of(out) == RawTermTag.primitive_bitvec
-                or (out
-                    matches .ty_bool
-                    or .ty_char
-                    or .ty_usize
-                    or .ty_isize
-                    or .ty_f16
-                    or .ty_bf16
-                    or .ty_f32
-                    or .ty_f64)
-        {
+        if scalar_carrier(fc.pool, out) {
             ctx.scalar_signature = signature;
         }
     }

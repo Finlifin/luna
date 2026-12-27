@@ -210,3 +210,24 @@ test lexical_quotes_and_flat_contract_slots_have_distinct_coordinates {
         }
     }
 }
+
+fn exported_quoted_value(carrier: TermId, index: u32) -> !VerifyErr usize {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    var b = BodyIrBuilder.new(fc.decls.add(.exported = true));
+    b.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 0u32, quotes: 1u32, nested: false }
+    let term = fc.pool.try_bound(0u32, index, 2u32).unwrap();
+    let value = b.push_expr(RawOp.lit_term, term.raw_u32().as(u64), TypeRef.pure_core(carrier));
+    let body = b.finish(value).unwrap();
+    let graph = cfg.build_cfg(body.ref).unwrap();
+    let effects = memory_effects.verify_memory_effects(fc, body.ref, graph.ref, Slice<passes.CleanupSite>.empty())!;
+    effects.fact_count()
+}
+
+test reading_an_impl_quote_validates_the_binder_and_only_borrows_view_carriers {
+    std.panic.assert_eq(exported_quoted_value(TermId.ty_u32, 0u32).unwrap(), 0usize);
+    std.panic.assert_eq(exported_quoted_value(TermId.ty_bool, 0u32).unwrap(), 0usize);
+    std.panic.assert(exported_quoted_value(TermId.ty_u32, 1u32) matches error VerifyErr.CfgMalformed);
+    std.panic.assert(exported_quoted_value(TermId.ty_ptr_u8, 0u32) matches error VerifyErr.UndeclaredReachability(_));
+    std.panic.assert(exported_quoted_value(TermId.ty_str, 0u32) matches error VerifyErr.UndeclaredReachability(_));
+}
