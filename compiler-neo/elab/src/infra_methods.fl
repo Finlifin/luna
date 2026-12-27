@@ -445,7 +445,7 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> 
 -- normalizing its associated function via trait resolution and lowering a
 -- concrete `fn_def` family to `RawTermTag.comptime_call`, preserving any
 -- runtime environments carried by captures or call arguments. Rigid
--- projections and inline `assoc_decl` lambdas remain `associated_type_call`.
+-- projections and unreduced family applications keep their symbolic heads.
 fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> !ElabErr TypeRef {
     let term = projection.core;
     let fc = b.fc.*;
@@ -502,9 +502,11 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
     }
 
     let fn_decl = DeclId.new(fn_decl_raw).ok_or(ElabErr.InvalidType)!;
+    var is_lambda = false;
     if b.input.*.for_decl(fn_decl) is fn_file? do {
         let fn_owner = fn_file.owner(fn_decl).ok_or(ElabErr.InvalidDeclaration)!;
-        return projection while fn_owner.item_tag != .fn_def;
+        is_lambda = fn_owner.item_tag == .assoc_decl;
+        return projection while not is_lambda and fn_owner.item_tag != .fn_def;
     } else {
         return projection while not sigs.is_pure_comptime_decl(fc, fn_decl);
     }
@@ -528,6 +530,13 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
         let arg_ref = projection_input(fc, projection, call_start + ai)!;
         any_env = any_env or arg_ref.has_runtime_env();
         inputs.push(arg_ref);
+    }
+
+    -- The witness selected the family declaration. Instantiate its
+    -- lambda binder and implementation captures in their own frames.
+    if is_lambda {
+        var callee = b.nested(fn_decl)!;
+        return infra_impls.lambda_result(callee.ref, inputs, cap_count).unwrap_or(projection);
     }
 
     var words = Vec<u32>.new();
