@@ -1372,3 +1372,13 @@ test private_macros_follow_the_owning_module_and_its_descendants {
         std.panic.assert_eq(issues[0usize].code.*, diag_codes.E3010);
     }
 }
+
+test template_and_construction_rounds_preserve_parser_warnings_once {
+    let text =
+        "define one 1 { pub const \$0 = 1u32; } \$one GENERATED\n"
+        "const s = @builtin.str.raw { text }; fn other(x: bool) -> bool { if (x) { true } else { false } }";
+    let issues = diagnostics_for(text);
+    std.panic.assert_eq(issues.len(), 1usize);
+    std.panic.assert_eq(issues[0usize].code.*, diag_codes.W2901);
+    std.panic.assert_eq(issues[0usize].primary.start.*, text.find("(x)").unwrap().as(u32));
+}

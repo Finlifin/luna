@@ -460,6 +460,21 @@ impl Builder {
         }
     }
 
+    fn record_parse_diag(*self, warnings: *Vec<CompilerDiag>, diag: CompilerDiag) -> #emit_diag void {
+        if diag.severity == .error_sev {
+            self.report_error(diag)#;
+        } else {
+            warnings.push(diag);
+        }
+    }
+
+    fn forward_warnings(*self, warnings: *Vec<CompilerDiag>) -> #emit_diag void {
+        warnings.reverse();
+        while warnings.pop() is diag? do {
+            macro_diagnostics.forward(diag, self.tree.expansions.as_slice())#;
+        }
+    }
+
     fn process(
         *self,
         strings: *StringPool,
@@ -477,6 +492,10 @@ impl Builder {
     {
         var failed = false;
         var diagnosed = false;
+        -- Lexical template substitution can skip the first parse entirely.
+        -- Keep parser warnings only from the final parsed revision so that
+        -- further construction macro rounds cannot duplicate them.
+        var warnings = Vec<CompilerDiag>.new();
         let restored = if depth == 0usize { self.previous.restore<map, file>(strings) } else { null }
         var reused = false;
         var ast = if restored is prior? do {
@@ -524,14 +543,13 @@ impl Builder {
                     diagnosed = true;
                     failed = failed or d.severity == .error_sev;
 
-                    if depth == 0usize or d.severity == .error_sev {
-                        macro_diagnostics.forward(d, self.tree.expansions.as_slice())#;
-                    }
+                    self.record_parse_diag(warnings.ref, d)#;
                 },
             }
         }
 
         if failed {
+            self.forward_warnings(warnings.ref)#;
             if depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root {
                 emit_diag(
                     report(
@@ -573,6 +591,7 @@ impl Builder {
             return batch;
         }
 
+        self.forward_warnings(warnings.ref)#;
         self.register_file_ast(ast.ref, module)#!;
         if self.retain_asts.* {
             self.asts.insert<map, file>(
