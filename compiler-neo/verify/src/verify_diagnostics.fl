@@ -371,8 +371,8 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         ) =>
             (
                 diag_codes.E7409,
-                "a path exits without consuming",
-                "consume this linear value on every path, including early returns",
+                "this path exits without consuming the value",
+                "transfer the value to a consumer or return it on every path, including early exits",
             ),
 
         .LinearAcrossEffect(
@@ -380,7 +380,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         ) =>
             (
                 diag_codes.E7409,
-                "a potentially non-returning effect can abandon",
+                "this effect may not return to consume the value",
                 "consume this value before requesting the effect",
             ),
         _ =>
@@ -422,7 +422,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
                 .callback_escape =>
                     (
                         diag_codes.E7306,
-                        "cannot prove that callback arguments stay local for",
+                        "cannot prove `nonescaping_args` for argument",
                         "avoid retaining argument dependencies in a result, error, capture or external store",
                     ),
                 .callback_consumption =>
@@ -457,8 +457,32 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         }
     }
 
-    let msg = std.fmt.format("{} {}", reason, subject.as_str());
+    let msg = if code == diag_codes.E7409 {
+        std.fmt.format("linear {} must be consumed exactly once", subject.as_str())
+    } else {
+        std.fmt.format("{} {}", reason, subject.as_str())
+    }
     var d = ctx.start(code, issue.id, msg.as_str());
+    let action = e match {
+        .UnconsumedLinear(_) or .LinearAcrossEffect(_) => reason,
+        .MissingCleanup(_) => "cleanup is required here",
+        .UseAfterMove(_) => issue.kind match {
+            .uninitialized => "this read may occur before initialization",
+            .double_move => "ownership is transferred again here",
+            .use_after_move => "this use needs the original value",
+            .loop_move => "the next iteration needs the value here",
+            .partial_move => "this use requires every field",
+            .move_while_borrowed => "this move would invalidate the borrow",
+            .callback_consumption => "another call must be able to reuse the captures",
+            .callback_escape => "the callback must not let its arguments escape",
+            .callback_retention => "only the result may depend on the arguments",
+        },
+        _ => "",
+    }
+    if not action.is_empty() {
+        let site = d.primary;
+        d.try_add_label(site, action, .is_primary = true).unwrap();
+    }
     if issue.previous is at? do {
         let text = when {
             issue.kind == .move_while_borrowed => "borrow created here",
@@ -472,7 +496,8 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
     }
     if issue.local is slot? do {
         if ctx.binding(slot) is span? do {
-            label(d.ref, span, "binding declared here");
+            let text = if code == diag_codes.E7409 { "linear value introduced here" } else { "binding declared here" }
+            label(d.ref, span, text);
         }
     }
 
@@ -793,7 +818,7 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
         .UndeclaredReachability(
             _,
-        ) => (diag_codes.E7304, std.fmt.format("returned view reaches undeclared {}", place)),
+        ) => (diag_codes.E7304, std.fmt.format("returning a view borrowed from {} without declaring the dependency", place)),
 
         .ReadOnlyWrite(
             _,
