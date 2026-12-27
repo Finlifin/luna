@@ -2996,7 +2996,16 @@ test wave17_default_trait_method_read_only_delegation_and_negative_control {
 --    synthetic enum_variant_field_ptr / concrete clone_view projections,
 --    discriminant-only match borrows, and temporary dereference return paths.
 test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
-    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    check_parameterized_trait_effects(false);
+}
+
+test mounted_parameterized_trait_effects_preserve_nested_read_and_write_bounds {
+    check_parameterized_trait_effects(true);
+}
+
+fn check_parameterized_trait_effects(mount: bool) {
+    let target = TargetSpec.host_x86_64_linux();
+    var unit = Fcu.new(target);
     let fc = unit.ref;
     let ov = ImplOverlay.new();
 
@@ -3030,7 +3039,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
 
     -- `impl Eq<.Rhs = u8> for u8` (read-only trait bound).
     let impl_u8 = fc.decls.add();
-    let u8_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let u8_eq = fc.decls.add(.name = eq_name, .module = impl_u8.raw_u32(), .exported = true);
     std.panic.assert(fc.decls.set_associated(impl_u8, [u8_eq].as_slice()));
     std.panic.assert(fc.decls.set_contract(u8_eq, Slice<u32>.empty(), .trait_bound = ro_words.as_slice()));
 
@@ -3038,7 +3047,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
     let bad_decl = fc.decls.add();
     let bad_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, bad_decl.raw_u32());
     let impl_bad = fc.decls.add();
-    let bad_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let bad_eq = fc.decls.add(.name = eq_name, .module = impl_bad.raw_u32(), .exported = true);
     std.panic.assert(fc.decls.set_associated(impl_bad, [bad_eq].as_slice()));
     std.panic.assert(fc.decls.set_contract(bad_eq, Slice<u32>.empty(), .trait_bound = wr_words.as_slice()));
 
@@ -3049,7 +3058,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
     let arr_decl = fc.decls.add();
     let arr_gen = make_nominal(fc, arr_decl, [t_var, n_var].as_slice());
     let impl_arr = fc.decls.add();
-    let arr_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let arr_eq = fc.decls.add(.name = eq_name, .module = impl_arr.raw_u32(), .exported = true);
     std.panic.assert(fc.decls.set_associated(impl_arr, [arr_eq].as_slice()));
     std.panic.assert(fc.decls.set_contract(arr_eq, Slice<u32>.empty(), .trait_bound = te_words.as_slice()));
 
@@ -3057,7 +3066,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
     let pair_decl = fc.decls.add();
     let pair_gen = make_nominal(fc, pair_decl, [t_var, tag_var].as_slice());
     let impl_pair = fc.decls.add();
-    let pair_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let pair_eq = fc.decls.add(.name = eq_name, .module = impl_pair.raw_u32(), .exported = true);
     std.panic.assert(fc.decls.set_associated(impl_pair, [pair_eq].as_slice()));
     std
         .panic
@@ -3067,21 +3076,11 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
     let or_decl = fc.decls.add();
     let or_gen = make_nominal(fc, or_decl, [t_var].as_slice());
     let impl_or = fc.decls.add();
-    let or_eq = fc.decls.add(.name = eq_name, .exported = true);
+    let or_eq = fc.decls.add(.name = eq_name, .module = impl_or.raw_u32(), .exported = true);
     std.panic.assert(fc.decls.set_associated(impl_or, [or_eq].as_slice()));
     std.panic.assert(fc.decls.set_contract(or_eq, Slice<u32>.empty(), .trait_bound = te_words.as_slice()));
 
     let tag_decl = fc.decls.add();
-    let tag_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, tag_decl.raw_u32());
-    let four = fc.pool.alloc_term(RawTermTag.val_int, 4u32);
-    let two = fc.pool.alloc_term(RawTermTag.val_int, 2u32);
-    let arr_u8 = make_nominal(fc, arr_decl, [TermId.ty_u8, four].as_slice());
-    let arr_bad = make_nominal(fc, arr_decl, [bad_t, four].as_slice());
-    let nested_u8 = make_nominal(fc, arr_decl, [arr_u8, two].as_slice());
-    let nested_bad = make_nominal(fc, arr_decl, [arr_bad, two].as_slice());
-    let pair_u8 = make_nominal(fc, pair_decl, [TermId.ty_u8, tag_t].as_slice());
-    let or_u8 = make_nominal(fc, or_decl, [TermId.ty_u8].as_slice());
-
     let eq_of_t = fc.pool.application(RawTermTag.nominal, eq_trait, [t_var].as_slice());
     var idx = ImplIndexBuilder.new();
     let args_u8 = idx.ref.terms([TermId.ty_u8].as_slice());
@@ -3193,6 +3192,30 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
                 ),
         );
     fc.impl_index.* = idx.freeze();
+    -- The first image has declaration base zero. Rebuild the concrete
+    -- applications in the consumer pool; term IDs are local to each FCU.
+    var consumer = Fcu.new(target);
+    let fc = if mount {
+        let path = std.fmt.format("/tmp/luna-verify-trait-effects-{}.flimg", std.process.id());
+        let key = unit.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+        consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
+        std.fs.remove_file(path.as_str()).unwrap();
+        std.panic.assert(consumer.upstream(arr_eq).is_some());
+        consumer.ref
+    } else {
+        unit.ref
+    }
+    let bad_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, bad_decl.raw_u32());
+    let tag_t = fc.pool.alloc_term(RawTermTag.nominal_nullary, tag_decl.raw_u32());
+    let four = fc.pool.alloc_term(RawTermTag.val_int, 4u32);
+    let two = fc.pool.alloc_term(RawTermTag.val_int, 2u32);
+    let arr_u8 = make_nominal(fc, arr_decl, [TermId.ty_u8, four].as_slice());
+    let arr_bad = make_nominal(fc, arr_decl, [bad_t, four].as_slice());
+    let nested_u8 = make_nominal(fc, arr_decl, [arr_u8, two].as_slice());
+    let nested_bad = make_nominal(fc, arr_decl, [arr_bad, two].as_slice());
+    let pair_u8 = make_nominal(fc, pair_decl, [TermId.ty_u8, tag_t].as_slice());
+    let or_u8 = make_nominal(fc, or_decl, [TermId.ty_u8].as_slice());
+
     var pt = PerThread<fc>.new(0u16);
 
     -- Modes 0..4 PASS: Array<u8,4>.eq, Array<u8,4>.ne, Array<Array<u8,4>,2>.eq, Pair<u8,Tag>.eq.

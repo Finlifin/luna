@@ -735,6 +735,15 @@ fn check_impl_subst_read_only(
     any_ty
 }
 
+-- The selected implementation can belong to a mounted package. Only
+-- its published trait bound can justify delegating a default method.
+fn has_trait_bound(fc: *Fcu, member: DeclId) -> !VerifyErr bool {
+    let bound = fc.contract_words(member, .trait_bound = true)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    bound.is_some()
+}
+
 fn trait_method_is_read_only(
     pt: *PerThread<fc>,
     overlay: *ImplOverlay,
@@ -790,7 +799,7 @@ fn trait_method_is_read_only(
     }
     let concrete? = target else { return false; }
     let draft = if use_trait_bound {
-        return false while fc.decls.contract_words(concrete, .trait_bound = true).is_none();
+        return false while not (has_trait_bound(fc, concrete)!);
         let req? = conformance.member_for(fc, owner, trait_decl, concrete)! else { return false; }
         let req_sig = Signature.read(fc, req)!;
         oracle.Draft.from_signature(fc, req_sig, req, .implementation = concrete)!
@@ -1073,7 +1082,7 @@ fn default_trait_site_is_read_only(
         -- narrowed `pure` or `outcomes`), because an unoverridden default
         -- method is bounded by the impl's `spec fn` effect, never by a
         -- narrower override on a sibling method.
-        return false while fc.decls.contract_words(sibling, .trait_bound = true).is_none();
+        return false while not (has_trait_bound(fc, sibling)!);
         let req_sig = Signature.read(fc, req)!;
         let sib_draft = oracle.Draft.from_signature(fc, req_sig, req, .implementation = sibling)!;
         let sib_ok = if not sib_draft.default_bound and sib_draft.read_only_outcomes() {
