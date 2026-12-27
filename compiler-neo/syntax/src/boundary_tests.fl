@@ -155,6 +155,17 @@ test radix_patterns_keep_literal_suffixes_and_structured_segments_distinct {
     std.panic.assert(bits.contains("(pat_bitvec"));
 }
 
+test terminal_mask_digits_are_segments_even_without_whitespace {
+    for pattern in ["0b1x", "0b10xx01_1X", "0o7x3", "0xFFxA"] {
+        let source = std.fmt.format("fn f(v: T) {{ v match {{ {} => 1, }} }}", pattern);
+        std.panic.assert(render(source.as_str()).contains("(pat_bitvec"));
+    }
+    let suffix = render("fn f(v: T) { v match { 0b1xunit => 1, 0xFFu8 => 2, } }");
+    std.panic.assert(suffix.contains("(pat_lit (name \"xunit\")"));
+    std.panic.assert(suffix.contains("(pat_lit (name \"u8\")"));
+    std.panic.assert(not suffix.contains("(pat_bitvec"));
+}
+
 test lexical_and_checked_receivers_are_distinct {
     let tree = render("trait T { fn f(*itself) -> Itself; fn g(self) -> Self; } fn h() { itself }");
     std.panic.assert(tree.contains("(expr_itself_cap "));

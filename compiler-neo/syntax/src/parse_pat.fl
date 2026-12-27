@@ -11,6 +11,27 @@ use source_map.{FileId, SourceMap}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+-- The lexer ends an integer at the first wildcard. Its remaining bit
+-- digits form one identifier, which may also contain separators.
+fn mask_tail(kind: TokenKind, text: str) -> bool {
+    let radix = kind match {
+        .lit_int_bin => 2u32,
+        .lit_int_oct => 8u32,
+        .lit_int_hex => 16u32,
+        _ => return false,
+    }
+    var wild = false;
+    var chars = text.chars();
+    while chars.next() is ch? do {
+        if ch == 'x' or ch == 'X' {
+            wild = true;
+        } else {
+            return false while ch != '_' and ch.to_digit(radix).is_none();
+        }
+    }
+    wild
+}
+
 impl:parse_pat_methods Cursor<map, file, A, alloc>
 where
     quote map: *SourceMap,
@@ -70,13 +91,16 @@ where
             .lit_int_bin
             or .lit_int_hex
             or .lit_int_oct => {
-                -- An adjacent final identifier is a LiteralInto suffix.
+                -- Only a terminal non-mask identifier is a LiteralInto suffix.
                 -- Keep a following sequence of bit segments together.
                 let next = self.at(self.pos.* + 1usize);
                 if next.kind == TokenKind.ident and next.start == self.at(self.pos.*).end() {
                     self.ahead(2usize) match {
                         .ident or .lit_int_dec or .punct_lt or .punct_lparen => {},
-                        _ => return self.literal(.pat_lit),
+                        _ => {
+                            let tail = map.slice_bytes(file, next.start.as(usize), next.end().as(usize)).unwrap();
+                            return self.literal(.pat_lit) while not mask_tail(self.peek(), tail);
+                        },
                     }
                 }
                 self.bit_pattern(cp)
