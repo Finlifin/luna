@@ -215,6 +215,12 @@ test generated_attributes_before_and_after_publication {
     assert_instance_exit(source.as_str(), "generated_attributes");
 }
 
+test implicit_packs_preserve_heterogeneous_elements_and_method_receivers {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/pack_inference.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "pack_inference");
+}
+
 test product_lowering_preserves_operand_effects_and_empty_products {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/product_effects.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

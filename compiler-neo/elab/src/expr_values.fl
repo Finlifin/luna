@@ -737,6 +737,10 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             return false;
         }
+        -- Resolved type paths and explicit constructors have already
+        -- been classified. An unresolved projection needs normal method
+        -- lookup, including the receiver and any explicit type arguments.
+        return true while self.kind(target) == .projection;
         -- A resolved local or parameter can hold a function just as an
         -- unresolved path can. Classification must not evaluate the head.
         if self.kind(target) matches .path or .resolved_local or .resolved_param {
