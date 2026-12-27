@@ -3425,7 +3425,7 @@ fn payload_suffix(
                     or p.ordinal != 0u32
                     or p.carried
                     or p.projection.is_some()
-                    or p.depth < 3u32
+                    or p.depth < 2u32
                     or p.depth > offset;
                 let suffix = p.depth - 2u32;
                 continue while p.indirect != 1u32.wrapping_shl(suffix)
@@ -3547,16 +3547,40 @@ fn projected_owned_buffers(
 ) -> bool {
     return false while direct.indirect != 1u32;
     var left = PlaceStorage {}
-    return false while not resolve_place_storage(
-        fc,
-        body,
-        direct,
-        left.ref,
-        .allow_stack = true,
-        .scope = scope,
-    )
-        or not direct_owned_buffer(fc, body, direct, left.ref, dt)
-        or left.elems.len() != 1usize;
+    let root = Place { root: direct.root, ordinal: direct.ordinal }
+    if inline_array_local(fc, body, root) {
+        -- Indexing an inline array erases the index, but every possible
+        -- owner has the same closed descriptor and payload type.
+        return false while not direct_stack_allocation(fc, body, direct, dt, scope);
+        let local? = body.locals_slice().get(direct.ordinal.as(usize)) else { return false; }
+        let raw? = fc.pool.extra_word(local.ty.core, 2usize) else { return false; }
+        let element? = TermId.from_raw(raw) else { return false; }
+        return false while not resolve_nominal_args(
+            fc.pool,
+            element,
+            Slice<TermId>.empty(),
+            left.elem_env.ref,
+        )
+            or not collect_buffer_elems(
+                fc,
+                body,
+                element,
+                left.elem_env.as_slice(),
+                local.ty.env,
+                left.elems.ref,
+            );
+    } else {
+        return false while not resolve_place_storage(
+            fc,
+            body,
+            direct,
+            left.ref,
+            .allow_stack = true,
+            .scope = scope,
+        )
+            or not direct_owned_buffer(fc, body, direct, left.ref, dt);
+    }
+    return false while left.elems.len() != 1usize;
     var right = PlaceStorage {}
     return false while not projected_owned_storage(fc, body, nested, dt, scope, right.ref);
     -- This compares two complete allocation descriptors, not an arbitrary
@@ -4685,6 +4709,11 @@ fn kill_may_invalidate_view(
 }
 
 test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
+    check_payload_projection(false);
+    check_payload_projection(true);
+}
+
+fn check_payload_projection(direct: bool) {
     var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let pool = fc.pool;
@@ -4742,19 +4771,31 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let receiver_addr =
         Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
-    let payload = receiver_addr.project(1u32, site).unwrap();
+    -- An element view may return the allocation itself, or a field
+    -- after an allocation header. The exact declared suffix matters.
+    let payload = if direct { receiver_addr } else { receiver_addr.project(1u32, site).unwrap() }
+    let suffix = if direct { 0u32 } else { 1u32 }
     let other = receiver_addr.project(0u32, site).unwrap();
     let nested = payload.project(0u32, site).unwrap().pointee(site).unwrap();
     let header = other.project(0u32, site).unwrap().pointee(site).unwrap();
-    std.panic.assert(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).is_none());
+    std
+        .panic
+        .assert(payload_suffix(fc, owner, nested, 2u32 + suffix, TermId.ty_u64, args.as_slice()).is_none());
     var facts = Vec<u32>.new();
     places.Fact { action: .returned, place: payload, target: Place.EXTERNAL }.encode(facts.ref);
     std.panic.assert(fc.decls.set_contract(method, facts.as_slice()));
     std
         .panic
-        .assert_eq(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).unwrap(), 1u32);
-    std.panic.assert(payload_suffix(fc, owner, header, 3u32, TermId.ty_u64, args.as_slice()).is_none());
-    std.panic.assert(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u16, args.as_slice()).is_none());
+        .assert_eq(
+            payload_suffix(fc, owner, nested, 2u32 + suffix, TermId.ty_u64, args.as_slice()).unwrap(),
+            suffix,
+        );
+    if not direct {
+        std.panic.assert(payload_suffix(fc, owner, header, 3u32, TermId.ty_u64, args.as_slice()).is_none());
+    }
+    std
+        .panic
+        .assert(payload_suffix(fc, owner, nested, 2u32 + suffix, TermId.ty_u16, args.as_slice()).is_none());
 
     let rows = fc.decls.add();
     std.panic.assert(fc.decls.set_fields(rows, [TermId.ty_u32, owner].as_slice()));
