@@ -106,15 +106,28 @@ impl:effects Writer {
             return self.ir.load(result, answer);
         }
 
-        let binding = self.lookup(self.rt.active.*.unwrap(), self.ir.number(.integer(64u32), tag))!;
+        self.dispatch_direct(result, tag, req.abi, pointer(args))
+    }
+
+    -- An arm runs with its own installation removed. On guard failure
+    -- look up the outer entry with the same operation key and reuse the
+    -- original argument cells. A direct-passing entry is already a value.
+    fn dispatch_direct(
+        *self,
+        result: LlvmTypeKind,
+        tag: u64,
+        abi: EffectAbi,
+        args: Operand,
+    ) -> !LlvmBackendErr Operand {
+        let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let binding = self.lookup(ctx, self.ir.number(.integer(64u32), tag))!;
         let record = self.rt.evidence(self.ir, addr_of(binding));
         let entry = self.ir.read_pointer(record.entry().unwrap());
-        return self.ir.load(result, addr_of(entry)) while req.abi == .direct_passing;
+        return self.ir.load(result, addr_of(entry)) while abi == .direct_passing;
         let env = self.ir.read_pointer(record.env().unwrap());
         let prev = self.ir.read_pointer(record.prev().unwrap());
-        let values =
-            [env, pointer(self.rt.active.*.unwrap()), pointer(args), self.ir.number(.pointer, 0u64)];
-        self.call_arm(result, entry, values.as_slice(), self.rt.active.*.unwrap(), prev)
+        let values = [env, pointer(ctx), args, self.ir.number(.pointer, 0u64)];
+        self.call_arm(result, entry, values.as_slice(), ctx, prev)
     }
 
     -- An arm sees the outer evidence but the actual active stack and C barriers.
@@ -220,7 +233,13 @@ impl:effects Writer {
             }
             arm.mark(failed);
         }
-        arm.trap();
+        if slot.fallback.is_some() and (slot.abi matches .direct or .direct_passing) {
+            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+            let forwarded = arm.dispatch_direct(ret, tag, slot.abi, args)!;
+            arm.finish(forwarded);
+        } else {
+            arm.trap();
+        }
         addr_of(self.ir.function_ptr(f))
     }
 
