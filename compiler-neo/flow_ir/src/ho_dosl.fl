@@ -89,7 +89,6 @@ where
         (acc_a, acc_b) match {
             (.pure_readonly, _) or (_, .pure_readonly) => true,
             (.disjoint_chain(ca), .disjoint_chain(cb)) => ca.raw_u32() != cb.raw_u32(),
-            (.disjoint_chain(_), .shared_mutable(_)) or (.shared_mutable(_), .disjoint_chain(_)) => true,
             _ => false,
         }
     }
@@ -255,9 +254,11 @@ unsafe impl Send for MemRootInfo {}
 
 unsafe impl Sync for MemRootInfo {}
 
-fn state_kinds_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
+-- Group zero is a may-alias fallback. Distinct numeric IDs are only a
+-- separation proof when both origins have positive partition evidence.
+pure fn state_kinds_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
     (a, b) match {
-        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
+        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != 0u32 and g2 != 0u32 and g1 != g2,
         _ => false,
     }
 }
@@ -487,17 +488,16 @@ where
 
     let n = graph.node_count();
     var changed = true;
-    var pass: usize = 0usize;
-    while changed and pass < 6usize {
+    -- Each changing pass adds at least one distinct address. The capacity
+    -- check below bounds the work even when rewrites reverse node order.
+    while changed {
         changed = false;
-        pass += 1usize;
         for i in 0usize..n {
             let nid? = FlowNodeId.from_index(i) else { continue; }
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead or not hot.flags.is_packet;
             continue while hot.op != .ptr_field and hot.op != .ptr_elem;
-            continue while hot.flags.is_volatile or hot.flags.has_state_edge;
-            let pkt? = graph.decode_packet(nid) else { continue; }
+            let pkt? = graph.decode_packet(nid) else { return false; }
             let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
             continue while not base.is_node_out();
             let base_raw = base.slot_index().as(u32);
@@ -509,6 +509,7 @@ where
                 }
             }
             continue while not base_in;
+            return false while hot.flags.is_volatile or hot.flags.has_state_edge;
             let nid_raw = nid.raw_u32();
             var already = false;
             for d in 0usize..derived_len {

@@ -1999,13 +1999,6 @@ fn opt_chain_eq(a: ?StateChainId, b: ?StateChainId) -> bool {
     }
 }
 
-fn state_chains_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
-    (a, b) match {
-        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
-        _ => false,
-    }
-}
-
 fn single_state_chain_exact(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
@@ -2251,12 +2244,12 @@ where
     for i in 0usize..lpkt.state_in.len_usize() {
         let ls? = graph.packet_state_in(lpkt, i) else { return false; }
         let lk? = graph.state_chain_kind(ls) else { return false; }
-        return false while not state_chains_strictly_disjoint(lk, sk);
+        return false while not ho_dosl.state_kinds_strictly_disjoint(lk, sk);
     }
     for i in 0usize..lpkt.state_out.len_usize() {
         let ls? = graph.packet_state_out(lpkt, i) else { return false; }
         let lk? = graph.state_chain_kind(ls) else { return false; }
-        return false while not state_chains_strictly_disjoint(lk, sk);
+        return false while not ho_dosl.state_kinds_strictly_disjoint(lk, sk);
     }
     true
 }

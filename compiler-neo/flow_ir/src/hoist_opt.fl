@@ -153,13 +153,6 @@ where
     true
 }
 
-fn state_chains_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
-    (a, b) match {
-        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
-        _ => false,
-    }
-}
-
 -- 检查两节点的 state_in / state_out 集合是否严格不相交（HO-DOSL separated 守卫）
 -- 任何不透明调用/效应/方言/volatile/非 mem_disjoint 链（如 system_io/unwind_drop）均与一切带状态 load 保守别名！
 fn nodes_state_separated(
@@ -194,12 +187,12 @@ where
         for j in 0usize..pw.state_in.len_usize() {
             let sw? = graph.packet_state_in(pw, j) else { return false; }
             let kw? = graph.state_chain_kind(sw) else { return false; }
-            return false while not state_chains_strictly_disjoint(kl, kw);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kl, kw);
         }
         for j in 0usize..pw.state_out.len_usize() {
             let sw? = graph.packet_state_out(pw, j) else { return false; }
             let kw? = graph.state_chain_kind(sw) else { return false; }
-            return false while not state_chains_strictly_disjoint(kl, kw);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kl, kw);
         }
     }
     true

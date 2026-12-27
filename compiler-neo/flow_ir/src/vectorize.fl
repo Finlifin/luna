@@ -466,13 +466,6 @@ where
     false
 }
 
-fn state_chains_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
-    (a, b) match {
-        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
-        _ => false,
-    }
-}
-
 -- HO-DOSL `separated` 严格静态无别名校验（零运行时别名分支，遵循 default-deny）
 fn mem_pair_ho_dosl_separated(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -517,12 +510,12 @@ where
         for j in 0usize..pm.state_in.len_usize() {
             let sm? = graph.packet_state_in(pm, j) else { return false; }
             let km? = graph.state_chain_kind(sm) else { return false; }
-            return false while not state_chains_strictly_disjoint(kw, km);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kw, km);
         }
         for j in 0usize..pm.state_out.len_usize() {
             let sm? = graph.packet_state_out(pm, j) else { return false; }
             let km? = graph.state_chain_kind(sm) else { return false; }
-            return false while not state_chains_strictly_disjoint(kw, km);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kw, km);
         }
     }
     for i in 0usize..pw.state_out.len_usize() {
@@ -531,12 +524,12 @@ where
         for j in 0usize..pm.state_in.len_usize() {
             let sm? = graph.packet_state_in(pm, j) else { return false; }
             let km? = graph.state_chain_kind(sm) else { return false; }
-            return false while not state_chains_strictly_disjoint(kw, km);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kw, km);
         }
         for j in 0usize..pm.state_out.len_usize() {
             let sm? = graph.packet_state_out(pm, j) else { return false; }
             let km? = graph.state_chain_kind(sm) else { return false; }
-            return false while not state_chains_strictly_disjoint(kw, km);
+            return false while not ho_dosl.state_kinds_strictly_disjoint(kw, km);
         }
     }
     true

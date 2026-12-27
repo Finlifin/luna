@@ -583,6 +583,20 @@ test all_84_raw_iir_ops_mapping_and_lowering {
     std.panic.assert(not res.graph.flags_of(rd_node).unwrap().has_state_edge);
 }
 
+test pure_functions_keep_local_pointer_loads_on_the_memory_chain {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    var unit = IirUnit.new(test_mono_key(1442u32), test_phys_key(1442u32), ty);
+    unit.behavior.readnone_mem = true;
+    let local = unit.append(RawIirOp.local, 0u64, ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let packet = unit.encode([local].as_slice(), Slice<u32>.empty());
+    unit.root = unit.append(RawIirOp.read_ptr, packet, ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let lowered = lower_iir_to_flow(unit.ref, null, Slice<u32>.empty()).unwrap();
+    std.panic.assert_eq(lowered.state_plan.fn_purity, PurityTier.p5);
+    let id = FlowNodeId.from_index(1usize).unwrap();
+    std.panic.assert(lowered.graph.flags_of(id).unwrap().has_state_edge);
+}
+
 test cross_cgu_inline_gates_and_lambda_splicing_with_drop_merge {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);

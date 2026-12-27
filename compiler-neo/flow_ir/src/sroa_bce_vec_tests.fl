@@ -5196,10 +5196,11 @@ test vectorize_stencil_iv_plus_const_and_scan_slot_order {
     let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
 
     -- Subtest 1: Stencil `dst[i] = src[i + 1] - src[i]` (mode 0 = elided_proven `i+1` vectorizes;
-    -- mode 1 = wrapping `i+1` conservatively rejects!)
-    for mode in 0usize..2usize {
+    -- mode 1 = wrapping index, mode 2 = shared source with unknown aliases).
+    for mode in 0usize..3usize {
         var g = FlowGraph.new(tests.test_phys_key(985u32 + mode.as(u32)), SymId.empty);
-        let ch_src = g.try_push_state_chain(StateChainKind.mem_disjoint(0u32)).unwrap();
+        let src_group = if mode == 2usize { 0u32 } else { 2u32 }
+        let ch_src = g.try_push_state_chain(StateChainKind.mem_disjoint(src_group)).unwrap();
         let ch_dst = g.try_push_state_chain(StateChainKind.mem_disjoint(1u32)).unwrap();
         let st_all = [ch_src, ch_dst];
         let st_all_w = [ch_src.raw_u32(), ch_dst.raw_u32()];
@@ -5214,7 +5215,7 @@ test vectorize_stencil_iv_plus_const_and_scan_slot_order {
         let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
         let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
 
-        let ov = if mode == 0usize { OverflowMode.elided_proven.code() } else { OverflowMode.wrapping.code() }
+        let ov = if mode != 1usize { OverflowMode.elided_proven.code() } else { OverflowMode.wrapping.code() }
         let ip1 = node(g.ref, body, .int_binary, u64_ty, [iv, value(c1)].as_slice(), [FlowIntBinOp.int_add.code(), ov].as_slice());
         let p0 = node(g.ref, body, .ptr_elem, u64_ty, [src_p, iv].as_slice(), [4u32, 0u32].as_slice());
         let p1 = node(g.ref, body, .ptr_elem, u64_ty, [src_p, value(ip1)].as_slice(), [4u32, 0u32].as_slice());
@@ -5269,4 +5270,49 @@ test vectorize_stencil_iv_plus_const_and_scan_slot_order {
         verify_flow_graph(g.ref).unwrap();
         std.panic.assert_eq(srep.scan_loops_lifted, 1u32);
     }
+}
+
+test escaped_address_closure_is_independent_of_allocation_order {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = FlowGraph.new(tests.test_phys_key(1440u32), SymId.empty);
+    let r = region(g.ref, .fn_region, null, Slice<u32>.empty());
+    g.root_region = r;
+    let slot = inline_node(g.ref, r, .stack_slot, ty, 16u64);
+    var order = Vec<u32>.new();
+    order.push(slot.raw_u32());
+    -- IDs run backwards along a chain whose dependency order is valid.
+    for i in 1usize..10usize {
+        let prev = if i == 9usize { slot } else { FlowNodeId.from_index(i + 1usize).unwrap() }
+        let field = node(g.ref, r, .ptr_field, ty, [value(prev)].as_slice(), [0u32].as_slice());
+        std.panic.assert_eq(field.index(), i);
+        order.push((10usize - i).as(u32));
+    }
+    set_region(g.ref, r, null, order.as_slice(), Slice<u32>.empty());
+    std.panic.assert(is_non_escaping_stack_slot(g.ref, slot));
+    let last = value(FlowNodeId.from_index(1usize).unwrap());
+    set_region(g.ref, r, null, order.as_slice(), [last.raw_u32()].as_slice());
+    std.panic.assert(not is_non_escaping_stack_slot(g.ref, slot));
+}
+
+test unknown_memory_does_not_prove_a_private_access_is_disjoint {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    var g = FlowGraph.new(tests.test_phys_key(1441u32), SymId.empty);
+    let base = g.alloc_region_arg_val().unwrap();
+    let r = region(g.ref, .fn_region, null, [base.raw_u32()].as_slice());
+    g.root_region = r;
+    let shared = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let isolated = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let ld = stateful_node(
+        g.ref, r, .mem_load, ty, [base].as_slice(), [isolated].as_slice(), [ty].as_slice(),
+        Slice<StateChainId>.empty(), [0u32, 8u32].as_slice(),
+    );
+    let st = stateful_node(
+        g.ref, r, .mem_store, unit, [base, value(ld)].as_slice(), [shared].as_slice(),
+        Slice<TypeId>.empty(), [shared].as_slice(), [0u32, 8u32].as_slice(),
+    );
+    std.panic.assert(not mem_accesses_separated(g.ref, ld, st));
+    std.panic.assert(not mem_accesses_separated(g.ref, st, ld));
 }

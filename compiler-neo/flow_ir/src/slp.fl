@@ -313,10 +313,7 @@ where
 {
     let ka? = graph.state_chain_kind(a) else { return false; }
     let kb? = graph.state_chain_kind(b) else { return false; }
-    (ka, kb) match {
-        (.mem_disjoint(ga), .mem_disjoint(gb)) => ga != gb,
-        _ => false,
-    }
+    ho_dosl.state_kinds_strictly_disjoint(ka, kb)
 }
 
 fn contains_nid(nodes: Slice<FlowNodeId>, nid: FlowNodeId) -> bool {

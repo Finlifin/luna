@@ -166,9 +166,8 @@ where
                     }
                 }
             }
-            if plan.fn_purity.* matches .p5 {
-                return null;
-            }
+            -- A pure function may still write through a local address.
+            -- Detaching a load requires evidence about this root.
             plan.fallback_mem_chain()
         },
         .write_ptr or .assign_place or .bit_write_ptr => {
