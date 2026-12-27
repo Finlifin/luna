@@ -542,6 +542,26 @@ impl Draft {
         self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
+    -- An inferred helper can carry an opaque element through an optional
+    -- or error result. Only restore that evidence when every inferred
+    -- return is an actual element source of its unqualified signature.
+    fn restore_private_elements(*self, fc: *Fcu, sig: *Signature) -> !VerifyErr void {
+        return while sig.declares_reach.*;
+        let callable? = sig.function.* else { return; }
+        let result = signatures.term(fc.pool, callable, 0usize)!;
+        return while not element_origins.is_generic_return(fc.pool, result);
+        var sources = Vec<Place>.new();
+        for i in 0usize..self.facts.len() {
+            let fact = self.facts.get(i).unwrap();
+            continue while fact.action != .returned;
+            if sources.is_empty() {
+                sources = element_origins.transport(fc, result, callable)!;
+            }
+            return while not sources.as_slice().contains(fact.place.ref);
+        }
+        self.transports_elements.* = not sources.is_empty();
+    }
+
     -- A verified private helper that mutates and replaces a formal's
     -- storage before returning a view into that formal renews the
     -- returned view against its own kill.
@@ -657,6 +677,7 @@ impl Oracle {
             let item = self.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
+            d.restore_private_elements(fc, ct_sig.ref)!;
             d.collect_private_renewals();
             return d;
         }

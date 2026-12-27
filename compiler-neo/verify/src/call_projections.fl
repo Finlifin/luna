@@ -79,8 +79,55 @@ fn transported_argument(
     found
 }
 
-fn matches_site(
+-- An opaque descriptor can expose its element via a typed pointer into
+-- the declared allocation. The dependency of the moved value is recorded
+-- on the owner's contents. Recover that spelling only for a unique
+-- allocation with one element type and no alternative inline storage.
+-- Ordinary loads, kills and return-view checks keep the physical path.
+fn moved_element(
+    fc: *luna_fcu.Fcu,
     body: *BodyIr,
+    scope: ?graphs.ClosureScope,
+    graph: *DependencyGraph,
+    value: ExprId,
+    expected: Place,
+) -> !VerifyErr bool {
+    return true while transported_argument(graph, value, expected)!;
+    return false while expected.root != .param or expected.depth < 3u32
+        or expected.indirect != 3u32 or expected.carried or expected.projection.is_some();
+    let prefix = expected.prefix(expected.depth - 3u32, value)!;
+    let contents = prefix.pointee(value)!;
+    return false while not (transported_argument(graph, value, contents)!);
+
+    let formal? = alias_domain.scoped_formal(body, expected.root, expected.ordinal, scope) else {
+        return false;
+    }
+    let owner? = signatures.project_place_type(fc, formal, contents) else { return false; }
+    return false while fc.pool.tag_of(owner.core) != RawTermTag.nominal;
+    let paths = alias_domain.declared_allocations(fc, owner.core)!;
+    return false while paths.len() != 1usize;
+    let buffer = paths.get(0usize).unwrap().rebase(prefix, value)!;
+    return false while (buffer.pointee(value)!) != expected;
+
+    let fields = element_origins.fields(fc, owner.core)!;
+    return false while fields.is_empty();
+    for i in 0usize..fields.len() {
+        return false while not element_origins.scalar(fc.pool, fields.get(i).unwrap());
+    }
+    let item = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
+    return false while not item.env.is_empty();
+    var args = Vec<TermId>.new();
+    var elems = Vec<TermId>.new();
+    return false while not alias_domain.resolve_nominal_args(
+        fc.pool, owner.core, Slice<TermId>.empty(), args.ref,
+    ) or not alias_domain.collect_buffer_elems(fc, body, owner.core, args.as_slice(), owner.env, elems.ref);
+    elems.len() == 1usize and elems.get(0usize) == item.core
+}
+
+fn matches_site(
+    fc: *luna_fcu.Fcu,
+    body: *BodyIr,
+    scope: ?graphs.ClosureScope,
     graph: *DependencyGraph,
     scoped: *callbacks.ArgumentProofs,
     site: Call,
@@ -103,7 +150,7 @@ fn matches_site(
             let value = site.argument(body, j)!;
             let actual = operand(body, graph, scoped, value)!;
             same = same and (actual == item.target
-                or (actual.is_none() and transported_argument(graph, value, item.target)!));
+                or (actual.is_none() and moved_element(fc, body, scope, graph, value, item.target)!));
         }
         return true while same;
     }

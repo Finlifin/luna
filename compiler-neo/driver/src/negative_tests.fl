@@ -2144,6 +2144,32 @@ test projected_outcomes_do_not_authorize_a_wrapper_write {
     );
 }
 
+test callback_transport_identifies_the_declared_element_storage {
+    let head =
+        "use std.prelude.*; "
+        "struct Buffer where T { base: usize, alt: usize, } "
+        "impl Buffer<T> where T { "
+        "pub spec fn buffer(*self) -> MemoryView { ptr_from_addr<T>(self.base.*)'refcell } ";
+    let tail =
+        "pub fn pop(*self) -> ?T where outcomes modify(self) and kill(self.buffer()) and heap_effect(); "
+        "} struct Log where T { other: Buffer<T>, entries: Buffer<T>, } "
+        "impl Log<T> where T { fn next(*self) -> ?T { self.entries.pop() } "
+        "pub fn replay(*self, undo: %c fn(T)) where c: Type.vars.Closure, "
+        "requires repeatable(undo), requires separated(undo'reach, self.entries.buffer()), "
+        "outcomes modify(self) and read(.external) and write(.external) "
+        "and undo(self.entries.elements().*)'call_outcomes "
+        "and kill(self.entries.buffer(), .external) and system(), "
+        "{ while self.next() is v? do { undo(v); } } }";
+    let element = "pub spec fn elements(*self) -> *T { ptr_from_addr<T>(self.base.*) } ";
+    let other = "pub spec fn elements(*self) -> *T { ptr_from_addr<T>(self.alt.*) } ";
+    let extra = "pub spec fn second(*self) -> MemoryView { ptr_from_addr<T>(self.alt.*)'refcell } ";
+    let good = assemble(head, element, tail);
+    let bad = assemble(head, other, tail);
+    let ambiguous = std.fmt.format("{}{}{}{}", head, element, extra, tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = "library");
+    repair(7301u16, ambiguous.as_str(), good.as_str(), .sysroot = "library");
+}
+
 test projected_outcomes_keep_argument_order {
     repair(
         7301u16,

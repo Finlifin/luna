@@ -2367,7 +2367,9 @@ impl Analysis {
                 site.callee.is_none()
                     and call_projections
                         .matches_site(
+                            fc,
                             body,
+                            resources.scope.*,
                             graph,
                             self.output.scoped,
                             site,
