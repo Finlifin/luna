@@ -187,8 +187,11 @@ impl OriginScope {
                 self.place(b, slot.raw_u32(), null)
             },
             .memory(
-                .address(decl) or .constant { decl, ... },
-            ) => pool.alloc_term(luna_pool.RawTermTag.runtime_global, decl.raw_u32()),
+                .address(decl),
+            ) => pool.alloc_term(luna_pool.RawTermTag.runtime_global_addr, decl.raw_u32()),
+            .memory(
+                .constant { decl, ... },
+            ) => pool.alloc_term(luna_pool.RawTermTag.runtime_global_val, decl.raw_u32()),
             .memory(.unary { op: .address_of, value: source }) => {
                 let base = luna_body_ir.BodyExprView<.body = body> { id: source }
                 let .local_read(slot) = base else { return error ElabErr.InvalidType; }
@@ -242,7 +245,7 @@ impl OriginScope {
         let pool = b.fc.*.pool;
         let atom = pool.env_atom(self.quotes, index.as(usize)).ok_or(ElabErr.InvalidCall)!;
         atom.kind match {
-            .global_singleton => pool.alloc_term(luna_pool.RawTermTag.runtime_global, atom.payload_a),
+            .global_addr or .global_val => pool.alloc_term(atom.global_tag().unwrap(), atom.payload_a),
             .local_slot => {
                 let address: ?u32 = if atom.payload_b == 1u32 { u32.MAX - 1u32 } else { null }
                 self.place(b, atom.payload_a, address)

@@ -1246,12 +1246,16 @@ fn pointer_subject(fc: *Fcu, ty: TermId) -> ?luna_pool.TypeRef {
     luna_pool.TypeRef.pure_core(inner)
 }
 
-fn global_subject(fc: *Fcu, raw: u32) -> !VerifyErr ?luna_pool.TypeRef {
+fn global_subject(fc: *Fcu, raw: u32, address: bool) -> !VerifyErr ?luna_pool.TypeRef {
     let decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
     let sig = fc.signature(decl)! {
         _ => return null,
     }
     let ty? = sig else { return null; }
+
+    -- An address refers to the storage type itself, even if that type
+    -- is another pointer. Only a value carrier may peel its pointer.
+    return luna_pool.TypeRef.pure_core(ty.term()) while address;
     if pointer_subject(fc, ty.term()) is pointee? do {
         return pointee;
     }
@@ -1260,7 +1264,7 @@ fn global_subject(fc: *Fcu, raw: u32) -> !VerifyErr ?luna_pool.TypeRef {
 
 fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !VerifyErr ?luna_pool.TypeRef {
     atom.kind match {
-        .global_singleton => global_subject(fc, atom.payload_a),
+        .global_addr or .global_val => global_subject(fc, atom.payload_a, atom.kind == .global_addr),
         .local_slot => {
             let local? = LocalIdx.new(atom.payload_a) else { return null; }
             let meta? = body.locals_slice().get(local.index()) else { return null; }
@@ -1300,7 +1304,8 @@ fn delivery_subject(
     source: luna_pool.EnvDeliverySource,
 ) -> !VerifyErr ?luna_pool.TypeRef {
     source match {
-        .from_global_static(d) => global_subject(fc, d.raw_u32()),
+        .from_global_static(d) => global_subject(fc, d.raw_u32(), true),
+        .from_global_val(d) => global_subject(fc, d.raw_u32(), false),
         .from_local_addr(i) => {
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             luna_pool.TypeRef.pure_core(meta.ty.core)
@@ -1340,8 +1345,8 @@ fn site_receiver_subject(
             }
             let actual? = args.get(body.extra_slice(), slot) else { return null; }
             let tag = fc.pool.tag_of(actual.core);
-            if tag == luna_pool.RawTermTag.runtime_global {
-                return global_subject(fc, fc.pool.data_of(actual.core));
+            if tag.is_runtime_global() {
+                return global_subject(fc, fc.pool.data_of(actual.core), tag == .runtime_global_addr);
             }
             if tag == luna_pool.RawTermTag.hole and fc.pool.sort(actual.core) == .runtime_val {
                 let hole = fc.pool.data_of(actual.core)'bitvec[0..16].as(usize);
@@ -1359,7 +1364,7 @@ fn site_receiver_subject(
                 }
                 for i in 0usize..slot {
                     let prev? = fc.pool.env_atom(site.runtime, i) else { return null; }
-                    if prev.kind == .global_singleton {
+                    if prev.is_global() {
                         k -= 1usize;
                     }
                 }
@@ -1538,8 +1543,8 @@ fn drop_receiver_subject(
             let args = luna_body_ir.InstanceArgs { types: w.impl_subst, runtime: env }
             let actual? = args.get(body.extra_slice(), place.ordinal.as(usize)) else { return null; }
             let tag = fc.pool.tag_of(actual.core);
-            if tag == luna_pool.RawTermTag.runtime_global {
-                return global_subject(fc, fc.pool.data_of(actual.core));
+            if tag.is_runtime_global() {
+                return global_subject(fc, fc.pool.data_of(actual.core), tag == .runtime_global_addr);
             }
             if tag == luna_pool.RawTermTag.hole and fc.pool.sort(actual.core) == .runtime_val {
                 let hole = fc.pool.data_of(actual.core)'bitvec[0..16].as(usize);

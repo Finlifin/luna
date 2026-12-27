@@ -160,7 +160,7 @@ fn actual_env(
     for i in 0usize..count {
         let expected = pool.env_atom(frozen, i);
         if expected is atom? do {
-            if atom.kind == .global_singleton {
+            if atom.is_global() {
                 atoms.push(atom);
                 continue;
             }
@@ -304,7 +304,8 @@ fn inherited_origin(pool: *SemanticPool, types: Slice<TypeRef>, index: u32) -> ?
     let arg = types.get(index.as(usize))?;
     let data = pool.data_of(arg.core);
     pool.tag_of(arg.core) match {
-        .runtime_global => RuntimeAtom.global(luna_base.GlobalRuntimeId.new(data)?),
+        .runtime_global_addr or .runtime_global_val =>
+            RuntimeAtom.from_global_term(pool.tag_of(arg.core), luna_base.GlobalRuntimeId.new(data)?),
         .hole
             if pool.sort(arg.core) == .runtime_val => pool.env_atom(arg.env, data'bitvec[0..16].as(usize)),
         _ => null,

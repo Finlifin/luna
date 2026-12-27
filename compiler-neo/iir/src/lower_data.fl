@@ -78,13 +78,16 @@ impl:values Lower {
     }
 
     fn read_carrier(*self, f: Frame, a: luna_pool.RuntimeAtom) -> !IirVerifyErr IirInstId {
-        if a.kind == .global_singleton {
+        if a.is_global() {
             let storage = luna_base.DeclId.new(a.payload_a).ok_or(IirVerifyErr.MalformedTypeRef)!;
 
-            let saved: ?luna_pool.TypeId = self.fc.*.signature(storage)! {
-                _ => null,
-            }
-            if saved == f.ty {
+            -- Identity determines the operation. The stored value may itself
+            -- be a pointer, so the destination type cannot select a load.
+            if a.kind == .global_val {
+                let saved = self.fc.*.signature(storage)! {
+                    _ => return error IirVerifyErr.MalformedTypeRef,
+                }
+                return error IirVerifyErr.MalformedTypeRef while saved != f.ty;
                 let ptr = self.fc.*.pool.alloc_term(RawTermTag.pointer, f.ty.term().raw_u32());
                 var address = f;
                 address.ty =
@@ -94,7 +97,7 @@ impl:values Lower {
                 let base = self.push(address, RawIirOp.static_addr, storage.raw_u32().as(u64));
                 return self.emit_1_0(f, RawIirOp.read_ptr, base);
             }
-            let t = self.fc.*.pool.alloc_term(RawTermTag.runtime_global, a.payload_a);
+            let t = self.fc.*.pool.alloc_term(RawTermTag.runtime_global_addr, a.payload_a);
 
             return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
         }
@@ -112,13 +115,15 @@ impl:values Lower {
             return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
         }
         let actual = self.specialize(TypeRef.pure_core(t))!;
-        if pool.tag_of(actual.core) == RawTermTag.runtime_global {
+        let tag = pool.tag_of(actual.core);
+        if tag.is_runtime_global() {
             let id =
                 luna_base
                     .GlobalRuntimeId
                     .new(pool.data_of(actual.core))
                     .ok_or(IirVerifyErr.MalformedTypeRef)!;
-            return self.read_carrier(f, luna_pool.RuntimeAtom.global(id));
+            let atom = luna_pool.RuntimeAtom.from_global_term(tag, id).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            return self.read_carrier(f, atom);
         }
 
         return error IirVerifyErr.DanglingRuntimeEnv while actual.core != pool.runtime_hole(0u16);

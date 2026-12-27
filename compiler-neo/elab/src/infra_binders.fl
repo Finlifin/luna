@@ -207,12 +207,10 @@ impl:binders Binder {
         }
     }
 
-    fn address_carrier(*self, id: HirNodeId, value: TermId) -> !ElabErr ?TermId {
+    fn global_carrier(*self, value: TermId) -> !ElabErr ?TermId {
         let fc = self.fc.*;
-        return null while fc.pool.tag_of(value) != RawTermTag.runtime_global;
-        let hir = self.input.hir.*;
-        let .expr(e) = hir.element(id).unwrap() else { return null; }
-        return null while hir.expr_tag(e) != .refer;
+        let tag = fc.pool.tag_of(value);
+        return null while not tag.is_runtime_global();
         let storage = DeclId.new(fc.pool.data_of(value)).ok_or(ElabErr.InvalidType)!;
         let published = fc.signature(storage)! {
             _ => return error ElabErr.InvalidDeclaration,
@@ -228,6 +226,7 @@ impl:binders Binder {
                     .ok_or(ElabErr.UnresolvedMandatoryObligation)!;
             declaration.ref.resolve(annotation)!
         }
+        return pointee while tag == RawTermTag.runtime_global_val;
         fc.pool.alloc_term(RawTermTag.pointer, pointee.raw_u32(), .local = self.pool_local.*)
     }
 
@@ -255,7 +254,7 @@ impl:binders Binder {
             let value = self.resolve(source)!;
 
             if addresses is out? do {
-                if self.address_carrier(source, value)! is carrier? do {
+                if self.global_carrier(value)! is carrier? do {
                     out
                         .push(
                             AddressArgument {
@@ -417,7 +416,7 @@ impl:binders Binder {
                     has(parameter.flags, 128u16) and parameter.children.len() >= 2u32 => {
                         let default_node = scope.hir.child(edge, 1usize).unwrap();
                         let value = binder.resolve(default_node)!;
-                        address = binder.address_carrier(default_node, value)!;
+                        address = binder.global_carrier(value)!;
                         fc
                             .pool
                             .try_instantiate(

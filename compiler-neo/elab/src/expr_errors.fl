@@ -507,44 +507,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn canon_identity(*self, t: TypeRef) -> TypeRef {
         return t while not t.has_runtime_env();
-        let pool = fc.pool;
-        let n = pool.env_len(t.env);
-        var has_global = false;
-        for i in 0usize..n {
-            if pool.env_atom(t.env, i) is atom? do {
-                if atom.kind == .global_singleton {
-                    has_global = true;
-                    break;
-                }
-            }
-        }
-        return t while not has_global;
-        var repls = Vec<TypeRef>.with_capacity(n);
-        for i in 0usize..n {
-            let atom? = pool.env_atom(t.env, i) else { return t; }
-            if atom.kind == .global_singleton {
-                repls.push(
-                    TypeRef
-                        .pure_core(
-                            pool.alloc_term(
-                                RawTermTag.runtime_global,
-                                atom.payload_a,
-                                .local = self.pt.*.pool_local,
-                            ),
-                        ),
-                );
-            } else {
-                let single = [atom];
-                let one_env = pool.intern_env(single.as_slice());
-                repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
-            }
-        }
-        var cores = Vec<TermId>.new();
-        let merged_env = self.share_environment(repls.as_slice(), cores.ref);
-        let mapped_core = self.subst_holes(t.core, cores.as_slice(), 0u32)! {
-            _ => return t,
-        }
-        TypeRef.with_env(mapped_core, merged_env)
+        fc.pool.try_instantiate(t, Slice<TypeRef>.empty(), .local = self.pt.*.pool_local).unwrap()
     }
 
     fn decide_type_test(*self, comparison: unit_elab.TypeTest) -> ?bool {
@@ -682,7 +645,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 -- Impl-level quotes are rigid bound identities, not
                 -- function environment slots. Preserve their binder depth.
                 return null while fc.pool.sort(term) != .runtime_val
-                    or not (fc.pool.tag_of(term) matches .runtime_global or .bound or .bound_large);
+                    or not (fc.pool.tag_of(term)
+                        matches .runtime_global_addr or .runtime_global_val or .bound or .bound_large);
                 actuals.push(ty(term));
             }
         }

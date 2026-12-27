@@ -49,7 +49,7 @@ impl Reachable {
         self.pending.extend_from_slice(u.statics.as_slice());
         for i in 0usize..u.deliveries.len() {
             let item = u.deliveries.get(i).unwrap();
-            if item.source is .from_global_static(storage) do {
+            if item.source is .from_global_static(storage) or .from_global_val(storage) do {
                 if DeclId.new(storage.raw_u32()) is decl? do {
                     self.pending.push(decl);
                 }

@@ -256,7 +256,7 @@ pub enum RawTermTag {
     rigid_type = 39,
     rigid_value = 40,
     rigid_runtime = 41,
-    runtime_global = 42,
+    runtime_global_val = 42,
     runtime_field = 43,
     type_core = 44,
     val_unit = 45,
@@ -289,6 +289,7 @@ pub enum RawTermTag {
 
     -- [callable path, arity, actual paths...]. No executable call or DeclId.
     call_view = 72,
+    runtime_global_addr = 73,
 }
 
 impl Clone for RawTermTag {
@@ -330,6 +331,8 @@ unsafe impl Sync for RawTermTag {}
 
 impl RawTermTag {
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn is_runtime_global(self) -> bool = self matches .runtime_global_val or .runtime_global_addr;
 
     pub pure fn is_application(self) -> bool {
         self

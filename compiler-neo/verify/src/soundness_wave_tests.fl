@@ -3711,8 +3711,8 @@ test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
             );
     std.panic.assert(signatures.selected_projections(fc, [gen_recipe].as_slice()).unwrap().is_none());
 
-    -- Non-`.param` root with ordinal 0 (e.g. `runtime_global(0)`) MUST be rejected before rebase.
-    let global_zero = pool.alloc_term(RawTermTag.runtime_global, 0u32);
+    -- Non-`.param` root with ordinal 0 (e.g. `runtime_global_addr(0)`) MUST be rejected before rebase.
+    let global_zero = pool.alloc_term(RawTermTag.runtime_global_addr, 0u32);
     let ver_impl_term = pool.alloc_term(RawTermTag.nominal_nullary, impl_ver.raw_u32());
     let non_param_recipe =
         pool
@@ -4487,7 +4487,7 @@ test wave21a_rc2_structural_field_kill_renewal_and_directional_buffer_aliasing {
     let a_b1 = pool.try_bound(0u32, 1u32, 0u32).unwrap();
     let alloc_def = fc.decls.add(.exported = true);
     let alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, alloc_def.raw_u32());
-    let global_alloc = pool.alloc_term(RawTermTag.runtime_global, alloc_def.raw_u32());
+    let global_alloc = pool.alloc_term(RawTermTag.runtime_global_addr, alloc_def.raw_u32());
 
     -- `struct FakeVec<T, A, quote alloc> { raw_addr: usize, len: usize }`
     let vec_decl = fc.decls.add(.exported = true);
@@ -4995,7 +4995,7 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     let alloc_decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(alloc_decl, Slice<TermId>.empty()));
     let alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
-    let g_atom = pool.alloc_term(RawTermTag.runtime_global, alloc_decl.raw_u32());
+    let g_atom = pool.alloc_term(RawTermTag.runtime_global_addr, alloc_decl.raw_u32());
     let hole0 = pool.alloc_term(RawTermTag.hole, 131_072u32);
     let vec_q = fc.decls.add(.exported = true);
     std
@@ -5008,7 +5008,7 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     let global_env =
         pool
             .intern_env(
-                [RuntimeAtom { kind: .global_singleton, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }]
+                [RuntimeAtom { kind: .global_addr, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
     let local_env =
@@ -6250,7 +6250,7 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
     let alloc_decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(alloc_decl, Slice<TermId>.empty()));
     let alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, alloc_decl.raw_u32());
-    let global_alloc = pool.alloc_term(RawTermTag.runtime_global, alloc_decl.raw_u32());
+    let global_alloc = pool.alloc_term(RawTermTag.runtime_global_addr, alloc_decl.raw_u32());
 
     let vec_decl = fc.decls.add(.exported = true);
     std
@@ -6481,35 +6481,23 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
     publish_private_projected_cert(fc, priv_raw, Place { root: .impl_quote, ordinal: 1u32 }, null);
 
     var ov = ImplOverlay.new();
-    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
-    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateful.raw_u32());
     let env_stateless =
         pool
             .intern_env(
-                [
-                    RuntimeAtom {
-                        kind: .global_singleton,
-                        payload_a: global_stateless.raw_u32(),
-                        payload_b: 0u32,
-                    },
-                ]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_stateless.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
     let env_stateful =
         pool
             .intern_env(
-                [
-                    RuntimeAtom {
-                        kind: .global_singleton,
-                        payload_a: global_stateful.raw_u32(),
-                        payload_b: 0u32,
-                    },
-                ]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_stateful.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
     let hole0 = pool.runtime_hole(0u16);
 
-    -- Case A1: `priv_impl` called with direct `runtime_global(GLOBAL_STATELESS)` -> PASS.
+    -- Case A1: `priv_impl` called with direct `runtime_global_addr(GLOBAL_STATELESS)` -> PASS.
     let pkt_a1 =
         [
             BodyOperand.word(2u32),
@@ -6521,7 +6509,7 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
         .panic
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a1.as_slice()).is_ok());
 
-    -- Case A2: `priv_impl` called with `(hole(0), [global_singleton(GLOBAL_STATELESS)])` -> PASS.
+    -- Case A2: `priv_impl` called with `(hole(0), [global_addr(GLOBAL_STATELESS)])` -> PASS.
     let pkt_a2 =
         [
             BodyOperand.word(2u32),
@@ -6533,7 +6521,7 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
         .panic
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a2.as_slice()).is_ok());
 
-    -- Case B: `priv_env` called with `runtime = [global_singleton(GLOBAL_STATELESS)]` -> PASS.
+    -- Case B: `priv_env` called with `runtime = [global_addr(GLOBAL_STATELESS)]` -> PASS.
     let pkt_b = [BodyOperand.word(1u32), .env(env_stateless), .ty(ty(stateless_ty))];
     std
         .panic
@@ -6803,30 +6791,18 @@ test wave25e_owning_trait_post_order_hir_source_and_empty_view_discharge {
     publish_private_projected_cert(fc, priv_raw, Place { root: .impl_quote, ordinal: 1u32 }, null);
 
     var ov = ImplOverlay.new();
-    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
-    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateful.raw_u32());
     let env_stateless =
         pool
             .intern_env(
-                [
-                    RuntimeAtom {
-                        kind: .global_singleton,
-                        payload_a: global_stateless.raw_u32(),
-                        payload_b: 0u32,
-                    },
-                ]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_stateless.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
     let env_stateful =
         pool
             .intern_env(
-                [
-                    RuntimeAtom {
-                        kind: .global_singleton,
-                        payload_a: global_stateful.raw_u32(),
-                        payload_b: 0u32,
-                    },
-                ]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_stateful.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
 
@@ -6958,13 +6934,13 @@ test wave25e_specialized_global_env_param_discharges_declared_separation_only {
     let env_a =
         pool
             .intern_env(
-                [RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 }]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_a.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
     let env_b =
         pool
             .intern_env(
-                [RuntimeAtom { kind: .global_singleton, payload_a: global_b.raw_u32(), payload_b: 0u32 }]
+                [RuntimeAtom { kind: .global_addr, payload_a: global_b.raw_u32(), payload_b: 0u32 }]
                     .as_slice(),
             );
 
@@ -7066,8 +7042,8 @@ test wave25e_specialized_global_env_param_discharges_declared_separation_only {
         pool
             .intern_env(
                 [
-                    RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 },
-                    RuntimeAtom { kind: .global_singleton, payload_a: global_a.raw_u32(), payload_b: 0u32 },
+                    RuntimeAtom { kind: .global_addr, payload_a: global_a.raw_u32(), payload_b: 0u32 },
+                    RuntimeAtom { kind: .global_addr, payload_a: global_a.raw_u32(), payload_b: 0u32 },
                 ]
                     .as_slice(),
             );
@@ -8124,8 +8100,8 @@ test wave30a_mounted_flimg_effect_views_and_forwarded_views_prune_stateless_glob
     let fn_void_sig = fc.signature(pub_push).unwrap().unwrap().term();
     let stateless_ty = fc.signature(global_stateless).unwrap().unwrap().term();
     let stateful_ty = fc.signature(global_stateful).unwrap().unwrap().term();
-    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
-    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateful.raw_u32());
 
     var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
@@ -9036,8 +9012,8 @@ test wave31a_implicit_drop_empty_view_and_mounted_spec_meta {
     let stateless_ty = fc.signature(global_stateless).unwrap().unwrap().term();
     let stateful_ty = fc.signature(global_stateful).unwrap().unwrap().term();
     let pool_ty = pool.alloc_term(RawTermTag.nominal_nullary, pool_decl.raw_u32());
-    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
-    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
+    let rt_stateless = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateless.raw_u32());
+    let rt_stateful = pool.alloc_term(RawTermTag.runtime_global_addr, global_stateful.raw_u32());
 
     var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
@@ -10585,7 +10561,7 @@ test wave34a_alias_domain_rigid_runtime_opt_ptr_array_and_sibling_owning {
     let str_decl = fc.decls.add(.exported = true);
     let sys_alloc = fc.decls.add(.exported = true);
     let sys_alloc_ty = pool.alloc_term(RawTermTag.nominal_nullary, sys_alloc.raw_u32());
-    let global_alloc = pool.alloc_term(RawTermTag.runtime_global, sys_alloc.raw_u32());
+    let global_alloc = pool.alloc_term(RawTermTag.runtime_global_addr, sys_alloc.raw_u32());
     let vec_u8 =
         pool
             .application(
@@ -13944,7 +13920,18 @@ test wave38_0421_quote_view_override_const_ptr_positive_and_nonempty_negative {
         let ro_val = luna_pool.FrozenConstant.from_term(pool, TermId.val_false).unwrap();
         std.panic.assert(fc.decls.set_const_value(ptr_const, ro_val));
         std.panic.assert_eq(pipeline.pointer_subject(fc, lift_ptr_inert), TypeRef.pure_core(inert_ty));
-        std.panic.assert_eq(pipeline.global_subject(fc, ptr_const.raw_u32()).unwrap(), TypeRef.pure_core(inert_ty));
+        std
+            .panic
+            .assert_eq(
+                pipeline.global_subject(fc, ptr_const.raw_u32(), false).unwrap(),
+                TypeRef.pure_core(inert_ty),
+            );
+        std
+            .panic
+            .assert_eq(
+                pipeline.global_subject(fc, ptr_const.raw_u32(), true).unwrap(),
+                TypeRef.pure_core(ptr_inert),
+            );
 
         let impl_inert = fc.decls.add();
         let region_impl = fc.decls.add(.name = region_name);
@@ -13991,7 +13978,7 @@ test wave38_0421_quote_view_override_const_ptr_positive_and_nonempty_negative {
         let env_id =
             pool
                 .intern_env(
-                    [RuntimeAtom { kind: .global_singleton, payload_a: ptr_const.raw_u32(), payload_b: 0u32 }]
+                    [RuntimeAtom { kind: .global_val, payload_a: ptr_const.raw_u32(), payload_b: 0u32 }]
                         .as_slice(),
                 );
         let fn_expr =

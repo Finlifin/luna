@@ -444,7 +444,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let env = member.inputs.get(i).unwrap().env;
                     for j in 0usize..fc.pool.env_len(env) {
                         let atom = fc.pool.env_atom(env, j).ok_or(ElabErr.InvalidType)!;
-                        return error ElabErr.InvalidCall while atom.kind != .global_singleton;
+                        return error ElabErr.InvalidCall while not atom.is_global();
                     }
                 }
                 return self.inherent_callee(n, member.ref, item);

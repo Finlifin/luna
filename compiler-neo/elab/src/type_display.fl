@@ -120,7 +120,7 @@ impl TypePrinter {
         atom.kind match {
             .rigid_param =>
                 self.parameter_name(DeclId.new(atom.payload_a), .runtime, atom.payload_b.as(usize)),
-            .global_singleton => self.decl_name(atom.payload_a),
+            .global_val or .global_addr => self.decl_name(atom.payload_a),
             .local_slot => {
                 let b? = self.body else { return "_"; }
                 let index = atom.payload_a.as(usize);
@@ -227,9 +227,13 @@ impl TypePrinter {
             },
 
             (tag
-                matches .runtime_global
+                matches .runtime_global_val
                 or .nominal_nullary
                 or .val_fn_nullary) => out.push_str(self.decl_name(data)),
+            tag == RawTermTag.runtime_global_addr => {
+                out.push_str(self.decl_name(data));
+                out.push_str(".ref");
+            },
             tag.is_application() => self.application(out, children, tag),
             tag == RawTermTag.function => self.signature(out, children),
             tag == RawTermTag.error_qualified

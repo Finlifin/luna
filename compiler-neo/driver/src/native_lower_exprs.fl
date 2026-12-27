@@ -388,14 +388,15 @@ impl:exprs FlowLowerer {
                 let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
                 self.emit_const_str(rid, sym, ty, span, origin)!
             },
-            .runtime_global => {
-                if DeclId.new(data) is gdecl? do {
-                    let sym =
-                        self.rodata.*.lookup_static_sym(gdecl).unwrap_or(self.lookup_decl_symbol(gdecl));
-                    let imp_idx = self.intern_import(sym);
-                    return self.emit_inline(rid, .static_addr, ty, imp_idx.as(u64), span, origin);
-                }
-                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin)
+            .runtime_global_addr or .runtime_global_val => {
+                let decl = DeclId.new(data).ok_or(DriverErr.CompilationFailed)!;
+                let sym = self.rodata.*.lookup_static_sym(decl).unwrap_or(self.lookup_decl_symbol(decl));
+                let imp = self.intern_import(sym);
+                let load = p.tag_of(term) == RawTermTag.runtime_global_val;
+                let ptr_ty = if load { self.ty_u64.* } else { ty }
+                let address = self.emit_inline(rid, .static_addr, ptr_ty, imp.as(u64), span, origin);
+                return address while not load;
+                self.emit_mem_load(rid, address, 0i32, ty, false, span, origin)
             },
             _ => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin),
         }

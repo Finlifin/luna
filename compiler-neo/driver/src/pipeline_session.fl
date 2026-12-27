@@ -350,7 +350,7 @@ fn collect_term_decls(
         continue while seen.contains_key(id);
         let _ = seen.insert(id, true);
         let tag = pool.tag_of(id);
-        if luna_pool.data_is_decl(tag) or (globals and tag == .runtime_global) {
+        if luna_pool.data_is_decl(tag) or (globals and tag.is_runtime_global()) {
             let raw = pool.data_of(id);
             if raw < upstream_end {
                 if DeclId.new(raw) is d? do {

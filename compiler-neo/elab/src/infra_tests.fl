@@ -110,7 +110,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
     std.panic.assert_eq(result, unit.ref.body.body.locals_slice()[0usize].ty.*);
     std.panic.assert(not result.has_runtime_env());
     let origin = TermId.from_raw(fc.ref.pool.extra_word(result.core, 4usize).unwrap()).unwrap();
-    std.panic.assert_eq(fc.ref.pool.tag_of(origin), RawTermTag.runtime_global);
+    std.panic.assert_eq(fc.ref.pool.tag_of(origin), RawTermTag.runtime_global_addr);
     let owner = DeclId.new(fc.ref.pool.data_of(origin)).unwrap();
     std.panic.assert_eq(fc.ref.strings.get(input.owner(owner).unwrap().name).unwrap(), "SINGLE");
 }

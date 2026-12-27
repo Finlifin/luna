@@ -135,11 +135,11 @@ test environment_composition_and_alpha_alias_classes {
     std.panic.assert_eq(p.env_len(bindings), 2usize);
     std.panic.assert_eq(p.key_term(key.decl_inputs, 1usize).unwrap(), h);
     let origin = GlobalRuntimeId.new(4u32).unwrap();
-    let globals = [RuntimeAtom.global(origin)];
+    let globals = [RuntimeAtom.global_addr(origin)];
     let env = p.intern_env(globals.as_slice());
     let ty = p.subst_type_ref(TypeRef.with_env(h, sigma), env);
     std.panic.assert(not ty.has_runtime_env());
-    std.panic.assert_eq(p.tag_of(ty.core), RawTermTag.runtime_global);
+    std.panic.assert_eq(p.tag_of(ty.core), RawTermTag.runtime_global_addr);
     std.panic.assert_eq(p.data_of(ty.core), 4u32);
 }
 
@@ -245,8 +245,8 @@ test abi_merkle_is_chunk_independent_and_never_unfolds {
     var other_local = PoolLocal.new();
     let b = right.intern(RawTermTag.normal_form_type, 0u32, words.as_slice(), .local = other_local.ref);
     std.panic.assert(a != b);
-    let first = left.alloc_term(RawTermTag.runtime_global, 3u32);
-    let second = right.alloc_term(RawTermTag.runtime_global, 8u32);
+    let first = left.alloc_term(RawTermTag.runtime_global_addr, 3u32);
+    let second = right.alloc_term(RawTermTag.runtime_global_addr, 8u32);
     var direct = PoolTypeIdWorld.new(left.ref);
     var other = PoolTypeIdWorld.new(right.ref);
     let nf = direct.abi_type_id(TypeRef.pure_core(a)).unwrap();
@@ -1122,16 +1122,61 @@ test object_type_columns_participate_in_identity_substitution_and_relocation {
     }
 }
 
+test a_global_value_and_its_address_have_distinct_zero_slot_identities {
+    var pool = SemanticPool.new();
+    let id = GlobalRuntimeId.new(13u32).unwrap();
+    let value = RuntimeAtom.global_val(id);
+    let address = RuntimeAtom.global_addr(id);
+    let val_ty = pool.alloc_term(.runtime_global_val, id.raw_u32());
+    let ptr_ty = pool.alloc_term(.runtime_global_addr, id.raw_u32());
+    std.panic.assert(val_ty != ptr_ty and value != address);
+    std.panic.assert_eq(pool.sort(val_ty), Sort.runtime_val);
+    std.panic.assert_eq(pool.sort(ptr_ty), Sort.runtime_val);
+    std.panic.assert(typed_ids.FrozenConstant.from_term(pool.ref, val_ty).is_none());
+    std.panic.assert(typed_ids.FrozenConstant.from_term(pool.ref, ptr_ty).is_some());
+    let val_env = pool.intern_env([value].as_slice());
+    let ptr_env = pool.intern_env([address].as_slice());
+    let hole = pool.runtime_hole(0u16);
+    let val_raw = TypeRef.with_env(hole, val_env);
+    let ptr_raw = TypeRef.with_env(hole, ptr_env);
+    let no_args = Slice<TypeRef>.empty();
+    let a = pool.try_instantiate(val_raw, no_args).unwrap();
+    let b = pool.try_instantiate(ptr_raw, no_args).unwrap();
+    std.panic.assert_eq(a, TypeRef.pure_core(val_ty));
+    std.panic.assert_eq(b, TypeRef.pure_core(ptr_ty));
+    let mut_local = RuntimeAtom.local_slot(5u32);
+    let owner = DeclId.new(7u32).unwrap();
+    let mixed_core =
+        pool
+            .application(
+                .nominal,
+                owner,
+                [hole, pool.runtime_hole(1u16), pool.runtime_hole(2u16)].as_slice(),
+            );
+    let mixed = pool.intern_env([value, mut_local, address].as_slice());
+    let compact = pool.try_instantiate(TypeRef.with_env(mixed_core, mixed), no_args).unwrap();
+    std.panic.assert_eq(compact.env, pool.intern_env([mut_local].as_slice()));
+    std.panic.assert_eq(compact.core, pool.application(.nominal, owner, [val_ty, hole, ptr_ty].as_slice()));
+    var world = PoolTypeIdWorld.new(pool.ref);
+    let val_id = world.abi_type_id(a).unwrap();
+    let addr_id = world.abi_type_id(b).unwrap();
+    std.panic.assert(val_id != addr_id);
+    std.panic.assert_eq(val_id, world.abi_type_id(val_raw).unwrap());
+    std.panic.assert_eq(addr_id, world.abi_type_id(ptr_raw).unwrap());
+}
+
 test checked_rawtermtag_wire_codes {
+    std.panic.assert_eq(RawTermTag.runtime_global_val.code(), 42u8);
+    std.panic.assert_eq(RawTermTag.runtime_global_addr.code(), 73u8);
     std.panic.assert_eq(Type.size_of(RawTermTag), 1usize);
     std.panic.assert_eq(RawTermTag.val_store_handle.code(), 71u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 73usize);
+            std.panic.assert(i < 74usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 73usize);
+            std.panic.assert(i >= 74usize);
         }
     }
 }
@@ -1686,15 +1731,15 @@ test type_id_global_runtime_env_and_non_global_rejection {
     let g1 = GlobalRuntimeId.new(3u32).unwrap();
     let g2 = GlobalRuntimeId.new(17u32).unwrap();
 
-    -- Vec<u32, runtime_hole(0)> with env=[global_singleton(g)] vs Vec<u32, runtime_global(g)> with empty env.
+    -- Vec<u32, runtime_hole(0)> with env=[global_addr(g)] vs Vec<u32, runtime_global_addr(g)> with empty env.
     let h0_l = left.runtime_hole(0u16);
     let h0_r = right.runtime_hole(0u16);
     let vec_env_core_l = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, h0_l].as_slice());
     let vec_env_core_r = right.application(RawTermTag.nominal, vec_d2, [TermId.ty_u32, h0_r].as_slice());
-    let env_l = left.intern_env([RuntimeAtom.global(g1)].as_slice());
-    let env_r = right.intern_env([RuntimeAtom.global(g2)].as_slice());
+    let env_l = left.intern_env([RuntimeAtom.global_addr(g1)].as_slice());
+    let env_r = right.intern_env([RuntimeAtom.global_addr(g2)].as_slice());
 
-    let rg_l = left.alloc_term(RawTermTag.runtime_global, g1.raw_u32());
+    let rg_l = left.alloc_term(RawTermTag.runtime_global_addr, g1.raw_u32());
     let vec_inline_l = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, rg_l].as_slice());
 
     let h1_l = left.runtime_hole(1u16);
@@ -1702,7 +1747,7 @@ test type_id_global_runtime_env_and_non_global_rejection {
         left
             .intern_env(
                 [
-                    RuntimeAtom.global(g1),
+                    RuntimeAtom.global_addr(g1),
                     RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 },
                 ]
                     .as_slice(),

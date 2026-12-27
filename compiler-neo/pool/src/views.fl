@@ -33,7 +33,8 @@ pub enum TermViewTag {
     hole,
     bound,
     rigid,
-    runtime_global,
+    runtime_global_val,
+    runtime_global_addr,
     runtime_field,
     type_core,
     constant,
@@ -52,7 +53,7 @@ derive Clone, Copy, Eq, Debug for TermPayload;
 
 pub pure comptime fn TermViewPayload(tag: Symbol) -> Type {
     tag match {
-        .primitive or .bitvec or .domain or .hole or .runtime_global => u32,
+        .primitive or .bitvec or .domain or .hole or .runtime_global_val or .runtime_global_addr => u32,
         .optional or .pointer or .lifted => TermId,
         .normal_form or .function or .error_row or .effect_row or .nominal_value => ExtraSlice,
         _ => TermPayload,
@@ -134,7 +135,8 @@ where
             .hole => .hole,
             .bound or .bound_large => .bound,
             .rigid_type or .rigid_value or .rigid_runtime => .rigid,
-            .runtime_global => .runtime_global,
+            .runtime_global_val => .runtime_global_val,
+            .runtime_global_addr => .runtime_global_addr,
             .runtime_field => .runtime_field,
             .type_core => .type_core,
             .refinement => if pool.extra_slice(self.id.*).len() == 2u32 { .refined } else { .reachability },
@@ -150,7 +152,8 @@ where
                 or tag == .bitvec
                 or tag == .domain
                 or tag == .hole
-                or tag == .runtime_global => pool.data_of(id),
+                or tag == .runtime_global_val
+                or tag == .runtime_global_addr => pool.data_of(id),
             tag == .optional
                 or tag == .pointer
                 or tag == .lifted => TermId.from_raw(pool.data_of(id)).unwrap(),

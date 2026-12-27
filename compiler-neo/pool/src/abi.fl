@@ -6,7 +6,7 @@
     and global-runtime-origin digests before querying the world.
 
     Invariants (aligned with `01-semantic-pool.md` §7.3 and Stage-0 `type_id.rs`):
-    - Global runtime origins (`RawTermTag.runtime_global` or `RuntimeAtomKind.global_singleton`)
+    - Global values and addresses occupy separate identity domains. Either
       may be projected with `runtime_field` in the core. An environment's `field_proj`
       is rooted in a local slot and never carries a global identity.
     - Non-global local/dynamic/rigid runtime origins are rejected with
@@ -295,10 +295,17 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         h.finish_128()
     }
 
-    fn global_origin_digest(*self, raw_id: u32) -> Digest128 {
+    fn global_origin_digest(*self, tag: RawTermTag, raw_id: u32) -> Digest128 {
         var h = Blake3Hasher.new();
         h.write_str(TYPE_ID_DOMAIN);
-        feed_str(h.ref, "runtime-global");
+        feed_str(
+            h.ref,
+            if tag == RawTermTag.runtime_global_addr {
+                "runtime-global-address"
+            } else {
+                "runtime-global-value"
+            },
+        );
         feed(h.ref, self.identity(1u32, raw_id));
         h.finish_128()
     }
@@ -315,12 +322,10 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         out.try_reserve(n)!;
         for i in 0usize..n {
             let atom = p.env_atom(ty.env, i).ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
-            let digest = atom.kind match {
-                .global_singleton => self.global_origin_digest(atom.payload_a),
-                -- field_proj.payload_a is a LocalIdx, never an index into out.
-                _ => return error TypeIdErr.NonGlobalRuntimeOrigin,
-            }
-            out.try_push(digest)!;
+
+            -- field_proj.payload_a is a LocalIdx, never an index into out.
+            let tag = atom.global_tag().ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
+            out.try_push(self.global_origin_digest(tag, atom.payload_a))!;
         }
     }
 
@@ -354,10 +359,9 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let tag = info.tag;
         let d = info.data;
 
-        -- Canonical runtime-origin equivalence: `runtime_global(g)` and
-        -- `runtime_hole(i)` bound to `global_singleton(g)` share one digest.
-        if tag == RawTermTag.runtime_global {
-            return self.global_origin_digest(d);
+        -- Explicit and hole-bound origins use the same tag-sensitive digest.
+        if tag.is_runtime_global() {
+            return self.global_origin_digest(tag, d);
         }
         if tag == RawTermTag.runtime_field {
             let base_raw = p.extra_word(id, 0usize).ok_or(TypeIdErr.IncompleteType)!;

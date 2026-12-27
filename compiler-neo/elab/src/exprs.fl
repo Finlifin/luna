@@ -522,7 +522,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     if luna_pool.FrozenConstant.from_term(fc.pool, term) is frozen? do {
                         let _ = fc.decls.set_const_value(d, frozen);
                     }
-                    if fc.pool.tag_of(term) == RawTermTag.runtime_global {
+                    if fc.pool.tag_of(term) == RawTermTag.runtime_global_addr {
                         return self.emit(n, RawOp.static_address, fc.pool.data_of(term).as(u64), ty(sig));
                     }
                     return self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), ty(sig));

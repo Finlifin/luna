@@ -238,6 +238,8 @@ pub pure fn data_is_decl(tag: RawTermTag) -> bool {
         or .rigid_type
         or .rigid_value
         or .rigid_runtime
+        or .runtime_global_val
+        or .runtime_global_addr
         or .val_fn_nullary => true,
         _ => false,
     }

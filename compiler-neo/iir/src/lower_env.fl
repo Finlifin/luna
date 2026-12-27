@@ -20,7 +20,7 @@ impl:carriers Lower {
             let t = self.specialize(arg)!;
             for j in 0usize..pool.env_len(t.env) {
                 let a = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                if a.kind != .global_singleton and not atoms.as_slice().contains(a.ref) {
+                if not a.is_global() and not atoms.as_slice().contains(a.ref) {
                     atoms.push(a);
                 }
             }

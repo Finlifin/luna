@@ -618,6 +618,12 @@ impl:drops Writer {
         for i in 0usize..deliveries.len_usize() {
             let item =
                 u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if item.source is .from_global_val(global) do {
+                let value = thunk.frame.global_value(thunk.ir, global)!;
+                continue while kind_of(value) == .unit_type;
+                args.push(value);
+                continue;
+            }
             if item.source is .from_global_static(global) do {
                 let address = thunk.frame.global_ptr(thunk.ir, global)!;
                 args.push(address);

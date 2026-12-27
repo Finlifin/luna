@@ -1946,7 +1946,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
 
     let b0 = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let b1 = pool.try_bound(0u32, 1u32, 2u32).unwrap();
-    let default_global = pool.alloc_term(RawTermTag.runtime_global, default_alloc_decl.raw_u32());
+    let default_global = pool.alloc_term(RawTermTag.runtime_global_addr, default_alloc_decl.raw_u32());
     let id_of_b1 = pool.application(RawTermTag.nominal, id_decl, [b1].as_slice());
     let id_of_default = pool.application(RawTermTag.nominal, id_decl, [default_global].as_slice());
     let small_vec_pat = pool.application(RawTermTag.nominal, small_vec_decl, [b0, b1].as_slice());

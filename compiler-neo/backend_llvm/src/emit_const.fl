@@ -44,7 +44,10 @@ impl:constants Writer {
 
         let data = p.data_of(t);
         tag match {
-            .runtime_global =>
+            .runtime_global_val => self.frame.global_value(
+                self.ir, luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
+            )!,
+            .runtime_global_addr =>
                 self
                     .frame
                     .global_ptr(

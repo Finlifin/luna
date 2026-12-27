@@ -383,7 +383,7 @@ test is_void_term_and_void_unit_effect_inlining_unwrap_computation_and_empty_err
 test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
     -- gc-blossom-inline-owner parity: inlining must remap `local_slot`, `field_proj`,
     -- `rigid_param`, and depth-0 `bound_var` atoms onto destination locals/globals while
-    -- leaving `global_singleton` and empty environments untouched.
+    -- leaving `global_addr` and empty environments untouched.
     var pool = SemanticPool.new();
     let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let ptr_u8 = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
@@ -472,7 +472,7 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
     std
         .panic
         .assert_eq(pool.env_atom(mapped_bound.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
-    std.panic.assert_eq(pool.env_atom(mapped_bound.env, 1usize).unwrap(), luna_pool.RuntimeAtom.global(g99));
+    std.panic.assert_eq(pool.env_atom(mapped_bound.env, 1usize).unwrap(), luna_pool.RuntimeAtom.global_addr(g99));
     std
         .panic
         .assert_eq(
@@ -480,9 +480,9 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
             luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 8u32, payload_b: 1u32 },
         );
 
-    -- 5. global_singleton and empty env stay untouched
+    -- 5. global_addr and empty env stay untouched
     let g42 = luna_base.GlobalRuntimeId.new(42u32).unwrap();
-    let env_global = pool.intern_env([luna_pool.RuntimeAtom.global(g42)].as_slice());
+    let env_global = pool.intern_env([luna_pool.RuntimeAtom.global_addr(g42)].as_slice());
     let mapped_global =
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_global));
     std.panic.assert_eq(mapped_global.env, env_global);

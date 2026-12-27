@@ -149,7 +149,11 @@ impl:calls Lower {
                     .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
                     .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
                     .field_proj => .from_local_value(atom.payload_a),
-                    .global_singleton =>
+                    .global_val =>
+                        .from_global_val(
+                            GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
+                        ),
+                    .global_addr =>
                         .from_global_static(
                             GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
                         ),
@@ -234,12 +238,12 @@ impl:calls Lower {
         let runtime = self.renamed(raw)!;
         var offset = env.start_usize();
         for i in 0usize..pool.env_len(raw) {
-            continue while pool.env_atom(raw, i).unwrap().kind == .global_singleton;
+            continue while pool.env_atom(raw, i).unwrap().is_global();
 
             let value = self.edge(offset)!;
             offset += 1usize;
             let atom = pool.env_atom(runtime, i).unwrap();
-            continue while atom.kind == .global_singleton;
+            continue while atom.is_global();
 
             var repeated = carried.contains(atom.ref);
             for j in 0usize..i {
@@ -602,7 +606,7 @@ impl:calls Lower {
                 let t = target_args.get(i).unwrap();
                 for j in 0usize..pool.env_len(t.env) {
                     let atom = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                    if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                    if not atom.is_global() and not carried.as_slice().contains(atom.ref) {
                         carried.push(atom);
                     }
                 }
@@ -611,7 +615,7 @@ impl:calls Lower {
                 for j in 0usize..pool.env_len(selected.subject.env) {
                     let atom =
                         pool.env_atom(selected.subject.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                    if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                    if not atom.is_global() and not carried.as_slice().contains(atom.ref) {
                         carried.push(atom);
                     }
                 }
@@ -692,7 +696,7 @@ impl:calls Lower {
             let pool = self.fc.*.pool;
             for i in 0usize..pool.env_len(value.env) {
                 let atom = pool.env_atom(value.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                if atom.kind != .global_singleton and not carried.as_slice().contains(atom.ref) {
+                if not atom.is_global() and not carried.as_slice().contains(atom.ref) {
                     carried.push(atom);
                 }
             }

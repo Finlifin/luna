@@ -18,6 +18,7 @@ use unit_elab.{ElabErr, UnitElab}
 -- Keep formal slots first, then append referenced immutable locals. The
 -- pool normalizes the result to just the holes present in the final core.
 struct RuntimeScope {
+    unsafe_access: bool,
     slots: Slice<LocalIdx>,
     locals: Slice<luna_body_ir.LocalMeta>,
     atoms: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
@@ -140,6 +141,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let slots = self.unit.*.slots.as_slice();
         let body = self.unit.*.body.body;
         var scope = RuntimeScope {
+            unsafe_access: self.unsafe_access(),
             slots: slots.slice(self.scope_start.*, slots.len()).unwrap(),
             locals: body.locals_slice(),
         }
@@ -196,23 +198,21 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     let atom = fc.pool.env_atom(instance.env, i).unwrap();
                     scope.atoms.push(atom);
                     let carrier = atom.kind match {
-                        .global_singleton => {
-                            if DeclId.new(atom.payload_a) is d? do {
-                                if self.signature(d) is gsig! do {
-                                    TypeRef
-                                        .pure_core(
-                                            fc.pool.alloc_term(
-                                                RawTermTag.pointer,
-                                                gsig.raw_u32(),
-                                                .local = self.pt.*.pool_local,
-                                            ),
-                                        )
-                                } else {
-                                    TypeRef.pure_core(TermId.ty_any)
-                                }
+                        .global_val or .global_addr => {
+                            let id = DeclId.new(atom.payload_a).ok_or(ElabErr.InvalidType)!;
+                            let value = self.signature(id)!;
+                            let actual = if atom.kind == .global_addr {
+                                fc
+                                    .pool
+                                    .alloc_term(
+                                        RawTermTag.pointer,
+                                        value.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    )
                             } else {
-                                TypeRef.pure_core(TermId.ty_any)
+                                value
                             }
+                            ty(actual)
                         },
                         _ => scope.ref.carrier(fc.pool, self.unit.*, atom),
                     }
@@ -348,7 +348,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     if not any_carrier {
                         self.check_carrier(inner, actual, clauses, domain.env)!;
                     }
-                    if atom.kind == .global_singleton {
+                    if atom.is_global() {
                         return atom;
                     }
 
@@ -373,10 +373,10 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         -- A quoted impl parameter keeps its declared carrier across
-        -- specialization. When its identity becomes a singleton, the
-        -- storage has the pointee type, not the type of the parameter.
+        -- specialization. An address origin's carrier is a pointer to
+        -- storage while a value origin carries the stored type itself.
         if not defaulted and self.kind(source) == .resolved_clause_param {
-            let global = fc.pool.tag_of(core) == .runtime_global;
+            let global = fc.pool.tag_of(core).is_runtime_global();
             let tag = fc.pool.tag_of(core);
             return error ElabErr.InvalidType while not global
                 and not (tag matches .bound or .bound_large or .hole);
@@ -386,7 +386,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             if global {
                 let id = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
-                return RuntimeAtom.global(id);
+                return RuntimeAtom.from_global_term(tag, id).ok_or(ElabErr.InvalidType);
             }
             -- A specialized enclosing impl supplies its runtime quote
             -- through a hidden parameter, just like an ordinary lexical
@@ -419,29 +419,22 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return RuntimeAtom.inherited(level, index);
         }
 
-        return error ElabErr.InvalidType while fc.pool.tag_of(core) != RawTermTag.runtime_global;
+        let tag = fc.pool.tag_of(core);
+        return error ElabErr.InvalidType while not tag.is_runtime_global();
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         if not any_carrier {
-            let scope = if defaulted { input } else { self.input.* }
-            let hir = scope.hir;
-            let .expr(e) = hir.element(source).unwrap() else { return error ElabErr.InvalidType; }
-            let actual = if hir.expr_tag(e) == .refer {
-                let base = self.signature(storage)!;
-                fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32(), .local = self.pt.*.pool_local)
-            } else if hir.expr_tag(e) == .projection {
-                let owner = if defaulted { decl } else { self.source_owner() }
-                var binder = sigs.Binder.open(fc, scope, owner, .local = self.pt.*.pool_local)!;
-                self.signature(binder.global_member(source)!)!
+            -- A named constant folded from G.ref has exactly the same
+            -- carrier as the direct address, regardless of source syntax.
+            let value = self.signature(storage)!;
+            let actual = if tag == .runtime_global_addr {
+                fc.pool.alloc_term(RawTermTag.pointer, value.raw_u32(), .local = self.pt.*.pool_local)
             } else {
-                -- Folding a named address retains the identity of its storage,
-                -- but the carrier has the type of the referenced constant.
-                let declaration = sigs.initializer_reference(fc, scope, source).unwrap_or(storage);
-                self.signature(declaration)!
+                value
             }
             self.check_carrier(inner, ty(actual), clauses, domain.env)!;
         }
-        RuntimeAtom.global(global)
+        RuntimeAtom.from_global_term(tag, global).ok_or(ElabErr.InvalidType)
     }
 
     -- A quote domain can mention preceding type arguments and runtime
@@ -487,9 +480,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     fn runtime_origin(*self, t: TypeRef) -> ?RuntimeAtom {
         let tag = fc.pool.tag_of(t.core);
         let data = fc.pool.data_of(t.core);
-        if tag == RawTermTag.runtime_global {
+        if tag.is_runtime_global() {
             let id? = GlobalRuntimeId.new(data) else { return null; }
-            return RuntimeAtom.global(id);
+            return RuntimeAtom.from_global_term(tag, id);
         }
         if tag matches .bound or .bound_large {
             let (level, index, sort) = fc.pool.bound_parts(t.core);
@@ -656,7 +649,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 0usize..atoms.len() {
             let atom = atoms.get(i).unwrap();
             return error ElabErr.InvalidCall while atom.pending();
-            continue while atom.kind == .global_singleton;
+            continue while atom.is_global();
             if fc.pool.env_atom(clauses.env.*, i).unwrap().pending() {
                 let value = self.inferred_delivery(n, atom, i.as(u16))!;
                 return error ElabErr.InvalidCall while not clauses.values.insert(count, value);
@@ -914,6 +907,51 @@ test local_address_identity_checks_global_carriers_before_erasing_addresses {
     std.panic.assert(value matches error ElabErr.TypeMismatch);
 }
 
+test global_quote_values_are_distinct_from_addresses_and_require_stability {
+    var code = 0u16;
+    let wrong =
+        expr_tests
+            .program(
+                "static TAG: u32 = 7u32; struct Id where quote x: lift Type.vars.Any {} "
+                "fn f(x: Id<TAG>) -> Id<TAG.ref> { x }",
+                code.ref,
+                .builtin_protocols = true,
+            );
+    std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+    let bad_carrier =
+        expr_tests
+            .program(
+                "static TAG: u32 = 7u32; struct Token where quote x: lift *u32 {} "
+                "fn f() { let x = Token<TAG> {}; }",
+                code.ref,
+            );
+    std.panic.assert(bad_carrier matches error ElabErr.TypeMismatch);
+    let mutable_value =
+        expr_tests
+            .program(
+                "static var TAG: u32 = 7u32; struct Token where quote x: lift u32 {} "
+                "fn f() { unsafe { let x = Token<TAG> {}; } }",
+                code.ref,
+            );
+    std.panic.assert(mutable_value matches error ElabErr.InvalidType);
+    let unguarded =
+        expr_tests
+            .program(
+                "static var TAG: u32 = 7u32; struct Token where quote x: lift *u32 {} "
+                "fn f() { let x = Token<TAG.ref> {}; }",
+                code.ref,
+            );
+    std.panic.assert(unguarded matches error ElabErr.InvalidType);
+    let stable =
+        expr_tests
+            .program(
+                "static var TAG: u32 = 7u32; struct Token where quote x: lift *u32 {} "
+                "fn f() { unsafe { let x = Token<TAG.ref> {}; } }",
+                code.ref,
+            );
+    stable.unwrap();
+}
+
 test implicit_quotes_follow_nested_argument_origins {
     var code = 0u16;
     let body =
@@ -1097,7 +1135,7 @@ test specialized_impl_forwards_global_and_hidden_pointer_carriers {
     let sealed = fc.ref.decls.seal_summary(fc.ref.pool, summary).unwrap();
     std.panic.assert(fc.ref.decls.set_summary(target, sealed));
     let origin = infra_tests.find(fc.ref, input, "origin");
-    let global = fc.ref.pool.alloc_term(RawTermTag.runtime_global, origin.raw_u32());
+    let global = fc.ref.pool.alloc_term(RawTermTag.runtime_global_addr, origin.raw_u32());
     let actuals = [ty(TermId.ty_u32), ty(global)];
     let instance = freeze.elaborate_verified_instance(pt.ref, input, target, actuals.as_slice())# {
         luna_base.emit_diag(d) => std.panic.panic("instance diag {} {}", d.code.number, d.message.as_str()),
@@ -1189,7 +1227,9 @@ test quote_param_specialization_instantiates_carrier_and_resolves_inline_identit
         fc
             .ref
             .pool
-            .intern_env([RuntimeAtom.global(GlobalRuntimeId.new(global_id.raw_u32()).unwrap())].as_slice());
+            .intern_env(
+                [RuntimeAtom.global_addr(GlobalRuntimeId.new(global_id.raw_u32()).unwrap())].as_slice(),
+            );
     let def_spec = freeze
         .elaborate_verified_instance(
             pt.ref,
@@ -1261,7 +1301,7 @@ test lexical_quote_identity_is_independent_of_type_argument_carriers {
     let nested = infra_tests.find(fc.ref, input, "Nested");
     let global = infra_tests.find(fc.ref, input, "GLOBAL");
     let first = RuntimeAtom { kind: .rigid_param, payload_a: id.raw_u32(), payload_b: 0u32 }
-    let declared = RuntimeAtom.global(GlobalRuntimeId.new(global.raw_u32()).unwrap());
+    let declared = RuntimeAtom.global_addr(GlobalRuntimeId.new(global.raw_u32()).unwrap());
     let hole = fc.ref.pool.runtime_hole(0u16);
     let record = fc.ref.pool.application(RawTermTag.nominal, nested, [hole].as_slice());
     let actual = TypeRef.with_env(record, fc.ref.pool.intern_env([first].as_slice()));

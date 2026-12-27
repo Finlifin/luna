@@ -58,7 +58,7 @@ impl TermHandle<Domain> where Domain {
                 return null while tag != RawTermTag.error_row;
             },
             Domain == GlobalAddressDomain => {
-                return null while tag != RawTermTag.runtime_global;
+                return null while tag != RawTermTag.runtime_global_addr;
             },
             Domain == EffectDomain => {
                 return null while tag != RawTermTag.effect_row;
@@ -121,7 +121,7 @@ impl FrozenConstant {
             tag == RawTermTag.error_row => Self.errors(ErrorRowId.from_term(pool, id)?),
             tag == RawTermTag.effect_row => Self.effects(EffectRowId.from_term(pool, id)?),
             tag
-                == RawTermTag.runtime_global =>
+                == RawTermTag.runtime_global_addr =>
                 Self.static_address(TermHandle<GlobalAddressDomain>.from_term(pool, id)?),
             pool.sort(id) == Sort.ty => Self.type_value(TypeId.from_term(pool, id)?),
             else => Self.value(ValId.from_term(pool, id)?),

@@ -548,10 +548,10 @@ test frozen_unification_compares_canonical_runtime_origins {
     let g = luna_base.GlobalRuntimeId.new(12u32).unwrap();
     let a = runtime_env.RuntimeAtom.local_slot(4u32);
     let b = runtime_env.RuntimeAtom.local_slot(8u32);
-    let same = pool.intern_env([a, a, runtime_env.RuntimeAtom.global(g)].as_slice());
-    let other = pool.intern_env([a, b, runtime_env.RuntimeAtom.global(g)].as_slice());
+    let same = pool.intern_env([a, a, runtime_env.RuntimeAtom.global_addr(g)].as_slice());
+    let other = pool.intern_env([a, b, runtime_env.RuntimeAtom.global_addr(g)].as_slice());
     let compact = pool.intern_env([a].as_slice());
-    let global = pool.alloc_term(.runtime_global, g.raw_u32());
+    let global = pool.alloc_term(.runtime_global_addr, g.raw_u32());
     let owner = luna_base.DeclId.new(9u32).unwrap();
     let h0 = pool.runtime_hole(0u16);
     let args = [h0, pool.runtime_hole(1u16), pool.runtime_hole(2u16)];

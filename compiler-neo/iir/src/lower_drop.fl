@@ -172,7 +172,11 @@ impl:drops Lower {
                     .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
                     .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
                     .field_proj => .from_local_value(atom.payload_a),
-                    .global_singleton =>
+                    .global_val =>
+                        .from_global_val(
+                            GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
+                        ),
+                    .global_addr =>
                         .from_global_static(
                             GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
                         ),

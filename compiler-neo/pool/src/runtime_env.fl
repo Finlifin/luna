@@ -11,14 +11,15 @@
 use luna_base.{DeclId, ExtraSlice, GlobalRuntimeId}
 use std.prelude.*;
 use std.sync.{Send, Sync}
-use term_ids.{RuntimeEnvId, TermId}
+use term_ids.{RawTermTag, RuntimeEnvId, TermId}
 
 pub enum RuntimeAtomKind {
-    global_singleton,
+    global_val,
     rigid_param,
     bound_var,
     local_slot,
     field_proj,
+    global_addr,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for RuntimeAtomKind;
@@ -49,8 +50,30 @@ impl RuntimeAtom {
         self.payload_a
     }
 
-    pub pure fn global(id: GlobalRuntimeId) -> Self {
-        Self { kind: .global_singleton, payload_a: id.raw_u32(), payload_b: 0u32 }
+    pub pure fn global_val(id: GlobalRuntimeId) -> Self {
+        Self { kind: .global_val, payload_a: id.raw_u32(), payload_b: 0u32 }
+    }
+
+    pub pure fn global_addr(id: GlobalRuntimeId) -> Self {
+        Self { kind: .global_addr, payload_a: id.raw_u32(), payload_b: 0u32 }
+    }
+
+    pub pure fn is_global(self) -> bool = self.kind matches .global_val or .global_addr;
+
+    pub pure fn global_tag(self) -> ?RawTermTag {
+        self.kind match {
+            .global_val => RawTermTag.runtime_global_val,
+            .global_addr => RawTermTag.runtime_global_addr,
+            _ => null,
+        }
+    }
+
+    pub pure fn from_global_term(tag: RawTermTag, id: GlobalRuntimeId) -> ?Self {
+        tag match {
+            .runtime_global_val => Self.global_val(id),
+            .runtime_global_addr => Self.global_addr(id),
+            _ => null,
+        }
     }
 
     pub pure fn local_slot(slot: u32) -> Self {
@@ -73,7 +96,11 @@ pub enum EnvDeliverySource {
     from_env_param(u16),
     from_local_addr(u32),
     from_local_value(u32),
+
+    -- The static relocation supplies the address. A value delivery reads
+    -- the immutable object, even when its stored type is itself a pointer.
     from_global_static(GlobalRuntimeId),
+    from_global_val(GlobalRuntimeId),
 }
 
 derive Clone, Copy, Eq, Debug for EnvDeliverySource;

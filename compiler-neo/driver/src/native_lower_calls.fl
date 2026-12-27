@@ -3504,17 +3504,15 @@ impl:calls FlowLowerer {
             let item? = u.deliveries.get(deliveries.start_usize() + i) else { continue; }
             item.source match {
                 .omitted_default_global => {},
-                .from_global_static(gref) => {
-                    if DeclId.new(gref.raw_u32()) is gdecl? do {
-                        let sym =
-                            self
-                                .rodata
-                                .*
-                                .lookup_static_sym(gdecl)
-                                .unwrap_or(self.lookup_decl_symbol(gdecl));
-                        let imp_idx = self.intern_import(sym);
-                        let addr =
-                            self.emit_inline(rid, .static_addr, self.ty_u64.*, imp_idx.as(u64), span, inst);
+                .from_global_static(gref) or .from_global_val(gref) => {
+                    let decl = DeclId.new(gref.raw_u32()).ok_or(DriverErr.CompilationFailed)!;
+                    let addr = self.lower_static_addr(rid, decl, self.ty_u64.*, span, inst);
+                    if item.source matches .from_global_val(_) {
+                        let row = self.info.*.declaration(decl).ok_or(DriverErr.CompilationFailed)!;
+                        let core = row.signature.ok_or(DriverErr.CompilationFailed)!;
+                        let ty = TypeId.from_term(self.fc.*.pool, core).ok_or(DriverErr.CompilationFailed)!;
+                        args.push(self.emit_mem_load(rid, addr, 0i32, ty, false, span, inst));
+                    } else {
                         args.push(addr);
                     }
                 },

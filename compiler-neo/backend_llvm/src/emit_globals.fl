@@ -300,6 +300,13 @@ impl:globals FnCtx {
         let width = m.kind(ty)!.width(m.bits());
         tag match {
             .val_unit => {},
+            .runtime_global_val => {
+                let decl = DeclId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let row = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
+                return error LlvmBackendErr.VerificationFailed while row.signature != ty;
+                let value = row.value.ok_or(LlvmBackendErr.VerificationFailed)!;
+                self.frozen_image(out, value, ty, at, depth + 1u32)!;
+            },
             .val_err_success or .val_err_label => {
                 let ok = tag == RawTermTag.val_err_success;
                 let child_ty = if ok { m.child(ty, 0usize)! } else { m.child(t, 1usize)! }
@@ -467,7 +474,7 @@ impl:globals FnCtx {
         var initializer: ?llvm_kit.Value = null;
         if meta.value is value? do {
             let tag = m.pool.*.tag_of(value);
-            if tag == RawTermTag.runtime_global {
+            if tag == RawTermTag.runtime_global_addr {
                 let addr =
                     self
                         .global_ptr(
@@ -542,6 +549,17 @@ impl:globals FnCtx {
         return result;
     }
 
+    fn global_value(*self, ir: *ir_helpers.IrEmit, id: GlobalRuntimeId) -> !LlvmBackendErr Operand {
+        let decl = DeclId.new(id.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let m = self.module.*;
+        let entry = m.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let core = entry.signature.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let kind = m.kind(core)!;
+        return null while kind == .unit_type;
+        let address = self.static_ptr(ir, decl, null, core)!;
+        ir.load(kind, ir_helpers.addr_of(address))
+    }
+
     fn global_ptr(*self, ir: *ir_helpers.IrEmit, id: GlobalRuntimeId) -> !LlvmBackendErr Operand {
         let decl = DeclId.new(id.raw_u32()).ok_or(LlvmBackendErr.VerificationFailed)!;
         let d = self.module.*.decl(decl).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -587,6 +605,38 @@ test read_frozen_static_from_two_references {
     let code = [luna_body_ir.RawOp.int_add.code().as(u32), 0u32];
     let sum = u.encode(args.as_slice(), code.as_slice());
     u.root = u.append(RawIirOp.int_binary, sum, u.return_ty, e, origin);
+    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+}
+
+test global_address_and_value_have_distinct_load_semantics {
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
+    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                value: pool.alloc_term(RawTermTag.val_int, 21u32),
+                signature: TermId.ty_u32,
+            },
+        );
+    let ptr = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let ty = TypeId.from_term(pool.ref, ptr).unwrap();
+    let addr = pool.alloc_term(RawTermTag.runtime_global_addr, 0u32);
+    let val = pool.alloc_term(RawTermTag.runtime_global_val, 0u32);
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let e = RuntimeEnvId.empty;
+    var u = emit_data.test_unit(pool.ref);
+    let address = u.append(RawIirOp.lit_term, addr.raw_u32().as(u64), ty, e, span);
+    let read = u.encode([address].as_slice(), Slice<u32>.empty());
+    let x = u.append(RawIirOp.read_ptr, read, u.return_ty, e, span);
+    let y = u.append(RawIirOp.lit_term, val.raw_u32().as(u64), u.return_ty, e, span);
+    let code = [luna_body_ir.RawOp.int_add.code().as(u32), 0u32];
+    let sum = u.encode([x, y].as_slice(), code.as_slice());
+    u.root = u.append(RawIirOp.int_binary, sum, u.return_ty, e, span);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
 }
 

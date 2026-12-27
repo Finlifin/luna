@@ -572,18 +572,18 @@ fn populate_type_id_world(fc: *Fcu, world: *PoolTypeIdWorld, root: TermId, input
                 if TermId.from_raw(data) is child? do {
                     todo.push(child);
                 }
+            } else if tag.is_runtime_global() {
+                if luna_base.GlobalRuntimeId.new(data) is gid? do {
+                    if not bound_globals.contains_key(gid) {
+                        let _ = bound_globals.insert(gid, true);
+                        world.bind_global(gid, canonical_global_digest(fc, gid, input));
+                    }
+                }
             } else if luna_pool.data_is_decl(tag) {
                 if DeclId.new(data) is decl? do {
                     if not bound_decls.contains_key(decl) {
                         let _ = bound_decls.insert(decl, true);
                         world.bind_decl(decl, canonical_decl_digest(fc, decl, input));
-                    }
-                }
-            } else if tag == RawTermTag.runtime_global {
-                if luna_base.GlobalRuntimeId.new(data) is gid? do {
-                    if not bound_globals.contains_key(gid) {
-                        let _ = bound_globals.insert(gid, true);
-                        world.bind_global(gid, canonical_global_digest(fc, gid, input));
                     }
                 }
             } else if luna_pool.data_is_symbol(tag) {

@@ -183,6 +183,14 @@ fn emit_delivery(
                 out.put(id.raw_u32())!;
             }
         },
+        .from_global_val(id) => {
+            out.put(5u32)!;
+            if DeclId.new(id.raw_u32()) is decl? do {
+                out.put_decl(decl)!;
+            } else {
+                out.put(id.raw_u32())!;
+            }
+        },
     }
 }
 
@@ -315,10 +323,10 @@ fn read_delivery(src: *S) -> !S.as(BodyWordSource).Err !BodyErr RuntimeDelivery 
         },
         2u32 => .from_local_addr(payload),
         3u32 => .from_local_value(payload),
-        4u32 => {
+        4u32 or 5u32 => {
             let decl = src.resolve_decl(payload)!;
             let gid? = GlobalRuntimeId.new(decl.raw_u32()) else { return error BodyErr.InvalidWireData; }
-            .from_global_static(gid)
+            if tag == 4u32 { .from_global_static(gid) } else { .from_global_val(gid) }
         },
         _ => return error BodyErr.InvalidWireData,
     }

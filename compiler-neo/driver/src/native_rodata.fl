@@ -7,12 +7,12 @@
       zero-initialized `.bss` (`SectionKind.bss_zero`) static storage (`RawIirOp.static_addr`
       and `unit.statics`), preserving distinct runtime addresses for every static
       (e.g. multiple zero-initialized `AtomicU64` statics) and emitting `R_X86_64_64`
-      relocations for embedded `str` / `runtime_global` pointers.
+      relocations for embedded `str` / `runtime_global_addr` pointers.
 
     Guarantees:
     - Layout-aware `encode_frozen_image` mirrors `backend_llvm.emit_globals` across
       scalars, big ints, floats, strings, structs, tuples, arrays, enums (`EnumRepr`
-      and tagged), optionals (niche and tagged), error rows, and `runtime_global` pointers.
+      and tagged), optionals (niche and tagged), error rows, and `runtime_global_addr` pointers.
     - Writable globals carry `SECTION_FLAG_WRITABLE` and NEVER `SECTION_FLAG_ICF_ELIGIBLE`.
     - Zero ELF TLS; directly consumed by `luna_hydrate` Path 1 / Path 2 / Path 3.
 -}
@@ -460,7 +460,7 @@ impl FrozenCollector {
                     let _ = self.intern_string_literal(sym)!;
                 }
             },
-            .runtime_global => {
+            .runtime_global_addr or .runtime_global_val => {
                 if DeclId.new(self.fc.*.pool.data_of(term)) is gdecl? do {
                     let gty = if self.info.*.declaration(gdecl) is row? do {
                         row.signature.unwrap_or(TermId.ty_u64)
@@ -620,7 +620,7 @@ impl FrozenImageEncoder {
         depth: u32,
         .bits: ?u32 = null,
     ) -> !DriverErr void {
-        return while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
+        return error DriverErr.CompilationFailed while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
         let tag = self.col.*.fc.*.pool.tag_of(term);
         let data = self.col.*.fc.*.pool.data_of(term);
         let (ty_bytes, _) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);
@@ -762,7 +762,14 @@ impl FrozenImageEncoder {
                     }
                 }
             },
-            .runtime_global => {
+            .runtime_global_val => {
+                let decl = DeclId.new(data).ok_or(DriverErr.CompilationFailed)!;
+                let row = self.col.*.info.*.declaration(decl).ok_or(DriverErr.CompilationFailed)!;
+                return error DriverErr.CompilationFailed while row.signature != ty;
+                let value = row.value.ok_or(DriverErr.CompilationFailed)!;
+                self.encode_image(value, ty, bit_at, depth + 1u32, .bits = bits)!;
+            },
+            .runtime_global_addr => {
                 if DeclId.new(data) is target_decl? do {
                     let target_ty = if self.col.*.info.*.declaration(target_decl) is row? do {
                         row.signature.unwrap_or(TermId.ty_u64)
@@ -868,7 +875,7 @@ impl RodataTable {
             }
             for di in 0usize..u.deliveries.len() {
                 let item = u.deliveries.get(di).unwrap();
-                if item.source is .from_global_static(gref) do {
+                if item.source is .from_global_static(gref) or .from_global_val(gref) do {
                     if DeclId.new(gref.raw_u32()) is gdecl? do {
                         let gty = if info.declaration(gdecl) is row? do {
                             row.signature.unwrap_or(TermId.ty_u64)

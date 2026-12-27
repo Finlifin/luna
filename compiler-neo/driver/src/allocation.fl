@@ -42,7 +42,7 @@ fn singleton(fc: *Fcu, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
             }
             if saved is value? do {
                 let term = value.term();
-                if fc.pool.tag_of(term) == RawTermTag.runtime_global {
+                if fc.pool.tag_of(term) == RawTermTag.runtime_global_addr {
                     if DeclId.new(fc.pool.data_of(term)) is target? do {
                         if is_allocator_storage(input, allocator, target) {
                             return GlobalRuntimeId.new(target.raw_u32());
@@ -188,7 +188,7 @@ test bound_policy_binds_nullary_system_allocator_singleton {
 
     let saved =
         FrozenConstant
-            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global, global_slot.raw_u32()))
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global_addr, global_slot.raw_u32()))
             .unwrap();
     std.panic.assert(fc.decls.set_const_value(default_const, saved));
     let from_const = bound_policy(fc.ref, pkg, files.as_slice()).unwrap();
@@ -241,7 +241,7 @@ test bound_policy_rejects_external_storage_singleton {
 
     let saved =
         FrozenConstant
-            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global, outside.raw_u32()))
+            .from_term(fc.pool.ref, fc.pool.alloc_term(RawTermTag.runtime_global_addr, outside.raw_u32()))
             .unwrap();
     std.panic.assert(fc.decls.set_const_value(default_const, saved));
     std.panic.assert(bound_policy(fc.ref, pkg, files.as_slice()).is_none());

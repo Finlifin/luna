@@ -1466,14 +1466,14 @@ impl Analysis {
             let pool = self.fc.*.pool;
             let atom = pool.env_atom(site.runtime, k).ok_or(VerifyErr.CfgMalformed)!;
 
-            if atom.kind == .global_singleton {
+            if atom.is_global() {
                 let global = Place { root: .global, ordinal: atom.payload_a }
                 out.push(p.rebase(global, id)!);
 
                 return out;
             }
             for i in 0usize..p.ordinal.as(usize) {
-                if pool.env_atom(site.runtime, i).ok_or(VerifyErr.CfgMalformed)!.kind == .global_singleton {
+                if pool.env_atom(site.runtime, i).ok_or(VerifyErr.CfgMalformed)!.is_global() {
                     k -= 1usize;
                 }
             }
@@ -3071,7 +3071,7 @@ fn run_region(
 }
 
 -- When verifying a specialized body whose `quote` env parameters were
--- instantiated to compile-time `global_singleton` atoms, callers of the
+-- instantiated to global value or address atoms, callers of the
 -- generic declaration already discharged its preconditions and bounds for
 -- those globals. Mirror matching `env_param` obligations onto the concrete
 -- global roots while keeping the original symbolic obligations for direct
@@ -3085,7 +3085,7 @@ fn specialize_env_place(
     return p while p.root != .env_param or runtime.is_empty();
     let slot = p.ordinal.as(usize);
     let atom? = pool.env_atom(runtime, slot) else { return p; }
-    return p while atom.kind != .global_singleton;
+    return p while not atom.is_global();
     let global = Place { root: .global, ordinal: atom.payload_a }
     p.rebase(global, id)
 }

@@ -30,9 +30,9 @@ fn closed_instance_term(
         return false while data / 65_536u32 != 2u32;
         let atom? = pool.env_atom(env, data'bitvec[0..16].as(usize)) else { return false; }
         if allow_rigid_env {
-            return atom.kind matches .local_slot or .rigid_param or .global_singleton;
+            return atom.kind matches .local_slot or .rigid_param or .global_val or .global_addr;
         }
-        return atom.kind == .global_singleton;
+        return atom.is_global();
     }
     return false while tag
         matches .rigid_runtime

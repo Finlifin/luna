@@ -39,7 +39,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         let n = r.len_usize();
         for i in 0usize..n {
             let a = self.environments.values.get(start + i).unwrap();
-            return true while a.kind == runtime_env.RuntimeAtomKind.global_singleton;
+            return true while a.is_global();
             for j in 0usize..i {
                 return true while self.environments.values.get(start + j).unwrap() == a;
             }
@@ -76,7 +76,8 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             hash
                 .write_u8(
                     atom.kind match {
-                        .global_singleton => 0u8,
+                        .global_val => 0u8,
+                        .global_addr => 5u8,
                         .rigid_param => 1u8,
                         .bound_var => 2u8,
                         .local_slot => 3u8,

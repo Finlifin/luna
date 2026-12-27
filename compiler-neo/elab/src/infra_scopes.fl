@@ -229,9 +229,11 @@ impl:scopes Binder {
             source = reference(fc, file, node, sym);
         }
         let id? = source else { return error ElabErr.UnknownName; }
+        let guarded = if self.runtime_scope.* is scope? do { scope.unsafe_access.* } else { false }
         if fc.decls.source(id) is item? do {
             return error ElabErr.InvalidType while not (item.owner.item_tag
                 matches .const_def or .static_def);
+            return error ElabErr.InvalidType while item.owner.modifiers.is_mutable and not guarded;
         } else {
             let meta = fc.metadata(id)! {
                 _ => return error ElabErr.InvalidType,
@@ -240,8 +242,10 @@ impl:scopes Binder {
                 _ => null,
             }
             return error ElabErr.InvalidType while not meta.is_static and has_const.is_none();
+            return error ElabErr.InvalidType while (meta.is_mutable_static or meta.is_uninit_static)
+                and not guarded;
         }
-        fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32())
+        fc.pool.alloc_term(RawTermTag.runtime_global_addr, id.raw_u32())
     }
 
     fn project(*self, id: HirNodeId, name: SymId) -> !ElabErr TermId {

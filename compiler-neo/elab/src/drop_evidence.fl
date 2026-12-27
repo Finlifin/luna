@@ -20,7 +20,8 @@ fn deliveries(fc: *Fcu, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
         let source: EnvDeliverySource = a.kind match {
             .rigid_param => .from_env_param(a.payload_b.as(u16)),
             .local_slot or .field_proj => .from_local_value(a.payload_a),
-            .global_singleton =>
+            .global_val => .from_global_val(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
+            .global_addr =>
                 .from_global_static(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
             .bound_var => return error ElabErr.InvalidType,
         }

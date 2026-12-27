@@ -178,7 +178,7 @@ impl Discovery {
             if not arg.env.is_empty() {
                 for j in 0usize..fc.pool.env_len(arg.env) {
                     let atom = fc.pool.env_atom(arg.env, j).ok_or(DriverErr.CompilationFailed)!;
-                    continue while atom.kind == .global_singleton;
+                    continue while atom.is_global();
                     var dup = false;
                     for k in 0usize..seen_atoms.len() {
                         if seen_atoms.get(k).unwrap() == atom {

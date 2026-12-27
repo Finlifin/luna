@@ -5,7 +5,7 @@
 -}
 use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use luna_resolution.PtcSolver;
 use passes.VerifyErr;
 use places.Place;
@@ -38,7 +38,7 @@ fn env_all_global_singletons(pool: *SemanticPool, env: RuntimeEnvId) -> bool {
     let n = pool.env_len(env);
     for i in 0usize..n {
         let atom? = pool.env_atom(env, i) else { return false; }
-        return false while atom.kind != RuntimeAtomKind.global_singleton;
+        return false while not atom.is_global();
     }
     true
 }
@@ -52,12 +52,12 @@ fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: Runtime
         }
         continue while pool.sort(item) != .runtime_val;
         let itag = pool.tag_of(item);
-        continue while itag == RawTermTag.runtime_global;
+        continue while itag.is_runtime_global();
         return false while itag != RawTermTag.hole or env.is_empty();
         let data = pool.data_of(item);
         return false while data / 65_536u32 != 2u32;
         let atom? = pool.env_atom(env, (data % 65_536u32).as(usize)) else { return false; }
-        return false while atom.kind != RuntimeAtomKind.global_singleton;
+        return false while not atom.is_global();
     }
     true
 }

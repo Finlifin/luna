@@ -801,7 +801,7 @@ impl:control Lower {
                                                     .env_atom(t.env, ai)
                                                     .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                                             if
-                                                atom.kind != .global_singleton
+                                                not atom.is_global()
                                                     and not carried.as_slice().contains(atom.ref)
                                             {
                                                 carried.push(atom);
@@ -815,7 +815,7 @@ impl:control Lower {
                                                 .env_atom(subject.env, ai)
                                                 .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                                         if
-                                            atom.kind != .global_singleton
+                                            not atom.is_global()
                                                 and not carried.as_slice().contains(atom.ref)
                                         {
                                             carried.push(atom);

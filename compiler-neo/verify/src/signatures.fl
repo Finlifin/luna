@@ -49,7 +49,7 @@ fn return_root(pool: *SemanticPool, path: TermId, .offset: u32 = 0u32) -> !Verif
         let slot = pool.data_of(path)'bitvec[0..16].as(u32);
         return Place { root: .env_param, ordinal: slot, depth: offset }
     }
-    if tag == RawTermTag.runtime_global {
+    if tag.is_runtime_global() {
         return Place { root: .global, ordinal: pool.data_of(path), depth: offset }
     }
     return null while tag != RawTermTag.runtime_field;
@@ -1149,7 +1149,7 @@ test return_root_decodes_impl_quote_env_and_global_roots {
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let impl_quote = p.alloc_term(RawTermTag.rigid_runtime, 2u32);
     let env_hole = p.alloc_term(RawTermTag.hole, 3u32);
-    let global_ref = p.alloc_term(RawTermTag.runtime_global, 11u32);
+    let global_ref = p.alloc_term(RawTermTag.runtime_global_addr, 11u32);
 
     std
         .panic
@@ -1358,7 +1358,7 @@ test project_place_type_follows_derefs_and_fields_preserving_env {
     std.panic.assert_eq(subject, luna_pool.TypeRef.pure_core(TermId.ty_str));
     std.panic.assert(types_closed_for_view(pool, subject));
 
-    -- Global singleton carrier folds cleanly into runtime_global with empty env.
+    -- Global singleton carrier folds cleanly into runtime_global_addr with empty env.
     let container_decl = fc.ref.decls.add();
     let hole = pool.runtime_hole(0u16);
     let container = pool.application(RawTermTag.nominal, container_decl, [hole].as_slice());
@@ -1367,12 +1367,13 @@ test project_place_type_follows_derefs_and_fields_preserving_env {
     let g_env =
         pool
             .intern_env(
-                [luna_pool.RuntimeAtom.global(luna_base.GlobalRuntimeId.new(7u32).unwrap())].as_slice(),
+                [luna_pool.RuntimeAtom.global_addr(luna_base.GlobalRuntimeId.new(7u32).unwrap())]
+                    .as_slice(),
             );
     let projected_g =
         project_place_type(fc.ref, luna_pool.TypeRef.with_env(ptr_ptr_c, g_env), self_deref).unwrap();
     let subject_g = pointer_subject_ref(fc.ref, projected_g).unwrap();
-    let global_term = pool.alloc_term(RawTermTag.runtime_global, 7u32);
+    let global_term = pool.alloc_term(RawTermTag.runtime_global_addr, 7u32);
     let expected_g = pool.application(RawTermTag.nominal, container_decl, [global_term].as_slice());
     std.panic.assert_eq(subject_g, luna_pool.TypeRef.pure_core(expected_g));
     std.panic.assert(types_closed_for_view(pool, subject_g));

@@ -317,7 +317,8 @@ fn constructor(tag: RawTermTag) -> bool {
         or .error_row
         or .record
         or .effect_row
-        or .runtime_global
+        or .runtime_global_val
+        or .runtime_global_addr
         or .val_unit
         or .val_bool
         or .val_char

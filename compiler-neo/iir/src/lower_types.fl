@@ -244,7 +244,7 @@ impl:types Lower {
                 pool
                     .env_atom(incoming, i)
                     .unwrap_or(RuntimeAtom { kind: .bound_var, payload_a: i.as(u32), payload_b: 0u32 });
-            if atom.kind == .global_singleton {
+            if atom.is_global() {
                 self.remap.push(atom);
                 continue;
             }
@@ -339,10 +339,9 @@ impl:types Lower {
 
             if record.source is .from_env_param(index) do {
                 let atom = self.remap.get(index.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                record.source = if atom.kind == .global_singleton {
-                    .from_global_static(
-                        GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
-                    )
+                record.source = if atom.is_global() {
+                    let id = GlobalRuntimeId.new(atom.payload_a).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                    if atom.kind == .global_val { .from_global_val(id) } else { .from_global_static(id) }
                 } else {
                     .from_env_param(atom.payload_b.as(u16))
                 }

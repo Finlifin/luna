@@ -108,7 +108,7 @@ impl Shape {
 
         for i in 0usize..pool.env_len(env) {
             let atom = pool.env_atom(env, i).unwrap();
-            if atom.kind == .global_singleton {
+            if atom.is_global() {
                 result.push(atom);
                 continue;
             }
@@ -857,7 +857,7 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
     let body = builder.finish(root).unwrap();
     let a = RuntimeAtom.local_slot(7u32);
     let b = RuntimeAtom.local_slot(8u32);
-    let global = RuntimeAtom.global(luna_base.GlobalRuntimeId.new(18u32).unwrap());
+    let global = RuntimeAtom.global_addr(luna_base.GlobalRuntimeId.new(18u32).unwrap());
     let same = [a, a];
     let renamed = [b, b];
     let split = [a, b];

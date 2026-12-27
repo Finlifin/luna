@@ -5,7 +5,7 @@
     recorded view, failing closed on opaque types, closures, and missing layout.
 -}
 use luna_base.DeclId;
-use luna_pool.{RawTermTag, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use places.Place;
 use std.prelude.*;
 
@@ -1000,13 +1000,13 @@ fn extract_quote_handle_ty(
 }
 
 fn is_global_singleton_quote_arg(pool: *SemanticPool, ty_env: RuntimeEnvId, arg: TermId) -> bool {
-    return true while pool.tag_of(arg) == RawTermTag.runtime_global;
+    return true while pool.tag_of(arg).is_runtime_global();
     return false while pool.tag_of(arg) != RawTermTag.hole or ty_env.is_empty();
     let data = pool.data_of(arg);
     return false while data / 65_536u32 != 2u32;
     let hole_idx = (data % 65_536u32).as(usize);
     let atom? = pool.env_atom(ty_env, hole_idx) else { return false; }
-    atom.kind == RuntimeAtomKind.global_singleton
+    atom.is_global()
 }
 
 fn is_inherited_or_bound_quote_arg(
@@ -1625,7 +1625,8 @@ fn container_owns_buffer_of_elem_visited(
             for i in 0usize..step.nominal_args.len() {
                 let a = step.nominal_args.get(i).unwrap();
                 continue while pool.sort(a) != .ty
-                    or (pool.tag_of(a) matches .runtime_global or .hole or .lift_op);
+                    or (pool.tag_of(a)
+                        matches .runtime_global_val or .runtime_global_addr or .hole or .lift_op);
                 continue while is_quote_handle_arg(
                     fc,
                     body,
@@ -1894,7 +1895,8 @@ fn collect_buffer_elems(
     out_elems.clear();
     for ai in 0usize..parent_args.len() {
         let a = parent_args[ai].*;
-        continue while pool.sort(a) != .ty or (pool.tag_of(a) matches .runtime_global or .hole or .lift_op);
+        continue while pool.sort(a) != .ty
+            or (pool.tag_of(a) matches .runtime_global_val or .runtime_global_addr or .hole or .lift_op);
 
         -- On a buffer-deref site (`raw_addr.*`, `data.*.1.0`), exclude any
         -- quote-bound allocator handle param — including an allocator-only
@@ -3247,7 +3249,8 @@ fn collect_non_owning_buffer_elems(
             for i in 0usize..step.nominal_args.len() {
                 let a = step.nominal_args.get(i).unwrap();
                 continue while pool.sort(a) != .ty
-                    or (pool.tag_of(a) matches .runtime_global or .hole or .lift_op);
+                    or (pool.tag_of(a)
+                        matches .runtime_global_val or .runtime_global_addr or .hole or .lift_op);
                 continue while is_quote_handle_arg(
                     fc,
                     body,

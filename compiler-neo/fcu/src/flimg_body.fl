@@ -109,7 +109,8 @@ impl BodyWordSink for BodySection {
 
 fn atom_code(kind: RuntimeAtomKind) -> u32 {
     kind match {
-        .global_singleton => 0u32,
+        .global_val => 0u32,
+        .global_addr => 5u32,
         .rigid_param => 1u32,
         .bound_var => 2u32,
         .local_slot => 3u32,
@@ -174,7 +175,7 @@ impl BodySection {
             let atom = self.atoms.get(i).unwrap();
             self.data.word(atom_code(atom.kind));
 
-            if atom.kind == RuntimeAtomKind.rigid_param {
+            if atom.kind == RuntimeAtomKind.rigid_param or atom.is_global() {
                 let owner? = DeclId.new(atom.payload_a) else { return error FlimgErr.InvalidHandle; }
                 self.put_decl(owner)!;
             } else {
@@ -248,6 +249,34 @@ impl MappedBody {
         self.symbol(pool, first + index * 4usize)
     }
 
+    -- Both dictionary paths must translate declaration handles, including
+    -- imports. Local slots and projections stay in body coordinates.
+    fn read_atom(
+        self,
+        offset: usize,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> !FlimgErr RuntimeAtom where A :- Allocator, quote a: lift *A {
+        let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
+            0u64 => .global_val,
+            1u64 => .rigid_param,
+            2u64 => .bound_var,
+            3u64 => .local_slot,
+            4u64 => .field_proj,
+            5u64 => .global_addr,
+            _ => return error FlimgErr.InvalidRecord,
+        }
+        let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
+        let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
+        let global = kind matches .global_val or .global_addr;
+        return error FlimgErr.InvalidRecord while global and y != 0u32;
+        let payload = if global or kind == RuntimeAtomKind.rigid_param {
+            pool.mapped_decl_in(self.image_idx, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+        } else {
+            x
+        }
+        RuntimeAtom { kind: kind, payload_a: payload, payload_b: y }
+    }
+
     fn bind_env(self, id: u32, pool: *SemanticPool<.A = A, .allocator = a>) -> !FlimgErr RuntimeEnvId
     where
         A :- Allocator,
@@ -268,25 +297,7 @@ impl MappedBody {
             var inline_atoms = Array<RuntimeAtom, 8usize>.from_repeat(RuntimeAtom.local_slot(0u32));
             let all = inline_atoms.as_slice();
             for i in 0usize..n {
-                let offset = start + 12usize * i;
-                let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
-                    0u64 => .global_singleton,
-                    1u64 => .rigid_param,
-                    2u64 => .bound_var,
-                    3u64 => .local_slot,
-                    4u64 => .field_proj,
-                    _ => return error FlimgErr.InvalidRecord,
-                }
-
-                let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
-                let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
-                let payload = if kind == RuntimeAtomKind.rigid_param {
-                    pool.mapped_decl_in(self.image_idx, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
-                } else {
-                    x
-                }
-
-                inline_atoms[i].* = RuntimeAtom { kind: kind, payload_a: payload, payload_b: y }
+                inline_atoms[i].* = self.read_atom(start + 12usize * i, pool)!;
             }
             let env_id = pool.intern_env(all.slice(0usize, n).unwrap())! {
                 _ => return error FlimgErr.ImageTooLarge,
@@ -296,25 +307,7 @@ impl MappedBody {
         var atoms = Vec<RuntimeAtom>.with_capacity(n);
 
         for i in 0usize..n {
-            let offset = start + 12usize * i;
-            let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
-                0u64 => .global_singleton,
-                1u64 => .rigid_param,
-                2u64 => .bound_var,
-                3u64 => .local_slot,
-                4u64 => .field_proj,
-                _ => return error FlimgErr.InvalidRecord,
-            }
-
-            let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
-            let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
-            let payload = if kind == RuntimeAtomKind.rigid_param {
-                pool.mapped_decl_in(self.image_idx, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
-            } else {
-                x
-            }
-
-            atoms.push(RuntimeAtom { kind: kind, payload_a: payload, payload_b: y });
+            atoms.push(self.read_atom(start + 12usize * i, pool)!);
         }
         pool.intern_env(atoms.as_slice())! {
             _ => return error FlimgErr.ImageTooLarge,

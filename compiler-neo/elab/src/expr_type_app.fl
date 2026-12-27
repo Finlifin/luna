@@ -56,7 +56,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if not arg.defaulted and self.kind(arg.source) == .refer {
             let token = self.type_at(arg.source)!;
             var binder = Binder.open(fc, self.input.*, self.source_owner())!;
-            let actual = (binder.ref.address_carrier(arg.source, token)!).ok_or(ElabErr.InvalidType)!;
+            let actual = (binder.ref.global_carrier(token)!).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while inner != TermId.ty_any and inner != actual;
             return self.emit(self.node(arg.source), RawOp.lit_term, token.raw_u32().as(u64), domain);
         }

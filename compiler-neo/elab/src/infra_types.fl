@@ -1552,9 +1552,10 @@ impl:types Binder {
         -- have been evaluated by the constant provider.
         if fc.metadata(id) is meta! do {
             if meta.is_static {
+                return error ElabErr.InvalidType while meta.is_mutable_static;
                 return fc
                     .pool
-                    .alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*);
+                    .alloc_term(RawTermTag.runtime_global_val, id.raw_u32(), .local = self.pool_local.*);
             }
         }
 
@@ -1631,8 +1632,11 @@ impl:types Binder {
         row.item_tag match {
             .struct_def or .enum_def or .newtype_def or .union_def or .trait_def => other.nominal(id),
             .typealias_def => other.resolve(row.body.ok_or(ElabErr.InvalidType)!),
-            .static_def =>
-                fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*),
+            .static_def
+                if not row
+                    .modifiers
+                    .is_mutable =>
+                fc.pool.alloc_term(RawTermTag.runtime_global_val, id.raw_u32(), .local = self.pool_local.*),
             _ => error ElabErr.InvalidType,
         }
     }

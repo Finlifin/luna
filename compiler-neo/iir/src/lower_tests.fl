@@ -191,7 +191,7 @@ test global_substitution_eliminates_quote_slot {
     let summary = certificate();
     let empty = Slice<u32>.empty();
     let args = Slice<TypeRef>.empty();
-    let defaulted = [RuntimeAtom.global(GlobalRuntimeId.new(14u32).unwrap())];
+    let defaulted = [RuntimeAtom.global_addr(GlobalRuntimeId.new(14u32).unwrap())];
     let env = fc.pool.intern_env(defaulted.as_slice());
     let ir =
         lower_body(
@@ -209,7 +209,7 @@ test global_substitution_eliminates_quote_slot {
     std.panic.assert(not ir.needs_drop_frame());
     std.panic.assert(ir.return_env.is_empty());
     let t = TermId.from_raw(fc.pool.extra_word(ir.return_ty.term(), 2usize).unwrap()).unwrap();
-    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.runtime_global);
+    std.panic.assert_eq(fc.pool.tag_of(t), RawTermTag.runtime_global_addr);
     let open =
         lower_body(fc.ref, body.ref, summary.ref, empty, logical(decl), physical(decl), args).unwrap();
     std.panic.assert_eq(open.env_params.len(), 1usize);
@@ -537,9 +537,9 @@ test allocator_decision_uses_decl_and_singleton_identities {
         default_allocator: GlobalRuntimeId.new(802u32).unwrap(),
         allocation_error: TypeId.from_term(fc.pool.ref, alloc_error).unwrap(),
     }
-    let actual = [RuntimeAtom.global(policy.default_allocator)];
+    let actual = [RuntimeAtom.global_addr(policy.default_allocator)];
     let default_env = fc.pool.intern_env(actual.as_slice());
-    let custom = [RuntimeAtom.global(GlobalRuntimeId.new(803u32).unwrap())];
+    let custom = [RuntimeAtom.global_addr(GlobalRuntimeId.new(803u32).unwrap())];
     let custom_env = fc.pool.intern_env(custom.as_slice());
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(params.as_slice());
@@ -1298,7 +1298,7 @@ test inherited_quote_uses_receiver_carrier_or_static_identity {
     let summary = certificate();
     let words = Slice<u32>.empty();
 
-    let global = fc.pool.alloc_term(RawTermTag.runtime_global, storage.raw_u32());
+    let global = fc.pool.alloc_term(RawTermTag.runtime_global_addr, storage.raw_u32());
     let closed = [TypeRef.pure_core(global)];
     let direct =
         lower_body(fc.ref, body.ref, summary.ref, words, logical(decl), physical(decl), closed.as_slice())
@@ -1332,6 +1332,34 @@ test inherited_quote_uses_receiver_carrier_or_static_identity {
     let bad =
         lower_body(fc.ref, body.ref, summary.ref, words, logical(decl), physical(decl), open.as_slice());
     std.panic.assert(bad matches error IirVerifyErr.DanglingRuntimeEnv);
+}
+
+test global_pointer_values_load_once_and_addresses_remain_addresses {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let storage = fc.decls.add();
+    let ptr = TermId.ty_ptr_u8;
+    let ptr_ptr = fc.pool.alloc_term(RawTermTag.pointer, ptr.raw_u32());
+    std.panic.assert(fc.decls.set_static_storage(storage, .mutable = false));
+    std.panic.assert(fc.decls.set_signature(storage, TypeId.from_term(fc.pool.ref, ptr).unwrap()));
+    let summary = certificate();
+    for (tag, result) in [(RawTermTag.runtime_global_val, ptr), (RawTermTag.runtime_global_addr, ptr_ptr)] {
+        let decl = fc.decls.add();
+        let origin_term = fc.pool.alloc_term(tag, storage.raw_u32());
+        var b = BodyIrBuilder.new(decl);
+        let read = b.push_expr(RawOp.lit_term, origin_term.raw_u32().as(u64), TypeRef.pure_core(result), .span = origin());
+        let body = b.finish(read).unwrap();
+        let ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(decl), physical(decl), Slice<TypeRef>.empty()).unwrap();
+        std.panic.assert(ir.env_params.is_empty() and ir.return_env.is_empty());
+        let view = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+        if tag == RawTermTag.runtime_global_val {
+            let .read_ptr(base) = view else { std.panic.panic("missing static load"); }
+            std.panic.assert_eq(ir.op_of(base), RawIirOp.static_addr);
+            std.panic.assert_eq(ir.statics.get(0usize), storage);
+        } else {
+            let .lit_term(address) = view else { std.panic.panic("address was dereferenced"); }
+            std.panic.assert_eq(address, origin_term);
+        }
+    }
 }
 
 test abstract_inline_iteration_requires_specialization {
@@ -1524,9 +1552,9 @@ test specialized_handlers_keep_only_possible_error_labels {
         default_allocator: GlobalRuntimeId.new(802u32).unwrap(),
         allocation_error: TypeId.from_term(fc.pool.ref, alloc_error).unwrap(),
     }
-    let actual = [RuntimeAtom.global(policy.default_allocator)];
+    let actual = [RuntimeAtom.global_addr(policy.default_allocator)];
     let default_env = fc.pool.intern_env(actual.as_slice());
-    let custom = [RuntimeAtom.global(GlobalRuntimeId.new(803u32).unwrap())];
+    let custom = [RuntimeAtom.global_addr(GlobalRuntimeId.new(803u32).unwrap())];
     let custom_env = fc.pool.intern_env(custom.as_slice());
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(params.as_slice());
@@ -2062,7 +2090,7 @@ test mounted_upstream_callee_strips_comptime_params_on_demand {
 
 test cross_allocator_env_param_maps_exact_hole_without_tail_fallback {
     -- Issue #0202 regression: outer runtime allocator (hole 0 = rigid_param) alongside
-    -- inner static default allocator (hole 1 = global_singleton) must bind hole 0's local
+    -- inner static default allocator (hole 1 = global_addr) must bind hole 0's local
     -- directly to env_params[0] and never leave it uninitialized or map it to the global.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
@@ -2125,7 +2153,7 @@ test cross_allocator_env_param_maps_exact_hole_without_tail_fallback {
             .intern_env(
                 [
                     RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 },
-                    RuntimeAtom.global(global_alloc),
+                    RuntimeAtom.global_addr(global_alloc),
                 ]
                     .as_slice(),
             );
@@ -2216,7 +2244,7 @@ test default_alloc_unit_preserves_local_runtime_env_and_option_case_env_count {
     let body = b.finish(read_h).unwrap();
 
     let global_env =
-        fc.pool.intern_env([RuntimeAtom.global(GlobalRuntimeId.new(77u32).unwrap())].as_slice());
+        fc.pool.intern_env([RuntimeAtom.global_addr(GlobalRuntimeId.new(77u32).unwrap())].as_slice());
     let summary = certificate();
     let ir =
         lower_body(
@@ -2384,7 +2412,7 @@ test discrete_tag_enum_variant_index_preserves_encoding_and_ordinal_mapping {
 test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
     -- gc-bdd-optional-abi / gc-gsam-niche parity: a TypeRef carrying both a
     -- unit-owned global singleton quote and a local-backed runtime atom must
-    -- fold the global into `runtime_global` and renumber the local hole to 0.
+    -- fold the global into `runtime_global_addr` and renumber the local hole to 0.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.decls.add();
     let pair_decl = fc.decls.add();
@@ -2450,7 +2478,7 @@ test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
     let body = b.finish(read_h).unwrap();
 
     let gid = GlobalRuntimeId.new(77u32).unwrap();
-    let global_env = fc.pool.intern_env([RuntimeAtom.global(gid)].as_slice());
+    let global_env = fc.pool.intern_env([RuntimeAtom.global_addr(gid)].as_slice());
     let summary = certificate();
     let ir =
         lower_body(
@@ -2473,7 +2501,7 @@ test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
             .application(
                 RawTermTag.nominal,
                 pair_decl,
-                [fc.pool.alloc_term(RawTermTag.runtime_global, gid.raw_u32()), hole0].as_slice(),
+                [fc.pool.alloc_term(RawTermTag.runtime_global_addr, gid.raw_u32()), hole0].as_slice(),
             );
     std.panic.assert_eq(lowered_h.core, expected_core);
     std.panic.assert_eq(fc.pool.env_len(lowered_h.env), 1usize);

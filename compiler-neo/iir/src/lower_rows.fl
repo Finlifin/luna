@@ -186,8 +186,8 @@ fn canonicalize_arg_term(
     var repls = Vec<TermId>.with_capacity(n);
     for i in 0usize..n {
         let atom = pool.env_atom(t.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        if atom.kind == .global_singleton {
-            repls.push(pool.alloc_term(RawTermTag.runtime_global, atom.payload_a));
+        if atom.global_tag() is tag? do {
+            repls.push(pool.alloc_term(tag, atom.payload_a));
         } else {
             var slot = atoms_map.len();
             for k in 0usize..atoms_map.len() {
@@ -717,12 +717,12 @@ impl AllocationContract {
         let arg = item(pool, recipe, 4usize)!;
         let data = pool.data_of(arg);
         let tag = pool.tag_of(arg);
-        return data == self.default_allocator.raw_u32() while tag == RawTermTag.runtime_global;
+        return data == self.default_allocator.raw_u32() while tag == RawTermTag.runtime_global_addr;
         return error IirVerifyErr.PendingComptimeType while tag != RawTermTag.hole
             or data / 65536u32 != 2u32;
         let slot = data'bitvec[0..16].as(usize);
         let atom = pool.env_atom(env, slot).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        atom.kind == .global_singleton and atom.payload_a == self.default_allocator.raw_u32()
+        atom.kind == .global_addr and atom.payload_a == self.default_allocator.raw_u32()
     }
 
     fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
@@ -771,9 +771,9 @@ test allocation_contract_resolves_nested_effect_and_callable_carriers {
         default_allocator: GlobalRuntimeId.new(901u32).unwrap(),
         allocation_error: TypeId.from_term(pool.ref, alloc_term).unwrap(),
     }
-    let default_atoms = [RuntimeAtom.global(policy.default_allocator)];
+    let default_atoms = [RuntimeAtom.global_addr(policy.default_allocator)];
     let default_env = pool.intern_env(default_atoms.as_slice());
-    let custom_atoms = [RuntimeAtom.global(GlobalRuntimeId.new(902u32).unwrap())];
+    let custom_atoms = [RuntimeAtom.global_addr(GlobalRuntimeId.new(902u32).unwrap())];
     let custom_env = pool.intern_env(custom_atoms.as_slice());
 
     let hole = pool.runtime_hole(0u16);
@@ -884,7 +884,7 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
             .application(
                 RawTermTag.nominal,
                 id_decl,
-                [pool.alloc_term(RawTermTag.runtime_global, default_global.raw_u32())].as_slice(),
+                [pool.alloc_term(RawTermTag.runtime_global_addr, default_global.raw_u32())].as_slice(),
             );
     let lhs =
         builder
@@ -953,7 +953,7 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
     let resolver = DeferredRowResolver { fc: fc.ref, allocation: null }
 
     -- Case 1: default global singleton eliminates the error row cleanly.
-    let def_env = pool.intern_env([RuntimeAtom.global(default_global)].as_slice());
+    let def_env = pool.intern_env([RuntimeAtom.global_addr(default_global)].as_slice());
     let res_def = resolver.resolve(pool, TypeRef.with_env(deferred, def_env)).unwrap();
     std.panic.assert_eq(res_def.ty, TypeRef.pure_core(TermId.ty_void));
     std.panic.assert(res_def.row_emptied and not res_def.abort_oom);
@@ -961,7 +961,7 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
     std.panic.assert_eq(row_def.ty, TypeRef.pure_core(TermId.val_empty_error_row));
 
     -- Case 2: distinct global singleton retains [err_ty].
-    let other_env = pool.intern_env([RuntimeAtom.global(custom_global)].as_slice());
+    let other_env = pool.intern_env([RuntimeAtom.global_addr(custom_global)].as_slice());
     let res_other = resolver.resolve(pool, TypeRef.with_env(deferred, other_env)).unwrap();
     std.panic.assert(not res_other.row_emptied);
     std.panic.assert_eq(pool.tag_of(res_other.ty.core), RawTermTag.error_qualified);

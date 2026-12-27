@@ -13,7 +13,7 @@ use std.prelude.*;
 fn formal(pool: *SemanticPool, term: TermId) -> !VerifyErr Place {
     return error VerifyErr.CfgMalformed while not pool.contains(term);
     pool.tag_of(term) match {
-        .runtime_global => Place { root: .global, ordinal: pool.data_of(term) },
+        .runtime_global_addr or .runtime_global_val => Place { root: .global, ordinal: pool.data_of(term) },
         .bound or .bound_large => {
             let (depth, index, sort) = pool.bound_parts(term);
             return error VerifyErr.CfgMalformed while depth != 0u32 or sort != 2u32;
@@ -70,7 +70,7 @@ fn resolve(
     let atom = pool.env_atom(actual.env, hole).ok_or(VerifyErr.CfgMalformed)!;
     let slot = atom.payload_a;
     let base = atom.kind match {
-        .global_singleton => Place { root: .global, ordinal: slot },
+        .global_addr or .global_val => Place { root: .global, ordinal: slot },
         .rigid_param => {
             return error VerifyErr.CfgMalformed while slot != body.owner.*.raw_u32();
             Place { root: .env_param, ordinal: atom.payload_b }
@@ -140,7 +140,7 @@ test inherited_quote_contract_retains_formal_index_until_witness_substitution {
         impl_subst: ExtraSlice.EMPTY,
         env_deliveries: ExtraSlice.EMPTY,
     }
-    let global = pool.alloc_term(RawTermTag.runtime_global, 42u32);
+    let global = pool.alloc_term(RawTermTag.runtime_global_addr, 42u32);
     let subst = [ptr, TypeRef.pure_core(global)];
     let slot = b.install_witness(witness, subst.as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
     let body = b.finish(value).unwrap();

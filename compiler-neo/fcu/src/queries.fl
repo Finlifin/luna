@@ -682,3 +682,89 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
     std.fs.remove_file(path_default.as_str()).unwrap();
     std.fs.remove_file(path_all.as_str()).unwrap();
 }
+
+test global_terms_deliveries_and_environment_dictionaries_follow_the_mounted_declaration {
+    let p = std.fmt.format("/tmp/luna-global-prefix-{}.flimg", std.process.id());
+    let q = std.fmt.format("/tmp/luna-global-client-{}.flimg", std.process.id());
+    let prefix = do {
+        var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let _ = fc.ref.decls.add(.name = fc.ref.strings.intern("prefix").unwrap(), .exported = true);
+        fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), p.as_str()).unwrap()
+    }
+    let key = do {
+        var src = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let d = src.ref.decls.add(.name = src.ref.strings.intern("shared").unwrap(), .exported = true);
+        let f = src.ref.decls.add(.name = src.ref.strings.intern("client").unwrap(), .exported = true);
+        let g = luna_base.GlobalRuntimeId.new(d.raw_u32()).unwrap();
+        let v = luna_pool.RuntimeAtom.global_val(g);
+        let a = luna_pool.RuntimeAtom.global_addr(g);
+        let l = luna_pool.RuntimeAtom.local_slot(0u32);
+        let small = src.ref.pool.intern_env([v, a].as_slice());
+        let large = src.ref.pool.intern_env([l, l, l, l, l, l, l, a, v].as_slice());
+        let val = src.ref.pool.alloc_term(.runtime_global_val, d.raw_u32());
+        let addr = src.ref.pool.alloc_term(.runtime_global_addr, d.raw_u32());
+        var b = luna_body_ir.BodyIrBuilder.new(f);
+        let _ =
+            b
+                .push_delivery(
+                    luna_body_ir.RuntimeDelivery { target_hole: 0u16, source: .from_global_val(g) },
+                )
+                .unwrap();
+        let _ =
+            b
+                .push_delivery(
+                    luna_body_ir.RuntimeDelivery { target_hole: 1u16, source: .from_global_static(g) },
+                )
+                .unwrap();
+        let _ =
+            b.push_expr(.lit_term, val.raw_u32().as(u64), luna_pool.TypeRef.with_env(TermId.ty_u8, small));
+        let root =
+            b.push_expr(.lit_term, addr.raw_u32().as(u64), luna_pool.TypeRef.with_env(TermId.ty_u8, large));
+        std.panic.assert(src.ref.decls.set_body(f, b.finish(root).unwrap(), .transparent = true));
+        src.export_flimg(luna_base.PackageId.new(1u16).unwrap(), q.as_str()).unwrap()
+    }
+
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(p.as_str(), prefix).unwrap();
+    fc.mount_upstream_flimg(q.as_str(), key).unwrap();
+    let g = luna_base.GlobalRuntimeId.new(1u32).unwrap();
+    let v = luna_pool.RuntimeAtom.global_val(g);
+    let a = luna_pool.RuntimeAtom.global_addr(g);
+    let (val, addr, small, large) = do {
+        let body = fc.body_or_load(DeclId.new(2u32).unwrap()).unwrap().unwrap();
+        let view = body.view();
+        let first = luna_body_ir.ExprId.new(0u32).unwrap();
+        let last = view.root.*.unwrap();
+        std
+            .panic
+            .assert_eq(
+                view.deliveries_slice()[0usize].source.*,
+                luna_pool.EnvDeliverySource.from_global_val(g),
+            );
+        std
+            .panic
+            .assert_eq(
+                view.deliveries_slice()[1usize].source.*,
+                luna_pool.EnvDeliverySource.from_global_static(g),
+            );
+        (
+            TermId.from_raw(view.raw_data_of(first).unwrap().as(u32)).unwrap(),
+            TermId.from_raw(view.raw_data_of(last).unwrap().as(u32)).unwrap(),
+            view.ty_of(first).unwrap().env,
+            view.ty_of(last).unwrap().env,
+        )
+    }
+    std.panic.assert_eq(fc.ref.pool.tag_of(val), RawTermTag.runtime_global_val);
+    std.panic.assert_eq(fc.ref.pool.tag_of(addr), RawTermTag.runtime_global_addr);
+    std.panic.assert_eq(fc.ref.pool.data_of(val), g.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.data_of(addr), g.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.env_atom(small, 0usize).unwrap(), v);
+    std.panic.assert_eq(fc.ref.pool.env_atom(small, 1usize).unwrap(), a);
+    std
+        .panic
+        .assert_eq(fc.ref.pool.env_atom(large, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(0u32));
+    std.panic.assert_eq(fc.ref.pool.env_atom(large, 7usize).unwrap(), a);
+    std.panic.assert_eq(fc.ref.pool.env_atom(large, 8usize).unwrap(), v);
+    std.fs.remove_file(p.as_str()).unwrap();
+    std.fs.remove_file(q.as_str()).unwrap();
+}
