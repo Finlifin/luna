@@ -254,3 +254,50 @@ pub fn main() -> i32 {
         "{errors}"
     );
 }
+
+#[test]
+fn quoted_carrier_retains_its_runtime_dependency() {
+    let p = Program::new(
+        r#"
+struct Context { n: i32, }
+struct Worker where quote c: *Context { a: u32, }
+struct Query where quote c: *Context { w: *Worker<c>, }
+
+fn run() -> i32
+where quote c: *Context, quote w: *Worker<c>
+{
+    let q = Query<c> { w: w }
+    q.ref.w.*.a.*.as(i32)
+}
+
+pub fn main() -> i32 {
+    var c = Context { n: 0i32 }
+    var w = Worker<c.ref> { a: 42u32 }
+    run<c.ref, w.ref>() - 42i32
+}
+"#,
+    );
+    p.run();
+}
+
+#[test]
+fn quoted_carrier_rejects_another_runtime_dependency() {
+    let p = Program::new(
+        r#"
+struct Context { n: i32, }
+struct Worker where quote c: *Context { a: u32, }
+struct Query where quote c: *Context { w: *Worker<c>, }
+
+fn wrong() -> i32
+where quote c: *Context, quote d: *Context, quote w: *Worker<c>
+{
+    let q = Query<d> { w: w }
+    0i32
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+    );
+    let report = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert!(errors.contains("E2202"), "{errors}");
+}

@@ -563,7 +563,11 @@ pub fn elaborate_open_instance(
         let env_loc = elab.alloc_env_param(
             owner,
             hole_idx as u32,
-            TypeRef::from_closed(stripped_ty),
+            if crate::exprs::term_contains_hole(elab.pool(), stripped_ty, 0) {
+                TypeRef::new(stripped_ty, open_env)
+            } else {
+                TypeRef::from_closed(stripped_ty)
+            },
             crate::locals::NO_HIR_LOCAL,
             OptSymId::some(name_sym),
             atom,

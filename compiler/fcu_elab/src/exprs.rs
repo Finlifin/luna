@@ -1556,7 +1556,7 @@ fn elaborate_expr_guarded(
                         }
                         _ => dom,
                     };
-                    let ty = TypeRef::from_closed(effective_dom);
+                    let ty = clause_term_type_ref(elab, effective_dom);
                     let val_tr = clause_term_type_ref(elab, term);
                     let e = if effective_dom == TermId::TYPE {
                         elab.body.emit_type_value(val_tr, ty, range)

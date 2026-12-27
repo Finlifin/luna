@@ -3837,7 +3837,14 @@ impl FcuElabExecutor {
                         crate::locals::NO_HIR_LOCAL,
                     )
                 });
-                let carrier = TypeRef::from_closed(slot.carrier);
+                // A quoted input can depend on earlier runtime inputs. Its
+                // carrier uses the same hole numbering as the signature,
+                // independently of the slot delivering the value itself.
+                let carrier = if crate::exprs::term_contains_hole(elab.pool(), slot.carrier, 0) {
+                    TypeRef::new(slot.carrier, fn_env)
+                } else {
+                    TypeRef::from_closed(slot.carrier)
+                };
                 let env_loc =
                     elab.body
                         .push_env_param(decl, slot.hole_id, carrier, OptSymId::some(sym));
