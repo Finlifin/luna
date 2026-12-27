@@ -11,6 +11,7 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
+use lower_integer.{integer_bits, signed_term}
 use leb128.try_checked_u32_len;
 use luna_pool.{TermId, TypeId}
 use luna_base.{ExtraSlice, Blake3Hasher, Digest128, deliver_domain_alloc}
@@ -105,6 +106,7 @@ where
 
     impl use lower_arith.arith;
     impl use lower_float.floats;
+    impl use lower_integer.integer;
     impl use lower_mulhi.mulhi;
     impl use lower_mem.mem;
     impl use lower_control.control;
@@ -427,6 +429,12 @@ where
                 .const_int or .const_float => {
                     let dst = self.try_ensure_node_out(body, nid)!;
                     body.try_i64_const(hot.data'bitvec.as(i64))!;
+                    if hot.op == .const_int {
+                        let term = hot.result_ty.term();
+                        let bits = integer_bits(term);
+                        return error WasmErr.UnsupportedFlowOp while bits > 64u32;
+                        Self.try_int_width(body, bits, signed_term(term))!;
+                    }
                     body.try_local_set(dst)!;
                 },
                 .const_unit or .opt_none => {
@@ -639,6 +647,14 @@ where
             body.try_local_get(param)!;
             let signed = if graph.value_type(fv) is t? do { small_signed(t.term()) } else { false }
             WasmLowerCtx<.A = A, .allocator = alloc>.try_import_scalar(body.ref, wire, signed)!;
+            if wire == .i32 {
+                if graph.value_type(fv) is supplied? do {
+                    let bits = integer_bits(supplied.term());
+                    if bits < 32u32 {
+                        WasmLowerCtx<.A = A, .allocator = alloc>.try_int_width(body.ref, bits, signed)!;
+                    }
+                }
+            }
             body.try_local_set(local)!;
             ctx.try_bind_val(fv, local)!;
         } else {

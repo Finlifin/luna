@@ -1,0 +1,308 @@
+{-
+    Integer arithmetic uses i64 registers internally. Sub-word operations
+    restore the source width at each result boundary. Traps and saturation
+    use the mathematical overflow predicate before narrowing.
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use lower_flow.WasmLowerCtx;
+use luna_flow_ir.{FlowIntBinOp, OverflowMode}
+use luna_pool.TermId;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
+
+pure fn integer_bits(term: TermId) -> u32 {
+    return 8u32 while term == TermId.ty_u8 or term == TermId.ty_i8;
+    return 16u32 while term == TermId.ty_u16 or term == TermId.ty_i16;
+    return 32u32 while term == TermId.ty_u32 or term == TermId.ty_i32
+        or term == TermId.ty_usize or term == TermId.ty_isize;
+    return 128u32 while term == TermId.ty_i128 or term == TermId.ty_u128;
+    64u32
+}
+
+pure fn signed_term(term: TermId) -> bool =
+    term == TermId.ty_i8 or term == TermId.ty_i16 or term == TermId.ty_i32
+        or term == TermId.ty_i64 or term == TermId.ty_isize;
+
+pure fn word_mask(bits: u32) -> i64 {
+    return -1i64 while bits == 64u32;
+    (builtin.math.wrapping_shl(1u64, bits) - 1u64)'bitvec.as(i64)
+}
+
+pure fn signed_max(bits: u32) -> i64 = word_mask(bits - 1u32);
+
+impl:integer WasmLowerCtx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_int_width(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        bits: u32,
+        signed: bool,
+    ) -> !AllocErr void {
+        return while bits == 64u32;
+        if signed {
+            body.try_i64_const((64u32 - bits).as(i64))!;
+            body.try_op(.i64_shl)!;
+            body.try_i64_const((64u32 - bits).as(i64))!;
+            body.try_op(.i64_shr_s)!;
+        } else {
+            body.try_i64_const(word_mask(bits))!;
+            body.try_op(.i64_and)!;
+        }
+    }
+
+    fn try_trap_if(body: *WasmFuncBody<.A = A, .allocator = alloc>) -> ![AllocErr, WasmErr] void {
+        let guard = body.try_if(BlockType.empty)!;
+        if body.try_op(.unreachable) is error e do {
+            guard.abort();
+            return error e;
+        }
+        body.try_end_if(guard)
+    }
+
+    fn try_count_bits(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        src: WasmLocalId,
+        op: FlowIntBinOp,
+        bits: u32,
+    ) -> ![AllocErr, WasmErr] void {
+        return error WasmErr.UnsupportedFlowOp while bits == 0u32 or bits > 64u32;
+        body.try_local_get(src)!;
+        Self.try_int_width(body, bits, false)!;
+        if op == .bit_popcnt {
+            body.try_op(.i64_popcnt)!;
+        } else if op == .bit_lzcnt {
+            body.try_op(.i64_clz)!;
+            if bits < 64u32 {
+                body.try_i64_const((64u32 - bits).as(i64))!;
+                body.try_op(.i64_sub)!;
+            }
+        } else {
+            -- Set the first bit beyond the operand to get ctz(0) == bits.
+            if bits < 64u32 {
+                body.try_i64_const(builtin.math.wrapping_shl(1u64, bits)'bitvec.as(i64))!;
+                body.try_op(.i64_or)!;
+            }
+            body.try_op(.i64_ctz)!;
+        }
+    }
+
+    fn try_bswap(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        src: WasmLocalId,
+        bits: u32,
+    ) -> !AllocErr void {
+        for byte in 0u32..(bits / 8u32) {
+            body.try_local_get(src)!;
+            if byte != 0u32 {
+                body.try_i64_const((byte * 8u32).as(i64))!;
+                body.try_op(.i64_shr_u)!;
+            }
+            body.try_i64_const(255i64)!;
+            body.try_op(.i64_and)!;
+            let shift = bits - 8u32 * (byte + 1u32);
+            if shift != 0u32 {
+                body.try_i64_const(shift.as(i64))!;
+                body.try_op(.i64_shl)!;
+            }
+            if byte != 0u32 { body.try_op(.i64_or)!; }
+        }
+    }
+
+    fn try_arithmetic_overflow(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        op: FlowIntBinOp,
+        x: WasmLocalId,
+        y: WasmLocalId,
+        low: WasmLocalId,
+        bits: u32,
+        signed: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        if bits < 64u32 {
+            -- Up through 32 bits, even a full product fits in i64/u64.
+            body.try_local_get(low)!;
+            body.try_local_get(low)!;
+            Self.try_int_width(body, bits, signed)!;
+            body.try_op(.i64_ne)!;
+        } else if op == .int_mul {
+            self.try_emit_mulhi_64(body, x, y, signed)!;
+            if signed {
+                body.try_local_get(low)!;
+                body.try_i64_const(63i64)!;
+                body.try_op(.i64_shr_s)!;
+            } else {
+                body.try_i64_const(0i64)!;
+            }
+            body.try_op(.i64_ne)!;
+        } else if signed {
+            -- Addition changes both signs. Subtraction overflows only
+            -- when x differs in sign from both y and the result.
+            body.try_local_get(x)!;
+            body.try_local_get(low)!;
+            body.try_op(.i64_xor)!;
+            body.try_local_get(y)!;
+            body.try_local_get(if op == .int_sub { x } else { low })!;
+            body.try_op(.i64_xor)!;
+            body.try_op(.i64_and)!;
+            body.try_i64_const(0i64)!;
+            body.try_op(.i64_lt_s)!;
+        } else {
+            if op == .int_sub {
+                body.try_local_get(x)!;
+                body.try_local_get(y)!;
+            } else {
+                body.try_local_get(low)!;
+                body.try_local_get(x)!;
+            }
+            body.try_op(.i64_lt_u)!;
+        }
+    }
+
+    fn try_arithmetic(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        op: FlowIntBinOp,
+        mode: OverflowMode,
+        x: WasmLocalId,
+        y: WasmLocalId,
+        bits: u32,
+        signed: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        body.try_local_get(x)!;
+        body.try_local_get(y)!;
+        let instruction = op match {
+            .int_add => WasmNullaryOp.i64_add,
+            .int_sub => WasmNullaryOp.i64_sub,
+            _ => WasmNullaryOp.i64_mul,
+        }
+        body.try_op(instruction)!;
+        return while mode == .wrapping or mode == .elided_proven;
+        let low = body.try_alloc_local(.i64)!;
+        body.try_local_set(low)!;
+        if mode == .saturating {
+            if signed {
+                let max = signed_max(bits);
+                body.try_i64_const(-1i64 - max)!;
+                body.try_i64_const(max)!;
+                body.try_local_get(x)!;
+                if op == .int_mul {
+                    body.try_local_get(y)!;
+                    body.try_op(.i64_xor)!;
+                }
+                body.try_i64_const(0i64)!;
+                body.try_op(.i64_lt_s)!;
+                body.try_op(.select)!;
+            } else {
+                body.try_i64_const(if op == .int_sub { 0i64 } else { word_mask(bits) })!;
+            }
+            body.try_local_get(low)!;
+        }
+        self.try_arithmetic_overflow(body, op, x, y, low, bits, signed)!;
+        if mode == .checked_trap {
+            Self.try_trap_if(body)!;
+            body.try_local_get(low)!;
+        } else {
+            body.try_op(.select)!;
+        }
+    }
+
+    fn try_signed_div(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        x: WasmLocalId,
+        y: WasmLocalId,
+        mode: OverflowMode,
+        bits: u32,
+    ) -> ![AllocErr, WasmErr] void {
+        -- WebAssembly traps on i64.MIN / -1. For wrapping and
+        -- saturating division, replace the divisor only on that pair.
+        let max = signed_max(bits);
+        let overflow = body.try_alloc_local(.i32)!;
+        body.try_local_get(x)!;
+        body.try_i64_const(-1i64 - max)!;
+        body.try_op(.i64_eq)!;
+        body.try_local_get(y)!;
+        body.try_i64_const(-1i64)!;
+        body.try_op(.i64_eq)!;
+        body.try_op(.i32_and)!;
+        body.try_local_set(overflow)!;
+        if mode == .checked_trap {
+            body.try_local_get(overflow)!;
+            Self.try_trap_if(body)!;
+        }
+        if mode == .saturating { body.try_i64_const(max)!; }
+        body.try_local_get(x)!;
+        body.try_i64_const(1i64)!;
+        body.try_local_get(y)!;
+        body.try_local_get(overflow)!;
+        body.try_op(.select)!;
+        body.try_op(.i64_div_s)!;
+        if mode == .saturating {
+            body.try_local_get(overflow)!;
+            body.try_op(.select)!;
+        }
+    }
+
+    fn try_shift(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        op: FlowIntBinOp,
+        mode: OverflowMode,
+        x: WasmLocalId,
+        y: WasmLocalId,
+        bits: u32,
+    ) -> ![AllocErr, WasmErr] void {
+        let rotate = op == .bit_rotl or op == .bit_rotr;
+        if not rotate and mode != .wrapping and mode != .elided_proven {
+            body.try_local_get(y)!;
+            body.try_i64_const(bits.as(i64))!;
+            body.try_op(.i64_ge_u)!;
+            Self.try_trap_if(body)!;
+        }
+        let left = op == .bit_shl or op == .bit_rotl;
+        body.try_local_get(x)!;
+        if op == .bit_shr or rotate { Self.try_int_width(body, bits, false)!; }
+        body.try_local_get(y)!;
+        if bits == 64u32 and rotate {
+            return body.try_op(if left { WasmNullaryOp.i64_rotl } else { WasmNullaryOp.i64_rotr })!;
+        }
+        if bits != 64u32 and (rotate or mode == .wrapping) {
+            body.try_i64_const((bits - 1u32).as(i64))!;
+            body.try_op(.i64_and)!;
+        }
+        let shift = when {
+            left => WasmNullaryOp.i64_shl,
+            op == .bit_sar => WasmNullaryOp.i64_shr_s,
+            else => WasmNullaryOp.i64_shr_u,
+        }
+        body.try_op(shift)!;
+        if rotate {
+            body.try_local_get(x)!;
+            Self.try_int_width(body, bits, false)!;
+            body.try_i64_const(bits.as(i64))!;
+            body.try_local_get(y)!;
+            body.try_i64_const((bits - 1u32).as(i64))!;
+            body.try_op(.i64_and)!;
+            body.try_op(.i64_sub)!;
+            body.try_op(if left { WasmNullaryOp.i64_shr_u } else { WasmNullaryOp.i64_shl })!;
+            body.try_op(.i64_or)!;
+        }
+    }
+
+    fn try_negate(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        src: WasmLocalId,
+        mode: OverflowMode,
+        bits: u32,
+        signed: bool,
+    ) -> ![AllocErr, WasmErr] void {
+        let zero = body.try_alloc_local(.i64)!;
+        body.try_i64_const(0i64)!;
+        body.try_local_set(zero)!;
+        self.try_arithmetic(body, .int_sub, mode, zero, src, bits, signed)
+    }
+}

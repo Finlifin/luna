@@ -3423,3 +3423,55 @@ test scalar_conversion_rejects_an_unrecognized_kind {
     }
     std.panic.assert(bad);
 }
+
+fn wasm_integer_fixture(term: TermId, op: u32, mode: u32, unary: bool) -> FlowGraph {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, term).unwrap();
+    let x = g.alloc_typed_arg(ty);
+    let input = [x];
+    let operation = [op, mode];
+    if unary {
+        let result = wasm_packet(g.ref, .int_unary, ty, input.as_slice(), operation.as_slice());
+        set_wasm_root(g.ref, input.as_slice(), [result].as_slice());
+    } else {
+        let y = g.alloc_typed_arg(ty);
+        let args = [x, y];
+        let result = wasm_packet(g.ref, .int_binary, ty, args.as_slice(), operation.as_slice());
+        set_wasm_root(g.ref, args.as_slice(), [result].as_slice());
+    }
+    g
+}
+
+test integer_overflow_modes_select_distinct_guards {
+    let ops = [0u32, 1u32, 2u32, 9u32];
+    for i in 0usize..4usize {
+        var checked = wasm_integer_fixture(TermId.ty_i8, ops[i].*, 0u32, false);
+        let trapped = lower_flow_to_wasm(checked.ref, test_wasm_config()).unwrap();
+        let t = trapped.module.code_at(0usize).unwrap().code_bytes();
+        std.panic.assert(contains_byte(t, WasmNullaryOp.i64_eq.code()) or contains_byte(t, WasmNullaryOp.i64_ne.code()));
+        var saturating = wasm_integer_fixture(TermId.ty_i64, ops[i].*, 2u32, false);
+        let clamped = lower_flow_to_wasm(saturating.ref, test_wasm_config()).unwrap();
+        std.panic.assert(contains_byte(clamped.module.code_at(0usize).unwrap().code_bytes(), WasmNullaryOp.select.code()));
+    }
+    var narrow = wasm_integer_fixture(TermId.ty_u16, 13u32, 0u32, false);
+    let rotated = lower_flow_to_wasm(narrow.ref, test_wasm_config()).unwrap();
+    let code = rotated.module.code_at(0usize).unwrap().code_bytes();
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shl.code()));
+    std.panic.assert(contains_byte(code, WasmNullaryOp.i64_shr_u.code()));
+}
+
+test integer_packet_rejects_unknown_modes_and_unary_opcodes {
+    var invalid = wasm_integer_fixture(TermId.ty_u8, 1u32, 24u32, false);
+    let invalid_mode = lower_flow_to_wasm(invalid.ref, test_wasm_config()) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_mode);
+    var unknown = wasm_integer_fixture(TermId.ty_u64, 42u32, 0u32, true);
+    let unknown_opcode = lower_flow_to_wasm(unknown.ref, test_wasm_config()) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(unknown_opcode);
+}
