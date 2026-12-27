@@ -750,6 +750,56 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
 }
 
 #[test]
+fn reading_a_descriptor_field_does_not_read_its_allocator_witness() {
+    let source = r#"
+use std.prelude.*;
+use std.mem.{Allocator, DefaultAllocator}
+
+struct Descriptor
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    first: usize,
+    count: usize,
+    capacity: usize,
+}
+
+impl Descriptor<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn limit(*self, comptime field: Symbol) -> usize
+    where
+        outcomes read(self),
+    {
+        self.capacity.*
+    }
+}
+
+fn demo(ptr: *Descriptor) -> usize {
+    ptr.limit(.capacity)
+}
+
+fn open_query(ptr: *Descriptor<.A = A, .allocator = alloc>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    ptr.limit(.capacity)
+}
+"#;
+    let read = check_source("quoted_descriptor_read", source);
+    assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
+    let denied = source.replace("outcomes read(self)", "outcomes empty_effect()");
+    let empty = check_source("quoted_descriptor_empty", &denied);
+    assert_has_error_code(&empty, 7301, "the actual field read still needs permission");
+}
+
+#[test]
 fn atomic_load_has_a_read_only_memory_contract() {
     let source = r#"
 use std.sync.atomics.{AtomicUsize, AtomicOrdering}

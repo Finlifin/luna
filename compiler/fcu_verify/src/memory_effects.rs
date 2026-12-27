@@ -7933,7 +7933,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::ReadPtr(pointer) => {
                 let ptr_deps = self.eval_expr(state, pointer);
-                if ptr_deps.is_empty() {
+                // Quote witnesses constrain the lifetime of the access.
+                // They are not additional addresses read by this load.
+                // Keep them in ptr_deps for provenance on a loaded view.
+                for dep in &ptr_deps {
+                    self.check_dep_valid(state, dep, expr);
+                }
+                if ptr_deps.iter().all(|dep| dep.env_witness) {
                     // Pointer provenance is unknown (e.g., extracted from a by-value aggregate
                     // or reconstructed from an address): conservatively record `ReadOnly` so
                     // LLVM never attributes `memory(none)` and DSEs caller writes.
@@ -7945,8 +7951,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.impure_call_site = Some((expr, None));
                     }
                 } else {
-                    for dep in &ptr_deps {
-                        self.check_dep_valid(state, dep, expr);
+                    for dep in ptr_deps.iter().filter(|dep| !dep.env_witness) {
                         self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
                         if self.unsafe_depth == 0
                             && let Some(node) = state.nodes.get(dep.node.0 as usize)
