@@ -592,21 +592,24 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         updated
     }
 
+    -- Equal associated error labels need not come from equal receivers.
+    -- Resolve them from argument evidence before comparing complete rows.
+    fn has_projected_error(*self, row: TermId) -> !ElabErr bool {
+        let pool = fc.pool;
+        return false while pool.tag_of(row) != RawTermTag.error_qualified;
+        for i in 2usize..pool.extra_slice(row).len_usize() {
+            return true while pool.tag_of(self.signature_term(row, i)!) == RawTermTag.associated_type;
+        }
+        false
+    }
+
     -- A default method can name an associated error of Self even if
     -- its chosen implementation supplies no method body. Resolve the
     -- projection with the caller's evidence after receiver substitution.
     fn normalize_call_errors(*self, result: TypeRef) -> !ElabErr TypeRef {
         let pool = fc.pool;
-        return result while pool.tag_of(result.core) != RawTermTag.error_qualified;
+        return result while not self.has_projected_error(result.core)!;
         let count = pool.extra_slice(result.core).len_usize();
-        var projected = false;
-        for i in 2usize..count {
-            if pool.tag_of(self.signature_term(result.core, i)!) == RawTermTag.associated_type {
-                projected = true;
-                break;
-            }
-        }
-        return result while not projected;
 
         var scope = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
         var inputs = Vec<TypeRef>.new();
@@ -2649,6 +2652,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             {
                 -- Gradual comptime `Any` converts after argument inference via
                 -- `coerce` (`ERASE_ANY` / `VALUE_AS`), never structural unification.
+            } else if error_context and (self.has_projected_error(output.core)!) {
+                -- The success type can constrain independent type parameters.
+                -- An associated label is not an inverse equation for its
+                -- owner. Normalize and check the entire row after gathering.
+                let success = self.operand_type(output).ok_or(ElabErr.InvalidType)!;
+                let hint = self.operand_type(expected).ok_or(ElabErr.InvalidType)!;
+                self.infer_argument(success.core, hint, metas, success.env)!;
             } else if error_context and (shape matches .error_qualified) {
                 -- Exact rows can determine an error parameter. A wider
                 -- context only constrains the success payload. Discard
