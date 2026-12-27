@@ -3,11 +3,12 @@
     writers. Hot storage is counted by element stride of each column,
     never by the padded size of its scatter/gather row.
 -}
-use body.{BodyIr, BodyWitnessRecord, CompactMatchPlan, LocalMeta, RuntimeDelivery, RuntimeEnvParam}
+use body.{BodyHotRow, BodyIr, BodyWitnessRecord, CompactMatchPlan, LocalMeta, PatHotRow, RuntimeDelivery, RuntimeEnvParam}
 use body_ids.{MatchPlanIdx, PatId, RawOp, RawPatOp}
 use luna_base.ItemRelSpan;
 use luna_pool.{RuntimeEnvId, TermId}
 use match_plan.{DecisionNode, MatchArm}
+use soa_kit.SoaRecord;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -100,4 +101,36 @@ impl:columns BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         live += self.arms.len() * Type.size_of(MatchArm);
         live
     }
+
+    -- Charge every reserved slot, including capacity left by speculative
+    -- rollback. The physical SoA block also includes inter-column padding.
+    pub fn heap_bytes(*self) -> usize {
+        var live = BodyHotRow.soa_block_layout(self.hot.capacity()).unwrap().byte_size_usize().unwrap();
+        live += PatHotRow.soa_block_layout(self.patterns.hot.capacity()).unwrap().byte_size_usize().unwrap();
+        live += self.envs.capacity() * Type.size_of(RuntimeEnvId);
+        live += self.spans.capacity() * Type.size_of(ItemRelSpan);
+        live += self.extra.capacity() * Type.size_of(u32);
+        live += self.patterns.spans.capacity() * Type.size_of(ItemRelSpan);
+        live += self.patterns.extra.capacity() * Type.size_of(u32);
+        live += self.locals.capacity() * Type.size_of(LocalMeta);
+        live += self.env_params.capacity() * Type.size_of(RuntimeEnvParam);
+        live += self.deliveries.capacity() * Type.size_of(RuntimeDelivery);
+        live += self.witnesses.capacity() * Type.size_of(BodyWitnessRecord);
+        live += self.match_plans.capacity() * Type.size_of(CompactMatchPlan);
+        live += self.decisions.capacity() * Type.size_of(DecisionNode);
+        live += self.arms.capacity() * Type.size_of(MatchArm);
+        live
+    }
+}
+
+test body_budget_accounts_for_unused_capacity_after_rollback {
+    var body = BodyIr.new(luna_base.DeclId.new(1u32).unwrap());
+    std.panic.assert_eq(body.heap_bytes(), 0usize);
+    let mark = body.checkpoint();
+    body.ref.extra.reserve(4096usize);
+    body.ref.extra.push(1u32);
+    std.panic.assert_eq(body.estimated_bytes(), Type.size_of(u32));
+    body.rollback(mark);
+    std.panic.assert_eq(body.estimated_bytes(), 0usize);
+    std.panic.assert(body.heap_bytes() >= 4096usize * Type.size_of(u32));
 }

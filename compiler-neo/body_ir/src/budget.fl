@@ -1,6 +1,8 @@
 {-
     Shared, nonblocking admission for completed bodies. A refused charge
     leaves the counter intact so the caller can drain work and retry.
+    A single oversized body can make progress after the queue drains.
+    While it is in flight no other positive charge is admitted.
     The caller accounts for each accepted body exactly once on release.
 -}
 use std.prelude.*;
@@ -29,9 +31,16 @@ impl BodyIrBudget {
 
     pub fn peak_bytes(*self) -> usize = self.peak.load(AtomicOrdering.acquire);
 
+    fn admits(*self, live: usize, incoming: usize) -> bool {
+        return true while live == 0usize or incoming == 0usize;
+        return false while live >= self.cap_bytes.*;
+        incoming <= self.cap_bytes.* - live
+    }
+
     pub fn should_spill(*self, .incoming: usize = 0usize) -> bool {
         let live = self.in_flight_bytes();
-        live >= self.cap_bytes.* or incoming > self.cap_bytes.* - live
+        return live >= self.cap_bytes.* while incoming == 0usize;
+        not self.admits(live, incoming)
     }
 
     pub fn is_over_budget(*self) -> bool = self.should_spill();
@@ -51,7 +60,7 @@ impl BodyIrBudget {
     pub fn acquire(*self, bytes: usize) -> bool {
         var old = self.in_flight_bytes();
         while true {
-            return false while bytes > self.cap_bytes.* - old;
+            return false while not self.admits(old, bytes);
             let next = old + bytes;
             self
                 .in_flight
@@ -83,5 +92,27 @@ impl BodyIrBudget {
             }
         }
         false
+    }
+}
+
+test oversized_admission_is_exclusive_and_retries_after_drain {
+    for cap in [0usize, 4usize, usize.MAX - 1usize] {
+        let budget = BodyIrBudget.new(.cap_bytes = cap);
+        std.panic.assert(budget.acquire(1usize));
+        std.panic.assert(budget.should_spill(.incoming = usize.MAX));
+        std.panic.assert(not budget.acquire(usize.MAX));
+        std.panic.assert_eq(budget.in_flight_bytes(), 1usize);
+        std.panic.assert(budget.release(1usize));
+        std.panic.assert(not budget.should_spill(.incoming = usize.MAX));
+        std.panic.assert(budget.acquire(usize.MAX));
+        std.panic.assert(budget.is_over_budget());
+        std.panic.assert(budget.should_spill(.incoming = 1usize));
+        std.panic.assert(not budget.acquire(1usize));
+        std.panic.assert(budget.acquire(0usize));
+        std.panic.assert_eq(budget.in_flight_bytes(), usize.MAX);
+        std.panic.assert(budget.release(usize.MAX));
+        std.panic.assert(not budget.release(1usize));
+        std.panic.assert_eq(budget.in_flight_bytes(), 0usize);
+        std.panic.assert_eq(budget.peak_bytes(), usize.MAX);
     }
 }
