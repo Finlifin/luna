@@ -389,6 +389,7 @@ derive Clone, Copy, Eq, Debug, SoaRecord for HirPatRow;
 pub struct LocalUse {
     pub name: SymId,
     pub target: luna_resolve.BindingTarget,
+    pub ambiguous: bool = false,
     pub begin: u32,
     pub end: u32,
 }

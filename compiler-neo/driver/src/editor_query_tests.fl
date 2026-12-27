@@ -409,3 +409,18 @@ test editor_cached_receiver_uses_current_cross_file_result_and_members {
     std.panic.assert(next.contains("\"label\":\"fresh\""));
     std.panic.assert(not next.contains("\"label\":\"old\""));
 }
+
+test editor_local_globs_hide_ambiguous_candidates_until_disambiguated {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-local-globs.fl";
+    let src =
+        "mod a { pub const CHOICE = 1u32; } mod b { pub const CHOICE = 2u32; } "
+        "fn probe() { use a.*; let first = 1; use b.*; let second = 2; use a.CHOICE; let third = 3; }";
+    engine.set_overlay(path, src).unwrap();
+    for marker in ["let first", "let second", "let third"] {
+        let items = complete(engine.ref, path, src, marker, 0usize);
+        std.panic.assert_eq(items.contains("\"label\":\"CHOICE\""), marker != "let second");
+    }
+}

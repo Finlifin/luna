@@ -388,7 +388,11 @@ impl Index {
         for i in 0usize..entries.len() {
             let row = entries[i].*;
             continue while row.begin.as(usize) > cursor or cursor >= row.end.as(usize);
-            let _ = result.insert(row.name, row);
+            if row.ambiguous {
+                let _ = result.remove(row.name);
+            } else {
+                let _ = result.insert(row.name, row);
+            }
         }
         result
     }

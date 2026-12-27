@@ -112,12 +112,6 @@ where
                     )!;
             }
         }
-        if lower.lexical_block(frame.tag) and index > 0usize {
-            if self.ast.*.child(frame.node, index - 1usize) is prev? do {
-                self.bind_local_use(frame, prev)!;
-            }
-            return;
-        }
         if
             index == 1usize
                 and ((frame.tag matches .expr_if or .expr_while or .aux_cond_arm)
@@ -156,31 +150,72 @@ where
         self.bind_pattern(id)
     }
 
-    fn local_use_target(*self, frame: Frame, dots: usize, route: Slice<SymId>) -> !AllocErr ?BindingTarget {
+    fn local_use_target(
+        *self,
+        frame: Frame,
+        stmt: AstId,
+        dots: usize,
+        route: Slice<Tuple<SymId, DiagSpan>>,
+    ) -> !AllocErr ?BindingTarget {
         return null while route.is_empty();
         let tree = self.resolved.*.tree;
         var current = frame.module;
-        if dots > 0usize {
-            for _ in 0usize..dots {
-                let meta? = tree.get(current) else { return null; }
-                let parent? = meta.parent else { return null; }
-                current = parent;
+        for _ in 0usize..dots {
+            let parent? = tree.get(current).unwrap().parent else {
+                self.complain(stmt, "unavailable parent module in import path", .code = diag_codes.E4002)!;
+                return null;
             }
+            current = parent;
         }
         var target: ?BindingTarget = null;
         for i in 0usize..route.len() {
-            let sym = route[i].*;
-            let step = if i == 0usize and dots == 0usize {
-                tree.try_lookup(frame.module, sym)
+            let (sym, site) = route[i].*;
+            let lexical = i == 0usize and dots == 0usize;
+            let scope: ?ModuleId = if lexical { null } else { current }
+            var local: ?BindingTarget = null;
+            if lexical {
+                if self.lexical_name(sym) is (tag, word)? do {
+                    if tag == .resolved_module {
+                        local = BindingTarget.module_ref(ModuleId.new(word.as(u32)).unwrap());
+                    } else if tag == .resolved_def {
+                        local = BindingTarget.decl(luna_base.DeclId.new(word.as(u32)).unwrap());
+                    } else {
+                        let ambiguous = tag == HirExprTag.invalid;
+                        let code = ambiguous.select(diag_codes.E4013, diag_codes.E4003);
+                        self.complain(stmt, "import requires an unambiguous static name", .code = code)!;
+                        return null;
+                    }
+                }
+            }
+            let found = if local.is_some() {
+                local
             } else {
-                tree.try_member(frame.module, current, sym)
+                let step = if lexical {
+                    tree.try_lookup(frame.module, sym)
+                } else {
+                    tree.try_member(frame.module, current, sym)
+                }
+                step! {
+                    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                    .PrivateImport or .AmbiguousName => {
+                        let text = self.strings.*.get(sym).unwrap_or("");
+                        let d = tree.name_conflict(frame.module, scope, sym, site, text, .importing = true);
+                        self.issues.try_push(d)!;
+                        return null;
+                    },
+                    _ => {
+                        self.complain(stmt, "invalid import path", .code = diag_codes.E4003)!;
+                        return null;
+                    },
+                }
             }
-            let found = step! {
-                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                _ => return null,
+            let item? = found else {
+                let d =
+                    tree.missing_name(frame.module, scope, sym, site, self.strings.*, .importing = true);
+                self.issues.try_push(d)!;
+                return null;
             }
-            let item? = found else { return null; }
             if i + 1usize < route.len() {
                 current = item match {
                     .module_ref(child) => child,
@@ -188,7 +223,15 @@ where
                         let root? = tree.package_root(pkg) else { return null; }
                         root
                     },
-                    _ => return null,
+                    _ => {
+                        self
+                            .complain(
+                                stmt,
+                                "expected a module in the import path",
+                                .code = diag_codes.E4003,
+                            )!;
+                        return null;
+                    },
                 }
             } else {
                 target = item;
@@ -202,7 +245,8 @@ where
         name: SymId,
         target: BindingTarget,
         stmt: AstId,
-        block: AstId,
+        frame: Frame,
+        glob: bool,
     ) -> !AllocErr void {
         let (tag, raw) = target match {
             .decl(d) or .macro_def(d) => (HirExprTag.resolved_def, d.raw_u32()),
@@ -216,16 +260,49 @@ where
                 (HirExprTag.resolved_module, root.raw_u32())
             },
         }
+
+        -- Within one block, explicit bindings take precedence. Conflicting
+        -- globs occupy the slot but only diagnose at a subsequent lookup.
+        var ambiguous = false;
+        var j = self.storage.len();
+        while j > frame.saved_storage {
+            j -= 1usize;
+            let prior = self.storage.get(j).unwrap();
+            continue while prior.name != name;
+            if prior.glob != glob {
+                return while glob;
+                break;
+            }
+            return while prior.tag == tag and prior.raw == raw;
+            if glob {
+                return while prior.tag == HirExprTag.invalid;
+                self.storage[j].tag.* = HirExprTag.invalid;
+                ambiguous = true;
+                break;
+            }
+            return self.complain(stmt, "duplicate explicit import in block", .code = diag_codes.E4007);
+        }
+        if glob {
+            for i in frame.saved..self.locals.len() {
+                return while self.locals[i].name.* == name;
+            }
+        }
         if self.editor.* {
             let binding = ir.LocalUse {
                 name: name,
                 target: target,
+                ambiguous: ambiguous,
                 begin: self.location(stmt).end(),
-                end: self.location(block).end(),
+                end: self.location(frame.node).end(),
             }
             self.hir.*.local_uses.try_push(binding)!;
         }
-        self.storage.try_push(Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len() })
+        return while ambiguous;
+        self
+            .storage
+            .try_push(
+                Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len(), glob: glob },
+            )
     }
 
     fn bind_local_use(*self, frame: Frame, node: AstId) -> !AllocErr void {
@@ -253,7 +330,7 @@ where
         var work_nodes = Vec<AstId, .A = A, .allocator = alloc>.new();
         var work_starts = Vec<usize, .A = A, .allocator = alloc>.new();
         var work_lens = Vec<usize, .A = A, .allocator = alloc>.new();
-        var seg_pool = Vec<SymId, .A = A, .allocator = alloc>.new();
+        var seg_pool = Vec<Tuple<SymId, DiagSpan>, .A = A, .allocator = alloc>.new();
         work_nodes.try_push(root_path)!;
         work_starts.try_push(0usize)!;
         work_lens.try_push(0usize)!;
@@ -265,11 +342,13 @@ where
             let ast = self.ast.*;
             let head? = ast.symbol(cur) else { continue; }
 
-            var route = Vec<SymId, .A = A, .allocator = alloc>.new();
+            var route = Vec<Tuple<SymId, DiagSpan>, .A = A, .allocator = alloc>.new();
             for k in 0usize..prefix_len {
                 route.try_push(seg_pool[prefix_start + k].*)!;
             }
-            route.try_push(head)!;
+            let first? = ast.first_token(cur) else { continue; }
+            let first = if cur == root_path { tok } else { first }
+            route.try_push((head, ast.token_span(first).unwrap_or(self.location(cur))))!;
 
             var alias: ?SymId = null;
             var is_group = false;
@@ -284,7 +363,7 @@ where
                             malformed = true;
                             break;
                         }
-                        route.try_push(seg)!;
+                        route.try_push((seg, self.name_site(ch)))!;
                     },
                     _ => {
                         malformed = true;
@@ -317,7 +396,7 @@ where
             } else {
                 null
             }
-            let target? = self.local_use_target(frame, dots, route.as_slice())! else { continue; }
+            let target? = self.local_use_target(frame, stmt, dots, route.as_slice())! else { continue; }
             let glob? = wildcard else { continue; }
             if glob {
                 let scope = target match {
@@ -326,7 +405,10 @@ where
                         let root? = self.resolved.*.tree.package_root(pkg) else { continue; }
                         root
                     },
-                    _ => continue,
+                    _ => {
+                        self.complain(stmt, "wildcard import requires a module", .code = diag_codes.E4003)!;
+                        continue;
+                    },
                 }
                 let visible = self.resolved.*.tree.visible_names(frame.module, .qualified = scope);
                 for i in 0usize..visible.len() {
@@ -337,14 +419,15 @@ where
                         _ => continue,
                     }
                     if member is found? do {
-                        self.bind_local_target(sym, found, stmt, frame.node)!;
+                        self.bind_local_target(sym, found, stmt, frame, true)!;
                     }
                 }
                 continue;
             }
 
-            let bind_name = alias.unwrap_or(route[route.len() - 1usize].*);
-            self.bind_local_target(bind_name, target, stmt, frame.node)!;
+            let (last_name, _) = route.last().unwrap();
+            let bind_name = alias.unwrap_or(last_name);
+            self.bind_local_target(bind_name, target, stmt, frame, false)!;
         }
     }
 
@@ -481,7 +564,7 @@ where
         self.locals.try_push(Local { name: name, tag: tag, site: site })
     }
 
-    fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
+    fn lexical_name(*self, name: SymId) -> ?Tuple<HirExprTag, u64> {
         var storage: ?Storage = null;
         var start = 0usize;
         var j = self.storage.len();
@@ -503,6 +586,16 @@ where
         }
         if storage is target? do {
             return (target.tag, target.raw.as(u64));
+        }
+        null
+    }
+
+    fn reference(*self, frame: Frame, name: SymId) -> !AllocErr Tuple<HirExprTag, u64> {
+        if self.lexical_name(name) is (tag, raw)? do {
+            if tag == .invalid {
+                self.complain(frame.node, "ambiguous name from block imports", .code = diag_codes.E4011)!;
+            }
+            return (tag, raw);
         }
         self.static_name(frame, name, null)
     }

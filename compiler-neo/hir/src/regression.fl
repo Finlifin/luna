@@ -1315,3 +1315,37 @@ test snapshots_reject_dangling_links_overflows_and_missing_owners {
         .panic
         .assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), remap).is_none());
 }
+
+test block_imports_report_invalid_paths_and_delay_glob_conflicts_until_use {
+    let cases =
+        [
+            ("fn f() { use missing; }", diag_codes.E4008),
+            ("fn f() { use .missing; }", diag_codes.E4002),
+            ("mod a { private struct X {} } fn f() { use a.X; }", diag_codes.E4012),
+            ("mod a { struct X {} } mod b { struct X {} } fn f() { use a.X; use b.X; }", diag_codes.E4007),
+            (
+                "mod a { struct X {} } mod b { struct X {} } fn f() { use a.*; use b.*; X }",
+                diag_codes.E4011,
+            ),
+        ];
+    for i in 0usize..cases.len() {
+        let (source, code) = cases[i].*;
+        let errors = lower_issues(source);
+        std.panic.assert_eq(errors.len(), 1usize);
+        std.panic.assert_eq(errors[0usize].code.*, code);
+    }
+    for
+        body in [
+            "use a.*; use b.*;",
+            "use a.*; use a.*; X",
+            "use a.*; use b.*; use a.X; X",
+            "use b.X; use a.*; X",
+            "use a as p; use p.X; X",
+            "use a.*; do { use b.*; X }",
+        ]
+    {
+        let source =
+            std.fmt.format("mod a {{ struct X {{}} }} mod b {{ struct X {{}} }} fn f() {{ {} }}", body);
+        std.panic.assert(lower_issues(source.as_str()).is_empty());
+    }
+}
