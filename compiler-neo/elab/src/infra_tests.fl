@@ -2581,3 +2581,26 @@ test normal_form_arguments_run_the_comptime_collector_before_interning {
     std.panic.assert_eq(fc.ref.pool.extra_word(tagged, 2usize), carrier.raw_u32());
     std.panic.assert_eq(fc.ref.pool.extra_word(tagged, 3usize), accepted.raw_u32());
 }
+
+test returned_refcell_preserves_the_pointer_place_and_rejects_nonpointers {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file = frontend(
+        "struct Cell { left: u32, right: u32, } "
+        "fn from_view(x: *Cell) -> &x.left'refcell *u32; "
+        "fn from_pointer(x: *Cell) -> &x.left *u32; "
+        "fn from_other(x: *Cell) -> &x.right'refcell *u32; "
+        "fn from_scalar(x: Cell) -> &x.left'refcell *u32;",
+        fc.ref.strings,
+    );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    let view = registered_signature(fc.ref, input, "from_view");
+    let pointer = registered_signature(fc.ref, input, "from_pointer");
+    let other = registered_signature(fc.ref, input, "from_other");
+    std.panic.assert_eq(view, pointer);
+    std.panic.assert(view != other);
+    var pt = PerThread<fc.ref>.new(0u16);
+    let invalid = elaborate_decl_sig(pt.ref, input, find(fc.ref, input, "from_scalar"))# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(invalid matches error .InvalidType);
+}

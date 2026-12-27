@@ -706,6 +706,14 @@ impl:scopes Binder {
         if kind == .take_view and row.view.unwrap().kind == .take_reach {
             return self.reach(self.child(id, 0usize)!);
         }
+        if kind == .take_view and row.view.unwrap().kind == .take_ref_cell {
+            -- An unindexed referent view denotes exactly the same storage
+            -- as the pointer's AsCell view. No load or new slot is involved.
+            return error ElabErr.InvalidType while row.children.len() != 1u32;
+            let (path, ty) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
+            return error ElabErr.InvalidType while fc.pool.tag_of(ty) != RawTermTag.pointer;
+            return path;
+        }
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
             let pair = [parent.raw_u32(), u32.MAX - 1u32];
