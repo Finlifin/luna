@@ -199,3 +199,25 @@ pub fn main() -> i32 {
     );
     program.run();
 }
+
+#[test]
+fn positional_variadics_infer_the_complete_product() {
+    let program = Program::new(
+        r#"
+fn keep_inputs(...items: T) -> T where T { items }
+struct Receiver {}
+impl Receiver {
+    fn keep(*self, comptime name: str, ...args: T) -> T where T { args }
+}
+
+pub fn main() -> i32 {
+    let (number, enabled, label) = keep_inputs(35i32, true, "ready");
+    let empty = keep_inputs();
+    var receiver = Receiver {}
+    let (a, b) = receiver.keep("row", 3i32, 4i32);
+    if enabled and number + a + b == 42i32 { 0i32 } else { 1i32 }
+}
+"#,
+    );
+    program.run();
+}

@@ -949,6 +949,33 @@ pub(crate) fn coerce_to_expected_wrapper(
     (expr, ty)
 }
 
+/// Tuple literals and implicit positional packs supply the same sequence
+/// of type arguments and preserve the same runtime substitutions.
+fn tuple_expression_type(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    span: SourceSpan,
+    item_refs: &[TypeRef],
+) -> ElabResult<TypeRef> {
+    let (shifted_item_tys, merged_env) =
+        merge_aggregate_type_refs(elab.pool(), elab.tid(), item_refs, fcu::RuntimeEnvId::EMPTY);
+    // Tuple syntax supplies positional type arguments to the registered
+    // constructor. Keep the merged environment on the resulting reference.
+    let tup_core = if let Some(head) = elab.pt.fcu.protocols.tuple_nf_decl {
+        let args: SmallVec<[_; 8]> = shifted_item_tys
+            .iter()
+            .map(|&core| crate::sigs::RawTypeArg::Positional(core, span))
+            .collect();
+        crate::sigs::bind_and_canonicalize_nf_args(exec, elab.pt, head, &args, file.file_id, span)?
+    } else {
+        // A standalone unit without the builtin package has no NF declaration.
+        elab.pool()
+            .intern_term(elab.tid(), &TermKey::Tuple(&shifted_item_tys))
+    };
+    Ok(TypeRef::new(tup_core, merged_env))
+}
+
 /// Core bidirectional expression elaborator emitting flat SoA `BodyIr` instructions.
 pub fn elaborate_expr(
     exec: &FcuElabExecutor,
@@ -3001,33 +3028,7 @@ fn elaborate_expr_guarded(
                 ir_items.push(ie);
                 item_refs.push(ity);
             }
-            let (shifted_item_tys, merged_env) = merge_aggregate_type_refs(
-                elab.pool(),
-                elab.tid(),
-                &item_refs,
-                fcu::RuntimeEnvId::EMPTY,
-            );
-            // Tuple syntax supplies positional type arguments to the registered
-            // constructor. Keep the merged environment on the resulting reference.
-            let tup_core = if let Some(head) = elab.pt.fcu.protocols.tuple_nf_decl {
-                let args: SmallVec<[_; 8]> = shifted_item_tys
-                    .iter()
-                    .map(|&core| crate::sigs::RawTypeArg::Positional(core, span))
-                    .collect();
-                crate::sigs::bind_and_canonicalize_nf_args(
-                    exec,
-                    elab.pt,
-                    head,
-                    &args,
-                    file.file_id,
-                    span,
-                )?
-            } else {
-                // A standalone unit without the builtin package has no NF declaration.
-                elab.pool()
-                    .intern_term(elab.tid(), &TermKey::Tuple(&shifted_item_tys))
-            };
-            let tup_ty = TypeRef::new(tup_core, merged_env);
+            let tup_ty = tuple_expression_type(exec, elab, file, span, &item_refs)?;
             let prep_stmts = hoist_partial_eval_operands(elab, &mut ir_items, range);
             let e = elab.body.emit_tuple(&ir_items, tup_ty, range);
             let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, tup_ty, range);
@@ -16342,10 +16343,16 @@ fn finish_decl_call_with_carried_env(
         .flatten()
     };
 
+    // A generic collector describes the entire pack. Unifying the first
+    // item with its type parameter prematurely freezes that parameter
+    // and also constrains every subsequent heterogeneous item.
     let variadic_is_collector = |pool: &semantic_pool::SemanticPool, pt: TermId| -> bool {
         matches!(
             pool.view(pt),
-            TermData::Tuple(_)
+            TermData::Bound {
+                sort: Sort::Type,
+                ..
+            } | TermData::Tuple(_)
                 | TermData::NormalForm { .. }
                 | TermData::Record(_)
                 | TermData::Nominal { .. }
@@ -17597,6 +17604,42 @@ fn finish_decl_call_with_carried_env(
                     let tail: SmallVec<[(ExprId, TypeRef); 8]> =
                         pre_args.drain(first_v_idx..).collect();
                     let is_dual_variadic = variadic_indices.len() >= 2;
+                    let infer_carrier =
+                        |elab: &mut UnitElab<'_, '_, '_>, v_idx: usize, carrier: TypeRef| {
+                            if let Some(&param_ty) = param_tys.get(v_idx) {
+                                if !clause_metas.is_empty() && param_ty != TermId::ANY_TYPE {
+                                    let shifted_param = semantic_pool::shift_bound(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        param_ty,
+                                        -1,
+                                        1,
+                                    );
+                                    let p_inst = elab.inf.instantiate(
+                                        shifted_param,
+                                        fcu::RuntimeEnvId::EMPTY,
+                                        &clause_metas,
+                                    );
+                                    let a_inf = elab.inf.frozen(carrier);
+                                    let pool = elab.pool();
+                                    let tid = elab.tid();
+                                    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                                    let mut ptc_adapter =
+                                        FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                                    let mut budget = TyBudget::default();
+                                    let _ = unify_with_ptc(
+                                        &mut elab.inf,
+                                        pool,
+                                        tid,
+                                        p_inst,
+                                        a_inf,
+                                        &mut ptc_adapter,
+                                        UnifyOptions::default(),
+                                        &mut budget,
+                                    );
+                                }
+                            }
+                        };
                     let build_ext_arg = |exec: &FcuElabExecutor,
                                          elab: &mut UnitElab<'_, '_, '_>,
                                          v_idx: usize,
@@ -17707,39 +17750,7 @@ fn finish_decl_call_with_carried_env(
                                 }
                             }
                         }
-                        if let Some(&param_ty) = param_tys.get(v_idx) {
-                            if !clause_metas.is_empty() && param_ty != TermId::ANY_TYPE {
-                                let shifted_param = semantic_pool::shift_bound(
-                                    elab.pool(),
-                                    elab.tid(),
-                                    param_ty,
-                                    -1,
-                                    1,
-                                );
-                                let p_inst = elab.inf.instantiate(
-                                    shifted_param,
-                                    fcu::RuntimeEnvId::EMPTY,
-                                    &clause_metas,
-                                );
-                                let a_inf = elab.inf.frozen(rec_ty);
-                                let pool = elab.pool();
-                                let tid = elab.tid();
-                                let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                                let mut ptc_adapter =
-                                    FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
-                                let mut budget = TyBudget::default();
-                                let _ = unify_with_ptc(
-                                    &mut elab.inf,
-                                    pool,
-                                    tid,
-                                    p_inst,
-                                    a_inf,
-                                    &mut ptc_adapter,
-                                    UnifyOptions::default(),
-                                    &mut budget,
-                                );
-                            }
-                        }
+                        infer_carrier(elab, v_idx, rec_ty);
                         Ok((rec_e, rec_ty))
                     };
                     let mut build_pos_arg = |exec: &FcuElabExecutor,
@@ -17758,12 +17769,12 @@ fn finish_decl_call_with_carried_env(
                         }
                         let tail_exprs: SmallVec<[ExprId; 8]> =
                             pos_tail.iter().map(|&(e, _)| e).collect();
-                        let tail_tys: SmallVec<[TermId; 8]> =
-                            pos_tail.iter().map(|&(_, t)| t.core).collect();
-                        let tup_core = elab
-                            .pool()
-                            .intern_term(elab.tid(), &TermKey::Tuple(&tail_tys));
-                        let tup_ty = TypeRef::from_closed(tup_core);
+                        let tail_types: SmallVec<[TypeRef; 8]> =
+                            pos_tail.iter().map(|&(_, t)| t).collect();
+                        let tup_ty = tuple_expression_type(exec, elab, file, span, &tail_types)?;
+                        if target_ty_opt.is_none() {
+                            infer_carrier(elab, v_idx, tup_ty);
+                        }
                         let tup_e = elab.body.emit_tuple(&tail_exprs, tup_ty, range);
                         if let Some(target_ty) = target_ty_opt {
                             // Always try canonical `VariadicCollector` / `TryVariadicCollector`
@@ -20757,13 +20768,10 @@ fn check_tuple_against_refined_expected(
     let Some(exp_elems) = expected_elems else {
         return Ok(false);
     };
-    let actual_elems: Option<SmallVec<[TermId; 8]>> = if actual_core == TermId::VOID {
+    let actual_elems = if actual_core == TermId::VOID {
         Some(SmallVec::new())
     } else {
-        match elab.pool().view(actual_core) {
-            TermData::Tuple(elems) => Some(elems.into_iter().collect()),
-            _ => None,
-        }
+        tuple_field_types(elab.pt.fcu, actual_core)
     };
     let Some(act_elems) = actual_elems else {
         return Ok(false);
