@@ -51,6 +51,7 @@ fn emit_products(
     table: *RodataTable,
     fc: *Fcu,
     domain: DomainId,
+    build: Digest128,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr Vec<CguProduct>
 where
@@ -165,7 +166,14 @@ where
             domain: domain,
             role: EntryRole.data_blob,
             kind: AtomKind.data_unit,
-            augment_hash: Digest128.ZERO,
+            augment_hash: luna_pipeline
+                .AtomBuild
+                .bind(
+                    build,
+                    Digest128.ZERO,
+                    Digest128.from_blake3_256(icf_digest.bytes),
+                    fc.strings.get(sym).unwrap_or("__flurry_data"),
+                ),
             physical: PhysicalCodegenKey {
                 decl: data_decl,
                 erased_abi_args: Digest128.ZERO,

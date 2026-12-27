@@ -555,7 +555,14 @@ fn compile_x86_synth_unit(
         domain: DomainId.HOST_NATIVE,
         role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
         kind: AtomKind.fn_unit,
-        augment_hash: Digest128.ZERO,
+        augment_hash: luna_pipeline
+            .AtomBuild
+            .bind(
+                target_backend.atom_build(opts, backend),
+                Digest128.ZERO,
+                su.graph.physical_key.dispatch_hash.*,
+                fc.strings.get(su.sym.*).unwrap_or("<synth>"),
+            ),
         physical: su.graph.physical_key.*,
     }
     let cc = if su.is_rt_helper.* { CallingConv.sysv64 } else { CallingConv.flurry_fast }
@@ -941,7 +948,14 @@ fn compile_aarch64_synth_unit(
         domain: DomainId.HOST_NATIVE,
         role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
         kind: AtomKind.fn_unit,
-        augment_hash: Digest128.ZERO,
+        augment_hash: luna_pipeline
+            .AtomBuild
+            .bind(
+                target_backend.atom_build(opts, backend),
+                Digest128.ZERO,
+                su.graph.physical_key.dispatch_hash.*,
+                fc.strings.get(su.sym.*).unwrap_or("<synth>"),
+            ),
         physical: su.graph.physical_key.*,
     }
     let cc = if su.is_rt_helper.* {
@@ -1222,7 +1236,14 @@ where
     }
 
     var ro_vec =
-        native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+        native_rodata
+            .emit_products(
+                session.rodata,
+                fc,
+                DomainId.HOST_NATIVE,
+                target_backend.atom_build(opts, backend),
+                .target = opts.target,
+            )!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);
@@ -1382,7 +1403,14 @@ where
 
     -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
     var ro_vec =
-        native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+        native_rodata
+            .emit_products(
+                session.rodata,
+                fc,
+                DomainId.HOST_NATIVE,
+                target_backend.atom_build(opts, backend),
+                .target = opts.target,
+            )!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);

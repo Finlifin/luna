@@ -918,6 +918,7 @@ where
     default_plan.profile = profile_for_options(backend, opts);
     default_plan.route_domain = domain_for_backend(backend);
     let default_aug_hash = default_plan.compute_augment_hash(fc.strings);
+    let build_digest = target_backend.atom_build(opts, backend);
 
     -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and (when optimizing) build InlineSummary.
     var sites = Vec<Tuple<u32, SymId>>.new();
@@ -935,9 +936,13 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        { InlineHint.always } else { resolved_attrs.inline_hint }
+        {
+            InlineHint.always
+        } else {
+            resolved_attrs.inline_hint
+        }
         let plan = resolved_attrs.plan;
-        let aug_hash = if resolved_attrs.is_default_plan {
+        let plan_hash = if resolved_attrs.is_default_plan {
             default_aug_hash
         } else {
             plan.compute_augment_hash(fc.strings)
@@ -963,6 +968,15 @@ where
         let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
         let uses_cap = u.behavior.has_capturing_effect.*;
 
+        let aug_hash =
+            luna_pipeline
+                .AtomBuild
+                .bind(
+                    build_digest,
+                    plan_hash,
+                    fc.pool.canonical_decl_key(decl),
+                    fc.strings.get(sym).unwrap_or(""),
+                );
         let atom_key = CguAtomKey {
             domain: plan.effective_domain(),
             role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
@@ -996,7 +1010,7 @@ where
             backend == .max_opt
                 and opts.opt_level >= 3u8
                 and not is_entry_or_test
-                and aug_hash == default_aug_hash
+                and plan_hash == default_aug_hash
                 and is_flurry_fast_call_conv(u)
                 and effective_hint != .never
                 and effective_hint != .cold
@@ -1024,7 +1038,7 @@ where
             backend == .max_opt
                 and opts.opt_level >= 3u8
                 and not is_entry_or_test
-                and aug_hash == default_aug_hash
+                and plan_hash == default_aug_hash
                 and is_flurry_fast_call_conv(u)
                 and not u.link_attrs.is_weak.*
                 and not u.link_attrs.export_c.*
@@ -1800,7 +1814,7 @@ where
 
     let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
     var plan = resolved_attrs.plan;
-    let aug_hash = plan.compute_augment_hash(fc.strings);
+    let plan_hash = plan.compute_augment_hash(fc.strings);
 
     let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
         _ => return null,
@@ -1815,6 +1829,15 @@ where
                 } else {
                     unit_syms_tbl.lookup_decl(fc, target_decl)
                 },
+            );
+    let aug_hash =
+        luna_pipeline
+            .AtomBuild
+            .bind(
+                target_backend.atom_build(opts, .tpde),
+                plan_hash,
+                fc.pool.canonical_decl_key(target_decl),
+                fc.strings.get(sym).unwrap_or(""),
             );
     let atom_key = CguAtomKey {
         domain: plan.effective_domain(),
@@ -2220,6 +2243,7 @@ where
 
     var lowered = Vec<LoweredFlowUnit>.with_capacity(dedup_units.len());
     var dirty_syms = Vec<SymId>.with_capacity(dedup_units.len());
+    let build_digest = target_backend.atom_build(opts, backend);
     var dirty_aug_hashes = Vec<Digest128>.with_capacity(dedup_units.len());
     var dirty_takes_ctx = Vec<bool>.with_capacity(dedup_units.len());
     var dirty_max_frames = Vec<?u32>.with_capacity(dedup_units.len());
@@ -2230,9 +2254,13 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        { InlineHint.always } else { resolved_attrs.inline_hint }
+        {
+            InlineHint.always
+        } else {
+            resolved_attrs.inline_hint
+        }
         var item_plan = resolved_attrs.plan;
-        let aug_hash = item_plan.compute_augment_hash(fc.strings);
+        let plan_hash = item_plan.compute_augment_hash(fc.strings);
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
             _ => return null,
         }
@@ -2250,6 +2278,15 @@ where
             }
         }
         let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
+        let aug_hash =
+            luna_pipeline
+                .AtomBuild
+                .bind(
+                    build_digest,
+                    plan_hash,
+                    fc.pool.canonical_decl_key(decl),
+                    fc.strings.get(sym).unwrap_or(""),
+                );
         let atom_key = CguAtomKey {
             domain: item_plan.effective_domain(),
             role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
@@ -2438,7 +2475,8 @@ where
         dirty_synth_owners.push(su.owner_decl.*);
     }
     let new_rodata =
-        native_rodata.emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+        native_rodata
+            .emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, build_digest, .target = opts.target)!;
     timings.add_codegen_user_us(prof, t_cg);
 
     IncrementalCompileOutput {

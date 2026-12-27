@@ -1,7 +1,16 @@
 {-
     `luna_pipeline` — Explicit Layer 3A public API surface (no wildcard `pub use`).
 -}
-pub use atom.{AtomKind, AtomicCguSet, CguAtomKey, CguAtomMeta, EntryRole}
+pub use atom.{
+    AtomBuild,
+    AtomKind,
+    AtomicCguSet,
+    CguAtomKey,
+    CguAtomMeta,
+    CodeModel,
+    EntryRole,
+    RelocationModel,
+}
 pub use attrs_plan.{
     AnchoredPass,
     AugmentPlan,

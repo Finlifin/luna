@@ -162,7 +162,28 @@ pub pure fn features_for_target(
     backend: BackendKind,
     target: TargetSpec,
     cpu: TargetCpuProfile,
-) -> PipelineIsaMask = pipeline_features_for_target(backend, target, cpu);
+) -> PipelineIsaMask =
+    pipeline_features_for_target(backend, target, cpu);
+
+-- Keep the atom context aligned with the actual emitter and hydration
+-- defaults. Native Mach-O executables are PIE, ELF defaults to ET_EXEC.
+fn atom_build(opts: SessionOptions, backend: BackendKind) -> luna_base.Digest128 {
+    let input = luna_pipeline.AtomBuild {
+        target: opts.target,
+        mode: opts.build_mode,
+        features: features_for_target(backend, opts.target, opts.target_cpu),
+        relocation: if opts.target.is_macos() { .pie } else { .fixed },
+        code_model: .small,
+        backend: backend'tag_name,
+        cpu: opts.target_cpu'tag_name,
+        opt_level: opts.opt_level,
+        opt_size: opts.opt_size,
+        thin_lto: opts.thin_lto,
+        debug: opts.debug,
+        separate_debug: opts.separate_debug,
+    }
+    input.digest()
+}
 
 pub pure fn data_abs64_reloc_kind(target: TargetSpec) -> u32 {
     target.arch match {
@@ -378,7 +399,8 @@ fn pull_rt_cgus_for_target(
 where
     requires separated(fc, products),
 {
-    opts.target.arch match {
+    let first = products.len();
+    let summary = opts.target.arch match {
         .x86_64 => {
             let x86_feats = x86_features_for(opts.target_cpu);
             pull_required_rt_cgus_x86_64(
@@ -388,7 +410,7 @@ where
                 uses_capturing_continuations,
                 x86_feats.avx2,
                 .target = opts.target,
-            )
+            )!
         },
         .aarch64 =>
             pull_required_rt_cgus_aarch64(
@@ -397,9 +419,18 @@ where
                 entry_sym,
                 uses_capturing_continuations,
                 .opts = opts,
-            ),
+            )!,
         _ => Vec<PulledRtSummary>.new(),
     }
+    let build = atom_build(opts, native_pipeline.active_backend(.build_cmd(.native_object), opts));
+    for i in first..products.len() {
+        let item = products[i];
+        let name = native_pipeline_hydrate.primary_export_name(fc, item);
+        let key = item.header.key.*;
+        item.header.key.augment_hash.* =
+            luna_pipeline.AtomBuild.bind(build, key.augment_hash, key.physical.dispatch_hash, name);
+    }
+    summary
 }
 
 -- ── Unit Tests ───────────────────────────────────────────────────────────────
@@ -538,4 +569,20 @@ test target_backend_llvm_emits_aarch64_linux_and_darwin_ir {
     let dump_darwin = driver_darwin.execute_semantic(.dump_cmd(.llvm), req).unwrap();
     std.panic.assert_eq(dump_darwin.exit_code, 0i32);
     std.panic.assert(dump_darwin.payload.as_str().contains("aarch64"));
+}
+
+test atom_build_tracks_active_target_features_build_mode_and_backend {
+    var opts = SessionOptions.default_options();
+    opts.target = TargetSpec.host_x86_64_linux();
+    opts.target_cpu = .baseline;
+    let base = atom_build(opts, .tpde);
+    opts.target_cpu = .x86_64_v3;
+    std.panic.assert(base != atom_build(opts, .tpde));
+    opts.target_cpu = .baseline;
+    opts.build_mode = .release_safe;
+    std.panic.assert(base != atom_build(opts, .tpde));
+    opts.build_mode = .debug;
+    std.panic.assert(base != atom_build(opts, .max_opt));
+    opts.target = TargetSpec.aarch64_apple_darwin();
+    std.panic.assert(base != atom_build(opts, .tpde));
 }

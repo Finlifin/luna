@@ -413,14 +413,16 @@ fn compute_config_digest(
     abi_hash: Digest128,
 ) -> Digest128 {
     var h = FastHasher128.new();
-    h.write_str("flhp-config/v2");
+    h.write_str("flhp-config/v3");
     let cfg = proj.configuration.*.bytes;
     h.write_bytes(cfg.as_slice());
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build =
+        target_backend
+            .atom_build(opts, native_pipeline.active_backend(.build_cmd(.native_object), opts))
+            .bytes;
+    h.write_bytes(build.as_slice());
     h.write_str(opts.hydrate_mode'tag_name);
     h.write_u64(req.entry.len().as(u64));
     h.write_str(req.entry);
@@ -450,12 +452,14 @@ fn snapshot_path(
     abi_hash: Digest128,
 ) -> String {
     var h = FastHasher128.new();
-    h.write_str("flhp-snap-path/v2");
+    h.write_str("flhp-snap-path/v3");
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build =
+        target_backend
+            .atom_build(opts, native_pipeline.active_backend(.build_cmd(.native_object), opts))
+            .bytes;
+    h.write_bytes(build.as_slice());
     h.write_u64(req.entry.len().as(u64));
     h.write_str(req.entry);
     h.write_u64(output_path.len().as(u64));
@@ -480,13 +484,12 @@ fn compute_req_env_digest(
         _ => return null,
     }
     var h = FastHasher128.new();
-    h.write_str("flhp-req-env/v2");
+    h.write_str("flhp-req-env/v3");
     let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
     h.write_str(cmd'tag_name);
-    h.write_str(opts.backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
+    let build = target_backend.atom_build(opts, native_pipeline.active_backend(cmd, opts)).bytes;
+    h.write_bytes(build.as_slice());
     h.write_str(opts.hydrate_mode'tag_name);
     h.write_str(opts.build_mode'tag_name);
     h.write_u32(opts.no_sysroot.select(1u32, 0u32));

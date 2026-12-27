@@ -2476,6 +2476,7 @@ fn certify_user_closure_bounds(
             CguMetricCert
                 .seal(
                     m.atom_key.*,
+                    fc.pool.canonical_decl_key(m.decl.*),
                     m.frame_bytes.*,
                     closure.bounded_stack_bytes,
                     m.code_bytes.*,

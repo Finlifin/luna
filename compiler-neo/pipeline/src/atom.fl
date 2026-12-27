@@ -4,7 +4,17 @@
     256-declaration LLVM bucketing.
 -}
 use ids.{CguAtomId, DomainId, HydrateGroupId}
-use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, ModuleId, PackageId, SymId}
+use luna_base.{
+    Blake3Hasher,
+    BuildMode,
+    DeclId,
+    Digest128,
+    Digest256,
+    ModuleId,
+    PackageId,
+    SymId,
+    TargetSpec,
+}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
@@ -89,6 +99,86 @@ unsafe impl Send for EntryRole {}
 
 unsafe impl Sync for EntryRole {}
 
+pub enum RelocationModel {
+    fixed,
+    pic,
+    pie,
+}
+
+derive Clone, Copy, Eq, Debug for RelocationModel;
+
+pub enum CodeModel {
+    small,
+    medium,
+    large,
+}
+
+derive Clone, Copy, Eq, Debug for CodeModel;
+
+-- The target layout describes the platform, not which optional ISA
+-- features, optimization policy or relocation model this build chose.
+pub struct AtomBuild {
+    pub target: TargetSpec,
+    pub features: target_spec.IsaFeatureMask,
+    pub mode: BuildMode,
+    pub relocation: RelocationModel,
+    pub code_model: CodeModel,
+    pub backend: str,
+    pub cpu: str,
+    pub opt_level: u8,
+    pub opt_size: u8,
+    pub thin_lto: bool,
+    pub debug: luna_iir.DebugLevel,
+    pub separate_debug: bool,
+}
+
+derive Clone, Copy for AtomBuild;
+
+fn text(h: *Blake3Hasher, value: str) {
+    h.write_u64(value.byte_length());
+    h.write_str(value);
+}
+
+impl AtomBuild {
+    pub fn digest(self) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.atom-build.v1");
+        text(h.ref, self.target.arch'tag_name);
+        text(h.ref, self.target.os'tag_name);
+        text(h.ref, self.target.env'tag_name);
+        text(h.ref, self.target.object_format'tag_name);
+        text(h.ref, self.target.endian'tag_name);
+        h.write_u32(self.target.pointer_bits.as(u32));
+        h.write_u64(self.features.bits());
+        text(h.ref, self.mode'tag_name);
+        text(h.ref, self.relocation'tag_name);
+        text(h.ref, self.code_model'tag_name);
+        text(h.ref, self.backend);
+        text(h.ref, self.cpu);
+        h.write_u32(self.opt_level.as(u32));
+        h.write_u32(self.opt_size.as(u32));
+        h.write_u32(self.thin_lto.select(1u32, 0u32));
+        text(h.ref, self.debug'tag_name);
+        h.write_u32(self.separate_debug.select(1u32, 0u32));
+        h.finish_128()
+    }
+
+    -- Fold the session digest into each atom's existing fixed-width
+    -- augmentation field. No process-local ID enters the serialized seal.
+    pub fn bind(build: Digest128, plan: Digest128, owner: Digest128, symbol: str) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.pipeline.bound-augmentation.v1");
+        let context = build.bytes;
+        let attrs = plan.bytes;
+        let decl = owner.bytes;
+        h.write_bytes(context.as_slice());
+        h.write_bytes(attrs.as_slice());
+        h.write_bytes(decl.as_slice());
+        text(h.ref, symbol);
+        h.finish_128()
+    }
+}
+
 pub struct CguAtomKey {
     pub domain: DomainId,
     pub role: EntryRole,
@@ -125,23 +215,24 @@ impl Ord for CguAtomKey {
 }
 
 impl CguAtomKey {
-    pub fn digest_256(self) -> Digest256 {
+    pub fn digest_256(self, declaration: Digest128) -> Digest256 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.pipeline.atom-key.v1");
+        h.write_str("luna.pipeline.atom-key.v2");
         h.write_u32(self.domain.raw_u16().as(u32));
-        h.write_str(self.kind'tag_name);
-        h.write_str(self.role'tag_name);
+        text(h.ref, self.kind'tag_name);
+        text(h.ref, self.role'tag_name);
         self.role match {
-            .domain_entry(sym) => h.write_u32(sym.raw_u32()),
+            -- The domain entry text is sealed into the augmentation.
             .split_child(idx) => h.write_u32(idx),
             _ => {},
         }
         let aug = self.augment_hash.bytes;
         h.write_bytes(aug.as_slice());
-        h.write_u32(self.physical.decl.raw_u32());
+        let owner = declaration.bytes;
+        h.write_bytes(owner.as_slice());
         let erased = self.physical.erased_abi_args.bytes;
         h.write_bytes(erased.as_slice());
-        h.write_str(self.physical.env_abi_kind'tag_name);
+        text(h.ref, self.physical.env_abi_kind'tag_name);
         let disp = self.physical.dispatch_hash.bytes;
         h.write_bytes(disp.as_slice());
         h.finish_256()

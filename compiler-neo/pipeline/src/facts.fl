@@ -52,6 +52,7 @@ unsafe impl Sync for CguMetricCert {}
 impl CguMetricCert {
     pub fn seal(
         target_key: CguAtomKey,
+        declaration: Digest128,
         frame_bytes: u32,
         bounded_stack_bytes: ?u32,
         code_size_bytes: u32,
@@ -60,8 +61,8 @@ impl CguMetricCert {
         closure_digest: Digest256,
     ) -> Self {
         var h = Blake3Hasher.new();
-        h.write_str("luna.pipeline.cgu-metric-cert.v1");
-        let kd = target_key.digest_256().bytes;
+        h.write_str("luna.pipeline.cgu-metric-cert.v2");
+        let kd = target_key.digest_256(declaration).bytes;
         h.write_bytes(kd.as_slice());
         h.write_u32(frame_bytes);
         if bounded_stack_bytes is b? do {

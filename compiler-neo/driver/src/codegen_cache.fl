@@ -349,19 +349,9 @@ fn decode_env_abi(raw: u8) -> ?EnvAbiKind {
 }
 
 fn hash_atom_key(key: CguAtomKey) -> Digest128 {
-    var h = FastHasher128.new();
-    h.write_str("luna.flinc.atomkey.v1");
-    h.write_u32(key.domain.raw_u16().as(u32));
-    h.write_str(key.kind'tag_name);
-    let aug = key.augment_hash.bytes;
-    h.write_bytes(aug.as_slice());
-    h.write_u32(key.physical.decl.raw_u32());
-    let abi = key.physical.erased_abi_args.bytes;
-    h.write_bytes(abi.as_slice());
-    h.write_u8(encode_env_abi(key.physical.env_abi_kind));
-    let disp = key.physical.dispatch_hash.bytes;
-    h.write_bytes(disp.as_slice());
-    h.finish_128()
+    -- Only synthesized helpers and data use the extras index. Their
+    -- dispatch fingerprint and bound export name survive local renumbering.
+    Digest128.from_blake3_256(key.digest_256(key.physical.dispatch_hash).bytes)
 }
 
 fn is_inc_eligible_build(
@@ -394,20 +384,15 @@ fn inc_bundle_path(
     let stamp = native_hotpatch.compiler_stamp()?;
     let abi = compiler_abi_hash(opts.target);
     var h = FastHasher128.new();
-    h.write_str("luna.flinc.path.v1");
+    h.write_str("luna.flinc.path.v2");
     let sb = stamp.bytes;
     h.write_bytes(sb.as_slice());
     let ab = abi.bytes;
     h.write_bytes(ab.as_slice());
     let cfg = proj.configuration.*.bytes;
     h.write_bytes(cfg.as_slice());
-    h.write_str(backend'tag_name);
-    h.write_u32(opts.opt_level.as(u32));
-    h.write_u32(opts.opt_size.as(u32));
-    h.write_str(opts.target_cpu'tag_name);
-    h.write_str(opts.debug'tag_name);
-    h.write_u32(opts.separate_debug.select(1u32, 0u32));
-    h.write_u32(opts.thin_lto.select(1u32, 0u32));
+    let build = target_backend.atom_build(opts, backend).bytes;
+    h.write_bytes(build.as_slice());
     h.write_u64(opts.hydrate_mem_budget);
     h.write_u64(req.entry.byte_length());
     h.write_str(req.entry);
