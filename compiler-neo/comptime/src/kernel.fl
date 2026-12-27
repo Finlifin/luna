@@ -1223,7 +1223,7 @@ impl Vm {
                 if is_bits {
                     return self.convert_bits(src, dest);
                 }
-                self.convert_numeric(src, dest)#
+                self.convert_numeric(src, dest, x == 6u32)#
             },
 
             20u8 => self.error_result(f, i, tail.as_slice()),

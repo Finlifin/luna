@@ -2512,6 +2512,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     );
             },
 
+            shape.core == TermId.ty_float => {
+                let term = literals.decimal_term(fc, text, negative, .local = self.pt.*.pool_local)!;
+                return self.literal_term(n, term);
+            },
             literals.is_float(shape.core) => {
                 let (op, bits) = if negative {
                     let signed = std.fmt.format("-{}", text);

@@ -85,13 +85,7 @@ impl:floating Vm {
             return error ComptimeErr.HostFailed;
         }
         let exp = dec.exponent();
-        let exp_len = if exp.is_zero() { 0usize } else { exp.limb_count() }
-        return error ComptimeErr.ArenaBudgetExhausted while exp_len > 0x3FFF_FFFFusize;
-        let exp_neg = exp.is_negative() and exp_len > 0usize;
-        let flags_exp =
-            dec.is_negative().select(0x8000_0000u32, 0u32)
-                + exp_neg.select(0x4000_0000u32, 0u32)
-                + exp_len.as(u32);
+        let (flags_exp, exp_len) = dec.frozen_header()!;
         let out =
             self
                 .arena
@@ -249,10 +243,59 @@ impl:floating Vm {
         self.store_float(k, result.ref)
     }
 
+    fn integer_limit(*self, ty: TermId, negative: bool) -> !ComptimeErr ComptimeVal {
+        let shape = self.pool.*.integer_shape(ty).ok_or(ComptimeErr.InvalidValue)!;
+        return self.store_number(BigInt.zero().ref, ty) while negative and not shape.signed;
+        let bits = shape.width.as(usize) - shape.signed.select(1usize, 0usize);
+        let one = BigInt.one()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let power = one.try_shl(bits)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let n = if negative { power.neg_cloned() } else { power.sub(one.ref) }
+        let bound = n! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        self.store_number(bound.ref, ty)
+    }
+
+    -- Primitive float casts truncate toward zero, clamp to the destination
+    -- range and map NaN to zero. Checked conversions retain their own errors.
+    fn primitive_float_cast(
+        *self,
+        ty: TermId,
+        k: u8,
+        value: ComptimeVal,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let shape = self.pool.*.integer_shape(ty).ok_or(ComptimeErr.InvalidValue)!;
+        let n = if k == 10u8 {
+            let dec = self.decode_decimal(value)#!;
+            -- More whole decimal digits than bits cannot fit any destination.
+            if dec.decimal_point() > shape.width.as(i64) {
+                return self.integer_limit(ty, dec.is_negative());
+            }
+            dec.to_bigint_trunc()!
+        } else {
+            let num = self.decoded(k, value)!;
+            return self.store_number(BigInt.zero().ref, ty) while num.class() == .nan;
+            return self.integer_limit(ty, num.is_negative()) while num.class() == .infinity;
+            num.to_int()! {
+                _ => return error ComptimeErr.IntegerOverflow,
+            }
+        }
+        let bits = shape.width.as(usize) - shape.signed.select(1usize, 0usize);
+        if n.bit_len() > bits or (n.is_negative() and not shape.signed) {
+            return self.integer_limit(ty, n.is_negative());
+        }
+        self.store_number(n.ref, ty)
+    }
+
     fn convert_numeric(
         *self,
         value: ComptimeVal,
         ty: TermId,
+        primitive: bool,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         -- This opcode also crosses transparent representation boundaries.
         -- Keep the original encoding until a numeric target is requested.
@@ -303,6 +346,9 @@ impl:floating Vm {
             return self.store_float(k, num.ref);
         }
         if kind(v) is k? do {
+            if primitive and self.pool.*.integer_shape(ty).is_some() {
+                return self.primitive_float_cast(ty, k, v)#;
+            }
             if k == 10u8 {
                 let dec = self.decode_decimal(v)#!;
                 let n = dec.to_bigint_trunc()!;

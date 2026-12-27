@@ -30,21 +30,7 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 fn intern_decimal_term(pool: *SemanticPool, strings: *StringPool, dec: *DecimalValue) -> TermId {
-    let sym = strings.intern_generated(dec.digits()).unwrap();
-    let exp = dec.exponent();
-    let exp_len = if exp.is_zero() { 0usize } else { exp.limb_count() }
-    let exp_neg = exp.is_negative() and exp_len > 0usize;
-    let flags_exp =
-        dec.is_negative().select(0x8000_0000u32, 0u32)
-            + exp_neg.select(0x4000_0000u32, 0u32)
-            + exp_len.as(u32);
-    var words = Vec<u32>.with_capacity(2usize + exp_len);
-    words.push(sym.raw_u32());
-    words.push(flags_exp);
-    for i in 0usize..exp_len {
-        words.push(exp.magnitude_word(i));
-    }
-    pool.intern(RawTermTag.val_decimal, 0u32, words.as_slice())
+    dec.intern(pool, strings).unwrap()
 }
 
 fn eval_with_text(
@@ -235,6 +221,48 @@ test decimal_exact_arithmetic_rounding_conversions_and_formatting {
     -- Truncation to BigInt.
     let neg_tr = neg_55.to_bigint_trunc().unwrap();
     std.panic.assert_eq(neg_tr.to_dec_str().unwrap().as_str(), "-5");
+}
+
+test decimal_machine_casts_truncate_before_saturation_in_both_tiers {
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    let samples = ["9007199254740993.99", "1.0e2000000", "-11.9", "1.0e-2000000"];
+    let targets = [TermId.ty_i64, TermId.ty_i8, TermId.ty_u8, TermId.ty_i8];
+    let expected = [9007199254740993u64, 127u64, 0u64, 0u64];
+    for i in 0usize..samples.len() {
+        let dec = DecimalValue.parse(samples[i].*).unwrap();
+        let literal = intern_decimal_term(pool.ref, strings.ref, dec.ref);
+        var b = builder();
+        let input = b.push_expr(RawOp.lit_term, literal.raw_u32().as(u64), ty(TermId.ty_float));
+        let dest = ty(targets[i].*);
+        let cast = b.push_expr(RawOp.unary_conv, pack_sub(6u8, input.raw_u32()), dest);
+        let want = b.push_expr(RawOp.lit_u64, expected[i].*, dest);
+        let same = b.binary(RawOp.scalar_eq, cast, want, ty(TermId.ty_bool)).unwrap();
+        let body = b.finish(same).unwrap();
+        for tier in [false, true] {
+            std.panic.assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
+        }
+    }
+}
+
+test primitive_float_cast_handles_non_finite_values_in_both_tiers {
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    let inputs = [0x7fc00000u64, 0x7f800000u64, 0xff800000u64, 0xbfc00000u64];
+    let expected = [0i64, 127i64, -128i64, -1i64];
+    for i in 0usize..inputs.len() {
+        var b = builder();
+        let input = b.push_expr(RawOp.lit_f32, inputs[i].*, ty(TermId.ty_f32));
+        let dest = ty(TermId.ty_i8);
+        let cast = b.push_expr(RawOp.unary_conv, pack_sub(6u8, input.raw_u32()), dest);
+        let value = expected[i].*;
+        let want = b.push_expr(RawOp.lit_i64, value'bitvec.as(u64), dest);
+        let same = b.binary(RawOp.scalar_eq, cast, want, ty(TermId.ty_bool)).unwrap();
+        let body = b.finish(same).unwrap();
+        for tier in [false, true] {
+            std.panic.assert_eq(eval_with_text(strings.ref, pool.ref, body.ref, tier).unwrap(), TermId.val_true);
+        }
+    }
 }
 
 test decimal_vm_both_tiers_and_pool_roundtrip {
