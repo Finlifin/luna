@@ -147,9 +147,12 @@ fn solve(
 
 fn append_words(words: *Vec<u32>, data: Slice<u32>) -> !VerifyErr ExtraSlice {
     let start = words.len();
-    return error VerifyErr.CfgMalformed while start + data.len() > u32.MAX.as(usize);
+    let count = data.len();
+    return error VerifyErr.CfgMalformed while start > u32.MAX.as(usize)
+        or count > u32.MAX.as(usize) - start;
+    let span = ExtraSlice.new(start.as(u32), count.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
     words.extend_from_slice(data);
-    ExtraSlice.new(start.as(u32), data.len().as(u32)).ok_or(VerifyErr.CfgMalformed)
+    span
 }
 
 fn encoded_facts(
@@ -1456,9 +1459,10 @@ fn refresh_empty_views(
         let callee? = callee_opt else { continue; }
         let idx? = oracle.lookup(callee) else { continue; }
         continue while not boundary(fc, callee) and (call_projections.declared(fc, callee)!);
-        let draft = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
-        for j in 0usize..draft.facts.len() {
-            let fact = draft.facts.get(j).unwrap();
+        let count = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!.facts.len();
+        for j in 0usize..count {
+            let draft = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
+            let fact = draft.facts.get(j).ok_or(VerifyErr.CfgMalformed)!;
             let member? = fact.place.projection else { continue; }
             let iface? = owning_trait(fc, member) else { continue; }
             check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;

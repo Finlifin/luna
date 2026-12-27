@@ -13,7 +13,7 @@ use graphs.{DependencyGraph, ResourceGraph, Slot}
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp, WitnessIdx}
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, SemanticPool, TermId}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use oracle.{Behavior, Draft, Oracle}
 use passes.{CleanupSite, VerifyErr, fcu_verify_outcomes}
 use places.{Action, Fact, Place}
@@ -54,7 +54,8 @@ struct Analysis {
     isolated_exprs: Vec<bool> = Vec<bool>.new(),
     empty_views: ?*pipeline.EmptyViews = null,
     ptc: ?*luna_resolution.PtcSolver = null,
-    copy_locals: Slice<bool> = Slice<bool>.empty(),
+    copy_locals: Vec<bool> = Vec<bool>.new(),
+    cleanup_paths: Vec<u32> = Vec<u32>.new(),
     hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     scratch_origins: Vec<Place> = Vec<Place>.new(),
     specialize_depth: u32 = 0u32,
@@ -188,10 +189,46 @@ where
     false
 }
 
+-- An accessor may return an address rooted in an aggregate (for example
+-- a guard borrowing a stored collection). Loading an entire polymorphic
+-- element through it carries the element sources inside that aggregate,
+-- not the address itself. Keep every matching source, and require an
+-- automatic element bound at both boundaries. A newly borrowed pointer,
+-- a mixed join or an explicit contract never takes this path.
+fn record_stored_element(
+    ctx: *Analysis,
+    graph: *DependencyGraph,
+    value: ExprId,
+    at: ExprId,
+    owner: Place,
+) -> !VerifyErr bool {
+    let resources = ctx.output.resources;
+    return false while not resources.element_bound.* or resources.explicit_return.*
+        or owner.root != .param or owner.depth == 0u32 or owner.indirect != 0u32
+        or owner.carried or owner.projection.is_some()
+        or not graph.projected_result(.register(value), owner, .whole_element = true);
+    let signature? = resources.default_signature.* else { return false; }
+    let result = signatures.term(ctx.fc.*.pool, signature, 0usize)!;
+    return false while not element_origins.is_generic_return(ctx.fc.*.pool, result);
+    let roots = element_origins.transport(ctx.fc.*, result, signature)!;
+    let created = graph.origin(.register(value), owner);
+    var found = false;
+    for j in 0usize..roots.len() {
+        let source = roots.get(j).unwrap();
+        continue while not owner.covers(source) or source.depth <= owner.depth or source.indirect == 0u32;
+        resources.record(
+            Fact { action: .returned, place: source }, at, .created = created, .fc = ctx.fc.*, .body = ctx.body.*,
+        )!;
+        found = true;
+    }
+    found
+}
+
 fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
     graph.origins_into(.register(value), at, ctx.scratch_origins)!;
     for i in 0usize..ctx.scratch_origins.len() {
         let p = ctx.scratch_origins.get(i).unwrap();
+        continue while record_stored_element(ctx, graph, value, at, p)!;
 
         -- Open value parameters conservatively carry views at entry. A
         -- branch proving T == u32, for example, delivers an independent
@@ -503,6 +540,7 @@ fn params_share_type_var(
     .actual_dst: ?TermId = null,
     .actual_src: ?TermId = null,
     .clone_trait: ?DeclId = null,
+    .drop_trait: ?DeclId = null,
 ) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while pool.tag_of(fn_sig) != RawTermTag.function;
@@ -572,7 +610,8 @@ fn params_share_type_var(
         -- of the value being stored. Match type_can_hold_views while
         -- retaining independent view protocols and pointer fields.
         return true while stored != supplied
-            or not alias_domain.closed_scalar_storage(fc, stored, .clone_trait = clone_trait);
+            or not alias_domain
+                .closed_scalar_storage(fc, stored, .clone_trait = clone_trait, .drop_trait = drop_trait);
     }
     false
 }
@@ -598,6 +637,7 @@ fn type_can_hold_views(
             );
         }
     }
+    return false while alias_domain.scalar_marker_record(fc, ty, drop_trait, clone_trait);
     return true while not element_origins.dependency_free(fc, ty, .transported = true);
     let empty = Slice<TermId>.empty();
     if tag matches .nominal or .nominal_nullary or .normal_form_type {
@@ -909,19 +949,36 @@ impl Analysis {
         }
     }
 
+    -- A field address and a pointer loaded through another object
+    -- cannot establish that this operand denotes the whole local.
+    fn packed_address(*self, graph: *DependencyGraph, x: ExprId) -> ?Place {
+        let body = self.body.*;
+        let operand = BodyExprView<.body = body> { id: x }
+        let .memory(.unary { op: .address_of, value }) = operand else { return null; }
+        let source = BodyExprView<.body = body> { id: value }
+        let .local_read(local) = source else { return null; }
+        return null while graph.has_origin(.payload(local));
+        Place { root: .stack, ordinal: local.raw_u32() }
+    }
+
     fn aggregate(
         *self,
         graph: *DependencyGraph,
         id: ExprId,
         items: ExtraSlice,
         stride: usize,
+        .record: bool = false,
         .track_isolated: bool = false,
     ) -> !VerifyErr void {
         let body = self.body.*;
         var all_isolated = track_isolated;
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
-            graph.transfer(.register(x), .register(id), id, .pack = true)!;
+            let address = self.packed_address(graph, x);
+            graph.transfer(
+                .register(x), .register(id), id, .pack = true, .whole_address = address,
+                .record_field = if record { i.as(u32) } else { null },
+            )!;
             if
                 all_isolated
                     and (not self.isolated_exprs.get(x.index()).unwrap_or(false)
@@ -1325,16 +1382,17 @@ impl Analysis {
             .aggregate(
                 .object { fields },
             ) => self.aggregate(graph, id, fields, 2usize, .track_isolated = true)!,
-            .aggregate(.record { decl: _, fields })
-            or .aggregate(
+            .aggregate(.record { decl: _, fields }) =>
+                self.aggregate(graph, id, fields, 1usize, .record = true, .track_isolated = true)!,
+            .aggregate(
                 .variant { decl: _, index: _, fields },
             ) => self.aggregate(graph, id, fields, 1usize, .track_isolated = true)!,
             .control_flow(.ret(x?)) => returned(self, graph, x, id)!,
             .control_flow(.branch { condition: _, yes, no }) => {
-                graph.transfer(.register(yes), reg, id)!;
+                graph.transfer(.register(yes), reg, id, .forward_record = true)!;
 
                 if no is other? do {
-                    graph.transfer(.register(other), reg, id)!;
+                    graph.transfer(.register(other), reg, id, .forward_record = true)!;
                 }
             },
 
@@ -1443,7 +1501,9 @@ impl Analysis {
     -- A constructor has no storage of its own at this call. Consume its
     -- tag and field in the formal path before reaching the actual operand.
     -- Inactive variants have no source, even if their field numbers agree.
-    fn projected_input(*self, actual: ExprId, path: Place) -> !VerifyErr ?Tuple<ExprId, u32> {
+    fn projected_input(
+        *self, graph: *DependencyGraph, actual: ExprId, path: Place,
+    ) -> !VerifyErr ?Tuple<ExprId, u32> {
         let body = self.body.*;
         var value = actual;
         var left = path.depth;
@@ -1453,6 +1513,27 @@ impl Analysis {
             let index = path.field_from_end(head);
             let v = BodyExprView<.body = body> { id: value }
             v match {
+                -- A stored aggregate has already been evaluated. Select
+                -- its original operand only for a single immutable binding
+                -- which has never been exposed by address. Without live
+                -- operand evidence, retain the conservative aggregate.
+                .local_read(local) => {
+                    let meta? = body.locals_slice().get(local.index()) else { break; }
+                    break while meta.is_param or meta.is_env_param or meta.is_mutable;
+                    if self.bindings.is_empty() { self.bindings.* = index_bindings(body); }
+                    let binding? = self.bindings.get(local.index()) else { break; }
+                    break while binding.exposed;
+                    let init? = binding.value else { break; }
+                    break while init.index() >= value.index() or body.ty_of(init) != meta.ty;
+                    let source = BodyExprView<.body = body> { id: init }
+                    let .aggregate(.record { decl: _, fields }) = source else { break; }
+                    break while index.as(usize) >= fields.len_usize();
+                    let operand = extra_expr(body, fields, index.as(usize))!;
+                    break while not graph.has_origin(.register(operand))
+                        or not graph.has_origin(.register(value));
+                    left -= 1u32;
+                    value = operand;
+                },
                 -- Optional and error injections introduce the same two
                 -- path segments as a unary variant. Consume only a complete
                 -- payload selector, never an indirection or a row coercion.
@@ -1548,11 +1629,25 @@ impl Analysis {
             extra_expr(body, site.environments, k)!
         }
 
-        let (operand, left)? = self.projected_input(actual, p)! else { return out; }
+        let (operand, left)? = self.projected_input(graph, actual, p)! else { return out; }
         let paths = graph.origins(.register(operand), id)!;
         for i in 0usize..paths.len() {
             let source = paths.get(i).unwrap();
-            var mapped = if left == p.depth {
+            -- After control-flow joins there may be no single constructor
+            -- to inspect. The field belongs to the record, not the source
+            -- object. A conflicting selector cannot narrow the kill.
+            var remaining = left;
+            if left != 0u32 and builtin.math.bit_and(p.indirect.wrapping_shr(left - 1u32), 1u32) == 0u32 {
+                if graph.record_selector(.register(operand), source) is selector? do {
+                    if selector == u32.MAX {
+                        remaining = 0u32;
+                    } else {
+                        continue while selector != p.field_from_end(left - 1u32);
+                        remaining -= 1u32;
+                    }
+                }
+            }
+            var mapped = if remaining == p.depth {
                 p.rebase(source, id)! {
                     .MemoryBudgetExceeded(at) => {
                         return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
@@ -1561,7 +1656,7 @@ impl Analysis {
                     err => return error err,
                 }
             } else {
-                p.tail(left, source, id)! {
+                p.tail(remaining, source, id)! {
                     .MemoryBudgetExceeded(at) => {
                         return error VerifyErr.MemoryBudgetExceeded(at) while not widen_budget;
                         source
@@ -2399,7 +2494,7 @@ impl Analysis {
             let formal = d.renewed_results.get(i).unwrap();
             if d.renewed_results.len() > 1usize {
                 let input = site.argument(self.body.*, formal.ordinal.as(usize))!;
-                let (operand, _)? = self.projected_input(input, formal)! else { continue; }
+                let (operand, _)? = self.projected_input(graph, input, formal)! else { continue; }
                 var root_op = operand;
                 for _ in 0usize..Place.MAX_DEPTH.as(usize) {
                     let source = self.body.*;
@@ -2449,6 +2544,35 @@ impl Analysis {
         } else {
             false
         }
+        -- An explicit source on a polymorphic result restricts the views
+        -- carried by R. A scalar instantiation has no such dependency.
+        -- Keep concrete return contracts and opaque descriptors, including
+        -- scalar-backed views whose storage is described by a spec.
+        var scalar_instance = false;
+        if d.declared_bound and not d.transports_elements {
+            for i in 0usize..d.facts.len() {
+                continue while d.facts.get(i).unwrap().action != .returned;
+                let fc = self.fc.*;
+                let signature? = callee_fn_signature(fc, self.body.*, site, d.ref)! else { break; }
+                let result = signatures.term(fc.pool, signature, 0usize)!;
+                break while not element_origins.is_generic_return(fc.pool, result);
+                let ty? = self.body.*.ty_of(id) else { break; }
+                -- The reach qualifier is the very obligation being checked.
+                -- Inspect the instantiated representation underneath, keeping
+                -- both runtime identities and every possible error payload.
+                let core = alias_domain.peel_type(fc.pool, ty.core);
+                scalar_instance =
+                    element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
+                        and not alias_domain.nominal_has_memory_view_spec(
+                            fc,
+                            core,
+                            Slice<TermId>.empty(),
+                            0u32,
+                            .ignore_trait = self.output.resources.clone_trait.*,
+                        );
+                break;
+            }
+        }
         let empty_elements =
             (d.transports_elements
                 and not (type_can_hold_views(
@@ -2458,7 +2582,8 @@ impl Analysis {
                     self.output.resources.clone_trait.*,
                     0u32,
                 )!))
-                or ((not d.declared_bound or d.parametric_returns) and call_scalar_result);
+                or ((not d.declared_bound or d.parametric_returns) and call_scalar_result)
+                or scalar_instance;
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
             if fact.action == .drop_outcomes {
@@ -2684,6 +2809,7 @@ impl Analysis {
                     .actual_dst = pointee_core,
                     .actual_src = other_core,
                     .clone_trait = self.output.resources.clone_trait.*,
+                    .drop_trait = self.output.resources.drop_trait.*,
                 )!);
                 var other_origins = graph.origins(.register(other_actual), id)!;
                 if other_origins.is_empty() {
@@ -2801,7 +2927,8 @@ fn index_bindings(body: *BodyIr) -> Vec<PointerBinding> {
     }
     for i in 0usize..body.expr_count() {
         let op = body.ops_slice()[i].*;
-        continue while not (op matches .let_op or .assign_local or .address_of);
+        continue while not (op matches .let_op or .assign_local or .assign_place
+            or .assign_field or .assign_index or .address_of);
         let id = ExprId.new(i.as(u32)).unwrap();
         let node = BodyExprView<.body = body> { id: id }
         node match {
@@ -2813,7 +2940,8 @@ fn index_bindings(body: *BodyIr) -> Vec<PointerBinding> {
                 }
                 slot.value.* = value;
             },
-            .local_write(.assign { local, ... }) => {
+            .local_write(.assign { local, ... }) or .local_write(.place { local, ... })
+            or .memory(.store_field { local, ... }) or .memory(.store_index { local, ... }) => {
                 if local.index() < slots.len() {
                     slots[local.index()].exposed.* = true;
                 }
@@ -3095,11 +3223,10 @@ fn run_region(
     ctx: *Analysis,
     cfg: *Cfg,
     sites: Slice<CleanupSite>,
-    paths: Slice<u32>,
     region: Region,
     table: *FlowTable,
     work: *Worklist,
-    .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
+    .projected_drops: ?*Vec<Fact> = null,
 ) -> !VerifyErr void {
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
@@ -3146,6 +3273,11 @@ fn run_region(
             ctx.step(state.ref, id, cfg)!;
 
             if has_sites {
+                let projections = if projected_drops is facts? do {
+                    facts.as_slice()
+                } else {
+                    Slice<Fact>.empty()
+                }
                 let first = table.first.get(cur).unwrap();
                 if first.is_some() {
                     -- A failed propagation or abandoned effect leaves this
@@ -3155,12 +3287,12 @@ fn run_region(
                     while scan is j? do {
                         if sites[j].runs_on_unwind.* {
                             var exiting = state.copy();
-                            cleanup_chain(ctx, table, exiting.ref, id, scan, true, sites, paths, projected_drops)!;
+                            cleanup_chain(ctx, table, exiting.ref, id, scan, true, sites, ctx.cleanup_paths.as_slice(), projections)!;
                             break;
                         }
                         scan = table.next.get(j).unwrap();
                     }
-                    cleanup_chain(ctx, table, state.ref, id, first, false, sites, paths, projected_drops)!;
+                    cleanup_chain(ctx, table, state.ref, id, first, false, sites, ctx.cleanup_paths.as_slice(), projections)!;
                 }
             }
             if ctx.root.* != id {
@@ -3270,6 +3402,14 @@ fn analyze(
     let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
     let id = body.owner.*;
     let requirement = conformance.requirement(fc, id)!;
+    -- Every region shares these frozen cleanup coordinates. Snapshot
+    -- them once before any analysis can grow the effect tables.
+    var frozen_copy = Vec<bool>.with_capacity(copy_locals.len());
+    frozen_copy.extend_from_slice(copy_locals);
+    var frozen_paths = Vec<u32>.with_capacity(paths.len());
+    frozen_paths.extend_from_slice(paths);
+    var frozen_drops = Vec<Fact>.with_capacity(projected_drops.len());
+    frozen_drops.extend_from_slice(projected_drops);
     sig.missing.clear();
 
     let is_interface = if fc.decls.metadata(id).is_some() {
@@ -3286,6 +3426,7 @@ fn analyze(
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
         interface: is_interface,
         explicit_return: sig.declares_reach.*,
+        element_bound: sig.transports_elements.*,
         pure_call: sig.pure_call.*,
         requirement: requirement,
         collect_returns: true,
@@ -3392,7 +3533,8 @@ fn analyze(
     for _ in 0usize..count {
         ctx.isolated_exprs.push(false);
     }
-    ctx.copy_locals = copy_locals;
+    ctx.copy_locals = frozen_copy;
+    ctx.cleanup_paths = frozen_paths;
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
             ctx.local_arms.push(null);
@@ -3448,7 +3590,7 @@ fn analyze(
         ctx.escaping_exit = false;
         ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;
-        run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
+        run_region(ctx.ref, cfg, sites, region, table.ref, work.ref)!;
         let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
         ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
@@ -3488,11 +3630,10 @@ fn analyze(
         ctx.ref,
         cfg,
         sites,
-        paths,
         cfg.regions[0usize].*,
         table.ref,
         work.ref,
-        .projected_drops = projected_drops,
+        .projected_drops = frozen_drops.ref,
     )!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());

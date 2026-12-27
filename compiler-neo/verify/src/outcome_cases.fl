@@ -514,8 +514,9 @@ impl Entry {
             continue while arm.body != child or not arm.reachable;
             let tag? = arm_tag(body, arm.pattern)! else { return; }
             self.choices.push(path.project(tag, source)!);
-            let roots = [path];
-            contracts.projected(body, plan, roots.as_slice(), source, scope)!;
+            var roots = Vec<Place>.with_capacity(1usize);
+            roots.push(path);
+            contracts.projected(body, plan, roots.ref, source, scope)!;
             return;
         }
     }
@@ -965,13 +966,16 @@ fn lower_limit(body: *BodyIr, id: ExprId, encoding: *Encoding) -> ?Limit {
 
 fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> bool {
     return false while not outer.choices.* or outer.external.*;
+    -- Keep the actual type substitution stable across recipe writes.
+    var actuals = Vec<TypeRef>.new();
+    actuals.extend_from_slice(outer.actuals.*);
     let context = Encoding {
         choices: false,
         methods: outer.methods.*,
         pool: outer.pool.*,
         inputs: outer.inputs.*,
         call: outer.call.*,
-        actuals: outer.actuals.*,
+        actuals: actuals.as_slice(),
     }
     let bound? = lower_limit(body, id, context.ref) else { return false; }
     return false while not encode_projection(bound.source, context.ref, out);

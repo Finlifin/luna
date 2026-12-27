@@ -158,6 +158,7 @@ struct ResourceGraph {
     explicit: bool = false,
     interface: bool = false,
     explicit_return: bool = false,
+    element_bound: bool = false,
     missing_return: ?MemoryIssue = null,
     collect_returns: bool = false,
     missing: Vec<Place> = Vec<Place>.new(),
@@ -372,10 +373,6 @@ impl ResourceGraph {
         id: ExprId,
         .fc: ?*luna_fcu.Fcu = null,
     ) -> !VerifyErr void {
-        for i in 0usize..origins.len() {
-            let source = origins[i].*;
-            self.record(Fact { action: .trait_effect, place: source, target: member }, id, .fc = fc)!;
-        }
         if origins.is_empty() {
             self
                 .record(
@@ -383,6 +380,17 @@ impl ResourceGraph {
                     id,
                     .fc = fc,
                 )!;
+            return;
+        }
+        if origins.len() == 1usize {
+            let source = origins[0usize].*;
+            return self.record(Fact { action: .trait_effect, place: source, target: member }, id, .fc = fc);
+        }
+        var sources = Vec<Place>.with_capacity(origins.len());
+        sources.extend_from_slice(origins);
+        for i in 0usize..sources.len() {
+            let source = sources.get(i).unwrap();
+            self.record(Fact { action: .trait_effect, place: source, target: member }, id, .fc = fc)!;
         }
     }
 
@@ -813,6 +821,14 @@ struct Link {
     -- layout of their storage. A copy or a spill cannot restore that layout.
     repacked: bool = false,
 
+    -- This operand is the address of the entire object. Transfer the
+    -- proof only through whole-value copies and intersect it at joins.
+    packed_address: bool = false,
+
+    -- Direct record field contributing this origin. A join of differently
+    -- numbered fields loses the selector but retains the dependency.
+    record_field: ?u32 = null,
+
     -- The destination of a store through an address field is the
     -- pointed-to storage, not the field holding that address. The owner
     -- retains the stored dependencies until it is overwritten or killed.
@@ -995,6 +1011,10 @@ impl DependencyGraph {
         merged.transported_element = existing.transported_element and link.transported_element;
         merged.whole_element = existing.whole_element and link.whole_element;
         merged.indirect_storage = existing.indirect_storage and link.indirect_storage;
+        merged.packed_address = existing.packed_address and link.packed_address;
+        if existing.record_field != link.record_field {
+            merged.record_field = u32.MAX;
+        }
         if
             existing.killed.is_none()
                 and (link.killed.is_some()
@@ -1291,6 +1311,8 @@ impl DependencyGraph {
         place: Place,
         .structural: bool = false,
         .repacked: bool = false,
+        .packed_address: bool = false,
+        .record_field: ?u32 = null,
         .indirect_storage: bool = false,
         .capture_entry: bool = false,
         .projected_result: bool = false,
@@ -1315,6 +1337,8 @@ impl DependencyGraph {
                         whole_element: transported_element and whole_element,
                         structural: structural,
                         repacked: repacked,
+                        packed_address: packed_address,
+                        record_field: record_field,
                         indirect_storage: indirect_storage,
                         layout_owner: layout_owner,
                         created: origin,
@@ -1322,7 +1346,7 @@ impl DependencyGraph {
                 );
     }
 
-    fn projected_result(*self, slot: Slot, place: Place) -> bool {
+    fn projected_result(*self, slot: Slot, place: Place, .whole_element: bool = false) -> bool {
         var found = false;
         self.ensure_slots();
         let limit = self.edges.len();
@@ -1332,7 +1356,12 @@ impl DependencyGraph {
             row = self.find_slot(slot, i);
             let edge = self.edges.get(i).unwrap();
             continue while edge.place != place;
-            return false while not edge.projected_result;
+            if whole_element {
+                return false while not edge.transported_element or not edge.whole_element
+                    or edge.layout_owner.is_some() or edge.repacked;
+            } else {
+                return false while not edge.projected_result;
+            }
             found = true;
         }
         found
@@ -1361,6 +1390,9 @@ impl DependencyGraph {
         .sum_payload: bool = false,
         .project: ?u32 = null,
         .pack: bool = false,
+        .whole_address: ?Place = null,
+        .record_field: ?u32 = null,
+        .forward_record: bool = false,
         .value_field: bool = false,
         .layout: bool = false,
         .indirect_store: bool = false,
@@ -1401,6 +1433,8 @@ impl DependencyGraph {
                 region = link.place;
             }
             let fresh = layout or (source matches .payload(_));
+            let preserves_record = (preserve or forward_record) and not fresh and not indirect_store
+                and component.is_none() and project.is_none();
             self
                 .depend(
                     target,
@@ -1415,11 +1449,38 @@ impl DependencyGraph {
                         and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
                     .repacked = pack or (link.repacked and (project.is_none() or value_field)),
+                    .packed_address = not fresh and not indirect_store and component.is_none()
+                        and project.is_none() and link.layout_owner.is_none()
+                        and ((pack and whole_address == p) or (preserves_record and link.packed_address)),
+                    .record_field = if pack {
+                        if record_field.is_some() and link.repacked { u32.MAX } else { record_field }
+                    } else if preserves_record {
+                        link.record_field
+                    } else {
+                        null
+                    },
                     .indirect_storage = indirect_store,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
                 );
         }
+    }
+
+    fn record_selector(*self, source: Slot, place: Place) -> ?u32 {
+        self.ensure_slots();
+        var found: ?u32 = null;
+        var seen = false;
+        var row = self.find_slot(source, usize.MAX);
+        while row < self.edges.len() {
+            let i = row;
+            row = self.find_slot(source, i);
+            let edge = self.edges[i].*;
+            continue while edge.place != place;
+            return u32.MAX while seen and found != edge.record_field;
+            seen = true;
+            found = edge.record_field;
+        }
+        found
     }
 
     fn intact(*self, source: Slot) -> bool {
@@ -1565,7 +1626,10 @@ impl DependencyGraph {
                     and link.place.depth < p.depth
                     and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p, .scope = scope);
             continue while not layout_only
-                and (link.structural or ptr_slot)
+                and (link.structural or ptr_slot
+                    or (link.packed_address and link.repacked and not link.indirect_storage
+                        and link.place.depth == 0u32 and p.indirect == 0u32
+                        and p.projection.is_none() and not p.carried))
                 and link.place.covers(p)
                 and link.place.depth < p.depth;
             if not p.overlaps(link.place) and not indirect_dual {
@@ -1845,6 +1909,19 @@ fn indirect_view_covers_kill(view: Place, kill_place: Place) -> bool {
 fn kill_may_invalidate_view(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place, link: Link) -> bool =
     alias_domain.kill_may_invalidate_view(fc, body, p, link);
 
+test whole_element_transport_requires_all_incoming_edges {
+    var graph = DependencyGraph {}
+    let slot = Slot.register(ExprId.new(0u32).unwrap());
+    let place = Place { root: .param, ordinal: 0u32 }
+    std.panic.assert(not graph.projected_result(slot, place, .whole_element = true));
+    graph.depend(slot, place, .transported_element = true);
+    std.panic.assert(graph.projected_result(slot, place, .whole_element = true));
+    var borrowed = DependencyGraph {}
+    borrowed.depend(slot, place);
+    let _ = graph.join(borrowed.ref);
+    std.panic.assert(not graph.projected_result(slot, place, .whole_element = true));
+}
+
 test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {
     var graph = ResourceGraph { explicit: true, interface: true }
     let x = Place { root: .param, ordinal: 0u32 }
@@ -2062,4 +2139,58 @@ test repacked_value_fields_keep_operand_origins_across_loop_joins {
         );
     flow.invalidate(second, site);
     std.panic.assert(flow.origins(record, site) matches error VerifyErr.UseAfterKill(_));
+}
+
+test packed_addresses_keep_only_whole_pointer_evidence {
+    let site = ExprId.new(11u32).unwrap();
+    let operand = Slot.register(ExprId.new(0u32).unwrap());
+    let record = Slot.register(ExprId.new(1u32).unwrap());
+    let saved = Slot.local(LocalIdx.new(2u32).unwrap());
+    let root = Place { root: .stack, ordinal: 0u32 }
+    let field = root.project(0u32, site).unwrap();
+    var flow = DependencyGraph {}
+    flow.depend(operand, root);
+    flow.transfer(operand, record, site, .pack = true, .whole_address = root).unwrap();
+    flow.transfer(record, saved, site, .preserve = true).unwrap();
+
+    -- On one route the same origin lacks whole-object evidence.
+    var mixed = flow.copy();
+    var unknown = DependencyGraph {}
+    unknown.depend(saved, root, .repacked = true);
+    std.panic.assert(mixed.join(unknown.ref));
+    std.panic.assert(not mixed.join(unknown.ref));
+    mixed.invalidate(field, site);
+    std.panic.assert(mixed.origins(saved, site) matches error VerifyErr.UseAfterKill(_));
+
+    -- A direct field address remains a dependency on that field.
+    var narrow = DependencyGraph {}
+    narrow.depend(operand, field);
+    narrow.transfer(operand, record, site, .pack = true).unwrap();
+    narrow.transfer(record, saved, site, .preserve = true).unwrap();
+    narrow.invalidate(field, site);
+    std.panic.assert(narrow.origins(saved, site) matches error VerifyErr.UseAfterKill(_));
+
+    flow.invalidate(field, site);
+    std.panic.assert_eq(flow.origins(saved, site).unwrap().get(0usize).unwrap(), root);
+    flow.invalidate(root, site);
+    std.panic.assert(flow.origins(saved, site) matches error VerifyErr.UseAfterKill(_));
+}
+
+test record_selectors_survive_merges_without_inventing_field_indices {
+    let site = ExprId.new(10u32).unwrap();
+    let input = Slot.register(ExprId.new(1u32).unwrap());
+    let value = Slot.register(ExprId.new(2u32).unwrap());
+    let result = Slot.register(ExprId.new(3u32).unwrap());
+    let source = Place { root: .stack, ordinal: 1u32 }
+    var first = DependencyGraph {}
+    first.depend(input, source);
+    var second = first.copy();
+    first.transfer(input, value, site, .pack = true, .record_field = 0u32).unwrap();
+    first.transfer(value, result, site, .forward_record = true).unwrap();
+    std.panic.assert(first.record_selector(result, source) == 0u32);
+    second.transfer(input, value, site, .pack = true, .record_field = 1u32).unwrap();
+    second.transfer(value, result, site, .forward_record = true).unwrap();
+    std.panic.assert(first.join(second.ref));
+    std.panic.assert(not first.join(second.ref));
+    std.panic.assert(first.record_selector(result, source) == u32.MAX);
 }

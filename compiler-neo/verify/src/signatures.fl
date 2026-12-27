@@ -1261,7 +1261,9 @@ fn project_field_ref(fc: *Fcu, owner: luna_pool.TypeRef, index: u32) -> ?luna_po
             .try_instantiate(luna_pool.TypeRef.with_env(child, cur.env), Slice<luna_pool.TypeRef>.empty())
             .unwrap();
     }
-    let fields = luna_resolution.resource_fields(fc, cur, .all_layouts = true)! {
+    -- Flattened enum alternatives and shared storage do not provide
+    -- product ordinals. Leave those receivers abstract.
+    let fields = luna_resolution.resource_fields(fc, cur, .require_resolved = true)! {
         _ => return null,
     }
     fields.get(index.as(usize))
@@ -1277,8 +1279,47 @@ fn project_place_type(fc: *Fcu, base_ty: luna_pool.TypeRef, place: Place) -> ?lu
         offset -= 1u32;
         if builtin.math.bit_and(place.indirect.wrapping_shr(offset), 1u32) != 0u32 {
             cur = pointer_subject_ref(fc, cur)?;
+            continue;
+        }
+        -- A projected address stays an address. The path to p.field
+        -- carries no explicit dereference step, even when field is
+        -- itself a pointer. A subsequent .* peels only this new layer.
+        let address = pointer_subject_ref(fc, cur);
+        let owner = address.unwrap_or(cur);
+        let core = memory_flow.argument_carrier(fc.pool, owner.core)! {
+            _ => return null,
+        }
+        let index = place.field_from_end(offset);
+        let tag = fc.pool.tag_of(core);
+        if tag matches .optional or .error_qualified {
+            -- Match BorrowedSum.enter. The variant and its payload form
+            -- one projection. The error arm does not identify a unique
+            -- member of a multi-error row, so keep that view abstract.
+            return null while offset == 0u32;
+            offset -= 1u32;
+            return null while place.field_from_end(offset) != 0u32
+                or builtin.math.bit_and(place.indirect.wrapping_shr(offset), 1u32) != 0u32;
+            let raw = if tag == .optional {
+                return null while index != 1u32;
+                fc.pool.data_of(core)
+            } else if index == 0u32 {
+                fc.pool.extra_word(core, 0usize)?
+            } else {
+                return null while index != 1u32 or fc.pool.extra_word(core, 1usize) != 1u32;
+                fc.pool.extra_word(core, 2usize)?
+            }
+            let payload = TermId.from_raw(raw)?;
+            return null while fc.pool.sort(payload) != .ty;
+            cur = fc.pool.try_instantiate(
+                luna_pool.TypeRef.with_env(payload, owner.env),
+                Slice<luna_pool.TypeRef>.empty(),
+            ).unwrap();
         } else {
-            cur = project_field_ref(fc, cur, place.field_from_end(offset))?;
+            cur = project_field_ref(fc, owner, index)?;
+        }
+        if address.is_some() {
+            let ptr = fc.pool.alloc_term(RawTermTag.pointer, cur.core.raw_u32());
+            cur = luna_pool.TypeRef.with_env(ptr, cur.env);
         }
     }
     cur
@@ -1423,4 +1464,34 @@ test apply_specialized_views_expands_matching_projections_transitively_without_w
     other.apply_specialized_views(source.ref);
     std.panic.assert_eq(other.returns.len(), 1usize);
     std.panic.assert_eq(other.returns.get(0usize).unwrap(), sibling);
+}
+
+
+test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 0u32 }
+    let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
+    let record = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, opt.raw_u32()].as_slice());
+    let ptr = pool.alloc_term(RawTermTag.pointer, record.raw_u32());
+    let base = luna_pool.TypeRef.pure_core(ptr);
+    let field = root.project(0u32, site).unwrap();
+    let some = field.payload(1u32, 0u32, site).unwrap();
+    let projected = project_place_type(fc.ref, base, some).unwrap();
+    let text = luna_pool.TypeRef.pure_core(TermId.ty_str);
+    std.panic.assert_eq(pointer_subject_ref(fc.ref, projected).unwrap(), text);
+    std.panic.assert_eq(project_place_type(fc.ref, base, some.pointee(site).unwrap()).unwrap(), text);
+    std.panic.assert_eq(project_place_type(fc.ref, luna_pool.TypeRef.pure_core(record), some).unwrap(), text);
+    std.panic.assert(project_place_type(fc.ref, base, field.project(1u32, site).unwrap()).is_none());
+    std.panic.assert(project_place_type(fc.ref, base, field.payload(0u32, 0u32, site).unwrap()).is_none());
+    std.panic.assert(project_place_type(fc.ref, base, field.payload(1u32, 1u32, site).unwrap()).is_none());
+    let invalid = field.project(1u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert(project_place_type(fc.ref, base, invalid).is_none());
+    let result = pool.error_result(TermId.ty_str, [TermId.ty_u8, TermId.ty_u32].as_slice());
+    let result_ref = luna_pool.TypeRef.pure_core(result);
+    let success = root.payload(0u32, 0u32, site).unwrap();
+    let failure = root.payload(1u32, 0u32, site).unwrap();
+    std.panic.assert_eq(project_place_type(fc.ref, result_ref, success).unwrap(), text);
+    std.panic.assert(project_place_type(fc.ref, result_ref, failure).is_none());
 }

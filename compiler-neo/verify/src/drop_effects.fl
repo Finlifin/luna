@@ -542,12 +542,19 @@ fn owned_place(
     } else {
         site.path.len_usize()
     }
+    -- Resolving a member may intern its instantiated type. Keep only
+    -- the path for this site across those pool mutations.
+    var indices = Vec<u32>.new();
+    if not site.path.is_empty() {
+        let span = paths.slice(site.path.start_usize(), site.path.end_usize()).ok_or(VerifyErr.CfgMalformed)!;
+        indices.extend_from_slice(span);
+    }
     for i in 0usize..count {
         let index = if site.path.is_empty() {
             let .drop_field { field_idx, ... } = site.kind else { return error VerifyErr.CfgMalformed; }
             field_idx.as(u32)
         } else {
-            paths.get(site.path.start_usize() + i).ok_or(VerifyErr.CfgMalformed)!
+            indices.get(i).ok_or(VerifyErr.CfgMalformed)!
         }
         let fields = owned.Members.of(fc, ty)!;
         return error VerifyErr.CfgMalformed while index.as(usize) >= fields.len();

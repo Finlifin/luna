@@ -202,7 +202,7 @@ impl Cfg {
         next
     }
 
-    fn visit(*self, body: *BodyIr, first: Slice<ExprId>) -> !VerifyErr void {
+    fn visit(*self, body: *BodyIr, first: *Vec<ExprId>) -> !VerifyErr void {
         var work = Worklist.new(self.owner.len());
         var r = 0usize;
         while r < self.regions.len() {
@@ -553,12 +553,16 @@ impl Builder {
                     or .nominal_type
                     or .normal_form
             {
+                -- The retry list may share the caller's start buffer.
+                -- Append only after its full prefix has been inspected.
+                var pending = Vec<ExprId>.new();
                 for j in 0usize..paths.len() {
                     let target = paths[j].*;
-                    if not starts.as_slice().contains(target.ref) {
-                        starts.push(target);
+                    if not starts.as_slice().contains(target.ref) and not pending.as_slice().contains(target.ref) {
+                        pending.push(target);
                     }
                 }
+                starts.append(pending.ref);
             }
         }
     }
@@ -1385,6 +1389,7 @@ pub fn build_cfg(
     var regions = Vec<Region>.with_capacity(1usize);
     regions.push(Region { root: root, entry: entry });
 
+    let first = b.first;
     var result = Cfg {
         entry: entry,
         offsets: offsets,
@@ -1395,7 +1400,7 @@ pub fn build_cfg(
         pruned_branch: b.pruned_branch,
     }
 
-    result.visit(body, b.first.as_slice())!;
+    result.visit(body, first.ref)!;
     result
 }
 

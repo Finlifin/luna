@@ -244,6 +244,7 @@ fn parameters(
     result: TermId,
     .proof: ?*PtcSolver = null,
     .include_rigid: bool = false,
+    .include_storage: bool = false,
 ) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
@@ -290,6 +291,24 @@ fn parameters(
             out.push(item);
             continue;
         }
+        -- An element may itself be a descriptor. Only descend through
+        -- its type arguments if a published view proves real storage.
+        -- Keep phantom parameters, raw pointers and quote handles out.
+        if include_storage and fc.pool.tag_of(item) == RawTermTag.nominal {
+            let spans = alias_domain.declared_allocations(fc, item)!;
+            if not spans.is_empty() {
+                var args = Vec<TermId>.new();
+                var elems = Vec<TermId>.new();
+                if
+                    alias_domain.resolve_nominal_args(fc.pool, item, Slice<TermId>.empty(), args.ref)
+                        and alias_domain.collect_buffer_elems(
+                            fc, null, item, args.as_slice(), RuntimeEnvId.empty, elems.ref,
+                        )
+                {
+                    pending.extend_from_slice(elems.as_slice());
+                }
+            }
+        }
         pending.extend_from_slice(owned.as_slice());
     }
     out
@@ -303,13 +322,13 @@ struct Input {
 
 derive Clone, Copy for Input;
 
-fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: Slice<TermId>) -> bool {
-    return true while keys.contains(candidate.ref);
+fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: *Vec<TermId>) -> bool {
+    return true while keys.as_slice().contains(candidate.ref);
     if pool.tag_of(candidate) matches .bound or .bound_large {
         let (level, index, sort) = pool.bound_parts(candidate);
         if level > 0u32 {
             if pool.try_bound(level - 1u32, index, sort) is shifted! do {
-                return true while keys.contains(shifted.ref);
+                return true while keys.as_slice().contains(shifted.ref);
             }
         }
     }
@@ -339,9 +358,9 @@ fn is_generic_return(pool: *SemanticPool, term: TermId) -> bool {
 
 -- An input descriptor can carry elements in indirect storage that
 -- does not appear among its layout fields. An element can itself be
--- a record containing the returned parameter. Follow only actual value
--- fields inside that element, never pointers or phantom type arguments.
-fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
+-- a record containing the returned parameter. Follow actual value fields
+-- and declared storage, never pointers or phantom type arguments.
+fn carries_element(fc: *Fcu, input: TermId, keys: *Vec<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
     let pool = fc.pool;
     var fn_candidate = input;
     if pool.tag_of(fn_candidate) == RawTermTag.contextual_closure {
@@ -362,12 +381,14 @@ fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSol
     let n = pool.extra_slice(input).len_usize();
     for i in 2usize..n {
         let arg = term(pool, input, i)!;
-        return true while keys.contains(arg.ref);
+        return true while keys.as_slice().contains(arg.ref);
         continue while pool.sort(arg) != .ty;
-        let nested = parameters(fc, arg, .proof = proof, .include_rigid = true)!;
+        let nested = parameters(
+            fc, arg, .proof = proof, .include_rigid = true, .include_storage = true,
+        )!;
         for j in 0usize..nested.len() {
             let key = nested.get(j).unwrap();
-            return true while keys.contains(key.ref);
+            return true while keys.as_slice().contains(key.ref);
         }
     }
     false
@@ -417,7 +438,7 @@ fn transport(
                     }
                 }
             }
-            if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
+            if exact or (carries_element(fc, t, keys.ref, proof)!) {
                 let origin = if current.indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);
