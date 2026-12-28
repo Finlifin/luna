@@ -40,7 +40,12 @@ test direct_effect_inlining_and_capturing_boundary {
     let suspend = emit(ir.ref, RawIirOp.effect_request, Slice<IirInstId>.empty(), capturing.as_slice(), ty);
     let arm = literal(ir.ref, RawIirOp.lit_u64, 42u64, ty);
     let slots = [1u32, 0u32, 7u32, 0u32, 1u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
-    let boundary = [1u32, 0u32, 7u32, 0u32, 2u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    -- The operation has no user arguments. Only the capturing handler
+    -- receives a continuation, in its first formal slot.
+    let handler = [ty.term().raw_u32(), 1u32, TermId.ty_continuation.raw_u32()];
+    let cap_sig = pool.intern(luna_pool.RawTermTag.function, 0u32, handler.as_slice()).raw_u32();
+    let abi = luna_body_ir.handler_abi_word(2u32, 0usize).unwrap();
+    let boundary = [1u32, 0u32, 7u32, 0u32, abi, u32.MAX, cap_sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
     let row = [7u32, 0u32];
     let target = pool.effect_result(ty.term(), DeclId.new(7u32).unwrap(), Slice<TermId>.empty());
     let computation = TypeId.from_term(pool.ref, target).unwrap();
@@ -60,6 +65,13 @@ test direct_effect_inlining_and_capturing_boundary {
     std.panic.assert_eq(ir.op_of(untouched), RawIirOp.effect_handle);
     std.panic.assert_eq(evaluate(ir.ref, pool.ref, id).unwrap(), before);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    -- The original signature has no continuation slot.
+    var malformed = boundary;
+    malformed[6usize].* = sig;
+    let corrupt = ir.encode(second.as_slice(), malformed.as_slice());
+    ir.rewrite(untouched, RawIirOp.effect_handle, corrupt);
+    std.panic.assert(verify_iir_unit(ir.ref, pool.ref) matches error .ErrorEffectAbiMismatch);
 }
 
 test bit_folding_and_range_composition {
