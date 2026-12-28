@@ -12,29 +12,54 @@ pure fn hex_nibble(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
 }
 
+fn write_escaped_byte(output: *W, b: u8) -> !W.Err void where W :- ByteWriter {
+    b match {
+        34u8 => output.write_str("\\\"")!,
+        92u8 => output.write_str("\\\\")!,
+        10u8 => output.write_str("\\n")!,
+        13u8 => output.write_str("\\r")!,
+        9u8 => output.write_str("\\t")!,
+        32u8..=126u8 => output.write_byte(b)!,
+        _ => {
+            output.write_str("\\x")!;
+            output.write_byte(hex_nibble(b'bitvec[4..8].as(u8)))!;
+            output.write_byte(hex_nibble(b'bitvec[0..4].as(u8)))!;
+        },
+    }
+}
+
 pub fn write_wasm_sexpr_bytes(
     output: *W,
     slab: Slice<u8>,
     slice: ExtraSlice,
-) -> !W.Err void where W :- ByteWriter {
+) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(slab, W.as(ByteWriter).spare_view(output)),
+{
     output.write_str("\"")!;
-    let start = slice.start_usize();
-    let end = slice.end_usize();
-    for i in start..end {
-        let b = slab[i].*;
-        b match {
-            34u8 => output.write_str("\\\"")!,
-            92u8 => output.write_str("\\\\")!,
-            10u8 => output.write_str("\\n")!,
-            13u8 => output.write_str("\\r")!,
-            9u8 => output.write_str("\\t")!,
-            32u8..=126u8 => output.write_byte(b)!,
-            _ => {
-                output.write_str("\\x")!;
-                output.write_byte(hex_nibble(b'bitvec[4..8].as(u8)))!;
-                output.write_byte(hex_nibble(b'bitvec[0..4].as(u8)))!;
-            },
-        }
+    for i in slice.start_usize()..slice.end_usize() {
+        write_escaped_byte(output, slab[i].*)!;
+    }
+    output.write_str("\"")
+}
+
+-- The writer may move its buffer on any write. Fetch each byte from
+-- the owning module, keeping only the copied scalar across that call.
+fn write_name(
+    output: *W,
+    module: *WasmModule<.A = A, .allocator = alloc>,
+    slice: ExtraSlice,
+) -> !W.Err void
+where
+    W :- ByteWriter,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    output.write_str("\"")!;
+    for i in slice.start_usize()..slice.end_usize() {
+        write_escaped_byte(output, module.str_byte_at(i).unwrap())!;
     }
     output.write_str("\"")
 }
@@ -72,7 +97,6 @@ where
     quote alloc: lift *A,
     W :- ByteWriter,
 {
-    let str_slab = module.str_bytes_slice();
     output.write_str("(wasm-module")!;
 
     -- Types
@@ -103,9 +127,9 @@ where
     for i in 0usize..module.import_count() {
         let imp = module.import_at(i).unwrap();
         output.write_str("\n  (import ")!;
-        write_wasm_sexpr_bytes(output, str_slab, imp.module_name)!;
+        write_name(output, module, imp.module_name)!;
         output.write_str(" ")!;
-        write_wasm_sexpr_bytes(output, str_slab, imp.field_name)!;
+        write_name(output, module, imp.field_name)!;
         imp.desc match {
             .func(tid) => {
                 let s = std.fmt.format(" (func (type {}))", tid.raw_u32());
@@ -187,7 +211,7 @@ where
     for i in 0usize..module.export_count() {
         let exp = module.export_at(i).unwrap();
         output.write_str("\n  (export ")!;
-        write_wasm_sexpr_bytes(output, str_slab, exp.name)!;
+        write_name(output, module, exp.name)!;
         let s = std.fmt.format(" ({} {}))", exp.target.kind().name(), exp.target.raw_index());
         output.write_str(s.as_str())!;
     }
@@ -248,4 +272,12 @@ where
     var out = String.new();
     let _ = write_wasm_module_sexpr<.A = A, .alloc = alloc>(module, out.ref);
     out
+}
+
+test wasm_display_escapes_arbitrary_slab_bytes {
+    let bytes = [1u8, 32u8, 34u8, 92u8, 10u8, 13u8, 9u8, 0u8, 127u8, 255u8, 2u8];
+    let range = ExtraSlice.new(1u32, 9u32).unwrap();
+    var rendered = String.new();
+    write_wasm_sexpr_bytes(rendered.ref, bytes.as_slice(), range).unwrap();
+    std.panic.assert_eq(rendered.as_str(), "\" \\\"\\\\\\n\\r\\t\\x00\\x7f\\xff\"");
 }
