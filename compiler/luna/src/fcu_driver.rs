@@ -4087,6 +4087,42 @@ fn synthesize_drop_glue_unit(
     let mut extra_drops = Vec::new();
     let mut stmts = Vec::new();
 
+    // Both Drop and the OptionCase discriminator receive one pointer and
+    // the current glue's physical environment. Optional adds no new holes
+    // to its payload. A parent field's environment was already projected
+    // and compacted when this glue was requested.
+    let push_receiver_call = |unit: &mut IirUnit,
+                              callees: &mut Vec<MonoKey>,
+                              decl: DeclId,
+                              args: fcu::ExtraSlice,
+                              receiver: TypeRef,
+                              result: TypeRef| {
+        let key = MonoKey::new(decl, args, root.env_shape);
+        let callee = unit.callees.len() as u32;
+        unit.callees.push(key);
+        callees.push(key);
+        let base = unit.push_inst(IirOp::Local, 0, receiver, SourceRange::DUMMY);
+        let extra = unit.extra.len() as u32;
+        unit.extra
+            .extend_from_slice(&[1, unit.env_params.len() as u32, u32::MAX, base.0]);
+        for i in 0..unit.env_params.len() {
+            let param = unit.env_params[i];
+            let value = unit.push_inst(
+                IirOp::Local,
+                param.local.0 as u64,
+                param.ty,
+                SourceRange::DUMMY,
+            );
+            unit.extra.push(value.0);
+        }
+        unit.push_inst(
+            IirOp::CallDirect,
+            body_ir::pack2(callee, extra),
+            result,
+            SourceRange::DUMMY,
+        )
+    };
+
     // 1. If `root.ty` implements `Drop`, call `Drop.drop(self_ptr)` first (Flurry drops outer
     //    type before recursively dropping its fields!).
     if let Some(drop_tr) = fcu.protocols.drop_trait {
@@ -4114,35 +4150,13 @@ fn synthesize_drop_glue_unit(
                 } else {
                     fcu.pool.alloc_term_slice(pt.tid, &impl_args)
                 };
-                let callee_key = MonoKey::new(dm, args_slice, root.env_shape);
-                let callee_idx = unit.callees.len() as u32;
-                unit.callees.push(callee_key);
-                extra_callees.push(callee_key);
-
-                let arg_local = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                let mut env_arg_insts: Vec<fcu_iir::IirId> =
-                    Vec::with_capacity(unit.env_params.len());
-                for ep in unit.env_params.clone() {
-                    env_arg_insts.push(unit.push_inst(
-                        IirOp::Local,
-                        ep.local.0 as u64,
-                        ep.ty,
-                        SourceRange::DUMMY,
-                    ));
-                }
-                let extra_idx = unit.extra.len() as u32;
-                unit.extra.push(1); // alen = 1
-                unit.extra.push(env_arg_insts.len() as u32); // elen
-                unit.extra.push(u32::MAX); // no callsite behavior
-                unit.extra.push(arg_local.0);
-                for ea in env_arg_insts {
-                    unit.extra.push(ea.0);
-                }
-                let call_id = unit.push_inst(
-                    IirOp::CallDirect,
-                    body_ir::pack2(callee_idx, extra_idx),
+                let call_id = push_receiver_call(
+                    &mut unit,
+                    &mut extra_callees,
+                    dm,
+                    args_slice,
+                    ptr_tr,
                     void_tr,
-                    SourceRange::DUMMY,
                 );
                 stmts.push(call_id);
             }
@@ -4883,24 +4897,13 @@ fn synthesize_drop_glue_unit(
                     } else {
                         fcu.pool.alloc_term_slice(pt.tid, &oc.type_args)
                     };
-                    let is_some_key =
-                        MonoKey::new(oc.is_some_decl, args_slice, RuntimeEnvShapeId::EMPTY);
-                    let callee_idx = unit.callees.len() as u32;
-                    unit.callees.push(is_some_key);
-                    extra_callees.push(is_some_key);
-                    let base_ptr = unit.push_inst(
-                        IirOp::Local,
-                        0,
+                    let tag = push_receiver_call(
+                        &mut unit,
+                        &mut extra_callees,
+                        oc.is_some_decl,
+                        args_slice,
                         TypeRef::new(inner_ptr_ty, inner_env),
-                        SourceRange::DUMMY,
-                    );
-                    let extra_idx = unit.extra.len() as u32;
-                    unit.extra.extend_from_slice(&[1, 0, u32::MAX, base_ptr.0]);
-                    let tag = unit.push_inst(
-                        IirOp::CallDirect,
-                        body_ir::pack2(callee_idx, extra_idx),
                         TypeRef::from_closed(TermId::BOOL),
-                        SourceRange::DUMMY,
                     );
                     let pay = unit.push_inst(
                         IirOp::Local,

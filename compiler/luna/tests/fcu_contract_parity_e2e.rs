@@ -4753,6 +4753,38 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn runtime_env_for_optional_niche_drop_discriminator() {
+    build_and_run_ok(
+        "option_case_drop_env",
+        r#"
+use std.mem.{Allocator, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+use std.string.CompactStr;
+
+fn consume(value: ?CompactStr<.A = A, .allocator = alloc>)
+where A :- Allocator, quote alloc: lift *A
+{
+    let _ = value;
+}
+
+pub fn main() {
+    var bytes = Array<u8, 128>.from_repeat(0u8);
+    let layout = Layout.array(u8, 128u64).unwrap();
+    var fixed = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_ptr(bytes.as_mut_ptr(), layout)) }
+    let text: ?CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref> =
+        CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref>.try_from_str("an owned value requiring more than 23 bytes").unwrap();
+    std.panic.assert(fixed.live_allocations() == 1usize);
+    consume(text);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+    let none: ?CompactStr<.A = FixedBufferAllocator, .allocator = fixed.ref> = null;
+    consume(none);
+    std.panic.assert(fixed.live_allocations() == 0usize);
+}
+"#,
+    );
+}
+
+#[test]
 fn runtime_env_for_nested_elements_and_value_quotes() {
     build_and_run_ok(
         "runtime_env_carriers",
