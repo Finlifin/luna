@@ -119,10 +119,21 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
             40u8 or 41u8 or 48u8 or 155u8 => return self.call_operands(inst, inputs)#,
             57u8 => {
                 return error ComptimeErr.InvalidBody while inputs.len_usize() % 2usize != 0usize;
-                for j in 0usize..inputs.len_usize() / 2usize {
-                    let pos = start + 2usize * j;
-                    return error ComptimeErr.EscapingReference while self.extra(pos + 1usize)! != 0u32;
-                    tail.push(self.extra(pos)!);
+                let args = luna_body_ir.InstanceArgs { types: inputs, runtime: .empty }
+                for j in 0usize..args.len() {
+                    let arg? = args.get(self.body.*.extra_slice(), j) else {
+                        return error ComptimeErr.InvalidBody;
+                    }
+                    if arg.has_runtime_env() {
+                        let id = ExprId.new(i.dst).ok_or(ComptimeErr.InvalidBody)!;
+                        return error ComptimeErr.EscapingReference while not self
+                            .scoped_types
+                            .*
+                            .contains(id.ref);
+                        tail.push(self.scoped_core(arg)!.raw_u32());
+                    } else {
+                        tail.push(arg.core.raw_u32());
+                    }
                 }
             },
 

@@ -1,0 +1,31 @@
+struct Packet where quote owner: lift *u32 {
+    first: u32,
+    last: u32,
+}
+
+fn field_count(src: *T) -> usize where T {
+    const fields = T.fields(.include_private = true);
+    const count = fields.len().as(usize);
+    count
+}
+
+test scoped_metadata_method {
+    let anchor = 7u32;
+    let packet = Packet<anchor.ref> { first: 1u32, last: 2u32 }
+    std.panic.assert_eq(field_count(packet.ref), 2usize);
+}
+
+struct Witness where T {}
+
+impl Witness<T> where T {
+    pub pure comptime fn same(other: Type) -> bool = T == other;
+}
+
+test method_and_argument_share_an_identity_scope {
+    let x = 0u32;
+    let y = 0u32;
+    const distinct = Witness<Packet<x.ref>>.same(Packet<y.ref>);
+    const identical = Witness<Packet<x.ref>>.same(Packet<x.ref>);
+    std.panic.assert(not distinct);
+    std.panic.assert(identical);
+}

@@ -192,12 +192,11 @@ pub fn scoped_scalar(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
 -- must be checked again before the evaluation transaction can commit.
 pub fn scoped_result(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
     return true while scoped_scalar(pool, ty);
-    return false while ty.has_runtime_env();
     if ty.core != TermId.ty_object {
         let tag = pool.tag_of(ty.core);
         return false while not (tag matches .record or .nominal_nullary or .nominal or .normal_form_type);
     }
-    luna_pool.all_closed(pool, [ty.core].as_slice())
+    luna_pool.closed_identity(pool, ty.core, .env = ty.env, .normalized = true)
 }
 
 -- The outer evaluation owns the session transaction. Keep it open through
@@ -302,7 +301,12 @@ where
     let frozen = vm.finish(evaluated, result_type, active, .generated = generated);
     if not scoped_types.is_empty() and not scoped_scalar(pool, ty) {
         if frozen is value! do {
-            if not luna_pool.all_closed(pool, [value].as_slice()) {
+            -- The result may mention only origins of its own declared
+            -- type. Scratch slots used by other operands cannot escape.
+            if
+                pool.sort(value) == .runtime_val
+                    or not luna_pool.closed_identity(pool, value, .env = ty.env, .normalized = true)
+            {
                 return complete(session, saved, error ComptimeErr.EscapingReference);
             }
         }

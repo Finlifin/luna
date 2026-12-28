@@ -169,6 +169,20 @@ fn run_walk(
         returns: Vec<u32>.new(),
     }
 
+    -- Reserve the result type's namespace first. Operand-only identities
+    -- are appended after it and are rejected when freezing the result.
+    if not scoped_types.is_empty() {
+        let machine = vm.ok_or(ComptimeErr.InvalidBody)!;
+        let pool = machine.pool.*;
+        let env = body.ty_of(root).unwrap().env;
+        for i in 0usize..pool.env_len(env) {
+            let atom = pool.env_atom(env, i).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.EscapingReference while not (atom.kind
+                matches .local_slot
+                or .rigid_param);
+            walk.origins.push(atom);
+        }
+    }
     if expression.is_none() {
         walk.contracts(body.contracts.requires_exprs.*)#!;
         walk.result_local = body.contracts.result_local.*;
@@ -379,18 +393,9 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
     }
 
-    -- A scoped query can observe type identities, never their runtime
-    -- carriers. Alpha-rename every operand into one namespace for this
-    -- evaluation. No slot number escapes into bytecode or the result.
-    fn project(*self, id: ExprId) -> !ComptimeErr lower.Step {
-        let b = self.body.*;
-        return lower
-            .lower(b, id) while self.scoped_types.*.is_empty()
-            or b.op_of(id) != RawOp.type_value
-            or not self.scoped_types.*.contains(id.ref);
-        let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = b> { id: id }
-        let .constant(.type_value(t)) = view else { return error ComptimeErr.InvalidBody; }
-        return lower.lower(b, id) while not t.has_runtime_env();
+    -- A scoped query may compare function substitutions and ordinary
+    -- values. Both must name the same origins in the evaluation frame.
+    fn scoped_core(*self, t: luna_pool.TypeRef) -> !ComptimeErr TermId {
         let machine = self.vm.*.ok_or(ComptimeErr.InvalidBody)!;
         let pool = machine.pool.*;
         let ty = pool.try_rebase_runtime(t, self.origins.as_slice())! {
@@ -403,8 +408,31 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
                 or .rigid_param);
             self.origins.push(atom);
         }
+        ty.core
+    }
+
+    fn project(*self, id: ExprId) -> !ComptimeErr lower.Step {
+        let b = self.body.*;
+        return lower
+            .lower(b, id) while self.scoped_types.*.is_empty()
+            or not (b.op_of(id) matches .type_value? or .comptime_value?)
+            or not self.scoped_types.*.contains(id.ref);
+        let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = b> { id: id }
+        let .constant(.type_value(t) or .comptime_value(t)) = view else {
+            return error ComptimeErr.InvalidBody;
+        }
+        return lower.lower(b, id) while not t.has_runtime_env();
+        let core = self.scoped_core(t)!;
+        if b.op_of(id) == RawOp.comptime_value {
+            let inst = Inst {
+                op: RawOp.comptime_value.code(),
+                dst: id.raw_u32(),
+                ty: b.ty_of(id).unwrap().core,
+            }
+            return lower.lower_constant(inst, .comptime_value(luna_pool.TypeRef.pure_core(core)));
+        }
         let inst = Inst { op: RawOp.type_value.code(), dst: id.raw_u32(), ty: TermId.ty_type }
-        lower.lower_constant(inst, .type_value(luna_pool.TypeRef.pure_core(ty.core)))
+        lower.lower_constant(inst, .type_value(luna_pool.TypeRef.pure_core(core)))
     }
 
     fn visit(*self, reg: u32) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {

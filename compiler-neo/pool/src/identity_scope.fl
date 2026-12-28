@@ -12,6 +12,7 @@ struct ArgumentScope {
     used: usize = 0usize,
     seen: HashSet<u64>,
     env: RuntimeEnvId = RuntimeEnvId.empty,
+    normalized: bool = false,
 }
 
 impl ArgumentScope {
@@ -33,7 +34,7 @@ impl ArgumentScope {
 
             -- A fresh slot is a concrete origin in this body. A quote
             -- parameter and its fields can still denote the global.
-            return atom.kind == .local_slot;
+            return atom.kind == .local_slot or (self.normalized.* and atom.kind == .rigid_param);
         }
         return false while (tag matches .rigid_runtime or .rigid_type or .rigid_value);
         return false while (tag
@@ -75,8 +76,13 @@ impl ArgumentScope {
 
 -- A quote needs only the identity. Unlike an ordinary comptime
 -- argument, a global runtime term need not supply a runtime value.
-pub fn closed_identity(pool: *SemanticPool, term: TermId, .env: RuntimeEnvId = RuntimeEnvId.empty) -> bool {
-    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new(), env: env }
+pub fn closed_identity(
+    pool: *SemanticPool,
+    term: TermId,
+    .env: RuntimeEnvId = RuntimeEnvId.empty,
+    .normalized: bool = false,
+) -> bool {
+    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new(), env: env, normalized: normalized }
     scope.ref.closed(term, 0u32, 0u32)
 }
 

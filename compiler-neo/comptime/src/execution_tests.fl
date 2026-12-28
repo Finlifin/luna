@@ -1458,6 +1458,30 @@ test scoped_queries_compare_types_without_exporting_local_origins {
     std.panic.assert(compile_body_to_bc(body.ref) matches error .EscapingReference);
 }
 
+test method_substitutions_require_their_own_scoped_entry {
+    var pool = SemanticPool.new();
+    let decl = DeclId.new(14u32).unwrap();
+    let method = DeclId.new(15u32).unwrap();
+    let env = pool.intern_env([luna_pool.RuntimeAtom.local_slot(0u32)].as_slice());
+    let token = pool.application(.nominal, decl, [pool.runtime_hole(0u16)].as_slice());
+    let args = [BodyOperand.word(1u32), .env(.empty), .ty(TypeRef.with_env(token, env))];
+    var b = builder();
+    let head =
+        b.packet_expr(.function_instance, .decl(method), args.as_slice(), ty(TermId.ty_any)).unwrap();
+    let value = b.push_expr(.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
+    let root = b.call(head, [value].as_slice(), ty(TermId.ty_bool)).unwrap();
+    let body = b.finish(root).unwrap();
+
+    -- Authorizing a call argument does not authorize the method's impl
+    -- environment. Its origins must never be serialized into bytecode.
+    std
+        .panic
+        .assert(
+            evaluate_query(pool.ref, body.ref, root, [value].as_slice()) matches error .EscapingReference,
+        );
+    std.panic.assert(compile_body_to_bc(body.ref) matches error .EscapingReference);
+}
+
 test scalar_conversions_and_character_order_in_both_tiers {
     var pool = SemanticPool.new();
     let numeric = do {

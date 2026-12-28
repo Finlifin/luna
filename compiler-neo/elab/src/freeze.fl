@@ -154,6 +154,21 @@ fn validate_operands(fc: *Fcu, unit: *UnitElab, source: ?UnitInput) -> !ElabErr 
                         let expected = bound_carrier(fc, file, unit, term, i < contract_end)!;
                         return error ElabErr.FreezeFailed while t != expected;
                     },
+                    -- A scoped aggregate is frozen relative to its own
+                    -- declared type. Its environment is a wire operand,
+                    -- validated against this body's locals by Audit.
+                    .comptime_value(v) if v.has_runtime_env() => {
+                        return error ElabErr.FreezeFailed while v.env != t.env
+                            or not luna_comptime.scoped_result(fc.pool, t)
+                            or luna_pool.ValId.from_term(fc.pool, v.core).is_none()
+                            or not luna_pool
+                                .closed_identity(
+                                    fc.pool,
+                                    v.core,
+                                    .env = v.env,
+                                    .normalized = unit.normalized_instance.*,
+                                );
+                    },
                     .comptime_value(_) or .staged_value(_) or .term(_) => {
                         return error ElabErr.FreezeFailed while c.frozen(fc.pool).is_none();
                     },

@@ -89,6 +89,46 @@ test freeze_checks_operand_roles_even_for_interned_words {
     std.panic.assert(fc.ref.decls.body(owner).is_none());
 }
 
+test freeze_preserves_only_declared_origins_of_scoped_constants {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.ref.decls.add();
+    let item = fc.ref.decls.add();
+    let first = luna_pool.RuntimeAtom.local_slot(0u32);
+    let second = luna_pool.RuntimeAtom.local_slot(1u32);
+    let env = fc.ref.pool.intern_env([first].as_slice());
+    let other = fc.ref.pool.intern_env([second].as_slice());
+    let hole = fc.ref.pool.runtime_hole(0u16);
+    let outside = fc.ref.pool.runtime_hole(1u16);
+    let core = fc.ref.pool.application(.nominal, item, [hole].as_slice());
+    let extra = fc.ref.pool.application(.nominal, item, [outside].as_slice());
+    let valid = [core.raw_u32(), u32.MAX, 1u32, core.raw_u32()];
+    let invalid = [core.raw_u32(), u32.MAX, 1u32, extra.raw_u32()];
+    let closed = fc.ref.pool.intern(.val_nominal, 0u32, valid.as_slice());
+    let open = fc.ref.pool.intern(.val_nominal, 0u32, invalid.as_slice());
+    let local = luna_body_ir.LocalMeta {
+        name: luna_base.SymId.empty,
+        ty: TypeRef.pure_core(TermId.ty_u32),
+        is_mutable: false,
+        is_comptime: false,
+        is_param: true,
+        is_env_param: false,
+    }
+    for (value, origins, accepted) in [(closed, env, true), (closed, other, false), (open, env, false)] {
+        var unit = UnitElab.new(owner);
+        let _ = unit.body.push_local(local).unwrap();
+        let _ = unit.body.push_local(local).unwrap();
+        let payload = luna_body_ir.pack2(value.raw_u32(), origins.raw_u32());
+        let root = unit.body.push_expr(.comptime_value, payload, TypeRef.with_env(core, env));
+        let result = freeze.freeze<fc.ref>(unit, root);
+        if accepted {
+            let frozen = result.unwrap();
+            std.panic.assert_eq(frozen.body.data_slice()[root.index()].*, payload);
+        } else {
+            std.panic.assert(result matches error ElabErr.FreezeFailed);
+        }
+    }
+}
+
 test runtime_functions_retain_only_closed_comptime_results {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
