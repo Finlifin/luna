@@ -27,6 +27,25 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let decoded = r#"^attrs.layout.base_type(u8)
+^attrs.layout.width(8usize)
+^attrs.layout.discrete_tag
+enum ByteClass {
+    low: 0b0 (bits: BitVec<7>),
+    high: 0b1 (bits: BitVec<7>),
+}
+
+pub fn decode(p: *ByteClass) -> ?BitVec<7> {
+    let .high { bits } = p else { return null; }
+    bits
+}
+"#;
+    check("decoded_value", decoded, 0, &[]);
+    let address = decoded
+        .replace("?BitVec<7>", "&p ?*BitVec<7>")
+        .replace("    bits\n", "    bits.ref\n");
+    check("decoded_local", &address, 1, &["E7306"]);
+
     let product = r#"use std.prelude.*;
 struct Table { rows: Vec<u32>, current: ?*u32, }
 struct State { borrowed: *u32, owned: Table, other: *u32, }

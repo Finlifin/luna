@@ -18610,7 +18610,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
                 let mut slot_layout_deps = DepSet::new();
-                // Any pattern binding inside an enum variant has an in-place address tied to the
+                // A binding inside an ordinary variant has an in-place address tied to the
                 // enclosing enum node's `LayoutStable` epoch (`n.ref` -> `E7303` on enum overwrite).
                 // When matching through a pointer (`e.ref match { .S(s) => ... }`), the bound
                 // value itself views the enum payload in-place so `local_deps` also carries
@@ -18682,15 +18682,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                 }
             }
-            PatView::Variant { fields, .. } => {
+            PatView::Variant {
+                declaration,
+                fields,
+                ..
+            } => {
+                // Pattern enums decode the word or bit captures into values,
+                // even for a borrowed scrutinee. Each binding has its own
+                // slot. Only ordinary variants have an in-place payload whose
+                // address inherits the selector's layout generation.
+                let decoded = self.pt.fcu.pattern_enums.read().contains_key(&declaration);
                 for f in fields.iter() {
                     self.bind_pattern_deps(
                         state,
                         f,
-                        scrutinee_deps,
-                        scrutinee_node,
-                        scrutinee_is_ptr,
-                        true,
+                        if decoded { &[] } else { scrutinee_deps },
+                        if decoded { None } else { scrutinee_node },
+                        scrutinee_is_ptr && !decoded,
+                        !decoded,
                         TermId::ANY_TYPE,
                         site,
                     );
