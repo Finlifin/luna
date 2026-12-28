@@ -286,6 +286,24 @@ pub fn integer_layout_for_target(
     Ok(TypeLayout { size, align })
 }
 
+/// The storage alignment of a fixed LLVM vector follows the next power
+/// of two of its byte width. Register width limits affect legalization,
+/// not the offset of a vector inside a record or an optional payload.
+pub fn fixed_vector_layout(element: TypeLayout, lanes: u64) -> Result<TypeLayout, LayoutError> {
+    let width = element
+        .size
+        .checked_mul(lanes)
+        .ok_or(LayoutError::Overflow)?;
+    let align = width
+        .checked_next_power_of_two()
+        .ok_or(LayoutError::Overflow)?
+        .max(element.align);
+    Ok(TypeLayout {
+        size: align_up(width, align)?,
+        align,
+    })
+}
+
 pub fn struct_layout(fields: &[TypeLayout]) -> Result<TypeLayout, LayoutError> {
     let mut offset = 0u64;
     let mut max_align = 1u64;
@@ -1118,21 +1136,7 @@ fn layout_with_niche_at(
                     return Err(LayoutError::Unresolved(ty));
                 };
                 let elem_l = layout_with_niche_at(world, elem, depth + 1, visiting, fuel)?;
-                let total = elem_l
-                    .layout
-                    .size
-                    .checked_mul(len)
-                    .ok_or(LayoutError::Overflow)?;
-                let align = if total == 0 {
-                    elem_l.layout.align.max(1)
-                } else {
-                    total
-                        .checked_next_power_of_two()
-                        .unwrap_or(64)
-                        .clamp(elem_l.layout.align.max(1), 64)
-                };
-                let size = align_up(total, align)?;
-                Ok(no_niche(TypeLayout { size, align }))
+                Ok(no_niche(fixed_vector_layout(elem_l.layout, len)?))
             }
             _ => Err(LayoutError::Unsupported(ty)),
         },

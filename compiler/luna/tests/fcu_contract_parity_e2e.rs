@@ -4753,6 +4753,30 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn wide_simd_optional_preserves_all_lanes() {
+    build_and_run_ok(
+        "wide_simd_optional",
+        r#"
+use std.simd.Simd;
+
+pub fn main() {
+    var vec = Simd<u64, 16>.splat(0u64);
+    for lane in 0usize..16usize {
+        vec = vec.with(lane, lane.as(u64) + 1u64).unwrap();
+    }
+    for lane in 0usize..16usize {
+        let expected = lane.as(u64) + 1u64;
+        std.panic.assert(vec.get(lane).unwrap() == expected);
+        std.panic.assert(vec.eq(Simd<u64, 16>.splat(expected)).to_bitmask() == 1u64.wrapping_shl(lane.as(u32)));
+    }
+    std.panic.assert(vec.with(16usize, 0u64) matches null);
+    std.panic.assert(Type.size_of(?Simd<u64, 16>) == 2usize * Type.size_of(Simd<u64, 16>));
+}
+"#,
+    );
+}
+
+#[test]
 fn runtime_env_for_optional_niche_drop_discriminator() {
     build_and_run_ok(
         "option_case_drop_env",
