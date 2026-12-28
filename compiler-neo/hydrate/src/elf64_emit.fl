@@ -2466,7 +2466,10 @@ pub fn atomic_publish_file(
 {-
     Positioned EINTR-safe full write at `file_off` on an open Linux file descriptor.
 -}
-pub fn pwrite_all_at(fd: i32, file_off: u64, data: Slice<u8>) -> !ElfErr void {
+pub fn pwrite_all_at(fd: i32, file_off: u64, data: Slice<u8>) -> !ElfErr void
+where
+    outcomes read(data) and system(),
+{
     return while data.is_empty();
     let sk = linux.lseek(fd, file_off.as(i64), linux.SEEK_SET);
     return error ElfErr.IoFailed while linux.is_syscall_err(sk);

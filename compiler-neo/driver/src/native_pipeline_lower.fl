@@ -5,6 +5,7 @@
     mid-end optimization, and single-leaf TPDE compilation for `< 5ms` Path-1 hot-patching.
 -}
 use codegen.Bindings;
+use flurry_rt;
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PackageId, PurityTier, SymId, TargetSpec}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.lower_codegen_unit;
@@ -307,8 +308,13 @@ fn add_dag_stage(
     }
 }
 
-fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
+fn build_track_pass_dag(
+    fc: *Fcu,
+    backend: BackendKind,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+) -> !DriverErr PassDag {
     var dag = PassDag.new();
+    let is_aarch64 = target.arch == .aarch64;
     let p_gate =
         add_dag_stage(
             dag.ref,
@@ -334,12 +340,14 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
 
     backend match {
         .tpde => {
+            let tpde_name = if is_aarch64 { "aarch64_tpde_fused" } else { "x86_64_tpde_fused" }
+            let tpde_tag = if is_aarch64 { "luna.pass.aarch64_tpde.v1" } else { "luna.pass.x86_64_tpde.v1" }
             let _ =
                 add_dag_stage(
                     dag.ref,
                     fc,
-                    "x86_64_tpde_fused",
-                    "luna.pass.x86_64_tpde.v1",
+                    tpde_name,
+                    tpde_tag,
                     StageKind.flow,
                     StageKind.product,
                     d_lower.as_slice(),
@@ -405,7 +413,7 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                 add_dag_stage(
                     dag.ref,
                     fc,
-                    "flow_avx2_vec_slp_unroll",
+                    "flow_simd_vec_slp_unroll",
                     "luna.pass.flow_vec_unroll.v1",
                     StageKind.flow,
                     StageKind.flow,
@@ -423,12 +431,14 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     d_vec.as_slice(),
                 )!;
             let d_returns = [p_returns];
+            let isel_name = if is_aarch64 { "aarch64_isel" } else { "x86_64_isel" }
+            let isel_tag = if is_aarch64 { "luna.pass.aarch64_isel.v1" } else { "luna.pass.x86_64_isel.v1" }
             let p_isel =
                 add_dag_stage(
                     dag.ref,
                     fc,
-                    "x86_64_isel",
-                    "luna.pass.x86_64_isel.v1",
+                    isel_name,
+                    isel_tag,
                     StageKind.flow,
                     StageKind.mach,
                     d_returns.as_slice(),
@@ -456,12 +466,15 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     d_cprop.as_slice(),
                 )!;
             let d_ra = [p_ra];
+            let emit_name = if is_aarch64 { "aarch64_emit_mach" } else { "x86_64_emit_mach" }
+            let emit_tag =
+                if is_aarch64 { "luna.pass.aarch64_emit_mach.v1" } else { "luna.pass.x86_64_emit_mach.v1" }
             let _ =
                 add_dag_stage(
                     dag.ref,
                     fc,
-                    "x86_64_emit_mach",
-                    "luna.pass.x86_64_emit_mach.v1",
+                    emit_name,
+                    emit_tag,
                     StageKind.mach,
                     StageKind.product,
                     d_ra.as_slice(),
@@ -2510,44 +2523,44 @@ where
 -- Demand-Synthesized Zero-Libc OSDC Runtime Helpers (`FlowGraph` CGUs)
 -- Byte-for-byte compatible with `flurry_rt/src/abi_types.fl` & `osdc_switch.fl`.
 -- =============================================================================
-const RT_CF_SAVED_SP: i32 = 0i32;
-const RT_CF_PARENT_SP: i32 = 8i32;
-const RT_CF_ENTRY: i32 = 16i32;
-const RT_CF_ENV: i32 = 24i32;
-const RT_CF_OUTPUT: i32 = 32i32;
-const RT_CF_OUTPUT_BYTES: i32 = 40i32;
-const RT_CF_STACK_BASE: i32 = 48i32;
-const RT_CF_STACK_BYTES: i32 = 56i32;
-const RT_CF_POOL: i32 = 64i32;
-const RT_CF_INNER: i32 = 88i32;
-const RT_CF_INNER_ACTIVE: i32 = 96i32;
-const RT_CF_INNER_POOL: i32 = 104i32;
-const RT_CF_INNER_TASK_ID: i32 = 128i32;
-const RT_CF_INNER_EV_HEAD: i32 = 136i32;
-const RT_CF_STATE: i32 = 152i32;
-const RT_CF_ARGS: i32 = 160i32;
-const RT_CF_ANSWER: i32 = 168i32;
-const RT_CF_ANSWER_BYTES: i32 = 176i32;
-const RT_CF_OPERATION: i32 = 184i32;
-const RT_CF_CHILD: i32 = 192i32;
-const RT_CF_RECEIPT: i32 = 200i32;
-const RT_CF_ORIGIN_THREAD: i32 = 224i32;
+const RT_CF_SAVED_SP: i32 = flurry_rt.CF_OFF_SAVED_SP.as(i32);
+const RT_CF_PARENT_SP: i32 = flurry_rt.CF_OFF_PARENT_SP.as(i32);
+const RT_CF_ENTRY: i32 = flurry_rt.CF_OFF_ENTRY.as(i32);
+const RT_CF_ENV: i32 = flurry_rt.CF_OFF_ENV.as(i32);
+const RT_CF_OUTPUT: i32 = flurry_rt.CF_OFF_OUTPUT.as(i32);
+const RT_CF_OUTPUT_BYTES: i32 = flurry_rt.CF_OFF_OUTPUT_BYTES.as(i32);
+const RT_CF_STACK_BASE: i32 = flurry_rt.CF_OFF_STACK_BASE.as(i32);
+const RT_CF_STACK_BYTES: i32 = flurry_rt.CF_OFF_STACK_BYTES.as(i32);
+const RT_CF_POOL: i32 = flurry_rt.CF_OFF_POOL.as(i32);
+const RT_CF_INNER: i32 = flurry_rt.CF_OFF_INNER.as(i32);
+const RT_CF_INNER_ACTIVE: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_ACTIVE_CONT).as(i32);
+const RT_CF_INNER_POOL: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_POOL).as(i32);
+const RT_CF_INNER_TASK_ID: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_TASK_ID).as(i32);
+const RT_CF_INNER_EV_HEAD: i32 = (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_EVIDENCE_HEAD).as(i32);
+const RT_CF_STATE: i32 = flurry_rt.CF_OFF_STATE.as(i32);
+const RT_CF_ARGS: i32 = flurry_rt.CF_OFF_ARGS.as(i32);
+const RT_CF_ANSWER: i32 = flurry_rt.CF_OFF_ANSWER.as(i32);
+const RT_CF_ANSWER_BYTES: i32 = flurry_rt.CF_OFF_ANSWER_BYTES.as(i32);
+const RT_CF_OPERATION: i32 = flurry_rt.CF_OFF_OPERATION.as(i32);
+const RT_CF_CHILD: i32 = flurry_rt.CF_OFF_CHILD.as(i32);
+const RT_CF_RECEIPT: i32 = flurry_rt.CF_OFF_RECEIPT.as(i32);
+const RT_CF_ORIGIN_THREAD: i32 = flurry_rt.CF_OFF_ORIGIN_THREAD.as(i32);
 
-const RT_CTX_ACTIVE_CONT: i32 = 8i32;
-const RT_CTX_POOL: i32 = 16i32;
-const RT_CTX_STATE_FLAGS: i32 = 24i32;
-const RT_CTX_TASK_ID: i32 = 40i32;
-const RT_CTX_EV_HEAD: i32 = 48i32;
+const RT_CTX_ACTIVE_CONT: i32 = flurry_rt.CTX_OFF_ACTIVE_CONT.as(i32);
+const RT_CTX_POOL: i32 = flurry_rt.CTX_OFF_POOL.as(i32);
+const RT_CTX_STATE_FLAGS: i32 = flurry_rt.CTX_OFF_STATE_FLAGS.as(i32);
+const RT_CTX_TASK_ID: i32 = flurry_rt.CTX_OFF_TASK_ID.as(i32);
+const RT_CTX_EV_HEAD: i32 = flurry_rt.CTX_OFF_EVIDENCE_HEAD.as(i32);
 
-const RT_CANCEL_MASK: u32 = 2u32;
-const RT_KEEP_NON_CANCEL: u32 = u32.MAX - RT_CANCEL_MASK;
+const RT_CANCEL_MASK: u32 = flurry_rt.CANCEL_MASK;
+const RT_KEEP_NON_CANCEL: u32 = flurry_rt.KEEP_NON_CANCEL;
 
-const RT_STATE_RUNNING: u32 = 0u32;
-const RT_STATE_SUSPENDED: u32 = 1u32;
-const RT_STATE_COMPLETED: u32 = 2u32;
-const RT_STATE_PREPARED: u32 = 4u32;
+const RT_STATE_RUNNING: u32 = flurry_rt.STATE_RUNNING;
+const RT_STATE_SUSPENDED: u32 = flurry_rt.STATE_SUSPENDED;
+const RT_STATE_COMPLETED: u32 = flurry_rt.STATE_COMPLETED;
+const RT_STATE_PREPARED: u32 = flurry_rt.STATE_PREPARED;
 
-const RT_FRAME_RESERVE: u64 = 256u64;
+const RT_FRAME_RESERVE: u64 = flurry_rt.FRAME_RESERVE.as(u64);
 const RT_STACK_MARGIN: u64 = 512u64;
 const RT_SWITCH_FRAME_BYTES: u64 = 64u64;
 const RT_SWITCH_FRAME_BYTES_AARCH64: u64 = 176u64;
@@ -3836,4 +3849,25 @@ where
     out.push(synth_flurry_cont_forward(fc)!);
     out.push(synth_flurry_cont_cancel(fc)!);
     out.push(synth_flurry_cont_abort(fc)!);
+}
+
+test osdc_offsets_and_arch_pass_dag_match_canonical_flurry_rt_abi {
+    std.panic.assert_eq(luna_flow_ir.OSDC_CTX_BYTES, flurry_rt.TASK_CONTEXT_BYTES.as(u32));
+    std.panic.assert_eq(luna_flow_ir.OSDC_DIRECT_RETURN_MASK, flurry_rt.DIRECT_RETURN_MASK);
+    std.panic.assert_eq(luna_flow_ir.CONT_CF_INNER_CLEANUP_HEAD_OFF, flurry_rt.CF_OFF_INNER.as(i32));
+    std.panic.assert_eq(
+        luna_flow_ir.CONT_CF_INNER_TASK_ID_OFF,
+        (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_TASK_ID).as(i32),
+    );
+    std.panic.assert_eq(
+        luna_flow_ir.CONT_CF_INNER_EV_HEAD_OFF,
+        (flurry_rt.CF_OFF_INNER + flurry_rt.CTX_OFF_EVIDENCE_HEAD).as(i32),
+    );
+    std.panic.assert_eq(luna_flow_ir.CONT_CF_ANSWER_BYTES_OFF, flurry_rt.CF_OFF_ANSWER_BYTES.as(i32));
+    std.panic.assert_eq(luna_flow_ir.CONT_CF_CHILD_OFF, flurry_rt.CF_OFF_CHILD.as(i32));
+    std.panic.assert_eq(luna_flow_ir.CONT_CF_ORIGIN_THREAD_OFF, flurry_rt.CF_OFF_ORIGIN_THREAD.as(i32));
+
+    std.panic.assert_eq(RT_FRAME_RESERVE, 320u64);
+    std.panic.assert_eq(RT_CF_STATE, 168i32);
+    std.panic.assert_eq(RT_CF_ORIGIN_THREAD, 240i32);
 }

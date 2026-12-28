@@ -1172,7 +1172,7 @@ where
         trap_lbl: ?LabelId,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes self.emit_fixup_outcomes(alloc),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         op match {
             .int_add => {

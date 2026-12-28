@@ -55,7 +55,10 @@ derive Clone, Copy, Eq, Debug for Crc32Hasher;
 impl Crc32Hasher {
     pub pure fn new() -> Self = Self { state: 0xFFFF_FFFFu32 };
 
-    pub fn update(*self, data: Slice<u8>) {
+    pub fn update(*self, data: Slice<u8>)
+    where
+        outcomes modify(self) and read(data) and system(),
+    {
         var crc = self.state.*;
         for i in 0usize..data.len() {
             crc = builtin.math.bit_xor(crc, data[i].*.as(u32));
@@ -139,7 +142,10 @@ pub struct DwarfStreamWriter {
 impl DwarfStreamWriter {
     pub spec fn buf_view(*self) -> MemoryView = self.buf.buffer();
 
-    fn write_header(*self, build_id: Digest256, expected_cu_count: usize) -> ![AllocErr, HydrateErr] void {
+    fn write_header(*self, build_id: Digest256, expected_cu_count: usize) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes realloc_effect(self, self.buf_view(), DefaultAllocator.default) and system(),
+    {
         return while expected_cu_count == 0usize;
         let magic = DWARF_STREAM_MAGIC.to_le_bytes();
         self.emit_bytes(magic.as_slice())!;
@@ -153,7 +159,10 @@ impl DwarfStreamWriter {
         build_id: Digest256,
         expected_cu_count: usize,
         cfg: DwarfStreamConfig,
-    ) -> ![AllocErr, HydrateErr] Self {
+    ) -> ![AllocErr, HydrateErr] Self
+    where
+        outcomes read(cfg'reach) and heap_effect(),
+    {
         let cap = if expected_cu_count == 0usize { 0usize } else { 40usize }
         var w = Self {
             fd: null,
@@ -295,7 +304,10 @@ impl DwarfStreamWriter {
         self.total_in.* += frag_len.as(u64);
     }
 
-    pub fn finish(self) -> ![AllocErr, HydrateErr] Tuple<Vec<u8>, DwarfStreamStats> {
+    pub fn finish(self) -> ![AllocErr, HydrateErr] Tuple<Vec<u8>, DwarfStreamStats>
+    where
+        outcomes heap_effect(),
+    {
         var w = self;
         return error HydrateErr.CorruptProductFormat while w.cu_written != w.expected_cus;
         if w.fd is fd? do {
@@ -328,7 +340,7 @@ pub fn stream_dwarf_regions(
     cfg: DwarfStreamConfig,
 ) -> !AllocErr Tuple<Vec<u8>, DwarfStreamStats>
 where
-    outcomes read(region2_slices, region2_slices'reach, cu_base_vaddrs) and heap_effect(),
+    outcomes read(region2_slices, region2_slices'reach, cu_base_vaddrs, cfg'reach) and heap_effect(),
 {
     var non_empty_cus: usize = 0usize;
     for i in 0usize..region2_slices.len() {

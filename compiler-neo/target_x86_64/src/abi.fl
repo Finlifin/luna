@@ -600,6 +600,7 @@ where
     FA: Type,
     requires FA :- Allocator,
     quote fa: lift *FA,
+    outcomes read(graph, graph.all_views()),
 {
     let ret_abi = graph.packet_aux(pkt, ret_abi_aux_idx)?;
     return null while ret_abi != FLOW_RET_ABI_HFA;
@@ -651,6 +652,7 @@ where
     FA: Type,
     requires FA :- Allocator,
     quote fa: lift *FA,
+    outcomes read(graph, graph.all_views()),
 {
     return true while fv == target;
     return false while depth >= 4u8 or not fv.is_node_out();
@@ -672,6 +674,7 @@ where
     FA: Type,
     requires FA :- Allocator,
     quote fa: lift *FA,
+    outcomes read(graph, graph.all_views()),
 {
     return false while depth >= 4u8;
     let row? = graph.region_row(rid) else { return false; }
@@ -728,6 +731,7 @@ where
     FA: Type,
     requires FA :- Allocator,
     quote fa: lift *FA,
+    outcomes read(graph, graph.all_views(), arg_fvs, sizes) and system(),
 {
     for k in 0usize..arg_fvs.len() {
         return sizes[k].* while arg_fvs[k].* == fv;
@@ -737,7 +741,11 @@ where
     let hot? = graph.hot_row(nid) else { return 0u32; }
     if hot.op == .stack_slot {
         let sz = if hot.flags.is_packet {
-            graph.decode_packet(nid).and_then(|p| graph.packet_aux(p, 0usize)).unwrap_or(0u32)
+            if graph.decode_packet(nid) is p? do {
+                graph.packet_aux(p, 0usize).unwrap_or(0u32)
+            } else {
+                0u32
+            }
         } else if hot.data == 0u64 {
             8u32
         } else {
@@ -920,9 +928,9 @@ where
     quote alloc: lift *A,
     outcomes
         modify(out_sizes, graph, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
+            and read(graph.all_views(), .heap)
             and write(.heap)
-            and kill(out_sizes.buffer(), .heap)
+            and kill(out_sizes.buffer(), out_sizes.live_view(), .heap)
             and system(),
 {
     out_sizes.clear();

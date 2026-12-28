@@ -435,7 +435,7 @@ where
         null
     }
     let allow_cached_products = cmd == .build_cmd(.native_object) and not req.emit_only;
-    let dag = build_track_pass_dag(fc, backend)!;
+    let dag = build_track_pass_dag(fc, backend, .target = opts.target)!;
     var atom_set = AtomicCguSet.new();
     var session =
         lower_all_units<fc>(
@@ -599,7 +599,7 @@ where
             }
         }
 
-        let _dag = build_track_pass_dag(fc, backend)!;
+        let _dag = build_track_pass_dag(fc, backend, .target = opts.target)!;
         var atom_set = AtomicCguSet.new();
         var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
         let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
