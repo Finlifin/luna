@@ -2433,11 +2433,21 @@ fn main() -> i32 {
 }
 "#;
     assert_eq!(
-        build_and_run_case(&dir, "single_call_ok", single_call_ok, OptimizationLevel::O0),
+        build_and_run_case(
+            &dir,
+            "single_call_ok",
+            single_call_ok,
+            OptimizationLevel::O0
+        ),
         42
     );
     assert_eq!(
-        build_and_run_case(&dir, "single_call_ok", single_call_ok, OptimizationLevel::O2),
+        build_and_run_case(
+            &dir,
+            "single_call_ok",
+            single_call_ok,
+            OptimizationLevel::O2
+        ),
         42
     );
 
@@ -2459,11 +2469,21 @@ fn main() -> i32 {
 }
 "#;
     assert_eq!(
-        build_and_run_case(&dir, "borrow_twice_ok", borrow_twice_ok, OptimizationLevel::O0),
+        build_and_run_case(
+            &dir,
+            "borrow_twice_ok",
+            borrow_twice_ok,
+            OptimizationLevel::O0
+        ),
         40
     );
     assert_eq!(
-        build_and_run_case(&dir, "borrow_twice_ok", borrow_twice_ok, OptimizationLevel::O2),
+        build_and_run_case(
+            &dir,
+            "borrow_twice_ok",
+            borrow_twice_ok,
+            OptimizationLevel::O2
+        ),
         40
     );
 
@@ -2494,11 +2514,21 @@ fn main() -> i32 {
 }
 "#;
     assert_eq!(
-        build_and_run_case(&dir, "maybe_call_oneshot_ok", maybe_call_oneshot_ok, OptimizationLevel::O0),
+        build_and_run_case(
+            &dir,
+            "maybe_call_oneshot_ok",
+            maybe_call_oneshot_ok,
+            OptimizationLevel::O0
+        ),
         51
     );
     assert_eq!(
-        build_and_run_case(&dir, "maybe_call_oneshot_ok", maybe_call_oneshot_ok, OptimizationLevel::O2),
+        build_and_run_case(
+            &dir,
+            "maybe_call_oneshot_ok",
+            maybe_call_oneshot_ok,
+            OptimizationLevel::O2
+        ),
         51
     );
 }
@@ -2569,7 +2599,8 @@ where
     fs::write(&bad_vec_path, bad_mutex_in_vec_src).unwrap();
 
     // Warm cache check (reuses `fresh_cache` populated above, where `MutexGuard.drop` is demand-paged).
-    let warm_bad = check_path_fcu(&bad_vec_path, &sysroot, &fresh_cache, 1).expect("warm bad check");
+    let warm_bad =
+        check_path_fcu(&bad_vec_path, &sysroot, &fresh_cache, 1).expect("warm bad check");
     let warm_bad_diag = warm_bad.diagnostics.join("\n");
     assert!(
         warm_bad.error_count > 0 && warm_bad_diag.contains("E7302"),
@@ -2601,7 +2632,8 @@ impl Queue {
     let bad_same_path = dir.join("bad_same_field.fl");
     fs::write(&bad_same_path, bad_same_field_src).unwrap();
 
-    let same_bad = check_path_fcu(&bad_same_path, &sysroot, &fresh_cache, 1).expect("same field check");
+    let same_bad =
+        check_path_fcu(&bad_same_path, &sysroot, &fresh_cache, 1).expect("same field check");
     let same_bad_diag = same_bad.diagnostics.join("\n");
     assert!(
         same_bad.error_count > 0 && same_bad_diag.contains("E7302"),
@@ -3877,8 +3909,7 @@ verified fn caller_ok(x: u32) -> u32 {
 "#;
     let p_bad_0410_unbound = dir.join("bad_0410_unbound.fl");
     fs::write(&p_bad_0410_unbound, bad_0410_unbound).unwrap();
-    let rep = check_path_fcu(&p_bad_0410_unbound, &sysroot, &fresh_cache, 1)
-        .expect("0410 unbound");
+    let rep = check_path_fcu(&p_bad_0410_unbound, &sysroot, &fresh_cache, 1).expect("0410 unbound");
     assert!(
         rep.error_count > 0,
         "Issue 0410 unbound `itself` outside refinement must fail, got 0 errors"
@@ -3894,8 +3925,8 @@ verified fn caller_bad() -> u32 {
 "#;
     let p_bad_0410_verified = dir.join("bad_0410_verified.fl");
     fs::write(&p_bad_0410_verified, bad_0410_verified).unwrap();
-    let rep = check_path_fcu(&p_bad_0410_verified, &sysroot, &fresh_cache, 1)
-        .expect("0410 verified");
+    let rep =
+        check_path_fcu(&p_bad_0410_verified, &sysroot, &fresh_cache, 1).expect("0410 verified");
     let diag = rep.diagnostics.join("\n");
     assert!(
         rep.error_count > 0 && diag.contains("E7504"),
@@ -4545,8 +4576,10 @@ impl Access for Wrapper<T> where T :- Access {
     );
 
     // 3. Negative control: sibling receiver field `self.right` instead of `self.left` MUST reject.
-    let bad_sibling =
-        bad_repro.replace("T.as(Access).alt(self.left)", "T.as(Access).get(self.right)");
+    let bad_sibling = bad_repro.replace(
+        "T.as(Access).alt(self.left)",
+        "T.as(Access).get(self.right)",
+    );
     let p_sib = dir.join("bad_0414_sibling.fl");
     fs::write(&p_sib, &bad_sibling).unwrap();
     let rep = check_path_fcu(&p_sib, &sysroot, &fresh_cache, 1).expect("0414 bad sibling");
