@@ -1,72 +1,168 @@
-# 基本数据类型
+# Primitive Types
 
-基本数据类型是 Flurry 内建的最原子化的类型，所有复合类型都由它们构成。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/basics/primitives.md)
 
-## 整数类型
+Primitive types are the atomic, built-in types provided by Flurry. Every composite data structure—structs, enums, unions, tuples, containers, and slices—is ultimately constructed from these primitives and type constructors.
 
-| 类型 | 宽度 | 备注 |
-|------|------|------|
-| `i8` / `u8` | 8 位 | `u8` 常用于表示字节 |
-| `i16` / `u16` | 16 位 | |
-| `i32` / `u32` | 32 位 | 无后缀整数字面量在推导失败时按 `i32` 处理 |
-| `i64` / `u64` | 64 位 | |
-| `i128` / `u128` | 128 位 | |
-| `isize` / `usize` | 平台指针宽度 | `usize` 是数组索引、集合大小的首选类型 |
+---
 
-## 浮点类型
+## Integer Types
 
-| 类型 | 标准 |
-|------|------|
-| `f32` | IEEE 754 单精度 |
-| `f64` | IEEE 754 双精度 |
+Flurry provides fixed-width signed and unsigned integers alongside pointer-width integer types for indexing and memory sizes:
 
-特殊值通过类型关联访问，如 `f64.NaN`、`f64.Infinity`。
+| Type | Bit Width | Signedness | Notes |
+|------|-----------|------------|-------|
+| `i8` / `u8` | 8-bit | Signed / Unsigned | `u8` is the standard byte representation |
+| `i16` / `u16` | 16-bit | Signed / Unsigned | Fixed two's-complement / unsigned 16-bit integer |
+| `i32` / `u32` | 32-bit | Signed / Unsigned | Unsuffixed integer literals default to `i32` when contextual type inference does not determine a width |
+| `i64` / `u64` | 64-bit | Signed / Unsigned | Fixed 64-bit integer |
+| `i128` / `u128` | 128-bit | Signed / Unsigned | Fixed 128-bit integer |
+| `isize` / `usize` | Platform pointer width | Signed / Unsigned | `usize` is the preferred type for array indices, offsets, and collection sizes |
 
-## 布尔类型
+Signed integers use two's-complement representation. Arithmetic overflow, wrapping (`+%`, `-%`, `*%`), and saturating (`+|`, `-|`, `*|`) behavior are controlled explicitly via Flurry's operator protocols (see [Operators and Suffix Protocols](./operators.md)).
 
-`bool`：只有 `true` 和 `false` 两个值，用于条件判断和逻辑运算（`and`、`or`、`not`）。
+```flurry
+let byte: u8 = 0xFF;
+let count: usize = 1024;
+let delta: i64 = -42;
+let inferred_i32 = 42; -- defaults to i32 when no tighter context applies
+```
 
-## 字符类型
+---
 
-`char`：表示一个 Unicode 标量值，通常占 32 位。
+## Floating-Point Types
+
+Flurry provides two IEEE 754 binary floating-point types:
+
+| Type | Standard | Precision |
+|------|----------|-----------|
+| `f32` | IEEE 754 binary32 | Single precision (32-bit) |
+| `f64` | IEEE 754 binary64 | Double precision (64-bit); default fallback for unsuffixed float literals |
+
+Special IEEE 754 values are accessed as associated items on the type itself, such as `f64.NaN` and `f64.Infinity` (and similarly on `f32`):
+
+```flurry
+let pi: f64 = 3.141592653589793;
+let ratio: f32 = 0.5f32;
+let not_a_number: f64 = f64.NaN;
+let pos_inf: f64 = f64.Infinity;
+```
+
+---
+
+## Boolean Type
+
+`bool` has exactly two values: `true` and `false`. It is used for conditional branching (`if`, `when`, `while`) and logical operations (`and`, `or`, `not`).
+
+```flurry
+let ready: bool = true;
+let can_proceed = ready and not is_blocked;
+```
+
+Flurry does not implicitly coerce integers or pointers to `bool`; conditions must evaluate to `bool` (or use pattern matching such as `if x is pat do ...`).
+
+---
+
+## Character Type
+
+`char` represents a single **Unicode scalar value** (any Unicode code point outside the surrogate range `U+D800..=U+DFFF`) and typically occupies 32 bits in memory.
+
+```flurry
+let ascii_a: char = 'a';
+let hanzi: char = '中';
+let newline: char = '\n';
+```
+
+For character literal escape sequences and Unicode escapes, see [Literals](./literals.md).
+
+---
 
 ## `void`
 
-`void` 是单元类型，只有一个值 `()`。用于表示函数不返回有意义的值，可以省略 `-> void`。
+`void` is the unit type, inhabited by a single value `()`. It indicates that a function or expression completes without returning a meaningful data payload.
 
-## 指针类型
-
-`*T` 指向类型 `T` 的值，位宽与 `usize` 相同。取址、解引用和字段指针传播见[指针](../resource-management/pointers.md)与[接收者适配](../type/receiver-adaptation.md)；实际操作还须满足相应程序契约。
-
-## 宇宙、代理与 splice
-
-Flurry 区分编译期宇宙与运行时宇宙（见 [跨阶段值传递](../comptime/quoting-and-splicing.md)）。类型相对于这两个宇宙，常见有两类情形：
-
-1. **仅编译期**：类型只在编译期宇宙中存在。其值进入运行时上下文时，按该类型的 **splice** 规则落到某个**运行时类型**（代理不必与源类型同名）。
-2. **两宇宙同名**：同一名字在两个宇宙中都有对应物；运行时侧称为 **proxy**。对此类类型，splice 嵌入运行时时，得到的是**同名 proxy** 上的值。
-
-字面量、comptime 计算结果等进入运行时上下文，是 splice 的常见场景。具体 splice 目标、定宽选择等由类型规则与推导决定，不在此逐条展开。
-
-**举例**（不是为这些名字单独立的规则）：
-
-| 类型 | 情形 | 备注 |
-|------|------|------|
-| `Integer` | 仅编译期 | 任意精度；整数字面量的类型 |
-| `Float` | 仅编译期 | 浮点 / 科学计数法字面量的类型 |
-| `str` | 两宇宙同名 | 字符串 |
-| `Symbol` | 两宇宙同名 | 符号（`.identifier`） |
-| `Type` | 仅编译期（类型层） | 类型的类型；泛型与反射 |
-
-无后缀数值字面量在推导失败时按 `i32` / `f64` 处理；也可用后缀转到其它定宽类型。见 [字面量](./literals.md)。
-
-`builtin.prelude` 默认导入其他包；`std.prelude` 需要显式 `use std.prelude.*;`。短名是否可用由相应 prelude 的成员与普通名称解析决定，也可使用完整模块路径。见[内置包与名称入口](../code-organization/builtin-packages.md)。
-
-## 类型推断
-
-Flurry 支持局部类型推断：`let` 绑定中可以省略类型注解，编译器从初始化表达式推断；函数签名和结构体字段通常需要显式标注。
+- Functions that return `void` may omit `-> void` in their signature.
+- Because `void` has only one inhabitant, it carries zero runtime size in storage layouts.
 
 ```flurry
-let x = 42;
-let y: f64 = 3.14;
-let s: str = "hi";
+fn log_ready() {
+    -- Implicitly returns `void`
+    ()
+}
+
+fn explicit_void() -> void {
+    ()
+}
 ```
+
+See also [Unit, `null`, Wildcard, and `undefined`](./unit-null-undefined.md).
+
+---
+
+## Pointer Types
+
+`*T` is a pointer to a value of type `T`, with the same bit width as `usize`.
+
+- Address-of uses postfix `.ref`; dereferencing uses postfix `.*`.
+- Field pointer projection, sequential aliasing rules, access eligibility, and method receiver adaptation are governed by [Pointers](../resource-management/pointers.md) and [Receiver Adaptation](../type/receiver-adaptation.md).
+- Performing pointer operations must additionally satisfy the applicable program contracts (such as reachability, initialization, or `unsafe` requirements).
+
+```flurry
+var counter: u64 = 10;
+let ptr: *u64 = counter.ref;
+let current: u64 = ptr.*;
+```
+
+Note that Flurry has **no compile-time pointers**: inside the compile-time universe (`U₁`), methods use value-reference `self` semantics rather than `*T` pointers.
+
+---
+
+## Universes, Proxies, and Splice
+
+Flurry separates computation into the **compile-time universe (`U₁`)** and the **runtime universe (`U₀`)** (see [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md)). Relative to these two universes, primitive and built-in types fall into two primary categories:
+
+1. **Compile-time only (`U₁` only):** The type exists exclusively in the compile-time universe. When a value of such a type enters a runtime context, the type's **splice** rule lowers it to an appropriate **runtime type** (which need not share the compile-time type's name).
+2. **Same-named across both universes (`U₁` and `U₀`):** The same type name exists in both universes; the runtime counterpart is called its **proxy**. When a compile-time value of such a type is spliced into runtime code, the resulting runtime value has the **same-named proxy type**.
+
+Literals and `comptime` computation results entering runtime expressions are the most common situations where splicing occurs. The exact splice target type, range checks, and fixed-width selection are determined by Flurry's general type rules and bidirectional inference rather than ad-hoc per-name special cases.
+
+**Illustrative examples** (these are instances of the general universe/splice mechanism, not special-cased language rules for these names):
+
+| Type | Universe Category | Notes |
+|------|-------------------|-------|
+| `Integer` | Compile-time only | Arbitrary-precision integer; the native type of unsuffixed integer literals |
+| `Float` | Compile-time only | Arbitrary-precision / compile-time floating-point type of unsuffixed float and scientific-notation literals |
+| `str` | Same-named in both universes | UTF-8 string slice / compile-time string |
+| `Symbol` | Same-named in both universes | Interned symbol literal (`.identifier`) |
+| `Type` | Compile-time only (type level) | The type of types; drives generics, type factories, and reflection |
+
+When an unsuffixed numeric literal enters a runtime context and contextual type inference cannot constrain it to a specific fixed-width type, `Integer` defaults to `i32` and `Float` defaults to `f64`. Explicit type suffixes (such as `42u64` or `1.5f32`) select a specific fixed-width target directly. See [Literals](./literals.md).
+
+---
+
+## Prelude Visibility and Path Resolution
+
+`builtin.prelude` is imported by default into all other packages, exposing primitive types and core built-in items under their short names. By contrast, `std.prelude` is **not** imported automatically and must be brought into scope explicitly with:
+
+```flurry
+use std.prelude.*;
+```
+
+Whether a short name resolves depends strictly on the exported members of the active preludes and standard lexical/module name resolution; every built-in item can also be referenced via its full dot-separated module path. See [Built-in Packages](../code-organization/builtin-packages.md).
+
+---
+
+## Local Type Inference
+
+Flurry supports local type inference within function bodies and expressions:
+
+- On `let` and `var` bindings, the type annotation may be omitted whenever the initializer (together with downstream usage within the local scope) uniquely determines the type.
+- Function signatures (parameters and non-`void` return types) and `struct` field declarations require explicit type annotations so interfaces remain self-documenting and support independent checking.
+
+```flurry
+let x = 42;           -- inferred (defaults to i32 if unconstrained)
+let y: f64 = 3.14;    -- explicitly annotated as f64
+let s: str = "hi";    -- explicitly annotated as str
+```
+
+When an explicit annotation is present, it guides bidirectional inference for the right-hand side—for instance, `let byte: u8 = 42;` splices the compile-time `Integer` literal `42` directly into `u8` with compile-time range verification.

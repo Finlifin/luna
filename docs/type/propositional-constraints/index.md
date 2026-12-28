@@ -1,58 +1,123 @@
-# PTC：类型检查中的命题约束
+# PTC: Propositional Type Constraints
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/propositional-constraints/index.md)
 
-编译器检查一个操作时，需要知道它的前提是否成立。例如，一个类型是否具有某字段、一个下标是否在界内，或当前上下文是否提供某个 trait 实例。
+## Introduction
 
-PTC 把这些问题表示成命题，并组合来自不同语义领域的事实。这种命题化方法借鉴了 SMT（可满足性模理论）求解的分工思路——将布尔推理与领域特定理论分离，从而让类型检查器在统一框架内处理结构、数值和实现等不同种类的约束。PTC 在输入未知时仍能证明一些结论；无法完成证明时，会明确保留未知，而不是猜测真假。
+When a compiler type-checks an operation, it must verify that every precondition of that operation holds in the current checking context. Typical preconditions include whether a type exposes a particular field, whether an index stays within bounds, whether a type is fixed-size on the active target, or whether the current scope provides a valid trait implementation.
 
-## 语法
+Flurry's **Propositional Type Constraints (PTC)** represent these preconditions and derived properties as logical propositions and combine facts originating from distinct semantic domains. This propositional architecture draws on the separation of concerns in Satisfiability Modulo Theories (SMT): Boolean reasoning (conjunction, disjunction, negation, branching, and quantifier scoping) is decoupled from domain-specific theory solvers (equality, structural types, integer arithmetic, bitvectors, sequences, rows, traits, and layout). As a result, the type checker can reason uniformly across structural, numeric, row, and implementation constraints—proving properties even when inputs remain symbolic or unknown, while explicitly preserving an `Unknown` status rather than guessing when a proof cannot be completed within the declared fragment and resource budget.
 
-~~~text
+PTC handles **type-level and compile-time propositions** within type checking, normalization, and elaboration. Program state, mutable memory invariants, and runtime resource specifications belong to the program verification layer rather than PTC.
+
+## Syntax
+
+Propositional constraints enter surface Flurry source through contract clauses, refinement types, and pattern-matching predicates:
+
+```text
 requires_clause -> requires expr
 ensures_clause -> ensures expr
 refinement_type -> refines { expr } expr
 bool_matches -> expr matches pattern
-~~~
+```
 
-布尔组合与量词沿用全局语法。assumes、inline 条件与阶段检查见[normalization](../../comptime/normalization-and-instantiation.md)。本篇及后续算法的大写名称、希腊字母、箭头和数学运算均为内部记号，不是 Flurry API 或源码语法。
+Boolean connectives (`and`, `or`, `not`), comparisons, and quantifiers follow the global expression grammar. Compile-time `assumes` statements, `inline` conditional forms, and phase-dependent checking rules are specified in [Normalization and Instantiation](../../comptime/normalization-and-instantiation.md).
 
-## 正式定义
+Throughout this chapter and its companion solver specifications, uppercase identifiers (`Γ`, `Q`, `EUF`, `INT`, `BV`), Greek letters, logical arrows, and mathematical operators are **internal specification notation**. They are not Flurry library APIs or surface language syntax.
 
-### 操作先有前提，结果再提供事实
+## Formal Specification
 
-要求使用某个字段之前，必须有适用的结构信息和访问依据。调用函数之前，必须满足其要求。合法调用完成检查后，才能使用它提供的结果契约。
+### Preconditions Before Operations; Contracts After Validation
 
-PTC 只接纳具有明确语义的事实：合法声明、已经成立的要求、已定义的结构规律、有效实现证据、合法分支条件与已兑现的结果保证。没有对应语言定义的性质，不能因求解器能够存下它就获得意义。
+PTC enforces a strict directional flow between preconditions (obligations) and postconditions (available facts):
 
-普通编译时 bool 可以执行，但不一定能提取成稳定的逻辑事实。无法提取的 inline 条件不会自动给分支添加新的类型性质。
+1. **Structural and member access**: Before accessing a field, tuple slot, or variant payload, the context must supply valid structural information and applicable access evidence.
+2. **Function invocation**: Before a call is accepted, every `requires` precondition of the callee must be discharged (or legitimately deferred under phase-specific rules).
+3. **Result contracts**: Only after a call is well-formed and legally checked may the caller add the callee's `ensures` postconditions to the local fact context `Γ`.
 
-### 四种查询结果
+PTC admits **only facts backed by well-defined language semantics**:
 
-设 Γ 为已有事实，Q 为待证目标。
+- Valid declarations and nominal/structural definitions;
+- Already-established `requires` preconditions in scope;
+- Language-defined structural and layout laws;
+- Validated trait implementation evidence;
+- Admissible branch conditions extracted by occurrence typing;
+- Legitimate `ensures` guarantees from checked calls.
 
-| 结果 | 含义 | 使用方式 |
+A property that lacks a language-level semantic definition never acquires meaning merely because a solver data structure can store or assert it.
+
+#### Distinction Between Executable `bool` and Extractable Facts
+
+An ordinary compile-time `bool` expression can execute during comptime evaluation, yet it is **not** automatically extractable into a stable logical fact for symbolic reasoning. An `inline if` or `if` condition whose predicate cannot be lowered into admissible PTC formulas executes normally when concrete, but does not synthesize new type-level facts in its branches.
+
+### The Four Query Outcomes
+
+Let `Γ` denote the set of currently active facts in scope and `Q` denote the target proposition to prove. Every PTC query produces one of four distinct outcomes:
+
+| Outcome | Meaning | Operational Consequence |
 |---|---|---|
-| Entailed | Γ 蕴含 Q，有可靠证明依据 | 当前环境可使用 Q |
-| NotEntailed | 有满足 Γ 且不满足 Q 的有效反例 | 此组前提不足以保证 Q |
-| Unknown | 在当前能力与预算内没有完成证明或反例验证 | 按阶段规则延迟或拒绝 |
-| IllFormed | 目标或其必要观察不满足定义域、前提 | 修复非法操作，不当作普通真假 |
+| `Entailed` | `Γ` logically implies `Q`, supported by a sound proof derivation | The checking context may rely on `Q` and proceed with the guarded operation |
+| `NotEntailed` | There exists a validated source-semantics counterexample satisfying `Γ` while falsifying `Q` | The current premises are insufficient to guarantee `Q`; report a failure or retain obligation only where phase rules allow |
+| `Unknown` | Neither a sound proof nor a validated counterexample was completed within the declared capability fragment and resource budget | Reject or defer strictly according to phase rules (`ordinary` vs. `loose`) |
+| `IllFormed` | The target `Q` or a required observation violates its domain or well-formedness preconditions | Diagnose and repair the malformed operation immediately; never treat it as an ordinary Boolean truth value |
 
-NotEntailed 不等于证明了 Q 的否定。例如，某个 T 在一组允许输入上有时有字段、有时没有——因此一个反例只说明当前前提不足以保证字段存在。
+#### Critical Semantic Boundaries of the Four Outcomes
 
-Unknown 是检查状态，不是命题的第三个真值。ordinary 的必检义务不能靠 Unknown 通过；loose 的延迟许可由阶段规则决定。assumes 在实例化阶段执行，不满足是编译错误。
+- **`NotEntailed` is not a proof of `not Q`**: `NotEntailed` proves only that `Γ` does not force `Q` to hold for *all* permitted inputs. For instance, if an abstract type parameter `T` has a field `x` for some instantiations and lacks it for others, a counterexample shows only that the current premises do not guarantee `x`'s presence—not that `T` can never have `x`.
+- **`Unknown` is a checking status, not a third truth value**: Logical propositions remain two-valued in their semantics. `Unknown` reports a solver boundary (unsupported theory fragment, unvalidated abstract model, or exhausted budget). Mandatory checks in `ordinary` mode cannot pass on `Unknown`. Whether `loose` checking may defer an obligation until instantiation is governed strictly by the phase rules in [Normalization and Instantiation](../../comptime/normalization-and-instantiation.md).
+- **`assumes` enforcement**: `assumes` statements execute at instantiation/comptime verification time. If an `assumes` condition evaluates to false (or fails to hold), compilation fails with a compile-time error.
+- **`IllFormed` takes precedence over truth values**: Asking an out-of-domain question—such as querying runtime layout size for an inapplicable comptime-only type, or referencing a field whose existence is not established—must report `IllFormed` rather than silently collapsing to `false` or `NotEntailed`.
 
-### 三层承诺
+### Interaction with Checking Phases (`ordinary`, `loose`, and `assumes`)
 
-PTC 的完整目录列出核心原子模式；公开谓词可以展开到这些模式；用户 predicate 通过受约束的可执行入口接入。有限目录不意味着全部用户程序可判定。
+How a PTC query outcome affects compilation depends on the active checking mode and construct:
 
-基础能力包括布尔组合、审计过的同余、已定义结构规律和整数差分逻辑。一般整数、递归 predicate、未知长度序列与跨理论组合可以保留残余。实现应公开支持片段及资源界限，使诊断可重复。
+| Query Outcome | `ordinary` Checking (Definition Site) | `loose` Checking (`comptime` Functions) | Concrete Instantiation / `assumes` |
+|---|---|---|---|
+| `Entailed` | Accepted; proof recorded and downstream `ensures` admitted | Accepted; no deferred obligation created | Accepted |
+| `NotEntailed` | Compile-time error with validated counterexample | May defer obligation only if instantiation-time inputs can still satisfy it; violating concrete instance is rejected | Compile-time error |
+| `Unknown` | Compile-time error reporting unsupported fragment or budget exhaustion | May retain structured residual obligation until concrete instantiation per phase rules | Compile-time error unless concrete evaluation discharges the obligation |
+| `IllFormed` | Immediate compile-time error (domain or precondition violation) | Immediate compile-time error (never deferred as a benign residual) | Immediate compile-time error |
 
-## 常见示例
+This table reflects two foundational invariants:
 
-以下程序在编译时确定一个下标，再把数值交给运行时输出。函数体中的调用需要证明两条前提：
+1. **No silent promotion of `Unknown` to `Entailed`**: Neither `ordinary` nor `loose` mode ever treats an unproved residual as a completed proof.
+2. **Strict gate on delivery**: Even when `loose` checking defers an obligation at a `comptime` function's definition site, no concrete specialization or runtime artifact depending on that obligation may be delivered until every deferred check succeeds.
 
-~~~flurry
+### Three-Tier Capability Commitment
+
+PTC organizes its expressive surface into three cleanly separated tiers:
+
+| Tier | Mechanism | Role and Decidability Boundary |
+|---|---|---|
+| **Tier 1: Core Atom Catalog** | Fixed set of internal atom schemas (`A01`–`A19`) | Defines the minimal, audited semantic relations manipulated directly by theory solvers (see [Atoms Catalog](atoms.md)) |
+| **Tier 2: Public Predicates** | Built-in and standard type/shape/layout queries (e.g., `Type.predicates.is_tuple`) | Expand into combinations of Tier 1 atoms and observation terms without adding ad-hoc solver primitives |
+| **Tier 3: User Predicates** | `comptime predicate` definitions | Enter PTC through a controlled, pure executable entry point; may be unfolded, matched against facts, or executed on concrete inputs |
+
+Having a finite core catalog does **not** imply that all user programs are decidable.
+
+#### Baseline Complete Fragment vs. Residual-Preserving Fragment
+
+- **Baseline guaranteed capabilities**:
+  - Propositional Boolean combinations (conjunction, disjunction, negation, implication);
+  - Audited congruence closure over semantic equality (`EUF`);
+  - Defined structural laws for closed nominal and composite types;
+  - Mathematical integer difference logic (`a - b <= c`, single-variable bounds, strict-to-nonstrict integer adjustments).
+- **Capabilities that may preserve residuals (`Unknown`)**:
+  - General nonlinear integer arithmetic and unbounded linear integer search;
+  - Recursive user `predicate` definitions;
+  - Sequences of unknown/symbolic length and general concatenation equations;
+  - Cross-theory combinations outside finite-domain or bridgeable fragments.
+
+Every conforming compiler implementation must document its supported decision fragments and deterministic resource bounds so that diagnostics and proof outcomes remain reproducible across runs and platforms.
+
+## Examples
+
+### Discharging Symbolic Preconditions Without Concrete Values
+
+The following example computes a checked compile-time index and passes the resulting constant to runtime output. Type-checking `next_checked_index` must discharge both preconditions of `checked_index` symbolically:
+
+```flurry
 pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
 where requires 0 <= index and index < length
 {
@@ -69,33 +134,55 @@ test {
     const INDEX: usize = next_checked_index(2, 4).as(usize);
     println("index: {}", INDEX);
 }
-~~~
+```
 
-输出为 `index: 3`。检查 `next_checked_index` 的函数体时，PTC 已有 `0 <= index` 和 `index + 1 < length`；调用 `checked_index` 又要求 `0 <= index + 1` 和 `index + 1 < length`。前一项由整数关系得到，后一项直接来自已有前提。证明不需要先知道 index 恰好是 2。
+Output: `index: 3`.
 
-删去调用方的上界要求会怎样？对照这个函数：
+When checking the body of `next_checked_index`:
 
-~~~flurry
+1. The context `Γ` contains `0 <= index` and `index + 1 < length`.
+2. Calling `checked_index(index + 1, length)` generates two obligations: `0 <= index + 1` and `index + 1 < length`.
+3. Integer difference reasoning derives `0 <= index + 1` from `0 <= index`; `index + 1 < length` matches an existing premise directly.
+4. Both goals return `Entailed` without ever needing to know that `index` will later be instantiated to `2`.
+
+### Counterexample (`NotEntailed`) vs. Valid Concrete Instantiation
+
+Removing the caller's upper-bound precondition illustrates the distinction between `NotEntailed` at definition time and failure at concrete instantiation:
+
+```flurry
 pure comptime fn missing_upper_bound(index: Integer, length: Integer) -> Integer
 where requires 0 <= index
 {
     checked_index(index + 1, length)
 }
-~~~
+```
 
-定义端不能证明内部调用对所有允许输入合法。`index = 3, length = 4` 满足已有前提，却使下一个下标等于长度，是实际反例。由于这是 comptime 函数，loose 检查可以保留义务，但不能交付违反要求的具体实例：
+At definition time, PTC cannot prove that the internal call is valid for all permitted inputs. The assignment `index = 3, length = 4` satisfies `0 <= index` while violating `index + 1 < length` (`4 < 4` is false), providing a valid source-semantics counterexample (`NotEntailed`).
 
-~~~flurry
+Because `missing_upper_bound` is a `comptime` function, `loose` checking may defer the unproved obligation to instantiation sites—but no instance violating the precondition may ever be delivered:
+
+```flurry
 comptime {
     assumes missing_upper_bound(2, 4) == 3;
 }
-~~~
+```
 
-这次实例化可以兑现义务；调用 `missing_upper_bound(3, 4)` 则必须失败。反例说明原前提不够，不说明这个函数的每一次具体调用都必然失败。
+The instantiation `missing_upper_bound(2, 4)` discharges the deferred obligation (`0 <= 3` and `3 < 4`) and succeeds. In contrast, calling `missing_upper_bound(3, 4)` fails at compile time:
 
-再对比一个无法仅靠差分逻辑完成的目标：
+```flurry
+-- Rejected at compile time: violates checked_index precondition (3 + 1 < 4 is false)
+comptime {
+    assumes missing_upper_bound(3, 4) == 4;
+}
+```
 
-~~~flurry
+The definition-time counterexample proves that the stated precondition is too weak for universal validity; it does *not* claim that every concrete call must fail.
+
+### Nonlinear Arithmetic and `Unknown` Residuals
+
+Now consider a property outside the linear/difference integer fragment:
+
+```flurry
 pure comptime fn square_within(value: Integer, limit: Integer) -> bool {
     value * value < limit
 }
@@ -103,31 +190,108 @@ pure comptime fn square_within(value: Integer, limit: Integer) -> bool {
 comptime {
     assumes square_within(3, 16);
 }
-~~~
+```
 
-具体输入可以执行得到真；对符号 value 的一般非线性命题，基础求解片段没有完整承诺。求解器应继续使用可用依据或报告 Unknown，不能因为基础算法没完成就断言命题为假。
+With concrete inputs (`3` and `16`), evaluation directly produces `true`. For a symbolic `value`, however, general nonlinear arithmetic lies outside the baseline complete fragment. Even when a nonlinear proposition holds for all integers (so no counterexample exists), an `ordinary` function cannot rely on `Unknown` to pass mandatory checking:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+pure comptime fn require_nonneg_square(value: Integer) -> Integer
+where requires 0 <= value * value
+{
+    value
+}
 
-Rust trait bound、C++ 约束和 Zig 编译时断言都能约束泛型程序；C 可使用静态断言和显式检查。PTC 额外规定统一的命题查询结果、理论分工与阶段兑现，不能把某种已有编译器的接受范围当作它的契约。[Rust bound](https://doc.rust-lang.org/reference/trait-bounds.html)、[总览对照](../index.md#与-rust--zig--c--c-的关键差异)
+-- Rejected in ordinary checking: 0 <= value * value is nonlinear (no counterexample exists,
+-- yet the baseline linear/difference fragment reports Unknown rather than Entailed).
+fn unproved_nonlinear(comptime value: Integer) -> usize {
+    require_nonneg_square(value).as(usize)
+}
+```
 
-## 运行时实现设计引导
+The solver uses all available facts and reports `Unknown` (never `NotEntailed`, because no integer violates `0 <= value * value`), and **never** treats incompleteness of the baseline fragment as a proof that the proposition is false—nor promotes `Unknown` to `Entailed` in `ordinary` mode.
 
-PTC 本身不要求运行时求解器。静态证明可以消去；操作实际需要的路由、环境和实现入口不能一起消去。
+### Preconditions Required Before Observation (`IllFormed`)
 
-对于允许具体执行验证的保证，只有验证成功的实例能交付。验证发生在其阶段契约指定的位置，不能由求解器的试探分支随意执行有副作用的源程序。
+Querying a property outside its defined domain produces `IllFormed` rather than `NotEntailed`:
 
-## 编译器实现引导
+```flurry
+-- Rejected as IllFormed: Type is a comptime-only type without a runtime storage size
+comptime {
+    assumes Type.size_of(Type) == 8usize;
+}
+```
 
-推荐的数据分工：
+Because `Type` is not a runtime-representable value type, `Type.size_of(Type)` fails its domain precondition before numerical equality is even evaluated.
 
-| 对象 | 内容 |
+### Chaining `requires` and `ensures` Across Pure Helpers
+
+Result contracts (`ensures`) become part of `Γ` only after the call's own `requires` preconditions are checked:
+
+```flurry
+pure comptime fn clamp_index(index: Integer, length: Integer) -> result: Integer
+where requires 0 < length,
+      ensures 0 <= result and result < length
+{
+    inline if index < 0 {
+        0
+    } else {
+        inline if index >= length {
+            length - 1
+        } else {
+            index
+        }
+    }
+}
+
+pure comptime fn safe_read_slot(raw: Integer, length: Integer) -> Integer
+where requires 0 < length
+{
+    let bounded = clamp_index(raw, length);
+    checked_index(bounded, length)
+}
+```
+
+Checking `safe_read_slot` follows a strict three-step flow:
+
+1. Prove `clamp_index`'s precondition `0 < length` from `safe_read_slot`'s own `requires 0 < length` (`Entailed`).
+2. Admit `clamp_index`'s postcondition `0 <= bounded and bounded < length` into `Γ`.
+3. Discharge `checked_index(bounded, length)`'s precondition directly from those newly admitted facts (`Entailed`).
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Uses trait bounds (`where T: Trait`) and const-generic expressions to constrain generic items. See [Rust Trait Bounds](https://doc.rust-lang.org/reference/trait-bounds.html).
+- **C++**: Uses `requires` clauses, concepts, and `static_assert` for template constraint checking.
+- **Zig**: Uses compile-time execution (`comptime`) and `@compileError` assertions evaluated upon instantiation.
+- **C**: Relies on `_Static_assert` and explicit preprocessor or runtime checks.
+
+Flurry's PTC integrates these constraint styles into a single propositional framework with four explicitly specified query outcomes (`Entailed`, `NotEntailed`, `Unknown`, `IllFormed`), modular theory solvers, and phase-aware discharge rules. The acceptance boundary of any other compiler's constraint checker is not a specification for PTC. For a broader cross-language perspective on the type system, see the [Type System Overview](../index.md).
+
+## Runtime Implementation Guidance
+
+- **Zero runtime solver requirement**: PTC operates purely at compile time. Static proofs are erased prior to code generation and require no runtime constraint engine.
+- **Preserve operational evidence**: Erasing a proof must never erase the operational artifacts needed at runtime—such as trait method dispatch targets, closure or runtime-dependent environments, layout offsets, or effect handler routes.
+- **Controlled concrete verification**: When a contract permits concrete compile-time execution for verification, only instances whose verification succeeds may be delivered to code generation. Verification must run strictly at the point defined by phase contracts; speculative branches inside the solver must never execute side-effecting source code.
+
+## Compiler Implementation Guidance
+
+A clean separation of internal data structures keeps the solver auditable, backtrackable, and modular:
+
+| Component | Responsibility and Stored Information |
 |---|---|
-| 项 | sort、身份、参数、依赖、可用观察 |
-| 原子 | 核心种类、操作数、良定义前提 |
-| 公式 | 布尔组合及量词绑定 |
-| 操作证据 | 成员来源、签名、适配、布局或路由 |
-| 查询 | Γ、Q、阶段、目标配置、语义环境、预算 |
-| 解释 | 支持前提、推理规则、反例或残余 |
+| **Term** | Logical sort, semantic identity, arguments, dependency set, and applicable observations |
+| **Atom** | Core schema kind (`A01`–`A19`), operand terms, and well-formedness preconditions |
+| **Formula** | Boolean combinations (`and`, `or`, `not`, implication) and quantifier bindings |
+| **Operational Evidence** | Resolved member origin, signature, receiver adaptation, layout plan, or effect route |
+| **Query** | Active context `Γ`, goal `Q`, checking phase, target configuration, semantic world, and deterministic budget |
+| **Explanation** | Supporting premises, inference rule citations, validated counterexample witness, or structured residual |
 
-下一步依次阅读[原子目录](atoms.md)、[各 theory](theory-solvers.md)、[组合协议](solver-protocol.md)。三者共同构成可执行的检查骨架；只实现其中一张接口表不能保证可靠性。
+### Reading Order for the PTC Specification
+
+Read the remaining chapters of this specification in order:
+
+1. [PTC Atoms and Properties Catalog](atoms.md) — defines the 19 core atom schemas, observation terms, and domain boundaries.
+2. [PTC Theory Solvers](theory-solvers.md) — specifies the internal algorithms and invariants for all 10 theory modules and the quantifier layer.
+3. [PTC Combination, Proof, and Diagnostics](solver-protocol.md) — defines the CDCL(T) coordination loop, cross-theory model validation, caching, and diagnostic classification.
+4. [Occurrence Typing and Branch Facts](occurrence-typing.md) — specifies path-sensitive fact extraction, activation guards, and join-point merging.
+
+These specifications work together as a single sound checking architecture; implementing one table in isolation without the surrounding protocol invariants does not guarantee soundness.

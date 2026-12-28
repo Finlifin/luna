@@ -1,98 +1,155 @@
-# struct
+# `struct`
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/user-defined-types/structs.md)
 
-struct 把几个有名字的值组成一个值。字段名称决定构造输入对应到哪里，声明顺序决定初始化先后；这两件事都不直接规定物理布局。将初始化顺序固定为声明顺序，使副作用的执行时机可预测，同时允许编译器独立选择物理布局以优化对齐和缓存利用。
+## Introduction
 
-独立的 struct 声明具有独立类型身份，即使它们声明了相同字段。
+A `struct` aggregates a fixed set of named fields into a single composite nominal value. Two orthogonal ordering rules govern every `struct` in Flurry:
 
-## 语法
+1. **Field names** determine which construction input binds to which field (construction arguments may be written in any order).
+2. **Field declaration order** determines the exact evaluation order during construction, guaranteeing predictable side-effect sequencing.
 
-~~~text
+Neither rule automatically dictates physical memory layout: unless explicitly constrained by a layout attribute (such as `^attrs.packed.byte` or `^attrs.packed.bit`), the compiler remains free to reorder physical fields and insert alignment padding for optimal cache locality and ABI efficiency.
+
+Every `struct` declaration defines an **independent nominal type identity**—two distinct `struct` declarations never share the same type even if their field names and field types are identical.
+
+## Syntax
+
+```text
 struct_def -> struct id clauses? { (configuration | struct_field | definition | statement)* }
 struct_field -> id: expr (= expr)?
 struct_construction -> expr { property* }
 property -> id: expr
-~~~
+```
 
-实际字段和构造项用逗号分隔。以右大括号结束的定义或语句不再补分号。属性与子句沿用全局语法。
+- Fields in a `struct` definition and `id: expr` properties in a construction expression are comma-separated.
+- Definitions and statements ending with a closing brace `}` do not require a trailing semicolon.
+- Prefix attributes (`^expr`) and generic `where` clauses follow the global grammar (`struct Pair where A, B { first: A, second: B }`).
 
-## 正式定义
+## Formal Specification
 
-### 构造完整性
+### Construction Completeness and Initialization Order
 
-所有构造项完全指名；不使用位置项或字段名称简写。未知字段与重复指定同一字段都是静态错误。
+Flurry enforces strict, unambiguous initialization rules on every `struct` construction:
 
-每个字段必须有唯一初始化来源：显式输入优先，否则使用声明默认表达式；两者都没有则拒绝，不自动填零或调用默认 trait。
+1. **Fully named fields only**: Every construction property must be written explicitly as `field_name: expr`. Positional struct construction and field-name punning/shorthand (e.g., `Point { x, y }`) are not part of Flurry syntax.
+2. **No unknown or duplicate fields**: Supplying a field name not declared on the `struct`, or supplying the same field name more than once, is a compile-time error.
+3. **Unique initialization source per field**: Every declared field must resolve to exactly one source:
+   - If the construction site provides an explicit `field: expr`, that expression is used;
+   - Otherwise, if the `struct` declaration provides a default initializer (`field: T = default_expr`), that default expression is used;
+   - If neither is present, construction is rejected statically. Flurry **never** implicitly zero-fills missing fields and **never** calls a `Default` trait behind the scenes.
+4. **Declaration-order evaluation**: Initialization proceeds strictly in **field declaration order** (ignoring the syntactic order in which explicit properties appear at the construction site):
+   - For each field in declaration order, select its active source (explicit input or declared default);
+   - Evaluate that source expression and check/adapt it to the field's declared type;
+   - When an explicit input overrides a declared default, the default expression is **not** evaluated at all.
+5. **Fresh per-construction default evaluation**: A default expression is evaluated once for each construction that actually uses it—having a single textual definition inside `struct` never shares a runtime result across distinct instances. Pure compile-time caching still follows standard comptime execution rules.
 
-按字段声明顺序处理初始化。每个字段先选择实际来源，再求值并按字段类型检查/适配。显式输入覆盖默认值时，默认表达式不执行。
+### Physical Representation and Partial-Construction Safety
 
-默认表达式在每次实际需要的构造中求值一次，不因定义中只有一份文本就跨实例共享结果。纯编译时缓存仍遵循已有执行规则。
+- **Decoupled layout**: For an ordinary `struct`, field declaration order governs initialization semantics, not physical byte offsets. Actual memory layout is determined by field types, target architecture, and explicit layout attributes. Structural field metadata (`meta`) and physical layout offsets (`Type.offset_of`) are separate, independently queryable layers.
+- **No premature `self` access**: Resource cleanup on partial construction failure and access to in-progress fields are governed by Flurry's initialization and resource contracts; field default expressions do **not** gain implicit permission to reference a partially constructed `self`.
 
-### 表示与使用
+### Packed Layouts: `attrs.packed.byte` and `attrs.packed.bit`
 
-普通 struct 不由初始化顺序承诺物理字段顺序。表示由类型、目标与明确配置决定。字段结构信息与布局信息可分别查询。
+When a program needs to disable compiler field reordering and alignment padding—for wire protocols, hardware registers, or tightly packed storage—it must opt in explicitly via the official prefix attributes in `attrs` (see [Official Attribute Keys](../../comptime/official-attribute-keys.md)). Bare internal keys and legacy in-body `.packed` configurations are forbidden:
 
-构造过程中的资源清理与部分对象访问受初始化和资源契约约束；字段默认语法本身不授予提前使用 self 的权利。
+- `^attrs.packed.byte` expands to `{ __flurry_packed_mode: .byte }`;
+- `^attrs.packed.bit` expands to `{ __flurry_packed_mode: .bit }`.
 
-### 紧凑布局：`attrs.packed.byte` 与 `attrs.packed.bit`
+Both attributes write to the single internal key `__flurry_packed_mode` (in the `Symbol` domain: `.byte` or `.bit`). Consequently, an outer prefix attribute overrides an inner setting for the same key, making the two modes mutually exclusive. `__flurry_packed_mode` is valid **only** on `struct` definitions.
 
-需要关闭编译器重排与填充时，应通过官方属性（见[官方属性键集中规范](../../comptime/official-attribute-keys.md)）显式选择**字节级**或**位级**紧凑布局，禁止使用裸键或定义体内 `.packed` 配置：
+#### 1. `attrs.packed.byte` (Byte-Level Packed Layout)
 
-- `^attrs.packed.byte` 展开为 `{ __flurry_packed_mode: .byte }`；
-- `^attrs.packed.bit` 展开为 `{ __flurry_packed_mode: .bit }`。
+| Aspect | Normative Contract |
+|---|---|
+| **Physical layout** | Fields are laid out contiguously in **declaration order** with zero inter-field and zero trailing padding: `offset(f_0) = 0`, `offset(f_i) = sum_{j < i} size_of(f_j)`, total size `size = sum_i size_of(f_i)`, alignment `align = 1` |
+| **Permitted field types** | Any valid runtime field type: scalars, pointers, function pointers, closures, `str`, `Symbol`, ordinary `struct`, nested `packed.byte` or `packed.bit` `struct`, `enum`, `Once`/`Drop` resources, and runtime-dependent types |
+| **Pointer restrictions** | Taking an aligned field pointer `*FieldType` (such as `s.field.ref` or taking the address of `p.field`) is **forbidden**. Holding a pointer to the whole packed struct (`*S`) is allowed |
+| **Field access & lowering** | Direct field reads and writes (`s.f`, `p.f`, `s.f = v`, `p.f.* = v`) execute as unaligned (`align 1`) accesses and lower to a packed aggregate (`LLVM <{ ... }>` with `align 1`) |
+| **Width warning** | Not subject to the 256-bit width warning below |
 
-两者共用单一内部键 `__flurry_packed_mode`（`Symbol` 域，`.byte` | `.bit`），因此外层前缀属性会自动覆盖内层同键设置，两者互斥。`__flurry_packed_mode` 仅适用于 `struct` 定义。
+#### 2. `attrs.packed.bit` (Bit-Level Packed Layout, Directly Lowered to `BitVec<W>`)
 
-#### 1. `attrs.packed.byte`（字节级紧凑布局）
+`attrs.packed.bit` packs fields contiguously at the **bit** level and translates directly to `BitVec<W>` in semantics and mid-end IR (see [BitVec Algebra and Program Synthesis](../../program-synthesis/bitvec-algebra.md)). This lets bit-packed structs reuse the complete `BitVec` slice/concatenation algebra and the `bitvec_opt` optimization and equivalence-verification pipeline without maintaining a second bitfield backend.
 
-- **物理布局**：按字段声明顺序连续排列，消除字段间及尾部填充：`offset(f_0) = 0`，`offset(f_i) = sum_{j < i} size_of(f_j)`，总大小 `size = sum_i size_of(f_i)`，对齐 `align = 1`。
-- **允许的字段类型**：支持任意合法 runtime 字段类型（标量、指针、函数指针、闭包、`str`、`Symbol`、普通 struct、嵌套 `packed.byte`/`packed.bit` struct、`enum`、`Once`/`Drop` 资源以及运行时依赖类型）。
-- **字段指针限制**：禁止取得字段的对齐指针（`*FieldType`，如 `s.field.ref` 或 `p.field` 直接取址），允许持有整体结构指针 `*S`；字段读写（`s.f`、`p.f`、`s.f = v`、`p.f.* = v`）按未对齐（`align 1`）访问执行，降码为紧致聚合（`LLVM <{ ... }>` + `align 1`）。
-- 不受下述 256 位宽度警告限制。
+##### Bit Ordering and Offsets
 
-#### 2. `attrs.packed.bit`（位级紧凑布局，直接翻译为 `BitVec<W>`）
+Fields are packed **LSB-first (least-significant bit first)** in declaration order, matching `BitVec` bit indexing (where index `0` is the least-significant bit):
 
-`attrs.packed.bit` 直接按位紧密打包，并在语义与中端直接翻译为 `BitVec<W>`（见 [BitVec 代数与程序合成](../../program-synthesis/bitvec-algebra.md)），从而完整复用 `BitVec` 切片/拼接代数与 `bitvec_opt` 优化及证明管线：
+- `bit_offset(f_0) = 0`
+- `bit_offset(f_i) = sum_{j < i} bit_width(f_j)`
+- Logical total bit width: `W = sum_i bit_width(f_i)`
+- Field `f_i` occupies the half-open bit slice `[bit_offset(f_i) .. bit_offset(f_i) + bit_width(f_i))`.
+- In MSB-on-the-left `BitVec` concatenation and bit-pattern notation (`hi ++ lo`, `0b...`), earlier-declared fields appear at the lower (rightmost) bits:
+  `s'bitvec == f_{k-1}'bitvec ++ ... ++ f_0'bitvec`.
 
-- **位序与偏移**：按字段声明顺序 **LSB-first（最低有效位优先）** 连续排布，与 `BitVec` 下标（索引 `0` 为最低有效位）一致：
-  - `bit_offset(f_0) = 0`
-  - `bit_offset(f_i) = sum_{j < i} bit_width(f_j)`
-  - 逻辑总位宽 `W = sum_i bit_width(f_i)`
-  - 字段 `f_i` 占据半开位段 `[bit_offset(f_i) .. bit_offset(f_i) + bit_width(f_i))`。在最高位在左的 `BitVec` 拼接与位模式语法（`hi ++ lo`、`0b...`）中，先声明的字段位于低位，即 `s'bitvec == f_{k-1}'bitvec ++ ... ++ f_0'bitvec`。
-- **允许的字段类型（仅限纯位可表示 POD 类型）**：
-  - `bool`：**1 位**（`false = 0b0`，`true = 0b1`）；
-  - 定宽整数（`u8`..`u128`、`i8`..`i128` 二补码、`usize`/`isize` = 目标指针位宽，以及任意定宽 `uN`/`iN` = `N` 位）；
-  - `BitVec<N>`：`N` 位（含 `N = 0`）；
-  - IEEE-754 浮点（`f16`/`bf16` = 16 位、`f32` = 32 位、`f64` = 64 位）；
-  - `char`：32 位 Unicode 标量值编码（构造与写回须维持标量值合法性不变量）；
-  - 定宽位编码 `enum`（固定比特宽度的离散/位模式枚举，不含非位紧凑载荷或 `Drop`）：其精确位宽 `width`；
-  - `newtype`：仅当其直接表示属于允许的位可表示类型且无 `Drop` 时可用（保持原位宽并维持其不变量）；
-  - 嵌套的 `attrs.packed.bit` `struct`：直接按其精确逻辑位宽 `W_inner` 嵌入，不在字段边界补齐字节；
-  - `Void` 或空 `attrs.packed.bit` struct：`0` 位（`W = 0`，等价于 `BitVec<0>`，`size = 0`、`align = 1`）。
-- **拒绝的字段类型（静态错误）**：所有指针（`*T`、函数指针、闭包）、`str`、`Symbol`、纯编译时类型、普通 `struct`、`attrs.packed.byte` `struct`、一般 `Tuple`、一般 `union`、非位编码的 Tagged-Union `enum`、`?T`、`!E T`、`#E T`、运行时依赖类型、携带 `Drop` 或非位 POD 资源契约的类型，以及按值直接/间接递归环。
-- **独立存储与嵌套宽度**：作为独立值/字段（包括嵌入 `attrs.packed.byte` struct）存放时，其存储布局直接等于 `BitVec<W>` 的目标布局（`size_of(S) == size_of(BitVec<W>)`，`align_of(S) == align_of(BitVec<W>)`）；仅当嵌套进另一个 `attrs.packed.bit` struct 时才按精确逻辑位宽 `W` 无填充拼接。
-- **字段访问与指针禁令**：严禁对 `attrs.packed.bit` struct 的任意字段取任何指针（即使该字段偶然落在字节边界上也不允许）；允许持有整体结构指针 `*S`。
-- **构造、读写与 `bitvec_opt` 共享管线**：
-  - **构造**：严格按字段声明顺序依次求值各字段输入/默认表达式，随后按声明位序执行 `BitConcat` 组装为 `BitVec<W>`；
-  - **读取**：对底层 `BitVec<W>` 执行定长提取 `bits[lo..hi]` 并解码回字段类型；
-  - **写入与复合赋值**：对底层 `BitVec<W>` 执行非原子、非 volatile 的读-改-写 `bits[lo..hi] = encode(rhs)`（遵守 [BitVec 局部写回语义](../../program-synthesis/bitvec-algebra.md#局部写回)）；
-  - **整体位视图与转换**：`s'bitvec` 直接产出完整的 `BitVec<W>`（无未定义填充位）；`bits.as(S)` 遵守 `BitVec` 转换规则（当任一字段仅承认受限编码如 `char` 或稀疏定宽 `enum` 时需要 `unsafe` 与对应前提）。由于上述操作均直接翻译为 `BitVec<W>` 代数节点（`Concat`、`Extract`、`Update`、`And`/`Or`/`Not`），`attrs.packed.bit` 自动共享 `bitvec_opt` 的代数重写、SAT 等价证明、CEGIS 目标合成与 `O(ceil(W/W_target))` 基准降码，不再维护第二套位域优化管线。
-- **超过 256 位发出非致命编译警告（`W > 256`）**：
-  - 当任意具体 `attrs.packed.bit` struct 的逻辑总位宽 `W > 256` 位（即 `W >= 257`）时，编译器**发出非致命警告**（`Level::Warning`），说明结构体名称、实际总位宽 `W` 及 256 位阈值，并提示若非严格按位打包可改用 `attrs.packed.byte` 或拆分为更小的位结构；
-  - `W <= 256` 不发出该警告；`W > 256` 仅触发警告而不阻断编译，仍按 `BitVec<W>` 基准多字操作正常降码。对泛型 `attrs.packed.bit` struct，该警告按具体单态实例检查（同一具体实例去重）。
+##### Permitted vs. Rejected Field Types for `attrs.packed.bit`
 
-#### 3. 当前实现现状
+`attrs.packed.bit` admits **exclusively** pure bit-representable POD types:
 
-- `library/attrs` 已提供 `^attrs.packed.byte` 与 `^attrs.packed.bit`（生成 `{ __flurry_packed_mode: .byte | .bit }`），`library/meta` 已提供 `Type.packed_mode() -> ?Symbol` 与 `Type.is_packed() -> bool`。
-- **字节级紧凑链路（`^attrs.packed.byte`）**：`fcu_elab` / `comptime_vm` / `fcu_iir`（LLVM 后端）已全面消费 `PackedMode::Byte`，支持字节级紧凑布局计算、禁止字段取对齐指针、LLVM `<{ ... }>` (`align 1`) 代码生成与读写回写。
-- **位级紧凑链路（`^attrs.packed.bit`）**：`fcu_elab` / `fcu_verify` / `comptime_vm` 与 `fcu_iir`（LLVM 后端）已全面消费 `PackedMode::Bit`，完成字段位可表示与 POD/`Drop`/环/指针校验、超过 256 位非致命编译警告（`[W_PACKED_BIT_WIDTH]`，按单态实例去重）、`s'bitvec` 与 safe/`unsafe` `bits.as(S)`、`BitVec<W>`/`iW` 降码、`bitvec_opt` 共享代数/CEGIS 合成管线（如 4 字节位打包反转合成 `bswap`）、非原子静态掩码 RMW 字段写回及常量全局求值。
+| Permitted Field Type | Exact Bit Width `bit_width` and Invariant |
+|---|---|
+| `bool` | **1 bit** (`false = 0b0`, `true = 0b1`) |
+| Fixed-width integers | `u8`..`u128`, `i8`..`i128` (two's complement), `usize`/`isize` (target pointer bit width), and arbitrary fixed-width `uN`/`iN` (`N` bits) |
+| `BitVec<N>` | `N` bits (including `N = 0`) |
+| IEEE-754 floating-point | `f16` / `bf16` = 16 bits, `f32` = 32 bits, `f64` = 64 bits |
+| `char` | 32-bit Unicode scalar value encoding (construction and writes must preserve Unicode scalar validity) |
+| Fixed-width bit-encoded `enum` | Discrete-tag / bit-pattern `enum` with fixed bit width `width`, no non-bit-packed payload, and no `Drop` |
+| `newtype` | Allowed **only** when its direct underlying representation is itself a permitted bit-representable type and it has no `Drop` (preserves bit width and invariants) |
+| Nested `attrs.packed.bit` `struct` | Embedded directly at its exact logical width `W_inner` with **no** byte padding at the field boundary |
+| `Void` or empty `attrs.packed.bit` `struct` | `0` bits (`W = 0`, equivalent to `BitVec<0>`, `size = 0`, `align = 1`) |
 
-## 常见示例
+The following field types are **statically rejected** inside `attrs.packed.bit`:
 
-下面用一个会打印字段名的普通函数，让初始化顺序可以直接观察：
+- All pointer types (`*T`, function pointers, closures);
+- `str`, `Symbol`, and comptime-only types (`Type`, `Integer`, etc.);
+- Ordinary `struct`, `attrs.packed.byte` `struct`, general `Tuple`, and general `union`;
+- Non-bit-encoded tagged-union `enum`;
+- Qualified types: `?T`, `!E T`, `#E T`;
+- Runtime-dependent types;
+- Any type implementing `Drop` or carrying non-bit-POD resource contracts;
+- Direct or indirect by-value recursive cycles.
 
-~~~flurry
+##### Standalone Storage vs. Nested Bit Embedding
+
+- When stored as a standalone value or as a field inside an ordinary or `attrs.packed.byte` struct, an `attrs.packed.bit` struct `S` has the exact target storage layout of `BitVec<W>`:
+  `Type.size_of(S) == Type.size_of(BitVec<W>)` and `Type.align_of(S) == Type.align_of(BitVec<W>)`.
+- Only when nested inside **another** `attrs.packed.bit` struct is `S` concatenated at its exact logical bit width `W` without padding up to a byte boundary.
+
+##### Field Pointer Prohibition
+
+Taking **any** pointer to any field of an `attrs.packed.bit` struct is strictly forbidden—even if that field happens to start on a byte-aligned bit offset. Holding a pointer to the whole struct (`*S`) is allowed.
+
+##### Construction, Reads, Writes, and Shared `bitvec_opt` Pipeline
+
+- **Construction**: Evaluate every field input/default strictly in **field declaration order**, then assemble the resulting bit segments via `BitConcat` in declaration bit order to produce `BitVec<W>`.
+- **Field read**: Perform fixed-range extraction `bits[lo..hi]` on the underlying `BitVec<W>` and decode to the field type.
+- **Field write and compound assignment**: Perform a non-atomic, non-volatile read-modify-write `bits[lo..hi] = encode(rhs)` on the underlying `BitVec<W>` (following the partial write-back semantics in [BitVec Algebra](../../program-synthesis/bitvec-algebra.md)).
+- **Whole-value bit view and casts**:
+  - `s'bitvec` yields the complete `BitVec<W>` with zero undefined padding bits.
+  - `bits.as(S)` follows `BitVec` conversion rules: it is safe when all bit patterns are valid inhabitants of every field, and requires `unsafe` (with the caller discharging validity preconditions) whenever any field admits only a restricted domain (such as `char` or a sparse fixed-width `enum`).
+- **Shared optimization pipeline**: Because construction, reads, writes, and views translate directly into `BitVec<W>` algebraic nodes (`Concat`, `Extract`, `Update`, `And`/`Or`/`Not`), `attrs.packed.bit` automatically inherits `bitvec_opt` algebraic rewrites, SAT equivalence proofs, CEGIS target instruction synthesis (e.g., synthesizing `bswap` for a 4-byte reversed bit-packed struct), and $O(\lceil W / W_{\text{target}} \rceil)$ baseline multi-word lowering.
+
+##### Non-Fatal Width Warning (`W > 256`)
+
+- Whenever any concrete `attrs.packed.bit` struct has logical total width `W > 256` bits (i.e., `W >= 257`), the compiler emits a **non-fatal warning** (`Level::Warning`, diagnostic `[W_PACKED_BIT_WIDTH]`) reporting the struct name, actual width `W`, and the 256-bit threshold, advising the author to consider `attrs.packed.byte` or splitting into smaller bit structures if strict bit-level packing is unnecessary.
+- `W <= 256` emits no warning.
+- `W > 256` never blocks compilation—lowering proceeds normally via baseline multi-word `BitVec<W>` operations.
+- For generic `attrs.packed.bit` structs, the warning is checked per concrete monomorphized instance and deduplicated per instance.
+
+#### 3. Current Implementation Status
+
+- `library/attrs` provides `^attrs.packed.byte` and `^attrs.packed.bit` (producing `{ __flurry_packed_mode: .byte | .bit }`), and `library/meta` provides `Type.packed_mode() -> ?Symbol` and `Type.is_packed() -> bool`.
+- **Byte-packed pipeline (`^attrs.packed.byte`)**: `fcu_elab`, `comptime_vm`, and `fcu_iir` (LLVM backend) consume `PackedMode::Byte` end to end—covering byte-packed layout calculation, rejecting aligned field pointer formation, and generating `LLVM <{ ... }>` (`align 1`) loads and stores.
+- **Bit-packed pipeline (`^attrs.packed.bit`)**: `fcu_elab`, `fcu_verify`, `comptime_vm`, and `fcu_iir` (LLVM backend) consume `PackedMode::Bit` end to end—covering bit-representable POD/`Drop`/cycle/pointer checks, `[W_PACKED_BIT_WIDTH]` warnings above 256 bits (deduplicated per monomorphized instance), `s'bitvec` and safe/`unsafe` `bits.as(S)`, `BitVec<W>`/`iW` lowering, the shared `bitvec_opt` algebraic/CEGIS synthesis pipeline (such as synthesizing `bswap`), non-atomic static-mask RMW field write-back, and constant global evaluation.
+
+## Examples
+
+### Observable Declaration-Order Initialization and Per-Call Defaults
+
+Using functions with visible output demonstrates that declaration order—not construction-site argument order—governs evaluation, and that overridden defaults never execute:
+
+```flurry
 fn supplied_width() -> u32 {
     println("width");
     640
@@ -127,36 +184,45 @@ test {
 
     println("areas: {}, {}, {}", first.area(), second.area(), third.area());
 }
-~~~
+```
 
-输出依次为：
+Output:
 
-~~~text
+```text
 width
 default height
 width
 explicit height
 default height
 areas: 307200, 460800, 153600
-~~~
+```
 
-构造 `second` 时，虽然输入先写 `height`，仍先执行声明在前的 `width`。它的默认高度函数不执行。构造 `third` 又执行一次默认表达式，说明默认值不是在类型定义时只求一次。
+Trace of all three constructions:
 
-以下是分别应被拒绝的构造；它们不是上面可运行示例的一部分：
+1. `first`: evaluates `supplied_width()` (`width`), then evaluates the default `default_height()` (`default height`).
+2. `second`: although `height` is written before `width` in the literal, `width` is declared first—so `supplied_width()` runs before `supplied_height()`, and `default_height()` is skipped completely.
+3. `third`: evaluates `default_height()` fresh again, confirming defaults are not evaluated once per type definition.
 
-~~~flurry
+### Rejected Construction Cases
+
+Each of the following constructions is a compile-time error:
+
+```flurry
+-- Rejected: required field `width` has neither an explicit input nor a default
 let missing = Window {}
+
+-- Rejected: field `width` is specified more than once
 let duplicate = Window { width: 1, width: 2 }
+
+-- Rejected: `depth` is not a declared field of Window
 let unknown = Window { width: 1, depth: 2 }
-~~~
+```
 
-三者分别缺少必填字段、重复提供同一字段、提供不存在的字段。
+### Packed Layouts in Practice (`attrs.packed.byte` and `attrs.packed.bit`)
 
-### 紧凑布局示意
+Both byte-packed and bit-packed layouts are supported end to end through `PackedMode::{Byte, Bit}` and the `BitVec<W>` / `bitvec_opt` pipeline:
 
-> 以下示例展示 `attrs.packed.byte` 与 `attrs.packed.bit` 的位/字节紧凑布局行为；上述两者均已通过 `PackedMode::{Byte, Bit}` 与 `BitVec<W>`/`bitvec_opt` 管线端到端接通。
-
-~~~flurry
+```flurry
 ^attrs.packed.byte
 struct WireHeader {
     tag: u8,
@@ -169,23 +235,158 @@ struct FlagsByte {
     priority: u3,        -- bits 1..4
     channel: BitVec<4>,  -- bits 4..8
 }
--- FlagsByte 总位宽 W = 8，等价于 BitVec<8>（priority 为 1..4、channel 为 4..8）；
--- 若将 > 256 位的 POD 结构体标注为 ^attrs.packed.bit，编译器将发出非致命警告。
-~~~
+-- FlagsByte has total width W = 8, equivalent to BitVec<8>
+-- (ready at bit 0, priority at bits 1..4, channel at bits 4..8).
+-- Marking a POD struct with W > 256 bits as ^attrs.packed.bit emits [W_PACKED_BIT_WIDTH].
 
-## 与 Rust / Zig / C / C++ 的关键差异
+comptime {
+    assumes Type.size_of(WireHeader) == 9usize;
+    assumes Type.align_of(WireHeader) == 1usize;
+    assumes Type.size_of(FlagsByte) == 1usize;
+}
+```
 
-Rust 允许字段简写，Flurry 要求完整指名。C++ 聚合初始化有自己的顺序及 designated initializer 限制；不能把这些语法限制搬入 Flurry。C 的省略初始化规则也不能作为 Flurry 补零依据；Zig 有声明默认字段值。[Rust struct 表达式](https://doc.rust-lang.org/reference/expressions/struct-expr.html)、[C++ 聚合初始化](https://eel.is/c++draft/dcl.init.aggr)
+Rejected packed-struct examples:
 
-## 运行时实现设计引导
+```flurry
+-- Rejected: cannot take an aligned field pointer from a packed.byte struct
+fn bad_byte_field_ptr(h: WireHeader) -> *u64 {
+    h.payload_len.ref
+}
 
-建立初始化计划，按声明索引而非输入文本顺序执行。每一步记录字段、输入表达式、转换及已初始化状态，供资源契约使用。
+-- Rejected: pointers are forbidden as fields of attrs.packed.bit structs
+^attrs.packed.bit
+struct BadBitStruct {
+    ptr: *u8,
+}
 
-物理布局可与初始化计划分离。优化不能重排可观察副作用，也不能执行被覆盖的默认表达式。
+-- Rejected: cannot take any field pointer from a packed.bit struct,
+-- even if the field starts on a byte boundary
+^attrs.packed.bit
+struct AlignedBytes {
+    lo: u8,
+    hi: u8,
+}
 
-## 编译器实现引导
+fn bad_bit_field_ptr(a: AlignedBytes) -> *u8 {
+    a.lo.ref
+}
+```
 
-~~~text
+### Worked `attrs.packed.bit` Bit Layout, Views, and Nesting
+
+Trace the exact bit offsets, `BitVec` concatenation order, reads, and writes on `FlagsByte`:
+
+| Field | Declaration Index | Bit Width | Bit Slice `[lo..hi)` | Position in `s'bitvec` (MSB-left) |
+|---|---:|---:|---|---|
+| `ready: bool` | 0 | 1 | `[0..1)` | Least-significant bit (`bit 0`) |
+| `priority: u3` | 1 | 3 | `[1..4)` | Middle bits (`bits 3..1`) |
+| `channel: BitVec<4>` | 2 | 4 | `[4..8)` | Most-significant nibble (`bits 7..4`) |
+
+Because `s'bitvec == channel'bitvec ++ priority'bitvec ++ ready'bitvec`, constructing and mutating `FlagsByte` lowers directly to `BitVec<8>` algebra:
+
+```flurry
+test {
+    var flags = FlagsByte {
+        channel: 0b1010,
+        priority: 0b101,
+        ready: true,
+    };
+
+    -- LSB-first packing: channel=1010 (bits 7..4), priority=101 (bits 3..1), ready=1 (bit 0)
+    -- Resulting BitVec<8>: 0b1010_1011 == 0xAB
+    assumes (flags'bitvec).as(u8) == 0xABu8;
+
+    -- Non-atomic RMW field update writes bits [1..4) without disturbing bits 0 or 4..8
+    flags.priority = 0b010;
+    assumes (flags'bitvec).as(u8) == 0xA5u8;
+
+    -- Whole-value conversion from BitVec<8> is safe here because bool, u3, and BitVec<4>
+    -- accept all bit patterns in their respective bit slices
+    let rebuilt: FlagsByte = (0xA5u8'bitvec).as(FlagsByte);
+    assumes rebuilt.ready and rebuilt.priority == 0b010;
+}
+```
+
+#### Nesting Rules: `packed.bit` Inside `packed.bit` vs. Inside `packed.byte`
+
+```flurry
+^attrs.packed.bit
+struct Nibble {
+    a: bool,    -- bit 0
+    b: u3,      -- bits 1..4  (logical width W = 4 bits; standalone storage = 1 byte)
+}
+
+^attrs.packed.bit
+struct TwoNibblesBit {
+    low: Nibble,   -- bits 0..4 (embedded at exact 4-bit logical width, no byte padding!)
+    high: Nibble,  -- bits 4..8 (total W = 8 bits -> size_of = 1 byte)
+}
+
+^attrs.packed.byte
+struct TwoNibblesByte {
+    low: Nibble,   -- byte 0 (standalone BitVec<4> storage = 1 byte)
+    high: Nibble,  -- byte 1 (total size_of = 2 bytes, align = 1)
+}
+
+comptime {
+    assumes Type.size_of(Nibble) == 1usize;
+    assumes Type.size_of(TwoNibblesBit) == 1usize;
+    assumes Type.size_of(TwoNibblesByte) == 2usize;
+}
+```
+
+| Container Kind | How `Nibble` (`W = 4`) Is Embedded | Total Size |
+|---|---|---|
+| Standalone `Nibble` | `BitVec<4>` target storage layout | 1 byte |
+| Inside `attrs.packed.bit` (`TwoNibblesBit`) | Concatenated at exact logical width (`4 + 4 = 8` bits) | 1 byte |
+| Inside `attrs.packed.byte` (`TwoNibblesByte`) | Contiguous byte-aligned storage (`1 + 1 = 2` bytes, `align = 1`) | 2 bytes |
+
+### Generic `struct` with `where` Clause and Field Defaults
+
+Generic structs declare parameters via `where` clauses (never angle brackets on the declaration header) and retain full declaration-order initialization:
+
+```flurry
+struct BoundedSlot where T, limit: u32 {
+    value: T,
+    retries: u32 = limit,
+}
+
+test {
+    let slot = BoundedSlot<u64, 3> { value: 99u64 };
+    assumes slot.value == 99u64 and slot.retries == 3u32;
+}
+```
+
+### Partial-Construction Cleanup Order
+
+When constructing a `struct` whose later field initializer can return early via an error (`!`) or optional (`?`), already-initialized earlier fields (in declaration order) are cleaned up in reverse initialization order according to Flurry's drop elaboration rules. Because initialization order is fixed by declaration order regardless of the syntactic property order at the construction site, partial-construction cleanup order is completely deterministic and independent of physical field layout.
+
+### Comparison of the Three `struct` Layout Modes
+
+| Layout Mode | Declaration Attribute | Field Order | Alignment | Field Pointer (`s.f.ref`) | Allowed Field Types | Width Warning |
+|---|---|---|---|---|---|---|
+| **Default** | None | Compiler-chosen | Natural max field alignment | Allowed | All runtime types | None |
+| **Byte-packed** | `^attrs.packed.byte` | Declaration order, zero padding | `1` byte | **Forbidden** (whole `*S` allowed) | All runtime types (incl. `Drop`, pointers, closures) | None |
+| **Bit-packed** | `^attrs.packed.bit` | Declaration order, **LSB-first** bits (`BitVec<W>`) | `align_of(BitVec<W>)` standalone; 0-pad when nested in `packed.bit` | **Forbidden** (whole `*S` allowed) | Bit-representable POD only (no pointers, `Drop`, `str`, `?T`, `!E T`) | Non-fatal `[W_PACKED_BIT_WIDTH]` when `W > 256` |
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Supports field-init shorthand (`Point { x, y }`), tuple structs, and `#[repr(packed)]` (byte-level packing without bit-level `BitVec` lowering). See [Rust Struct Expressions](https://doc.rust-lang.org/reference/expressions/struct-expr.html).
+- **C++**: Aggregate initialization imposes ordering constraints on designated initializers (which must follow declaration order). See [C++ Aggregate Initialization](https://eel.is/c++draft/dcl.init.aggr).
+- **C**: Permits omitting fields in aggregate initializers with implicit zero-initialization; Flurry requires an explicit input or declared default for every field and never implicitly zero-fills.
+- **Zig**: Supports declared default field values and `packed struct` with integer backing types.
+
+Flurry requires full `field: expr` naming, evaluates in declaration order regardless of call-site property order, and cleanly separates byte-level packing (`attrs.packed.byte`) from bit-level `BitVec<W>`-backed packing (`attrs.packed.bit`).
+
+## Runtime Implementation Guidance
+
+- **Declaration-ordered initialization plan**: Lowering builds an initialization plan indexed by field declaration order rather than source property order. Each step records the field index, selected source expression, type adaptation/conversion, and initialized-field watermark so resource drop elaboration knows exactly which fields must be cleaned up if an earlier initializer fails or unwinds via an error return.
+- **Side-effect preservation**: Physical field reordering is independent of the initialization plan. Optimizations must never reorder observable side effects across field initializers and must never speculatively evaluate an overridden default expression.
+
+## Compiler Implementation Guidance
+
+```text
 plan_constructor(type, supplied):
     index := declared_fields_by_name(type)
     reject_unknown_and_duplicate_names(supplied, index)
@@ -195,8 +396,12 @@ plan_constructor(type, supplied):
         if source absent: reject_missing_field(field)
         plan.append(check_and_adapt(source, field.type))
     return plan
-~~~
+```
 
-这是内部伪代码，or 表示选择初始化来源，不是先求值两个候选。
+*(In the pseudocode above, `or` selects the initialization source expression lazily—it does **not** evaluate both candidates.)*
 
-字段索引构建 O(n)，散列表输入对应均摊 O(n+m)，求值和类型检查另计。完整性检查不应因某个输入尚未求值就跳过重复标签诊断。阶段延迟保留具体字段义务，不能交付缺字段实例。
+Complexity and diagnostic invariants:
+
+- Building the field-name index is $O(n)$ in the number of declared fields; matching $m$ supplied properties via hash lookup is amortized $O(n + m)$, excluding expression evaluation and type checking.
+- Structural completeness checks (unknown and duplicate field names) must run immediately and never be skipped merely because a property's value expression has not yet been evaluated.
+- When generic or staged deferral delays checking of a field expression, the concrete missing-field obligation is retained—a partially specified instance missing required fields must never be delivered.

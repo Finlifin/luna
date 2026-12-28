@@ -1,108 +1,202 @@
-# Normalization 与 instantiation
+# Normalization and Instantiation
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/normalization-and-instantiation.md)
 
-泛型代码的检查策略通常在两个极端之间选择：完全延迟到实例化（如 C++ 模板），或要求定义端提供所有约束（如 Rust 的 trait bound）。Flurry 采用折中方案：在定义端利用操作契约完成能做的检查，只把确实需要具体输入的计算留给实例化。
+## Overview
 
-一个函数可以在还不知道具体输入时接受检查。编译器依靠参数和操作的契约，判断函数中的使用是否合法；只有确实需要具体输入的计算，才等待实例化。
+Generic and compile-time-parameterized languages traditionally navigate between two poles: deferring nearly all type checking until concrete instantiation (allowing flexible metaprogramming at the cost of late, call-site-dependent errors), or requiring exhaustive upfront bounds at every definition site (guaranteeing modular checking at the cost of restricting computed types and staged code).
 
-因此，延迟一个结果的计算，不意味着放弃对后续代码的检查。
+Flurry adopts a principled two-phase checking architecture—**normalization** and **instantiation**—connected by **Propositional Type Constraints (PTC)** and explicit deferral (`defer`):
 
-## 语法
+- At **definition time (`normalization`)**, the compiler validates every operation whose legality can be established from parameter constraints, path propositions, and operation contracts, and evaluates every required compile-time expression whose inputs are already concrete.
+- At **call/specialization time (`instantiation`)**, the compiler substitutes concrete type, clause, and `comptime` inputs, drives remaining compile-time computations to completion, executes deferred PTC checks such as `assumes`, and finalizes the concrete instance.
 
-以下是本章涉及的局部形式。`expr`、`parameter`、`decl_clause`、`block` 等复用[全局语法](../grammar/syntax)。
+Delaying the *concrete value* of a compile-time expression therefore never implies abandoning *type checking* of the code that consumes it.
+
+---
+
+## Syntax
+
+This chapter uses the following local grammar forms. Non-terminals such as `expr`, `parameter`, `decl_clause`, and `block` reuse the [Global Grammar](../grammar/syntax).
 
 ```text
-comptime_block -> comptime { (definition | statement)* }
-defer_expr -> defer expr
-requires_clause -> requires expr
-ensures_clause -> ensures expr
-assumes_statement -> assumes expr
-comptime_predicate -> comptime predicate id(parameter*) block
+comptime_block       -> comptime { (definition | statement)* }
+defer_expr           -> defer expr
+requires_clause      -> requires expr
+ensures_clause       -> ensures expr
+assumes_statement    -> assumes expr
+comptime_predicate   -> comptime predicate id(parameter*) block
 optional_decl_clause -> .id : expr = expr
 ```
 
-`defer_expr` 是表达式，可以用于需要延迟的类型计算和可选子句参数默认值。PTC 的 `requires`、`ensures`、`assumes` 使用具有相应逻辑与可执行含义的命题。
+- `defer_expr` is an expression form permitted in positions that allow deferred compile-time computation, specifically deferred parameter/local types and optional clause parameter defaults.
+- `requires`, `ensures`, and `assumes` accept well-formed PTC propositions that carry both logical meaning during normalization and executable semantics during instantiation.
 
-## 正式定义
+---
 
-### 定义端与实例化端
+## Normative Semantics
 
-normalization 检查定义，并执行此时要求完成、且输入具备的编译时计算。instantiation 用具体参数继续计算与检查。定义中出现一个调用时，该调用也可能立即提供足够的 comptime 输入，使相关计算就地完成。
+### Definition Time (`normalization`) vs. Instantiation Time (`instantiation`)
 
-这两个过程适用于所有代码，不仅适用于 runtime 函数。comptime 函数也有定义检查和具体调用。
+- **`normalization`** checks a declaration at its definition site and executes compile-time computations that are required immediately and whose inputs are already available. When a definition contains an internal call that supplies concrete `comptime` inputs, the compiler may evaluate that call in place during normalization.
+- **`instantiation`** binds concrete type arguments, clause arguments, and `comptime` parameters to a normalized definition, resumes pending computations and checks, and produces a concrete runtime instance or compile-time value.
 
-### ordinary 与 loose
+Both compilation processes apply universally across the language:
 
-| 上下文 | 检查规则 |
-|---|---|
-| ordinary | 要求规定的操作合法性检查在 normalization 完成 |
-| loose | 允许相应约束检查留到 instantiation；当前即可发现的错误仍须检查 |
-| comptime 函数或 comptime 块 | 采用 loose |
-| loose 内定义的 runtime 函数 | 该函数仍采用 ordinary |
-| 其他代码 | 默认采用 ordinary |
+- **Runtime functions** are normalized once when defined and instantiated for each distinct specialization.
+- **`comptime` functions** are also normalized when defined and instantiated/invoked when called with concrete inputs.
 
-进入 loose 不使外部定义降低检查强度。loose 中生成的 runtime 函数引用包围它的 comptime 环境时，这些引用按 defer 处理；函数自身仍须按可用契约检查。
+### Checking Regimes: `ordinary` vs. `loose`
 
-ordinary/loose 描述检查要求，comptime/runtime 描述执行阶段。这是两个不同的分类。
+Flurry separates **checking strength** (`ordinary` vs. `loose`) from **execution stage** (`comptime` vs. `runtime`):
 
-### PTC：操作契约
-
-PTC（propositional type constraints）用命题表达类型检查所需的条件。每项操作可以按前置要求和结果保证理解：
-
-1. 使用操作前，当前上下文必须满足其 requirement。
-2. 操作的结果契约可以为后续使用提供命题。
-3. 使用这些命题不要求操作的完整结果已经算出。
-
-例如，已知一个尚未具体化的类型是元组类型，可以满足元组遍历操作对容器种类的要求；这并不同时给出元组长度、各元素类型或各元素支持的方法。
-
-PTC 支持 comptime predicate。它与运行时程序验证的 predicate 是不同系统中的构造，即使二者共享部分语法。PTC 命题具有明确的可执行语义。
-
-`requires`、`ensures` 中的命题必须符合 PTC 的良定义要求。ordinary 中要求完成的证明不能以“求解结果未知”冒充成功；无法满足相应要求时为编译错误。`inline` 条件可以是任意 comptime bool 表达式，其命题提取规则见[inline 控制流](./inlining-comptime-code.md)。
-
-对于特化中的关联类型归一化（DR-0013 B1）：在 `ordinary` 归一化阶段，只要某份通配或低精度 `impl` 仍存在被更高精度实现覆盖的可能，其未标注 `final` 的 `assoc` 类型必须保持为抽象符号 `T.as(Tr).Assoc`，不得提前归约为通配体中的定义，直到具体实例化完成最终实现选择。
-
-### assumes
-
-PTC 中的 `assumes` 使相应命题可用于后续检查。在 instantiation 中，编译器执行该语句，检验具体输入是否满足命题；不满足时为编译错误。
-
-这使定义端可以在相应假设下继续检查，同时在具体实例化时兑现该条件。不能把 `assumes` 当作永不检查的用户逻辑公理；PTC 与程序验证都不开放任意用户公理。
-
-### defer
-
-`defer` 允许相应表达式不在当前 normalization 中取得具体结果。它不自动延迟所有依赖该表达式的合法性检查。
-
-| 使用位置 | 保留的计算 | ordinary 中仍要做的工作 |
+| Context | Checking Regime | Normative Rules |
 |---|---|---|
-| 参数或变量的延迟类型 | 求出具体类型 | 按当前可用约束检查对值的操作 |
-| 含延迟参数类型的函数调用 | 由 comptime 输入求出并替换参数类型 | 输入具备时就地计算，再检查实际参数 |
-| 可选子句参数默认值 | 求出默认值 | 保留参数本身的要求；待输入具备后检查结果 |
+| Top-level or nested `runtime` functions and types | `ordinary` | Required operation legality checks must succeed during `normalization`. |
+| `comptime fn` definitions and `comptime { ... }` blocks | `loose` | Specified constraint checks may wait until `instantiation`; errors already detectable at definition time are still rejected immediately. |
+| `runtime` function defined inside a `loose` context | `ordinary` | Reverts to `ordinary` checking; the enclosing `loose` context never weakens checking inside a nested runtime function. |
+| All other code | `ordinary` | Default checking regime. |
 
-延迟类型尚未具体化时，值按 `Any` 及已知 refinement 参与 ordinary 检查。投影、view 和方法等操作必须有足够约束支持；“以后会实例化”不能单独使它们合法。
+Key boundary interactions:
 
-refinement 的可提取命题可以用于当前检查，相关约束在 instantiation 执行。无法提取的部分不提供证明事实。
+1. **No downward weakening into nested runtime definitions:** Entering a `loose` context does not lower the checking strength of surrounding definitions or nested `runtime` functions.
+2. **Captured compile-time environment inside generated runtime functions:** When a `runtime` function defined inside a `loose` context references values from its enclosing `comptime` environment, those references are treated as deferred (`defer`) dependencies while the runtime function body itself continues to be checked under `ordinary` rules using all available contracts.
+3. **Orthogonality of classification:** Checking strength is fixed syntactically by the enclosing construct; progress in type inference never silently reclassifies an `ordinary` context as `loose` or vice versa.
 
-`defer` 不读取未来的 runtime 值。一个格式化调用可以有 runtime 实参，同时在 comptime 根据格式字符串计算形参类型；这是两种数据依赖，不能混为一谈。
+### Propositional Type Constraints (PTC): Operation Contracts
 
-### 开放定义
+PTC expresses compile-time type-checking conditions as executable propositions. Every operation is governed by a contract consisting of preconditions and result guarantees:
 
-loose 环境内的 implementation、derivation 按线性可见性使用。该环境整体实例化时，生成的定义与相关静态作用域中已经完成检查的定义一起接受 coherence 检查；失败则该实例化不成立。
+1. **Precondition satisfaction (`requirement`):** Before an operation is accepted in `ordinary` context, the active logical context must entail its precondition.
+2. **Result contract propagation (`ensures`):** Once an operation's precondition is satisfied, its result contract injects new propositions into the context for downstream checks.
+3. **Decoupling contracts from concrete values:** Downstream code can rely on those propositions without waiting for the operation's concrete result to be computed.
 
-loose 中不允许声明自身带子句参数的开放分散定义。静态作用域提供名称解析的起点，来自满足无子句限制的 `mod`、`struct`、`enum`、`union` 定义。模块的完整可见性规则由模块系统规定。
+For example, knowing via `ensures Type.predicates.is_tuple(R)` that an as-yet-uncomputed type `R` is a tuple suffices to satisfy the container-kind requirement of tuple iteration (`'tuple_enumerate`). However, that proposition does **not** simultaneously reveal the tuple's length, its individual element types, or which traits its elements implement; any operation requiring those stronger facts must have its own contract support.
 
-### 错误归属
+Additional PTC rules:
 
-| 情况 | 结果 |
+- **`comptime predicate` vs. program verification predicates:** PTC supports user-defined `comptime predicate` declarations. Although they share surface notation with runtime program-verification predicates, they belong to distinct systems: PTC predicates govern type-level checking and carry definite executable `comptime` semantics.
+- **Strict proof obligation in `ordinary`:** Propositions in `requires` and `ensures` must satisfy PTC well-formedness rules. In an `ordinary` context, an `"unknown"` solver outcome never counts as a valid proof; failure to discharge a required obligation is a compile-time error.
+- **Interaction with `inline` conditions:** An `inline if` / `inline when` condition may be any `comptime bool` expression; proposition extraction rules for inline conditions are defined in [Comptime Blocks and Inline Control Flow](./inlining-comptime-code.md).
+- **Associated-type normalization under specialization (DR-0013 B1):** During `ordinary` normalization, whenever a blanket or lower-specificity `impl` could still be overridden by a more specific implementation, any associated type not marked `final` must remain an abstract projection symbol `T.as(Tr).Assoc`. The compiler must **not** eagerly reduce it to the blanket `impl`'s concrete definition until instantiation completes final implementation selection.
+
+```flurry
+trait Storage {
+    assoc Repr: Type;
+    fn zero() -> Repr;
+}
+
+impl Storage for T where T {
+    -- Not `final`: a more specific `impl Storage for u32` may override `Repr`.
+    assoc Repr: Type = u64;
+    fn zero() -> Repr { 0u64 }
+}
+
+-- During `ordinary` normalization of `generic_zero`, `T.as(Storage).Repr` stays
+-- abstract and is NOT prematurely reduced to `u64`.
+fn generic_zero() -> T.as(Storage).Repr where T :- Storage {
+    T.as(Storage).zero()
+}
+
+-- Rejected during `ordinary` normalization: cannot assume `T.as(Storage).Repr == u64`
+-- because a specialized `impl` for a concrete `T` might choose a different `Repr`.
+-- fn bad_assume_blanket() -> u64 where T :- Storage {
+--     T.as(Storage).zero()
+-- }
+```
+
+This rule prevents a classic specialization unsoundness: if `generic_zero` had prematurely simplified `T.as(Storage).Repr` to `u64`, instantiating it with a type whose specialized `impl Storage` defines `assoc Repr: Type = u32` would violate type soundness.
+
+### Worked Comparison: Checking Without Concrete Values
+
+To make the separation between normalization and instantiation concrete, trace how a single operation progresses across both phases:
+
+| Step | Available Information | Work Performed in `normalization` | Work Performed in `instantiation` |
+|---|---|---|---|
+| 1. Signature validation | Parameter clauses, `requires`, `ensures` | Validates parameter/result types and records `defer` nodes. | Substitutes concrete types and `comptime` arguments. |
+| 2. Operation checking | Active PTC facts + operation contracts | Proves every `ordinary` operation's precondition from contracts; injects `ensures` facts. | Verifies any deferred checks that required concrete values. |
+| 3. `assumes P;` | Symbolic proposition `P` | Adds `P` to downstream checking context; records executable check node. | Evaluates `P` with concrete inputs; aborts on `false`. |
+| 4. `comptime` calls | Mix of concrete and symbolic inputs | Evaluates ready calls whose control dependencies hold; keeps pending calls as residual nodes. | Evaluates remaining calls once inputs arrive. |
+| 5. Output artifact | Verified HIR + contracts + residual graph | Freezes immutable artifact (no mutable inference variables or waiter tables). | Emits concrete runtime IIR or compile-time return value. |
+
+### `assumes`: Checked Instantiation-Time Assumptions
+
+In PTC, `assumes P;` introduces proposition `P` into the checking environment for subsequent statements within the same definition, and schedules an executable check of `P` during `instantiation`:
+
+1. **During `normalization`:** `P` becomes available as an active fact for downstream type and contract checks.
+2. **During `instantiation`:** The compiler evaluates `P` against concrete inputs. If `P` evaluates to `false`, instantiation fails with a compile-time error.
+
+**Soundness boundary:** `assumes` is **not** an unchecked user axiom. Neither PTC nor Flurry's program verification layer permits arbitrary unverified user axioms. Every `assumes` statement represents a proof obligation discharged by concrete execution at instantiation time.
+
+### `defer`: Explicit Computation Deferral
+
+`defer expr` explicitly authorizes the compiler to withhold concrete evaluation of `expr` during `normalization` until the required `comptime` inputs arrive. Crucially, `defer` delays *computation*, **not** *type-checking accountability*.
+
+| Permitted Position | Deferred Computation | Mandatory Work Retained in `ordinary` Normalization |
+|---|---|---|
+| Parameter or local variable type (`x: defer F(a)`) | Computing the concrete `Type` value | Checks all operations on the value against `Any` plus any known refinements/contracts. |
+| Call to a function with deferred parameter types | Computing and substituting parameter types from `comptime` inputs | As soon as inputs are concrete, evaluates the deferred type in place and checks actual arguments against it. |
+| Optional clause parameter default (`.p: T = defer expr`) | Computing the default value | Preserves the parameter's own type and constraint obligations; validates the default once inputs arrive. |
+
+Normative boundaries for `defer`:
+
+1. **Abstract checking via `Any` + refinements:** While a deferred type remains uncomputed, values of that type participate in `ordinary` checking as `Any` refined by any statically known propositions. Field projections, views, and method calls still require explicit contract support; the fact that the type will later be instantiated never justifies unchecked operations during normalization.
+2. **Refinement proposition extraction:** Well-formed propositions extractable from a refinement contribute facts to current checking and execute at instantiation. Non-extractable expressions contribute no proof facts.
+3. **No peeking at runtime data:** `defer` never reads future runtime values. For example, a formatted print call may pass runtime arguments while its parameter types are computed at compile time from a `comptime` format string (`defer std.fmt.Parse(format)`). Those are two distinct data dependencies and must never be conflated.
+
+### Open Definitions and Coherence in `loose` Contexts
+
+Inside a `loose` context (`comptime` functions or blocks):
+
+- **Linear visibility:** `impl` and `derive` declarations generated inside a `loose` environment follow linear visibility within that environment.
+- **Deferred global coherence:** When the enclosing `loose` environment is instantiated, all generated implementations are checked for coherence together with already-checked implementations in the relevant static scopes. If coherence fails, the instantiation is rejected.
+- **No clause-parameterized scattered open definitions:** A `loose` context may not declare open scattered definitions that carry their own clause parameters.
+- **Static scope roots:** Static scopes that anchor name resolution originate from clause-free `mod`, `struct`, `enum`, and `union` definitions. Full visibility rules are governed by the module specification in [Scope and Paths](../code-organization/scope-and-paths.md) and [Visibility](../code-organization/visibility.md).
+
+#### Nesting Interaction Matrix (`ordinary` vs. `loose`)
+
+| Outer Context | Inner Construct | Effective Checking Regime of Inner Construct | How Enclosing `comptime` References Are Treated |
+|---|---|---|---|
+| `runtime fn` (`ordinary`) | `comptime { ... }` | `loose` | Can read outer `comptime` parameters/consts; cannot read runtime locals/params. |
+| `comptime fn` (`loose`) | Nested `comptime fn` | `loose` | Normal `comptime` lexical/parameter rules. |
+| `comptime fn` or `comptime { ... }` (`loose`) | Nested `runtime fn` | **`ordinary`** (never weakened) | References to enclosing `comptime` environment treated as `defer` dependencies; body checked under `ordinary` contracts. |
+| `runtime fn` (`ordinary`) | Nested `runtime fn` | `ordinary` | Standard `ordinary` checking; no implicit access to uncaptured runtime locals. |
+
+```flurry
+comptime fn make_helper(comptime T: Type) -> bool {
+    -- `make_helper` is `loose`, but `nested_id` is a `runtime fn` and therefore
+    -- checked strictly under `ordinary` rules.
+    fn nested_id(x: T) -> T {
+        x
+    }
+
+    -- Rejected during normalization of `nested_bad`: the enclosing `loose` context
+    -- does NOT waive `ordinary` checking inside a nested `runtime fn`.
+    -- fn nested_bad(x: T) -> i32 {
+    --     x + 1
+    -- }
+
+    true
+}
+```
+
+### Error Attribution Matrix
+
+Flurry distinguishes definition-site errors from instantiation-site errors deterministically:
+
+| Failure Condition | Compilation Phase & Diagnostic Attribution |
 |---|---|
-| ordinary 中必检的操作要求不成立 | normalization 编译错误 |
-| 延迟计算取得具体输入后失败 | instantiation 编译错误，指向触发的调用 |
-| PTC assumes 在实例化执行为不满足 | instantiation 编译错误 |
-| 生成定义无法通过 coherence | 对应实例化失败 |
-| 必需的 comptime 求值耗尽资源 | 编译失败，报告求值与资源上下文 |
+| Mandatory operation precondition fails in `ordinary` context | `normalization` compile error, blamed directly on the definition. |
+| Deferred computation fails after concrete inputs are supplied | `instantiation` compile error, reporting both the triggering call site and the deferred expression. |
+| PTC `assumes` evaluates to `false` with concrete inputs | `instantiation` compile error, reporting the violated predicate and triggering call site. |
+| Open definitions generated in `loose` fail coherence | `instantiation` failure for the triggering specialization. |
+| Required `comptime` evaluation exhausts execution budget | Compile failure reporting the evaluation trace and resource budget context; never silently recovered. |
 
-## 常见示例
+---
 
-### 计算完成与检查完成可以不同步
+## Common Examples
+
+### Decoupling Checking Completion from Evaluation Completion
 
 ```flurry
 fn keep(value: T) -> T where T {
@@ -115,9 +209,9 @@ fn use_keep() {
 }
 ```
 
-检查 `keep` 的定义不需要知道 T 最后会是什么类型；参数与结果之间的关系已经写在签名中。具体调用提供输入后，编译器得到相应实例。
+Normalizing `keep` succeeds without knowing what concrete type `T` will eventually be: the signature already relates parameter and return types. When `use_keep` invokes `keep(23)`, instantiation supplies `T = i32` and emits the concrete instance.
 
-### 直接执行 PTC 条件
+### Executable PTC Predicates with `assumes`
 
 ```flurry
 comptime predicate is_enabled(flag: bool) {
@@ -133,11 +227,80 @@ fn use_enabled() {
 }
 ```
 
-`is_enabled` 是本例定义的 PTC 谓词，直接表达布尔输入成立。本例调用的条件在实例化中满足；把实参改成 `false` 会在实例化时执行该谓词并检查失败。
+`is_enabled` is a PTC predicate asserting that its boolean argument is `true`. During `use_enabled`, instantiating `require_enabled(true)` executes `is_enabled(true)` and succeeds. Changing the call to `require_enabled(false)` fails at instantiation when the predicate evaluates to `false`.
 
-### 延迟格式对应的参数类型
+### Rejecting Unconstrained Operations on Deferred Types
 
-格式化函数的参数类型可以由 `defer std.fmt.Parse(format)` 表示。格式字符串确定后，就地执行对应类型计算，再检查传入参数。
+```flurry
+pure comptime fn pick_type(comptime flag: bool) -> Type {
+    if flag { i32 } else { bool }
+}
+
+-- Rejected during ordinary normalization:
+-- `x` has deferred type `defer pick_type(flag)`, which behaves as `Any`
+-- until instantiated; no contract proves `x` supports integer addition.
+-- fn bad_deferred(comptime flag: bool, x: defer pick_type(flag)) -> i32 {
+--     x + 1
+-- }
+```
+
+Even if every call site happened to pass `flag = true`, `bad_deferred` is rejected at normalization because `ordinary` checking forbids relying on unverified concrete instantiations.
+
+By contrast, when the type-producing function declares an explicit PTC `ensures` contract—or when an `inline if` branch refines the type—`ordinary` normalization has the exact proof it needs:
+
+```flurry
+pure comptime fn make_pair_type(A: Type, B: Type) -> R: Type
+where ensures Type.predicates.is_tuple(R)
+{
+    Tuple<A, B>
+}
+
+-- Accepted during `ordinary` normalization: `ensures Type.predicates.is_tuple(R)`
+-- discharges the container-kind requirement of `'tuple_enumerate` before `A` and `B`
+-- are instantiated.
+fn touch_tuple(comptime A: Type, comptime B: Type, values: defer make_pair_type(A, B)) {
+    inline for item in values'tuple_enumerate {
+        let _ = item;
+    }
+}
+```
+
+Notice the sharp boundary of what `ensures Type.predicates.is_tuple(R)` grants: it enables `'tuple_enumerate`, but it does **not** prove `values` is non-empty, nor does it prove `item` implements `Display` or supports `+`. Any such operation inside the loop body would still fail `ordinary` normalization unless supported by additional contracts.
+
+### Optional Clause Defaults With and Without `defer`
+
+```flurry
+pure comptime fn default_stride() -> usize {
+    8usize
+}
+
+-- Valid: `default_stride()` has no dependency on unknown earlier parameters,
+-- so it executes directly during normalization.
+struct FixedBuffer where .stride: usize = default_stride() {
+    len: usize,
+}
+
+-- Valid: `.aligned` depends on `.width`, so `defer` is written explicitly.
+pure comptime fn AlignedSlot<
+    .width: usize = 4usize,
+    .aligned: usize = defer (width * 2usize)
+> -> Type {
+    u64
+}
+
+-- Rejected: depending on an earlier unknown parameter without `defer` does not
+-- silently defer normalization of the default expression.
+-- pure comptime fn BadSlot<
+--     .width: usize = 4usize,
+--     .aligned: usize = width * 2usize
+-- > -> Type {
+--     u64
+-- }
+```
+
+### Deferred Parameter Types Driven by a Compile-Time Format String
+
+A formatting API can declare its variadic or structured argument type as `defer std.fmt.Parse(format)`. Once the `comptime` format string is supplied at a call site, the compiler computes `std.fmt.Parse(format)` in place and checks the runtime arguments against the resulting type:
 
 ```flurry
 fn show_name(name: str) {
@@ -145,77 +308,142 @@ fn show_name(name: str) {
 }
 ```
 
-这里格式字符串是 comptime 输入，`name` 是 runtime 参数。解析格式不需要读取 `name` 的实际字符内容。格式解析函数返回的具体类型及诊断措辞属于格式库契约。
+Here `"Hello, {}!"` is a `comptime` input while `name` is a runtime parameter. Parsing the format string inspects only the compile-time string literal, never the runtime contents of `name`. The exact type returned by format parsing and its diagnostic wording belong to the formatting library contract.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+---
 
-| 对照语言 | 对应机制与差异 |
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | trait bounds 在函数体内支持受约束操作；Flurry 的 PTC 还以可执行命题衔接延迟结果与实例化检查。[Rust bounds](https://doc.rust-lang.org/reference/trait-bounds.html) |
-| Zig | comptime 参数采用编译时 duck typing；Flurry ordinary 要求输入未知时依操作契约完成指定检查。[Zig comptime 参数](https://ziglang.org/documentation/master/#Compile-Time-Parameters) |
-| C11 | 无对等的开放定义检查机制；宏展开后检查具体代码，常量条件可用静态断言。[C11 草案 §6.7.10、§6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | constraints 与模板中的 static_assert 分别用于适用性和断言；Flurry PTC assumes 还为定义端的后续检查提供命题。[C++ constraints](https://eel.is/c++draft/temp.constr)、[static_assert](https://eel.is/c++draft/dcl.pre) |
+| Rust | Trait bounds validate constrained operations inside generic definitions; Flurry's PTC additionally bridges deferred compile-time computations and instantiation-time executable checks via `requires`, `ensures`, and `assumes`. ([Rust Trait Bounds](https://doc.rust-lang.org/reference/trait-bounds.html)) |
+| Zig | `comptime` parameters check function bodies per concrete instantiation; Flurry's `ordinary` normalization additionally verifies contract-governed operations at definition time even when inputs remain symbolic. ([Zig Comptime Parameters](https://ziglang.org/documentation/master/#Compile-Time-Parameters)) |
+| C11 | Lacks an open-definition type-checking mechanism; macros check code only after expansion and constant conditions rely on `_Static_assert`. ([C11 Draft §6.7.10, §6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | Constraints govern overload applicability and `static_assert` checks template assertions; Flurry's PTC `assumes` both contributes logical facts for definition-site checking and executes at instantiation. ([C++ Constraints](https://eel.is/c++draft/temp.constr), [static_assert](https://eel.is/c++draft/dcl.pre)) |
 
-## 运行时实现设计引导
+---
 
-两阶段检查必须在相应 runtime 实例交付之前完成：
+## Runtime Implementation Guidelines
 
-1. 确认实例所需的类型、布局和调用目标已经确定。
-2. 确认依赖具体输入的编译时检查已经成功。
-3. 擦除 comptime 输入与已经执行的 PTC 检查，保留 runtime 参数及操作。
-4. 按实例的 runtime 控制流执行，不重复进行类型构造或 PTC 求解。
+Both compilation phases must complete before any dependent runtime instance is delivered to execution:
 
-不变量：一个失败的实例化不能以“运行时再检查”的形式通过；这不禁止程序另有显式 runtime 检查。普通 `Splice` 方法实例中的 runtime 工作仍须保留。
+1. Verify that every type, memory layout, and call target required by the runtime instance is fully resolved.
+2. Verify that every compile-time check depending on concrete inputs (including `assumes`, deferred defaults, and coherence) has succeeded.
+3. Erase all `comptime` parameters and executed PTC checks, retaining only runtime parameters and runtime operations.
+4. Execute the residual runtime control flow without repeating type construction or PTC solving at runtime.
 
-## 编译器实现引导
+### Runtime Invariants
 
-### Query 图的输入与状态
+- A failed instantiation may never degrade into a "check again at runtime" fallback (explicit user-written runtime checks remain unaffected).
+- Runtime work contained inside instantiated `Splice` methods is preserved according to the `Splice` contract.
 
-normalization 的结果包含 query 计算图：节点表示检查或计算，边表示依赖。comptime 求值可以触发 query，query 也可以触发 comptime 求值。
+---
 
-持久产物保留稳定绑定、契约和语言允许的残余计算；本次推断的可变状态、等待登记与 continuation 不直接进入缓存。实例化从冻结结果建立自己的局部状态。具体表示与交付见[两阶段计算与冻结](../compilation/staging-and-freezing.md)。
+## Compiler Implementation Guidelines
 
-实现应区分两种依赖：需要前置节点的具体结果，或只需要其可用结果契约。对一个节点至少保存其输入依赖、当前结果或契约、检查要求以及诊断来源。
+### Query Dependency Graph: Inputs, States, and Freezing
 
-以下是实现用状态，不是语言关键字：等待输入、可处理、已完成、失败。合法性检查与具体求值分别记录状态；前者完成不代表后者完成。
+Normalization produces a **query computation graph** whose nodes represent checking or evaluation tasks and whose edges represent dependencies. Because elaboration and evaluation are interleaved, `comptime` evaluation may invoke queries, and queries may invoke `comptime` evaluation.
 
-### Normalization 算法
+- **Freezing boundary:** Persistent artifacts store only stable bindings, verified contracts, and language-permitted residual computations. Mutable inference variables, waiter registries, and active continuations must **never** be persisted into cache artifacts. Instantiation creates fresh local inference state from the frozen artifact. See [Staging and Freezing](../compilation/staging-and-freezing.md).
+- **Two dependency kinds:** Implementations must distinguish:
+  - *Value dependencies*, which require a predecessor node's concrete value;
+  - *Contract dependencies*, which require only the predecessor's validated result contract.
+- **Per-node state:** Each node tracks at minimum its input dependencies, its current concrete result or contract, its checking regime (`ordinary`/`loose`), and its diagnostic provenance.
+- **Internal scheduler states** (implementation states, not language keywords): `WaitingForInput`, `Ready`, `Completed`, `Failed`. Legality checking and concrete evaluation maintain separate state fields; a node may reach `Checked` while its concrete value remains `WaitingForInput`.
 
-1. 在 HIR 上按构造标记 ordinary/loose；类型推导进展不得静默改变该分类。
-2. 建立参数、绑定、路径事实与操作契约的环境。
-3. 遇到 ordinary 操作，求解其 requirement。成功后使适用的结果命题可供后续节点使用；必检义务失败则报错。
-4. 区分普通 comptime 调用与范式应用。对可执行的计算，按实际控制依赖及输入就绪情况执行；对范式应用保留头与实参，不展开头的函数体。不能因正在检查分支而提前执行分支副作用。
-5. 对合法延迟的位置保存求值节点。后续只需契约的节点继续处理；需要具体结果的节点等待相应输入。
-6. 遇到 PTC assumes，将命题纳入适用的检查上下文，并保留该语句的实例化执行。
-7. 处理嵌套定义时重新依据其构造确定检查强度，不把父 loose 强度传播给 runtime 函数。
-8. 输出已经完成的检查、可用契约和剩余计算依赖；实现可用多趟处理完成这些工作。
+#### Query Node State Transitions and Freezing Boundary
 
-### Instantiation 算法
+| Current State | Trigger Event | Next State | Persisted in Frozen Artifact? |
+|---|---|---|---|
+| `WaitingForInput` | All required value/contract inputs become available | `Ready` | Residual dependency descriptor persisted; live waiter list **never** persisted. |
+| `Ready` | Scheduler executes check or evaluation without error | `Completed` | Completed value/contract persisted if freezable. |
+| `Ready` | Precondition failure, `assumes` violation, cycle, or budget exhaustion | `Failed` | Diagnostic record persisted (never masqueraded as success). |
+| `WaitingForInput` | Required input enters `Failed` | `Failed` (propagated) | Propagated failure recorded; dependent runtime instance suppressed. |
 
-1. 绑定具体类型、子句参数及 comptime 输入。
-2. 激活其输入已经具备的计算；为新取得的结果更新依赖节点。
-3. 执行到 PTC assumes 等检查时求出其命题值；失败则终止依赖该检查的实例化。
-4. 完成延迟类型替换、分支选择及被调用定义的实例化。
-5. 对 loose 生成的开放定义执行相应 coherence 检查。
-6. 只有实例所需计算与检查全部完成后，才输出 runtime 实例或 comptime 调用结果。
+What crosses the freezing boundary between `normalization` and `instantiation` is strictly controlled:
 
-具体实例的 IIR 已完成类型中的 comptime 部分，但仍可以保留 runtime 依赖和高级控制结构，无需先成为 SSA。合法范式头的保留不等于尚欠普通求值，见[IIR 与代码交付](../compilation/iir-and-codegen.md)。
+- **Frozen and persisted:** Verified declaration identities, stable type/value bindings, checked PTC contracts, preserved normal-form heads, and residual `defer`/`assumes`/`inline` computation nodes with symbolic input ports.
+- **Discarded before freezing:** Active unification/inference variables, solver scratch arenas, coroutine/continuation frames, and transient waiter registrations. Each instantiation constructs fresh local solving state from the frozen graph.
 
-在控制依赖尚未确定前，不因参数替换而执行所有分支。实际执行过程中发现的新依赖应由同一机制调度；不能以一个未计算节点的占位结果代替真实结果。
+### Normalization Algorithm
 
-### 两种执行载体
+1. Tag HIR constructs with `ordinary` or `loose` strictly according to grammar rules; inference progress must never silently alter this classification.
+2. Initialize the environment of parameters, bindings, path propositions, and operation contracts.
+3. For each `ordinary` operation, discharge its precondition (`requirement`). On success, add its applicable result propositions to the active context; on failure, emit a definition-site error.
+4. Distinguish ordinary `comptime` calls from normal-form applications:
+   - Ready ordinary `comptime` calls execute when control dependencies permit.
+   - Normal-form applications (`Head<...>`) preserve their head identity and arguments without unfolding the head's body.
+   - Never trigger branch side effects eagerly while merely checking a branch.
+5. For every legal `defer` position, record a residual evaluation node. Downstream nodes needing only contracts continue immediately; nodes needing concrete results record a value dependency.
+6. For PTC `assumes`, inject the proposition into the applicable checking context and retain the statement for instantiation-time execution.
+7. When descending into nested definitions, recompute `ordinary`/`loose` from the nested construct itself; never inherit `loose` into a nested `runtime` function.
+8. Emit the frozen artifact containing completed checks, available contracts, and residual dependency edges (multiple passes may cooperate to compute this output).
 
-| 载体 | 职责 |
+### Instantiation Algorithm
+
+1. Bind concrete types, clause arguments, and `comptime` parameters to the frozen definition.
+2. Activate all residual computation nodes whose inputs are now ready, propagating newly produced values along dependency edges.
+3. Evaluate reached PTC `assumes` and deferred constraint predicates; on failure, abort instantiation of dependent targets and emit attributed diagnostics.
+4. Perform deferred type substitution, inline branch selection, inline loop unrolling, and recursive instantiation of callees.
+5. Run coherence checks for any open definitions emitted from `loose` contexts.
+6. Emit the concrete runtime instance (IIR) or compile-time return value only after all required computations and checks have completed.
+
+Concrete instance IIR has finished all compile-time parts of its types while retaining legal runtime dependencies and high-level control flow (without prematurely lowering to SSA). Retaining a legal normal-form head is valid and does not represent an unfinished ordinary evaluation; see [IIR and Code Generation](../compilation/iir-and-codegen.md).
+
+Never evaluate all branches eagerly upon parameter substitution before control dependencies are settled. Dependencies discovered dynamically during evaluation must be scheduled through the same query mechanism; never substitute a placeholder value for an uncomputed node.
+
+### Two Execution Backends with Identical Semantics
+
+| Execution Backend | Architectural Role |
 |---|---|
-| comptime interpretation | 在 runtime 定义等混合场景中就地解释相关 IR |
-| comptime invocation | 将独立 comptime 函数编译为 engine 字节码，在调用时执行 |
+| **Comptime interpretation** | Interprets relevant IR directly in mixed contexts (such as inside runtime definitions during elaboration). |
+| **Comptime invocation** | Compiles standalone `comptime` functions to engine bytecode and executes them on call. |
 
-两者遵守相同的求值、类型与副作用语义，可以使用不同资源预算。预算不同时，某次求值可能只在其中一个预算下完成；不能据此把两者描述为不同语言子集。
+Both backends obey **identical** evaluation, typing, value-reference, and side-effect semantics. Toolchains may assign distinct resource budgets to interpretation and invocation; a computation that fits within one budget and exceeds the other reflects a budget boundary, never a separate language subset.
 
-### 不变量、复杂度与失败
+#### Example: Identical Semantics Across Interpretation and Invocation
 
-- 契约依赖必须保留其绑定和适用上下文，不能把局部命题传播到不适用的路径。
-- 缓存命中必须恢复正确的结果及相关诊断；包含不纯计算的 query 不能仅因采用 query 接口就视为纯。
-- 对固定有限 DAG，工作队列调度自身可做到 O(V + E)；这不包含谓词求解、解释执行及实例化扩展的代价。
-- comptime 可递归且不保证终止；资源耗尽必须报告。依赖循环也不能用占位成功来打断，更不能把“正在求值”当作已证明事实。
-- 失败诊断同时保留触发调用与原始定义来源，以区分当前输入导致的失败和定义中已可确定的错误。
+```flurry
+pure comptime fn factorial(n: Integer) -> Integer {
+    var acc: Integer = 1;
+    var i: Integer = 2;
+    while i <= n {
+        acc = acc * i;
+        i = i + 1;
+    }
+    acc
+}
+
+fn mixed_context_caller() -> bool {
+    -- `factorial(6)` executes via standalone comptime invocation (bytecode VM),
+    -- while the enclosing `const` expression (`+ 1`) evaluates in the mixed
+    -- runtime-definition comptime interpretation context.
+    const RESULT = factorial(6) + 1;
+    RESULT == 721
+}
+```
+
+Whether a subexpression runs inside the mixed-context interpreter or via standalone bytecode invocation, integer arithmetic, `ComptimeSlots` value-reference updates, `meta.List<T>` snapshots, and error/budget reporting follow one unified semantic specification.
+
+#### Dual-Provenance Diagnostic Structure
+
+When an instantiation-time failure occurs (such as a failed `assumes`, a failing deferred default, or budget exhaustion), diagnostics separate the two causal sites clearly:
+
+```text
+error[instantiation]: PTC `assumes` condition evaluated to `false`
+  --> src/app.fl:14:5
+   | call site triggers instantiation `require_enabled(enabled = false)`
+  --> src/lib.fl:6:5
+   | `assumes is_enabled(enabled)` failed here during instantiation
+```
+
+This dual provenance ensures developers immediately distinguish a bug in a generic definition (caught during `normalization`) from an invalid concrete argument supplied at a call site (caught during `instantiation`).
+
+### Invariants, Complexity, and Failure Handling
+
+- **Context scoping of contracts:** Contract dependencies must preserve their binding scope and path guards; local propositions must never leak onto paths where their guard does not hold.
+- **Purity-aware caching:** Cache hits must restore both values and associated diagnostics. A query that performs impure evaluation cannot be cached purely because it runs behind a query interface.
+- **Scheduling complexity:** On a fixed finite dependency DAG with $V$ nodes and $E$ edges, worklist scheduling itself runs in $O(V + E)$ time, excluding the cost of predicate solving, bytecode/IR execution, and instantiation expansion.
+- **Termination and cycle rejection:** Because `comptime` supports general recursion and does not guarantee termination, budget exhaustion must always be diagnosed. Dependency cycles must never be broken by fabricating a placeholder success, nor may `"currently evaluating"` be treated as a proven fact.
+- **Dual diagnostic provenance:** Failure diagnostics retain both the triggering call site and the original definition location, clearly separating call-site input failures from definition-site errors.

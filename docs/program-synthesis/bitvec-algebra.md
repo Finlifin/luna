@@ -1,49 +1,94 @@
-# BitVec 代数与程序合成
+# BitVec Algebra and Program Synthesis
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/program-synthesis/bitvec-algebra.md)
 
-`BitVec<n>` 表示 n 个比特。程序可以切出一段、连接几段，或逐位组合两个值，而不必在每一步手算整数掩码与偏移。
+## Overview
 
-这些操作描述输入比特怎样形成输出比特。编译器保留这种关系，先生成正确实现，再搜索更适合目标的实现。搜索是否成功，不改变程序的含义。
+`BitVec<n>` represents an exact sequence of `n` defined bits. With `BitVec`, systems code can slice sub-ranges, concatenate bit segments, combine bit strings pointwise, and update bit fields in place without manually juggling integer masks, shift counts, sign-extension hazards, and width truncation at every expression site.
 
-## 语法
+At the semantic level, `BitVec` operations specify **exactly how output bits are determined by input bits**. Flurry's compiler retains that algebraic bit-mapping structure into the intermediate representation:
+
+1. It always constructs a **sound baseline lowering** directly from the algebraic specification.
+2. Within bounded search budgets, it may search for target-specific instruction sequences—such as byte swaps, bit-field extracts, rotations, parallel bit deposits, or SIMD permutations—and substitute them **only** when formal equivalence and definedness proofs succeed.
+3. Whether synthesis finds a faster candidate, exhausts its budget, or receives `Unknown` from a solver **never alters the observable behavior of the program**.
+
+### Interaction with Sibling Specifications
+
+`BitVec` algebra sits at the intersection of Flurry's type system, pattern matching, resource verification, and backend synthesis:
+
+| Sibling Specification | Exact Interface Boundary |
+|---|---|
+| [Operators and Suffix Protocols](../basics/operators.md) | Defines precedence, whitespace separation, and trait dispatch for `++`, `<<`, `>>`, `<<<`, and `>>>`. |
+| [BitVector Patterns](../control-flow/pattern-matching/bitvec.md) | Defines `0b` / `0o` / `0x` segmented bit-pattern destructuring and exhaustiveness rules. |
+| [Type Reflection and Layout](../type/reflection-and-layout.md) | Governs exact bit representation widths, aggregate field offsets, and padding contracts. |
+| [Contracts and Verification](../resource-management/contracts-and-verification.md) | Governs static and dynamic bounds proofs for `bits[i]`, `bits[lo..hi]`, and range-preserving widening. |
+| [Moves and Initialization](../resource-management/moves-and-initialization.md) | Governs initialization checks, `Once` ownership, and `Drop` obligations across `'bitvec` reads and writes. |
+| [IIR and Codegen](../compilation/iir-and-codegen.md) | Governs preserving high-level `BitVec` nodes in IIR before target lowering. |
+| [Matching Automata and BitVector Synthesis](matching-automata.md) | Governs lifting byte/bit loops into block-scan automata, bounded lookbehind, and cross-block transfers. |
+
+---
+
+## Syntax
 
 ```text
-bitvec_type -> BitVec<expr>
-take_view -> expr'bitvec
-bitvec_operation -> expr ++ expr
-    | expr << expr
-    | expr >> expr
-    | expr <<< expr
-    | expr >>> expr
-    | expr and expr
-    | expr or expr
-    | not expr
-    | expr == expr
-    | expr != expr
+bitvec_type       -> BitVec<expr>
+take_view         -> expr'bitvec
+bitvec_operation  -> expr ++ expr
+                   | expr << expr
+                   | expr >> expr
+                   | expr <<< expr
+                   | expr >>> expr
+                   | expr and expr
+                   | expr or expr
+                   | not expr
+                   | expr == expr
+                   | expr != expr
 index_application -> expr[expr]
-range -> expr .. expr
-type_cast -> expr.as(expr)
-assignment -> expr = expr
+range             -> expr .. expr
+type_cast         -> expr.as(expr)
+assignment        -> expr = expr
 ```
 
-以上复用[全局语法](../grammar/syntax)。`BitVec<n>` 的 n 是 comptime 宽度；下标参数可以是单个索引，也可以是半开范围。位置是否合法、表达式属于哪种操作，由类型与上下文决定。
+Every construct above reuses Flurry's [Global Grammar](../grammar/syntax):
 
-比特段模式另见[位向量模式](../control-flow/pattern-matching/bitvec.md)。本章不增加 xor、移位、旋转或 bitcast 关键字。
+- In `BitVec<n>`, `n` is a `comptime` integer width expression (`n >= 0`).
+- Subscripting `bits[arg]` accepts either a single bit index `i` (producing `BitVec<1>`) or a half-open range `lo..hi` (producing `BitVec<hi - lo>`).
+- Note that `++`, `<<`, `>>`, `<<<`, and `>>>` are whitespace-separated infix operators (`separated op`) routed through Flurry's suffix operator protocols (see [Operators and Suffix Protocols](../basics/operators.md)).
+- Whether an expression appears in a value-read position or a writable place-update position—and which overload/protocol applies—is determined by type and elaboration context.
 
-## 正式定义
+Segmented bit-pattern destructuring (`0b...`, `0o...`, `0x...`) is specified separately in [BitVector Patterns](../control-flow/pattern-matching/bitvec.md). This chapter introduces **no** dedicated keywords for `xor`, `shl`, `shr`, `rotl`, `rotr`, or `bitcast`.
 
-### 值与阶段
+---
 
-`BitVec<n>` 的值由 n 个已定义比特组成，n 是非负整数。定义检查时 n 可以仍为受约束参数，具体实例交付时必须确定；内容可以来自 runtime。
+## Formal Specification
 
-位向量没有自带的有符号解释。它可以作为普通参数、结果和字段，并具备 Copy 能力。复制只产生相同比特的值，不复制源对象的拥有责任、访问资格或运行时环境。
+### Values, Stages, and Deferred Width Computation
 
-编译器知道表达式结构，不意味着知道表达式未来的输入。位向量值、编译器保存的映射结构和 quoted code 分别遵守各自的阶段规则。
+#### Value Model and `Copy` Semantics
 
-`BitVec<0>` 只有一个空值。空值是拼接的单位元；对空值取反仍为空，同宽空值比较相等。零宽度没有合法的单比特索引。
+A value of type `BitVec<n>` consists of `n` fully defined bits, where `n` is a non-negative integer (`n >= 0`):
 
-当前实现可以在显式延后签名中计算宽度，再按调用点的 comptime 输入形成具体类型：
+- **Stage of width vs. contents:** During definition-site checking, `n` may remain a constrained compile-time parameter; when a concrete instance is delivered, `n` must resolve to a concrete non-negative integer. The bit contents themselves may originate either at `comptime` or at `runtime`.
+- **No built-in signedness:** `BitVec<n>` carries no intrinsic signed or unsigned arithmetic interpretation. Numerical arithmetic and signed comparisons belong to numeric integer types.
+- **First-class value with `Copy`:** `BitVec<n>` can be used as an ordinary parameter, return value, local variable, or aggregate field, and implements `Copy`. Copying a `BitVec<n>` duplicates only its `n` bit values—it never duplicates ownership of a source object, access capabilities, pointer provenance, or runtime-dependent environments.
+- **Stage separation:** Knowing the algebraic structure of a `BitVec` expression at compile time does **not** mean knowing the runtime bit values it will receive. `BitVec` runtime values, compiler-internal bit-mapping graphs, and quoted CMTT code (`'(...)`) each obey their own stage contracts.
+
+#### The Zero-Width Bit Vector (`BitVec<0>`)
+
+`BitVec<0>` has exactly one inhabitant: the empty bit string (denoted by the integer literal `0` when typed as `BitVec<0>`).
+
+| Property | Behavior on `BitVec<0>` |
+|---|---|
+| **Cardinality** | Exactly one value (`0`) |
+| **Concatenation identity** | `empty ++ x == x` and `x ++ empty == x` for any `x: BitVec<n>` |
+| **Bitwise complement** | `not empty == empty` |
+| **Equality** | Any two `BitVec<0>` values compare equal (`==` yields `true`, `!=` yields `false`) |
+| **Single-bit indexing** | No valid single-bit index exists (`empty[i]` is always out of bounds) |
+| **Empty slicing** | `empty[0..0]` is valid and yields `empty`; any index `> 0` is invalid |
+
+#### Deferred Width Formation (`defer BitVec<...>`)
+
+Flurry allows signatures to compute `BitVec` widths in explicit deferred positions (`defer ...`) so that generic functions can be checked at their definition site and resolve their concrete `BitVec` width when instantiated with compile-time arguments at a call site:
 
 ```flurry
 fn zeros() -> defer BitVec<N> where N: Integer { 0 }
@@ -57,16 +102,25 @@ fn example() -> bool {
 }
 ```
 
-负宽度、非整数输入和完成后的类型不匹配均被拒绝。impl 头或 struct 字段等即时类型形成位置尚不能保留抽象宽度，给出明确诊断；这项实现边界不改变上文允许受约束宽度的语言定义。
+Key boundaries on deferred width formation:
 
-在结果上下文尚待形成时，内建 `not` 对整数字面量的操作可以随上下文等待，包括连续取反。定义检查仍验证字面量，具体实例再检查目标域、字面量范围和运算；例如 8 位上下文中的 `not 256` 仍然非法。没有目标上下文的 `let x = not 0` 不会因此取得任意位宽。该路径不赋予 Any 变量位运算能力，也不跳过浮点操作数或自定义运算协议的检查，不能据此推断所有泛型位运算已完成。
+1. **Rejected invalid widths:** Negative widths (such as `-1`), non-integer width expressions, and type mismatches discovered once concrete widths are formed are all statically rejected.
+2. **Immediate vs. deferred type-formation sites:** Immediate type-formation positions—such as `impl` headers or `struct` field declarations—currently cannot retain an unresolved abstract deferred width and emit an explicit diagnostic. This implementation boundary does **not** narrow the language rule allowing constrained symbolic widths.
+3. **Deferred built-in `not` on integer literals:** When a result type is still deferred, built-in `not` applied to integer literals (including chained negations such as `not not 0`) may wait for the concrete target context:
+   - Definition-site checking still validates the literal token itself.
+   - Concrete instantiation then checks the resolved target domain, literal range, and operation legality—for example, `not 256` inside an 8-bit `BitVec<8>` context remains a static error because `256` exceeds `0..=255`.
+   - Writing `let x = not 0` without a target width context does **not** synthesize an arbitrary-width type.
+   - This deferral path does **not** grant `Any`-typed variables bitwise operations, does **not** bypass floating-point operand checks or custom operator protocol checks, and does **not** imply that arbitrary generic bitwise operations are universally deferred.
 
-宽度计算也可以嵌套在显式延后的函数、指针或可选类型中。例如，转交一个返回指定位宽的回调：
+#### Nested Deferred Widths in Function, Pointer, and Optional Types
+
+Deferred `BitVec` widths may also appear nested inside function types, pointer types, or optional types. For example, forwarding a callback returning a caller-selected width:
 
 ```flurry
-fn relay(comptime width: Integer,
-         callback: defer (fn() -> BitVec<width>))
-    -> defer (fn() -> BitVec<width>) {
+fn relay(
+    comptime width: Integer,
+    callback: defer (fn() -> BitVec<width>),
+) -> defer (fn() -> BitVec<width>) {
     callback
 }
 
@@ -77,9 +131,15 @@ fn callback_example() -> bool {
 }
 ```
 
-调用点先取得 width，再形成完整函数类型；返回 64 位值的函数不能传给 65 位目标。可选类型仍要求有效的 Optional 构造器绑定，指针类型仍保留实际目标类型。
+At the call site:
 
-工厂可以转交尚待具体实例确定的声明值 N：
+- `width` is resolved first (`65`), forming the concrete function type `fn() -> BitVec<65>`.
+- A function returning `BitVec<64>` is rejected when passed to a `BitVec<65>` target.
+- Nested optional types (`defer ?BitVec<width>`) still require a valid `Optional` constructor binding in scope, and nested pointer types (`defer *BitVec<width>`) preserve the exact concrete pointee type.
+
+#### Function-Value Factories with Declared Type/Value Parameters
+
+A factory may forward a clause-declared compile-time integer `N` whose concrete value is supplied at instantiation:
 
 ```flurry
 fn factory() -> defer (fn() -> BitVec<N>) where N: Integer {
@@ -93,9 +153,16 @@ fn factory_example() -> bool {
 }
 ```
 
-定义阶段检查声明、子句域和函数值所需的参数协议，保留未完成的签名描述；具体实例取得 N 后再形成函数值和检查主体。未完成描述不是可执行函数类型，不能用它绕过 callable 所需的依据。函数值的 unsafe 标记、程序前置条件以及尚未支持的 optional／普通 comptime 参数协议不会被这条路径擦除。
+Rules governing deferred function-value factories:
 
-工厂的宽度也可以来自普通 comptime 输入，包括可选默认参数：
+- Definition-site checking validates the declaration, its clause domains (`N: Integer`), and the parameter protocol required of the returned function value, retaining the deferred signature description.
+- Concrete instantiation substitutes `N` before forming the final executable function value and completing body checks.
+- A deferred signature description is **not** itself an executable function type and cannot be used to bypass callable evidence checks.
+- This path never erases `unsafe` qualifiers, program preconditions (`requires`), or unsupported optional / ordinary `comptime` parameter protocols attached to the function value.
+
+#### Factories with Ordinary and Optional-Default `comptime` Parameters
+
+A factory's width may equally come from an ordinary `comptime` parameter—including an optional parameter carrying a default value:
 
 ```flurry
 fn ordinary_factory(comptime width: Integer)
@@ -112,89 +179,284 @@ fn ordinary_factory_example() -> bool {
 }
 ```
 
-定义检查保留普通输入的参数槽位，调用取得实际值后再完成签名。显式覆盖跳过默认供应；省略参数时默认供应中的契约失败仍会报告。runtime 条件不能被这条路径提升成 comptime 宽度。这是工厂先消耗 comptime 输入再返回普通函数值，不意味着返回的 callable 本身能够擦除尚需供应的 comptime 形参。
+Boundaries for ordinary/defaulted `comptime` factories:
 
-### 宽度、顺序与表示
+- Definition-site checking preserves the ordinary `comptime` parameter slots; once the call supplies the actual argument, the deferred signature completes.
+- Passing an explicit named override (`.width = 0`) skips evaluating the default expression; omitting the parameter evaluates the default and still reports any contract failure inside the default expression.
+- A runtime boolean or runtime integer can **never** be promoted into a `comptime` width through this mechanism.
+- The factory consumes its `comptime` inputs **before** returning an ordinary runtime callable (`fn() -> BitVec<8>`); this never implies that a returned runtime callable can erase unsatisfied `comptime` parameters of its own.
 
-索引 0 表示最低有效位；索引增大时向高位移动。`a ++ b` 把 a 放在高端、b 放在低端；位模式文本从高位写到低位。
+#### Deferred Width Formation Support Matrix
 
-例如，8 位的 0xAF 与 8 位的 0x3C 拼接为 16 位的 0xAF3C。已经取得的位向量运算不随宿主字节序改变；读取和写入存储表示时，再按目标的布局与字节序完成映射。
-
-位宽由被观察的位表示决定。例如 u5 的位表示是 5 位，不因单独存储可能占用一个字节就变成 8 位。聚合的字段位置与填充由其表示契约规定，不能按声明次序猜测，也不能无条件以存储字节数代替有效位表示宽度。布局观察见[类型反射与布局](../type/reflection-and-layout.md)。
-
-### 字面量与运算
-
-有明确 `BitVec<n>` 目标时，整数字面量必须满足 0≤value<2ⁿ；超出范围为静态错误。前导零和进制字形不覆盖目标宽度，也不授权截断。n=0 时，整数 0 对应唯一空值。
-
-| 操作 | 输入要求 | 结果 |
+| Syntactic Position | Symbolic / Deferred `BitVec<N>` Allowed? | Checking Phase & Boundary |
 |---|---|---|
-| `a ++ b` | 宽度分别为 m、n（经 `Add<.postfix = "+">`） | BitVec<m+n> |
-| `a << n`、`a >> n` | 宽度 m，`n: u32` 且 `n < m`（经 `Lt`/`Gt` 后缀协议） | 逻辑移位，BitVec<m> |
-| `a <<< n`、`a >>> n` | 宽度 m，`n: u32`（经 `Lt`/`Gt` 后缀协议） | 循环移位，BitVec<m> |
-| `a and b`、`a or b` | 两个输入同宽 n | 逐位组合，BitVec<n> |
-| `not a` | 宽度 n | 只翻转这 n 位，BitVec<n> |
-| `a == b`、`a != b` | 两个输入同宽 | bool |
-| `bits[i]` | 0≤i<n | BitVec<1> |
-| `bits[lo..hi]` | 0≤lo≤hi≤n，hi−lo 在 comptime 可确定 | BitVec<hi−lo> |
+| **Function return type (`-> defer BitVec<N>`)** | Yes | Signature checks domain `N: Integer`; concrete type formed on instantiation. |
+| **Function parameter (`callback: defer (fn() -> BitVec<w>)`)** | Yes | Call site resolves `w` first, then validates concrete callback signature. |
+| **Nested pointer / optional (`defer *BitVec<w>`, `defer ?BitVec<w>`)** | Yes | Preserves real pointee type and requires valid `Optional` constructor binding. |
+| **Factory with `where N: Integer` or `comptime .width = 8`** | Yes | Preserves parameter slots, `unsafe`, and preconditions; consumes `comptime` args before returning callable. |
+| **Deferred `not` on integer literal (`not 0`, `not not 0`)** | Yes (in deferred result context) | Literal syntax checked at definition; range checked against concrete `N` on instantiation. |
+| **Unannotated local (`let x = not 0`)** | No | No target width exists; never synthesizes an arbitrary-width `BitVec`. |
+| **Immediate `struct` field or `impl` header** | Not currently deferred | Emits explicit diagnostic; does not narrow the language rule permitting constrained widths. |
 
-`and`、`or` 在 BitVec 上按普通操作数规则求值两侧，各一次。它们不按 bool 的短路规则跳过另一侧。结果恒零或恒一，也不能据此删除输入表达式的可观察行为。
+#### Rejected Deferred-Width Examples
 
-索引、切片起点可以来自 runtime，结果宽度仍须在 comptime 确定。移动起点取固定四位与取任意运行时长度是不同的接口；后者不能以未完成的 comptime 宽度交付这个类型。
+```flurry
+-- Rejected 1: Negative width is statically invalid upon instantiation
+fn bad_negative_width() -> BitVec<0> {
+    zeros<-1>()
+}
 
-边界条件沿用[契约与验证](../resource-management/contracts-and-verification.md)：已知非法时拒绝；静态未知时需要相应契约或合法的受检依据。计算范围端点的机器运算也必须先满足其前提，不能先溢出再检查。空切片同样要求端点合法。
+-- Rejected 2: Literal 256 overflows 8-bit target even through deferred `not`
+fn bad_deferred_not() -> BitVec<8> {
+    not 256
+}
 
-异或可由 and、or、not 组合；`<<`、`>>`（逻辑移位）与 `<<<`、`>>>`（循环移位）经 `<`/`>` 后缀算符协议提供（详见[运算符与后缀协议](../basics/operators.md)），固定移位和旋转也可由切片与拼接表达。数值算术及有符号比较使用相应数值解释，不因内部求解器支持某种运算就自动成为 BitVec 的源操作。
+-- Rejected 3: Concrete callback width mismatch (`BitVec<64>` != `BitVec<65>`)
+fn bad_relay_width() -> BitVec<65> {
+    let cb = relay(65, ones<64>);
+    cb()
+}
 
-### 值读取与位置写入
+-- Rejected 4: Runtime integer cannot be promoted into a `comptime` width
+fn bad_runtime_width(n: Integer) -> BitVec<8> {
+    let _ = sized(n);
+    0
+}
+```
 
-读取 `value'bitvec` 得到该次读取的位值。保存它以后，源对象的修改不会使这个值随之变化。编译器可以消除实际复制，但必须保持这一可观察结果。
+---
 
-字符值的位读取给出其 Unicode 标量值的 32 位表示。例如
-`'A''bitvec.as(u32)` 得到 65。读取已合法构造的字符不意味着任意 32 位串都能
-构造字符：代理区间和超过 `0x10ffff` 的值仍不是合法字符。当前实现允许字符
-位读取，但尚不支持从 BitVec 重建字符或通过位写回修改字符；不能借读取能力
-绕过这些构造检查。
+### Width, Bit Ordering, and Memory Representation
 
-对合法可写位置直接取位视图并选择位段，可以更新原位置。赋值的右侧必须与被更新位段同宽，字面量接受该位段提供的目标宽度。已经读出的 BitVec 值不会因曾经来自某个对象而继续指向该对象。
+Flurry defines a single, hardware-independent bit-order convention for all `BitVec` values:
 
-更新仍要求原位置可访问、相应状态已初始化、旧责任得到处理，并保持后续使用所需的合法表示。相同物理位置的重叠赋值先取得右侧值，再提交更新；不能一边覆盖一边从已经改变的右侧位置继续读取。
+1. **Index `0` is the least-significant bit (LSB).** Increasing indices move toward the most-significant bit (MSB), so bit `n - 1` is the MSB of `BitVec<n>`.
+2. **Concatenation places the left operand above the right operand:** In `a ++ b` (where `a: BitVec<m>` and `b: BitVec<n>`), the bits of `a` occupy indices `n .. (m + n)` (high bits) and the bits of `b` occupy indices `0 .. n` (low bits).
+3. **Bit-pattern literals read MSB-to-LSB:** Just like ordinary binary and hexadecimal numerals, `0b...` and `0x...` patterns place the most-significant digit on the left and the least-significant digit on the right.
 
-局部位更新不自动提供 atomic 或 volatile 行为。实际读改写可能覆盖比逻辑位段更大的存储单元；两个逻辑位段不相交，不能单独证明它们可以并发写入。
+For example, concatenating 8-bit `0xAF` with 8-bit `0x3C` yields 16-bit `0xAF3C`:
 
-### 转换
+```text
+Bit index:  15 14 13 12 11 10  9  8 |  7  6  5  4  3  2  1  0
+Value:       1  0  1  0  1  1  1  1 |  0  0  1  1  1  1  0  0
+Hex:        [    0xA   ][    0xF   ]|[    0x3   ][    0xC   ]
+Source:     |<------ high (a) ----->|<------- low (b) ------>|
+```
 
-| 目标 | 条件 | 行为 |
+#### Independence from Host Endianness and Storage Padding
+
+- **Endianness isolation:** Once bits have been read into a `BitVec`, all algebraic operations (`++`, slicing, `and`, `or`, `not`, shifts, rotations, equality) behave identically on little-endian and big-endian targets. Target byte order and memory layout apply **exclusively** when crossing the boundary between memory storage and `BitVec` values.
+- **Exact value representation width vs. storage size:** The width of `x'bitvec` equals the **defined value bit representation width** of `x`'s type—not its padded byte allocation size. For example, a `u5` has a 5-bit representation (`BitVec<5>`), even if standalone storage rounds it up to a 1-byte slot.
+- **Aggregate layouts:** Field bit offsets and padding inside `struct` or `enum` types are defined strictly by their representation/layout contract (see [Type Reflection and Layout](../type/reflection-and-layout.md)). Programmers must never guess aggregate bit layout from source field order or assume total byte size equals valid bit representation width.
+
+#### Endianness Independence Walkthrough (`u16` Value `0x1234`)
+
+Consider a `u16` holding the numeric value `0x1234`:
+
+| Execution Stage | Little-Endian Target (`x86_64`, `aarch64`) | Big-Endian Target (`s390x`, `sparc64`) |
 |---|---|---|
-| BitVec<m> | m≥n | 高端补零，原 n 位保持 |
-| 无符号整数 uM | M≥n | 高端补零，按无符号编码交付 |
-| 其他 T | 与 T 的规定表示位宽一致 | 按该表示重解释，不做数值舍入或数值转换 |
+| **In-memory byte order `[addr+0, addr+1]`** | `[0x34, 0x12]` | `[0x12, 0x34]` |
+| **Logical value `word'bitvec` (`BitVec<16>`)** | `0x1234` (bits `0..8` = `0x34`, bits `8..16` = `0x12`) | `0x1234` (bits `0..8` = `0x34`, bits `8..16` = `0x12`) |
+| **Algebraic swap `(bits[0..8] ++ bits[8..16]).as(u16)`** | `0x3412` (`13330`) | `0x3412` (`13330`) |
 
-向更窄 BitVec 或无符号整数直接 `.as(T)` 为静态错误，即使当前值恰好放得下。丢弃哪些位必须通过显式切片表达，再转换为所需目标。
+Because `'bitvec` lifts a `u16` into its hardware-independent MSB-to-LSB value representation, `(bits[0..8] ++ bits[8..16]).as(u16)` always swaps the numeric low byte and high byte identically across every architecture.
 
-程序范围验证保留无符号重建的源宽度：N 位输入扩宽后仍在 `0..=2^N−1`，
-零位输入的结果为 0。该事实可用于后续算术与检查证明，不把结果放宽成目标
-整数的完整范围。操作数仍按原顺序执行；这条规则不授予有符号重解释或一般
-名义类型额外的值域保证。
+---
 
-重解释的一般入口要求 unsafe。若目标契约已保证所有相应位型合法，而且没有额外构造责任，可以安全交付。一般 T 的 unsafe 位转换仍须维护其合法编码、不变量、环境和资源条件；同宽只是其中一个要求。
+### Literals and Algebraic Operations
 
-### 已定义表示与资源
+#### Target-Typed Integer Literals
 
-普通 BitVec 的每一位都有确定值。安全读取要求实际观察的位已初始化、访问合法。含未定义填充的对象不能直接整体读成普通 BitVec；可以观察已经定义的字段，或由底层接口在满足初始化契约后交付完整表示。取视图不会默默把填充补零，unsafe 也不使无效读取成为定义值。
+When an integer literal appears in a context expecting a concrete `BitVec<n>`:
 
-地址比特相同不证明目标仍然有效；拥有者的表示可以被观察，不意味着能安全地重建两个独立拥有者。类型需要的运行时依赖环境也不能从裸位串凭空取得。移动、初始化与清理继续遵守[资源契约](../resource-management/moves-and-initialization.md)。
+- The literal must satisfy `0 ≤ value < 2ⁿ`.
+- Any value outside `[0, 2ⁿ)` is a **static compile-time error**.
+- Leading zeros or radix formatting (such as `0x00FF` or `0b00001111`) **never** override the target width `n` and **never** authorize silent truncation.
+- When `n == 0`, the integer literal `0` denotes the unique empty `BitVec<0>` value; any positive literal (`1`, etc.) is rejected.
 
-### 合成与失败
+#### Complete Operator Reference
 
-每个合法映射都有基准降码。编译器可以搜索等价实现，但只有正确性依据成立时才替换。预算耗尽、求解器 Unknown 或没有更优候选时，保留已有合法实现。
+| Operation | Input Requirements | Result Type & Semantics |
+|---|---|---|
+| `a ++ b` | `a: BitVec<m>`, `b: BitVec<n>` (via `Add<.postfix = "+">`) | `BitVec<m + n>`, with `a` in bits `n..(m + n)` and `b` in bits `0..n` |
+| `a << n`, `a >> n` | `a: BitVec<m>`, `n: u32` with precondition `n < m` (via `Lt`/`Gt` suffix protocols) | `BitVec<m>`, logical zero-fill shift left / right |
+| `a <<< n`, `a >>> n` | `a: BitVec<m>`, `n: u32` (via `Lt`/`Gt` suffix protocols) | `BitVec<m>`, cyclic bit rotation left / right |
+| `a and b`, `a or b` | `a: BitVec<n>`, `b: BitVec<n>` (strictly equal width `n`) | `BitVec<n>`, pointwise bitwise AND / OR across all `n` bits |
+| `not a` | `a: BitVec<n>` | `BitVec<n>`, flips **only** the `n` defined bits (never leaks inverted padding bits) |
+| `a == b`, `a != b` | `a: BitVec<n>`, `b: BitVec<n>` (strictly equal width `n`) | `bool`, exact bit-by-bit equality / inequality |
+| `bits[i]` | `bits: BitVec<n>`, `0 <= i < n` | `BitVec<1>`, single bit at index `i` |
+| `bits[lo..hi]` | `bits: BitVec<n>`, `0 <= lo <= hi <= n`, `hi - lo` statically known at `comptime` | `BitVec<hi - lo>`, contiguous sub-slice from bit `lo` (inclusive) to `hi` (exclusive) |
 
-优化等级和目标代价模型可以影响选择，不能改变结果、输入求值、失败路径和资源责任。有限无环映射是合成区域的形态，不要求用户整个程序无循环，也不承诺全程序最优。
+#### Strict Eager Evaluation of `and` and `or` on `BitVec`
 
-循环何时能分解为有限位映射、跨块状态与有序操作，见[匹配自动机与位向量合成](matching-automata.md)。
+Unlike boolean `and`/`or` (which short-circuit the right-hand operand), bitwise `and` and `or` on `BitVec<n>` follow ordinary binary operand evaluation:
 
-## 常见示例
+- **Both operands are evaluated strictly once, left to right.**
+- Even if the left operand is statically known to be `0` (for `and`) or all-ones `not 0` (for `or`), the compiler may replace the resulting *value* with the constant, **but must never eliminate observable side effects, panics, I/O, or resource movements inside the right operand**.
 
-### 连接字节与交换位置
+#### Dynamic Offsets vs. Static Slice Widths
+
+In `bits[lo..hi]`, both `lo` and `hi` may be runtime expressions **as long as the difference `hi - lo` is statically determined at compile time**—for example, `bits[start..(start + 4usize)]` always has compile-time width `4`.
+
+By contrast, extracting an arbitrary runtime-determined number of bits cannot produce a `BitVec<N>` whose compile-time width `N` is unknown; variable-length bit slices belong to a distinct runtime slice interface.
+
+#### Bounds Checking and Endpoint Arithmetic
+
+Range and index bounds follow Flurry's standard [Contracts and Verification](../resource-management/contracts-and-verification.md) discipline:
+
+- Statically known out-of-bounds indices or inverted ranges (`lo > hi` or `hi > n`) are rejected at compile time.
+- Dynamically computed indices require either a statically proved precondition (`assumes` / `requires`) or a checked runtime guard.
+- Machine arithmetic computing `lo` or `hi` (such as `start + 4usize`) must satisfy its own non-overflow preconditions **before** bounds checking—an implementation may never allow `start + 4usize` to wrap around and then pass a bounds check accidentally.
+- Empty slices (`lo == hi`, e.g., `bits[k..k]`) still require a valid endpoint `0 <= k <= n`.
+
+#### Derived Operations and Protocol Boundary
+
+- **Bitwise XOR** is directly expressible as `(a and (not b)) or ((not a) and b)` (and recognized by target synthesis as hardware `XOR` instructions).
+- **Logical shifts (`<<`, `>>`) and cyclic rotations (`<<<`, `>>>`)** are provided via the `<` / `>` suffix operator protocols (see [Operators and Suffix Protocols](../basics/operators.md)); constant shifts and rotations can also be expressed directly through slicing and `++` concatenation.
+- **Numeric arithmetic and signed comparisons** require converting to the appropriate integer type; the mere fact that an internal SMT bit-vector solver supports `bvadd` or `bvslt` never turns them into implicit source-level operations on `BitVec<n>`.
+
+#### Constant Shift and Rotation Equivalence with Slicing and Concatenation
+
+When a shift or rotation distance `k` is known at compile time on `x: BitVec<m>` (`m > 0`), the suffix protocol operations reduce directly to pure slicing and concatenation inside the synthesis DAG:
+
+| Operation (`x: BitVec<m>`) | Precondition | Equivalent Slice/Concat Form (`BitVec<m>`) |
+|---|---|---|
+| `x << k` (logical left shift) | `0 <= k < m` | `x[0..(m - k)] ++ (0: BitVec<k>)` |
+| `x >> k` (logical right shift) | `0 <= k < m` | `(0: BitVec<k>) ++ x[k..m]` |
+| `x <<< k` (cyclic rotate left) | `r = k % m` | `x[0..(m - r)] ++ x[(m - r)..m]` |
+| `x >>> k` (cyclic rotate right) | `r = k % m` | `x[0..r] ++ x[r..m]` |
+
+Normalizing constant shifts and rotations into `Extract` + `Concat` allows the synthesizer to recognize that, for example, `(word << 8u32) or (word >> 8u32)` on `BitVec<16>`, `word <<< 8u32`, and `word[0..8] ++ word[8..16]` all represent the exact same bit permutation (`swap_bytes`). Conversely, dynamic runtime shift counts preserve `n < m` as an explicit domain precondition (`P(x, n)`) so candidate instructions never rely on undefined hardware shift-width behavior.
+
+#### Operator Precedence Quick-Reference for `BitVec` Expressions
+
+Following the precedence table in [Operators and Suffix Protocols](../basics/operators.md), mixed `BitVec` expressions parenthesize unambiguously:
+
+| Expression | Canonical Parse Tree | Precedence Tiers Involved |
+|---|---|---|
+| `not a and b or c` | `((not a) and b) or c` | `90` (`not`) > `30` (`and`) > `20` (`or`) |
+| `a == b ++ c` | `a == (b ++ c)` | `60` (`++`) > `40` (`==`) |
+| `a ++ b << 1u32` | `(a ++ b) << 1u32` | `60` (`++`) > `55` (`<<`) |
+| `a == b << 1u32` | `a == (b << 1u32)` | `55` (`<<`) > `40` (`==`) |
+| `x'bitvec[0..8] ++ y'bitvec[0..8]` | `((x'bitvec)[0..8]) ++ ((y'bitvec)[0..8])` | `110` (`'`) > `100` (`[]`) > `60` (`++`) |
+
+---
+
+### Value Reads and In-Place Write-Backs
+
+#### Snapshot Semantics of `'bitvec` Reads
+
+Evaluating `value'bitvec` in a value-read context yields an independent `BitVec` snapshot of `value`'s bits at that program point:
+
+- Subsequent writes to `value` never mutate a previously captured `let snapshot = value'bitvec;`.
+- An optimizer may elide physically copying bits in registers or memory, provided this exact snapshot semantics remains indistinguishable to the program.
+
+#### Reading `char` Bits and Scalar Validity Boundaries
+
+Reading a `char` via `'bitvec` produces the 32-bit representation of its Unicode scalar value—for example, `'A''bitvec.as(u32)` evaluates to `65`.
+
+However, reading an already-valid `char` does **not** imply that arbitrary 32-bit patterns represent valid `char` values:
+
+- UTF-16 surrogate code points (`0xD800..=0xDFFF`) and values above `0x10FFFF` remain illegal `char` representations.
+- The current implementation permits reading `char'bitvec`, while intentionally **not** yet supporting reconstructing `char` directly from `BitVec<32>` or mutating a `char` through bit write-back. Reading a `char`'s bits never provides a backdoor around Unicode scalar validity checks.
+
+#### Writable Place Slices and Overlapping Self-Updates
+
+When `'bitvec` is applied directly to a **writable place** and indexed by a bit or slice (`place'bitvec[lo..hi] = rhs`), the assignment updates the selected bit range in place:
+
+1. **Width equality:** The right-hand side `rhs` must have exact width `hi - lo`. An integer literal on the right-hand side receives `hi - lo` as its target width.
+2. **Non-aliasing of extracted values:** Once a `BitVec` value has been read into a variable (`let b = place'bitvec;`), assigning into `b` updates only `b`—it never writes back into `place`.
+3. **Place, initialization, and invariant obligations:** Updating a place requires write permission to `place`, initialized state where preserved bits must be read, proper discharge of any overwritten resource obligations, and preservation of every representation invariant required by subsequent uses of `place`'s type.
+4. **Overlapping self-assignment safety:** If the right-hand side reads from the same physical storage (such as `word'bitvec[4..12] = word'bitvec[0..8]`), the entire right-hand value is evaluated and snapshotted **before** any bit of the target range is overwritten—preventing partial-clobber corruption.
+5. **Non-atomic / non-volatile storage footprint:** A partial bit-slice write-back is **neither `atomic` nor `volatile`**. Lowering typically executes a read-modify-write over a wider machine word (such as a `u16`, `u32`, or `u64`). Consequently, two bit ranges being logically disjoint (`[0..4]` and `[4..8]`) is **not** sufficient to make concurrent unsynchronized writes data-race-free.
+
+#### Snapshot, Write-Back, Aliasing, and Concurrency Boundary Table
+
+| Scenario | Normative Outcome | Rationale |
+|---|---|---|
+| `let s = w'bitvec; w'bitvec[0..8] = 0xAB;` | `s` retains pre-update bits; `w` updates in place. | `'bitvec` read produces an independent value snapshot, not a live view. |
+| `w'bitvec[4..12] = w'bitvec[0..8];` | Complete RHS (`bits[0..8]`) captured before overwriting `bits[4..12]`. | Overlapping self-updates must never read partially clobbered storage. |
+| Reading `padded_struct'bitvec` wholesale | Rejected in safe code (uninitialized padding bits). | Ordinary `BitVec` requires every bit to be defined; never silently zeroed. |
+| Two threads unsynchronized on `w'bitvec[0..4]` and `w'bitvec[4..8]` | Data race (forbidden). | Physical read-modify-write covers a full storage unit wider than 4 bits. |
+| Writing a bit field of a `^attrs.mem.volatile` MMIO register | Must use dedicated volatile/MMIO access contract. | Ordinary `'bitvec` slice write-back does not guarantee single-bus-width volatile semantics. |
+| Reading `'A''bitvec` vs. writing `ch'bitvec[0..8] = 0xFF` | Reading `char` yields 32-bit scalar; bit write-back / reconstruction into `char` is unsupported. | Prevents bypassing Unicode scalar validity (surrogates and `> 0x10FFFF`). |
+
+---
+
+### Type Conversions (`.as(...)`)
+
+| Target Type | Static Precondition | Conversion Semantics |
+|---|---|---|
+| `BitVec<m>` | `m >= n` | Zero-extends at the MSB end (`n..m` filled with `0`); original bits `0..n` preserved verbatim. |
+| Unsigned integer `uM` | `M >= n` | Zero-extends at the MSB end to `M` bits and delivers the unsigned integer value. |
+| Other type `T` | `n` equals `T`'s defined representation bit width | Pure bitwise reinterpretation according to `T`'s layout contract; performs **no** numeric rounding, sign conversion, or scaling. |
+
+#### Strict Prohibition on Direct Narrowing
+
+Converting a `BitVec<n>` directly to a narrower `BitVec<m>` (`m < n`) or narrower unsigned integer `uM` (`M < n`) via `.as(...)` is **always a static compile-time error**—even if the runtime or constant value happens to fit in the narrower width. Programmers must explicitly choose which bits to retain using a slice before converting (for example, `word'bitvec[0..8].as(u8)`).
+
+#### Range Preservation During Program Verification
+
+When an `N`-bit `BitVec<N>` is widened to an unsigned integer `uM` (`M >= N`), Flurry's range verifier preserves the exact tighter source-width bound:
+
+- The resulting `uM` is known to lie strictly within `0..=(2^N - 1)` rather than widening conservatively to `0..=(2^M - 1)`.
+- For `N == 0`, the resulting `uM` is proved identically `0`.
+- Downstream arithmetic and bounds proofs may rely on this tighter range fact (for example, proving that `u3'bitvec.as(u8) + 1 <= 8` cannot overflow).
+- Operand evaluation order remains unchanged. This rule grants **no** extra range guarantees for signed reinterpretations or arbitrary nominal types.
+
+```flurry
+-- Range verifier knows `lo: u8` lies strictly in `0..=15` (from `BitVec<4>`)
+-- and `hi: u8` lies strictly in `0..=15`, so `lo + hi` is statically proved <= 30
+-- and cannot overflow `u8` (`0..=255`).
+pure fn sum_nibbles(byte: u8) -> u8 {
+    let bits = byte'bitvec;
+    let lo: u8 = bits[0..4].as(u8);
+    let hi: u8 = bits[4..8].as(u8);
+    lo + hi
+}
+
+-- Zero-width widening is statically proved identically `0u64`:
+pure fn empty_to_zero(empty: BitVec<0>) -> u64 {
+    empty.as(u64)
+}
+```
+
+#### Safe vs. `unsafe` Reinterpretation Boundary
+
+- **General reinterpretation (`bits.as(T)`) requires `unsafe`:** Matching bit width is only **one** prerequisite for constructing a valid `T`. Under `unsafe`, the caller remains responsible for upholding `T`'s valid bit encodings, structural invariants, runtime-dependent environments, and resource obligations.
+- **Safe reinterpretation:** Permitted only when `T`'s own representation contract statically guarantees that **every** possible bit pattern of width `n` is a valid inhabitant of `T` and carries no extra construction or ownership invariants (such as plain unsigned integers `uM` with `M >= n`).
+
+---
+
+### Defined Bits, Padding, and Resource Obligations
+
+Every bit of an ordinary `BitVec<n>` must be **defined**:
+
+1. **No reading uninitialized padding:** Safe `'bitvec` reads require that every observed bit is initialized and legally accessible. An aggregate containing uninitialized padding bytes **cannot** be read wholesale as an ordinary `BitVec`; code must either read individual initialized fields or go through a low-level interface after satisfying an explicit full-initialization contract.
+2. **No silent zeroing:** Taking `'bitvec` never silently zeroes padding bits, and entering an `unsafe` block never transforms an uninitialized or out-of-bounds read into defined bit values.
+3. **No forging ownership or environments from bits:**
+   - Two pointers sharing the same raw address bits does not prove the target memory is still live or validly accessible.
+   - Observing the raw bit representation of an affine resource owner (`Once`) never authorizes reconstructing a second independent owner from those bits.
+   - Types carrying runtime-dependent environments (such as allocator-parameterized containers) cannot conjure their required environment from raw bit strings.
+   - All moves, initialization tracking, and `Drop` cleanups continue to obey [Moves and Initialization](../resource-management/moves-and-initialization.md).
+
+---
+
+### Program Synthesis and Safe Fallback
+
+Flurry separates **semantic definition** from **instruction selection and superoptimization**:
+
+- **Mandatory baseline lowering:** Every legal `BitVec` program has a deterministic, always-available baseline lowering derived directly from the algebraic operator definitions.
+- **Proof-gated replacement:** The compiler may search for shorter or faster target instruction sequences and replace a pure bit-mapping region **only** when formal definedness and equivalence proofs succeed.
+- **Unconditional fallback:** Whenever the search budget expires, the solver returns `Unknown`, or no candidate beats the baseline under the target cost model, the compiler keeps the existing verified baseline without error or warning.
+- **Invariant under optimization flags:** Optimization levels (`-O0` vs. `-O2`) and target cost models may change *which* equivalent instruction sequence is emitted, **never** computed bit values, operand evaluation order, panic/bounds failure paths, or `Once`/`Drop` resource obligations.
+- **Region scope:** Synthesis operates on extracted **finite acyclic bit-mapping regions**. This neither requires the user's whole program to be loop-free nor claims whole-program optimality. For how loops decompose into finite bit mappings, cross-block state transfers, and ordered actions, see [Matching Automata and BitVector Synthesis](matching-automata.md).
+
+---
+
+## Common Examples
+
+### 1. Joining Bytes and Swapping Byte Positions
 
 ```flurry
 use std.prelude.*;
@@ -214,11 +476,11 @@ test {
 }
 ```
 
-输出 44860、13330，分别是 0xAF3C、0x3412。第二个函数把原低字节移到结果高端；位序不需要借助机器字节序推断。
+Output: `44860` (`0xAF3C`) and `13330` (`0x3412`). In `swap_bytes`, the original low byte (`bits[0..8]`) moves to the high half of the 16-bit result. Bit ordering is completely independent of host endianness; on targets with a byte-swap instruction (`bswap` / `rev16`), the synthesizer can recognize this bit permutation automatically.
 
-### 字段组装与分段读取
+### 2. Packing and Destructuring a 16-Bit Protocol Header
 
-这里定义一个教学用的 16 位头：高三位保存 kind，接着五位保存 flags，低八位保存 length。
+Here is a pedagogical 16-bit packet header layout: the top 3 bits store `kind`, the middle 5 bits store `flags`, and the bottom 8 bits store `length`:
 
 ```flurry
 use std.prelude.*;
@@ -230,8 +492,12 @@ pure fn pack_header(kind: u3, flags: u5, length: u8) -> u16 {
 fn describe_header(word: u16) {
     word'bitvec match {
         0b(kind: u3) (flags: u5) (length: u8) => {
-            println("{} {} {}",
-                kind'bitvec.as(u8), flags'bitvec.as(u8), length);
+            println(
+                "{} {} {}",
+                kind'bitvec.as(u8),
+                flags'bitvec.as(u8),
+                length,
+            );
         },
     }
 }
@@ -243,9 +509,9 @@ test {
 }
 ```
 
-输出 45354 和 `5 17 42`。三个字段宽度合计 16，构造与解构使用同一顺序；模式没有额外固定位，因此覆盖所有 u16 编码。
+Output: `45354` and `5 17 42`. The three segments sum to `3 + 5 + 8 = 16` bits and appear in the exact same MSB-to-LSB order in both `pack_header` (`++`) and `describe_header` (`0b...`). Because the pattern imposes no extra fixed literal bits, this single arm exhaustively covers all `u16` encodings.
 
-### 用基础代数组合异或
+### 3. Composing Bitwise XOR from Base Algebra
 
 ```flurry
 use std.prelude.*;
@@ -259,9 +525,9 @@ test {
 }
 ```
 
-输出 147，即 0x93。not 只翻转操作数的八位；编译器可以识别等价目标操作，不要求程序员写目标指令。
+Output: `147` (`0x93`). `not` flips strictly the 8 valid bits of each operand. The compiler's synthesis pass can recognize this Boolean identity and lower it directly to a single hardware `xor` instruction without requiring target-specific code in the source.
 
-### 动态起点，固定结果宽度
+### 4. Dynamic Start Offset with Fixed Compile-Time Result Width
 
 ```flurry
 use std.prelude.*;
@@ -276,9 +542,9 @@ test {
 }
 ```
 
-输出 12。检查在计算上界和读取之前；结果始终为四位。`assumes` 的成功条件足以保证端点在 16 位以内，也保证这里的加法不会溢出。
+Output: `12` (`0xC`, bits `4..8` of `0xABCD`). The precondition `assumes start <= 12usize` executes before computing `start + 4usize` and slicing, simultaneously proving both that `start + 4usize` cannot overflow and that `start + 4usize <= 16`. Although `start` is runtime, the slice width `(start + 4usize) - start == 4` is statically fixed at compile time.
 
-### 写回与已经读出的值
+### 5. Place Write-Back, Snapshots, and Overlapping Self-Updates
 
 ```flurry
 use std.prelude.*;
@@ -291,9 +557,9 @@ test {
 }
 ```
 
-输出 `4779 4660`。word 变为 0x12AB，snapshot 保持 0x1234。snapshot 是值，不是持续观察 word 的存储引用。
+Output: `4779 4660` (`0x12AB` and `0x1234`). Mutating `word'bitvec[0..8]` updates `word` in place while `snapshot` retains its original value `0x1234`, demonstrating that a read `BitVec` is a value snapshot rather than a live storage alias.
 
-重叠更新也以已经取得的右侧值为准：
+Overlapping self-updates similarly snapshot the entire right-hand side before modifying the target bits:
 
 ```flurry
 use std.prelude.*;
@@ -305,9 +571,9 @@ test {
 }
 ```
 
-输出 4932，即 0x1344。右侧先得到 0x34；后续写入不能污染这份输入。
+Output: `4932` (`0x1344`). The right-hand side captures `0x34` cleanly before bits `4..12` are overwritten.
 
-### 扩宽载荷与显式丢位
+### 6. Zero-Extended Widening and Explicit Narrowing via Slicing
 
 ```flurry
 use std.prelude.*;
@@ -326,9 +592,9 @@ test {
 }
 ```
 
-输出 1386、52。第一个函数在 11 位载荷的高端补 21 个零；第二个函数明确选择低八位，才转换为 u8。
+Output: `1386` (`0b10101_101010` zero-extended with 21 leading zeros into `u32`) and `52` (`0x34`). `low_byte` explicitly slices out the low 8 bits before `.as(u8)` instead of attempting an illegal narrowing cast.
 
-### 空位串
+### 7. Zero-Width `BitVec<0>` Identities
 
 ```flurry
 use std.prelude.*;
@@ -341,9 +607,9 @@ test {
 }
 ```
 
-输出 `true true` 和 `true`。空结果不需要读取第一个元素，然而形成操作数的行为和动态端点检查仍不能无条件删除。
+Output: `true true` and `true`. An empty result performs no bit-element loads, yet operand evaluation and dynamic slice endpoint checks (`0 <= 8 <= 8`) remain semantically preserved.
 
-### 结果恒零仍要执行输入
+### 8. Side-Effecting Operands Are Preserved Even When Result Is Constant Zero
 
 ```flurry
 use std.prelude.*;
@@ -360,9 +626,9 @@ test {
 }
 ```
 
-依次输出 produce、0。位运算的结果可以直接使用零，produce_bits 的输出行为仍须执行一次。
+Output: `produce` followed by `0`. Although `zero and _` is algebraically equal to `0`, `BitVec` `and` is non-short-circuiting, so `produce_bits()` must execute exactly once and print `produce`.
 
-### 同宽不等于任意编码合法
+### 9. Matching Bit Width Does Not Guarantee Encoding Validity
 
 ```flurry
 use std.prelude.*;
@@ -375,7 +641,8 @@ enum ReadyFlag {
 }
 
 unsafe fn flag_from_bits(bits: BitVec<8>) -> ReadyFlag
-where requires bits == 0 or bits == 1
+where
+    requires bits == 0 or bits == 1,
 {
     bits.as(ReadyFlag)
 }
@@ -391,89 +658,237 @@ test {
 }
 ```
 
-输出 ready。ReadyFlag 只有两个合法编码；八位的 2 与它同宽，却不满足构造前提。这里的 unsafe 边界承接位重解释责任，入口契约仍需成立。
+Output: `ready`. `ReadyFlag` has only two valid 8-bit encodings (`0` and `1`). The 8-bit value `2` has the exact same width (`8`), yet violates `ReadyFlag`'s encoding invariant. The `unsafe` boundary assigns responsibility for the reinterpretation to the caller, and the `requires` contract states the exact precondition that must hold.
 
-### 拒绝例
-
-以下片段分别展示不同的静态错误，不构成一个成功测试。
+### 10. Shifts, Rotations, and `char` Bit Reads
 
 ```flurry
+use std.prelude.*;
+
+pure fn rotate_and_shift(x: BitVec<8>) -> BitVec<8> {
+    let shifted = x << 2u32;
+    let rotated = x >>> 3u32;
+    shifted or rotated
+}
+
+test {
+    let code_point: u32 = 'A''bitvec.as(u32);
+    println("{} {}", code_point, rotate_and_shift(0b1001_0110).as(u8));
+}
+```
+
+Here `'A''bitvec.as(u32)` evaluates to `65`, `x << 2u32` performs a logical left shift (valid since `2 < 8`), and `x >>> 3u32` performs a 3-bit cyclic right rotation over all 8 bits.
+
+### 11. End-to-End 32-Bit Descriptor Assembly, Update, and Dynamic Windowing
+
+The example below combines field packing (`++`), in-place slice updates (`place'bitvec[lo..hi] = ...`), value snapshots, dynamic window extraction with `assumes`, and segmented pattern decoding into one coherent systems workflow:
+
+```flurry
+use std.prelude.*;
+
+-- 32-bit descriptor layout (MSB to LSB):
+--   bits 31..28 : version  (4 bits)
+--   bits 27..20 : opcode   (8 bits)
+--   bits 19..4  : address  (16 bits)
+--   bits  3..0  : flags    (4 bits)
+pure fn make_descriptor(
+    version: BitVec<4>,
+    opcode: u8,
+    address: u16,
+    flags: BitVec<4>,
+) -> u32 {
+    (version ++ opcode'bitvec ++ address'bitvec ++ flags).as(u32)
+}
+
+fn update_opcode(desc: *u32, new_opcode: u8) {
+    -- Updates bits 20..28 in place while preserving version, address, and flags
+    desc.*'bitvec[20..28] = new_opcode'bitvec;
+}
+
+pure fn descriptor_nibble(desc: u32, nibble_index: usize) -> u8 {
+    assumes nibble_index < 8usize;
+    let start = nibble_index * 4usize;
+    desc'bitvec[start..(start + 4usize)].as(u8)
+}
+
+fn inspect_descriptor(desc: u32) {
+    desc'bitvec match {
+        0b(ver: BitVec<4>) (op: u8) (addr: u16) (flags: BitVec<4>) => {
+            println(
+                "v={} op={} addr={} flags={}",
+                ver.as(u8),
+                op,
+                addr,
+                flags.as(u8),
+            );
+        },
+    }
+}
+
+test {
+    var desc = make_descriptor(0b0010, 0x3A, 0x1234, 0b1001);
+    let before = desc'bitvec;
+    update_opcode(desc.ref, 0x7F);
+    inspect_descriptor(desc);
+    println("old_op={} low_nibble={}", before[20..28].as(u8), descriptor_nibble(desc, 0usize));
+}
+```
+
+Key properties demonstrated together:
+
+- `make_descriptor` constructs the exact 32-bit word (`4 + 8 + 16 + 4 = 32`) with zero manual shifts or bitmasks.
+- `before` captures an immutable snapshot before `update_opcode` mutates bits `20..28` through `desc.ref`.
+- `descriptor_nibble` uses a runtime `nibble_index < 8usize` precondition so `start = nibble_index * 4usize` and `start + 4usize <= 32usize` are statically proved non-overflowing and in-bounds, while the slice width `4` remains a compile-time constant.
+- `inspect_descriptor` destructures the exact same MSB-to-LSB layout exhaustively.
+
+### 12. Rejected Compile-Time Examples
+
+Each snippet below demonstrates a distinct static error and is intentionally invalid:
+
+```flurry
+-- Rejected 1: Integer literal 16 exceeds BitVec<4> range (0..=15)
 test {
     let bits: BitVec<4> = 16;
 }
 
+-- Rejected 2: Bitwise `and` requires equal operand widths (4 != 8)
 fn mismatched(left: BitVec<4>, right: BitVec<8>) -> BitVec<8> {
     left and right
 }
 
+-- Rejected 3: Direct narrowing from BitVec<16> to u8 is forbidden; slice first
 fn narrow(bits: BitVec<16>) -> u8 {
     bits.as(u8)
 }
 
+-- Rejected 4: Zero-width BitVec<0> has no valid single-bit index
 fn empty_index(bits: BitVec<0>) -> BitVec<1> {
     bits[0]
 }
+
+-- Rejected 5: Empty slice still requires endpoint within `0..=width` (17 > 16)
+fn bad_empty_slice(bits: BitVec<16>) -> BitVec<0> {
+    bits[17..17]
+}
+
+-- Rejected 6: Dynamic slice length cannot form a compile-time `BitVec<N>`
+fn bad_dynamic_width(bits: BitVec<16>, len: usize) -> BitVec<8> {
+    assumes len <= 16usize;
+    -- Static error: `len - 0` is not statically determined at comptime
+    bits[0usize..len]
+}
 ```
 
-分别违反字面量范围、同宽操作、禁止直接窄化和索引边界。结果目标类型不能修复操作本身不合法的输入宽度。
+Notice that an outer return type (`-> BitVec<8>` or `-> u8`) can never repair an invalid operand width, authorize silent bit truncation, or promote a runtime slice length into a compile-time `BitVec` width.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+---
 
-| 语言中的实际手段 | 对照 |
+## Key Differences from Rust, Zig, C, and C++
+
+| Language Approach | Comparison with Flurry |
 |---|---|
-| C：无对等的类型化位段拼接与写回视图；使用无符号整数掩码、移位或位域 | Flurry 直接保留片段宽度和映射关系；物理读改写仍有实际访问要求 |
-| Rust：整数位运算及库封装 | Rust 的整数按位操作与短路布尔操作有不同运算符；Flurry 在 BitVec 上赋予 and/or 逐位、双侧求值的契约。[Rust 运算符](https://doc.rust-lang.org/reference/expressions/operator-expr.html) |
-| Zig：任意位宽整数、packed 表示、`@bitCast` | 这些可表达位布局及重解释；Flurry 的切片、拼接和位置更新由 BitVec 代数统一描述，扩宽另有补零契约。[Zig 文档](https://ziglang.org/documentation/master/#bitCast) |
-| C++：无对等的完整 BitVec 映射机制；整数位运算、`std::bitset` 与 `std::bit_cast` 分别承担部分用途 | `std::bit_cast` 有同大小及类型条件，不能仅因名字相近就等同于 Flurry 的扩宽或任意类型 unsafe 构造。[C++ bit_cast](https://eel.is/c++draft/bit.cast) |
+| **C** | C has no built-in width-typed bit-segment concatenation or snapshot/write-back view; programs use unsigned integer masks, shifts, or implementation-defined bit-fields. Flurry preserves exact segment widths and algebraic bit mappings directly while keeping physical read-modify-write requirements explicit. |
+| **Rust** | Rust provides integer bitwise operators (`&`, `\|`, `^`, `!`, `<<`, `>>`) distinct from short-circuit boolean `&&` / `\|\|`, alongside crate-level bit-field libraries. Flurry unifies bitwise `and` / `or` / `not` on `BitVec<n>` with eager dual-operand evaluation and algebraic slicing/concatenation. See [Rust Operator Expressions](https://doc.rust-lang.org/reference/expressions/operator-expr.html). |
+| **Zig** | Zig provides arbitrary-bit-width integers (`u5`, `u23`), `packed struct`, and `@bitCast`. Flurry's `BitVec` algebra additionally models arbitrary slicing, concatenation, in-place slice updates, and zero-extending widening under one unified value-and-synthesis algebra. See [Zig `@bitCast`](https://ziglang.org/documentation/master/#bitCast). |
+| **C++** | C++ splits bit manipulation across integer operators, `std::bitset`, and `std::bit_cast`. `std::bit_cast` enforces strict equal-size and trivially-copyable requirements and is distinct from Flurry's zero-extending widening or `unsafe` reinterpretation of general types. See [C++ `std::bit_cast`](https://eel.is/c++draft/bit.cast). |
 
-这些手段也可以被优化。Flurry 的语义不以“其他语言不能生成相同指令”为前提。
+All of these languages can also optimize bit manipulation into efficient machine instructions; Flurry's `BitVec` specification does not rest on claiming other languages cannot produce the same machine code.
 
-## 运行时实现设计引导
+---
 
-### 基准表示与操作
+## Runtime Implementation Design Guidance
 
-选择足以保存 N 位的机器字或机器字数组，记录尾部有效位。物化布局由目标 ABI 决定；抽象运算不要求每个中间结果都分配存储。
+### Baseline Representation and Operations
 
-1. 在表示边界按目标布局取得源比特，验证必要的访问与初始化要求。
-2. 拼接把右输入安置在低位，左输入安置在其上方；跨机器字时按片段拼装。
-3. 逐位运算仅作用于有效位；not 的尾部结果须清除不属于 N 位的实现填充。
-4. 切片先完成边界检查，再按偏移提取；零宽度直接产生空值，不执行首元素访问。
-5. 扩宽在高位填零；转换成其他类型时兑现其表示、环境与资源交付要求。
+A baseline runtime implementation selects a machine word or fixed array of machine words large enough to store `N` bits while tracking the number of active tail bits in the final word. Materialized ABI layout is target-defined; abstract intermediate expressions do not require stack/memory materialization when held in registers.
 
-避免在宿主语言中生成移位量等于机器字宽的未定义操作。整字拼接、零宽度、单字内提取和跨字提取应分别处理，再由目标优化消除多余分支。
+Baseline lowering follows five steps:
 
-在机器字宽 W 下，物化 N 位的空间与逐字操作成本为 O(⌈N/W⌉)；固定的小宽度可以由有限条目标指令完成。这个基准不依赖搜索器找到优化。
+1. **Boundary load:** At the `'bitvec` read boundary, extract source bits according to the target's layout and endianness after satisfying access and initialization preconditions.
+2. **Concatenation (`a ++ b`):** Place `b` at bit offset `0` and `a` immediately above it at bit offset `width(b)`, assembling across machine-word boundaries when `width(a) + width(b)` spans multiple words.
+3. **Pointwise ops (`and`, `or`, `not`):** Operate strictly over the `N` valid bits; after `not`, mask off unused high-end padding bits in the trailing word so stale bits never pollute subsequent comparisons or conversions.
+4. **Slicing (`bits[lo..hi]`):** Verify endpoint bounds first, then shift/extract from offset `lo`. For zero-width slices (`hi == lo`), directly produce the empty `BitVec<0>` value without dereferencing a first word.
+5. **Conversions (`.as(...)`):** Zero-extend high bits when widening; when reinterpreting to another type `T`, honor `T`'s concrete layout, runtime environment, and resource delivery obligations.
 
-### 局部写回
+**Host-UB avoidance:** Code generators must never emit undefined shift counts equal to or greater than machine word width `W` (for instance, `1u64 << 64`). Handle zero-width values, word-aligned concatenations, intra-word extractions, and cross-word extractions on distinct clean code paths, allowing target optimization to simplify constant cases safely.
+
+On a target with machine word width `W`, materialized storage and baseline word-wise operations take `O(⌈N / W⌉)` time and space; small fixed widths lower to a handful of straight-line instructions—completely independent of whether the synthesizer discovers a better sequence.
+
+#### Multi-Word Layout and Edge-Case Lowering Table (`W = 64`)
+
+| Type | Active Words | Trailing Mask (Applied After `not`) | Key Boundary Hazards Prevented |
+|---|---|---|---|
+| `BitVec<0>` | `0` (ZST) | N/A | Never dereferences word `0`; `empty ++ x` folds directly to `x`. |
+| `BitVec<5>` | `1` (`u64`) | `0x1F` (`(1 << 5) - 1`) | High 59 padding bits always cleared after `not` so `==` and `.as(u64)` stay exact. |
+| `BitVec<64>` | `1` (`u64`) | `0xFFFF_FFFF_FFFF_FFFF` | Avoids UB `1u64 << 64` when computing mask; exact single-word register path. |
+| `BitVec<65>` | `2` (`Array<u64, 2>`) | Word 0 full, Word 1 masked by `0x1` | Cross-word extraction splits `[lo, 64)` and `[64, hi)` without shift-by-64 UB. |
+| `BitVec<1024>` | `16` (`Array<u64, 16>`) | All 16 words full | Word-aligned slices copy whole words directly without cross-word bit shifting. |
+
+#### Concrete Cross-Word Extraction Trace (`BitVec<128>` Slice `[60..68]`)
+
+When slicing 8 bits `[60..68)` out of a `BitVec<128>` stored as two 64-bit words `(word0, word1)`:
 
 ```text
-输入：合法源位置 p、半开位段 [lo, hi)、已求出的右侧值 r
-前提：右侧宽度 = hi - lo；边界合法；访问与原值责任已兑现
+lo = 60, hi = 68, width = 8 (W = 64)
+low_part_width  = 64 - 60 = 4   (bits 60..64 live in top 4 bits of word0)
+high_part_width = 68 - 64 = 4   (bits 64..68 live in bottom 4 bits of word1)
 
-1. 保持右侧值 r，不能继续依赖将被覆盖的右侧存储。
-2. 确定目标存储单元及保留位，建立实际读写足迹。
-3. 按合法读改写计划替换选定位，保持其余位。
-4. 核验重新作为原类型使用所需的表示与状态条件。
-5. 提交状态变化，使依赖旧内容的事实按内存规则失效。
+1. low_bits  = word0 >> 60                    -- shift count 60 < 64 (valid)
+2. high_bits = (word1 & 0xF) << 4             -- shift count 4 < 64 (valid)
+3. result    = low_bits | high_bits           -- exact 8-bit result, high 56 bits = 0
 ```
 
-若计划需要读取尚未初始化的保留位，该计划本身不合法；必须采用已有依据支持的写入方式或诊断缺失前提。原子、volatile 和设备访问需要相应专用契约，不能沿用普通读改写并声称等价。
+Every shift count is strictly in `0..64`, and when `lo % 64 == 0` (word-aligned slice), the implementation branches directly to the single-word path so `64 - (lo % 64)` never evaluates to a 64-bit shift.
 
-运行时代码只执行已经生成的实现与必需检查，不在每次计算 BitVec 时重新启动合成器。
+### In-Place Slice Write-Back Plan
 
-## 编译器实现引导
+```text
+Input:   writable place p, half-open bit range [lo, hi), evaluated RHS value r
+Requires: width(r) == hi - lo; 0 <= lo <= hi <= bit_width(p);
+          write access and overwritten resource obligations discharged
 
-### 类型与位置分开保留
+1. Snapshot and retain `r` so it no longer depends on storage about to be overwritten.
+2. Identify the covered machine storage unit(s) and preserved complement bits,
+   establishing the exact physical read/write footprint.
+3. Execute a valid read-modify-write plan replacing bits [lo, hi) with `r`
+   while preserving all bits outside [lo, hi).
+4. Re-establish representation and state invariants required for subsequent uses of `p`.
+5. Commit the updated storage state, invalidating memory facts tied to the previous bits.
+```
 
-AST lowering 将取视图直接形成专用 BitVecView HIR 节点，并保留操作数与源码位置。Elaboration 区分读值需求和赋值位置需求；类型同为某宽度的 BitVec，不代表两个表达式具有相同存储来源。
+Crucial safety rules for write-back:
 
-宽度约束、下标结果宽度与转换合法性参与类型检查；具体读取、边界前提、初始化、责任及写回状态交给程序检查。`hi−lo` 可静态确定，不意味着 hi 和 lo 本身必须是常量。
+- If a read-modify-write plan would read **uninitialized preserved bits**, that plan is invalid; the lowering must either use a proven full-unit write strategy or diagnose missing initialization evidence.
+- `atomic`, `volatile`, and hardware MMIO accesses require dedicated synchronization/access contracts and may **never** silently reuse ordinary read-modify-write sequences.
+- At runtime, compiled programs execute only the emitted instructions and required checks—the synthesis search engine is **never** invoked during runtime execution.
 
-Normalization 交付规定的检查依据；实例化完成类型中的 comptime 宽度。IIR 可以继续保留拼接、提取和更新等高级操作，不要求先变成 SSA 或机器掩码。阶段边界见[IIR 与代码交付](../compilation/iir-and-codegen.md)。
+#### Concrete Single-Word Write-Back Lowering Trace
 
-### 提取有限映射
+Consider the overlapping self-update `word'bitvec[4..12] = word'bitvec[0..8];` on `var word: u16 = 0x1234`:
 
-以下为内部表示示意，不是标准库名称：
+```text
+1. Snapshot RHS:      rhs_bits   = (word >> 0) & 0x00FF   -- 0x0034 (8 bits)
+2. Clear target hole: preserved  = word & 0xF00F          -- 0x1004 (bits 12..16 and 0..4)
+3. Shift RHS to slot: positioned = (rhs_bits << 4)        -- 0x0340 (bits 4..12)
+4. Merge and commit:  word       = preserved | positioned -- 0x1344 (4932)
+```
+
+Because step 1 snapshots `rhs_bits` completely before step 4 mutates `word`, overlapping ranges (`[0..8]` and `[4..12]`) always produce the exact algebraic result `0x1344`, never observing a partially written word. For multi-word targets where `[lo, hi)` crosses a word boundary at bit `W`, the exact same 4-step pattern splits cleanly into a low-word RMW on `[lo, W)` and a high-word RMW on `[0, hi - W)` after snapshotting the entire `rhs_bits` first.
+
+---
+
+## Compiler Implementation Guidance
+
+### Separating Value Reads from Place Updates Across Phases
+
+- **AST lowering to HIR:** Lower `'bitvec` directly into a dedicated `BitVecView` HIR node preserving both its operand expression and exact source span.
+- **Elaboration:** Distinguish value-read contexts from writable place-update contexts. Two expressions sharing the exact same `BitVec<n>` type do **not** share storage provenance.
+- **Type checking vs. program verification:** Width constraints, slice result widths (`hi - lo`), and static conversion legality belong to type checking. Concrete read/write permissions, dynamic bounds proofs, initialization state, resource discharge, and post-write validity belong to program verification. Note that `hi - lo` being statically known at compile time does **not** require `hi` and `lo` individually to be compile-time constants.
+- **Normalization, instantiation, and IIR:** Normalization establishes checking obligations; instantiation resolves all `comptime` widths to concrete integers. IIR may retain high-level `BitVec` concatenation, extraction, and write-back nodes without prematurely lowering to SSA masks and shifts (see [IIR and Codegen](../compilation/iir-and-codegen.md)).
+
+### Extracting Pure Finite Bit-Mapping Regions
+
+The following internal representation illustrates how the synthesizer isolates pure bit mappings (internal compiler notation, not standard library types):
 
 ```text
 Node = Input(width, identity)
@@ -484,58 +899,187 @@ Node = Input(width, identity)
      | Equal(left, right)
      | ZeroExtend(input, width)
 
-Region = 输入值 + 定义域条件 + 输出节点 + 行为边界
+Region = input_values + domain_precondition + output_nodes + behavior_boundary
 ```
 
-进入该纯映射前，输入的读取与调用已经有明确语义位置；需要保留的行为留在边界中。写回把计算结果与目标位置契约接合，不作为可任意交换的纯节点。
+Region extraction invariants:
 
-对相同节点可共享结构，但不能仅凭表达式字形相同合并不同内存版本的输入。展开循环或跨函数扩大区域，需要已有的展开和纯度依据；有限映射不反向强迫普通调用内联。
+1. **Strict boundary separation:** Before entering the pure mapping core, all operand reads, function calls, and bounds checks already have fixed semantic positions; observable behaviors remain anchored to `behavior_boundary`. In-place write-back connects the computed output to the place contract and is never treated as a freely reorderable pure node.
+2. **Version-aware sharing:** Structurally identical pure nodes may be hash-consed/shared, **except** inputs coming from distinct memory versions may never be merged merely because they share the same syntactic expression.
+3. **No forced inlining:** Expanding loops or crossing function boundaries to enlarge a synthesis region requires explicit unrolling and purity evidence; finite-mapping synthesis never forces ordinary calls to inline unconditionally.
 
-### 基准降码、搜索与核验
+### Baseline Lowering, Bounded Search, and Formal Verification
 
 ```text
-reference = 按节点定义产生基准实现
+reference = lower_baseline(region)
 best = reference
-在搜索预算内：
-    candidate = 依据目标指令和已确认代数生成候选
-    若静态宽度或目标条件不合法：丢弃 candidate
-    proof = 检查合法输入域内的定义性与输出关系
-    若 proof 成立且代价可接受：best = candidate
-    若获得反例：拒绝该候选并保留反例
-    若 Unknown 或预算耗尽：保留 best
-交付 best 及其正确性依据
+while search_budget_remaining():
+    candidate = propose_candidate(region, target_isa, verified_algebra)
+    if not satisfies_static_width_and_target_constraints(candidate):
+        continue
+    proof = verify_definedness_and_equivalence(region.domain, candidate, reference)
+    if proof is Valid and cost(candidate) < cost(best):
+        best = candidate
+    else if proof is Counterexample(cex):
+        reject_and_record_counterexample(candidate, cex)
+    else:  -- Unknown or solver timeout
+        break
+emit(best, proof_certificate)
 ```
 
-对已隔离的纯位映射，核验条件为：
+For an isolated pure bit-mapping region with valid entry precondition `P`, every candidate must satisfy the universal proof obligation:
 
 ```text
 P(x) => defined(candidate, x) and candidate(x) = reference(x)
 ```
 
-P 包含合法输入范围和可用条件。候选指令的移位范围、表示前提等必须进入 defined；只比较若干样本的输出不能替代全域依据。外部行为由区域边界另行保持，位值相等不证明一次调用或清理可以删除。
+Key verification rules:
 
-基于已核验恒等式的重写可以直接交付依据；一般候选可以编码为定宽电路并查询反例。若采用反例引导搜索，每次反例用于约束下一轮候选，预算仍限制整个过程。搜索空间、机器指令集和代价模型明确后才能讨论其中的最优性。[Souper](https://github.com/google/souper)提供了基于 SMT 的 IR 超优化实现参照。
+- `P(x)` captures valid input domains and active path facts.
+- `defined(candidate, x)` includes every hardware precondition of candidate instructions (such as shift amount strictly less than word width, non-zero divisor, or alignment/mask guarantees).
+- Spot-checking a finite sample of test inputs is **never** a substitute for universal verification over `P`.
+- External behaviors remain governed by `behavior_boundary`; proving bit-value equality never authorizes deleting a side-effecting call, memory write, or `Drop`.
+- Rewrites derived from already-verified algebraic identities can supply proof certificates directly; general candidates can be encoded as fixed-width bit-vector circuits and checked by an SMT solver for counterexamples. In counterexample-guided inductive synthesis (CEGIS), each counterexample constrains subsequent proposals while the global search budget strictly bounds compile time. Optimality claims are meaningful only relative to a fixed instruction grammar, search space, and target cost model. See [Souper](https://github.com/google/souper) for an SMT-based IR superoptimizer reference architecture.
 
-### 零宽度、求解入口与缓存
+#### Concrete Synthesis Walkthrough: `swap_bytes` and `different_bits`
 
-外部固定宽度 BV 后端可以只接受正宽度。先消去空拼接、空提取和空比较，再编码剩余项；同时保留原程序必须执行的输入、检查和清理。SMT-LIB 的 extract 使用含末端的索引，本章的切片是半开区间，翻译时须显式换算；动态起点也不能假冒成 SMT 的静态提取参数。[SMT-LIB FixedSizeBitVectors](https://smt-lib.org/theories-FixedSizeBitVectors.shtml)
+1. **Extract pure `Region` for `swap_bytes(word: u16)`:**
+   ```text
+   Input:  x0 = Input(width=16, id=word)
+   Output: Concat(Extract(x0, start=0, width=8), Extract(x0, start=8, width=8))
+   Domain: P(x0) = true
+   ```
+2. **Baseline lowering (`reference`):**
+   - `((x0 & 0x00FF) << 8) | ((x0 >> 8) & 0x00FF)` (always legal, 4 scalar ops).
+3. **Candidate proposal (`x86_64` / `aarch64` target):**
+   - `candidate(x0) = ror16(x0, 8)` (or `rev16(x0)` / `bswap16(x0)`).
+4. **SMT-LIB translation (half-open `[lo, hi)` -> inclusive `[hi - 1, lo]`):**
+   ```text
+   (declare-const x0 (_ BitVec 16))
+   (define-fun ref () (_ BitVec 16)
+     (concat ((_ extract 7 0) x0) ((_ extract 15 8) x0)))
+   (define-fun cand () (_ BitVec 16)
+     ((_ rotate_right 8) x0))
+   (assert (not (= cand ref)))
+   (check-sat)  ;; unsat => universally equivalent over all 65,536 inputs!
+   ```
+5. **Cost comparison and commit:**
+   - `unsat` confirms zero counterexamples; `cost(ror16) < cost(baseline)` commits `ror16(x0, 8)`.
+   - On a target lacking 16-bit rotate/swap—or if the solver timed out with `unknown`—the synthesizer keeps the 4-op baseline seamlessly.
+6. **Analogous rewrite for `different_bits(a, b)`:**
+   - `(a and (not b)) or ((not a) and b)` matches the verified Boolean algebra identity for `bv_xor(a, b)` directly via an algebraic certificate—emitting a single hardware `xor` instruction with zero solver overhead.
 
-三个入口可以复用底层编码，但职责分别保存：
+### Zero-Width Elimination, Three Solver Entry Points, and Caching
 
-| 入口 | 负责的判断 |
+#### Translating to Fixed-Width BV Solvers
+
+External SMT bit-vector backends typically accept only strictly positive bit widths (`width > 0`):
+
+- Eliminate zero-width concatenations, empty extractions, and `BitVec<0>` equalities algebraically **before** encoding remaining terms to SMT—while strictly retaining all original operand evaluations, dynamic endpoint checks, and resource cleanups outside the pure query.
+- **Indexing translation:** SMT-LIB `extract` takes **inclusive** high and low bit indices `((_ extract hi_incl lo_incl) x)`, whereas Flurry's `bits[lo..hi]` is **half-open** (`[lo, hi)`). Translators must convert explicitly to `hi_incl = hi - 1, lo_incl = lo`, and must never pass a dynamic runtime `start` as a static SMT-LIB `extract` index. See [SMT-LIB FixedSizeBitVectors](https://smt-lib.org/theories-FixedSizeBitVectors.shtml).
+
+#### Zero-Width Algebraic Normalization Rules (Pre-SMT)
+
+Before constructing SMT-LIB fixed-width terms, the compiler applies the following complete zero-width elimination rewrite table inside the pure `Region` core:
+
+| Pure DAG Node Involving `BitVec<0>` | Normalized Replacement | Boundary Obligation Preserved Outside Core |
+|---|---|---|
+| `Concat(Empty0, x)` | `x` | Evaluation of operands forming `Empty0` |
+| `Concat(x, Empty0)` | `x` | Evaluation of operands forming `Empty0` |
+| `Extract(x, k, width = 0)` | `Constant(0, 0)` | Evaluation of `x` and `k`, plus bounds check `0 <= k <= width(x)` |
+| `Not(Empty0)` | `Constant(0, 0)` | Evaluation of operand forming `Empty0` |
+| `And(Empty0, Empty0)` / `Or(Empty0, Empty0)` | `Constant(0, 0)` | Left-to-right evaluation of both operands |
+| `Equal(Empty0, Empty0)` | `true` | Left-to-right evaluation of both operands |
+| `ZeroExtend(Empty0, width = m)` (`m > 0`) | `Constant(m, 0)` | Evaluation of operand forming `Empty0` |
+
+After running these rewrites to a fixed point, every remaining node inside the pure BV query has strictly positive width `> 0`, making SMT-LIB translation total without ever losing side effects or endpoint checks on empty slices.
+
+#### Handling Dynamic Slice Offsets in SMT Queries and Target Selection
+
+Because SMT-LIB `((_ extract hi_incl lo_incl) x)` requires **syntactic numeral constants** for `hi_incl` and `lo_incl`, a dynamic slice `x[start..(start + k)]` (where `k` is a positive compile-time width and `start` is a runtime integer proven to satisfy `start <= width(x) - k`) cannot be emitted as a literal `extract` on `start`. Instead, the translator encodes it via logical right shift followed by a constant low-bit extraction:
+
+```text
+-- Encoding `x[start..(start + k)]` for `x: BitVec<N>`, static `k > 0`,
+-- under proved domain precondition `P: 0 <= start <= N - k`:
+(declare-const x (_ BitVec N))
+(declare-const start (_ BitVec N))
+(assert (bvule start (_ bv<N - k> N)))
+(define-fun dyn_slice () (_ BitVec k)
+  ((_ extract <k - 1> 0) (bvlshr x start)))
+```
+
+Key soundness properties of this encoding:
+
+1. **Precondition-guarded shift:** Because `start <= N - k < N`, the shift amount is guaranteed strictly less than `N`, preventing undefined over-shift behavior in both SMT semantics and target machine instructions.
+2. **Target instruction synthesis:** When a target ISA provides a variable-offset bit-field extract instruction (such as x86 BMI1 `bextr`), the synthesizer can propose and prove `bextr(x, start, k)` equivalent to `dyn_slice` under `P`; when the target lacks such an instruction, it retains the shift-and-mask baseline.
+3. **Zero-width dynamic slices (`k == 0`):** Handled prior to SMT encoding by the zero-width rule (`Extract(x, start, 0) -> Constant(0, 0)`), while preserving the endpoint proof/check `0 <= start <= N` in the outer boundary.
+
+#### Three Distinct Verification Entry Points
+
+Although all three compiler subsystems may share low-level BV encoding utilities, their semantic responsibilities and diagnostic channels remain strictly separated:
+
+| Compiler Entry Point | Judgment Responsibility |
 |---|---|
-| PTC 的 BV theory | 类型命题所需的定宽关系、表示模式集合关系 |
-| 合成候选核验 | 选定区域中替代程序的定义性和等价性 |
-| 程序规格验证 | 状态、内存、资源及用户契约 |
+| **PTC BV theory** | Fixed-width type-level propositions and bit-representation pattern set relations (`exhaustiveness`, `not` complements) |
+| **Synthesis candidate verification** | Definedness and bit-level equivalence of replacement candidates inside isolated synthesis regions |
+| **Program specification verification** | Program state, memory safety, resource obligations, and user-written `requires` / `ensures` / `assumes` contracts |
 
-内部核验能力不扩大 safe 对程序规格的自动证明范围，也不要求普通 BitVec 操作进入 verified。PTC Unknown、优化候选未知和程序验证前提未兑现分别诊断，不能互相替代。
+Crucial non-conflation rules:
 
-缓存键至少涵盖规范化映射、宽度、定义域、目标语义与指令特征、代价模型和检查器版本。只有这些依据一致时才能复用候选及其证明；一次失败搜索不证明更优实现不存在。
+- Internal synthesis verification capabilities never silently expand `safe`'s automatic program-proof boundary, nor do they force ordinary `BitVec` code into `verified` mode.
+- **PTC `Unknown`**, **synthesis candidate `Unknown`** (silent fallback to baseline), and **unproved program verification obligations** are three distinct outcomes that must never substitute for one another.
 
-### 验收不变量
+#### Synthesis Cache Keys
 
-- 任意合法输入上，基准实现与节点定义一致；合成前后结果一致，候选不增加未定义执行。
-- 空宽度、机器字边界、跨字拼接、尾部无效位与动态起点均有边界覆盖。
-- 值快照不随源对象写入改变，重叠更新先保留完整右侧。
-- 超时与 Unknown 保留合法代码；不同目标或不同定义域不误用缓存。
-- 结果常量化不删除必须保留的调用、读取、失败或清理；受限编码不能借同宽转换绕过契约。
+A cached synthesis result and its proof certificate may be reused **only** when every component of the cache key matches:
+
+```text
+SynthesisCacheKey = hash(
+    canonical_region_dag_digest,
+    concrete_input_and_output_widths,
+    normalized_domain_precondition_P,
+    target_isa_and_feature_flags,
+    cost_model_id_and_parameters,
+    verifier_and_solver_version,
+)
+```
+
+1. Canonicalized bit-mapping graph structure;
+2. Concrete bit widths;
+3. Normalized entry domain precondition `P`;
+4. Target ISA semantics and enabled hardware feature flags;
+5. Cost model identifier and parameters;
+6. Verifier / solver version.
+
+A previously failed or timed-out search entry records only that no winning candidate was found under that budget—it never proves that no better implementation exists.
+
+#### Proof Certificate Retention and Cross-Build Auditability
+
+When a candidate replacement wins under the target cost model, the compiler records a lightweight proof certificate alongside the cached rewrite:
+
+- **Algebraic-rule certificates** record the exact verified identity ID (e.g., `bv_xor_from_and_or_not`, `bv_swap_bytes_16`) plus the verified widths and domain conditions, allowing instant replay without re-invoking an SMT solver.
+- **SMT-verified certificates** record the canonicalized SMT-LIB query hash, solver identity/version, and `unsat` verdict so incremental builds can audit cache integrity and invalidate automatically if solver semantics or target ISA models are updated.
+- **Baseline entries** require no external solver certificate because the baseline lowering is correct by construction from the formal operator definitions.
+
+#### Diagnostic Taxonomy Across Compiler Phases
+
+| Failure / Outcome | Owning Subsystem | User-Facing Effect |
+|---|---|---|
+| **Literal out of range (`let b: BitVec<4> = 16`)** | Type checking / literal domain check | Hard compile error with target width and valid range `0..=15`. |
+| **Width mismatch (`BitVec<4> and BitVec<8>`)** | Type checking | Hard compile error pointing to both operand widths. |
+| **Forbidden direct narrowing (`BitVec<16>.as(u8)`)** | Type checking | Hard compile error suggesting explicit slicing (`[0..8].as(u8)`). |
+| **Static out-of-bounds index or empty slice (`bits[17..17]`)** | Static bounds check | Hard compile error citing `0 <= lo <= hi <= width`. |
+| **Dynamic slice missing bounds proof** | Program verification | Verification/contract error (requires `assumes`, `requires`, or runtime check). |
+| **Whole-object `'bitvec` on padded struct** | Initialization / representation check | Safe-mode error; instructs reading defined fields or satisfying full-init contract. |
+| **PTC BV solver `Unknown`** | Propositional type constraints | Type-level constraint diagnostic; cannot be satisfied by synthesis fallback. |
+| **Synthesis solver `Unknown` or budget exhausted** | Program synthesis (`bitvec_opt`) | **Silent safe fallback** to verified baseline lowering (never a compile error). |
+
+### Acceptance Invariants
+
+Compiler implementations and test suites must enforce five non-negotiable invariants:
+
+1. **Semantic preservation:** On every valid input, baseline lowering matches the algebraic definition bit-for-bit, synthesis never alters observable results, and no accepted candidate introduces undefined execution.
+2. **Full boundary coverage:** Test suites cover zero-width `BitVec<0>`, exact machine-word boundaries (`W - 1`, `W`, `W + 1`), cross-word concatenations and extractions, unused trailing padding bits after `not`, and dynamic slice start offsets.
+3. **Snapshot and overlap soundness:** Captured `BitVec` snapshots never change when source places are mutated, and overlapping slice self-writes always capture the complete right-hand side before modifying target bits.
+4. **Safe fallback and cache isolation:** Solver timeouts and `Unknown` outcomes unconditionally emit legal baseline code; cached candidates are never reused across mismatched targets, features, or input domains.
+5. **Effect and encoding discipline:** Constant-folding a `BitVec` result never deletes required operand calls, reads, bounds failures, or `Drop` cleanups; equal-width reinterpretation never bypasses restricted enum/type encoding contracts.

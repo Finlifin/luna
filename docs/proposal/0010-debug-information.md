@@ -1,35 +1,63 @@
-# Proposal 0010 — Flurry 原生调试符号与源码定位
+# Proposal 0010 — Native Debug Information and Source Location Mapping
 
-2026-12-13 · 分阶段实现 · 配套 [FL3 链接名](0009-symbol-mangling.md)。第 7 节是独立的 LLVM 21 实验。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0010-debug-information.md)
 
-**当前范围**　Luna 的原生生成支持 `-g`、`-g0`、`--debug-info none|lines|full` 和可重复的 `--remap-path-prefix FROM=TO`。在 Linux ELF 上验证了 LLVM 21 的 DWARF 5。默认为 `none`。调试构建使用实际源码路径，发布前可用前缀映射移除本机目录。编译期展开位置追溯到当前 body 的原始位置，列号以 UTF-8 字节计。上游包镜像缺少位置重定位信息时，调试构建重新分析上游源码。对象缓存分别检查行列和绑定名字。
+2026-12-13 · Staged Implementation · Companion to [FL3 Link Names](0009-symbol-mangling.md). Section 7 documents standalone LLVM 21 toolchain experiments.
 
-`full` 当前支持源码子程序、IIR 块、具名参数和简单局部绑定。支持标量、指针和能完整描述字段的普通结构体、记录与结构元组。指针保留已知的标量目标类型，其他目标暂不展开。结构体大小、对齐和成员偏移从当前 LLVM 模块的目标布局读取，完整调试缓存包含字段名与类型。提升的闭包、效应处理器和计算体以人工子程序关联源码，编译器生成的清理函数不借用父函数位置。可用 `break demo.fl:3` 或精确的链接名设断点。LLVM 优化后没有可证位置的值可能显示为不可用。枚举、按位打包的结构体、完整资源失效区间、全局变量、捕获环境的变量位置与 Flurry 实例索引仍待实现。下文描述完整目标。
+### Current Implementation Scope
 
-调试器要回答三个问题。**这条指令来自哪里？此刻可以观察哪些值？哪些源码实例可能执行到这里？** 第一个问题需要行表与内联链，第二个需要作用域、表示和有效位置区间，第三个需要保留单态共享前的关系。三者的精度可以不同。
+- **CLI flags and defaults:** Luna's native code generation supports `-g`, `-g0`, `--debug-info none|lines|full`, and repeatable `--remap-path-prefix FROM=TO`. DWARF 5 emission via LLVM 21 is verified on Linux ELF. The default level is `none`.
+- **Source paths and caching:** Debug builds emit actual source paths; release pipelines can strip host directories via `--remap-path-prefix`. Compile-time expansion locations trace back to the original source location of the current body, with column numbers measured in UTF-8 bytes. When an upstream package image (`.flimg`) lacks relocatable position data, debug builds re-analyze upstream source files. Object cache keys separately track line/column data and binding names.
+- **Current `full` coverage:** Supports source subprograms, IIR lexical blocks, named parameters, and simple local bindings, plus scalars, pointers, and plain structs, records, and structural tuples whose fields can be fully described. Pointers preserve known scalar pointee types while other pointees are left unexpanded for now. Struct sizes, alignments, and member offsets are read from the active LLVM module's target data layout, and full-debug cache keys include field names and types. Lifted closures, effect handlers, and computation bodies attach to source as artificial subprograms; compiler-generated cleanup functions never borrow their parent function's source location. Breakpoints work via `break demo.fl:3` or exact FL3 linkage names. Values eliminated by LLVM optimization may report as unavailable.
+- **Pending target capabilities:** Enums, bit-packed structs, full resource-invalidation intervals, global variables, captured-environment variable locations, and the Flurry instance index (`.debug_flurry`) remain to be implemented. The sections below specify the complete design.
 
-例如对提案 0009 中 `demo.math.bump` 的加法设断点，期望在加法之前看见参数 `x`。结果 `y` 只在赋值成功后出现。如果优化把加法内联到调用者中，仍应能同时找到这两个位置。
+### Three Core Debugger Questions
+
+Every debug artifact must answer three distinct questions without fabricating unsupported precision:
+
+1. **Where did this machine instruction come from?** Answered by file/line/column tables and true inline call chains.
+2. **Which source values are legally observable at this PC?** Answered by lexical scopes, layout-accurate types, and verified liveness/location ranges.
+3. **Which logical source instances may be executing here?** Answered by preserving the many-to-one mapping from monomorphized/shared source instances to physical entries.
+
+These three dimensions have independent precision budgets. For example, setting a breakpoint on the addition inside `demo.math.bump` (from [Proposal 0009](0009-symbol-mangling.md)) should expose parameter `x` before the addition executes, while local `y` becomes observable only after assignment succeeds. If LLVM inlines `bump` into `main`, both source sites must remain recoverable simultaneously:
 
 ```text
 demo.math.bump   /src/demo/math.fl:2:15
   inlined into main   /src/demo/main.fl:7:9
 ```
 
-## 1. 用户可选的交付内容
+---
 
-调试级别与优化级别正交，`--build-mode` 仍是[按包提供的编译期输入](../../library/build/README.md)。开关调试信息不改变它的值，不改变类型身份、控制 ABI、单态共享、资源清理或链接名。
+## 1. User-Selectable Deliverables
 
-| 拟议选项 | 交付与保证 |
+Debug emission level is strictly orthogonal to optimization level and to `--build-mode`, which remains a [per-package compile-time input](../../library/build/README.md). Enabling, changing, or disabling debug info must **never** alter `--build-mode`, type identity, control-flow ABI, monomorphization sharing, resource cleanup order, or FL3 link names.
+
+| CLI Option | Deliverable and Guarantee |
 |---|---|
-| `--debug-info none` 或 `-g0` | 建议维持现有默认。不加载可选调试信息接口，不生成调试索引。正常链接仍需符号，运行时需要的展开信息独立保留 |
-| `--debug-info lines` | 文件、行列、语句位置、可恢复的内联来源。保留可用的物理符号表供栈解析。不保证提供变量、完整类型或独立的函数调试条目 |
-| `--debug-info full` 或 `-g` | 增加函数、参数与局部绑定、全局存储、类型、作用域、可证的位置区间和 Flurry 实例关系。优化后允许值不可用 |
-| `--debug-output embedded` 或 `--debug-output separate` | 最终镜像的存放策略。ELF 默认嵌入，分离模式另交付匹配的调试文件。对象和 bitcode 保留供后续链接的调试描述 |
-| `--remap-path-prefix FROM=TO` | 可重复，按路径组件最长匹配，同长冲突报错。仅改产物中的调试路径，不影响语言可观察的文件名、宏输入或解析 |
+| `--debug-info none` or `-g0` | Default mode. Does not load optional debug-info interfaces and emits no debug index. Ordinary link symbols and runtime unwind tables remain independently preserved as required |
+| `--debug-info lines` | Emits files, line/column coordinates, statement boundaries, and recoverable inline origins while retaining a usable physical symbol table for stack symbolization. Does not guarantee variable locations, complete types, or standalone function DIEs |
+| `--debug-info full` or `-g` | Adds functions, parameters and local bindings, global storage, layout-accurate types, lexical scopes, provable location ranges, and Flurry instance relationships. Under optimization, values without a provable location may report as unavailable |
+| `--debug-output embedded` or `--debug-output separate` | Controls storage in the final linked image. ELF defaults to `embedded`; `separate` emits a paired external debug file. Intermediate objects and bitcode always carry their debug metadata forward to link time |
+| `--remap-path-prefix FROM=TO` | Repeatable; matches by longest path-component prefix and diagnoses equal-length conflicts. Rewrites emitted debug paths only—never language-observable filenames, macro inputs, or module resolution |
 
-适用于 `build`、`run`、原生 `test` 和相应 LLVM／汇编 dump。仅对最终链接产物接受显式分离请求。对语法 dump、纯检查、解释器、冲突选项或目标不支持的组合，显式请求给出诊断。无调试信息、生成后拆分、删除普通符号是三个操作，不隐式等同。
+### Command Applicability and Separation of Concerns
 
-Linux ELF 上 `--debug-output embedded` 为默认值。`--debug-output separate` 要求开启调试信息并生成最终链接镜像，使用 `llvm-objcopy` 将调试节移至同目录的 `<镜像名>.debug` 并写入 GNU debug link。发布前校验 CRC 与 build ID。查询通过 `llvm-symbolizer` 获取地址与内联栈，通过 `llvm-nm` 查找有物理符号的入口和范围。查找工具时优先选择带 `-21` 的程序名，再尝试无版本后缀的程序名。查询分离产物时，将镜像和调试文件放在同一目录，缺失或错配会报错。当前不支持仅靠抽象定义或内联点反查名字。
+These options apply uniformly across `build`, `run`, native `test`, and LLVM IR / assembly dumps. Explicit `--debug-output separate` is accepted only when producing a final linked image. Explicit requests on syntax dumps, check-only runs, interpreter execution, conflicting flags, or unsupported target combinations must emit a clear diagnostic. Note that **omitting debug info**, **splitting debug info into a separate file**, and **stripping ordinary symbols** are three orthogonal operations and must never be conflated silently.
+
+| Invocation Pattern | Expected Behavior |
+|---|---|
+| `luna build . -g --debug-output separate` (ELF) | Emits linked binary + `<image>.debug` + `.gnu_debuglink`; verifies CRC and build ID |
+| `luna build . --debug-info none --debug-output separate` | Diagnostic error: separate debug output requires debug info (`lines` or `full`) |
+| `luna check . -g` or syntax-dump with `-g` | Diagnostic error: explicit debug emission is inapplicable to check-only or syntax dumps |
+| `luna build . --remap-path-prefix /a/b=/x --remap-path-prefix /a/b=/y` | Diagnostic error: equal-length conflicting prefix mappings |
+| `luna build . --remap-path-prefix /a=/x --remap-path-prefix /a/b=/y` | Valid: longest path-component prefix (`/a/b`) wins over `/a` |
+| `luna build . -g` on a target without declared debug support | Diagnostic error naming both the target triple and the missing debug capability |
+
+### Linux ELF Current Tooling and Symbolization Workflow
+
+On Linux ELF, `--debug-output embedded` is the default. `--debug-output separate` requires debug info enabled alongside a final linked image: Luna invokes `llvm-objcopy` to move debug sections into `<image>.debug` in the same directory and writes a `.gnu_debuglink` section, verifying both CRC and build ID before publication.
+
+Symbolization queries use `llvm-symbolizer` for addresses and inline stacks and `llvm-nm` for physical symbol entries and address ranges (preferring tool binaries suffixed with `-21` before falling back to unsuffixed names). When symbolizing a split binary, the executable and its `<image>.debug` must reside in the same directory; missing or mismatched debug files fail with an explicit error. Reverse lookup purely by abstract definition or inline site is not yet supported.
 
 ```sh
 luna build . -o demo --opt-level 2 -g --debug-output separate
@@ -37,69 +65,202 @@ luna symbolize --object demo --address 0x401132
 luna symbolize --object demo --lookup demo.math.bump
 ```
 
-- 地址查询默认输入链接虚拟地址。运行时程序计数器（PC）需要模块标识和加载偏移，先选择对应镜像并扣除 load bias。可重定位对象要求节与节内偏移。采样 PC 与调用返回地址分开处理，不能无条件减一。
-- 名字查询返回匹配的源码定义、精确链接名和全部有效地址区间，包括内联点。仅有抽象定义就标明“无独立入口”。多个实例、不同包版本或链接折叠造成多解时展示全部候选，用户可再选。没有完整来源时只做可证明的 FL3 路径匹配。
-- 先找匹配的原生调试记录，再查镜像和已配对调试文件中的物理符号及 FL3，最后显示模块和偏移。可以只有行列没有函数名，也可以只有函数名没有行列。禁止用相邻函数、未知版索引或本地同名源码补猜。
+#### Query Semantics and Non-Fabrication Rules
 
-## 2. 从文件到指令
+- **Address queries (`--address`):** Default input is a linked virtual address. Runtime PCs require a module identifier and load bias, selecting the matching image and subtracting the load bias first. Relocatable object queries require a section plus section-relative offset. Sampled PCs and call return addresses are distinguished explicitly—the symbolizer must never unconditionally subtract 1.
+- **Name queries (`--lookup`):** Returns matching source definitions, exact FL3 link names, and every valid address range including inline sites. Entries with only an abstract definition explicitly report "no standalone entry." When multiple instances, package versions, or ICF/link folding yield multiple matches, all candidates are presented for user selection. Without complete origin metadata, lookup falls back strictly to provable FL3 path matching.
+- **Lookup precedence:** Check matching native debug records first, then physical symbols and FL3 names across the image and paired debug file, and finally fall back to `module + offset`. Partial answers are valid (line/column without function name, or function name without line/column). Guessing from neighboring functions, unknown-version indexes, or arbitrary local files with the same basename is strictly forbidden.
 
-当前 `ColdMetaStore` 有文件行首表、声明路径和反射位置，`BodyIr` 有 `SourceRange` 和 `expansions`，`IirUnit` 有 `spans` 和局部元数据。仅靠 `scope_depth` 无法区分两个同深度兄弟块。生成位置的 `start == u32::MAX` 是指向所属 body 的索引，不能交给文件行表，更不能在丢弃 body 后当作普通位置使用。
+| Query Input Kind | Normalization Before Lookup | Fallback Hierarchy |
+|---|---|---|
+| Linked virtual address (default) | Used directly against image address map | Native DWARF -> physical symbol + FL3 -> `module + offset` |
+| Runtime PC | Match loaded module ID, subtract load bias | Same precedence; return address vs. sampled PC handled distinctly |
+| Relocatable object address | Resolve `(section, section_offset)` explicitly | Section-local DWARF / symbol table only |
+| Dotted source name (`--lookup`) | Match verified debug/origin entries first; fall back to provable FL3 path | Enumerate all matching instances; mark abstract-only entries explicitly |
 
-按 [FCU 冷数据旁表](../compilation/dod-and-parallelism.md)组织。下列记录是传递契约，表内下标只在所属单元有效。持久化时把文件与外部引用重定位到各自的稳定键。
+---
 
-| 记录 | 所有者与必需字段 |
+## 2. From Source Files to Machine Instructions
+
+Today, `ColdMetaStore` holds file line-start tables, declaration paths, and reflection spans; `BodyIr` holds `SourceRange` and `expansions`; and `IirUnit` holds `spans` and local metadata. Two existing limitations make direct reuse unsound:
+1. A flat `scope_depth` integer cannot distinguish two sibling lexical blocks at the same nesting depth.
+2. Synthetic expansion handles encoded with `start == u32::MAX` index into their owning `BodyIr`; passing them to a file line table—or retaining them as ordinary spans after `BodyIr` is dropped—produces corrupted locations.
+
+Following the [FCU cold side-table layout](../compilation/dod-and-parallelism.md), debug provenance is structured as seven explicit cold records. Table indices are valid only within their owning unit; persistence relocates file and external references to stable cross-unit keys:
+
+| Cold Record | Ownership and Required Fields |
 |---|---|
-| `SourceFile` | 源码准备层保存逻辑包、包内逻辑路径、内容校验和、字节长度、行首表及生成来源。区分同路径的不同输入 |
-| `SourceSite` | 文件、文件内 UTF-8 字节半开区间、展开父链、原文位置、使用位置、生成角色。无来源用显式空值 |
-| `Scope` | 词法父节点、所属函数、种类和定义范围。内联调用链与词法父链分存 |
-| `Binding` | 声明点、名字、所属 scope、源类型与替换、参数序号或局部位置、投影和捕获来源。遮蔽产生新绑定 |
-| `InstructionSite` | 从 IIR 操作到 site、scope、语句角色、同一行分支区分量和真实内联链的映射。生成的清理和转接有独立角色 |
-| `ValueEvent` | 具体发射点前后、绑定、字段片段、值／地址／常量／失效及原因。发射点可在控制流边上 |
-| `FunctionOrigin` | FL3 记录、原始定义、逻辑实例集合、物理参数到源绑定的映射、人工辅助项和关联入口 |
+| `SourceFile` | Owned by source preparation: logical package, package-relative logical path, content checksum, byte length, line-start table, and generation provenance. Distinguishes distinct inputs that share a relative path |
+| `SourceSite` | File reference, half-open UTF-8 byte range `[start, end)`, expansion parent chain, original spelling site, use site, and generation role. Missing provenance uses an explicit null sentinel |
+| `Scope` | Lexical parent scope, owning function, scope kind, and defining range. Inline call chains are stored separately from lexical parent chains |
+| `Binding` | Declaration site, source identifier, owning `Scope`, source type and substitution, parameter ordinal or local slot, projection, and capture provenance. Variable shadowing creates a distinct `Binding` record |
+| `InstructionSite` | Maps each IIR operation to its `SourceSite`, `Scope`, statement role, same-line branch discriminator, and true inline chain. Generated cleanup and adapter instructions carry dedicated roles |
+| `ValueEvent` | Emission point (before/after an instruction or on a CFG edge), target `Binding`, field fragment, state (`value` / `address` / `constant` / `invalidated`), and reason |
+| `FunctionOrigin` | Associated FL3 `SymbolRecord`, original declaration, set of `LogicalInstance`s, mapping from physical parameters to source bindings, artificial helper role, and linked parent entry |
 
-**持久化文件内坐标。** 在源码映射有效时把全局字节位置拆成文件与局部偏移。若前端归一过 BOM 或 CRLF，保留到原文件的偏移映射。行列从 1 开始，列按原文 UTF-8 字节计，制表符占一个字节。编辑器显示列另行转换。未知列用 0，目标字段装不下时同样置为未知。无来源可以不设位置，不把所有合成代码归给第 1 行。越界、跨文件的单个区间或循环展开链属于损坏数据。
+### Persistent File-Local Coordinates
 
-**保留两种调用关系。** 宏、派生、quote 与模板保留生成者和使用点。普通生成代码默认停在最近可操作的用户使用点，来自用户实参的代码优先指向实参原文。真实函数体内联把被调者位置留在最内层，沿 `inlinedAt` 回到调用者。展开本身不创建虚假的运行时帧。纯 comptime 求值只参与来源说明，已经消去的代码没有可执行断点。
+While the global source map is live, global byte offsets are split into `(SourceFile, local_offset)`. If the frontend normalized a UTF-8 BOM or CRLF line endings, an offset map back to the raw file bytes is preserved.
 
-**降码同步维护。** 在 `BodyIr` 丢弃之前转存来源与词法树，IIR 拆分、克隆、合并和清除操作同步变换旁表。多个互斥来源合并后只保留共同可证的位置，缺少共同位置就标为隐式。合成检查指向引发检查的表达式，隐式清理关联真实退出点和被清理绑定，用户 Drop 正文仍指向自己的定义。行表的有效范围最终由机器代码决定。
+- Lines and columns are **1-based**; columns count **raw UTF-8 bytes**, with horizontal tabs counting as 1 byte (visual editor tab-stop conversion happens in the client).
+- Unknown columns—or columns overflowing target DWARF field widths—are encoded as `0`.
+- Operations with no meaningful source origin omit a location rather than dumping synthetic code onto line 1.
+- Out-of-bounds offsets, single spans crossing two files, or cyclic expansion chains are rejected as corrupted metadata.
 
-## 3. 变量、类型与资源状态
-
-值跟踪以[初始化与移动](../resource-management/moves-and-initialization.md)的检查结果为准。验证器负责判定状态，调试后端消费事件，不重新做一套所有权推断。机器地址还有效不代表原绑定仍持有值。
-
-| 事件 | 发射行为 |
+| Metadata Condition | Required Handling |
 |---|---|
-| 进入函数 | 把可用的源码实参与实际载体绑定。保留源参数顺序，隐式环境、evidence、返回缓冲区和执行上下文标为人工参数或隐藏 |
-| 初始化、覆盖、模式绑定 | 在成功交付后建立位置。匹配失败或初始化失败的边不能发布本次新值。覆盖期间按实际旧值失效与新值建立的两个事件处理 |
-| Copy、移动、局部移出 | 已验证的 Copy 保留来源位置。移动结束来源区间。部分移出停止整值展示，仅保留可独立定位的剩余字段。重新初始化后才能恢复对应片段 |
-| 分支、循环和汇合 | 各前驱单独传递有效性。只有共同有效且位置等价，或有真实合流值／可描述的分段位置时才发布。没有依据则终止旧区间 |
-| Drop、作用域退出、槽复用 | 在责任转交或失效处结束旧绑定。用户析构函数可在自己的作用域观察其合法接收者。不得把后一个绑定的内容显示在旧名字下 |
-| 优化、尾调用、内联 | 允许寄存器、栈、常量、分片或不可用。只有实际内联记录才展开内联帧。没有机器位置就不展示旧值，不能为调试插入一次额外求值或延长资源寿命 |
+| UTF-8 BOM or CRLF normalized by frontend | Map byte offset back to original raw file bytes before line/column lookup |
+| Multi-byte UTF-8 character or `\t` tab | Count raw UTF-8 bytes (`\t` = 1 byte); client UI converts to visual columns |
+| Column unknown or exceeds DWARF field width | Encode column as `0` |
+| Synthetic instruction with no source origin | Emit no location (never attribute to line `1`) |
+| `start == u32::MAX` expansion handle | Resolve through owning `BodyIr` before drop; never pass to file line table |
+| Out-of-bounds offset, cross-file span, or cyclic expansion chain | Reject immediately as corrupted debug metadata |
 
-例如聚合的 `a` 字段已移动、`b` 仍有效。先使整值位置失效，再按布局描述 `b` 的片段。如果某条路径重新初始化 `a` 而另一条没有，汇合处不能仅凭复用的栈槽恢复整个聚合。原生格式无法精确表达时宁可整值不可用。只有能对应最终 PC 的状态证据才能进一步标成“已移出”，缺证据统一显示“不可用”。
+### Separating Macro Expansion from Function Inlining
 
-### 类型信息必须与实际布局相符
+Debug metadata must preserve two fundamentally different provenance chains:
 
-以已验证的逻辑类型、依赖槽映射和目标布局共同构造调试类型。按规范类型和布局复用，递归类型先登记前向节点再补全。只按 LLVM 类型、大小或 `type_id` 去重会丢失来源。不得调用被调试程序的格式化、判别、清理或环境取得方法来猜值。
+- **Compile-time expansion (macros, derives, `quote`, templates):** Records both the generator definition and the expansion use site. Ordinary generated instructions default to the nearest actionable user use site, while code originating from user-supplied arguments points back to the user argument's spelling site. Expansion never fabricates a runtime stack frame, and pure `comptime` evaluations eliminated before runtime emit no executable breakpoints.
+- **Runtime inlining:** Keeps the callee's source location as the innermost `DILocation` and chains outward through `inlinedAt` back to the call site in the caller, allowing debuggers to reconstruct real logical frames.
 
-| Flurry 构造 | 调试投影 |
+| Dimension | Compile-Time Expansion (Macro / Derive / `quote`) | Runtime Function Inlining (`inlinedAt`) |
+|---|---|---|
+| Runtime stack frame | Never creates a synthetic stack frame | Reconstructs a real logical inline frame |
+| Default stepping location | Nearest actionable user use site (or user argument spelling site) | Callee body innermost, chaining to caller call site |
+| Storage representation | Expansion parent chain on `SourceSite` | Inline chain on `InstructionSite` / DWARF `inlinedAt` |
+| Pure `comptime` code | Provenance metadata only; zero executable breakpoints | Not applicable (runtime executable code only) |
+
+### Side-Table Maintenance During Lowering
+
+Origin and lexical scope trees are snapshotted **before** `BodyIr` is dropped. Every subsequent IIR pass that splits, clones, merges, or deletes instructions updates the side tables in lockstep:
+- Merging instructions from mutually exclusive origins retains only their common provable location (marking the instruction implicit if none exists).
+- Compiler-synthesized safety checks point to the expression that triggered the check.
+- Implicit cleanup calls associate with the real exit site and the cleaned-up binding, whereas a user-defined `Drop` body points to its own source definition.
+- Final line-table address ranges are always governed by the actual emitted machine code.
+
+---
+
+## 3. Variables, Types, and Resource States
+
+Variable observability is driven strictly by the [move and initialization checker](../resource-management/moves-and-initialization.md). The ownership verifier determines exact resource states; the debug backend consumes its emitted `ValueEvent`s and never performs a second ad-hoc ownership inference pass. **A live stack address never proves that a logical Flurry binding still owns a valid value.**
+
+| Semantic Event | Debug Emission Behavior |
 |---|---|
-| 基元、指针、数组、聚合、静态存储 | 记录位宽、符号、元素、偏移、对齐、地址空间和实际存储。静态量保留源名与链接名，TLS 使用目标支持的位置。无存储的常量只在能精确描述时提供常量值 |
-| 别名、newtype、范式 | 别名可作阅读提示，newtype 有独立调试身份。范式保留头与实参，另给布局视图。元组的元素投影沿用普通结构信息 |
-| `?T`、枚举、`!E T` | 消费本次目标选用的 tag、niche、空载荷、开放标签或其他判别计划。只展示已证实的活动分支。若需执行用户协议才能判别，显示原始表示和未知状态 |
-| 位域、BitVec、动态大小类型 | 按目标端序、位偏移、有效宽度和可取得的动态长度解释。格式不支持时只给出可证实的容器与边界，不把 padding 当字段 |
-| 闭包、动态接口、运行时依赖 | 捕获映射到真实环境及投影；分离的环境不伪造为本体字段。主体依赖具体 vtable 或环境而无法识别时展示接口和载体 |
-| 错误、效应与恢复 | 错误按结果布局解释。effect 请求、handler、恢复、取消和清理转接标记角色及来源。普通 backtrace 只承诺真实机器帧和内联帧 |
+| Function entry | Bind available source parameters to their physical carriers in source parameter order. Mark implicit environments, effect evidence, return-value buffers, and execution contexts as artificial or hidden |
+| Initialization, overwrite, pattern binding | Publish a binding's location only **after** initialization succeeds. Failed pattern arms or failing initialization edges must never publish the new value. Overwrites emit an invalidation of the old value followed by establishment of the new value |
+| `Copy`, move, and partial move | Verified `Copy` preserves the source binding's location. Full moves terminate the source binding's range. Partial field moves invalidate whole-aggregate display while retaining individually locatable remaining fields; full display resumes only after re-initialization |
+| Branches, loops, and CFG merges | Each predecessor propagates validity independently. Publish a merged value only when all predecessors agree on validity and equivalent locations (or produce a real SSA phi / representable piece-wise location); otherwise terminate the old interval |
+| `Drop`, scope exit, and stack-slot reuse | Terminate the old binding at the exact point ownership transfers or expires. Inside a user `Drop` body, its receiver remains observable in its own scope. A reused stack slot must never display a new binding's bytes under an expired variable name |
+| Optimization, tail calls, and inlining | Represent values via registers, stack addresses, constants, bit/byte pieces, or unavailable. Emit inline frames only for real inline records. Never fabricate stale values when no machine location exists, and never insert extra evaluations or extend resource lifetimes solely for debugging |
 
-[效应控制后端](../algebraic-effect-and-delimited-continuation/effect-abi.md)中的挂起 continuation 可能已离开当前机器栈。跨栈逻辑回溯需要额外的运行时帧描述和有效快照，单靠 DWARF 行表无法完成。本设计不改 OSDCU、C 边界、展开表或线程状态，也不引入调试专用运行时参数。
+#### Worked Example: Partial Move and Conditional Re-Initialization
 
-## 4. 共享入口和 Flurry 查询
+```flurry
+struct Pair {
+    a: OwnedBuf,
+    b: OwnedBuf,
+}
 
-`full` 为每个可发射物理主体创建一个具体子程序描述，`name` 取原始点分路径，`linkageName` 精确复用 [SymbolRecord](0009-symbol-mangling.md) 的 LLVM 名。外部固定名照录，合成 wrapper 和内部主体各有归属。不要把显示串再喂给 mangler。
+fn inspect_partial(initial: Pair, restore: bool) {
+    var p: Pair = initial;
+    -- PC1: both `p.a` and `p.b` are live; whole `p` is observable.
+    consume(p.a);
+    -- PC2: whole `p` is invalidated; only piece `p.b` remains live.
+    if restore {
+        p.a = make_buf();
+        -- PC3: both `p.a` and `p.b` are live again on this branch.
+    }
+    -- PC4 (merge): `p.a` is uninitialized on the false edge.
+    -- Even if `p` still occupies the same stack slot, the debug backend MUST NOT
+    -- resurrect whole `p` here; only `p.b` is provably valid.
+    consume(p.b);
+}
+```
 
-假设两处调用分别交付 `alloc_a` 和 `alloc_b`，都走同一个统一指针入口。若只知道正在执行的 PC，调试器只能显示该入口的环境槽和可观察载体。即便当前构建只发现一个调用点，也不能把那个局部名字当作每次运行的固定对象。类似地，擦除后共享的 `*A`、`*B` 不可任选其一作为 DWARF 形参。共享主体采用共同可证的描述，必要时使用不透明类型。
+Whenever native debug formats cannot faithfully describe a partially valid aggregate, the backend marks the whole value unavailable rather than exposing moved-from memory. A variable may be labeled specifically as "moved out" only when final-PC state evidence proves the move; absent that proof, the debugger reports "unavailable."
 
-**先使用标准调试信息。** 源码断点、行表、类型、变量位置和内联链由原生格式承载。Flurry 专有信息用一份可选的版本化索引补充，供 `luna symbolize` 或后续调试适配器读取。普通调试器不依赖此索引。建议第一版在 `full` 的 ELF 调试载体中置入非装载节 `.debug_flurry`。
+#### Worked Example: Shadowing, Fallible Pattern Binding, and `Drop` Scope Exit
+
+```flurry
+enum ParseErr {
+    Empty,
+}
+
+fn shadow_and_match(input: ?u32) -> !ParseErr u32 {
+    let val: u32 = 10u32;            -- Binding #1 (`val` in outer scope)
+    if input is x? do {
+        -- Failed match edge NEVER publishes `x`.
+        let val: u32 = x +% val;     -- Binding #2 shadows Binding #1 in inner scope
+        return val;
+    }
+    -- Exiting the `if` scope terminates Binding #2; Binding #1 remains live here.
+    error ParseErr.Empty
+}
+```
+
+At every CFG edge, `ValueEvent` records track Binding #1 and Binding #2 under distinct `Binding` IDs rather than merging them by name. When an owned value leaves scope and invokes a user-defined `Drop` method, the caller's binding terminates at ownership transfer while the `Drop` implementation observes its own valid receiver inside the `Drop` subprogram's scope.
+
+### Type Information Must Match Real Target Layout
+
+Debug types are synthesized jointly from the verified logical type, runtime-dependency slot map, and target data layout. Canonical `(logical_type, target_layout)` pairs are deduplicated; recursive types register forward declarations before populating members. Deduplicating purely by LLVM IR type, byte size, or `type_id` loses nominal provenance and is prohibited. Debuggers and symbolizers must **never** invoke code inside the debuggee (such as formatting, discriminant probing, `Drop`, or environment-fetch methods) to inspect a value.
+
+| Flurry Construct | Debug Projection |
+|---|---|
+| Primitives, pointers, arrays, aggregates, statics | Emit exact bit width, signedness, element layout, member offsets, alignment, address space, and concrete storage. Statics keep both source name and FL3 linkage name; TLS uses target-native TLS expressions. Storage-free constants emit constant values only when exact |
+| `typealias`, newtypes, normal forms, tuples | Transparent aliases serve as readable typedef hints; newtypes receive distinct debug type identities. Normal forms retain their head and specialization arguments alongside a layout view. Structural tuples project fields via ordinary aggregate metadata |
+| `?T`, `enum`, `!E T` | Consume the exact target-selected tag, niche, zero-sized payload, open-tag, or other discriminant plan. Display only the provably active variant. If variant discrimination would require executing user code, display the raw representation and unknown tag state |
+| Bitfields, `BitVec`, dynamically sized types (DSTs) | Interpret using target endianness, exact bit offsets, valid bit widths, and accessible dynamic length fields. Where native debug formats lack expressiveness, expose only provably valid containers and bounds—never present padding bits as user fields |
+| Closures, dynamic interfaces, runtime dependencies | Map captures to their actual environment layout and field projections; never fabricate separated environment handles as struct fields of the value itself. When a dynamic subject cannot be resolved without inspecting an opaque vtable or environment, display the interface and carrier |
+| Errors, effects, and resumption | Decode error values via their result layout. Tag effect requests, handlers, resumptions, cancellations, and cleanup thunks with explicit roles and source origins. Ordinary backtraces promise only real machine frames and inline frames |
+
+#### Illustrating Nominal vs. Structural Debug Type Identity
+
+```flurry
+pub typealias RawPort = u16;      -- Debug typedef hint aliasing `u16`
+pub newtype TcpPort = u16;        -- Distinct debug type identity (not merged with `u16`)
+
+pub enum ConnectErr {
+    Refused,
+    TimedOut,
+}
+
+pub fn connect_port(port: TcpPort) -> !ConnectErr ?u32 {
+    -- `port` keeps nominal type `TcpPort` rather than collapsing to `u16`.
+    -- Return value consumes the exact target discriminant/niche plan for `!ConnectErr ?u32`
+    -- without calling any user method inside the debuggee.
+    let raw: RawPort = port.as(u16);
+    if raw == 0u16 {
+        return error ConnectErr.Refused;
+    }
+    let handle: ?u32 = raw.as(u32);
+    handle
+}
+```
+
+Under the [effect control ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md), a suspended continuation may reside off the active machine stack. Reconstructing cross-stack logical traces requires dedicated runtime frame descriptors and live continuation snapshots beyond what static DWARF line tables can encode. This proposal makes zero changes to OSDCU, C FFI boundaries, unwind tables, or thread state, and introduces no debug-only hidden runtime parameters.
+
+---
+
+## 4. Shared Entries and Flurry Queries
+
+In `--debug-info full` mode, each emittable physical body receives one concrete subprogram DIE:
+- `DW_AT_name` holds the original dot-separated Flurry source path.
+- `DW_AT_linkage_name` reuses the exact LLVM name from [Proposal 0009's `SymbolRecord`](0009-symbol-mangling.md).
+- External fixed names are recorded verbatim, while synthetic wrappers and internal bodies each carry their own distinct ownership. Display names must never be fed back into the mangler.
+
+### Handling Shared Physical Entries Honestly
+
+Suppose two call sites pass distinct custom allocators `alloc_a` and `alloc_b` into the same shared physical entry. Knowing only the executing PC inside that entry, the debugger can truthfully show the environment slot and its live carrier—even if the current binary happens to have only one call site, it must not hardcode that caller's local variable name as a fixed identity for every invocation. Likewise, when `*A` and `*B` share an erased uniform-pointer entry, the DWARF parameter type must describe their common provable representation (using an opaque pointer type when needed) rather than arbitrarily picking `*A` or `*B`.
+
+| Inspection Context | What May Be Reported Truthfully | What Is Strictly Prohibited |
+|---|---|---|
+| Breakpoint at callee PC only (shared allocator entry) | Live environment slot and runtime carrier value; full candidate set of logical instances from `.debug_flurry` | Hardcoding `alloc_a` as a static identity even if only one call site exists in the current build |
+| Breakpoint in erased `*A`/`*B` shared entry | Common provable opaque pointer description | Arbitrarily labeling the DWARF parameter `*A` or `*B` |
+| Direct call or inlined site with verified `CallSite` record | Narrowed `possible_instances[]` justified by caller/inline chain and argument mapping | Fabricating a unique instance across tail calls, indirect calls, or missing stack frames |
+
+### Standard Debug Info First, Optional `.debug_flurry` Index Second
+
+Source breakpoints, line tables, types, variable locations, and inline stacks live in standard native debug formats (DWARF 5 on ELF) so unmodified system debuggers work out of the box. Flurry-specific provenance that standard formats cannot express—especially many-to-one logical instance mappings and expansion chains—is stored in an optional versioned extension consumed by `luna symbolize` and future debug adapters. On ELF in `full` mode, v1 places this index in a non-loadable section `.debug_flurry`:
 
 ```text
 Header    (schema, target, symbol_format, image_id, table_directory)
@@ -109,71 +270,131 @@ Origin    (definition, expansion_site, parent_origin, generation_kind)
 CallSite  (caller, final_range, inline_chain, callee, possible_instances[])
 ```
 
-- 编译时按 CGU 收集无地址记录，随对象或 bitcode 缓存，发布归档时按成员保留。链接后、剥离前依据最终符号、重定位结果与原生调试范围合并，不能拿 IIR 顺序推断地址。区间是节和相对起止偏移的半开区间，允许不连续、重叠和空集。被消去的入口不能宣称有独立地址。链接折叠与克隆保留候选集合。
-- `CallSite` 只有在产物保留了能唯一对应的调用点证据时才填。调用点、内联链和实际参数映射足够时可缩小候选集。尾调用、间接调用、缺失帧或多义地址不得伪造确定实例。索引保存槽关系与来源，不持久化堆地址、帧地址、运行时对象内容或求解器状态。
-- 表按规范键排序，字符串去重，表目录记录偏移、长度和条目数。读取前校验版本、目标、镜像标识、范围、引用及父链。未知或损坏的扩展只停用扩展，仍使用已验证的原生数据。显式要求产出索引却生成失败时构建失败，避免把残缺产物放入缓存。
+| `.debug_flurry` Table | Stored Static Contract | Strictly Excluded Data |
+|---|---|---|
+| `Header` | Format schema version, target triple, symbol format (`FL3`), image build ID, sorted table directory `(offset, len, count)` | Absolute host build paths or process environment |
+| `Entry` | Exact FL3 linkage name, 256-bit physical digest, role, canonical owner, logical instance list, final section-relative half-open ranges | Guessed addresses derived from IIR order |
+| `Instance` | Back-reference to `Entry`, source declaration, logical source types, binding-to-slot map, specialization choices | Heap pointers, stack frame addresses, live object contents |
+| `Origin` | Definition site, macro/derive expansion site, acyclic parent origin link, generation kind | Cyclic chains or unresolved `BodyIr`-local handles |
+| `CallSite` | Caller entry, final machine range, inline chain, callee entry, provably narrowed `possible_instances[]` | Speculative single-instance attribution across tail/indirect/missing frames |
 
-## 5. FCU 和 LLVM 接线
+#### Construction, Soundness, and Validation Rules
 
-### 按 CGU 创建和销毁
+- **Addressless CGU collection, post-link resolution:** Each CGU collects addressless records and caches them alongside its object/bitcode (and per archive member). After linking—and strictly **before** stripping—the linker pass merges records using final symbol addresses, relocation results, and native DWARF ranges; IIR order is never used to guess addresses. Ranges are half-open section-relative offsets permitting discontinuous, overlapping, or empty sets; fully eliminated entries never claim standalone addresses. ICF folding and optimization clones preserve full candidate sets.
+- **Strict `CallSite` evidence:** `CallSite` entries are populated only when the linked artifact preserves uniquely attributable call-site evidence. Sufficient call-site, inline-chain, and argument-mapping data may narrow `possible_instances[]`, whereas tail calls, indirect calls, missing frames, or ambiguous addresses must never fabricate a single deterministic instance. The index stores slot relationships and static origins only—never heap addresses, stack frame addresses, live runtime object contents, or solver state.
+- **Canonical layout and fail-safe loading:** Tables are sorted by canonical keys, strings are deduplicated, and `table_directory` records exact byte offsets, lengths, and entry counts. Readers validate schema version, target, image ID, byte ranges, table references, and acyclic parent chains before use. Unknown or corrupted extension data disables only the extension while preserving verified native DWARF; conversely, if a build explicitly requests `.debug_flurry` generation and emission fails, the build fails immediately rather than caching a partial artifact.
 
-1. `luna` 的编译、测试、单模块输出和并行 CGU 入口共同传递调试策略。`fcu_iir::LlvmBuilderSink` 增加按模块、函数、位置和变量事件划分的接口。上游只传结构化数据与单元内句柄。LLVM metadata 引用不得跨 `LLVMContext` 或持久化。
-2. `LlvmCapiBuilderSink::begin_module` 按需加载并核验 [LLVM-C 调试接口](https://llvm.org/doxygen/group__LLVMCCoreDebugInfo.html)，在该模块内创建 DIBuilder，写入调试元数据版本与目标格式标志。按编译单元创建 `DICompileUnit`，按逻辑文件复用 `DIFile`。不同源文件可在同一 CGU 中。真实的优化开关、producer 和重映射后的路径写入元数据，不透传整条命令行。
-3. `emit_unit_body_unchecked` 定义函数后创建 `DISubprogram`，用 `LLVMSetSubprogram` 绑定。源码函数、真实辅助入口、仅外部声明分开处理。类型列表先放结果再放参数，人工参数不挤占用户参数序号。局部作用域使用词法块，跨文件位置保留实际文件。
-4. `emit_inst` 递归进入子表达式时保存当前位置，返回、报错、切换基本块和生成辅助函数时恢复或清除。用 `LLVMDIBuilderCreateDebugLocation` 和 `LLVMSetCurrentDebugLocation2` 在发射指令前设置位置。合成序言、槽分配和跳板不继承上一条语句的位置。特别检查调用指令使用调用点而非最后一个实参的位置。
-5. 对可持续用地址描述的值使用 `#dbg_declare`。会分段失效或改变位置的变量优先使用 `#dbg_value`、带解引用的地址表达式或片段。LLVM 21 走 `LLVMDIBuilderInsertDeclareRecord*` 和 `LLVMDIBuilderInsertDbgValueRecord*`。需要失效时在对应边发出 kill 记录，不能让一个覆盖整个作用域的地址声明重新暴露旧值。优化变换按 [LLVM 位置维护规则](https://llvm.org/docs/HowToUpdateDebugInfo.html)保留、合并或丢弃位置，变量终止规则见 [LLVM Source Level Debugging](https://llvm.org/docs/SourceLevelDebugging.html)。
-6. `end_module` 必须在现有 pre-opt 验证之前执行一次 `LLVMDIBuilderFinalize`，即便关闭模块验证也要执行。补齐前向引用后才能输出 IR、bitcode 或目标文件。优化后再验证。失败路径销毁 builder 与上下文，不发布半成品。ThinLTO 导入时带上原始文件和内联链，最终再解析地址。
+---
 
-### 语言码的兼容边界
+## 5. FCU and LLVM Integration
 
-[LLVM 21 的 C 枚举](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/include/llvm-c/DebugInfo.h)没有 Flurry 项。[对应实现](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/lib/IR/DebugInfo.cpp#L963-L972)通过 switch 把枚举映射到 DWARF 语言码，不能传入任意供应商编号。建议首版 ELF 在该接口上使用 `LLVMDWARFSourceLanguageC` 兼容模式，并在 producer 与扩展索引中明确写 Flurry。未来有专用语言码及工具链支持后切换，变更调试格式版本。
+### Per-CGU Lifecycle
 
-这一选择会让部分调试器按 C 解释表达式或优先显示链接名。源码行断点、精确物理名断点和只读值查看是首版目标。点分名解析由 Luna 辅助，不能据此承诺通用调试器原生支持 Flurry 表达式、函数调用或求值。语言码不参与实际调用约定选择。
-
-## 6. 产物、路径和缓存
-
-| 目标 | 计划 |
-|---|---|
-| ELF，首版 | LLVM DWARF 5。链接时生成 build ID。分离模式先留存调试节与完整符号表，加入扩展并完成调试文件，再从镜像剥离调试节并写入 `.gnu_debuglink`。校验 build ID 与可用的 CRC，拒绝错配。见 [GDB 分离调试文件](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html) |
-| Mach-O，后续 | DWARF 和 [dsymutil](https://llvm.org/docs/CommandGuide/dsymutil.html) 生成的 dSYM，按架构与 UUID 匹配。收集结束前保留所需对象 |
-| Windows MSVC 目标，后续 | 由目标工具链传递 [CodeView 与 PDB](https://llvm.org/docs/PDB/index.html)，按 GUID 与 age 匹配。不能将 ELF 分离流程直接用于 PDB |
-| 其他目标 | 由目标后端声明级别、格式和工具能力。显式请求未支持的输出时报告目标与缺少的能力 |
-
-默认用可重定位的逻辑源码根区分包与生成来源，允许显式映射到开发者的文件系统。保留校验和用于提示源码不匹配。默认不嵌入源码全文、绝对构建目录、进程环境或任意 comptime 字符串。真实类型名、变量名和可观察常量仍可能出现在调试文件中，发布流程可以单独保管它。计算分离文件校验值后不得再改文件内容。
-
-沿用[增量查询](../compilation/incremental-queries.md)的实际依赖规则，拆开语义复用与调试复用。
+1. **Unified policy propagation:** Compilation, native tests, single-module emission, and parallel CGU workers all pass the same debug configuration. `fcu_iir::LlvmBuilderSink` exposes structured callbacks partitioned by module, function, source location, and variable events. Upstream passes supply only structured data and unit-local handles; LLVM metadata handles must never cross `LLVMContext` boundaries or be persisted.
+2. **Module initialization (`begin_module`):** `LlvmCapiBuilderSink::begin_module` dynamically loads and verifies the [LLVM-C DebugInfo API](https://llvm.org/doxygen/group__LLVMCCoreDebugInfo.html), creates a module-scoped `DIBuilder`, emits module flags (`Debug Info Version` and target debug format version), creates one `DICompileUnit` per CGU, and interns one `DIFile` per logical source file (multiple source files may coexist in one CGU). Metadata records the true optimization flag, producer string, and remapped paths—never dumping raw full command lines.
+3. **Subprogram attachment (`emit_unit_body_unchecked`):** After defining an LLVM function, create its `DISubprogram` and attach it via `LLVMSetSubprogram`. Source functions, real helper entries, and external declarations are handled separately. Subroutine type arrays place the return type first followed by parameters; artificial parameters never shift user parameter ordinals (`arg: 1..N`). Local blocks emit `DILexicalBlock` scopes, and cross-file expansions preserve their true `DIFile`.
+4. **Instruction locations (`emit_inst`):** Save the active location when descending into sub-expressions and restore or clear it on return, error, basic-block switch, or auxiliary function synthesis. Apply `LLVMDIBuilderCreateDebugLocation` and `LLVMSetCurrentDebugLocation2` before emitting instructions. Synthetic prologues, stack-slot allocas, and trampolines never inherit the previous statement's location; call instructions specifically carry the **call-site** location rather than the location of the final argument expression.
+5. **Variable locations and kill records:** Emit `#dbg_declare` only for bindings sustainably described by a stable address across their lifetime. Prefer `#dbg_value` (with dereference `DIExpression`s or piece fragments as needed) for values that move, split, or expire mid-scope. On LLVM 21, emit debug records via `LLVMDIBuilderInsertDeclareRecord*` and `LLVMDIBuilderInsertDbgValueRecord*`. At move or expiry edges, emit explicit kill records so a scope-wide `#dbg_declare` can never resurrect an expired binding. Optimization passes preserve, merge, or drop locations per [LLVM's HowToUpdateDebugInfo rules](https://llvm.org/docs/HowToUpdateDebugInfo.html) and [LLVM Source Level Debugging](https://llvm.org/docs/SourceLevelDebugging.html).
+6. **Finalization (`end_module`):** Always invoke `LLVMDIBuilderFinalize` exactly once **before** pre-optimization module verification—even when module verification is disabled—resolving all forward metadata references before emitting IR, bitcode, or object files. Verify again after optimization. On error paths, tear down both builder and context cleanly without publishing half-built artifacts. ThinLTO cross-module imports carry original `DIFile` and inline chains, resolving concrete addresses only at final link.
 
 ```text
-CodeKey   = 原有代码生成输入 + FL3 版本及解析过的定义和引用契约
-DebugKey  = 级别 + 格式与版本 + producer + 目标工具能力 + 实际输出的调试描述
-ObjectKey = hash(CodeKey, DebugKey)
-LinkKey   = hash(对象及归档输入, 链接选项, 分离与剥离策略, 扩展版本, 索引输入)
+begin_module (load LLVM-C DI API, DIBuilder, DICompileUnit, DIFile)
+     │
+     ▼
+emit_unit_body_unchecked (DISubprogram, LLVMSetSubprogram, DILexicalBlock)
+     │
+     ▼
+emit_inst (save/restore DILocation; call-site loc; #dbg_declare / #dbg_value / kill)
+     │
+     ▼
+end_module (MANDATORY LLVMDIBuilderFinalize ─► pre-opt verify ─► opt ─► post-opt verify ─► emit)
 ```
 
-- `none` 使用固定空调试键。其余级别计入位置、行表、重映射结果、源码校验和及内联来源。仅 `full` 需要局部名字、作用域、类型和变量事件。只在链接后使用的实例索引独立失效。单独改变嵌入／分离策略，若对象内容不变可直接复用对象。
-- 前面插入空行使行表失效，即使语义主体完全命中。重命名局部变量会使引用该名字的完整信息失效。若修改触及编译期读取的位置、属性或源码内容，还要按原规则使有关语义查询失效。
-- `.flimg` 按需持久化可重定位的来源和绑定表，缺少所需级别时从源码恢复或重新生成。仅有旧镜像且无法恢复时指出包和缺失信息，不能拿反射位置冒充每条指令的来源。ThinLTO 缓存要区分调试输入，尤其是跨模块导入的来源。
-- 当前 host 的 `.flbc` 分支使用 `LLVMWriteBitcodeToMemoryBuffer`。接入时还须实查产物中的模块摘要、模块哈希及链接器的导入记录。能读出 bitcode 不足以证明启用了 ThinLTO 或正确复用了导入缓存。
-- 以临时文件生成并校验镜像和配对文件，最后发布同一代产物清单。缓存命中要检查所有请求的组成部分。分离文件丢失、截断或错配时重建受影响的交付步骤，禁止只因主程序存在就报命中。
+| LLVM 21 Debug Record | When to Emit | Soundness Rule |
+|---|---|---|
+| `LLVMDIBuilderInsertDeclareRecord*` (`#dbg_declare`) | Bindings stably addressable for their entire active scope | Never use if the binding can move out early while its stack slot is reused |
+| `LLVMDIBuilderInsertDbgValueRecord*` (`#dbg_value`) | SSA values, register carriers, constants, deref/piece expressions | Preferred for bindings that move, split into fields, or change carriers |
+| `#dbg_value(poison, ...)` kill record | Move, partial-move invalidation, overwrite, or expiry edge | Explicitly terminates the prior location range without altering `.text` |
 
-## 7. 独立实验与后续验收
+### Language-Code Compatibility Boundary
 
-在 x86_64 Linux 上使用 LLVM 21.1.8 的 C API 构造提案 0009 的 `bump`，从 bitcode 生成对象，再与独立调用方链接。仅验证目标工具链可表达这些信息，未使用 Luna 编译 Flurry。以下地址以本次函数起点为零，不能作为其他构建的固定偏移。
+The [LLVM 21 C API enumeration](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/include/llvm-c/DebugInfo.h) contains no Flurry entry, and its [implementation switch](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/lib/IR/DebugInfo.cpp#L963-L972) maps only known enum values to DWARF language codes rather than accepting arbitrary vendor IDs.
 
-| 实验 | 观察 |
+For v1 ELF output through LLVM-C, Luna therefore emits `LLVMDWARFSourceLanguageC` as a compatibility code while identifying Flurry explicitly in the `DICompileUnit` producer string and in `.debug_flurry`. When an official Flurry DWARF language code and toolchain support become available, switching to it will bump the debug format version.
+
+This compatibility choice carries explicit behavioral expectations:
+- Some third-party debuggers may parse interactive expressions under C rules or favor linkage names over dot-separated source names.
+- V1 guarantees source-line breakpoints, exact FL3 linkage-name breakpoints, and read-only value inspection; dot-separated name lookup is assisted by Luna tooling, without claiming native Flurry expression evaluation or function calling inside unmodified third-party debuggers.
+- The DWARF language code has zero effect on actual machine calling conventions.
+
+---
+
+## 6. Artifacts, Paths, and Caching
+
+### Target Debug Formats and Split Flows
+
+| Target Platform | Debug Artifact Plan |
 |---|---|
-| 无 DI、`LineTablesOnly`、`FullDebug`，均为 O0 | 三个对象的 `.text` 字节相同。两种 DI 均通过 `llvm-dwarfdump-21 --verify`，行表将 +2、+5 分别映到 `math.fl:2:15`、`math.fl:3:5` |
-| 完整信息，O0 | `DW_AT_name` 是 `demo.math.bump`，`DW_AT_linkage_name` 是 FL3 全名。参数 `x` 在 [2,5) 可用，局部 `y` 在 [5,6) 可用。相同寄存器先后对应两个值 |
-| 人工插入位置终止，O2 | 在加法后为 `x` 发出 `#dbg_value(i32 poison, !9, !DIExpression(), !12)`。对照组的 RDI 描述覆盖整个函数，实验组变为 [0,3)，返回处仅 `y` 在 RAX 中可用。两组 `.text` 一致。此处仅测试 kill 机制，正常的 `u32` 加法不要求移出 `x` |
-| 两个模块经 `llvm-link-21` 合并后执行 `default<O2>` | `llvm-symbolizer-21 --functions=short --inlines` 返回开篇的两层位置，DWARF 含真实内联记录 |
-| 独立 ThinLTO 链接，LLVM 21.1.8 与 LLD 23.1.5 | 两个模块分别经 `thinlto-pre-link<O2>`、`-module-summary -module-hash` 交给 LLD，复用同一缓存目录。只变更被调者的调试位置，内联帧行号依次为 2、3、2，调用点始终为 `main.fl:7:9`，缓存对象数依次为 2、4、4。两版 `.text` 相同 |
-| 分离文件与 GDB 18.1 | 剥离镜像配正确文件后，`break math.fl:2` 和按完整链接名设断点均解析到 +2。`info scope` 能读取上述变量范围。GDB 提示忽略 `.debug_names`，`break demo.math.bump` 未解析。故障注入换成另一个文件后 CRC 不匹配，GDB 拒绝使用 |
-| 仅行表并剥离普通符号 | 对主程序查询得到了文件与列，函数名为 `??`。显式对匹配的 `.debug` 查询 linkage 可读到 FL3。须区分[源码名查询与链接名查询](https://llvm.org/docs/CommandGuide/llvm-symbolizer.html) |
+| **ELF (v1)** | LLVM DWARF 5 with linker-generated build ID. In `separate` mode: retain debug sections and full symbol table, append `.debug_flurry` and finalize `<image>.debug`, then strip debug sections from the main executable and add `.gnu_debuglink`. Validate both build ID and CRC, rejecting mismatches; see [GDB Separate Debug Files](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html) |
+| **Mach-O (planned)** | DWARF paired with [dsymutil](https://llvm.org/docs/CommandGuide/dsymutil.html) `.dSYM` bundles matched by architecture and UUID; retain required object files until dSYM collection finishes |
+| **Windows MSVC (planned)** | Target-toolchain [CodeView and PDB](https://llvm.org/docs/PDB/index.html) matched by GUID and age; ELF split mechanics do not apply to PDB |
+| **Other targets** | Each backend declares supported levels, formats, and required external tools; explicit requests for unsupported outputs report the target and missing capability |
+
+### Path Privacy and Reproducibility
+
+Paths default to relocatable logical source roots distinguishing packages and generated origins, with optional explicit remapping to a developer checkout. File checksums are retained to warn on source drift. By default, debug artifacts never embed full source text, absolute build directories, process environment variables, or arbitrary compile-time strings. Real type names, variable names, and observable constants may still appear in debug files, which release pipelines can archive separately from shipped binaries. Once a separate debug file's checksum/CRC is computed, the file must remain immutable.
+
+### Incremental Cache Key Partitioning
+
+Consistent with Flurry's [incremental query architecture](../compilation/incremental-queries.md), semantic code reuse and debug artifact reuse are factored cleanly:
+
+```text
+CodeKey   = Existing codegen inputs + FL3 version + resolved def/ref contracts
+DebugKey  = Debug level + format/version + producer + target tool capabilities
+            + emitted debug descriptions
+ObjectKey = hash(CodeKey, DebugKey)
+LinkKey   = hash(object/archive inputs, link flags, split/strip policy,
+                 extension version, index inputs)
+```
+
+Key invalidation and integrity rules:
+- `--debug-info none` maps to a fixed empty `DebugKey`. Higher levels include locations, line tables, path-remapping results, source checksums, and inline origins; only `full` includes local binding names, scopes, types, and `ValueEvent`s. The post-link `.debug_flurry` index invalidates independently. Changing only `--debug-output embedded` vs. `separate` reuses cached object files directly whenever object contents are unchanged.
+- Inserting blank lines above a function invalidates its line table even when the semantic `CodeKey` hits cleanly. Renaming a local variable invalidates full debug info referencing that name. Edits touching compile-time-inspected locations, attributes, or source text also invalidate the affected semantic queries per normal dependency rules.
+- `.flimg` archives persist relocatable origin and binding tables on demand; when a cached image lacks the requested debug level, the compiler recovers from source or regenerates. If only a legacy image exists without source, report the package and missing debug data—never substitute reflection spans for per-instruction debug sites. ThinLTO caches must distinguish debug inputs, especially cross-module imported source origins.
+- Note that the current host `.flbc` emission path writes bitcode via `LLVMWriteBitcodeToMemoryBuffer`. When wiring ThinLTO, verify that emitted bitcode actually contains module summaries, module hashes, and linker import records—merely reading back valid bitcode does not prove ThinLTO or import-cache reuse is active.
+- Build and validate the main image and any paired `.debug` file via temporary paths, then publish the complete artifact manifest atomically. Cache hits must validate every requested output component; a missing, truncated, or mismatched separate debug file triggers regeneration of the affected delivery step rather than reporting a false cache hit solely because the executable exists.
+
+#### Concrete Cache Invalidation Matrix
+
+| Source or Flag Change | `CodeKey` | `DebugKey` (`lines`) | `DebugKey` (`full`) | `ObjectKey` | `LinkKey` |
+|---|---|---|---|---|---|
+| Insert blank lines above a function (no comptime line query) | Hit | **Miss** | **Miss** | **Miss** (if DI enabled) | **Miss** |
+| Rename a local variable only | Hit | Hit | **Miss** | **Miss** (in `full` only) | **Miss** (in `full` only) |
+| Edit function body without changing `PhysicalKey` | **Miss** | Depends on lines | **Miss** | **Miss** | **Miss** |
+| Toggle `--debug-output embedded` <-> `separate` (same `-g`) | Hit | Hit | Hit | **Hit** (objects reused) | **Miss** (re-link/split only) |
+| Delete or corrupt `<image>.debug` while `<image>` exists | Hit | Hit | Hit | Hit | **Miss** (re-deliver split output) |
+| Upstream `.flimg` lacks relocatable debug positions | Hit | Re-analyze source | Re-analyze source | Rebuild or diagnose if source absent | Re-link |
+
+---
+
+## 7. Standalone Experiments and Post-Integration Acceptance
+
+To validate toolchain expressiveness before full Luna integration, Proposal 0009's `demo.math.bump` was constructed directly through the LLVM 21.1.8 C API on x86-64 Linux, lowered from bitcode to an ELF object, and linked with an independent caller. These measurements validate LLVM/LLD/GDB capabilities only and did not compile Flurry source through Luna. Offsets below are relative to the function start in that build and are not fixed across compilers or flags.
+
+| Experiment | Observed Result |
+|---|---|
+| No DI, `LineTablesOnly`, and `FullDebug` at `-O0` | All three objects produced **identical `.text` bytes**. Both DI objects passed `llvm-dwarfdump-21 --verify`, and line tables mapped `+2` and `+5` to `math.fl:2:15` and `math.fl:3:5` respectively |
+| `FullDebug` at `-O0` | `DW_AT_name` = `demo.math.bump`, `DW_AT_linkage_name` = full FL3 symbol. Parameter `x` was live on `[2, 5)` and local `y` on `[5, 6)`, with the same physical register transitioning cleanly between the two source values |
+| Synthetic location kill at `-O2` | Inserting `#dbg_value(i32 poison, !9, !DIExpression(), !12)` right after the `add` shortened `x`'s `RDI` location from the entire function (control) to `[0, 3)`, leaving only `y` live in `RAX` at return—with **identical `.text` bytes**. (Tests the kill mechanism only; ordinary `u32` addition does not move `x`) |
+| Two modules merged via `llvm-link-21` + `default<O2>` | `llvm-symbolizer-21 --functions=short --inlines` returned the exact two-frame inline stack shown in the opening example, backed by a real DWARF inline record |
+| Standalone ThinLTO (LLVM 21.1.8 + LLD 23.1.5) | Both modules ran `thinlto-pre-link<O2>` with `-module-summary -module-hash` into a shared LLD ThinLTO cache. Changing only the callee's debug line changed the reported inline frame line `2 -> 3 -> 2` while keeping the call site at `main.fl:7:9`; cached object counts progressed `2 -> 4 -> 4` with identical `.text` bytes |
+| Separate `.debug` file with GDB 18.1 | Pairing the stripped binary with its matching `.debug` file resolved both `break math.fl:2` and `break <FL3-linkage-name>` to `+2`, and `info scope` displayed the exact variable ranges. GDB noted ignoring `.debug_names` and did not resolve `break demo.math.bump` directly. Fault-injecting a mismatched `.debug` file triggered CRC failure and GDB rejected it |
+| `LineTablesOnly` + stripped ordinary symbols | Symbolizing the stripped executable returned exact file and column with function name `??`; explicitly querying `--functions=linkage` against the matched `.debug` recovered the FL3 symbol. Tools must distinguish [short source-name vs. linkage-name queries](https://llvm.org/docs/CommandGuide/llvm-symbolizer.html) |
 
 <details>
-<summary>可复跑的最小完整信息向量</summary>
+<summary>Reproducible minimal FullDebug LLVM IR vector (`bump.ll`)</summary>
 
-将下面的 IR 存为 `bump.ll`。它来自独立 DIBuilder 实验，文本只用于复现，Luna 的发射路径仍采用 LLVM-C。
+Save the IR below as `bump.ll`. It was captured from the standalone `DIBuilder` experiment; textual IR is provided for reproduction while Luna's production emitter uses LLVM-C directly.
 
 ```llvm
 source_filename = "math.fl"
@@ -215,13 +436,38 @@ llvm-symbolizer-21 --obj=bump.o --functions=short 0x2 0x5
 llvm-symbolizer-21 --obj=bump.o --functions=linkage 0x2
 ```
 
-比较 O2 的失效行为时，在 `%y = add` 后插入表中的 kill 记录，再分别将两份 IR 交给 `opt-21 -passes='default<O2>,verify'` 和 `llc-21 -O2 -filetype=obj`。对比输出中的变量位置范围与机器指令，不能只看模块验证是否成功。
+To reproduce the `-O2` kill-record comparison, insert `#dbg_value(i32 poison, !9, !DIExpression(), !12)` immediately after `%y = add`, run both variants through `opt-21 -passes='default<O2>,verify'` and `llc-21 -O2 -filetype=obj`, and compare both emitted DWARF variable location ranges and disassembled machine instructions—never stopping at module verification alone.
 
 </details>
 
-### 接入 Luna 后的验收顺序
+#### Key Metadata Nodes in the `bump.ll` Vector
 
-1. **行表**。用真实 sysroot 的多文件工程、跨包调用、闭包、宏与模板验证路径和断点。包含同名文件、制表符、CRLF、多字节文字、无位置辅助指令、嵌套调用位置恢复。对照冷编、热加载、改空行和换 checkout。
-2. **变量与类型**。在同一个可执行文件的不同 PC 检查参数、同名遮蔽、部分移动、失败初始化、分支恢复、捕获和 Drop。实际停下读取值，对照程序应有状态。覆盖常见布局、位域、错误和可选分支，不能仅检查元数据存在。
-3. **共享与优化**。用真实的默认及两份自定义 allocator，验证入口数、调用点和无法唯一归因时的显示。覆盖错误与效应并存、恢复辅助项、O0 与 O2、跨 CGU 内联、ThinLTO、消去和折叠。开关调试信息后对照程序输出、资源清理顺序与外部 ABI。
-4. **发布与恢复**。逐项检查分离文件、路径重映射、调试级别切换、旧缓存、错镜像、损坏扩展和缺失工具。报告编译耗时、峰值内存、对象与最终调试文件体积。Mach-O 和 Windows 必须各自完成目标工具链验收后才声明支持。
+| Metadata Node | Role in DWARF 5 Output |
+|---|---|
+| `!0`, `!1` | Module flags pinning LLVM Debug Info Version 3 and DWARF Version 5 |
+| `!2`, `!3` | `DICompileUnit` (v1 `DW_LANG_C` compatibility + Luna producer) and `DIFile` (`math.fl`, `/src/demo`) |
+| `!4` | `DISubprogram` pairing dotted `name: "demo.math.bump"` with exact FL3 `linkageName` |
+| `!5`, `!6`, `!7` | Subroutine type `{return, param1}` = `{u32, u32}` with unsigned 32-bit `DIBasicType` |
+| `!9`, `!10` | `DILocalVariable` records for parameter `x` (`arg: 1`) and local `y` (`align: 32`) |
+| `!11`, `!12`, `!13` | 1-based line and UTF-8 byte-column `DILocation`s attached to parameter entry, `add`, and `ret` |
+
+### Post-Integration Acceptance Sequence
+
+Full rollout inside Luna proceeds through four end-to-end verification milestones against real sysroot builds:
+
+1. **Line tables.**
+   - Exercise multi-file projects against the real sysroot covering cross-package calls, closures, macros, and templates.
+   - Include edge cases: same-named files in different directories, horizontal tabs, CRLF line endings, multi-byte UTF-8 text, locationless synthetic instructions, and nested call-site location restoration.
+   - Cross-check cold builds, hot reloads, blank-line edits, and relocated repository checkouts.
+2. **Variables and types.**
+   - Stop at multiple PCs inside the same live executable and read actual runtime values against expected program state—never stopping at metadata presence checks alone.
+   - Cover parameters, shadowed bindings, partial moves, failed initializations, branch re-initializations, captured environments, and `Drop` receivers.
+   - Cover common aggregate layouts, bitfields, `!E T` error unions, and `?T` optionals.
+3. **Sharing and optimization.**
+   - Compile with the real default allocator plus two distinct custom allocators to verify physical entry counts, call-site attribution, and honest candidate display when unique attribution is impossible.
+   - Cover combined errors and effects, resumption helpers, `-O0` vs. `-O2`, cross-CGU inlining, ThinLTO, dead-code elimination, and ICF folding.
+   - Confirm that toggling debug info leaves program output, resource cleanup order, and external ABI strictly invariant.
+4. **Release packaging and fault recovery.**
+   - Verify separate debug files, `--remap-path-prefix`, debug-level transitions, stale caches, mismatched images, corrupted `.debug_flurry` sections, and missing external tools.
+   - Record compile time, peak RSS memory, and object/debug artifact sizes.
+   - Mach-O and Windows MSVC support may be declared only after completing native verification on each platform's own toolchain.

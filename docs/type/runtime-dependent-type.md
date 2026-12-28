@@ -1,55 +1,83 @@
-# 运行时依赖类型
+# Runtime-Dependent Types
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/runtime-dependent-type.md)
 
-一个索引可以只保存整数，却必须在某个特定存储中解释。这种设计借鉴了依赖类型（dependent type）的思想，将值与其上下文的关系纳入类型层面的描述。类型记录这种依赖，操作时再从有效环境取得存储。
+## Overview
 
-这使程序能够区分“这个整数属于哪个对象”和“这个整数本身占多少空间”。依赖运行时对象不意味着每个值都要附带一个指针，也不意味着值一定具有动态大小。
+In high-performance systems programming, a compact handle—such as a 32-bit integer `NodeIndex` or a raw buffer header `Vec`—frequently carries only minimal payload data, yet is meaningful **only** in relation to a specific runtime context object such as an arena, a Structure-of-Arrays (SoA) table, or an allocator instance. Drawing on dependent type theory, Flurry lets types record that exact dependency on a runtime object's **identity**, while operations retrieve the live context object from a statically verified environment plan.
 
-## 语法
+This design cleanly decouples two concerns that traditional layouts often entangle:
 
-~~~text
-quote_decl_clause -> quote decl_clause
-type_bound_decl_clause -> id: expr
-lift_type -> lift expr
+1. **Logical association ("which object does this value belong to?"):** Tracked statically in the type (`NodeIndex<storage.ref>`, `Vec<T, .allocator = arena.ref>`), preventing accidental cross-table indexing or cross-allocator deallocation at compile time.
+2. **Physical storage ("how many bytes does this value occupy?"):** Determined solely by the value's own data fields (`index: u32`). Depending on a runtime object **never** forces every value to embed an extra pointer field, and **never** forces the value to become dynamically sized.
+
+## Syntax
+
+```text
+quote_decl_clause            -> quote decl_clause
+type_bound_decl_clause       -> id : expr
+lift_type                    -> lift expr
 normal_form_head_application -> expr<argument*>
-closure_type -> %expr expr
-~~~
+closure_type                 -> %expr expr
+```
 
-参数声明沿用全局语法。quote 参数保留允许的运行时依赖信息，不读取未来内容。
+Parameter and `where` clause syntax follows the [Global Syntax](../grammar/syntax). A `quote` parameter captures a permitted runtime object's **identity** inside the type layer without ever attempting to read that object's future runtime memory contents at compile time.
 
-## 正式定义
+## Formal Definition
 
-### 依赖输入
+### 1. Dependent Inputs and Identity Semantics
 
-类型依赖的输入要么在 comptime 可计算，要么是具有 identity 的 runtime 值。后者参与类型及操作环境，但不因被引用就成为编译时已知数据。
+An argument to a parameterized type must be either:
 
-依赖对象必须在需要它的操作处可取得，并满足相应资源有效性要求。捕获依赖不会自动延长对象或底层分配的生命。
+- A **compile-time computable value** (such as a `Type`, a `usize` array length, or a `Symbol`), or
+- A **runtime value with a stable identity** passed into a `quote` / `lift` slot.
 
-同一声明中两个依赖参数是否相等，按其 identity 契约判断；两个对象内容相同不够。对象移动、赋值和失效由资源契约约束，类型比较不能擅自用地址或当前内容代替。
+Five foundational rules govern runtime-dependent inputs:
 
-对于携带 `quote .allocator: lift *A` 的运行时依赖分配器范式（DR-0012）：
-- **信任边界（A1）**：`std.mem.Allocator` 为 `pub unsafe trait`，`RawBlock.from_raw_parts` 为 `unsafe fn`；实现者须在 `unsafe impl Allocator` 处承担返回内存块有效、独占、已对齐且满足布局大小的安全不变量。
-- **批量复位边界（B1）**：依赖 `quote .allocator` 的容器在其堆资源上隐式依赖分配器的状态视图；长期语义下，`ArenaAllocator`、`PoolAllocator`、`ScratchAllocator`、`FixedBufferAllocator`、`CursorAllocator` 的 `reset`/`reset_retain`/`rewind` 通过 HO-DOSL `outcomes kill(self.alloc_state_view())` 静态拒绝活跃容器存活期间的复位（在该 HO-DOSL 契约接线完成前，这些批量复位方法保持 `unsafe fn` 门禁）。
-- **泄漏指针可达性（C1）**：`Box.leak(self) -> &alloc *T` 与 `Box.into_raw(self) -> &alloc *T` 必须将返回指针绑定到 `&alloc`：当 `alloc` 为 `DefaultAllocator.default` 时指针归属全局不可销毁区域且可写，允许自由跨作用域逃逸；当 `alloc` 为局部竞技场/栈分配器时，逃逸出 `alloc` 生命周期以 `E7306` 拒绝。
+1. **No compile-time content peeking:** Referencing a runtime object in a type parameter participates in type identity and environment delivery, **never** promoting that object's runtime fields into compile-time constants.
+2. **Availability and resource liveness:** Wherever an operation uses the dependency, the object must be legally acquirable via an environment plan and satisfy all resource/liveness contracts. Capturing a runtime dependency in a type **never** extends the lifetime of the referenced object or its underlying allocation.
+3. **Identity equality, not value equality:** Two runtime-dependent arguments compare equal if and only if they satisfy the runtime identity contract. Two distinct runtime objects that currently hold byte-for-byte identical contents do **not** have equal type-level identities. Object moves, reassignments, and invalidations are governed by resource contracts; type equality must never substitute raw runtime memory addresses or transient contents for formal identity.
+4. **Stable-path requirement for runtime `quote` arguments:** Every runtime argument supplied to a `quote` parameter must come from a **statically stable path**:
 
-运行时 `quote` 实参必须来自稳定路径。不可变的 `let`、固定的全局来源、不可变的依赖形参以及能证明稳定的字段或解引用投影可以提供身份。可改绑的 `var p` 不能直接用作 `Ticket<p>` 的依赖。需要切换环境时，先写 `let snap = p;`，再构造 `Ticket<snap>`。之后重新赋值给 `p` 不改变已有值的方法或清理环境。
+| Expression Kind | Permitted as Runtime `quote` Argument? | Reason / Remedy |
+|---|---|---|
+| Immutable `let` binding (`let s = ...; Ticket<s>`) | **Yes** | Binding cannot be rebound; identity stays fixed for its scope |
+| Fixed global / static source (`DefaultAllocator.default`) | **Yes** | Globally fixed identity |
+| Immutable dependent parameter (`quote storage: lift *S`) | **Yes** | Parameter identity is fixed across the call |
+| Provably stable field or deref projection | **Yes** | Target path cannot change identity |
+| Mutable `var` binding (`var p = ...; Ticket<p>`) | **No (rejected)** | Rebinding `p` would split a value's creation identity from its later method/drop environment. **Fix:** snapshot into an immutable binding first (`let snap = p; Ticket<snap>`), so later reassignments to `p` leave `Ticket<snap>`'s environment intact |
+| Address of a mutable storage slot (`var owner; owner.ref`) | **Yes** (within `owner`'s valid storage lifetime) | Taking `.ref` refers to the stable storage location itself (mutating `owner`'s fields does not change `owner.ref`'s slot identity) |
+| Dereferencing a mutable binding (`p.ref.*`) | **No (rejected)** | Still reads `p`'s mutable current value; cannot be used to circumvent the stability check |
 
-对存储位置取址与读取可变绑定有不同的身份。`var owner` 的 `owner.ref` 在存储位置有效期间指向同一对象，允许修改该对象的内容。`p.ref.*` 仍然读取 `p` 的当前值，不能用它规避稳定性检查。
+### 2. Runtime-Dependent Allocator Contracts (DR-0012)
 
-### 本体与环境
+Flurry's standard containers (`Box`, `Vec`, `String`, etc.) use the runtime-dependent allocator paradigm (`where .A: Type = std.mem.DefaultAllocator, requires A :- std.mem.Allocator, quote .allocator: lift *A = std.mem.DefaultAllocator.default`). Three formal safety boundaries (DR-0012) govern this paradigm:
 
-值本体保存其数据；环境提供解释或操作这些数据所需的依赖。环境可以位于外层聚合、调用的隐藏参数、有效全局位置，或在需要时封闭进携带者。
+- **Trust boundary (A1):** `std.mem.Allocator` is a `pub unsafe trait`, and `RawBlock.from_raw_parts` is an `unsafe fn`. Implementors writing `unsafe impl Allocator` assume the safety invariant that every returned memory block is valid, exclusively owned, properly aligned, and satisfies the requested layout size.
+- **Bulk-reset boundary (B1):** Any container carrying `quote .allocator` implicitly depends on that allocator's heap state view for its allocated storage. Under the full HO-DOSL design, bulk reset operations (`reset`, `reset_retain`, `rewind`) on `ArenaAllocator`, `PoolAllocator`, `ScratchAllocator`, `FixedBufferAllocator`, and `CursorAllocator` declare `outcomes kill(self.alloc_state_view())`, statically rejecting any reset while live containers referencing that allocator remain active. Until that HO-DOSL contract wiring is fully connected, those bulk-reset methods remain gated as `unsafe fn`.
+- **Leaked-pointer reachability (C1):** `Box.leak(self) -> &alloc *T` and `Box.into_raw(self) -> &alloc *T` must bind the returned pointer's reachability qualifier to `&alloc`:
+  - When `alloc` is `std.mem.DefaultAllocator.default`, the pointer belongs to the global indestructible writable region and may freely escape across scopes.
+  - When `alloc` is a local arena or stack allocator, attempting to let the leaked pointer escape past `alloc`'s lifetime is statically rejected with error `E7306`.
 
-存在环境依赖不强制改变每个元素的本体布局。若依赖只在操作时需要，且可从共同外层环境取得，多元素容器无需逐元素复制同一依赖。
+### 3. Value Body vs. Runtime Environment
 
-若结果跨过原环境边界，必须仍有合法的环境取得方式；仅把类型文本中的参数抹成 any 不会创造它。
+Every runtime-dependent value separates cleanly into two parts:
 
-## 常见示例
+- **Value body (storage payload):** Holds only the struct's declared fields (for example, `index: u32`, occupying 4 bytes).
+- **Runtime environment:** Provides the live references needed to interpret or operate on the body. The environment may reside in an enclosing aggregate, be passed as a hidden call argument, refer to a valid static global (such as `DefaultAllocator.default`, costing zero storage and zero passing overhead), or be captured explicitly in a closed carrier (`%env` closure or view) when crossing an escape boundary.
 
-用三个节点的小型 SOA 存储说明依赖关系。数值列与左子节点列分开保存；索引方法每次只读取所需的一列：
+Consequently:
 
-~~~flurry
+- An array or `Vec` of ten thousand `NodeIndex<storage.ref>` values stores **ten thousand 4-byte integers**, not ten thousand `(u32, *NodeStorage)` pairs, when `storage.ref` is supplied from the shared enclosing scope.
+- Whenever a runtime-dependent value crosses out of the scope where its environment is directly accessible (such as returning from a function or capturing into a closure), a legal environment acquisition path **must** be preserved across that boundary. Erasing a type parameter to `Any` or `any` never conjures a missing runtime environment.
+
+## Common Examples
+
+### Structure-of-Arrays (SoA) Storage with Zero-Overhead `NodeIndex`
+
+In this example, `NodeStorage` splits node values and left-child links into separate parallel arrays. `NodeIndex<storage.ref>` stores only a single `u32` index while binding statically to its specific `NodeStorage`; each method touches only the single column it needs:
+
+```flurry
 struct NodeStorage {
     values: Array<u32, 3>,
     left_indices: Array<u32, 3>,
@@ -88,8 +116,8 @@ test {
     let storage = NodeStorage {
         values: [10, 20, 30],
         left_indices: [3, 0, 1],
-    }
-    let root = NodeIndex<storage.ref> { index: 2 }
+    };
+    let root = NodeIndex<storage.ref> { index: 2 };
 
     unsafe {
         root.value() match {
@@ -108,27 +136,35 @@ test {
         }
     }
 }
-~~~
+```
 
-输出为 `root value: 30`、`left value: 20`。本例约定编号 `3` 表示没有子节点；这是应用自己的编码约定。方法先检查编号，再访问数组。`value` 不读取左子节点列，`left` 不读取数值列。
+Output: `root value: 30`, then `left value: 20`.
 
-`NodeIndex` 本体只有 `index`。`storage` 出现在类型参数及操作环境中；`left` 返回的 `Self` 继续携带同一个存储依赖，不会变成可用于任意存储的整数包装。本例把底层存储访问集中在 unsafe 方法中，并在存储有效的同一作用域内调用。
+Notice every architectural property demonstrated here:
 
-下面用两个内容相同的对象展示 identity 边界：
+- `3` is an application-level sentinel encoding "no child"; both methods bounds-check `index < 3` before indexing.
+- `value()` reads only `storage.*.values` (never touching `left_indices`); `left()` reads only `storage.*.left_indices` (never touching `values`).
+- `NodeIndex`'s physical body contains **only** `index: u32`.
+- `left()` returns `?Self`, preserving the exact `storage.ref` identity so the returned child handle remains statically tied to the same `NodeStorage`.
+- Raw storage access is isolated inside `unsafe` methods invoked within `storage`'s live scope. (Fixed 3-element arrays keep this example self-contained; scaling to dynamic container columns uses the exact same dependency mechanism, with moves, growth, and deallocation governed by resource contracts.)
 
-~~~flurry
+### Identity Boundary: Identical Contents Do Not Equate Distinct Storages
+
+Two `NodeStorage` instances initialized with identical arrays still have completely distinct runtime identities:
+
+```flurry
 test {
     let first_storage = NodeStorage {
         values: [10, 20, 30],
         left_indices: [3, 0, 1],
-    }
+    };
     let second_storage = NodeStorage {
         values: [10, 20, 30],
         left_indices: [3, 0, 1],
-    }
+    };
 
-    let first = NodeIndex<first_storage.ref> { index: 2 }
-    let second = NodeIndex<second_storage.ref> { index: 2 }
+    let first = NodeIndex<first_storage.ref> { index: 2 };
+    let second = NodeIndex<second_storage.ref> { index: 2 };
 
     unsafe {
         first.value() match {
@@ -142,38 +178,185 @@ test {
         }
     }
 }
-~~~
+```
 
-两次都输出数值 `30`，但两个索引分别依赖不同存储。把 `first` 直接交给要求 `NodeIndex<second_storage.ref>` 的位置，不能由内容相同取得类型相等依据。
+Both prints output `30`, yet `first` has type `NodeIndex<first_storage.ref>` and `second` has type `NodeIndex<second_storage.ref>`. Passing `first` to a function expecting `NodeIndex<second_storage.ref>` is a **compile-time type error**—identical contents never establish runtime identity equality.
 
-这个实现把所有列固定为三个元素，使例子可以完整展示而不依赖容器库。扩大存储、生成列和封装访问接口可以继续使用同一依赖关系；存储移动、扩容与释放的有效性仍须遵循相应资源契约。
+### Rejected Example: Using a Reassignable `var` as a `quote` Dependency
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+fn unstable_dependency(a: *NodeStorage, b: *NodeStorage) {
+    var current: *NodeStorage = a;
 
-C 的句柄加上下文指针、C++ 的索引包装和显式环境是实际替代手段；Rust 可以用类型与资源协议编码部分关系，Zig 可以用显式参数携带上下文。Flurry 允许运行时对象 identity 进入依赖描述，不能用静态整数泛型参数完整类比。[Rust 泛型参数](https://doc.rust-lang.org/reference/items/generics.html)
+    -- Compile error: `current` is a reassignable `var`, not a stable path.
+    -- let bad = NodeIndex<current> { index: 0 };
 
-## 运行时实现设计引导
+    -- Valid fix: snapshot into an immutable `let` binding first.
+    let snap = current;
+    let good = NodeIndex<snap> { index: 0 };
 
-为每种依赖操作建立环境取得计划：
+    -- Rebinding `current` later does NOT affect `good`'s environment (`snap` still points to `a`).
+    current = b;
+}
+```
 
-1. 列出操作确实使用的依赖。
-2. 从当前聚合、调用参数或合法全局位置取得它们。
-3. 必须跨边界传递时，建立对应封闭环境。
-4. 将依赖与值本体共同交付给选定操作。
-5. 在资源契约要求的位置验证有效性。
+### Contrasting `owner.ref` (Stable Slot Address) vs. `p.ref.*` (Unstable Value Read)
 
-同一外层环境可以服务多个值；消除逐值冗余不应改变类型区分或让值逃逸后失去依赖。隐藏参数属于实现传递方式，不自动成为用户可见的额外字段。
+Flurry distinguishes taking the address of a variable's storage location from dereferencing a mutable pointer binding:
 
-## 编译器实现引导
+```flurry
+fn slot_vs_value_stability(other: *NodeStorage) {
+    var owner = NodeStorage {
+        values: [1, 2, 3],
+        left_indices: [3, 0, 1],
+    };
 
-类型采用两层表示：底层为可 intern 的不可变带洞类型结构，引用端附带 substitution，将槽位映射到相应类型、值或 runtime 依赖项。模板洞不是本次推断的可变元变量；同一模板上的不同替换也不自动构成相同类型。
+    -- Valid: `owner.ref` identifies the fixed stack slot of `owner` for its lifetime;
+    -- mutating fields inside `owner` never changes the slot's identity.
+    let idx = NodeIndex<owner.ref> { index: 1 };
 
-环境取得计划与类型依赖身份分别记录。IIR 中类型的 comptime 部分已完成，合法 runtime 依赖由其替换及绑定环境解释。构造、无捕获替换、比较、缓存和交付算法见[运行时依赖类型的表示](../compilation/runtime-dependent-types.md)。
+    var p: *NodeStorage = owner.ref;
+    -- Rejected: `p.ref.*` reads the current value of reassignable `p`, so it does NOT
+    -- bypass the stability check on `var p`.
+    -- let bad_idx = NodeIndex<p.ref.*> { index: 1 };
+    p = other;
+}
+```
 
-分别记录本体表示依赖与操作环境依赖，不能把所有类型依赖都加入 sizeof 图。
+### DR-0012 Allocator Safety Boundaries in Practice
 
-对每个使用点形成“需要依赖—可取得依赖”的对应表。环境合成按依赖顺序验证绑定；无法交付的依赖报告其原始来源及跨越边界。
+The table below summarizes how the three DR-0012 contracts work together on runtime-dependent containers (`Box`, `Vec`, `String`):
 
-实例化保留 runtime identity，不把它简化为当前地址常量。可共享环境的优化先证明所有相关值使用同一个依赖；不能仅凭同名参数合并。
+| DR-0012 Rule | Governing Construct | Compile-Time Guarantee | Failure Mode |
+|---|---|---|---|
+| **A1 (Trust boundary)** | `pub unsafe trait Allocator`, `unsafe fn RawBlock.from_raw_parts` | Unsafe memory invariants are isolated strictly inside `unsafe impl Allocator` | Unsound custom allocators must audit `unsafe impl` |
+| **B1 (Bulk-reset boundary)** | `reset` / `reset_retain` / `rewind` on `ArenaAllocator`, `PoolAllocator`, `ScratchAllocator`, `FixedBufferAllocator`, `CursorAllocator` | Long-term HO-DOSL `outcomes kill(self.alloc_state_view())` statically forbids resetting while dependent containers live (interim `unsafe fn` gate) | Static rejection of use-after-reset |
+| **C1 (Leaked pointer reachability)** | `Box.leak(self) -> &alloc *T`, `Box.into_raw(self) -> &alloc *T` | Global `DefaultAllocator.default` escapes freely; local arena/stack pointers stay bounded by `&alloc` | Static rejection with error `E7306` on local arena escape |
 
-验收覆盖：两个不同存储的同值索引不可混同、共享环境不增逐元素指针、本体固定大小与运行时依赖共存、逃逸后仍需环境、访问单列不强制加载整节点。
+```flurry
+-- Illustrating C1 (`Box.leak` reachability bound to `&alloc`):
+-- 1. With `DefaultAllocator.default`: `&DefaultAllocator.default *u32` belongs to
+--    the global indestructible writable region and may be returned from any function.
+-- 2. With a local arena `let arena = ...;`:
+--    `Box.leak(local_box)` returns `&arena *u32`. Attempting to return that pointer
+--    after `arena` goes out of scope is rejected statically with `E7306`.
+```
+
+### Zero Per-Element Pointer Overhead in Shared-Environment Collections
+
+When a collection holds many handles bound to the same `NodeStorage`, the storage layout keeps every element compact while delivering `storage.ref` once from the enclosing scope:
+
+| Type | Physical Size (64-bit target) | Contains Embedded `*NodeStorage`? | Type-Checked Against Wrong Storage? |
+|---|---|---|---|
+| `NodeIndex<storage.ref>` | `4` bytes (`u32`) | **No** | **Yes** (compile-time error) |
+| `Array<NodeIndex<storage.ref>, 1024>` | `4096` bytes (`1024 * 4`) | **No** | **Yes** (compile-time error) |
+| Struct manually storing `(u32, *NodeStorage)` per item | `16` bytes (`16384` bytes for 1024 items) | Yes (`4x` memory overhead) | Runtime check only |
+
+### Crossing Function Boundaries While Preserving Environment Acquisition
+
+When a function operates on handles tied to a caller-owned `NodeStorage`, declaring `where quote storage: lift *NodeStorage` passes the storage identity symbolically at compile time and delivers the live pointer via the function's environment plan at runtime:
+
+```flurry
+unsafe fn read_both(
+    first: *NodeIndex<storage>,
+    second: *NodeIndex<storage>,
+) -> ?u32
+where quote storage: lift *NodeStorage
+{
+    let a = first.value()?;
+    let b = second.value()?;
+    a + b
+}
+```
+
+Notice two consequences of this signature:
+
+1. **Same-storage guarantee:** `first` and `second` are statically proven to belong to the **exact same `storage`**. Passing a `NodeIndex<first_storage.ref>` alongside a `NodeIndex<second_storage.ref>` is rejected at compile time.
+2. **Single shared runtime environment:** At runtime, `read_both` receives **one** hidden `*NodeStorage` environment argument shared by both `first` and `second`, rather than storing a `*NodeStorage` inside every `NodeIndex`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **C and C++:** C pairs raw integer handles with manually passed context pointers; C++ wraps handles in helper classes or stores pointers inside every handle object. Neither tracks per-instance runtime object identity statically in the handle type without extra per-value storage or ad hoc tag types.
+- **Rust:** Rust can emulate some arena-branding patterns via lifetime generativity (e.g., invariant phantom lifetimes), but Rust's generic parameter system does not admit first-class runtime object identities with automatic environment delivery plans. See [Rust Reference: Generic Parameters](https://doc.rust-lang.org/reference/items/generics.html).
+- **Zig:** Zig passes explicit allocator or context parameters to every method call manually. Flurry encodes the association in the type itself and delivers the environment automatically through verified plans while keeping the value body lean.
+
+## Runtime Implementation Guide
+
+For every operation consuming a runtime-dependent type, construct an explicit **environment acquisition plan**:
+
+1. **Identify live dependencies:** Enumerate only the runtime identities actually required by the lowered operation.
+2. **Source from the nearest valid carrier:** Acquire each dependency from the enclosing aggregate, a hidden call parameter, or a valid static global (`DefaultAllocator.default`).
+3. **Close across escape boundaries:** Whenever a dependent value escapes its defining scope, materialize the required environment in an explicit boundary carrier (closure environment or paired return value).
+4. **Deliver body + environment together:** Pass the compact value body alongside the acquired environment to the selected operation entry point.
+5. **Enforce resource liveness:** Verify pointer/arena liveness and HO-DOSL state-view invariants at every required use site.
+
+**Representation invariants:**
+
+- One shared outer environment may serve arbitrarily many values in a container; eliminating per-value pointer duplication must **never** blur nominal identity distinctions or allow a value to escape without its required environment.
+- Hidden call parameters used to deliver environments are calling-convention details—they never appear as user-visible struct fields in reflection or layout queries.
+
+## Compiler Implementation Guide
+
+Flurry represents runtime-dependent types using a **two-layer representation** (detailed in [Representation of Runtime-Dependent Types](../compilation/runtime-dependent-types.md)):
+
+1. **Internable hole-bearing core:** An immutable, hash-consed structural template containing parameter holes.
+2. **Reference-side substitution:** Attached at each type reference, mapping each hole to a concrete type, compile-time value, or runtime dependency identity.
+
+Key compiler invariants:
+
+- **Template holes are not mutable inference metavariables:** Sharing the same interned core with two different substitutions does **not** make two types equal.
+- **Separate identity from acquisition:** Store type-level runtime dependency identities separately from `environment_plan` acquisition paths. By IIR lowering, the compile-time portion of every type is complete, while valid runtime dependencies remain interpreted through their substitutions and bound environments.
+- **Exclude environment-only dependencies from `sizeof` graphs:** Record body-layout dependencies and operation-environment dependencies separately; never pollute the by-value layout cycle/size graph with pure runtime environment parameters (so `NodeIndex<storage.ref>` still has fixed size 4 bytes).
+- **Per-use-site supply/demand table:** At every use site, match `(required dependencies)` against `(acquirable environments)` in dependency order. When delivery fails, diagnose both the original binding source and the exact boundary across which delivery broke.
+- **Preserve identity without collapsing to constants:** Instantiation preserves symbolic runtime identity rather than reducing it to a raw runtime address constant. Environment-sharing optimizations must prove that all participating values reference the **exact same dependency identity**—never merging merely because two parameters share the same source name.
+
+**Acceptance checklist:** Implementations must verify all five core invariants end to end:
+
+| # | Acceptance Invariant | Verification Criteria |
+|---|---|---|
+| 1 | **Distinct storages never mix** | Equal-valued indices bound to `first_storage.ref` and `second_storage.ref` are statically rejected as unequal types |
+| 2 | **Zero per-element pointer overhead** | Shared outer environments store zero extra pointer bytes per element in arrays/containers |
+| 3 | **Fixed-size body + runtime dependency** | `Type.size_of(NodeIndex<storage.ref>) == Type.size_of(u32)` while still checking `storage` identity |
+| 4 | **Escape enforces environment delivery** | Values crossing scope boundaries either preserve a valid carrier or fail statically at the escape boundary |
+| 5 | **Single-column SoA isolation** | Reading `value()` touches only the `values` column and never forces loading `left_indices` |
+
+### Worked Two-Layer Representation Trace
+
+Consider two expressions referencing `NodeIndex`: `let a = NodeIndex<first_storage.ref> { index: 2 };` and `let b = NodeIndex<second_storage.ref> { index: 2 };`.
+
+```text
+Interned Core (shared immutable template):
+  CoreId(#42) = StructTemplate(
+      decl = NodeIndex,
+      holes = [Hole(0): quote lift *NodeStorage],
+      body_fields = [index: u32],
+  )
+
+Reference-Side Substitutions (distinct per type reference):
+  TypeRef(a) = (core = #42, subst = { Hole(0) -> RuntimeId(first_storage.ref) })
+  TypeRef(b) = (core = #42, subst = { Hole(0) -> RuntimeId(second_storage.ref) })
+```
+
+Step-by-step compiler checks using this representation:
+
+1. **Equality check (`TypeRef(a) == TypeRef(b)`):** Both share `core = #42`, so the checker compares `subst[Hole(0)]`: `RuntimeId(first_storage.ref) != RuntimeId(second_storage.ref)` $\to$ **distinct types**.
+2. **Layout query (`Type.size_of(TypeRef(a))`):** Consults only `body_fields = [index: u32]` (never adding `Hole(0)` to the `sizeof` dependency graph) $\to$ **4 bytes**.
+3. **Method call (`a.value()`):** Requires `RuntimeId(first_storage.ref)` in its use-site supply/demand table, locates `first_storage.ref` in the active lexical frame, verifies liveness, and delivers it as the operation's environment argument.
+4. **Escape check:** If `a` is returned past the scope where `first_storage` is destroyed, the supply/demand table has no valid surviving carrier for `RuntimeId(first_storage.ref)` $\to$ **static rejection at the return boundary**, naming both `first_storage` and the crossed scope boundary.
+
+### Diagnostic Checklist for Runtime-Dependent Type Failures
+
+| Failure Condition | Required Diagnostic Details |
+|---|---|
+| **Unstable `quote` argument (`var p` or `p.ref.*`)** | Point to the mutable binding and suggest snapshotting via `let snap = p;` |
+| **Cross-object mismatch (`NodeIndex<a.ref>` vs. `NodeIndex<b.ref>`)** | Identify both runtime dependency identities and clarify that identical contents do not equate them |
+| **Escaping dependency (`E7306` / broken carrier)** | Show the dependency's defining scope and the return/closure boundary it attempted to cross |
+| **Bulk reset while containers live (DR-0012 B1)** | Point to the live container referencing the allocator's state view and the conflicting `reset` call |
+
+### Separation Between Body Representation and Environment Dependencies
+
+Keeping body-layout dependencies separate from operation-environment dependencies guarantees that:
+
+1. Querying `Type.size_of(NodeIndex<storage.ref>)` inspects only `index: u32` and never chases `storage.ref` into the layout graph.
+2. Changing the runtime environment carrier strategy (static global vs. hidden parameter vs. enclosing struct) preserves identical nominal type identity and source-level semantics.
+3. Hidden runtime environment parameters never leak into `meta.struct_field_names` or `meta.struct_field_types`.

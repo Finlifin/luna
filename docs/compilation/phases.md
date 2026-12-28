@@ -1,12 +1,20 @@
-# 编译流水线
+# Compilation Pipeline
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/phases.md)
 
-编译器逐步把源程序变成可以执行的具体实例。它有时只需要知道一个值的类型或契约，有时必须先完成一次编译时计算，才能继续检查后面的代码。
+## Overview
 
-Elaboration 与 comptime 因而交织进行。阶段的划分说明每份产物必须满足什么条件，并不要求先检查完整个程序，再集中执行所有编译时计算。
+A Flurry compiler incrementally transforms source programs into executable concrete instances. Some program constructs require only a value's type or operational contract before checking can proceed, whereas others require completing a compile-time computation before subsequent declarations, arguments, or control-flow branches can even be type-checked.
 
-## 语法
+As a result, elaboration and `comptime` execution are inherently interleaved. The compilation pipeline defines **artifact contracts**—what invariants each intermediate representation must establish and what may legally remain deferred—rather than mandating a rigid batch sequence that finishes checking the entire program before executing any compile-time computation.
+
+This contract-first organization enables three core engineering properties:
+
+1. **Incremental responsiveness**: Definitions whose signatures and contracts are already checked can be queried by callers without eagerly instantiating unrelated modules.
+2. **Sound two-stage checking**: `ordinary` open definitions are validated against their declared contracts at definition time rather than deferring all errors to instantiation sites.
+3. **Target flexibility**: Concrete instances enter Instance Intermediate Representation (IIR) with `comptime`-complete types while retaining structured high-level constructs so host and device projection backends can each perform domain-specific lowering.
+
+## Syntax
 
 ```text
 comptime_function -> pure? comptime fn id(parameter*) (-> result)? clauses? (block | (= expr))
@@ -16,56 +24,93 @@ normal_form_head_application -> expr<argument*>
 attribute -> ^expr
 ```
 
-这些是影响编译阶段的源语言形式。AST、HIR、normalization 结果和 IIR 是编译器表示，不增加用户语法。
+These source constructs directly influence stage boundaries, when computations execute, and what remains symbolic across compilation phases. Internal compiler representations—AST, HIR, normalization results, and IIR—do not introduce additional surface syntax.
 
-## 正式定义
+## Formal Specification
 
-### 检查、计算和实例
+### Checking, Evaluation, and Instantiation
 
-Normalization 按构造的 ordinary/loose 规则检查定义，保存已建立的契约和合法延迟的工作。Instantiation 绑定本次输入，继续所需计算与检查。一次定义检查中的具体调用也可以就地实例化，不必等整份源码处理完毕。
+Compilation separates three distinct semantic activities that cooperate on demand:
 
-检查义务完成不等于表达式已经算出具体值。反过来，某个计算产生了值，也不能使它跳过对应的类型、阶段或资源要求。
+1. **Normalization (definition-site checking)**: Checks a declaration according to its `ordinary` or `loose` checking regime. It validates every required definition-time obligation against the declaration's stated contracts and preserves only the established contracts, stable bindings, and language-permitted deferred work.
+2. **Compile-time evaluation (`comptime` interpretation and invocation)**: Executes compile-time computations whenever their required inputs and control conditions are available and their results are needed for checking, type formation, or code construction.
+3. **Instantiation**: Binds concrete inputs to a checked open definition, resumes any legally deferred computations and obligations, and produces a concrete instance suitable for lowering. A concrete call encountered while checking another definition may be instantiated in place; the compiler does not wait for the entire source tree to finish parsing or normalizing before instantiating that call.
 
-同一次调用中，callee 签名、外围期望及各实参提供的合法信息可以共同约束推断变量，包括后面的实参帮助前面的 lambda。这个信息流不改变普通实参的 runtime 求值次序。
+Two orthogonality invariants govern the interaction between checking and evaluation:
 
-定义端参数、运行时依赖和本次推断新建的未知项分别处理。类型引用一个 runtime 对象，不授权编译器读取该对象未来的内容。
+- **Checking completion does not imply evaluation completion**: A well-checked expression or definition may still depend on `comptime` parameters or deferred computations that await instantiation inputs.
+- **Evaluation completion does not bypass checking**: Producing a concrete `comptime` value does not exempt that value or its surrounding expression from type compatibility, stage discipline, resource accounting, or contract verification.
 
-### 交付边界
+Within a single call site, the callee's signature, the surrounding expected type, and all explicit arguments cooperate bidirectionally to constrain the call's fresh inference variables. For example, a later argument may supply the type needed to check an earlier unannotated lambda. This compile-time information flow strictly affects type and protocol resolution; it never reorders the runtime evaluation order of ordinary arguments.
 
-| 产物 | 必须提供的内容 | 可以保留的内容 |
+### Separation of Symbolic Entity Classes
+
+The pipeline strictly separates three classes of symbolic entities so inference never confuses a rigid contract, a runtime identity, and an ephemeral unknown:
+
+| Entity Class | Origin | Mutability During Inference | Runtime Content Access |
+|---|---|---|---|
+| **Definition-site rigid parameter** | Quantified `where` or `comptime` parameter of an open definition | Fixed; cannot be specialized to satisfy a body operation | Unavailable at definition time |
+| **Runtime-dependent identity** | `quote` runtime parameter or bound runtime object | Fixed to its specific runtime identity; cannot be rebound to another object of the same type | Type checking references identity only; it never reads future runtime contents |
+| **Call-site inference variable** | Fresh unknown created for a specific call or local expression | Solvable within its valid constraints and candidate transaction scope | N/A (resolved before freezing or IIR entry) |
+
+### Checking Regime Obligations Across Stages
+
+| Checking Regime | Normalization (Definition Site) | Instantiation (Call Site) |
 |---|---|---|
-| AST | 源码结构、分组范围、属性附着与来源 | 尚未完成的语义判断 |
-| HIR | 明确的构造种类、绑定与待解析依据、检查上下文 | 尚待 elaboration 的类型、协议与计算 |
-| Normalization 结果 | 必检义务的结果、可用契约、稳定绑定 | 语言允许的残余计算和依赖 |
-| 具体实例 IIR | 已完成的类型 comptime 部分、实例关系、可供目标继续处理的高级操作 | runtime 依赖、控制流、闭包、效应和其他高级特征 |
-| 后端产物 | 已兑现目标接口的代码与相关数据 | 按 runtime 接口规定继续执行的工作 |
+| **`ordinary`** | Must prove every non-deferred operation strictly from declared bounds and contracts; rejects unconstrained generic operations immediately | Substitutes concrete inputs, evaluates legal residuals (`defer`, `inline if`), and verifies `assumes` predicates |
+| **`loose`** | Validates syntax, lexical scope, and statically known parts; preserves open operations as deferred residuals | Executes deferred computations and checks all deferred operations against concrete instantiated types |
 
-IIR 尚未要求采用 SSA。类型中的 comptime 部分已完成，并不要求类型的所有 runtime 依赖变成常量，也不要求所有高级操作已经降成机器指令。
+### Delivery Boundaries
 
-范式头的保留是完成类型计算后的合法结果之一。它不会因为输入具体、结果进入 IIR 或函数标为 pure，就展开为函数体的返回表达式。
+Each pipeline stage defines a strict contract between producer and consumer:
 
-### 失败
+| Artifact | Mandatory Invariants (Must Provide) | Permitted Residuals (May Retain) |
+|---|---|---|
+| **AST** | Source structure, delimited grouping scopes, attribute attachments, and provenance spans | Unresolved names, unverified types, and pending semantic decisions |
+| **HIR** | Canonical construct kinds, resolved or scoped bindings, structured resolution inputs, dedicated `take view` nodes, and checking context | Pending elaboration of types, parameter protocols, trait resolution, and `comptime` computations |
+| **Normalization result** | Completed outcomes of all mandatory definition-time obligations, validated contracts with premises, and stable explicit binders | Language-permitted residual computations (such as `defer` expressions and open-parameter dependent work) and symbolic dependencies |
+| **Concrete instance IIR** | Completed `comptime` portion of every type, resolved instance identities, validated operation interfaces, and high-level structured operations ready for target processing | Valid runtime dependencies with substitutions, structured control flow, closures, algebraic effects, error handling, and other high-level constructs |
+| **Backend artifact** | Target-validated executable code, metadata, and artifacts fulfilling the declared target interfaces | Runtime execution obligations specified by the language and target ABI (value-dependent layout math, effect handling, environment acquisition, runtime checks) |
 
-必需计算失败、ordinary 必检义务未完成、缺少实现证据或依赖无法交付时，不能把占位结果作为成功实例交给后端。允许 IDE 继续分析的错误占位也不能据此生成代码。
+Two critical boundaries distinguish IIR from low-level backend IRs:
 
-合法延迟的工作可以跨定义检查边界保存，但冻结产物不能直接引用本次推断的活动状态。具体区分见[两阶段计算与冻结](staging-and-freezing.md)。
+- **IIR does not require SSA form**: Completing the `comptime` portion of all types does not require lowering loops into CFG basic blocks with phi nodes, flattening closures, eliminating algebraic effects, or turning runtime-dependent type parameters into compile-time constants.
+- **Normal-form heads remain intact**: Preserving a normal-form head application (such as `Identity<u32>` or `Tuple<.Es = Es>`) is a completed type result, not a pending computation. A normal-form head does not unfold into its body's return expression merely because its arguments are concrete, its function is marked `pure`, or the instance enters IIR.
 
-### 阅读路线
+### Demand Classification Across Pipeline Edges
 
-| 文档 | 内容 |
+Not every cross-declaration reference blocks on the same kind of artifact. Distinguishing demand strength prevents unnecessary serialization and false dependency cycles:
+
+| Demand Class | Typical Trigger | Artifact Needed | Blocks on Target Body? |
+|---|---|---|---|
+| **Structural read** | Inspecting a `struct` field list, reading an explicit function signature, or resolving a static `mod` path | Parsed and HIR-lowered header / signature | No |
+| **Contract query** | Checking a call to `is_odd(value - 1)` or checking memory/reachability contracts at a public boundary | Normalized signature, parameter roles, effects, and memory contracts | No |
+| **Concrete value query** | Evaluating `SelectType(true)`, reading a `const` array bound, or running a `comptime` attribute builder | Complete `comptime` evaluation of the target computation | Yes |
+
+### Failure and Isolation Boundaries
+
+Failure handling obeys strict non-contamination rules across every stage boundary:
+
+- **No error placeholders in executable instances**: When a mandatory computation fails, an `ordinary` definition-time obligation remains unsatisfied, required implementation evidence is missing, or a runtime environment cannot be delivered, the compiler must reject the instance. Placeholders synthesized to keep IDE analysis responsive on unrelated declarations must carry failure propagation flags and may never be promoted into valid backend inputs.
+- **No live inference state across freeze boundaries**: Legally deferred computations may cross definition-checking boundaries as frozen residuals, but frozen artifacts must never retain live references to transient inference variables, active wait tickets, continuations, or uncommitted candidate state from the checking session. See [Two-Stage Computation and Freezing](staging-and-freezing.md) for the exact freezing contract.
+- **Provenance preservation on failure**: Any error detected during instantiation, IIR validation, or target lowering must preserve the complete provenance chain linking the definition site, the instantiating call site, and any macro or generated-code origin.
+
+### Reading Map
+
+| Document | Scope |
 |---|---|
-| [源码准备、解析与 HIR](syntax-and-hir.md) | 输入依赖、属性前缀、上下文敏感解析、take view |
-| [Elaboration 与上下文检查](elaboration.md) | 双向信息、刚性参数、实参角色与调用计划 |
-| [局部依赖与暂停](local-dependencies.md) | Goal 边界、观察、等待、唤醒、失败与取消 |
-| [候选求解与提交](candidate-solving.md) | 结构索引、PTC、事务与不可重放的执行 |
-| [两阶段计算与冻结](staging-and-freezing.md) | Interpretation、invocation、残余计算与实例化 |
-| [运行时依赖类型的表示](runtime-dependent-types.md) | 可 intern 的带洞结构、substitution 与环境 |
-| [增量查询与诊断](incremental-queries.md) | 稳定结果、依赖指纹、失效、循环与恢复 |
-| [IIR 与代码交付](iir-and-codegen.md) | 高级实例 IR、类型完成条件及目标降码 |
+| [Source Preparation, Parsing, and HIR](syntax-and-hir.md) | Engineering input dependencies, nested attribute prefixes, context-sensitive delimiter boundaries, and dedicated `take view` lowering |
+| [Elaboration and Contextual Checking](elaboration.md) | Bidirectional constraint flow, rigid parameters vs. solvable unknowns, parameter role routing, and unified call evaluation plans |
+| [Local Dependencies and Suspension](local-dependencies.md) | Goal boundaries, incremental observation, lossless watcher registration, wakeup deduplication, failure propagation, and cancellation |
+| [Candidate Solving and Commitment](candidate-solving.md) | Structural index completeness, PTC boundaries, transaction rollback scope, and non-replayable `comptime` execution boundaries |
+| [Two-Stage Computation and Freezing](staging-and-freezing.md) | `comptime` interpretation vs. invocation, residual freezing, instantiation resumption, and control-dependency preservation |
+| [Representation of Runtime-Dependent Types](runtime-dependent-types.md) | Internable holed `TypeCore`, reference-side substitutions, environment delivery plans, and IIR entry verification |
+| [Incremental Queries and Diagnostics](incremental-queries.md) | Stable reusable results, dependency fingerprinting, invalidation, real cycle detection, error recovery, and FCU `.flimg` persistence |
+| [IIR and Code Delivery](iir-and-codegen.md) | High-level instance IR invariants, type-completion criteria, lowering contracts, and target projection validation |
 
-## 常见示例
+## Common Examples
 
-### 在检查一次调用时求出参数类型
+### Computing a Parameter Type During Call Elaboration
 
 ```flurry
 use std.prelude.*;
@@ -85,25 +130,33 @@ fn keep_selected(
     value
 }
 
-test {
+test select_type_call {
     let result = keep_selected(true, 7i64);
     println("{}", result);
 }
 ```
 
-输出 7。检查 keep_selected 的定义时，主体只把同类型的输入交付为结果，不需要对尚未具体化的类型执行加法。调用提供 true 后，类型计算得到 i64，再检查 7i64 与结果要求。
+This test prints `7`. During normalization of `keep_selected`, the body simply returns `value`, whose deferred type matches the declared return type identically; no operations requiring a concrete integer representation occur at definition time. At the call site, supplying `true` triggers `SelectType(true)` during call elaboration, yielding `i64`, which then checks both `7i64` and `result`.
 
-| 工作 | 取得的信息 |
+| Stage Activity | Established Information |
 |---|---|
-| 检查定义 | wide 是 comptime 输入；参数和结果使用同一延迟类型 |
-| 准备调用 | wide 对应 true，普通实参是 i64 |
-| 计算类型 | SelectType(true) 得到 i64 |
-| 完成调用 | 实参匹配，结果类型确定 |
-| 交付 IIR | 保留普通值的传递；类型里不再等待 SelectType |
+| Normalize `keep_selected` | `wide` is a `comptime bool` parameter; `value` and return type share the identical deferred expression `SelectType(wide)` |
+| Prepare call `keep_selected(true, 7i64)` | Bind `wide` to `true`; observe ordinary argument `7i64` |
+| Evaluate `comptime` type | Invoke `SelectType(true)` and obtain concrete type `i64` |
+| Complete call checking | Verify `7i64` matches `i64`; determine `result` has type `i64` |
+| Deliver concrete IIR | Retain plain `i64` value forwarding; `SelectType` no longer appears as a pending type computation |
 
-若本例传入一个未来才知道的 runtime bool 作为 wide，阶段检查失败。编译器不能为它生成运行时类型工厂来补齐该 comptime 参数。
+#### Rejected Example: Supplying a Runtime Value to a `comptime` Parameter
 
-### 相互递归可以依赖已经给出的签名
+```flurry
+fn runtime_select(flag: bool, x: i64) -> i64 {
+    keep_selected(flag, x)
+}
+```
+
+This declaration is rejected at compile time with a stage mismatch diagnostic. Because `flag` is only known at runtime, it cannot satisfy `comptime wide: bool`. The compiler does not synthesize a runtime type factory or implicit dynamic dispatch wrapper to bridge a `comptime` parameter boundary.
+
+### Mutual Recursion Relies on Declared Signatures
 
 ```flurry
 fn is_even(value: u32) -> bool {
@@ -123,49 +176,171 @@ fn is_odd(value: u32) -> bool {
 }
 ```
 
-两个函数体都可以按对方的签名检查。普通递归调用不要求先在编译时算出对方每次调用的结果。函数体引用环与具体值计算环承担不同的责任。
+Both function bodies check cleanly against each other's declared signatures:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+1. Checking `is_even` issues a **contract query** on `is_odd` (`fn(u32) -> bool`), which completes without inspecting `is_odd`'s body.
+2. Checking `is_odd` issues a **contract query** on `is_even` (`fn(u32) -> bool`), which likewise completes immediately.
+3. Neither body requires a compile-time value from the other, so no cycle exists.
 
-Rust 的 HIR、MIR 也是阶段表示，分别保留不同层次的语言结构。Flurry 的阶段要求还明确区分定义端契约、合法残余计算和类型 comptime 部分已完成的 IIR；不能按名字把 IIR 等同于某种 SSA 表示。[Rust HIR](https://rustc-dev-guide.rust-lang.org/hir.html)、[Rust MIR](https://rustc-dev-guide.rust-lang.org/mir/index.html)
+This contrasts sharply with a concrete `comptime` value cycle (such as two `const` definitions whose initializers mutually evaluate each other), where both declarations issue **concrete value queries** on one another and must be rejected with a concrete cycle diagnostic.
 
-Zig 的 comptime 参数参与实例化，C++ 模板也有推导和替换。Flurry 在 ordinary 定义端仍要求依据契约完成指定检查。C 无对等的这种开放定义检查机制，可用宏或外部生成后检查具体代码。详细对照见[两阶段检查](../comptime/normalization-and-instantiation.md#与-rust--zig--c--c-的关键差异)。
+### Normal-Form Heads Survive Into Concrete IIR Without Unfolding
 
-## 运行时实现设计引导
+```flurry
+pure comptime fn Tagged<T: Type> -> Type {
+    T
+}
 
-生成程序接收普通参数、资源与环境，不在每次调用时重启 elaboration 或 PTC。编译阶段确定的类型计算被消费；语言本来规定的 runtime 检查、Splice 方法工作、效应处理与环境取得仍保留。
+fn pass_tagged(x: Tagged<u32>) -> Tagged<u32> {
+    x
+}
+```
 
-编译器可以改变表示和执行载体，但必须保持源程序的求值次数、次序、控制效果、依赖 identity 和清理责任。类型相同不单独构成任意重排的依据。
+When `pass_tagged` enters concrete IIR:
 
-## 编译器实现引导
+- Every `comptime` computation inside the signature has completed, producing the concrete normal-form head `Tagged<u32>`.
+- The compiler does **not** unfold `Tagged<u32>` into `u32` even though `u32` is concrete and `Tagged` is `pure`.
+- Attempting to pass a plain `u32` directly to `pass_tagged` is rejected as a type mismatch (`u32` vs. `Tagged<u32>`).
 
-### 分层与相互请求
+### Attributes Evaluate Across Elaboration and Inform Lowering
+
+```flurry
+^attrs.packed.byte
+struct CompactHeader {
+    kind: u8,
+    length: u32,
+}
+
+const COMPACT_BYTES = Type.size_of(CompactHeader);
+```
+
+This example demonstrates how an attribute expression crosses multiple pipeline boundaries cleanly:
+
+1. **AST / HIR**: Attaches `^attrs.packed.byte` to `CompactHeader` with full source provenance.
+2. **Elaboration & `comptime`**: Evaluates `attrs.packed.byte` into a `meta.Object` layout directive before computing `Type.size_of(CompactHeader)`.
+3. **Instantiation / IIR**: Fixes `COMPACT_BYTES = 5` (1 byte + 4 bytes with no padding) and preserves the packed layout contract for target lowering so backend field loads emit aligned-safe accesses on every target architecture.
+
+### Interleaved `comptime` and Elaboration Within One Call Site
+
+```flurry
+use std.prelude.*;
+
+pure comptime fn WidthBits(wide: bool) -> u32 {
+    if wide { 64u32 } else { 32u32 }
+}
+
+fn describe_width(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+    label: fn(u32) -> u32,
+) -> u32 {
+    let _ = value;
+    label(WidthBits(wide))
+}
+
+test interleaved_call {
+    let bits = describe_width(false, 9i32, |n| n + 8u32);
+    println("{}", bits);
+}
+```
+
+In `interleaved_call`, elaboration binds `wide = false`, invokes `SelectType(false)` to check `9i32` against `i32`, invokes `WidthBits(false)` to obtain `32u32`, and checks the unannotated lambda `|n| n + 8u32` against `fn(u32) -> u32`—all within the same elaboration region before delivering a concrete IIR instance that outputs `40`.
+
+### End-to-End Pipeline Walkthrough of a Generic Staged Function
+
+Tracing `keep_selected(true, 7i64)` across every pipeline artifact illustrates how invariants tighten progressively from source text to executable code:
+
+| Pipeline Boundary | Concrete State of `keep_selected(true, 7i64)` |
+|---|---|
+| **1. AST** | Preserves exact source tokens, `comptime` / `defer` syntax nodes, call argument spans, and attribute prefixes without resolving `SelectType` |
+| **2. HIR** | Binds `keep_selected`, `SelectType`, `wide`, `value`, and `i64` to declaration/local identities; marks `defer SelectType(wide)` as a deferred type node |
+| **3. Normalization** | Validates `keep_selected` as an `ordinary` definition: `value`'s deferred type identically matches the return type `defer SelectType(wide)`; no concrete arithmetic or layout is demanded at definition time |
+| **4. Frozen Artifact** | Strips all transient solver state; stores immutable `wide` binder, frozen residual `SelectType(wide)`, and proved identity contract (`param_type == return_type`) |
+| **5. Instantiation** | Allocates a fresh instance region for `wide ↦ true`; activates `SelectType(true)` via `comptime` invocation, obtaining `i64`; checks `7i64` against `i64` |
+| **6. Concrete IIR** | Emits concrete `fn(value: i64) -> i64 { value }`; `comptime` parameter `wide` is erased from runtime calling convention, and zero pending `comptime` computations remain |
+| **7. Backend Artifact** | Lowers to native machine code (LLVM or fast dev backend) passing `i64` in a register and returning it directly |
+
+### Error Attribution Matrix Across Pipeline Stages
+
+Because checking, evaluation, and lowering are interleaved, clear diagnostics must attribute each error to its exact responsible stage and origin:
+
+| Failure Kind | Stage Where Detected | Required Provenance Chain |
+|---|---|---|
+| Delimiter ambiguity or malformed attribute prefix | **AST / Parser** | Exact source byte span and enclosing header construct |
+| Unresolved identifier or illegal wildcard re-export | **HIR / Name Resolution** | Source span + import / module chain |
+| Unconstrained operation on rigid `where T` parameter | **Normalization** | Definition site only (independent of call sites) |
+| Stage mismatch (passing runtime value to `comptime` param) | **Call Elaboration / Instantiation** | Call-site argument span + callee `comptime` parameter declaration |
+| `assumes` failure or `meta.compilation.err` inside `inline if` | **Instantiation** | Dual provenance: definition-site guard/assertion + concrete instantiating call site |
+| Pending `comptime` type computation or dangling runtime env | **IIR Validator** | Internal invariant failure diagnostic with offending `TypeRef` origin |
+| Unsupported target intrinsic or ABI layout violation | **Target Projection / Backend** | Intrinsic call span + target configuration triple / package metadata |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: `rustc` similarly uses staged representations such as HIR and MIR to separate syntactic desugaring from control-flow and borrow analysis ([Rust HIR](https://rustc-dev-guide.rust-lang.org/hir.html), [Rust MIR](https://rustc-dev-guide.rust-lang.org/mir/index.html)). Flurry's pipeline additionally distinguishes definition-site checked contracts, frozen residual `comptime` computations, and a high-level IIR whose types are `comptime`-complete while retaining structured control flow, runtime-dependent types, and algebraic effects; IIR should not be equated by name to a CFG or SSA representation.
+- **Zig**: Zig uses `comptime` parameters to drive instantiation-time specialization. Flurry combines `comptime` instantiation with explicit `ordinary` definition-site checking against contracts and non-unfolding normal-form type heads; stage boundaries are therefore defined by both checking regimes and normal-form identity rather than by instantiation-only evaluation.
+- **C and C++**: C++ performs template argument deduction and substitution during instantiation, while C relies on preprocessing macros or external code generation followed by checking concrete translation units. Neither has an equivalent open-definition checking boundary paired with frozen residual `comptime` computations. For detailed user-facing stage comparisons, see [Normalization and Instantiation](../comptime/normalization-and-instantiation.md#design-comparison-across-systems-languages).
+
+## Runtime Implementation Design Guidance
+
+- **No compiler machinery at runtime**: Generated executables receive ordinary arguments, linear/affine resources, and explicitly delivered runtime environments. Runtime calls never re-invoke elaboration, trait search, or the Propositional Type Constraint (PTC) solver.
+- **Consume compile-time work, preserve runtime work**: Completed `comptime` type computations are fully consumed before runtime execution. Explicit runtime checks, `Splice` method runtime work, algebraic effect handling, and runtime environment acquisition remain intact in generated code.
+- **Behavioral equivalence under lowering**: The compiler and backends may transform internal representations and execution carriers, provided they preserve source-specified evaluation counts, evaluation order, observable control effects, runtime dependency identities, and cleanup/drop order. Two expressions having the same result type never authorizes arbitrary reordering or elimination of side effects.
+
+## Compiler Implementation Guidance
+
+### Layered Architecture and Bidirectional Demand
 
 ```mermaid
 flowchart TD
-    A[工程输入与宏准备] --> B[AST]
-    B --> C[HIR]
-    C --> D[Elaboration 与 normalization]
-    D <--> E[Comptime interpretation / invocation]
-    D --> F[冻结检查结果与合法残余计算]
-    F --> G[Instantiation]
+    A["Project Inputs & Macro Prep"] --> B["AST"]
+    B --> C["HIR"]
+    C --> D["Elaboration & Normalization"]
+    D <--> E["Comptime Interpretation / Invocation"]
+    D --> F["Frozen Checked Results & Legal Residuals"]
+    F --> G["Instantiation"]
     G <--> E
-    G --> H[IIR：高级具体实例]
-    H --> I[目标验证与后续降码]
-    I --> J[代码和产物]
+    G --> H["IIR: High-Level Concrete Instances"]
+    H --> I["Target Validation & Lowering"]
+    I --> J["Code & Build Artifacts"]
 ```
 
-回边表示真实的数据需求，不表示反复执行同一份程序。请求分为读取已经存在的结构、只需结果契约、需要具体计算结果三类。只有最后一类必须等待值本身。
+Back-edges in the pipeline diagram represent genuine demand-driven data dependencies, not repeated blind re-execution of the same source program. Every cross-stage request is classified into structural read, contract-only query, or concrete value query; only the third class must wait for evaluation of a concrete value.
 
-静态作用域来自满足无子句限制的 mod、struct、enum、union 定义。模块树、源码发现和宏准备见[代码组织](../code-organization/index.md)。声明身份、包构建实例、类型身份、局部绑定与临时推断变量分别保存，不用同一个数字或字符串承担全部关系。
+Static module and type containers come from `mod`, `struct`, `enum`, and `union` definitions that satisfy the clause-free static-scope rules; module discovery, file layout, and macro preparation follow [Code Organization](../code-organization/index.md).
 
-### 交付检查
+### Separate Identity Domains Inside the Compiler
 
-1. HIR 保留每个构造的语义种类与来源；take view 已按操作种类形成专用节点。
-2. 定义检查完成相应 ordinary 义务，记录可用证据及其前提。
-3. 只冻结合法残余工作，结束本次局部任务，清除活动推断引用。
-4. 实例化完成类型中的 comptime 计算及相应检查，保留正确的 runtime 依赖替换。
-5. IIR 验证高级操作的接口和阶段；目标后端再验证自身支持的操作与表示。
-6. 产物发布前确认目标要求及必检义务完成；失败保留来源链。
+Compiler internals must maintain five distinct identity domains and never conflate them into a single shared integer space or string table:
 
-同一依赖可以只触发一份可复用计算，但不能把不同输入、实例环境或目标配置的工作误合并。编译成本分别统计解析、求解、编译时调用、实例扩展和目标生成，不用 AST 节点数估计全部工作。
+| Internal Domain | What It Identifies | Lifetime Scope |
+|---|---|---|
+| **Declaration identity** | Which item in which package/module was declared | Stable across sessions (via content/path fingerprint) |
+| **Package build instance** | Which target triple, build mode, and tracked configuration applies | Per build configuration |
+| **Type identity** | Canonical `TypeCore`, normal-form heads, and runtime-dependent substitutions | Process-wide (frozen) or per-image (`.flimg`) |
+| **Local binding ID** | Lexical variable, parameter, or capture slot inside one body | Scoped to its enclosing declaration/body |
+| **Transient inference variable** | Ephemeral unknown allocated inside one elaboration region | Destroyed before freezing; never persisted |
+
+### Stage-by-Stage Delivery Verification Checklist
+
+Before handing an artifact across a pipeline boundary, the producer and verifier enforce six sequential gates:
+
+1. **AST -> HIR**: Every construct carries its exact semantic kind and source/generated provenance; every recognized `take view` operation is lowered to its dedicated HIR node kind rather than left as an untyped member lookup.
+2. **HIR -> Normalization**: All mandatory `ordinary` definition-site obligations succeed; acquired evidence and branch premises are recorded explicitly without leaking trial mutations.
+3. **Normalization -> Frozen Artifact**: Only language-permitted residual computations are exported; all local tasks are terminated or cancelled, and zero live solver cells, wait tickets, or continuations escape the local region.
+4. **Frozen Artifact -> Instantiation**: Every `comptime` type computation required by the concrete instance finishes; all runtime-dependent type substitutions bind legally to in-scope parameters, locals, or delivered environments.
+5. **Instantiation -> IIR**: The IIR validator confirms type `comptime`-completeness, operation stage consistency, and well-formed high-level interfaces; target projection backends subsequently validate target-specific capabilities, intrinsics, and representations.
+6. **Backend -> Artifact Delivery**: Before publishing executable or library artifacts, confirm that all target requirements and required safety-tier verification obligations (`safe` / `unsafe` / `verified`) have passed; any failure retains its full provenance chain from definition through instantiation and generated code.
+
+### Sharing, Isolation, and Cost Accounting
+
+Identical pure dependencies may trigger a single shared, reusable computation, but the pipeline must never merge work across distinct inputs, distinct package build instances, distinct runtime environments, or different target configurations.
+
+Compilation performance instrumentation should track costs separately across five buckets:
+
+- **Parsing and HIR lowering**,
+- **Constraint and candidate solving**,
+- **`comptime` interpretation and bytecode invocation**,
+- **Instance expansion and verification**, and
+- **Target code generation and linking**.
+
+Raw AST node count alone never accurately predicts total compilation work in a staged language with `comptime` execution and candidate search.

@@ -1,40 +1,63 @@
-# Self、Itself 与 itself
+# `Self`, `Itself`, and `itself`
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/self-reference.md)
 
-Self 指向词法所属类型；Itself 和 itself 指向当前要求检查的类型与值。这三者的区分使嵌套类型要求中的引用对象始终明确。阅读嵌套要求时，先找名字在哪里绑定，比把它们都理解成“自身”更可靠。
+## Overview
 
-## 语法
+In nested type declarations, trait definitions, and refinement predicates, a single generic word for "the current entity" quickly becomes ambiguous: does it mean the enclosing `struct` or `impl` target, the type currently being scrutinized by a `refines { ... }` clause, or the actual value being checked?
 
-~~~text
-self_param -> self
-self_ref_param -> *self
-itself_param_type -> itself
+Flurry eliminates this ambiguity by giving each reflexive role its own dedicated keyword:
+
+- **`Self`**: the lexically enclosing nominal type, or the implementing subject type of an enclosing `trait` or `impl`.
+- **`Itself`**: the **type** of the innermost explicitly scrutinized subject (in a type refinement checking `T`, `Itself` denotes `T`).
+- **`itself`**: the **value** of the innermost explicitly scrutinized subject (or a receiver relationship slot in a member signature).
+
+When reading nested contracts or generic methods, always locate **where each reflexive name is bound** rather than collapsing all three into an informal notion of "this/self."
+
+## Syntax
+
+```text
+self_param            -> self
+self_ref_param        -> *self
+itself_param_type     -> itself
 itself_ref_param_type -> *itself
-refinement_type -> refines { expr } expr
-~~~
+refinement_type       -> refines { expr } expr
+```
 
-星号接收者表达指针关系；其余表达式同全局语法。
+In parameter lists and function type signatures, the prefix `*` on `*self` or `*itself` expresses a pointer-receiver relationship; all other expressions follow the [Global Syntax](../grammar/syntax).
 
-## 正式定义
+## Formal Definition
 
-| 名字 | 指称 |
-|---|---|
-| Self | 词法所属类型，或 trait/implementation 实现主体 |
-| Itself | 最内层明确受检对象的类型；类型要求检查 T 时指 T |
-| itself | 当前受检值；实际存在值对象时才有普通值绑定 |
+### The Four Reflexive Names Compared
 
-检查类型 T 时，Itself 不因 T 是 Type 值而指向 Type。只有类型要求时，不生成假想运行时实例。
+| Name | Category | Referent | Valid Contexts |
+|---|---|---|---|
+| `Self` | Type | The lexically enclosing type (`struct`, `enum`, `union`), or the implementing subject type of a `trait` / `impl` block | Inside type declarations, `trait`, `impl`, and nested scopes within them |
+| `self` | Value parameter | The receiver value (or `*self` pointer to receiver) of a method | First parameter of an inherent or trait method, and expressions inside that method body |
+| `Itself` | Type | The type of the innermost explicitly scrutinized subject; when a type requirement scrutinizes `T: Type`, `Itself` refers to `T` itself | Inside `refines { ... }` predicates and type-level requirements |
+| `itself` | Value / Receiver slot | Inside a value requirement: the scrutinized value itself. Inside a member signature type: a receiver relationship slot (`itself` or `*itself`) | Value refinements (when an actual value exists) and member signature types |
 
-成员签名里的 itself 和 *itself 是接收者关系槽，说明接收者与受检对象的值关系和指针关系，不是把任意 comptime 值拿来构造指针类型。
+### Four Normative Rules
 
-嵌套要求重新绑定局部受检对象，Self 保持词法含义。没有相应绑定的位置使用这些名字是静态错误。
+1. **No extra meta-level lifting on `Itself`:**
+   When a refinement predicate checks a type parameter `T` (which has type `Type`), `Itself` refers directly to **`T`**—never to `Type`. A refinement over a type checks properties of `T` itself (such as `Type.predicates.is_tuple(Itself)` or `Itself == u32`), not the meta-type `Type`.
 
-## 常见示例
+2. **No fabricated runtime instances in type-only requirements:**
+   When a requirement scrutinizes only a **type** (no runtime or compile-time value object exists at that site), `itself` has **no** ordinary value binding. The compiler never invents a hypothetical runtime instance of `T` to satisfy a stray `itself` reference.
 
-词法 Self 可以用于构造同类结果；方法参数中的精化则可以检查另一个类型：
+3. **Receiver relationship slots (`itself` and `*itself`) in member signatures:**
+   When `itself` or `*itself` appears in a member signature's parameter type position, it acts as a **receiver relationship slot** specifying whether the member consumes the scrutinized receiver by value (`itself`) or takes a pointer to it (`*itself`). It is **not** a mechanism for taking an arbitrary compile-time value and forming a pointer type around it.
 
-~~~flurry
+4. **Lexical preservation of `Self` across nested refinements:**
+   Entering a nested `refines { ... }` block pushes a fresh local binding for `Itself` (and `itself`, if a value is scrutinized) targeting the innermost subject, while **`Self` retains its outer lexical meaning** unchanged. Using `Self`, `Itself`, or `itself` in any scope where no corresponding binding exists is an immediate static error—never deferred to type inference as an unknown identifier.
+
+## Common Examples
+
+### Using `Self` for Construction and `Itself` for Parameter Refinement
+
+Inside `struct Counter`, `Self` denotes `Counter`, allowing `next` to construct a new `Counter` directly. Meanwhile, the parameter refinement on `accepts_tuple` rebinds `Itself` locally to the type of the `value` parameter without affecting `Self`:
+
+```flurry
 struct Counter {
     value: u32,
 
@@ -50,39 +73,114 @@ struct Counter {
 }
 
 test {
-    let counter = Counter { value: 4 }
+    let counter = Counter { value: 4 };
     let next = counter.next();
 
     println("counter: {}", next.value);
     println("tuple accepted: {}", next.accepts_tuple((10u32, true)));
 }
-~~~
+```
 
-两次都输出数值 `5`。`next` 中的 `Self` 是 `Counter`，因此能用命名字段构造结果。`accepts_tuple` 的要求检查元组参数，局部 `Itself` 是该参数的类型；它不会变成 `Counter`，也不会升一层变成 `Type`。
+Both `println` calls output `5`.
 
-下面的调用应因不满足精化要求而拒绝：
+- In `next`, `Self` is `Counter`, so `Self { value: self.value + 1 }` constructs a `Counter`.
+- In `accepts_tuple`, `Itself` inside `refines { ... }` binds to the argument type `(u32, bool)` (`Tuple<u32, bool>`). It neither becomes `Counter` (which remains `Self`) nor lifts up a level to `Type`.
 
-~~~flurry
+### Comparing `Itself` Against the Enclosing `Self`
+
+Because nested refinements leave `Self` intact, a method can require a refined parameter to match the enclosing `Self` type directly:
+
+```flurry
+struct Tag {
+    code: u32,
+
+    fn verify_same_type(
+        *self,
+        candidate: refines { Itself == Self } Any,
+    ) -> bool {
+        true
+    }
+}
+
 test {
-    let counter = Counter { value: 5 }
+    let a = Tag { code: 1 };
+    let b = Tag { code: 2 };
+    println("same: {}", a.verify_same_type(b));
+}
+```
+
+Here, `Itself` is `candidate`'s type (`Tag`) and `Self` is the enclosing `Tag`, so `Itself == Self` holds.
+
+### Rejected Example: Failing a Type Refinement Predicate
+
+Passing a non-tuple argument to `accepts_tuple` is rejected statically:
+
+```flurry
+test {
+    let counter = Counter { value: 5 };
+    -- Compile error: `u32` does not satisfy `Type.predicates.is_tuple(Itself)`.
     counter.accepts_tuple(10u32);
 }
-~~~
+```
 
-整数参数不满足 tuple 分类。这个检查仅要求分类，没有从 `Itself` 虚构一个元组实例或假定它含有几个元素。
+The refinement checks only the tuple classification on `Itself`; it neither fabricates a tuple instance nor assumes a particular tuple length.
 
-普通值 `itself` 只在存在受检值的要求中绑定；成员签名中的 `itself`、`*itself` 则表示接收者关系槽。不要把上面类型要求里的 `Itself` 机械改成小写后当作可读取的对象。
+### Rejected Example: Misusing `itself` Where No Value Exists
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Ordinary value `itself` is bound only when a requirement scrutinizes an actual value; inside a type-only refinement (or in a free function with no `Self` context), referencing an unbound reflexive name is a compile error:
 
-Rust Self 可类比词法实现主体；C++ this 是对象指针，不能类比 Itself 的类型绑定。C 和 Zig 可使用显式接收者参数。[Rust Self](https://doc.rust-lang.org/reference/paths.html#self-1)、[C++ this](https://eel.is/c++draft/expr.prim.this)
+```flurry
+-- Compile error: `Self` is not bound outside a type, trait, or impl block.
+fn orphan_self(x: Self) -> u32 {
+    0
+}
 
-## 运行时实现设计引导
+-- Compile error: `Itself` checks a type (`T: Type`); there is no runtime value `itself` to read.
+fn bad_type_refinement(
+    comptime T: refines { itself == 0 } Type,
+) -> bool {
+    false
+}
+```
 
-类型指称静态消去。itself 仅在存在实际值绑定时对应运行时值；签名接收者槽由选定操作解释，不能生成假想对象。
+Never mechanically lowercase `Itself` to `itself` inside a type requirement expecting a readable object, and distinguish value-refinement `itself` from signature receiver slots (`itself` / `*itself`).
 
-## 编译器实现引导
+### Nested Refinements Rebind `Itself` Locally
 
-分别维护词法主体栈和局部受检对象栈。解析 Itself 先区分类型要求与值要求，避免直接取表达式的 type 而多升一层。
+When one refinement appears inside another (for example, refining a type parameter and then refining a parameter inside a function type), each `refines { ... }` binds `Itself` to its own immediately qualified subject:
 
-进入嵌套要求压入局部绑定，退出恢复；证明与缓存使用稳定绑定身份。未绑定名字在此拒绝，不交推断器猜测。
+```flurry
+fn accept_pair_consumer(
+    f: fn(
+        x: refines { Type.predicates.is_tuple(Itself) } Any
+    ) -> bool,
+) -> bool {
+    f((1u32, 2u32))
+}
+```
+
+The inner `Itself` refers strictly to the type of `x`, never to the enclosing function type `fn(...) -> bool`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust:** Rust's `Self` closely parallels Flurry's lexical `Self` for the enclosing type or `trait`/`impl` subject. Flurry adds `Itself` and `itself` specifically to support first-class inline refinement predicates without overloading `Self`. See [Rust Reference: `Self`](https://doc.rust-lang.org/reference/paths.html#self-1).
+- **C++:** C++'s `this` is a pointer to the current object instance inside a non-static member function; it is not analogous to Flurry's type-level `Itself` binding or lexical `Self` type. See [C++ Draft: `this`](https://eel.is/c++draft/expr.prim.this).
+- **C and Zig:** C has no built-in reflexive receiver keyword; Zig uses explicit receiver parameters (e.g., `self: *Counter`) and `@This()`. Flurry distinguishes lexical type (`Self`), method receiver (`self`/`*self`), scrutinized type (`Itself`), and scrutinized value/slot (`itself`) explicitly in the grammar.
+
+## Runtime Implementation Guide
+
+- **`Self` and `Itself` are completely erased at runtime:** Both resolve statically to compile-time types and emit no runtime representation.
+- **`itself` maps to a runtime value only when a concrete scrutinized value exists:** In a value-level context (such as a verified value predicate), `itself` refers to that concrete runtime or compile-time value.
+- **Receiver slots are lowered through the selected call:** Signature-level `itself` and `*itself` slots instruct receiver adaptation and calling-convention lowering on how the receiver is passed; backends must never allocate or synthesize a dummy object for a receiver slot.
+
+## Compiler Implementation Guide
+
+Maintain **two separate lexical environment stacks** during name resolution and elaboration:
+
+1. **Enclosing subject stack (`Self`):** Pushed upon entering a `struct`, `enum`, `union`, `trait`, or `impl` declaration; never overwritten by nested refinements.
+2. **Scrutinized target stack (`Itself` / `itself`):** Pushed upon entering a `refines { ... }` predicate or type/value requirement, recording explicitly whether the scrutinized subject is a **type-only target** or a **value target** (so resolving `Itself` inspects the target directly rather than taking `expr'type` and accidentally lifting `T: Type` to `Type`), and popped cleanly on exit.
+
+Key invariants for resolution and caching:
+
+- **Stable binding identities:** Assign each pushed `Self` / `Itself` / `itself` binding a unique lexical identity so PTC proofs and query caches distinguish distinct subjects even when their predicate text is identical.
+- **Immediate rejection of unbound names:** Reject any occurrence of `Self`, `Itself`, or `itself` whose corresponding stack is empty (or `itself` when only a type target is active) during name resolution; never pass an unbound reflexive keyword to the type inference engine as a fresh type variable.

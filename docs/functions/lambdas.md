@@ -1,14 +1,21 @@
-# Lambda 与捕获
+# Lambdas and Captures
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/lambdas.md)
 
-lambda 在表达式中创建一个可调用值。它的参数由调用者提供，外部局部值则在创建时进入捕获环境。
+## Introduction
 
-想保留创建时的数值，就捕获值；想观察以后发生的修改，就显式捕获指向相应对象的指针或视图。
+A lambda expression creates an anonymous callable value directly within an expression context. Its explicit parameters are supplied by the caller when the closure is invoked, while outer local variables referenced inside its body enter the closure's capture environment at the moment the lambda expression is evaluated.
 
-## 语法
+Flurry draws an explicit boundary between capturing a value and observing future mutations:
 
-~~~text
+- To preserve the value present at closure creation time, capture the value directly (the default).
+- To observe or perform mutations occurring after creation, explicitly capture a pointer or view referring to the target object.
+
+This design makes ownership transfer, aliasing, and lifetime dependencies visible at the creation site without requiring an implicit borrow-inference mode or a separate capture-list sublanguage.
+
+## Syntax
+
+```text
 lambda -> |anchored_parameter*| (-> expr)? expr
 anchored_parameter -> id | id : expr
 refer -> expr.ref
@@ -16,86 +23,162 @@ deref -> expr.*
 closure_type -> %closure_context expr
 closure_context -> expr | { environment_binding* }
 environment_binding -> id : expr (= expr)?
-~~~
+```
 
-零参数 lambda 写成 `|| expr`。lambda 的参数只允许锚定参数，不能在其参数列表中声明 optional、变参或 implicit；接收 lambda 的函数可以有这些参数种类。
+A zero-parameter lambda is written `|| expr`.
 
-## 正式定义
+### Parameter Restrictions on Lambdas
 
-### 创建与调用
+Lambda parameter lists permit **anchored parameters only** (`id` or `id : Type`). Optional parameters with defaults, variadic parameters, and `implicit` parameters MUST NOT be declared on a lambda itself. When an API needs optional, variadic, or implicit argument protocols, those parameter roles belong on the enclosing or receiving function interface rather than on the lambda literal.
 
-lambda 表达式的求值建立捕获环境，不执行主体。主体在调用时执行。捕获不是把整个主体中所有表达式提前计算一遍，而是取得它将要引用的外部位置及依赖。
+| Parameter Kind | Allowed in `fn` | Allowed in `lambda` | Notes |
+|---|---|---|---|
+| Anchored (`x: T` or `x`) | Yes (`x: T`) | Yes (`x: T` or `x`) | In lambdas, bare `x` omits the type annotation |
+| Optional (`.x: T = default`) | Yes | No | Place optional protocols on receiving functions |
+| Variadic (`...xs: C`) | Yes | No | Place collection protocols on receiving functions |
+| `implicit` | Yes | No | Contextual/implicit inputs belong on `fn` or `quote fn` |
+| `comptime` | Yes | No | `anchored_parameter` syntax omits `comptime` parameter modifiers (comptime closures such as `%{flag: bool} comptime fn() -> Type` are still supported as comptime callables) |
 
-默认按值捕获使闭包的资源责任在创建时确定，从而简化生命周期分析：Copy 值复制，非 Copy 值移动。Clone 不自动调用；需要独立克隆时，先显式取得克隆值，再创建闭包。
+## Formal Definition
 
-| 时刻 | 发生的工作 | 尚未发生的工作 |
+### Creation and Invocation
+
+Evaluating a lambda expression constructs its capture environment and yields a callable value; it does **not** execute the lambda body. The body executes only when the resulting closure is invoked. Capturing does not eagerly evaluate arbitrary expressions inside the body—it acquires only the outer places referenced by the body together with their required dependencies.
+
+Default capture-by-value establishes resource responsibility at creation time, which simplifies lifetime and ownership analysis:
+
+- **`Copy` values**: Copied into the environment at creation time. The original outer binding remains live and independent.
+- **Non-`Copy` values**: Moved into the environment at creation time. Ownership leaves the outer binding immediately, even if the closure is never called.
+- **No implicit `Clone`**: `Clone` is NEVER invoked automatically during capture. Because `Clone` implementations may allocate or perform observable effects, obtaining an independent duplicate requires an explicit `.clone()` call before constructing the lambda.
+
+#### Three Distinct Lifecycle Moments
+
+| Moment | What Happens | What Does NOT Happen |
 |---|---|---|
-| 求值 lambda 表达式 | 取得捕获并建立环境 | 不执行主体的输出、循环或参数计算 |
-| 调用闭包 | 绑定锚定参数，按当前状态执行主体 | 不重新从最初源变量补抓一份捕获 |
-| 环境退出 | 清理仍然持有的捕获责任 | 不为了清理而先执行一次主体 |
+| Evaluating the lambda expression | Acquires captures (copies `Copy`, moves non-`Copy`, records pointer dependencies) and builds the environment | Does not execute body side effects, loops, printing, or parameter computations |
+| Invoking the closure | Binds anchored call arguments and executes the body against the current environment state | Does not re-capture fresh copies from the original outer variables |
+| Environment exit | Cleans up all capture responsibilities still held in the environment (in reverse semantic order) | Does not execute the body in order to trigger cleanup |
 
-主体既可以是一个表达式，也可以是块；返回类型可显式标注，或依据目标及主体取得。参数列表中的裸 id 是参数类型的省略，不是一个 Type 参数声明。局部参数和主体内声明遮蔽外部同名绑定时，以真正解析到的绑定为准。
+#### Body Forms, Type Inference, and Shadowing
 
-### 指针与观察
+- **Body form**: A lambda body may be either a single expression (`|x: u32| x + 1`) or a block (`|x: u32| { ... }`).
+- **Return type**: The return type may be written explicitly (`-> T`) or inferred from the expected target type and body. When a lambda body uses `?` (optional propagation) or `!` (error propagation), those early exits target the lambda's own return type—never the enclosing function.
+- **Bare identifier parameters**: Writing `|value| value + 1` omits the **type annotation** of the parameter `value` so it can be inferred from the surrounding context. A bare identifier in a lambda parameter list is NEVER interpreted as a `Type` parameter declaration.
+- **Lexical shadowing**: If a lambda parameter or a local declaration inside the lambda body shadows an outer binding of the same name, name resolution binds strictly to the inner declaration. The shadowed outer variable is not captured unless referenced outside the shadowed scope.
 
-捕获普通指针复制其表示并保留真实目标依赖，不复制 pointee，也不延长目标生命。通过该指针的后续读取可以看到合法修改后的内容。
+#### Step-by-Step Elaboration of a Lambda Expression
 
-直接引用外部变量的 lambda 不根据主体“只是读了一下”就自动改成借用捕获。共享观察通过显式指针或视图表达。
+Evaluating and checking a lambda expression proceeds through six well-defined stages:
 
-### 最小捕获位置
+1. **Parameter binding**: Bind each anchored parameter into a fresh lambda-local scope, inferring omitted parameter types from any contextual target signature.
+2. **Free-reference discovery**: Resolve all identifiers inside the lambda body; references targeting bindings outside the lambda's local scope become candidate capture demands.
+3. **Minimal place planning**: Normalize built-in field projections to `(root_binding, path)` pairs, verify independent deliverability, deduplicate identical paths, and coalesce overlapping parent/child paths.
+4. **Creation-site acquisition**: Check `Copy` vs. move acquisition for each planned capture at the exact point where the lambda expression is evaluated, updating residual ownership states in the enclosing scope.
+5. **Semantic environment formation**: Assemble the deduplicated captures in first-occurrence lexical order into the closure context `c`, producing the complete closure type `%c fn(P) -> R` (eliminating `%{}` when empty).
+6. **Three-phase summary generation**: Record separate memory-effect, reachability, and resource-transition summaries for environment construction, body invocation, and environment destruction.
 
-对能证明独立交付的内建字段投影，捕获所需的最小位置。判断必须保留类型依赖、对象身份、内存关系和剩余清理要求。
+### Pointers and Observation
 
-同一位置多次使用只捕获一次。存在父子重叠需求时，捕获计划不能产生两份同一非 Copy 责任。若某字段不能独立交付，不能仅凭文本中出现 `object.field` 就把它从整体中拆出。
+Capturing an ordinary pointer (`*T`) copies the pointer representation into the environment and preserves the real reachability dependency on its target object. It does NOT copy the pointee, and it does NOT extend the lifetime of the target object (see [Pointers](../resource-management/pointers.md) and [Reachability](../resource-management/reachability.md)).
 
-用户定义的投影或任意函数调用不因拼写近似字段访问就取得同样的分离证明。更宽捕获也须合法；不满足时拒绝，而不是自动克隆或分配。
+- Subsequent dereferences (`ptr.*`) inside invocations observe any legal mutations performed on the target after closure creation.
+- Directly naming an outer variable inside a lambda body NEVER automatically turns into a borrow capture merely because the body "only reads it." Shared observation is always opt-in via an explicit pointer (`x.ref`) or view.
 
-| 主体对外部位置的需求 | 捕获分析需要确认什么 |
+This rule eliminates hidden action-at-a-distance: reading a plain variable name inside a lambda always means value capture (copy or move), whereas observing live mutable state always shows an explicit pointer or view at the creation site.
+
+#### Value Capture vs. Pointer Capture vs. Explicit Clone
+
+| Mechanism | Syntax at Creation Site | Effect on Outer Binding | Observes Later Outer Writes? | Can Escape Defining Block? |
+|---|---|---|---|---|
+| Default capture of `Copy` value | `\|...\| x` | Outer `x` remains live | No (snapshot at creation) | Yes |
+| Default capture of non-`Copy` value | `\|...\| x` | Outer `x` is moved immediately | No (closure owns `x`) | Yes (if `x` holds no local pointers) |
+| Explicit pointer capture | `let p = x.ref; \|...\| p.*` | Outer `x` stays owned by scope | Yes (reads latest content version) | Only while `x` stays live |
+| Explicit clone before capture | `let c = x.clone(); \|...\| c` | Outer `x` remains live | No (independent duplicate) | Yes (if clone holds no local pointers) |
+
+### Minimal Capture Place
+
+When a lambda body accesses fields of an outer aggregate through built-in field projections, Flurry captures the **minimal place** that can be proven independently deliverable.
+
+To qualify for minimal-place capture, the independence proof must preserve all four of the following:
+1. **Type dependencies** (e.g., dependent fields whose types reference sibling fields cannot be detached from what they depend on).
+2. **Object identity** (the captured path identifies a real sub-place of the root binding).
+3. **Memory relationships** (aliasing, reachability, and pointer provenance remain intact).
+4. **Remaining cleanup requirements** (e.g., if the enclosing aggregate implements `Drop` or requires whole-object finalization, a field cannot be split out without violating the aggregate's destruction contract).
+
+#### Deduplication and Overlap Rules
+
+- **Same place referenced multiple times**: Captured only once. Each use inside the body reads or operates on that single environment field.
+- **Overlapping parent and child references**: If the body references both `pair` and `pair.left`, the capture plan merges them into the enclosing place `pair`. It MUST NEVER generate two separate copies of the same non-`Copy` responsibility.
+- **Non-splittable fields**: If a field cannot be proven independently deliverable, the textual syntax `object.field` alone does not authorize splitting it out of `object`.
+- **User-defined projections and calls**: Method calls, indexing operations, or user-defined getter functions do NOT acquire built-in field-separation proofs merely because their surface syntax resembles field access.
+- **Legality of fallback wider capture**: If minimal capture is unavailable and capture widens to an enclosing place, that wider capture must itself satisfy all move/copy and resource rules. If it does not, the compiler rejects the lambda rather than silently inserting a clone or heap allocation.
+
+#### Capture Demand Analysis Table
+
+| Body Demand on Outer Place | What Capture Analysis Must Verify |
 |---|---|
-| 同一字段读取多次 | 去重为同一捕获；读取本身仍逐次发生 |
-| 两个互相独立的字段 | 分别交付的合法性及剩余对象的清理 |
-| 字段与其整个父对象 | 合并重叠需求，不能生成两份相同责任 |
-| 已取得的普通指针 | 捕获指针及目标依赖，后续访问不捕获 pointee 的值副本 |
-| 通过调用才能得到的位置 | 按实际调用契约分析，不能假装是内建字段路径 |
+| Same field read multiple times | Deduplicate into a single capture; individual reads still occur on each execution |
+| Two mutually independent fields (`a.x` and `a.y`) | Legality of delivering each field independently and cleaning up the remaining unmoved parts of `a` |
+| A field and its enclosing parent (`a.x` and `a`) | Merge overlapping demands into `a`; never create duplicate ownership of the same responsibility |
+| An already-acquired ordinary pointer (`p = x.ref`, body uses `p.*`) | Capture the pointer `p` and its target dependency; subsequent dereferences do not capture a value copy of `x` |
+| A place reached only through a function or method call | Analyze according to the actual call contract; never treat the call as a built-in field projection |
 
-### 捕获次序
+#### Residual State of Partially Moved Outer Aggregates
 
-去重后的首次捕获词法顺序形成环境的语义字段次序。环境的实际布局可以调整，已确认的依赖和可观察清理次序必须保留。清理规则见[闭包环境](closure-environments.md)。
+When minimal-place capture moves a subset of fields out of a local aggregate `pair`, the enclosing scope's move tracker updates `pair`'s residual initialization state (see [Moves and Initialization](../resource-management/moves-and-initialization.md)):
 
-捕获值不同或函数体不同，不按创建位置产生新的名义闭包类型。实际捕获值仍决定运行行为；类型等价不能用来互换不同环境中的对象。
+- The moved field (`pair.left`) enters the `moved_out` state in the enclosing scope and is no longer dropped when `pair` leaves scope.
+- Remaining live fields (`pair.right`) stay independently usable and are cleaned up normally when the enclosing scope exits.
+- Attempting to move or pass `pair` as a whole after `pair.left` has been captured is rejected because `pair` is no longer fully initialized.
+- If `pair` has a custom `Drop` implementation, partial field moves are disallowed because `Drop.drop(*self)` requires a complete, intact `pair`.
 
-## 常见示例
+### Capture Order
 
-### 数值捕获保存创建时的值
+After deduplicating and merging overlapping places, the lexical order of first occurrence in the lambda body defines the **semantic field order** of the closure environment.
 
-~~~flurry
+- Physical memory layout may be reordered by the compiler for alignment or compactness, but all established dependencies and the observable reverse cleanup order MUST be preserved. See [Closure Environments](closure-environments.md) for full cleanup semantics.
+- Different captured values or different lambda bodies do NOT mint distinct nominal closure types per creation site. Two lambdas with compatible signatures and structurally equivalent contexts share the same closure type, while their runtime values remain distinct: type equivalence never authorizes substituting one closure's captured runtime environment for another's.
+
+#### Interaction with `post do` and Tactic Lambdas
+
+When a function declares a `lambda` parameter (enabling trailing `post do` blocks or tactic lambda placeholders such as `_0`), parameter elaboration desugars that surface syntax into an ordinary lambda expression (see [Parameter Elaboration](parameter-elaboration.md)). Once desugared, the resulting lambda obeys the exact same default by-value capture, minimal-place planning, semantic field ordering, and cleanup rules defined in this chapter.
+
+## Common Examples
+
+### Numeric Capture Preserves the Value at Creation Time
+
+```flurry
 test {
-    let offset: u32 = 10;
+    var offset: u32 = 10;
     let add_offset = |value: u32| value + offset;
     offset = 20;
     println("{} {}", add_offset(1), offset);
 }
-~~~
+```
 
-输出 `11 20`。u32 可 Copy，闭包保存的是创建时取得的副本。
+**Output:** `11 20`.
 
-### 指针捕获观察后续修改
+Because `u32` implements `Copy`, `add_offset` receives a snapshot copy (`10`) when constructed. Mutating `offset` to `20` afterward does not affect the captured copy.
 
-~~~flurry
+### Pointer Capture Observes Subsequent Mutations
+
+```flurry
 test {
-    let current: u32 = 10;
+    var current: u32 = 10;
     let source = current.ref;
     let read_current = || source.*;
     current = 20;
     println("{}", read_current());
 }
-~~~
+```
 
-输出 `20`。指针在创建 lambda 之前显式取得。current 仍存活，修改与读取顺序明确。
+**Output:** `20`.
 
-### 创建闭包不执行主体
+Here `source` is explicitly obtained before creating the lambda. `read_current` captures the pointer `source` along with its dependency on `current`. Because `current` remains alive and the write happens cleanly before the read, `read_current()` observes `20`.
 
-~~~flurry
+### Creating a Closure Does Not Execute Its Body
+
+```flurry
 test {
     let label: u32 = 7;
     let action = || {
@@ -105,13 +188,15 @@ test {
     action();
     println("finished");
 }
-~~~
+```
 
-输出 `created`、`body 7`、`finished`。捕获 label 在创建时完成，但输出要等到调用。把整个 lambda 主体当作初始化表达式执行，会改变这一顺序。
+**Output:** `created`, `body 7`, `finished`.
 
-### 创建时就移出非 Copy 捕获
+Capturing `label` happens when `action` is constructed, while printing `"body 7"` waits until `action()` is invoked. Eagerly evaluating the lambda body during initialization would violate this ordering.
 
-~~~flurry
+### Non-`Copy` Captures Move at Creation Time
+
+```flurry
 struct Ticket {
     number: u32,
 }
@@ -125,24 +210,26 @@ test {
     let submit = || finish(ticket);
     submit();
 }
-~~~
+```
 
-ticket 的责任在创建 submit 时进入环境，不等到调用才从外部位置拿走。调用后相应捕获已消耗，不能再用同一责任调用一次 finish。
+Ownership of `ticket` enters `submit`'s environment when `submit` is created—not lazily when `submit()` is invoked. Once `submit()` runs, `ticket` is consumed and cannot be delivered again.
 
-Ticket 没有声明 Copy；只有一个 u32 字段不使它自动可复制。调用能力还取决于闭包主体如何使用环境，见[调用后的状态](closure-environments.md#调用后的状态)。
+Note that `Ticket` does not implement `Copy`: containing only a single `u32` field does NOT make a struct implicitly `Copy`. Whether a closure can be called again depends on how its body uses the environment; see [Post-Call State](closure-environments.md#post-call-state).
 
-~~~flurry
--- 拒绝：ticket 已在创建 submit 时移入环境。
+The following standalone example is rejected because `ticket` was already moved at lambda creation:
+
+```flurry
+-- Rejected: ticket was moved into submit's environment upon creation.
 fn invalid_capture() {
     let ticket = Ticket { number: 8 }
     let submit = || finish(ticket);
     finish(ticket);
 }
-~~~
+```
 
-### 一个字段可以独立进入闭包
+### A Single Field Can Enter a Closure Independently
 
-~~~flurry
+```flurry
 struct Pair {
     left: Ticket,
     right: Ticket,
@@ -157,15 +244,44 @@ test {
     finish(pair.right);
     submit_left();
 }
-~~~
+```
 
-在这个无额外整体依赖的聚合中，两个字段可独立交付，输出 `ticket 2`、`ticket 1`。捕获 left 后，不能把 pair 当作完整值再交付，但 right 仍可使用。
+**Output:** `ticket 2`, then `ticket 1`.
 
-### 显式克隆后再捕获
+In this aggregate without custom whole-struct `Drop` or cross-field dependencies, `pair.left` and `pair.right` can be delivered independently. After `submit_left` captures `pair.left`, `pair` can no longer be moved as a whole, while `pair.right` remains independently usable.
 
-以下是独立例子，不依赖前面的 Ticket 定义：
+By contrast, when an aggregate has a whole-object `Drop` implementation, splitting out one non-`Copy` field would leave the destructor unable to run on a complete object:
 
-~~~flurry
+```flurry
+struct GuardedPair {
+    left: Ticket,
+    right: Ticket,
+}
+
+impl Drop for GuardedPair {
+    fn drop(*self) {
+        println("drop pair {} {}", self.left.number.*, self.right.number.*);
+    }
+}
+
+-- Rejected: GuardedPair requires whole-object Drop, so pair.left cannot be split out
+-- while leaving pair.right independently owned outside the closure.
+fn invalid_split_with_drop() {
+    let pair = GuardedPair {
+        left: Ticket { number: 1 },
+        right: Ticket { number: 2 },
+    }
+    let submit_left = || finish(pair.left);
+    finish(pair.right);
+    submit_left();
+}
+```
+
+### Explicit Cloning Before Capture
+
+The following example is standalone and does not depend on the earlier `Ticket` definition:
+
+```flurry
 struct Ticket {
     number: u32,
 }
@@ -188,15 +304,17 @@ test {
     finish(original);
     action();
 }
-~~~
+```
 
-输出 `clone 7`、`finish 7`、`finish 7`。克隆发生在显式 clone 调用处。闭包取得 captured 的责任，original 仍属于原作用域。Clone 实现可能产生效果，这些效果不应隐藏在捕获规则中。
+**Output:** `clone 7`, `finish 7`, `finish 7`.
 
-### 嵌套闭包在各自创建时取得环境
+Cloning occurs explicitly at `original.clone()`. The closure takes ownership of `captured`, while `original` remains owned by the enclosing scope. Because `Clone` implementations may perform observable effects (such as printing or allocating), those effects are never hidden inside capture semantics.
 
-~~~flurry
+### Nested Closures Acquire Their Environments at Each Creation Point
+
+```flurry
 test {
-    let current: u32 = 3;
+    var current: u32 = 3;
     let source = current.ref;
     let snapshot = || {
         let saved = source.*;
@@ -207,13 +325,15 @@ test {
     let second = snapshot();
     println("{} {}", first(), second());
 }
-~~~
+```
 
-输出 `3 9`。外层闭包保存 source，调用时读取本次内容；内层闭包在那次调用中创建，复制 saved。first 的结果不会因 current 后来改为 9 而变化，second 也不会复用第一次 saved 的局部身份。
+**Output:** `3 9`.
 
-### Lambda 的类型简写
+The outer closure `snapshot` captures `source` and reads `current` on each invocation. Each invocation creates a fresh inner closure that copies that call's local `saved` value by value. Mutating `current` to `9` afterward does not change `first()`, and `second()` creates an independent local `saved` binding with its own identity.
 
-~~~flurry
+### Lambda Type Shorthands and Shadowing
+
+```flurry
 fn apply(value: u32, action: fn(u32) -> u32) -> u32 {
     action(value)
 }
@@ -221,44 +341,195 @@ fn apply(value: u32, action: fn(u32) -> u32) -> u32 {
 test {
     println("{}", apply(5, |value| value + 1));
 }
-~~~
+```
 
-参数类型由目标提供。这里没有环境，lambda 可以接入普通 fn 目标。
+**Output:** `6`.
 
-显式结果类型可以使接口直接可见：
+The parameter type `u32` is inferred from `apply`'s target parameter type. Because the lambda captures nothing, its empty environment is eliminated and it fits the plain `fn(u32) -> u32` target directly.
 
-~~~flurry
+An explicit return type annotation makes the lambda's output contract immediately visible:
+
+```flurry
 test {
     let accepted = |value: u32| -> bool {
         value <= 10
     }
     println("{} {}", accepted(7), accepted(12));
 }
-~~~
+```
 
-输出 `true false`。lambda 的结果类型可写出，参数仍然只使用锚定形式。需要默认参数或参数协议时，把它们放在接收闭包的函数接口上。
+**Output:** `true false`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Shadowing an outer binding with a lambda parameter prevents capturing the outer binding:
 
-Rust 的默认闭包捕获根据使用方式选择借用或移动，move 闭包强制相应的按值取得；Flurry 默认按值，需观察外部对象时显式传递指针或视图。C++ 有按值及按引用捕获形式；Flurry 不据此引入 C++ 捕获列表语法。[Rust capture modes](https://doc.rust-lang.org/reference/types/closure.html#capture-modes)、[C++ lambda capture](https://eel.is/c++draft/expr.prim.lambda.capture)
+```flurry
+test {
+    let value: u32 = 100;
+    let pass_through: fn(u32) -> u32 = |value: u32| value + 1;
+    println("{} {}", pass_through(5), value);
+}
+```
 
-C 可显式打包上下文并传给函数；Zig 可用结构体携带状态。Flurry 的捕获规则直接参与源程序的移动与清理检查。[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig structs](https://ziglang.org/documentation/master/#struct)
+**Output:** `6 100`. Here `pass_through` has an empty capture environment because the inner parameter `value` shadows the outer `value`.
 
-## 运行时实现设计引导
+Declaring non-anchored parameter kinds on a lambda is rejected:
 
-按捕获计划取得每个环境字段。对 Copy 做合法表示复制，对其他位置移交责任；不能在构造结束后仍让源位置承担同一所有权。
+```flurry
+-- Rejected: lambda parameters must be anchored; optional defaults are not allowed here.
+fn invalid_lambda_optional() {
+    let f = |.step: u32 = 1| step + 1;
+    println("{}", f());
+}
+```
 
-若环境构造在中途失败，只清理已经完成取得的字段。闭包主体未调用时，其环境也仍需要清理。捕获指针只保留依赖，不取得 pointee 的独占销毁权。
+When default arguments or parameter protocols are needed, declare them on the function receiving the closure instead.
 
-## 编译器实现引导
+### Overlapping Parent and Field References Merge Into One Capture
 
-1. 解析 lambda 局部参数和局部绑定，识别自由位置引用。
-2. 将合法内建投影表示为根绑定加投影路径；取得每条路径的独立交付依据。
-3. 合并相同位置，处理父子覆盖，保留首次捕获位置与所需依赖。
-4. 检查取值方式、Copy／move、剩余对象状态和 Drop 义务。
-5. 形成有语义次序的环境与独立主体，把自由引用改为环境访问。
-6. 分别计算构造、调用与销毁的内存效果及结果依赖。
+Continuing with `Pair` and `Ticket`:
 
-用投影树合并 m 条引用，总路径长度为 p 时可在 O(p) 结构遍历内完成登记，具体独立性证明另计。不得以类型相同代替位置相同，也不能用字段偏移互异替代所有资源分离条件。
+```flurry
+fn consume_pair(pair: Pair) -> u32 {
+    pair.left.number + pair.right.number
+}
 
-验收覆盖同一捕获多次读取、非 Copy 创建后再用、独立字段、重叠父子捕获、指针目标失效和构造失败清理。
+test {
+    let pair = Pair {
+        left: Ticket { number: 3 },
+        right: Ticket { number: 4 },
+    }
+    let total = || {
+        let preview = pair.left.number;
+        preview + consume_pair(pair)
+    }
+    println("{}", total());
+}
+```
+
+**Output:** `10`.
+
+Even though the body references `pair.left.number` before passing `pair` to `consume_pair`, the capture planner merges the overlapping child (`pair.left`) and parent (`pair`) demands into a single capture of `pair`. Once `total` is created, `pair` is moved in full—attempting to read `pair.right` outside `total` is rejected:
+
+```flurry
+-- Rejected: overlapping capture merged into the whole `pair`, leaving no unmoved fields.
+fn invalid_use_after_merged_capture() {
+    let pair = Pair {
+        left: Ticket { number: 3 },
+        right: Ticket { number: 4 },
+    }
+    let total = || {
+        let preview = pair.left.number;
+        preview + consume_pair(pair)
+    }
+    finish(pair.right);
+    println("{}", total());
+}
+```
+
+### Early Exit (`return`, `?`, `!`) Inside a Lambda Targets the Lambda Body
+
+```flurry
+enum ScaleErr {
+    ZeroFactor,
+}
+
+test {
+    let factor: u32 = 0;
+    let scale = |input: ?u32| -> !ScaleErr ?u32 {
+        if factor == 0 {
+            error ScaleErr.ZeroFactor
+        }
+        let present = input?;
+        present * factor
+    }
+
+    let outcome = scale(5)! {
+        ScaleErr.ZeroFactor => null,
+    };
+    outcome match {
+        null => println("failed or absent"),
+        value? => println("scaled {}", value),
+    }
+}
+```
+
+**Output:** `failed or absent`.
+
+Both `error ScaleErr.ZeroFactor` and `input?` exit the invocation of `scale`—not the surrounding `test` block—and are verified strictly against `scale`'s return type `!ScaleErr ?u32`.
+
+### Deduplicated Multi-Use Capture and Lexical First-Occurrence Order
+
+```flurry
+struct Tag {
+    id: u32,
+
+    fn value(*self) -> u32 {
+        self.id.*
+    }
+}
+
+impl Drop for Tag {
+    fn drop(*self) {
+        println("drop tag {}", self.id.*);
+    }
+}
+
+test {
+    let first = Tag { id: 1 }
+    let second = Tag { id: 2 }
+    let report = || {
+        let a = second.value();
+        let b = first.value();
+        let c = second.value();
+        a + b + c
+    }
+    println("sum {}", report());
+}
+```
+
+**Output:** `sum 5`, `drop tag 1`, `drop tag 2`.
+
+Even though `second` is referenced twice inside `report`, capture analysis deduplicates it into a single environment field. First-occurrence lexical order is `[second, first]`, so reverse-order cleanup on scope exit drops `first` (`drop tag 1`) before `second` (`drop tag 2`).
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust's default closure capture selects shared borrow, mutable borrow, or move based on how the body uses each variable, and uses the `move` keyword to force by-value acquisition ([Rust capture modes](https://doc.rust-lang.org/reference/types/closure.html#capture-modes)). Flurry captures by value by default and expresses shared observation explicitly through pointers or views.
+- **C++**: C++ lambdas provide an explicit capture-list syntax (`[=]`, `[&]`, `[x, &y]`) supporting by-value and by-reference modes ([C++ lambda capture](https://eel.is/c++draft/expr.prim.lambda.capture)). Flurry achieves the same distinction without a separate capture-list grammar by combining default by-value capture with explicit `.ref` pointers and views.
+- **C and Zig**: C packs context manually into a struct passed alongside a function pointer ([C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)), and Zig uses explicit structs to carry state ([Zig structs](https://ziglang.org/documentation/master/#struct)). Flurry integrates capture construction directly into source-level move checking and deterministic cleanup.
+
+## Runtime Implementation Guide
+
+At closure creation time, emit acquisition for each environment field in the capture plan's semantic order:
+
+- For `Copy` fields, copy the legal value representation into the environment slot.
+- For non-`Copy` fields, transfer responsibility from the source place into the environment slot so the source place is no longer responsible for destruction.
+- For captured pointers, copy the pointer representation and retain dependency metadata without taking exclusive destruction ownership of the pointee.
+
+If environment construction can fail partway through (for example, when evaluating an initialization expression alongside captures in a larger construct), clean up **only** the environment fields whose acquisition has already succeeded, in reverse order. If the constructed closure is never invoked, its environment still runs full reverse-order cleanup on scope exit.
+
+## Compiler Implementation Guide
+
+1. **Resolve bindings**: Resolve lambda parameters and inner local declarations to identify all free references to outer places.
+2. **Represent built-in projections**: Express every legal built-in field access as a root binding plus a projection path, and request an independent-delivery proof for each path.
+3. **Merge and deduplicate**: Merge identical paths and coalesce overlapping parent/child paths into a single capture while preserving first-occurrence lexical order and all required dependencies.
+4. **Check acquisition and residual state**: Validate `Copy` vs. move semantics for each captured place, update the residual state of partially moved outer aggregates, and record remaining `Drop` obligations on both the outer scope and the new environment.
+5. **Form environment and lowered body**: Construct the semantically ordered environment context and an isolated callable body in which free references are rewritten to environment field accesses.
+6. **Compute three-phase summaries**: Compute independent memory effects, purity, and result dependencies for construction, invocation, and destruction.
+
+### Complexity and Invariants
+
+Registering `m` free references with total projection path length `p` into a per-root projection tree completes structural merging in `O(p)` traversal time (with independence proofs accounted separately).
+
+Two soundness invariants MUST NEVER be violated during capture analysis:
+- Never treat type equality as place identity (two distinct variables of the same type are distinct captures).
+- Never treat distinct physical byte offsets as sufficient proof of resource separation (whole-object `Drop`, dependent fields, and pointer reachability constraints still apply).
+
+### Acceptance Coverage Checklist
+
+Verification tests for lambda capture must cover at minimum:
+- Repeated reads of the same captured place (deduplicated capture, repeated read).
+- Post-creation use of a moved non-`Copy` outer variable (rejected).
+- Independent capture of disjoint fields of a plain aggregate (accepted) vs. a `Drop`-bearing aggregate (rejected).
+- Overlapping parent and child capture merged into one ownership transfer.
+- Pointer capture whose target storage expires before invocation (rejected).
+- Cleanup of partially acquired fields on construction failure.

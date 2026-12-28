@@ -1,103 +1,211 @@
-# 程序验证与结构化程序观测构想（自举后）
+# Program Verification and Structural Program Observation Vision (Post-Self-Hosting)
+
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/program-verification/design-vision.md)
 
 > [!NOTE]
-> 本文记录 Flurry **一般程序验证（General Program Verification）**、**渐进验证（Gradual Verification）与运行时验证（Runtime Verification）** 以及 **结构化程序观测（Structural Program Observation, SPO）** 的总体架构构想。完整的验证与观测引擎留待编译器自举后再启动正式设计与实现；现阶段仅固定核心方向、与 `safe` 内存效果体系的接口边界以及基础语法约定。
+> This document records Flurry's architectural vision for **General Program Verification**, **Gradual Verification and Runtime Verification (RV)**, and **Structural Program Observation (SPO)**. The full verification and observation engines are scheduled for formal design and implementation after compiler self-hosting. At the current stage, this document fixes the core architectural direction, the interface boundaries with the `safe` memory-effect system, and the surface syntax conventions.
 
 ---
 
-## 一、一般程序验证（OSL + Host Pipeline IIR）
+## 1. General Program Verification (OSL + Host Pipeline IIR)
 
-### 1. 形式化基底与检查位置
+### 1.1 Formal Foundation and Checking Location
 
-- **形式化基底：Outcome Logic + Separation Logic（OSL）**
-  - Flurry 函数原生具备多出口语义：正常交付 `T`、可选 `null`、多标签错误行 `!E1 !E2`、以及验证检查失败路径。
-  - Outcome Logic 的多分支结果分解（$\langle P \rangle\ C\ \langle \Phi \rangle$）与 Flurry 的 `outcomes` 条件分支及错误行天然对应，能为正常出口与各错误出口分别提供精确的后置保证（例如容器扩容失败时保留旧缓冲区与原内容的强失败保证）。
-  - Separation Logic 的分离合取（`*`）与 Frame Rule 为指针、切片与堆容器提供局部内存推理底座。
-- **检查载体：Host Pipeline IIR（具体实例）**
-  - 检查不放在 HIR 或泛型 `BodyIr`，而是放在进入 **host pipeline 的具体 IIR** 上执行：
-    - 此时所有 `comptime` 计算、`inline if`、`quote fn`、CMTT splice、泛型实参、已选 trait / `Drop` / `Allocator` 实现以及宿主目标布局（字长、字段偏移、对齐、零大小类型）均已确定，OSL 只需面对具体布局的一阶堆；
-    - 与此同时，IIR 仍保留结构化控制流（`while` / `if` / `match`）、闭包捕获、显式错误行 `!E` 与资源清理语义，无需从底层 SSA 反推控制结构；
-    - 未来若为 GPU 等设备管线设计专用并发验证器，可在各自 target pipeline IIR 上独立接入，与 host OSL 解耦。
-- **泛型 `verified fn` 的验证策略**
-  - 统一只在具体 host pipeline IIR 实例上检查，不另建泛型层伪 IIR 验证器。
-  - 最终交付产物前，依赖闭包中实际用到的每个 `verified` 实例都须完成目标布局下的真实证明；泛型库作者通过自行编写 test case 触发关键具体实例化的验证。
+Flurry's `verified` tier is designed around a deliberate pairing of program logic and compiler intermediate representation:
 
-### 2. 与 `safe` 内存效果体系的统一接口
+- **Formal foundation: Outcome Logic + Separation Logic (OSL)**
+  - Flurry functions natively exhibit multi-exit semantics: normal value delivery `T`, optional absence `null` (`?T`), multi-label error rows `!E1 !E2` (`![E1, E2]`), and explicit verification check-failure paths.
+  - **Outcome Logic** models multi-branch outcome decomposition ($\langle P \rangle\ C\ \langle \Phi \rangle$), directly matching Flurry's `outcomes` clauses and error rows. This enables a single function contract to express distinct, sharp postconditions for normal delivery and for each individual error exit—for example, a strong failure guarantee proving that a failed container reallocation leaves the old buffer pointer, length, and stored elements completely intact.
+  - **Separation Logic** supplies separating conjunction (`*`) and the Frame Rule, providing local heap reasoning for pointers, slices, arenas, and heap-allocated containers without forcing callers to re-prove invariants over unrelated memory.
 
-`verified` 不要求用户学习一套与 `safe` 割裂的规格语言，而是复用同一套表面构造并在 OSL 中赋予更强解释：
+- **Checking carrier: Host Pipeline IIR (concrete instances)**
+  - Formal verification does **not** execute on HIR or generic `BodyIr`; instead, it executes on concrete **host pipeline IIR** instances:
+    - By the time an instance reaches host pipeline IIR, all `comptime` computation, `inline if` / `inline when` branches, `quote fn` expansions, CMTT splices, generic arguments, selected trait / `Drop` / `Allocator` implementations, and host target layout details (word size, field offsets, alignment, and zero-sized types) are fully resolved. Consequently, the OSL engine reasons over a concrete, first-order heap rather than an open-ended meta-program.
+    - At the same time, IIR retains high-level structured control flow (`while`, `if`, `match`), closure captures, explicit error rows `!E`, and deterministic resource cleanup scopes, avoiding fragile control-flow reconstruction from low-level SSA.
+    - Because checking attaches to a concrete pipeline IIR, future device pipelines (such as GPU concurrency verifiers) can integrate dedicated verification passes on their own target pipeline IIR, cleanly decoupled from host OSL.
 
-| 表面语法 / `safe`（HO-DOSL）概念 | `verified` 层的 OSL 解释 |
-|---|---|
-| `ptr'refcell` | 单格权限断言 `ptr ↦{π} v`（`read` 对应分数权限 $0 < \pi \le 1$，`write`/`kill` 对应独占权限 $\pi = 1$） |
-| `ptr'refcell(b..e)` | 迭代分离合取 $\bigast_{i \in [b, e)} (\text{ptr} + i \mapsto\{\pi\} v_i)$ |
-| `x'reach` | 值 `x` 携带外部依赖片段的抽象足迹谓词 $\text{Reach}(x)$ |
-| 私有容器 `spec fn` 视图（如 `vec.buffer()`） | 抽象分离谓词；在私有字段可见模块内通过 take view 显式展开/折叠，跨边界靠公开 `lemma` 推理 |
-| `.immortal`（含 `.constant`/`.global`） | 持久只读/全局共享堆区 $\mathcal{H}_{\text{immortal}}$ |
-| `sub_view(V1, V2)` | 足迹包含蕴涵 $\text{Foot}(V_1) \subseteq \text{Foot}(V_2)$ |
-| `separated(V1, V2)` | 分离合取 `P(V1) * Q(V2)`，启用 Frame Rule |
-| `CapFact(V, ReadOnly \| Writable \| Align(N))` | 分数读权限 $\exists \pi.\, V \mapsto\{\pi\} \_$、独占写权限 $V \mapsto\{1\} \_$ 与对齐纯算术前提 $\text{addr}(V) \bmod N = 0$ |
-| `CallSpec` 与 `f(a)'call_outcomes` / `f(a)'call_view` | 高阶 OSL 规范三元组 $\langle P_{\text{req}} \rangle\; f(a)\; \langle \Phi_{\text{outcomes},\,\text{ret\_view}} \rangle$ |
-| `outcomes` 分支与 `!E` | OSL 多出口 outcome 断言 $\Phi_1 \oplus_o \Phi_2$ |
+- **Verification strategy for generic `verified fn`**
+  - Generic `verified` functions are checked uniformly at their concrete host pipeline IIR instantiations rather than through a separate, approximate generic-level pseudo-IIR verifier.
+  - Before any final artifact is delivered, every `verified` instance reachable in its dependency closure must hold a valid proof under the target layout.
+  - Generic library authors exercise and validate key instantiations during development by writing test cases that instantiate their generic `verified` APIs with representative concrete types and allocators.
+
+#### Why Host Pipeline IIR Beats Earlier or Later Stages
+
+| Candidate Stage | What Is Resolved | Why It Is (or Is Not) Chosen for OSL |
+| --- | --- | --- |
+| HIR / Generic `BodyIr` | Syntax, scopes, abstract trait bounds | Unresolved comptime branches, abstract layouts, and uninstantiated `Drop` / `Allocator` impls force a much heavier higher-order meta-logic |
+| **Host Pipeline IIR (chosen)** | Comptime, generics, selected impls, concrete target layout, structured control flow, explicit `!E` and cleanup scopes | Exact first-order heap layout plus intact structured control flow and multi-exit boundaries; naturally decouples host OSL from future device pipelines |
+| Low-level SSA / LLVM IR | Lowered basic blocks, flattened stack slots, erased error rows | Structured loops, `outcomes`, and cleanup scopes are lost and would have to be heuristically reconstructed |
+
+---
+
+### 1.2 Unified Interface with the `safe` Memory-Effect System
+
+Writing `verified` code does not require learning a second specification language disconnected from `safe`. Instead, `verified` reuses the exact same surface views and contract constructs as `safe` (HO-DOSL) and gives them a stronger, full OSL interpretation:
+
+| Surface Syntax / `safe` (HO-DOSL) Concept | OSL Interpretation in the `verified` Tier |
+| --- | --- |
+| `ptr'refcell` | Single-cell points-to permission assertion `ptr ↦{π} v` (`read` corresponds to fractional permission $0 < \pi \le 1$; `write` and `kill` require exclusive permission $\pi = 1$) |
+| `ptr'refcell(b..e)` | Iterated separating conjunction $\bigast_{i \in [b, e)} (\text{ptr} + i \mapsto\{\pi\} v_i)$ |
+| `x'reach` | Abstract footprint predicate $\text{Reach}(x)$ describing the external memory slices reachable through `x` |
+| Private container `spec fn` views (e.g., `vec.buffer()`) | Abstract separation predicate; explicitly unfolded and folded via take-view inside modules with private field visibility, and reasoned about across module boundaries via public `lemma` declarations |
+| `.immortal` (including `.constant` and `.global`) | Persistent read-only or globally shared heap region $\mathcal{H}_{\text{immortal}}$ |
+| `sub_view(V1, V2)` | Footprint containment implication $\text{Foot}(V_1) \subseteq \text{Foot}(V_2)$ |
+| `separated(V1, V2)` | Separating conjunction `P(V1) * Q(V2)`, enabling application of the Frame Rule |
+| `CapFact(V, ReadOnly \| Writable \| Align(N))` | Fractional read permission $\exists \pi.\, V \mapsto\{\pi\} \_$, exclusive write permission $V \mapsto\{1\} \_$, and pure alignment arithmetic precondition $\text{addr}(V) \bmod N = 0$ |
+| `CallSpec` and `f(a)'call_outcomes` / `f(a)'call_view` | Higher-order OSL specification triple $\langle P_{\text{req}} \rangle\; f(a)\; \langle \Phi_{\text{outcomes},\,\text{ret\_view}} \rangle$ |
+| `outcomes` branches and `!E` | OSL multi-exit outcome assertion $\Phi_1 \oplus_o \Phi_2$ |
 
 > [!IMPORTANT]
-> Flurry 的普通 `*T` 允许顺序别名，因此翻译到 OSL 时**不得**仅凭形参出现两个 `*T` 就隐式构造分离合取 `*`。只有具备显式 `separated` 契约、非重叠结构体布局或已证不相交区间时，才拆入分离合取。
+> Ordinary Flurry pointers `*T` allow sequential aliasing. When lowering a signature to OSL, the verifier **must never** synthesize a separating conjunction `*` simply because two parameters both have pointer type `*T`. Memory cells may be split into a separating conjunction only when backed by an explicit `separated` contract, non-overlapping struct field layout, or proven disjoint address ranges.
 
-### 3. 表面语法与诊断标签约定
+#### Conceptual Example: Explicit Separation and Strong Failure Outcomes
 
-- **`asserts` 与 `assumes` 对偶**：
-  - `asserts` 用于在函数体中书写要求静态证明的断言或证明提示步骤；
-  - `assumes` 用于引入条件事实或衔接运行时动态验证。
-- **`unfold` / `fold` 作为 take view**：
-  - 抽象分离谓词的展开与折叠复用全局 `expr'view` 语法（如 `self'unfold` / `self'fold` 或指定谓词名 `self'unfold(inv)`），不引入散落的专用语句关键字，也避免自动盲目展开递归谓词导致求解发散。
-- **统一 `:label` 诊断标签**：
-  - `requires`、`ensures`、`case`、`asserts`、`assumes`、`invariant`、`decreases` 均支持附加 `:label`（如 `case:need_realloc`、`requires:in_bounds`、`ensures:sorted`、`invariant:prefix_ok`、`decreases:remaining`），用于在验证失败或反例报告中直接定位到具体子句。
-- **验证引擎路线构想**：
-  - 采用 **OSL 符号堆执行（Symbolic Execution） + 一阶 SMT 后端** 的分层路线：符号堆执行沿 IIR 结构化控制流维护符号堆权限与多 outcome 分支，直接精确定位缺失权限或未折叠谓词的源码行；剥离后的纯算术、量词、`Seq`/`Set` 与 `spec fn` 义务交由 SMT 求解并回收具体反例。
+The sketch below shows how `safe` view predicates (`separated`, `CapFact`), `'old` snapshots, labeled clauses, and multi-exit `outcomes` work together in one vocabulary:
 
-### 4. 代数效应与 `verified` 的边界
+```flurry
+verified fn write_slot(dst: *u64, src: *u64)
+where
+    requires:distinct separated(dst'refcell, src'refcell),
+    requires:readable CapFact(src'refcell, ReadOnly),
+    requires:writable CapFact(dst'refcell, Writable),
+    ensures:copied dst.* == src'old.*,
+    ensures:src_unchanged src.* == src'old.*,
+{
+    dst.* = src.*;
+}
+```
 
-- `verified` **支持 direct passing** 风格的代数效应（本质为显式环境传值，不引入任意非局部 continuation 恢复）。
-- `verified` **不支持非 direct passing（一般可恢复 delimited continuation）的代数效应**——一般可恢复效应与分离逻辑的完整形式化结合仍属学术界未解问题。
-- 当 `verified` 代码与非 direct passing 代数效应交互时，两者边界通过 **`assumes`** 衔接，由下述渐进验证与运行时验证基础设施承担跨边界条件的动态核验。
+Without `requires:distinct separated(dst'refcell, src'refcell)`, `dst` and `src` could alias the same cell. The verifier refuses to frame `src'refcell` across `dst.* = src.*` unless disjointness is stated or proved from distinct struct fields or disjoint slice intervals.
+
+Similarly, for a fallible container operation such as buffer growth, OSL separates the normal and error outcomes cleanly:
+
+```flurry
+-- Conceptual sketch of strong failure guarantee via labeled `outcomes`
+verified fn reserve_exact(buf: *RawBuf, needed: usize) -> !AllocErr void
+where
+    requires:valid buf.inv(),
+    outcomes {
+        case:ok => ensures:grown buf.cap() >= needed and buf.len() == buf'old.len(),
+        case:need_realloc => ensures:preserved
+            buf.ptr() == buf'old.ptr() and buf.len() == buf'old.len(),
+    },
+{
+    buf'unfold(inv);
+    ...
+    buf'fold(inv);
+}
+```
 
 ---
 
-## 二、渐进验证、运行时验证与结构化程序观测（SPO）
+### 1.3 Surface Syntax and Diagnostic Label Conventions
 
-### 1. 为什么需要渐进验证（Gradual Verification）
+To keep verification diagnostics actionable and proof scripts predictable, the surface layer establishes four core conventions:
 
-Flurry 作为系统级语言具有完整的底层能力、动态分派、并发、FFI 与一般代数效应，不可能也不应要求对整个程序做全静态形式化证明。因此验证体系采用**渐进验证（Gradual Verification）**：
+- **Duality of `asserts` and `assumes`**:
+  - `asserts` introduces a static proof obligation or intermediate proof hint inside a function body; the verifier must prove it from the current symbolic state.
+  - `assumes` introduces a conditional fact or establishes an explicit boundary to runtime dynamic verification (see Section 2).
 
-- 静态可证的部分在 `safe`（确定性受限片段）或 `verified`（OSL + SMT）中静态消除检查；
-- 跨越非静态边界（如非 direct passing 代数效应、复杂运行时不变量、硬件/系统交互、未验证外部组件）时，通过 **`assumes`** 交给**运行时验证（Runtime Verification, RV）**动态验证引擎；
-- **结构化程序观测（Structural Program Observation, SPO）** 是 RV 体系下的一种核心动态观测手段，借助平台 eBPF 等机制对被观测程序实施低开销、同源的运行时观测与采样。
+- **`unfold` and `fold` as view-taking expressions**:
+  - Expanding and re-packing abstract separation predicates reuses Flurry's postfix `expr'view` syntax—for example, `self'unfold`, `self'fold`, or a named predicate form such as `self'unfold(inv)` and `self'fold(inv)`.
+  - Reusing view-taking avoids introducing scattered statement-only keywords and keeps predicate unfolding explicit, preventing automatic blind unfolding of recursive predicates from causing solver divergence.
+  - Inside the defining module (where private fields are visible), methods unfold a container's abstract predicate, manipulate its raw pointers or slices, and fold the predicate back before returning. Across module boundaries, callers treat the predicate abstractly and reason through exported `lemma` declarations.
 
-### 2. SPO 的核心特征与三角色架构
+- **Unified `:label` diagnostic tags**:
+  - Every verification clause and statement—`requires`, `ensures`, `case`, `asserts`, `assumes`, `invariant`, and `decreases`—accepts an optional `:label` suffix (such as `case:need_realloc`, `requires:in_bounds`, `ensures:sorted`, `invariant:prefix_ok`, or `decreases:remaining`).
+  - When a proof fails or the SMT backend returns a counterexample, diagnostics report the exact `:label` alongside the source span, identifying which sub-obligation failed without forcing developers to decode raw solver output.
 
-与传统 eBPF 程序（需手写独立 C 代码、BTF 偏移与 ringbuf 反序列化协议，与目标程序语义割裂）不同，**SPO 的观测代码与被观测程序完全同源**，共享同一套 Flurry 类型、枚举、字段布局与编译管线。
+  ```flurry
+  verified fn sum_prefix(xs: Slice<u32>, count: usize) -> total: u64
+  where
+      requires:in_bounds count <= xs.len(),
+      ensures:non_negative total >= 0u64,
+  {
+      var i: usize = 0usize;
+      var acc: u64 = 0u64;
+      while i < count {
+          invariant:prefix_ok i <= count;
+          decreases:remaining count - i;
+          acc = acc + xs[i].as(u64);
+          i = i + 1usize;
+      }
+      acc
+  }
+  ```
 
-SPO 将观测执行划分为三个协作角色：
+- **Layered verification engine architecture**:
+  - The engine follows a two-layer **OSL Symbolic Heap Execution + First-Order SMT Backend** design:
+    1. **Symbolic heap execution** steps directly along structured host IIR control flow, tracking symbolic heap permissions, generations, and multi-outcome branches. Permission mismatches, missing `separated` evidence, or un-unfolded predicates are pinpointed directly at the offending IIR statement and source line.
+    2. **First-order SMT solving** receives the stripped pure obligations—arithmetic, quantifiers, mathematical `Seq`/`Set` properties, and `spec fn` axioms—and feeds concrete counterexample models back into labeled diagnostics.
 
-1. **被观测者（Observed Program）**：在关键位置声明具名采样点，并在执行至采样点时准备对应参数。
-2. **采样程序（Sampler，内核态执行）**：部署于 eBPF 等内核态探针管线，在采样点就地执行轻量过滤、聚合与有限状态更新，避免无关事件跨越内核/用户态边界。
-3. **观测者（Observer，用户态执行）**：接收采样程序送出的精简事件数据，执行完整用户态逻辑（日志输出、持久化、复杂统计、外部告警或交互式诊断）。
+---
 
-*(结合 Flurry 的纯度分析与 Pipeline Projection，未来可探索由编译器将单一观测定义中的纯过滤/有限状态转移自动投影到内核态采样管线，将含 `system()` I/O 的逻辑保留在用户态观测者中。)*
+### 1.4 Boundary Between Algebraic Effects and `verified`
 
-### 3. 同源采样点：函数模板与层级路径规范
+Flurry's algebraic effect system supports both direct-passing handlers and general resumable delimited continuations. The `verified` tier draws a sharp, principled boundary between the two:
 
-采样点采用 Flurry 既有的**函数模板（`template fn`）**设计，以类型系统严格保证“被观测者准备参数”与“观测者消费参数”两端签名完全一致。
+- **Direct-passing algebraic effects are supported**: Direct-passing effects pass handler environments explicitly as values without capturing or resuming arbitrary non-local continuations. Their control flow remains first-order and structured, so OSL handles them cleanly within host pipeline IIR.
+- **Non-direct-passing (general resumable delimited continuation) effects are not supported in `verified`**: Combining general multi-shot or arbitrarily resumable delimited continuations with separation logic remains an open research problem, and Flurry does not attempt an unsound approximation.
+- **Bridging the boundary with `assumes`**: When `verified` code interacts with components that use non-direct-passing algebraic effects, the boundary is explicitly declared via `assumes`, delegating preservation of cross-boundary invariants to the gradual verification and runtime verification infrastructure described below.
 
-采样点路径遵循三段式层级结构：**`object_path.motion.moment`**
-- `object_path`：被观测对象在系统结构中的层级路径（如 `GPUDevice.cluster.cta.sm.warp`）；
-- `motion`：该对象上发生的语义动作（如 `decode_instruction`、`execute`、`resume`）；
-- `moment`：动作所处的精确观测时刻（如 `before`、`after`、`error`）。
+| Effect Execution Strategy | Allowed in `verified`? | Verification Mechanism |
+| --- | --- | --- |
+| Pure / no effects | Yes | Full static OSL + SMT |
+| Direct-passing algebraic effects (`^attrs.effects.direct_passing`) | Yes | Explicit environment passing in host pipeline IIR + OSL |
+| General resumable delimited continuations | No (direct static proof) | Cross-boundary `assumes` checked by synchronous RV gate |
 
-以下以一个 GPU 硬件仿真器为例展示 SPO 观测者的形态构想：
+---
+
+## 2. Gradual Verification, Runtime Verification, and Structural Program Observation (SPO)
+
+### 2.1 Motivation for Gradual Verification
+
+As a systems programming language, Flurry provides direct hardware control, dynamic dispatch, concurrency, FFI, and general algebraic effects. Requiring full static formal proof across an entire program is neither realistic nor desirable in systems engineering. Flurry therefore adopts **Gradual Verification**, letting teams combine static proof and dynamic checking smoothly along explicit boundaries:
+
+1. **Static verification**: Properties within the decidable memory-effect fragment are discharged in `safe` (HO-DOSL), while deeper functional and heap invariants are discharged statically in `verified` (OSL + SMT), eliminating runtime overhead.
+2. **Dynamic verification at explicit boundaries**: Properties crossing non-static boundaries—such as non-direct-passing algebraic effects, intricate runtime invariants, hardware/OS interactions, or unverified external components—are stated explicitly with `assumes` and delegated to the **Runtime Verification (RV)** engine.
+3. **Same-source observation via SPO**: **Structural Program Observation (SPO)** serves as a core low-overhead observation substrate under RV, leveraging platform mechanisms such as eBPF to sample and monitor target programs without detaching observation logic from the program's type definitions.
+
+### 2.2 Core Properties and Three-Role Architecture of SPO
+
+Conventional eBPF workflows require authoring standalone C programs, manually reconciling BTF field offsets, and maintaining separate ring-buffer deserialization schemas—creating semantic drift between the observed program and its instrumentation. By contrast, **SPO observation code is completely same-source with the observed Flurry program**: both share the same Flurry types, enum discriminants, memory layouts, and compilation pipeline.
+
+SPO partitions runtime observation into three collaborating roles:
+
+1. **Observed Program**: Declares named sampling points at semantically meaningful locations and prepares the typed arguments when execution reaches each point.
+2. **Sampler (kernel-space execution)**: Deployed onto kernel-space probe pipelines (such as eBPF), executing lightweight filtering, aggregation, and bounded state updates directly at the sampling point so irrelevant events never cross the kernel/user-space boundary.
+3. **Observer (user-space execution)**: Receives the distilled event stream from the sampler and executes full user-space logic—structured logging, persistence, rich statistical analysis, external alerting, or interactive diagnostics.
+
+| Role | Execution Domain | Typical Responsibilities | Overhead Profile |
+| --- | --- | --- | --- |
+| **Observed Program** | Target process / simulator / service | Declares sampling points and exposes typed arguments | Near-zero when unattached; minimal probe preparation when attached |
+| **Sampler** | Kernel-space probe pipeline (e.g., eBPF) | In-place predicate filtering, counter aggregation, bounded FSM updates | Filters irrelevant traffic before any user-space copy |
+| **Observer** | User-space monitor process | Logging, persistence, complex analytics, external alerts, interactive diagnostics | Runs only on distilled events emitted by the sampler |
+
+> *(Future direction: Combining Flurry's purity analysis with [Pipeline Projection](../pipeline-projection/index.md), the compiler can explore automatically projecting the pure filtering and bounded finite-state transitions of a single observation definition into the kernel-space sampler pipeline while keeping logic that performs `system()` I/O in the user-space observer.)*
+
+### 2.3 Same-Source Sampling Points: Function Templates and Hierarchical Paths
+
+Sampling points build directly on Flurry's existing **function template (`template fn`)** facility (see [Function Templates](../functions/templates.md)). Using templates guarantees at the type-system level that the observed program (which supplies arguments) and the observer (which consumes them) agree on exact parameter names, types, and layouts.
+
+Sampling point paths follow a uniform three-part hierarchical naming convention:
+
+```text
+object_path.motion.moment
+```
+
+- **`object_path`**: The structural path of the observed entity within the system hierarchy (for example, `GPUDevice.cluster.cta.sm.warp`).
+- **`motion`**: The semantic action occurring on that entity (for example, `decode_instruction`, `execute`, or `resume`).
+- **`moment`**: The exact lifecycle point of that action being observed (for example, `before`, `after`, or `error`).
+
+The following example sketches an SPO observer attached to a GPU hardware simulator:
 
 ```flurry
--- decode_instruction 是仿真器定义的采样点，遵循 object_path.motion.moment 路径规范。
--- 被观测者在仿真代码位置准备参数，观测者经由函数模板复用同一签名消费参数。
+-- `decode_instruction` is a sampling point defined by the simulator following the
+-- `object_path.motion.moment` naming convention.
+-- The observed program supplies arguments at the simulation site, and the observer
+-- reuses the exact same signature through `use` template instantiation.
 fn oh_my_little_gpu_observer use GPUDevice.cluster.cta.sm.warp.decode_instruction.after {
     return while not (cluster_id, cta_id, sm_id, warp_id) matches (0, 0, 0, 0);
 
@@ -107,14 +215,34 @@ fn oh_my_little_gpu_observer use GPUDevice.cluster.cta.sm.warp.decode_instructio
 }
 ```
 
-### 4. 跨采样时间的结构化组织（待自举后深入设计）
+Because `oh_my_little_gpu_observer` instantiates the simulator's sampling-point template via `use`, any layout change to `decoded_instruction` or coordinate change in the simulator is caught immediately at compile time rather than silently corrupting a binary trace buffer.
 
-单点采样仅能观察孤立时刻；真正的程序观测与运行时验证往往需要**跨采样时间**关联多个时刻与状态（如 `before` → `after` 时延、跨指令时序协议、跨越代数效应挂起/恢复区间的不变量保持）。自举后将围绕以下方向展开结构化设计：
+### 2.4 Cross-Sampling-Time Structured Organization (Post-Self-Hosting Design)
 
-1. **沿 `object_path` 树状层级的结构化作用域挂载**：
-   - 将有状态观测者挂载到路径前缀（如 `GPUDevice.cluster.cta.sm.warp` 或 `GPUDevice.cluster.cta`），自动以层级实例身份作为状态关联键，并在父/当前对象退出时自动收尾清理，消除传统 eBPF 中手工维护全局 HashMap 带来的状态泄漏与拼键样板。
-2. **跨时间协议的结构化表达（Monitor Automaton）**：
-   - 支持以顺序结构化控制流（例如等待某采样点触发、在时间窗内排斥违规事件直至结束事件到达）描述时序协议，并由编译器降码为无界外循环的确定性有限状态机，既适配 eBPF verifier 约束，又直接充当 Runtime Verification 的监控自动机。
-3. **异步观测模式与同步 `assumes` 验证门禁的严格区分**：
-   - **观测模式（Observational / Async）**：用于追踪、仿真观测与性能诊断，采样端经 ringbuf 异步推送，优先保证对被观测者的极低侵入；
-   - **验证门禁模式（Enforcing / Sync）**：用于支撑 `verified` 边界上的 `assumes`（例如确认跨越非 direct passing 代数效应期间目标区域未被篡改），须保证状态判定在采样点同步更新、在 `assumes` 处同步读取，且在缓冲区满或事件丢失时遵循 **fail-closed** 原则保守判为验证失败，绝不静默放行。
+Single-point sampling captures isolated instants, whereas real-world observability and runtime verification frequently correlate events across time—measuring `before` → `after` latency, enforcing multi-instruction ordering protocols, or verifying that an invariant survives across an algebraic effect suspend/resume interval. Post-self-hosting design will focus on three structural mechanisms:
+
+1. **Hierarchical scope mounting along `object_path`**:
+   - Stateful observers mount onto a structural path prefix (such as `GPUDevice.cluster.cta.sm.warp` or `GPUDevice.cluster.cta`).
+   - The runtime automatically uses the hierarchical instance identity as the state correlation key and tears down attached observer state when the target object or its parent scope exits—eliminating the manual global `HashMap` key-packing boilerplate and state leaks common in ad-hoc probe code.
+
+2. **Structured cross-time protocols (Monitor Automaton)**:
+   - Temporal protocols are authored as sequential structured control flow—for example, waiting for a start sampling point, forbidding a violating event within the active window, and completing upon an end event.
+   - The compiler lowers these structured protocols into deterministic finite-state machines without unbounded outer loops, simultaneously satisfying kernel eBPF verifier constraints and serving directly as Runtime Verification monitor automata.
+
+3. **Strict separation between Asynchronous Observation and Synchronous `assumes` Verification Gates**:
+
+| Mode | Purpose | Event Transport & Timing | Overflow / Event-Loss Policy |
+| --- | --- | --- | --- |
+| **Observational / Async** | Tracing, simulator inspection, performance diagnostics | Asynchronous ring-buffer push from sampler to user-space observer; minimizes intrusion on observed program | Best-effort delivery; drop counters may be recorded without halting the program |
+| **Enforcing / Sync** | Backing `assumes` on `verified` boundaries (e.g., checking that a memory region was not modified across a non-direct-passing algebraic effect) | State updated synchronously at sampling points and read synchronously at the `assumes` boundary | **Fail-closed**: buffer exhaustion or lost events conservatively trigger verification failure; never silently passes |
+
+#### End-to-End Boundary Flow for `verified` + Non-Direct-Passing Effects
+
+When a `verified` function must cross a non-direct-passing effect boundary:
+
+1. Before suspending, the `verified` caller establishes its pre-boundary state and registers the monitored invariant scope.
+2. While external code runs across the non-direct-passing handler, the **Enforcing / Sync** monitor updates its deterministic state synchronously at each relevant mutation sampling point.
+3. Upon resumption, the `verified` function executes `assumes:region_intact ...`, which performs a synchronous read against the monitor gate.
+4. If the monitor confirms no violation occurred and no events were dropped, verification soundness carries forward (`gradual_sound`); if a violation occurred or any monitor event was lost, execution halts immediately with a named verification failure (fail-closed).
+
+This strict separation guarantees that asynchronous telemetry can never masquerade as formal evidence for a `verified` contract, while synchronous enforcement preserves soundness across every gradual boundary. For the formalized soundness model of gradual checks and synchronous monitor availability, see [Lean Semantics and OSL Verification Design](lean-osl.md).

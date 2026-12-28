@@ -1,89 +1,136 @@
-# 实现选择与结构索引
+# Implementation Resolution and Structural Indexing
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/traits/implementation-resolution.md)
 
-当多个 implementation 同时适用于一个查询时，语言需要一种确定性的选择规则。Flurry 采用结构精度作为选择依据：实现头中暴露的类型结构越具体，优先级越高。这种方式基于类型结构本身，而非依赖声明顺序或附加注解。
+## Overview
 
-同一个接口可以为整个类型族提供实现，也可以为其中一种形态提供更精确的实现。选择依据是类型已经暴露的结构；要求负责判断实现是否适用。
+When multiple implementations of the same trait could apply to a query, a language must resolve the winner deterministically without relying on fragile heuristics such as source declaration order or ad-hoc priority annotations. Flurry selects implementations using **structural specificity**: the more concrete normalized type structure exposed by an implementation's head, the higher its priority.
 
-更长的 requires 不会使实现优先。先找到一个能够工作的实现，也不意味着编译器可以忽略尚未排除的更精确实现。
+A single interface can therefore provide a general implementation for an entire type family while simultaneously offering specialized implementations for more refined structural shapes. Resolution splits responsibilities cleanly:
 
-## 语法
+- **Structural specificity** ranks competing implementations based strictly on exposed normalized type structure.
+- **`requires` clauses** govern **applicability**, never priority.
 
-~~~text
+Adding more `requires` constraints never makes an implementation more specific, and finding an applicable low-specificity implementation never authorizes the compiler to commit before ruling out every potentially applicable higher-specificity candidate.
+
+## Syntax
+
+```text
 impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl expr clauses? { (definition | statement)* }
 requires_clause -> requires expr
 normal_form_head_application -> expr<argument*>
-~~~
+```
 
-## 正式定义
+## Formal Definition
 
-### 匹配与适用性
+### Matching, Normal-Form Subjects, and Applicability
 
-查询包含主体、完整 trait 实例、所需 phase 和合法实现环境。实现头先与查询的已知形态匹配，再检查参数关系和 requires。定义端的量化参数保持刚性；该次查询新建的推断变量可以求解。
+An implementation query consists of four components:
 
-匹配只观察合法的归一形态和已证明关系。普通类型工厂按实际结果处理，不因名字出现在实现头中就成为可逆、单射的构造子。
+1. A **subject type** (normalized to its legal observable form);
+2. A **complete trait instance** (declaration identity plus semantic arguments, some of which may still be inference variables);
+3. A **required phase** (`runtime` or `comptime`);
+4. The **legal implementation environment** (visible implementation world plus local generic bounds).
 
-查询 normal-form 主体上的方法不要求先证明其底层存储结构。没有取得结构视图时，
-仍以原有的头和参数查询实现，再检查该实现的适用性；不能把未知视图当成类型相等，
-也不能展开函数体来继承返回类型的成员。这同时适用于静态成员和按值接收者。
-真正需要字段布局、指针读取或资源权限的操作仍须满足各自的证明要求。
+Resolution matches each candidate implementation's head against the query's known structure, then checks parameter relations and `requires` clauses. Quantified parameters belonging to the enclosing generic definition remain **rigid** (cannot be unified arbitrarily), whereas fresh inference variables created for the current query may be solved.
 
-normal-form 类型的固有 impl 由该头的声明包拥有，例如 meta 可以声明
-`impl List<T> where T`。本地类型作为外包头的参数，不授予该头的实现权限；
-也不能通过展开工厂取得返回类型的固有成员。
+Matching observes only legal normalized forms and established type relations. Ordinary compile-time type factories are evaluated to their actual results; the compiler never treats an ordinary function name appearing in an implementation head as an invertible, injective type constructor.
 
-候选适用性首先受用户实现的主体范围约束，见[接口声明](declarations.md)。替换后的主体若不允许用户 impl，该用户候选被排除；主体仍未知时保留资格义务。通配实现不能无条件证明所有类型都具备该接口。语言内建的能力按各自规则处理，不经由禁止的用户实现绕行。
+#### Normal-Form Subjects Without a Structural View
 
-候选有三种适用性：已经适用、已被排除、仍未决。没有证明要求，不等于证明要求为假。尚未交付环境的开放实现，还需要完成[依赖绑定](../type/substitution-inference.md)。
+Querying a member or trait on a **normal-form subject** (such as `Tuple<...>` or `List<T>`) does **not** require first proving its underlying storage representation:
 
-### 结构精度
+- Without an explicit structural view, the compiler queries implementations directly using the original normal-form head and arguments, then checks candidate applicability.
+- An unknown structural view is never treated as type equality, and the compiler never unfolds the normal-form function's body to inherit members from its return type.
+- This rule applies identically to static members and by-value receivers.
+- Operations that genuinely require field layout, pointer dereferencing, or resource permissions must still discharge their own proof obligations independently.
 
-结构精度来自 normalized 类型 IR 的统一深度分解。每次增加深度，展开所有尚未到达具体叶子的同层结构；已经到达的具体叶子保留。实现头中的未知参数限制能够统一展开到的深度。
+Inherent implementations of a normal-form type belong exclusively to the defining package of that normal-form head—for example, `meta` may declare `impl List<T> where T`. Passing a local type as an argument to a foreign normal-form head grants no implementation rights on that head, and unfolding a factory never grants access to the return type's inherent members.
 
-用 ◇ 表示分析中的通配槽，它不是源语言 Any：
+#### Subject Eligibility and Three-Valued Applicability
 
-~~~text
-实现头                         结构键                         精度
-T                              ◇                              0
-Box<T>                         Box<◇>                         1
+Every candidate is checked against the user-implementable subject boundary defined in [Interface Declarations and Contracts](declarations.md):
+
+- If a candidate's substituted subject falls outside the allowed user-implementation subjects (such as a closure type or CMTT type), that user candidate is **excluded**.
+- If the subject is still unknown (an unbound parameter or unsolved inference variable), the compiler retains an explicit eligibility obligation; a blanket implementation (`impl Tr for T where T`) can never unconditionally prove that *every* type implements `Tr`.
+- Language-built-in capabilities follow their own rules and never bypass prohibited user implementations.
+
+Every candidate evaluates to one of three applicability states:
+
+| Applicability State | Meaning | Effect on Selection |
+|---|---|---|
+| **Applicable** | Head matches, subject is eligible, and all `requires` obligations are proved | Eligible to win if no higher-specificity candidate is applicable or pending |
+| **Excluded** | Head mismatch, ineligible subject, or a `requires` obligation is proved false | Eliminated from competition |
+| **Pending (`Unknown`)** | Match, eligibility, or a `requires` obligation cannot yet be decided | Blocks committing any lower- or equal-specificity candidate |
+
+Failing to prove a `requires` clause does **not** prove it false; it leaves the candidate `Pending`. Moreover, an open implementation whose runtime dependencies have not yet been supplied must still complete [Substitution and Dependency Delivery](../type/substitution-inference.md) after selection.
+
+### Structural Specificity
+
+Structural specificity is computed by **uniform-depth decomposition** of the normalized type IR. Each depth increment unfolds all non-leaf compound nodes at the current frontier simultaneously while preserving every concrete leaf already reached. Any unresolved parameter in the implementation head caps the uniform depth to which the entire head can be unfolded.
+
+Using `◇` to denote an analysis wildcard slot (strictly an internal indexing symbol, not source-level `Any`):
+
+```text
+Implementation Head             Structural Key                  Specificity
+T                               ◇                               0
+Box<T>                          Box<◇>                          1
 Box<Pair<T, U>>                 Box<Pair<◇, ◇>>                 2
 Box<Pair<i32, u32>>             Box<Pair<i32, u32>>             3
-Pair<Box<T>, U>                 Pair<◇, ◇>                     1
+Pair<Box<T>, U>                 Pair<◇, ◇>                      1
 Pair<Box<T>, i32>               Pair<Box<◇>, i32>               2
-~~~
+```
 
-这里 Box、Pair 是分析用的名义构造子。精度计算保留声明身份与参数位置，具体值叶子也按其合法身份保留。某个分支较深，不允许越过另一分支的未知槽单独继续提高整棵头的精度。
+Notice the critical uniform-depth property illustrated by the final two rows:
 
-重复变量、逻辑 refine、额外 trait 要求不增加结构精度。`Pair<T, T>` 与 `Pair<T, U>` 因而同精度；前者多出的等式只影响适用性。
+- In `Pair<Box<T>, U>`, the right child `U` is already an unresolved parameter at depth 1. Even though the left child `Box<T>` has additional structure underneath, that deeper branch cannot leap past `U`'s unknown slot to raise the whole head's specificity—its structural key stops at `Pair<◇, ◇>` with specificity `1`.
+- In `Pair<Box<T>, i32>`, the right child is the concrete leaf `i32` (no unknown slot at depth 1), allowing the frontier to advance uniformly to depth 2: `Pair<Box<◇>, i32>` with specificity `2`.
 
-### 选择与冲突
+Specificity preserves nominal declaration identities, argument positions, and concrete compile-time value leaves. By contrast, **repeated variables, logical refinements, and additional trait bounds never increase structural specificity**: `Pair<T, T>` and `Pair<T, U>` both yield `Pair<◇, ◇>` at specificity `1`. The extra equality `A == B` implied by `Pair<T, T>` constrains applicability only.
 
-对同一主体和完整接口实例，选择适用候选中结构精度最高者。同精度的独立实现若有共同适用实例，就是冲突；同桶但真实头互斥的实现可以共存。
+#### What Affects Structural Specificity vs. Applicability Only
 
-比当前适用者更精确的候选仍未决时，不能提交当前候选。同精度候选也必须全部排除或完成冲突判断。ordinary/loose 的检查责任沿用[两阶段检查](../comptime/normalization-and-instantiation.md)；允许延迟不允许最终交付留下未决选择。
+| Feature in `impl` Header / Clauses | Increases Structural Specificity? | Role in Resolution |
+|---|---|---|
+| Concrete nominal type constructor at uniform depth (`Box<◇>` vs. `◇`) | **Yes** | Refines the structural key and increments depth |
+| Concrete leaf type or value replacing an open parameter (`Sample<i32>` vs. `Sample<T>`) | **Yes** | Unlocks deeper uniform-depth expansion |
+| Concrete structure hidden behind a shallower sibling open parameter (`Pair<Box<i32>, U>`) | **No** | Capped at depth `1` (`Pair<◇, ◇>`) by sibling `U`; checked during exact head matching |
+| Repeated type parameter (`Pair<T, T>` vs. `Pair<A, B>`) | **No** | Adds an equality constraint affecting applicability only |
+| Additional `requires` clauses or trait bounds (`where T :- Copy + Eq`) | **No** | Filters applicability; never outranks an unconstrained peer at the same depth |
+| Logical refinements on value parameters | **No** | Checked by PTC / verification for applicability only |
+| Source declaration order or `use` import order | **No** | Strictly irrelevant to candidate ranking |
 
-接口实参尚未知时，应把候选的替换分开求解。不同完整接口实例之间的推断歧义，不等于同一接口实例内部的实现冲突；不能让第一次试探永久固定接口参数，再排除其他解。
+### Selection, Pending Blocking, and Conflict Detection
 
-### 特化可覆盖性与摘要隔离（DR-0013 B1）
+For a fixed subject and complete interface instance:
 
-支持按结构精度特化时，低精度/通配实现（其主体尚未闭合、仍可能被更高精度实现覆盖）必须遵守两条健全性隔离规则：
+1. **Highest specificity wins**: Among applicable candidates, the candidate with the strictly highest structural specificity is selected.
+2. **Same-specificity overlap is a conflict**: Two independent implementations at the same structural specificity that share any common applicable instance are a coherence conflict. Two implementations that land in the same structural bucket (for example, `Pair<Box<i32>, U>` and `Pair<Vec<i32>, U>`, both in `Pair<◇, ◇>`) may coexist if their full heads or constraints are provably disjoint.
+3. **Pending higher-specificity candidates block commitment**: If any candidate with higher specificity than the currently best applicable candidate remains `Pending`, the compiler **must not** commit the lower-specificity candidate. Likewise, all equal-specificity candidates must be resolved (either excluded or verified disjoint) before committing.
+4. **Two-phase checking discipline**: Deferred resolution in `ordinary` vs. `loose` checking follows [Normalization and Instantiation](../comptime/normalization-and-instantiation.md). Deferral is permitted while generic inputs are still symbolic, but no unresolved selection may remain at final delivery.
+5. **Isolated solving for unknown trait arguments**: When a query leaves interface arguments open as inference variables, each candidate's substitution must be solved in an isolated transaction. Ambiguity across distinct complete interface instances is an inference ambiguity, not an intra-instance implementation conflict; a first trial match must never permanently bind interface inference variables and hide valid competing solutions.
 
-1. **关联类型保持符号化**：除非该实现或对应 `assoc` 成员显式标注 `final`（或主体本身已达最大精度/闭合不可再特化），在泛型定义端的 `ordinary` 归一化中，可覆盖实现的关联类型保持抽象符号 `T.as(Tr).Assoc`，不得提前归约为通配实现体的右端类型；仅当特化选择最终提交后才展开为选中实现的关联类型。
-2. **禁止继承可覆盖实现体的隐式摘要**：多态调用点与跨包边界只能依据 `trait` 声明本身承诺的契约（显式 `pure`、效应行、内存效果与结果保证），或依据单态化后最终确定的非可覆盖特化体计算优化/验证摘要；绝不能将低精度通配实现体碰巧满足的隐式纯度、`memory(none)` 或 `willreturn` 摘要泄漏给可能被特化覆盖的调用方。
+### Specialization Overridability and Summary Isolation (DR-0013 B1)
 
-### 名称来源
+Allowing structural-specificity specialization introduces a classic soundness hazard: generic code type-checked against a low-specificity wildcard implementation might later be instantiated with a concrete type that hits a higher-specificity override. Flurry closes this hazard with two mandatory isolation rules (DR-0013 B1):
 
-实现精度仅在已经确定的接口来源内比较。两个不同 trait 的同名方法，不以实现头更精确者获胜。
+1. **Symbolic associated types**: Unless an implementation or its specific `assoc` item is explicitly marked `final` (or the subject head is already closed at maximum specificity and cannot be specialized further), any overridable implementation's associated type **remains an abstract symbol** `T.as(Tr).Assoc` during generic definition-site `ordinary` normalization. It is never eagerly reduced to the wildcard implementation's right-hand type; expansion occurs only after specialization commits to a final implementation.
+2. **No inheriting implicit summaries from overridable bodies**: Polymorphic call sites and cross-package boundaries may rely **only** on contracts explicitly promised by the `trait` declaration itself (explicit `pure`, error rows, effect rows, memory effects, and postconditions), or on summaries computed *after* monomorphization from a final non-overridable specialization body. The compiler must never leak incidental `pure`, `memory(none)`, or `willreturn` summaries inferred from an overridable wildcard implementation body to callers that could later dispatch to a more specific override.
 
-未限定的 comptime 成员查找先按 [pure comptime 来源优先级](../comptime/the-comptime-phases-of-traits.md#同名方法的-comptime-来源优先级)确定接口来源；这是跨来源的阶段规则，不把较粗的 pure comptime 实现与另一 trait 的较精确实现放进同一个结构排序。来源已固定后，本章的未决、缺相和冲突处理照常适用。接收者视角和解引用路径的次序见[适配](../type/receiver-adaptation.md)。
+### Interface Name Source Separation
 
-## 常见示例
+Structural specificity operates strictly **within** a single already-identified trait source. If two distinct traits both define a method named `describe`, a more specific implementation head on `TraitA` never defeats a less specific head on `TraitB` during unqualified lookup.
 
-整个类型族有一个实现，i32 元素还有更精确的实现：
+In compile-time contexts, unqualified member lookup first applies the `pure comptime trait` source-priority layer defined in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md). That layer is a cross-source phase rule, not a cross-trait specificity comparison: it never mixes a coarse `pure comptime trait` implementation and a fine ordinary trait implementation into one structural specificity ordering. Once the interface source is fixed, all pending, missing-phase, and conflict rules of this chapter apply normally. Receiver view and dereference adaptation order are specified in [Receiver Adaptation](../type/receiver-adaptation.md).
 
-~~~flurry
+## Common Examples
+
+### Specialization by Structural Specificity
+
+A general implementation covers the whole `Sample<T>` family, while a more specific implementation specializes `Sample<i32>`:
+
+```flurry
 trait Describe {
     fn describe(*self) -> str;
 }
@@ -114,13 +161,13 @@ test {
     println("{}", signed.describe());
     println("{}", flag.describe());
 }
-~~~
+```
 
-输出 `signed sample`、`sample`。第二份实现的头保留了具体 i32 叶子，因此精度更高。两份实现都在 Describe 定义包中，包归属不构成额外障碍。
+This prints `signed sample` and `sample`. `Sample<T>` has structural key `Sample<◇>` (specificity `1`), whereas `Sample<i32>` preserves the concrete `i32` leaf (specificity `2`). Both implementations reside in `Describe`'s defining package, so package ownership is satisfied.
 
-下例独立展示应被拒绝的重叠：
+### Rejected Example: Repeated Variables Do Not Increase Specificity
 
-~~~flurry
+```flurry
 trait Classify {
     fn classification(*self) -> u32;
 }
@@ -147,29 +194,222 @@ where A, B
         2
     }
 }
-~~~
+```
 
-两份头都归入精度 1 的 `Pair<◇, ◇>`；`Pair<i32, i32>` 同时满足它们。重复 T 不提高优先级，因此这两份声明不能共存。诊断应展示共同实例，而不是仅报告“落入同一桶”。
+Both implementation heads map to `Pair<◇, ◇>` at specificity `1`, and `Pair<i32, i32>` satisfies both simultaneously. Repeating `T` adds an equality constraint (`A == B`), not structural depth, so the two implementations conflict and cannot coexist. Diagnostics must present a common witness instance (such as `Pair<i32, i32>`) rather than merely reporting that both fell into the same index bucket.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Step-by-Step Resolution Walkthrough
 
-Rust 的普通 trait 实现要求避免不允许的重叠；Flurry 明确定义不同结构精度的优先关系。C++ 模板特化和受约束声明也有选择机制，但其约束偏序不是这里的统一深度精度。[Rust implementations](https://doc.rust-lang.org/reference/items/implementations.html)、[C++ constraints](https://eel.is/c++draft/temp.constr)
+Suppose the implementation world contains three implementations of `Describe`:
 
-C 无对等实现选择机制，可显式选择函数或生成代码；Zig 可在 comptime 代码中检查类型并分支。Flurry 的选择规则由语言统一规定。[C11 §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)
+1. `impl Describe for T where T` — key `◇`, specificity `0`;
+2. `impl Describe for Sample<T> where T` — key `Sample<◇>`, specificity `1`;
+3. `impl Describe for Sample<i32>` — key `Sample<i32>`, specificity `2`.
 
-## 运行时实现设计引导
+Resolution behaves across four distinct query shapes as follows:
 
-已完成选择的静态调用不需要运行时枚举实现。requires 若是实例化前提，必须在相应检查边界兑现，不能偷偷降成“运行时不满足就尝试下一个 impl”。
+| Query Subject | Candidates Retrieved | Specificity-2 Result | Specificity-1 Result | Specificity-0 Result | Final Decision |
+|---|---|---|---|---|---|
+| `Sample<i32>` | `#3`, `#2`, `#1` | `#3` Applicable | (not needed) | (not needed) | Commits `#3` |
+| `Sample<bool>` | `#3`, `#2`, `#1` | `#3` Excluded (`bool != i32`) | `#2` Applicable | (not needed) | Commits `#2` |
+| `Sample<U>` (rigid generic `U`) | `#3`, `#2`, `#1` | `#3` **Pending** (`U` might instantiate to `i32`) | `#2` Applicable | `#1` Applicable | **Deferred** until instantiation (`#3` blocks committing `#2`) |
+| `Sample<?X>` (open inference var) | `#3`, `#2`, `#1` | `#3` **Pending** (`?X` unconstrained) | `#2` Applicable | `#1` Applicable | **Pending** until `?X` is determined |
 
-依赖对象内容可以影响方法执行，但不能借此改变已选 implementation 身份。
+Notice the third row: inside a generic function `fn report(s: *Sample<U>) where U`, the compiler knows `Sample<U>` matches `#2`, yet `#3` (`Sample<i32>`) cannot be proved inapplicable for arbitrary `U`. Because `#3` has strictly higher specificity (`2 > 1`), the compiler refuses to eagerly commit `#2` or inline `#2`'s body at the generic definition site; instead, concrete selection occurs once `U` is instantiated.
 
-## 编译器实现引导
+### Same-Bucket Disjoint Implementations (Valid Coexistence)
 
-### 建立结构键
+Two implementations that share the same structural key and specificity coexist cleanly whenever their full heads are provably disjoint:
 
-以下伪代码中 cut 只操作准入的归一结构：
+```flurry
+trait Summary {
+    fn tag(*self) -> str;
+}
 
-~~~text
+struct Alpha {}
+struct Beta {}
+struct Boxed where T { item: T }
+struct Pair where A, B { first: A, second: B }
+
+-- Both heads stop at key `Pair<◇, ◇>` (specificity 1) because `U` is open at depth 1.
+-- However, their full heads `Pair<Boxed<Alpha>, U>` and `Pair<Boxed<Beta>, U>`
+-- have an empty intersection (Alpha != Beta), so both coexist legally.
+impl Summary for Pair<Boxed<Alpha>, U>
+where U
+{
+    fn tag(*self) -> str { "alpha_pair" }
+}
+
+impl Summary for Pair<Boxed<Beta>, U>
+where U
+{
+    fn tag(*self) -> str { "beta_pair" }
+}
+
+test {
+    let a = Pair<Boxed<Alpha>, u32> { first: Boxed<Alpha> { item: Alpha {} }, second: 1 }
+    let b = Pair<Boxed<Beta>, u32> { first: Boxed<Beta> { item: Beta {} }, second: 2 }
+    println("{} {}", a.tag(), b.tag());
+}
+```
+
+Both declarations reside in the same `Pair<◇, ◇>` index bucket, yet overlap checking proves unsatisfiability of `Boxed<Alpha> == Boxed<Beta>` and admits both implementations.
+
+### Isolated Interface-Argument Inference vs. Overlap Conflicts
+
+When a trait itself is parameterized and the query leaves the trait argument open, multiple matching implementations for *different* trait arguments constitute an inference ambiguity—never a coherence conflict:
+
+```flurry
+trait ParseInto where Target {
+    fn parse(*self) -> Target;
+}
+
+struct RawText {
+    text: str,
+}
+
+impl ParseInto<u32> for RawText {
+    fn parse(*self) -> u32 { 42 }
+}
+
+impl ParseInto<bool> for RawText {
+    fn parse(*self) -> bool { true }
+}
+
+test {
+    let raw = RawText { text: "42" }
+    -- Valid: explicit interface instance or expected type uniquely selects Target.
+    let n: u32 = raw.as(ParseInto<u32>).parse();
+    let flag: bool = raw.as(ParseInto<bool>).parse();
+    println("{} {}", n, flag);
+    -- Rejected as inference ambiguity (NOT a coherence conflict):
+    -- let unknown = raw.parse();
+}
+```
+
+Because each candidate solves its substitution in an isolated rollback frame, trying `ParseInto<u32>` never permanently binds the open `Target` inference variable to `u32` and hides `ParseInto<bool>`.
+
+### Overridable vs. `final` Associated Types (DR-0013 B1)
+
+```flurry
+trait Tag {
+    assoc Repr: Type;
+}
+
+struct Wrap where T {
+    inner: T,
+}
+
+-- Overridable wildcard impl: `Wrap<T>.as(Tag).Repr` stays symbolic in generic code.
+impl Tag for Wrap<T> where T {
+    assoc Repr: Type = u32;
+}
+
+-- Specialized override changes `Repr` to `u64` for `Wrap<i32>`.
+impl Tag for Wrap<i32> {
+    assoc Repr: Type = u64;
+}
+
+-- Rejected at generic definition site: cannot assume `Wrap<T>.as(Tag).Repr == u32`
+-- because `T = i32` overrides `Repr` to `u64`.
+-- fn bad_generic(x: Wrap<T>.as(Tag).Repr) -> u32 where T { x }
+```
+
+If the wildcard implementation instead marked `final assoc Repr: Type = u32;`, then no specialization could override `Repr`, allowing generic `ordinary` normalization to reduce `Wrap<T>.as(Tag).Repr` to `u32` safely.
+
+Similarly, under the second DR-0013 B1 rule (summary isolation), even if an overridable wildcard implementation happens to have an effect-free, read-only body, a generic caller parameterized over `T` cannot assume `pure` or `memory(none)` unless the `trait` declaration itself declares those guarantees:
+
+```flurry
+trait Compute {
+    -- Note: not declared `pure fn`.
+    fn run(*self) -> u32;
+}
+
+struct Job where T {
+    payload: T,
+}
+
+-- Overridable wildcard body happens to perform no side effects.
+impl Compute for Job<T> where T {
+    fn run(*self) -> u32 { 0 }
+}
+
+-- Specialized override performs I/O or mutation allowed by `Compute.run`.
+impl Compute for Job<i32> {
+    fn run(*self) -> u32 {
+        println("running i32 job");
+        1
+    }
+}
+
+-- Polymorphic callers of `job.run()` rely strictly on `Compute.run`'s declared contract,
+-- never on an inferred purity summary leaked from `Job<T>`.
+```
+
+### Normal-Form Subject Resolution Without Structural Unfolding
+
+Querying an inherent method or trait on a normal-form head uses that head's nominal identity and arguments directly rather than unfolding the underlying compile-time function body:
+
+```flurry
+-- Defined in package `containers`:
+pub pure comptime fn TaggedList<T: Type> -> Type {
+    -- Underlying storage representation is opaque to callers without a structural view.
+    Tuple<T, u32>
+}
+
+-- Valid inside `containers` (the defining package of `TaggedList`):
+impl TaggedList<T> where T {
+    pub fn kind_name() -> str { "tagged_list" }
+}
+
+-- In a downstream package with local `struct LocalItem {}`:
+-- Rejected: passing `LocalItem` as an argument to foreign normal-form head `TaggedList`
+-- does NOT grant inherent implementation ownership on `TaggedList<LocalItem>`.
+-- impl TaggedList<LocalItem> {
+--     fn extra() -> u32 { 1 }
+-- }
+```
+
+Callers holding `TaggedList<bool>` can invoke `TaggedList<bool>.kind_name()` without proving or exposing the internal `Tuple<bool, u32>` layout; conversely, they do not inherit inherent methods of `Tuple<bool, u32>` by unfolding `TaggedList`'s body.
+
+### Recursive Query Cycles and Search-Budget Boundaries
+
+A self-referential implementation clause never proves itself by circular recursion:
+
+```flurry
+trait Cyclic {}
+
+-- Every query `T :- Cyclic` generates the identical subgoal `T :- Cyclic`.
+impl Cyclic for T
+where T, requires T :- Cyclic
+{}
+
+-- Rejected: encountering the same `(goal, substitution)` in progress detects a cycle
+-- and fails proof search rather than treating the cycle as evidence.
+-- fn use_cyclic(x: u32) where requires u32 :- Cyclic {}
+```
+
+When recursive trait bounds instead generate unboundedly growing goals (for example, `T :- Rec` requiring `Wrap<T> :- Rec`), the solver enforces a deterministic search budget. Reaching the budget limit produces a `Pending` / diagnostic outcome—it **never** concludes `not (T :- Rec)`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+Rust's stable trait system forbids overlapping implementations outright unless disjoint; Flurry defines a deterministic precedence order across different structural specificities while enforcing strict soundness isolation (DR-0013 B1) for overridable associated types and summaries. C++ supports partial template specialization and constrained overload partial ordering, but its constraint subsumption partial order differs from Flurry's uniform-depth structural specificity. See [Rust implementations](https://doc.rust-lang.org/reference/items/implementations.html) and [C++ constraints](https://eel.is/c++draft/temp.constr).
+
+C has no built-in implementation selection mechanism; callers select functions explicitly or rely on code generation. Zig allows inspecting types and branching inside `comptime` code. Flurry standardizes candidate indexing, ranking, and conflict detection across the entire language. See [C11 §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) and [Zig comptime](https://ziglang.org/documentation/master/#comptime).
+
+## Runtime Implementation Design Guidance
+
+Statically resolved trait invocations require zero runtime candidate enumeration. A `requires` clause guarding implementation applicability is a compile-time/instantiation-time obligation; it must never silently degrade into a runtime check that falls back to a less specific implementation when false.
+
+Runtime dependency objects referenced by an implementation may influence method behavior at runtime, but their dynamic contents can never alter the identity of the selected implementation.
+
+## Compiler Implementation Guidance
+
+### Building Structural Keys
+
+In the following pseudocode, `cut` operates exclusively on admitted normalized type IR:
+
+```text
 cut(term, depth):
     if depth == 0: return ◇
     if term is unresolved parameter: return ◇
@@ -180,15 +420,15 @@ index_depth(head):
     if head contains unresolved parameters:
         return minimum root distance of any unresolved parameter
     return maximum root distance of concrete leaves + 1
-~~~
+```
 
-对于有未知参数的头，只生成 `cut(head, index_depth(head))` 作为最精确的统一键；完整头另存，用于真正匹配。封闭头的相同末端键去重。已知但不可进一步观察的项可作为身份叶子，不能擅自展开其私有结构。
+For an implementation head containing unresolved parameters, the index stores a single tightest uniform key `cut(head, index_depth(head))`, while storing the full normalized head separately for exact matching. For closed heads, duplicate terminal keys are deduplicated. Known opaque items behave as atomic identity leaves without unfolding private internals.
 
-### 查询完整性
+### Query Completeness
 
-具体查询的分解例：
+Consider decomposing a concrete query subject `Tuple<Vec<Tuple<i32, i32>>, i32>` across depths:
 
-~~~text
+```text
 Tuple<Vec<Tuple<i32, i32>>, i32>
 
 0  ◇
@@ -196,55 +436,96 @@ Tuple<Vec<Tuple<i32, i32>>, i32>
 2  Tuple<Vec<◇>, i32>
 3  Tuple<Vec<Tuple<◇, ◇>>, i32>
 4  Tuple<Vec<Tuple<i32, i32>>, i32>
-~~~
+```
 
-第 2 层保留较浅的 i32。否则 `Tuple<Vec<T>, i32>` 的键将不在查询链中，导致漏检。
+Notice that depth `2` retains the shallower concrete leaf `i32`. Omitting it would drop `Tuple<Vec<◇>, i32>` from the lookup chain and miss an implementation declared for `Tuple<Vec<T>, i32>`.
 
-对具体查询，依次检索其深度键和全类型候选。对含推断变量的查询，必须同时检索与未知位置兼容的更细键：例如 `Sample<?T>` 既要看到 `Sample<◇>`，也要看到 `Sample<i32>`。只检索祖先键可以帮助发现成员，但不足以最终排除更精确实现。
+- **Concrete queries**: Retrieve candidates along all depth keys (`0..=max_depth`) plus universal-target candidates.
+- **Queries with inference variables**: Must retrieve *both* ancestor keys and compatible finer descendant keys. For example, querying `Sample<?T>` must visit both `Sample<◇>` and `Sample<i32>`. Visiting only ancestor keys can discover candidate members, but cannot soundly exclude higher-specificity implementations.
+- **Universal and open-trait indexing**: Blanket implementations (`impl Tr for T`) are partitioned by trait declaration or member name rather than piled into a single global `◇` bucket. Queries whose trait head itself is open consult a supplementary open-trait index so no valid candidate is missed.
 
-全类型 target 单独按接口声明、成员等可用信息建立索引，不把所有实现挤入一个全局 ◇ 桶。若 trait 头本身开放，也需有开放 trait 候选的补充索引，不能因缺少具体 trait 键而漏检。
+**Completeness invariant**: For every legal substitution `σ`, if an implementation's full head can apply to the query, the structural index's retrieved candidate set **must** include that implementation. Over-retrieval (filtering false positives during exact matching) is always sound; under-retrieval is a soundness bug.
 
-完整性不变量：对任意合法替换 σ，若某实现真实头可适用于查询，检索集必须包含该实现。索引可以多取，不能少取。
+#### Index Retrieval Behavior by Query Kind
 
-### 候选检查与提交
+| Query Shape | Keys Queried in Structural Index | Why This Set Is Required |
+|---|---|---|
+| Concrete subject `Sample<i32>`, known trait `Describe` | Exact depth chain `◇`, `Sample<◇>`, `Sample<i32>` + universal `Describe` bucket | Covers blanket, partial, and exact heads in `O(h)` bucket lookups |
+| Open subject `Sample<?T>`, known trait `Describe` | Ancestors `◇`, `Sample<◇>` **plus** all compatible descendants (`Sample<i32>`, `Sample<bool>`, ...) | Skipping descendants would fail to see pending higher-specificity overrides and could unsoundly commit `Sample<◇>` |
+| Fully unknown subject `?T`, known trait `Describe` | All indexed implementations of `Describe` | Any head could unify with `?T`; exact matching and isolation filter candidates |
+| Concrete subject `Sample<i32>`, open trait `?Tr` | Subject keys across traits **plus** supplementary open-trait index | Ensures blanket/parameterized trait heads are not missed when trait identity is still open |
 
-1. 取得候选集合，按接口实例约束分组；每个候选建立独立回退点。
-2. 匹配头，求解允许赋值的推断变量，检查最终主体的用户实现资格；向 PTC 提交类型关系和要求。资格尚未确定则保留义务，不将通配头视为自动适用。
-3. 保存适用、排除、未决及各自理由；回退未提交的试探赋值。
-4. 按精度从高到低处理；较高层全部排除后才进入下一层。
-5. 当前层唯一适用且其余候选均排除，才能提交；未决阻止最终选择。
-6. 生成实现证据；关联项规范化与后续调用必须使用同一来源和替换。
+#### Example of Under-Retrieval Hazard (Why Descendant Scanning Is Mandatory)
 
-内存效果、runtime 可达关系与程序状态规格交给程序验证层；即使它们伴随类型或接口交付，也不作为 PTC 的类型命题提交。
+Suppose `Describe` has `impl Describe for Sample<T> where T` (depth 1) and `impl Describe for Sample<i32>` (depth 2). If a query arrives for `Sample<?T>` while `?T` is still unresolved:
 
-已绑定 Tuple 的实现头可以从具体主体推导整个类型列表输入：
+1. Visiting only ancestors (`◇` and `Sample<◇>`) finds `Sample<T>` and misses `Sample<i32>`.
+2. Without seeing `Sample<i32>`, the solver would mistakenly believe `Sample<T>` is the unique highest-specificity candidate and commit it prematurely.
+3. If `?T` later unifies with `i32`, the program would silently dispatch to the wrong implementation.
 
-~~~flurry
+By retrieving compatible finer keys (`Sample<i32>`) whenever an inference variable appears at a frontier, `Sample<i32>` enters the candidate set as `Pending` and soundly blocks premature commitment until `?T` is determined.
+
+### Candidate Checking and Commitment
+
+1. Retrieve the candidate set, grouped by interface-instance constraints, creating an independent rollback point per candidate.
+2. Match each candidate's full head, solve assignable query inference variables, check final-subject user-implementation eligibility, and submit type relations and `requires` clauses to PTC. Retain an eligibility obligation whenever the subject remains unknown instead of treating blanket heads as unconditionally applicable.
+3. Record each candidate as `Applicable`, `Excluded`, or `Pending` along with its justification, then roll back uncommitted speculative assignments.
+4. Process buckets from highest specificity to lowest; advance to a lower specificity only after every candidate at higher specificities has been `Excluded`.
+5. Commit a candidate only when it is uniquely `Applicable` at its specificity level and every peer at that level is `Excluded`. Any `Pending` candidate at an equal or higher specificity blocks commitment.
+6. Construct full implementation evidence; all subsequent associated-item normalization and method calls must reuse the same pinned source and substitution.
+
+Memory effects, runtime reachability relations, and program state specifications are routed to the program verification layer; even when carried alongside types or interfaces, they are never submitted to PTC as type propositions.
+
+### List-Argument Deduction for Bound `Tuple`
+
+An implementation head targeting the bound `Tuple` normal form can deduce its full `meta.List<Type>` parameter from a concrete subject:
+
+```flurry
 trait SingleBool {}
 impl SingleBool for Tuple<.Es = Es>
 where Es: meta.List<Type>, requires Tuple<.Es = Es> == Tuple<bool>
 {}
 
 fn only(value: T) -> T where T :- SingleBool { value }
-~~~
+```
 
-匹配 `Tuple<bool>` 时，`Es` 的候选是 `[bool]`；它仍是一个列表值参数。随后验证原始 Tuple 类型关系、列表的声明域和 requires，不能因为成功收集元素就跳过条件。`Tuple<>` 或 `Tuple<bool, bool>` 不满足这份实现。此推导依赖已绑定的 Tuple 表示契约，不扩展到任意不透明范式头，也不把 Tuple 头展开成结构类型。
+When matching `Tuple<bool>`, `Es` resolves to the list value `[bool]`. Resolution then still verifies the original `Tuple` type relation, the declared domain of `Es`, and every `requires` clause—successfully collecting element types never bypasses constraints, so `Tuple<>` and `Tuple<bool, bool>` are rejected. This deduction relies specifically on the bound `Tuple` representation contract; it neither generalizes to arbitrary opaque normal-form heads nor unfolds `Tuple` into a structural type.
 
-实现选择和证据重放都需要相应的 `meta.List<Type>` 表示元数据。缺失、撤销或重复的元数据不能授权列表实参；元数据变化使旧选择结果失效。包归属检查独立执行：本地工厂名字或成功的参数推导不会把外部 trait 的实现权交给调用者。
+Both implementation selection and evidence replay depend on valid `meta.List<Type>` representation metadata. Missing, revoked, or duplicate metadata cannot authorize list arguments, and any metadata change invalidates cached selections. Package ownership checks still run independently: neither a local factory name nor successful argument deduction transfers ownership of a foreign trait.
 
-递归查询使用目标与替换状态检测环。重复目标不是成功证明；持续生成新目标的搜索受预算控制，耗尽返回未决或诊断，不返回“不实现”。
+```flurry
+-- Continuing `SingleBool` and `only` from above:
+test {
+    -- Valid: `Es` deduces `[bool]`, satisfying `Tuple<.Es = [bool]> == Tuple<bool>`.
+    let ok = only((true,));
+    let _ = ok;
 
-### 成本与缓存
+    -- Rejected: `Es` deduces `[]`, failing `Tuple<.Es = []> == Tuple<bool>`.
+    -- let empty = only(());
 
-预计算结构键可使用共享子树和哈希，避免每层重新复制整棵树。具体查询访问 O(h) 个深度层及 k 个候选，真实匹配和求解成本另计。未知查询可能访问大量兼容后代，最坏仍可退化为全候选检查。
+    -- Rejected: `Es` deduces `[bool, bool]`, failing `Tuple<.Es = [bool, bool]> == Tuple<bool>`.
+    -- let pair = only((true, false));
+}
+```
 
-候选缓存依赖实现世界和归一形态；选择缓存还依赖接口实参、phase、约束与替换。候选新增、关联项变化或推断变量得到新值时，受影响查询必须失效。不得用基于 Eq/Hash 的缓存相等替代逻辑等式。
+### Recursion, Cycle Detection, Cost, and Caching
 
-### 泛型调用者的值参数与 inherent 方法
+Recursive trait queries track active `(goal, substitution)` states to detect cycles. Encountering an identical goal in progress is not a valid proof; unbounded generation of fresh goals is capped by a search budget whose exhaustion yields `Pending` or a diagnostic, never "does not implement."
 
-inherent 方法选择同样使用调用者值参数的声明域。调用者的参数与实现头的参数具有各自的声明身份；匹配建立本次替换，并检查替换后的域，而不是要求两者来自同一声明。依赖域也按这个规则处理：
+- **Cost**: Precomputed structural keys share immutable subtrees and hashes to avoid re-copying trees per depth. Concrete queries visit `O(h)` depth layers and `k` retrieved candidates (excluding full matching/solving costs); queries with open inference variables may visit many compatible descendants and can degrade to scanning all candidates in the worst case.
+- **Caching**: Candidate caches depend on the implementation world and normalized head; full selection caches additionally depend on interface arguments, phase, active constraints, and substitution. Adding candidates, altering associated items, or binding inference variables invalidates affected cache entries. Cache lookup equality (`Eq`/`Hash`) must never replace formal logical equality.
 
-~~~flurry
+| Cache Layer | Key Inputs | Mandatory Invalidation Triggers |
+|---|---|---|
+| **Candidate retrieval cache** | Implementation world ID, normalized subject structural key, trait declaration ID | New/mounted `impl` or `derive` in world, `impl use` change, structural metadata change |
+| **Selection decision cache** | Candidate key + complete trait args, required phase, active PTC constraint set, substitution | Inference variable binding, associated-item update, constraint set change, `meta.List<Type>` metadata change |
+| **Evidence replay verification** | Pinned impl identity, substituted args, target context domain equalities | Context equality loss, phase mismatch, or revoked representation metadata |
+
+### Value Parameters of Generic Callers and Inherent Methods
+
+Inherent method resolution uses the declared domain of each caller value parameter. Caller parameters and implementation-head parameters retain distinct declaration identities; matching builds a per-query substitution and validates domains under that substitution rather than requiring both to originate from the same declaration. Dependent value domains follow the same rule:
+
+```flurry
 struct Tagged where T, tag: T {}
 impl Tagged<T, tag> where T, tag: T {
     fn read() -> T { tag }
@@ -253,15 +534,15 @@ struct Caller where U, value: U {
     pub fn forward() -> U { Tagged<U, value>.read() }
 }
 fn example() -> bool { Caller<bool, true>.forward() }
-~~~
+```
 
-`Tagged` 的值域在本次匹配中是 `U`，与调用者 `value: U` 的声明一致。缺少域证据或域不匹配时不能选择实现。成员名仍先限定候选集合；取得方法作为函数值与直接调用保留同样的参数实例身份。域证据不赋予额外成员，也不把 inherent 方法变成 trait 实现。
+During matching, `Tagged`'s value domain substitutes to `U`, matching the caller's `value: U`. Missing domain evidence or mismatched domains prevent selection. Member names filter candidate inherent blocks first; capturing a method as a function value preserves the exact same parameter-instance identity as a direct call. Domain evidence never fabricates extra members and never converts inherent methods into trait implementations.
 
-### 由类型等式建立值域相容性
+### Value-Domain Compatibility via Type Equality
 
-值参数的域可以依赖类型参数。如果当前定义的类型上下文已经证明 `T == U`，声明为 `value: U` 的输入可以用于要求 `tag: T` 的 trait 查询：
+A value parameter's domain may depend on a type parameter. When the enclosing generic context already proves `T == U`, an input declared as `value: U` satisfies a trait query requiring `tag: T`:
 
-~~~flurry
+```flurry
 trait Read where T, tag: T { fn read() -> T; }
 struct Tagged where T, tag: T {}
 impl Read<T, tag> for Tagged<T, tag> where T, tag: T {
@@ -271,15 +552,15 @@ struct Caller where T, U, value: U, requires T == U {
     pub fn forward() -> T { Tagged<U, value>.as(Read<T, value>).read() }
 }
 fn example() -> bool { Caller<bool, bool, true>.forward() }
-~~~
+```
 
-这里证明的是 Type 域的相等性，值仍保留原声明身份。没有等式证据、求解结果未确定或预算不足时，不得把两个域当成相同。匹配证据回放时也必须在相应上下文中重新建立域等式；域相等不证明两个不同的值索引相等。
+Here the proof establishes equality of the `Type` domains while preserving the value's original declaration identity. Without an equality proof—or if the solver returns `Unknown` or exhausts its budget—the two domains cannot be equated. Evidence replay must re-establish domain equality in its target context, and domain equality never equates two distinct value indices.
 
-### 带符号字段的记录索引
+### Record Indices with Symbolic Fields
 
-记录索引在泛型定义中可以包含尚未取具体值的字段，只要字段各自的声明域已经确定：
+Compile-time record arguments used as trait indices may contain fields whose values are still symbolic inside a generic definition, provided each field's declared domain is established:
 
-~~~flurry
+```flurry
 comptime fn settings(...properties: T) -> T where T { properties }
 typealias Settings = (settings {enabled: true})'type;
 trait Read where mode: Settings { fn read() -> bool; }
@@ -295,8 +576,36 @@ struct Caller where enabled: bool {
 fn example() -> bool {
     Caller<true>.forward() and not Caller<false>.forward()
 }
-~~~
+```
 
-实现也可以把整个记录绑定为 `mode: Settings`，再在主体中读取 `mode.enabled`。两种写法都检查记录形状、字段名及字段域；不能仅凭形状相同就认为符号字段已有具体值。涉及未知字段的重复索引关系仍可能保持待决，同一字段声明的重复引用则保留同一身份。
+An implementation may alternatively bind the entire record as `mode: Settings` and read `mode.enabled` in its body. Both forms verify record shape, field names, and field domains; matching record shapes never fabricates concrete values for symbolic fields. Repeated index relations involving unknown fields may remain `Pending`, while repeated references to the same field declaration retain identical identity.
 
-部分未知不妨碍使用已经确定的冲突。例如，两份记录的 `enabled` 尚未知，但已知标签分别为 `true` 与 `false`，它们就不能满足“重复使用同一个记录索引”的实现头。若只有未知字段或 Type 关系尚未证明，则保留待决；检查预算不足也不能当作不相等的证据。
+Partial unknowns still permit detecting concrete conflicts. For example, if two records have an unknown `enabled` field but known distinct tag fields `true` and `false`, they cannot satisfy an implementation head requiring the same record index in both positions. Where only unknown fields or unproved `Type` relations remain, resolution stays `Pending`; solver budget exhaustion is never treated as proof of inequality.
+
+```flurry
+comptime fn tagged_settings(...properties: T) -> T where T { properties }
+typealias TaggedSettings = (tagged_settings {enabled: true, tag: true})'type;
+
+trait SameConfig where a: TaggedSettings, b: TaggedSettings {
+    fn matched() -> bool;
+}
+
+struct Endpoint {}
+
+-- Applies only when both record indices are identical (`cfg` in both slots).
+impl SameConfig<cfg, cfg> for Endpoint where cfg: TaggedSettings {
+    fn matched() -> bool { true }
+}
+
+-- Even though `enabled` is unknown, the known fields `tag: true` vs. `tag: false`
+-- statically refute `SameConfig<cfg, cfg>` -> candidate is Excluded (not Pending).
+-- Querying `SameConfig<(tagged_settings {enabled: a, tag: true}), (tagged_settings {enabled: b, tag: true})>`
+-- where `a, b: bool` are both unknown leaves the candidate `Pending` until instantiation.
+```
+
+| Record-Index Comparison State | Known Fields | Unknown Fields | Candidate State |
+|---|---|---|---|
+| Identical symbolic declaration on both sides | Match | Same declaration ID | **Applicable** |
+| Distinct concrete values on any known field (`true` vs. `false`) | Conflict | Arbitrary | **Excluded** (concrete refutation) |
+| All known fields match, distinct unknown field symbols remain | Match | Distinct symbolic vars | **Pending** (deferred to instantiation) |
+| Solver budget exhausted before deciding equality | N/A | N/A | **Pending / Diagnostic** (never treated as unequal) |

@@ -1,93 +1,194 @@
-# 高性能与 SOTA 系统级优化模式
+# High-Performance Systems Patterns
 
-本文档提炼自 `packages/json_kit`、`packages/simd` 与 `library/std` 的实战优化经验，总结在 Flurry 中实现比肩或超越 C++/Rust 顶级库性能的系统级工程模式。核心思想是：**利用编译期求值消除抽象开销、用寄存器友好的原始游标承接热路径、以 SWAR/SIMD 吞吐驱动数据平面，同时用严格的 `unsafe` 边界与冷慢路径隔离守住安全与代码体积。**
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/style/performance-patterns.md)
+
+This guide distills production systems-optimization patterns developed across `packages/json_kit`, `packages/simd`, and `library/std`. The unifying engineering principle is straightforward: **eliminate abstraction overhead at compile time, keep hot state inside register-promoted raw cursors, drive the data plane with SWAR and SIMD throughput, and protect both safety and instruction-cache density through tight `unsafe` boundaries and cold slow-path isolation.**
 
 ---
 
-## 1. 寄存器提升的原始游标（Register-Promoted Raw Cursors）
+## 1. Register-Promoted Raw Cursors
 
-通用抽象（如逐字节 `ByteWriter`、按步产出 `?Token` 的迭代器或高层容器的反复 `push`）在热点循环中会引入重复边界检查、长度回写与间接调用。解决方式是构造轻量、具体、非泛型的原始游标结构，将热状态（`cur`/`end`/`base`）压入寄存器。
+General-purpose abstractions—such as byte-by-byte `ByteWriter` traits, step-by-step `?Token` iterators, or repeated high-level container `push` calls—introduce redundant bounds checks, repeated length write-backs, and indirect calls inside tight inner loops. When throughput matters, build a compact, concrete, non-generic raw cursor structure that keeps its hot state (`cur`, `end`, `base`) live in registers.
 
-### 1.1 输出端：`JsonRawSink` 与编译期特化（`packages/json_kit/src/writer.fl`）
+### 1.1 Output Side: `JsonRawSink` and Comptime Specialization (`packages/json_kit/src/writer.fl`)
 
-对任意 `W :- ByteWriter`，通过 `inline if Type.predicates.eq(W, JsonRawSink)` 在编译期特化快路径，普通 writer 零改动保持兼容，而内部面向 `Vec<u8>` 的序列化直接进入寄存器游标：
+Keep public encoder signatures generic over `W :- ByteWriter` for ecosystem compatibility, then dispatch statically to a specialized raw cursor via `inline if Type.predicates.eq(W, JsonRawSink)`:
 
 ```flurry
 pub struct JsonRawSink {
-    cur: usize,        -- 热字段：当前写指针（常驻寄存器）
-    end: usize,        -- 热字段：容量末尾地址
-    base: usize,       -- 缓冲区基址（仅在同步长度/扩容时读取）
-    owner_ptr: usize,  -- 底层 Vec 头指针（仅慢路径扩容使用）
+    cur: usize,        -- Hot field: current write pointer (register-resident)
+    end: usize,        -- Hot field: end-of-capacity address
+    base: usize,       -- Buffer base address (read only on length sync or grow)
+    owner_ptr: usize,  -- Backing Vec header pointer (slow-path grow only)
     alloc_ptr: usize,
     alloc_kind: u8,
     last_err: u8,
 }
+
+pub fn write_bool_fast(val: bool, out: *W) -> !W.as(ByteWriter).Err void
+where
+    W :- ByteWriter,
+{
+    inline if Type.predicates.eq(W, JsonRawSink) {
+        -- Instantiated exclusively for JsonRawSink; dead-eliminated for other writers
+        out.write_bool_unaligned(val)!;
+    } else {
+        let text = if val { "true" } else { "false" };
+        out.write_str(text)!;
+    }
+}
 ```
 
-关键要点：
-- **批量写完后再同步长度**：热路径只递增 `cur`，结束时统一调用 `sink.sync_len(vec)` 写回 `Vec` 长度，避免每写一字节都读写 `Vec.len` 并触发别名屏障。
-- **泛型接口零开销特化**：上层函数签名保持泛型 `W :- ByteWriter`，内部通过 `inline if Type.predicates.eq(W, JsonRawSink)` 静态分派；非匹配分支在实例化期被完全剪除，零运行时分支成本。
+Key design mechanics:
 
-### 1.2 输入端：`JsonRawReader` 单遍流式游标（`packages/json_kit/src/reader.fl`）
+- **Deferred length write-back**: The hot path advances only `cur`. When encoding finishes, a single `sink.sync_len(vec)` commits the final length back to the owning `Vec<u8>`, eliminating per-byte writes to `Vec.len` and their associated memory-aliasing barriers.
+- **Zero-cost generic specialization**: Because `inline if Type.predicates.eq(W, JsonRawSink)` resolves at instantiation time, the non-matching branch is completely pruned—ordinary `ByteWriter` implementations work unchanged with zero runtime branch overhead, while `Vec<u8>` serialization enters the register-cursor fast path directly.
 
-将输入抽象为仅含三个字长的紧凑值类型 `JsonRawReader { base: usize, pos: usize, end: usize }`：
-- 入口处只做**一次**整段 UTF-8 校验，杜绝递归嵌套时的 $O(\text{depth})$ 重复校验。
-- 跳过中间 DOM 构建与每 token 的 `Slice`/`?u8` 包装，在单遍扫描中直接把字节流解码为目标值。
-- 当需要穿过外部固定签名的抽象边界（如 Tier 2 `Deserialize.deserialize(Slice<u8>)`）实现单遍流式读取时，可借助零拷贝游标载体（如 `JsonCursorAlloc`）通过 `inline if Type.predicates.eq(A, CursorAlloc)` 零成本透传游标位置，同时对普通手写实现保持透明回退。
+### 1.2 Input Side: `JsonRawReader` Single-Pass Streaming Cursor (`packages/json_kit/src/reader.fl`)
 
----
-
-## 2. 编译期 SWAR `u64` 帧打包与查找表（Comptime SWAR Framing & LUTs）
-
-Flurry 的 `pure comptime fn` 可以在编译期完成所有协议常量、字段名、分隔符与掩码的布局烘焙，让运行时退化为极少数未对齐 64 位读写指令。
-
-### 2.1 编译期烘焙 64 位结构帧（Glaze / Sonic-rs 风格）
-
-对于编译期已知的文本帧（如 JSON 字段键 `,"fieldName":`、HTTP 常见头名、CSV/TOML 固定分隔符）：
-1. 在 `pure comptime fn` 中把 `prefix + "\"" + wire_key + "\":"` 打包为 1–3 个小端 `u64` 常量字（`pack_baked_key_word`）与对应有效字节掩码（`pack_baked_key_mask`）。
-2. **序列化热路径**：在确认剩余空间 `>= 8`（或 `16`）后，一条 `builtin.mem.raw_write_unaligned<u64>(dst, WORD)` 写出整个键帧，并直接 `cur += exact_len`。
-3. **反序列化乐观预测路径**：先假定输入按字段声明顺序排列，用一条 `raw_read_unaligned<u64>(p)` 与编译期掩码比对 `bit_and(actual, MASK) == WORD`；命中则跳过词法切分与字符串比较直接解码字段值，未命中则无缝回退至通用乱序解析器（100% 保持协议完备性）。
-
-### 2.2 静态查找表（LUT）消除字符分类分支
-
-用 256 字节或 128 字节 `static Array<u8, N>` 替代长串 `if b == ... or b == ...` 分支链：
-
-- **词法分类表**（`SCAN_CLASS_LUT: Array<u8, 256>`）：一次查表直接区分结构符、数字起始、关键字、空白与非法字节。
-- **转义字符表**（`ESC_CHAR_LUT: Array<u8, 128>`）：一次查表取得双字节转义码，并用单次 `raw_write_unaligned<u16>` 写入 `\n`/`\"` 等转义对。
-- **200 字节两位数字表**（`DIGITS_200` / Jeaiii 风格）：整数格式化每次查表直接拷贝 2 个 ASCII 数字字节，将除法次数减半。
-
----
-
-## 3. 一次性前置预留与缓冲区复用（Single Upfront Reserve & Buffer Reuse）
-
-在已知或可上界估算输出长度的场景中，把“每字段一次容量检查”收敛为“入口一次预留”：
-
-1. **编译期预算计算**：对固定宽度标量结构体（`bool`/整数/浮点 + 已知无转义键名），用 `pure comptime fn struct_fixed_total_budget(...)` 在编译期算出精确最坏字节数。
-2. **一次 `ensure_spare`，全程裸指针推进**：进入编码前调用一次 `sink_ensure_spare(out, TOTAL_BUDGET)` 拿到本地寄存器指针 `var p: usize = dst;`；后续所有键与字段直接写入 `p` 并递增 `p`，结尾一次性写回 `sink.cur`。
-3. **提供 `*_into` 复用接口**：除返回新分配容器的便捷 API（如 `to_json_vec` / `to_json_string`）外，总是提供复用调用方缓冲区的 `to_json_into(value, out: *Vec<u8, ...>)`，让服务端热循环实现稳态零分配。
-4. **受控 `from_utf8_unchecked`**：仅当写入路径由自身代码静态保证只输出合法 ASCII/UTF-8 序列（例如纯数字、已校验 `str` 切片与 ASCII 结构符）时，在 `unsafe` 块内使用 `String.from_utf8_unchecked` 省去二次整串 UTF-8 扫描，并在注释中写明不变量依据。
-
----
-
-## 4. 推测式 SIMD / SWAR 快路径与冷慢路径隔离
-
-不同长度的输入具有截然不同的最优算法阈值。切忌对 10 字节短串无条件拉起 64 字节 AVX-512 循环，也切忌让罕见慢路径污染热循环指令缓存。
-
-### 4.1 混合阈值策略：短串内联 SWAR + 长串 SIMD
-
-以字符串转义检测 / `memchr`（`packages/json_kit/src/writer.fl` & `packages/simd/src/bytes_impl.fl`）为例：
-
-- **短输入（`< 64B` 或前 `256B`）**：使用纯 8 字节 SWAR 位技巧（Mycroft / Lemire 掩码）直接内联处理，零函数调用开销，命中后通过 `m.trailing_zeros().as(usize).wrapping_shr(3u32)` 一步定位首个特殊字节。
-- **推测式先写后检（Speculative Store-Then-Check）**：在确保目标有安全冗余空间（如 `len * 6 + 16`）的前提下，先 `raw_read_unaligned<u64>` + `raw_write_unaligned<u64>` 拷贝 8 字节，再检查 `swar_escape_mask(w) == 0u64`；绝大多数无转义短串直接推进 8 字节，偶发转义时退回精确偏移覆盖写入转义序列。
-- **长输入（`>= 64B` / `>= 256B`）**：通过编译期特性检测 `inline if x86.has_avx512bw()` / `x86.has_avx2()` / `x86.has_sse2()` 分派对应宽度的向量内核，并保留可移植标量尾循环。
-- **直接调用向量 intrinsic 保持寄存器驻留**：在 SIMD 热循环中直接调用 `std.asm.X86.*'intrinsic(...).as(Array<u8, 16/32/64>)`，避免通过按值传递 `Array<u8, 64>` 的中间包装函数导致栈溢出拷贝。
-
-### 4.2 冷慢路径隔离（Cold Slow-Path Isolation）
-
-将低概率分支（缓冲区扩容 `grow_slow`、含 `\uXXXX`/代理对的转义字符串解码 `read_string_escaped_slow`、OOM 错误封装 `sink_report_oom`、乱序字段回退）抽离为独立函数，保持热路径短小紧凑、寄存器压力最低：
+Represent input buffers as a compact three-word value type:
 
 ```flurry
--- 热路径：一条无符号减法比较即可决定是否走内联快路径
+pub struct JsonRawReader {
+    base: usize,
+    pos: usize,
+    end: usize,
+}
+```
+
+Design properties:
+
+- **Single upfront UTF-8 validation**: Validate UTF-8 once at the entry boundary rather than re-validating substrings inside nested recursive calls, eliminating $O(\text{depth})$ redundant scans.
+- **Direct value decoding**: Bypass intermediate DOM trees and per-token `Slice` or `?u8` wrappers, decoding bytes directly into target Flurry values in a single pass.
+- **Zero-copy cursor pass-through across fixed Tier 2 signatures**: When crossing a fixed protocol interface such as Tier 2 `Deserialize.deserialize(Slice<u8>)`, use a dedicated zero-copy cursor carrier (such as `JsonCursorAlloc`) detected via `inline if Type.predicates.eq(A, CursorAlloc)` to thread cursor position without copying, while falling back transparently for ordinary hand-written implementations.
+
+---
+
+## 2. Comptime SWAR `u64` Framing and Lookup Tables (LUTs)
+
+Flurry's `pure comptime fn` computes protocol constants, quoted field keys, delimiters, and bitmasks entirely at compile time, reducing runtime framing to a handful of unaligned 64-bit loads and stores.
+
+### 2.1 Comptime-Baked 64-Bit Structural Frames (Glaze / Sonic-rs Style)
+
+For statically known textual frames—such as JSON keys (`,"fieldName":`), common HTTP header names, or fixed CSV/TOML delimiters:
+
+1. **Compile-time word and mask packing**: Inside a `pure comptime fn`, pack `prefix + "\"" + wire_key + "\":"` into 1–3 little-endian `u64` constant words (`pack_baked_key_word`) paired with their corresponding valid-byte masks (`pack_baked_key_mask`).
+2. **Serialization hot path**: Once spare capacity `>= 8` (or `>= 16`) is verified, emit the entire key frame in a single unaligned 64-bit store (`builtin.mem.raw_write_unaligned<u64>(dst, WORD)`) and advance `cur += exact_len`.
+3. **Optimistic speculative deserialization**: Predict that incoming fields appear in declaration order. Load 8 bytes with `raw_read_unaligned<u64>(p)` and test `bit_and(actual, MASK) == WORD`. On a match, skip lexing and string comparison completely and decode the field value directly; on a mismatch, fall back seamlessly to the general out-of-order key parser, preserving 100% protocol completeness.
+
+```flurry
+-- Compile-time little-endian word packing for up to 8 bytes of a static wire key
+pure comptime fn pack_baked_key_word(comptime bytes: str, comptime offset: usize) -> u64 {
+    var word: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < 8usize and offset + i < bytes.len() {
+        word = bit_or(word, bytes.byte_at(offset + i).as(u64) << (i * 8usize).as(u32));
+        i = i + 1usize;
+    }
+    word
+}
+
+-- Conceptual pattern for optimistic comptime-baked key prediction
+inline fn try_consume_baked_key_8(
+    reader: *JsonRawReader,
+    comptime WORD: u64,
+    comptime MASK: u64,
+    comptime EXACT_LEN: usize,
+) -> bool {
+    return false while reader.remaining() < 8usize;
+    let actual = unsafe { builtin.mem.raw_read_unaligned<u64>(reader.pos.*) };
+    return false while bit_and(actual, MASK) != WORD;
+    reader.pos.* = reader.pos.* + EXACT_LEN;
+    true
+}
+```
+
+### 2.2 Static Lookup Tables Eliminating Character-Classification Branches
+
+Replace chained character comparisons (`if b == ... or b == ...`) with compact 256-byte or 128-byte `static Array<u8, N>` tables:
+
+| Table | Size | Purpose & Payoff |
+| --- | --- | --- |
+| `SCAN_CLASS_LUT` | `Array<u8, 256>` | Single indexed load classifies structural delimiters, digit starts, keyword prefixes, whitespace, and illegal bytes |
+| `ESC_CHAR_LUT` | `Array<u8, 128>` | Single table lookup fetches the two-byte escape code, written with one `raw_write_unaligned<u16>` (`\n`, `\"`, etc.) |
+| `DIGITS_200` (Jeaiii style) | `Array<u8, 200>` | Emits two ASCII digits per lookup during integer formatting, halving division operations |
+
+```flurry
+-- Single indexed lookup replaces a multi-branch character classifier
+inline fn classify_byte(b: u8) -> u8 {
+    SCAN_CLASS_LUT[b.as(usize)]
+}
+```
+
+---
+
+## 3. Single Upfront Reserve and Buffer Reuse
+
+Whenever output size is fixed or bounded from above, collapse per-field capacity checks into a single upfront reservation:
+
+1. **Comptime worst-case byte budgets**: For structs composed of fixed-width scalar fields (`bool`, integers, floating-point values) and unescaped static keys, compute the exact worst-case byte length at compile time via a helper such as `pure comptime fn struct_fixed_total_budget(...)`.
+2. **One `ensure_spare`, register-only pointer advance**: Reserve once at entry (`sink_ensure_spare(out, TOTAL_BUDGET)`) to obtain a local register pointer `var p: usize = dst;`. Write every key and field directly through `p`, increment `p`, and commit `sink.cur` once at the end.
+3. **Provide `*_into` reuse APIs**: Alongside allocating convenience entry points (`to_json_vec`, `to_json_string`), always expose buffer-reusing variants such as `to_json_into(value, out: *Vec<u8, ...>)` so server and pipeline hot loops run with zero steady-state heap allocations:
+
+   ```flurry
+   -- Steady-state zero-allocation loop reusing a single caller buffer
+   var scratch = Vec<u8>.with_capacity(4096usize);
+   for record in batch {
+       scratch.clear();
+       to_json_into(record.ref, scratch.ref)!;
+       transport.send_frame(scratch.as_slice())!;
+   }
+   ```
+
+4. **Audited `String.from_utf8_unchecked`**: When an encoder path statically guarantees that every emitted byte is valid ASCII/UTF-8 (for example, formatted digits, pre-validated `str` slices, and ASCII structural tokens), construct the final `String` inside a narrow `unsafe` block using `String.from_utf8_unchecked` to skip a redundant whole-string UTF-8 scan, and document the exact invariant in an inline comment:
+
+   ```flurry
+   -- SAFETY: `encode_json_into` emits only ASCII structural tokens, ASCII numbers,
+   -- and bytes copied verbatim from validated UTF-8 `str` inputs.
+   unsafe { String.from_utf8_unchecked(buf) }
+   ```
+
+---
+
+## 4. Speculative SIMD/SWAR Fast Paths and Cold Slow-Path Isolation
+
+Optimal algorithms depend strongly on input length. Launching a 64-byte AVX-512 loop for a 10-byte string wastes setup latency, while inlining rare error or escape logic into hot loops bloats instruction caches and increases register spills.
+
+### 4.1 Hybrid Threshold Dispatch: Inline SWAR for Short Inputs, SIMD for Long Inputs
+
+As applied in string escape scanning and `memchr` (`packages/json_kit/src/writer.fl` and `packages/simd/src/bytes_impl.fl`):
+
+| Input Length Regime | Selected Kernel | Key Technique |
+| --- | --- | --- |
+| Short (`< 64B` or first `256B`) | Inline 8-byte SWAR | Mycroft / Lemire bitmasks; locate first special byte via `m.trailing_zeros().as(usize).wrapping_shr(3u32)` |
+| Clean short strings with guaranteed spare (`len * 6 + 16`) | Speculative store-then-check | Unaligned 8-byte load + store first, then test `swar_escape_mask(w) == 0u64`; rewind only on rare escape hits |
+| Long (`>= 64B` / `>= 256B`) | Comptime-dispatched SIMD | `inline if x86.has_avx512bw()` / `x86.has_avx2()` / `x86.has_sse2()` + portable scalar tail loop |
+
+- **Short inputs (`< 64B` or the first `256B`)**: Process inline with 8-byte SWAR bit masks (Mycroft / Lemire techniques) with zero call overhead. When a special byte is detected, locate its exact byte offset in one step using `m.trailing_zeros().as(usize).wrapping_shr(3u32)`.
+- **Speculative store-then-check**: When output headroom is guaranteed (such as `len * 6 + 16` bytes), perform `raw_read_unaligned<u64>` followed immediately by `raw_write_unaligned<u64>` to copy 8 bytes, then check `swar_escape_mask(w) == 0u64`. Clean strings—the overwhelming common case—advance 8 bytes immediately; rare escape bytes rewind to the exact offending offset and overwrite with the escaped sequence.
+- **Long inputs (`>= 64B` / `>= 256B`)**: Dispatch statically at compile time via `inline if x86.has_avx512bw()`, `inline if x86.has_avx2()`, and `inline if x86.has_sse2()` to matching vector kernels, always retaining a portable scalar tail loop.
+- **Direct vector intrinsics for register residency**: Inside SIMD hot loops, invoke the `std.asm.X86` vector intrinsics directly (whose raw `'intrinsic` definitions live inside `std`'s centralized binding layer) to produce `Array<u8, 16>`, `Array<u8, 32>`, or `Array<u8, 64>` values in vector registers rather than routing them through intermediate by-value `Array<u8, 64>` wrapper functions that trigger stack spills.
+
+```flurry
+-- Inline 8-byte SWAR speculative store-then-check pattern for JSON string escaping
+inline fn copy_string_swar_chunk(src: usize, dst: usize) -> usize {
+    let word = unsafe { builtin.mem.raw_read_unaligned<u64>(src) };
+    unsafe { builtin.mem.raw_write_unaligned<u64>(dst, word) };
+    let mask = swar_escape_mask(word);
+    if mask == 0u64 {
+        return 8usize;
+    }
+    -- Exact byte offset of the first control, quote, or backslash byte
+    mask.trailing_zeros().as(usize).wrapping_shr(3u32)
+}
+```
+
+### 4.2 Cold Slow-Path Isolation
+
+Move low-probability operations—buffer growth (`grow_slow`), escaped string decoding with `\uXXXX` and surrogate pairs (`read_string_escaped_slow`), OOM error reporting (`sink_report_oom`), and out-of-order key fallback—into separate out-of-line functions so the hot path remains small, branch-predictable, and low in register pressure:
+
+```flurry
+-- Hot path: a single unsigned subtraction and comparison decides the inline fast path
 pub fn try_ensure(*self, additional: usize) -> usize {
     let cur = self.cur.*;
     if self.end.*.wrapping_sub(cur) >= additional {
@@ -99,17 +200,30 @@ pub fn try_ensure(*self, additional: usize) -> usize {
 
 ---
 
-## 5. 无分支分派与零 `libc` 算法/系统调用纪律
+## 5. Branchless Dispatch and Zero-`libc` Algorithm / Syscall Discipline
 
-- **无符号范围折叠**：判定 ASCII 数字优先写 `b.wrapping_sub(48u8) <= 9u8`（单次减法 + 单次比较），替代 `b >= 48u8 and b <= 57u8` 的双分支。
-- **纯 Flurry 高性能数值内核**：不要依赖 C `snprintf` / `strtod`（既受 locale 影响又引入跨 ABI 间接开销）；数值格式化与解析采用纯 Flurry 算法（Jeaiii 整数格式化、Schubfach/Dragonbox 最短往返 `f64` 格式化、Eisel-Lemire 128 位 `f64` 解析）。
-- **零 `libc` 系统调用纪律**：Linux x86-64 下底层操作系统交互（如 `mmap`/`mremap`/`clock_gettime`/`futex`/`read`/`write`）通过 `std.asm.X86.syscall0..syscall6` 直通内核，非 x86-64 目标用 `inline if` 保留可移植回退；默认内存分配由纯 Flurry 隔离 Slab 分配器（`MimAllocator` + `PageAllocator`）直接驱动，不引入 `libc` 依赖。
+- **Unsigned range folding**: Test ASCII digits with a single unsigned wrapping subtraction and comparison instead of two chained branches:
+
+  ```flurry
+  -- Recommended: single unsigned subtraction + single comparison
+  inline fn is_ascii_digit(b: u8) -> bool {
+      b.wrapping_sub(48u8) <= 9u8
+  }
+
+  -- Avoid: two separate range comparisons
+  inline fn is_ascii_digit_branched(b: u8) -> bool {
+      b >= 48u8 and b <= 57u8
+  }
+  ```
+
+- **Pure Flurry high-throughput numeric kernels**: Avoid C `snprintf` and `strtod`, which carry locale state and cross-ABI call overhead. Use pure Flurry implementations of modern numeric algorithms: Jeaiii integer formatting, Schubfach / Dragonbox shortest round-trip `f64` formatting, and Eisel-Lemire 128-bit `f64` parsing.
+- **Zero-`libc` syscall and allocator discipline**: On Linux x86-64, issue kernel operations (`mmap`, `mremap`, `clock_gettime`, `futex`, `read`, `write`) directly via `std.asm.X86.syscall0` through `syscall6`, guarded by `inline if` portable fallbacks for non-x86-64 targets. Default heap allocation is served directly by Flurry's pure segregated slab allocator (`MimAllocator` backed by `PageAllocator`) without linking `libc`.
 
 ---
 
-## 6. 运行时依赖 Allocator 与默认分配器零 `AllocErr` 范式
+## 6. Runtime-Dependent Allocators and Default-Allocator Zero-`AllocErr`
 
-任何需要堆分配的容器、编解码器与协议接口，必须使用 Flurry 的运行时依赖 allocator 参数子句与 `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}`，严禁硬编码全局 `SystemAllocator`：
+Every heap-allocating container, codec, and protocol entry point must accept Flurry's runtime-dependent allocator clause and use `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}` rather than hardcoding a global allocator:
 
 ```flurry
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
@@ -136,12 +250,55 @@ where
 }
 ```
 
-这套范式同时带来四项零开销收益：
-1. **默认分配器零本体开销**：使用 `DefaultAllocator.default` 时，容器本体不存储 allocator 指针字段，内存布局与 C++/Rust 原生 `Vec` 相同。
-2. **默认分配器零 `AllocErr` 噪声**：`Id<allocator> == Id<DefaultAllocator.default>` 时，`DecideAllocErr(allocator)` 归约为空错误行 `[]`（纯分配接口直接返回 `T`，含领域错误返回 `!DomainErr T`），OOM 时由 `deliver_alloc` 调用 `builtin.control.runtime_abort()` 中止；自定义/竞技场分配器路径自动保留 `![AllocErr]`（或 `![AllocErr, DomainErr]`）供调用方恢复。
-3. **身份级类型安全**：不同运行时实例（如两个独立 `ArenaAllocator`）通过 `quote .allocator` 的身份在类型层区分，杜绝跨分配器混放与错误释放。
-4. **结构精度特化（Precision 0 + Precision 1+）**：在编解码库中，用 Precision 0 泛化 blanket `impl` 桥接任意用户类型，再为原语、`str`/`String`/`Vec`/`Slice`/`?T` 提供 Precision 1+ 特化直通快路径，兼顾生态通用性与极限吞吐。
-5. **分配器安全边界与复位／泄漏契约（DR-0012）**：
-   - `std.mem.Allocator` 为 `pub unsafe trait`，`RawBlock.from_raw_parts` 为 `unsafe fn`；自定义高性能分配器须通过 `unsafe impl Allocator` 承担独占与对齐契约。
-   - `Box.leak(self)` 与 `Box.into_raw(self)` 返回 `&alloc *T`：`DefaultAllocator.default` 下指针可自由跨函数返回并写入，局部 `ArenaAllocator` 等分配器下则受 `alloc` 生命周期约束（越界逃逸报 `E7306`）。
-   - `ArenaAllocator` / `PoolAllocator` / `ScratchAllocator` / `FixedBufferAllocator` / `CursorAllocator` 的批量 `reset` / `reset_retain` / `rewind` 在长期设计中通过 HO-DOSL `outcomes kill(self.alloc_state_view())` 与 `quote .allocator` 容器隐式视图依赖实现零开销安全复位；在 HO-DOSL 分配器视图接线完成前，调用方须在确认所有该分配器上的活跃容器已析构后于 `unsafe` 块内调用。
+### Zero-Overhead Guarantees and Safety Boundaries
+
+This allocator pattern delivers five concrete engineering properties:
+
+1. **Zero container storage overhead on the default allocator**: When instantiated with `DefaultAllocator.default`, the container body stores no allocator pointer field—matching the compact memory layout of a bare growable vector `(ptr, len, cap)`.
+2. **Zero `AllocErr` boilerplate on the default allocator**: When `Id<allocator> == Id<DefaultAllocator.default>`, `DecideAllocErr(allocator)` normalizes to the empty error row `[]`, so pure allocation APIs return `T` directly and fallible domain APIs return `!DomainErr T` (with out-of-memory handled via `deliver_alloc` invoking `builtin.control.runtime_abort()`). Custom and arena allocators automatically retain `![AllocErr]` or `![AllocErr, DomainErr]` so callers can recover cleanly from allocation failure.
+3. **Instance-identity type safety**: Distinct runtime allocator instances—such as two separate `ArenaAllocator` locals—carry distinct `quote .allocator` identities in the type system, statically preventing cross-allocator transfers and mismatched deallocations.
+4. **Structural precision specialization (Precision 0 + Precision 1+)**: In serialization and codec libraries, provide a Precision 0 generic blanket `impl` that bridges arbitrary user types, alongside Precision 1+ specializations that route primitives, `str`, `String`, `Vec`, `Slice`, and `?T` straight onto specialized zero-overhead fast paths:
+
+   | Specialization Layer | Matching Targets | Purpose |
+   | --- | --- | --- |
+   | **Precision 0 (Blanket)** | Arbitrary user-defined `struct` / `enum` | Comptime field reflection and generic ecosystem coverage |
+   | **Precision 1+ (Concrete / Parametric)** | Primitives, `str`, `String`, `Vec`, `Slice`, `?T` | Direct SWAR/SIMD writers, fixed-budget scalar formatting, zero-copy slice fast paths |
+
+   This two-tier specialization layout lets every user type participate automatically without sacrificing throughput on leaf scalars, strings, or contiguous buffers.
+5. **Allocator safety boundaries and reset / leak contracts (DR-0012)**:
+   - `std.mem.Allocator` is a `pub unsafe trait`, and `RawBlock.from_raw_parts` is an `unsafe fn`. Authors of custom high-performance allocators assume memory exclusivity and alignment obligations explicitly via `unsafe impl Allocator`.
+   - `Box.leak(self)` and `Box.into_raw(self)` return `&alloc *T`. Under `DefaultAllocator.default`, the returned pointer has immortal reachability and may freely escape across function boundaries and be mutated. Under scoped allocators such as a local `ArenaAllocator`, the pointer remains bounded by `alloc`'s lifetime—attempting to let it escape triggers compile error `E7306`:
+
+     ```flurry
+     -- Valid: leaking under DefaultAllocator.default produces an immortal pointer
+     fn leak_global_config(cfg: Config) -> *Config {
+         Box<Config>.new(cfg).leak()
+     }
+
+     -- Rejected (`E7306`): pointer leaked from a local ArenaAllocator cannot escape its scope
+     fn bad_arena_escape(cfg: Config) -> !AllocErr *Config {
+         var arena = ArenaAllocator.with_chunk_size(4096usize);
+         let boxed = Box<Config, .A = ArenaAllocator, .allocator = arena.ref>.new(cfg)!;
+         -- Compile error [E7306]: `&arena *Config` outlives `arena`
+         boxed.leak()
+     }
+     ```
+
+   - Bulk reclamation (`reset`, `reset_retain`, `rewind`) on `ArenaAllocator`, `PoolAllocator`, `ScratchAllocator`, `FixedBufferAllocator`, and `CursorAllocator` is designed for zero-overhead safe reset through HO-DOSL `outcomes kill(self.alloc_state_view())` paired with implicit container view dependency on `quote .allocator`. Until HO-DOSL allocator view wiring is complete, callers must invoke bulk reset inside an `unsafe` block only after verifying that every live container backed by that allocator has already been dropped:
+
+     ```flurry
+     -- Temporary unsafe gate until HO-DOSL allocator view wiring completes
+     fn process_request(arena: *ArenaAllocator, payload: Slice<u8>) -> !AllocErr u64 {
+         let summary = do {
+             var buf = Vec<u8, .A = ArenaAllocator, .allocator = arena>.with_capacity(256usize)!;
+             buf.extend_from_slice(payload)!;
+             checksum(buf.as_slice())
+             -- `buf` drops here at the end of the `do` block
+         };
+         -- SAFETY: all containers allocated from `arena` have been dropped above
+         unsafe {
+             arena.reset();
+         }
+         summary
+     }
+     ```

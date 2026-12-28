@@ -1,77 +1,124 @@
-# 派生与策略
+# Derivation and Strategies
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/traits/derivation.md)
 
-许多类型实现某个接口时遵循相同的模式——例如序列化、相等性比较或哈希计算。手动编写这些重复代码既繁琐又容易出错。派生机制将这类可复用的构造方式命名为策略，derive 把策略应用到具体类型，从而得到接受普通检查的 implementation。
+## Overview
 
-同一个接口可以有不同策略。选择策略决定生成什么代码；最终调用仍通过接口和实现，不需要记住生成器的名字。
+Many types fulfill common interfaces—such as equality, hashing, cloning, debugging, or serialization—according to systematic structural patterns. Writing those repetitive `impl` blocks manually is both tedious and error-prone. Flurry's **derivation** system separates *reusable generation strategies* (`derive fn`) from *application sites* (`derive ... for ...`), turning strategy invocations into ordinary trait implementations that pass the full checking pipeline.
 
-## 语法
+A single trait may have multiple distinct derivation strategies (for example, different serialization layouts or hashing schemes). Selecting a strategy determines *how* the implementation is generated; once generated, callers interact solely through the trait and implementation without ever needing to know which strategy produced it.
 
-~~~text
+## Syntax
+
+```text
 deriver_def -> derive fn id (parameter*)? for expr clauses? { (assoc_decl | definition | statement)* }
 derive_def -> comptime? unsafe? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 handler_application -> expr.use(expr)
 attr_def -> ^expr definition
-~~~
+```
 
-用 `^attrs.derivation.default` 标记默认策略。显式选择写成 `derive TraitExpr.use(strategy) for TypeExpr`；该形式复用 `.use(...)`，不在成员投影中引入特殊参数位置。单条匿名 `derive` 可以用逗号列出多个接口表达式（支持可选尾逗号），例如 `derive Copy, Eq, Clone, Debug for DeserializeErr;`，其中每一项均可独立使用默认策略或 `.use(strategy)`，且共享同一目标类型与 `where` 子句，按独立派生实现依次展开；带具名标识的 `derive:name` 对应单个具名实现，只接受单个接口表达式。
+### Key Syntactic Forms
 
-## 正式定义
+- **Default strategy registration**: Annotate a strategy with `^attrs.derivation.default` to register it as a default strategy for its target trait expression.
+- **Explicit strategy selection**: Write `derive TraitExpr.use(strategy) for TypeExpr`. This reuses the standard `.use(...)` application form rather than introducing a special member-projection parameter slot.
+- **Multi-trait anonymous `derive`**: A single anonymous `derive` declaration may list multiple comma-separated interface expressions with an optional trailing comma—for example, `derive Copy, Eq, Clone, Debug for DeserializeErr;`. Each entry independently uses either its default strategy or an explicit `.use(strategy)`, shares the same target type and `where` clauses, and expands sequentially into independent derived implementations.
+- **Named `derive:name`**: A named derivation (`derive:name`) produces a single named implementation (which can later be mounted with `impl use` or selected explicitly) and therefore accepts only a **single** interface expression.
 
-### 策略与产物
+## Formal Definition
 
-Deriver 是生成实现的编译时定义。它在给定接口与主体的上下文中构造关联项和方法；主体在其中作为 Self 使用。生成逻辑执行在编译时，不意味着生成的方法属于 comptime phase 或在 comptime 执行。
+### Strategies and Generated Products
 
-Deriver 可以声明参数，参数规则与 comptime fn 相同。参数依赖子句参数，各组合按声明次序建立依赖；参数的阶段、quote 输入及缺省计算遵循[参数阶段与子句](../functions/comptime_fn.md)。这些输入服务于实现构造，不自动变成每个生成方法的 runtime 参数。
+A **deriver** (`derive fn`) is a compile-time definition that constructs associated items and methods for a target complete trait instance and subject type (available inside the strategy body as `Self`).
 
-策略身份不进入生成物的接口身份。同一主体、同一完整 trait 实例、同一 phase 的两种策略若产生同精度重叠实现，仍然冲突。
+Four core rules govern strategies and their outputs:
 
-生成物先完成普通实现检查，再成为可依赖的事实。检查包括归属、重叠、关联项、方法契约、phase 和依赖交付。策略不能以生成代码的名义跳过它们。
+1. **Generator stage vs. generated member phase**: Executing the strategy at compile time does **not** make the generated methods belong to the comptime phase or execute at compile time. Ordinary `derive` generates runtime-phase implementations; `comptime derive` generates comptime-phase implementations.
+2. **Strategy parameter rules**: A `derive fn` may declare parameters following the exact same rules as `comptime fn` (see [Compile-Time Functions](../functions/comptime_fn.md)). Parameters may depend on clause parameters and earlier parameters in declaration order, supporting optional defaults, `implicit` parameters, `quote` inputs, `lambda` post-`do` callbacks, and variadic collection. These inputs serve compile-time generation only; they never become runtime parameters of the generated methods.
+3. **Strategy identity is erased from the generated implementation**: The strategy used to generate an implementation does not become part of the implementation's interface identity. Applying two different strategies to the same subject, complete trait instance, and phase at the same structural specificity still produces a coherence conflict.
+4. **Full ordinary implementation checking**: Every generated product must pass the complete standard implementation checking pipeline—package ownership, coherence/overlap, associated items, method contracts, phase consistency, and runtime dependency delivery—before becoming a usable fact in the implementation world. A strategy can never bypass language checks under the guise of code generation.
 
-策略自身的子句约束检查本次构造是否允许进行。例如：
+#### Strategy Preconditions and Postconditions
 
-~~~flurry
+A strategy's own `where` / `requires` / `ensures` clauses guard whether the generation step itself is permitted:
+
+```flurry
 trait EnabledFlag {
     fn enabled() -> bool;
 }
 
 derive fn enabled_only(allowed: bool) for EnabledFlag
 where requires allowed
-    {
+{
     fn enabled() -> bool { true }
 }
 
 struct Enabled {}
 derive EnabledFlag.use(enabled_only(true)) for Enabled;
--- enabled_only(false) 在构造阶段拒绝，不能发布生成实现。
-~~~
+-- Rejected at derivation time: `enabled_only(false)` violates `requires allowed`
+-- and cannot publish a generated implementation.
+```
 
-输入完成供应后，前置条件先于策略体的计算检查；后置条件在本次构造计算完成时检查。即使策略没有普通参数或计算语句，也不能省略其条件。条件中的 `Self` 指向本次派生主体，因此 `requires Self :- Bound` 使用该主体的普通类型证据。
+Contract checking for strategies obeys strict boundaries:
 
-这些是策略执行的条件，不会自动复制成每个生成方法的调用前置条件。生成方法仍分别声明并检查自己的契约。类型命题使用类型求解路径，布尔程序条件使用普通 comptime invocation 的契约检查；不能把后者转交给 PTC。
+- Once strategy arguments are supplied, **preconditions** are checked *before* evaluating the strategy body, and **postconditions** are checked when generation finishes. Clauses are never skipped even when a strategy takes no ordinary parameters or contains no statements.
+- Inside strategy clauses, `Self` denotes the derivation subject, so type propositions such as `requires Self :- Bound` are proved using ordinary type evidence for that subject.
+- Strategy preconditions govern **strategy execution only**; they are **not** automatically copied as runtime call preconditions onto every generated method. Each generated method declares and verifies its own contracts.
+- Type propositions are routed to PTC, while boolean program conditions use ordinary `comptime` invocation contract checking and are never delegated to PTC.
 
-### 显式与默认选择
+#### Compile-Time Generation vs. Generated Implementation Responsibilities
 
-显式 `.use(strategy)` 只选择指明的策略，并检查它是否适用于指定完整接口与主体；失败直接诊断，不暗中改用默认策略。
+| Aspect | Owned by `derive fn` (Generator Stage) | Owned by Generated `impl` (Product Stage) |
+|---|---|---|
+| Execution stage | Always runs at compile time | Runtime phase (`derive`) or comptime phase (`comptime derive`) |
+| Parameters | `comptime fn` parameter rules (`implicit`, `.opt = default`, `lambda`, variadic) | Method signatures declared by the target trait |
+| Preconditions (`requires`) | Guards whether generation may proceed | Guards individual method invocations (must satisfy trait contract) |
+| Side effects & allocations | Compile-time evaluation within budget | Runtime allocations, environments, error rows, and algebraic effects |
+| Identity in impl world | Erased after generation | Full nominal `(TraitInstance, Subject, Phase)` identity checked by coherence |
 
-没有显式策略时，检索合法可见的默认策略，匹配其接口及要求。必须得到唯一适用来源；仍有可竞争的未决策略时不能提交。两个同时适用的默认策略不按导入次序决胜，也不把 implementation 主体精度算法擅自搬成策略优先级。
+### Explicit vs. Default Strategy Selection
 
-默认注册须有本地定义依据。对策略声明的完整 trait 表达式按声明头和实参次序观察；本地 trait 可以注册，否则首个本地名义身份前不能出现自由参数。具体生成物仍独立执行[包归属](coherence.md)检查。显式具名策略可以供其他包选择，但不因此授予产物额外的实现权限。
+| Selection Form | Lookup Behavior | Failure / Conflict Handling |
+|---|---|---|
+| Explicit `TraitExpr.use(strategy)` | Uses **only** the named strategy and checks applicability to the complete trait and subject | Diagnoses immediately on failure; **never** falls back silently to a default strategy |
+| Implicit `TraitExpr` (no `.use`) | Searches legally visible `^attrs.derivation.default` strategies matching interface and requirements | Must yield a **unique** applicable strategy; any pending competitor blocks commitment; multiple applicable defaults are rejected as ambiguous |
 
-### 与类型适配接合
+Two simultaneously applicable default strategies never break ties by import order, nor does Flurry repurpose implementation structural specificity as a strategy-priority algorithm.
 
-外部接口和外部主体不满足归属规则时，可以在本地名义类型上生成实现，再由显式接收者视角提供便捷调用。该视角不为底层外部类型注册全局实现。
+#### Ownership Rules for Default Registration
 
-派生 [unsafe trait](declarations.md#实现者承担的不变量) 时，使用 `unsafe derive` 显式承担生成实现的不变量。每个目标单独检查，显式选择策略、默认策略及多目标请求遵守同一规则。策略本身的可用性和前置条件不能证明目标表示满足不变量。生成成员仍须满足接口声明的安全边界与纯度。
+Registering a strategy with `^attrs.derivation.default` requires a local ownership basis:
 
-`comptime derive` 选择生成 comptime phase 的实现；普通 derive 生成 runtime phase 实现。两者共享产物检查机制。
+- Inspect the strategy's complete trait expression in order (trait head first, followed by semantic arguments).
+- A local trait may always register a default strategy.
+- For a foreign trait, the ordered traversal must encounter a local nominal identity before encountering any freely substitutable parameter.
+- Regardless of how a strategy is registered or selected, the **generated implementation** independently undergoes full [Package Ownership and Coherence](coherence.md) verification. An explicit named strategy defined in another package may be invoked via `.use(...)`, but doing so never grants extra implementation ownership rights for the resulting `impl`.
 
-## 常见示例
+#### Strategy Selection and Registration Decision Matrix
 
-不依赖反射也能写完整策略。这里为一个参数化接口生成固定标签：
+| Scenario | Result | Rationale |
+|---|---|---|
+| `^attrs.derivation.default` on local trait `MyTrait` | **Accepted** | Defining package owns `MyTrait` |
+| `^attrs.derivation.default` on foreign `Codec<LocalFormat>` | **Accepted** | Ordered traversal reaches `LocalFormat` before any open parameter |
+| `^attrs.derivation.default` on foreign `Codec<T> where T` | **Rejected** | Encounters open parameter `T` with no prior local nominal identity |
+| `derive Tr.use(s) for S` where `s` fails applicability or preconditions | **Rejected** | Explicit `.use(...)` never falls back silently to a default strategy |
+| `derive Tr for S` with two applicable default strategies visible | **Rejected** | No tie-breaking by import order or structural specificity |
+| `derive Tr for S` where one default is applicable and another is `Pending` | **Deferred / Rejected if unresolved** | Pending competitor blocks premature commitment |
+| Foreign named strategy `other.strat` invoked via `derive LocalTr.use(other.strat) for LocalType` | **Accepted** | Ownership is checked on the generated `impl` (`LocalTr` / `LocalType`), not on where `other.strat` lives |
+| Foreign named strategy `other.strat` invoked via `derive ForeignTr.use(other.strat) for ForeignType` | **Rejected** | Strategy invocation confers no orphan-rule exemption on the generated `impl` |
 
-~~~flurry
+### Type Adaptation, `unsafe derive`, and `comptime derive`
+
+- **Foreign trait + foreign subject via local adapter**: When a foreign trait and foreign subject cannot satisfy orphan rules directly, define a local nominal type (such as a `newtype`), derive the implementation on that local type, and access it through an explicit receiver view. The view does not register a global implementation on the underlying foreign type.
+- **Deriving an `unsafe trait`**: Deriving an [unsafe trait](declarations.md#implementer-assumed-invariants) requires `unsafe derive` to assume the trait's safety invariants explicitly. This requirement is checked independently for each target trait across explicit `.use(...)`, default selection, and multi-trait lists. The existence of a strategy—or the satisfaction of its own preconditions—never proves that the target type's representation satisfies the unsafe trait's invariants, and generated members must still respect the trait's safety and purity boundaries.
+- **Two-phase derivation**: `comptime derive` generates a comptime-phase implementation (`comptime impl`), whereas ordinary `derive` generates a runtime-phase implementation (`impl`). Both share the exact same product verification pipeline.
+
+## Common Examples
+
+### Parameterized Traits Without Reflection
+
+Strategies do not require reflection when the generated logic depends only on interface parameters or strategy arguments:
+
+```flurry
 trait FormatLabel
 where format: Symbol
 {
@@ -103,33 +150,35 @@ test {
     println("{}", record.label<.json>());
     println("{}", record.label<.text>());
 }
-~~~
+```
 
-输出 `json`、`text`。label 本身没有子句参数；尖括号在已确定的参数化接口来源中选择 format。两份实现属于不同的完整接口实例，可以共存。
+This prints `json` and `text`. `label` itself takes no clause parameters; the angle brackets supply `format` to the resolved parameterized trait source `FormatLabel`. Because `FormatLabel<.json>` and `FormatLabel<.text>` are distinct complete interface instances, both derived implementations coexist without conflict.
 
-派生器也可以将生成逻辑的输入写成形参：
+### Compile-Time Strategy Parameters and Cross-Stage Splicing
 
-~~~flurry
+A strategy may take compile-time inputs used during generation:
+
+```flurry
 derive fn label_from_text(text: str) for FormatLabel<.text> {
     fn label(*self) -> str {
         text
     }
 }
-~~~
+```
 
-text 是生成器的编译时输入，生成方法仍是 runtime 方法；不会要求 record.label() 每次再传一份 text。参数的合法取得遵循 comptime fn 规则，产物仍须通过普通实现检查。
+Replacing the `.text` derivation above with:
 
-例如，将前面 `.text` 的派生请求替换为：
-
-~~~flurry
+```flurry
 derive FormatLabel<.text>.use(label_from_text("record")) for Record;
-~~~
+```
 
-这里的字符串在派生时交付给策略。生成方法使用编译时值时，仍遵循普通的跨阶段 Splice 规则；策略输入不会赋予绕过转换协议的权限。
+delivers `"record"` to the strategy at compile time while generating an ordinary runtime `label` method that requires no extra runtime argument. Whenever generated runtime code captures a compile-time value from the strategy, it still obeys standard cross-stage `Splice` rules; strategy parameters never bypass stage conversion protocols.
 
-可选命名输入遵循普通调用规则：未提供时在本次派生中计算缺省值；显式提供时不执行该缺省计算。前面的输入可以参与后面输入的缺省表达式。
+### Optional Named Parameters and Dependent Defaults
 
-~~~flurry
+Optional named parameters on a strategy follow ordinary function-call rules: omitted parameters evaluate their defaults during that derivation, explicitly provided parameters skip default evaluation, and earlier parameters may appear in later default expressions:
+
+```flurry
 derive fn label_with_default(.text: str = "record") for FormatLabel<.text> {
     fn label(*self) -> str { text }
 }
@@ -138,13 +187,15 @@ struct DefaultRecord {}
 struct CustomRecord {}
 derive FormatLabel<.text>.use(label_with_default()) for DefaultRecord;
 derive FormatLabel<.text>.use(label_with_default(.text = "custom")) for CustomRecord;
-~~~
+```
 
-实参的求值顺序不因命名输入与声明顺序不同而改变。重复供参、未知参数名以及输入类型错误仍按普通调用规则诊断。
+Argument evaluation order follows source order regardless of named parameter order. Duplicate arguments, unknown parameter names, and type mismatches are diagnosed identically to ordinary function calls.
 
-`implicit` 不改变策略输入的阶段。显式供应仍写成 `.name = value`；前面的 implicit 输入也可以参与后面的缺省计算：
+### `implicit` Strategy Parameters
 
-~~~flurry
+Marking a strategy parameter `implicit` does not change its stage; explicit named passing still uses `.name = value`, and an earlier `implicit` parameter can feed a later default expression:
+
+```flurry
 trait FeatureFlag {
     fn enabled() -> bool;
 }
@@ -156,13 +207,15 @@ for FeatureFlag {
 
 struct Feature {}
 derive FeatureFlag.use(configured(.enabled = true)) for Feature;
-~~~
+```
 
-这里生成方法对 `value` 的使用仍须满足普通 Splice 协议。当前实现支持显式命名供应；未供应的 implicit 输入仍由普通调用系统诊断，不能把当前尚未实现的自动供应当成默认 `false` 或省略参数。
+The generated method's use of `value` still satisfies standard `Splice` rules. Explicit named passing is always valid; an unsupplied `implicit` parameter is diagnosed by the ordinary call resolver rather than silently defaulting to `false` or being omitted.
 
-`lambda` 标记可以把 post-do 代码交付给策略的编译时回调。下面的回调在构造实现时计算结果，生成方法只读取该结果：
+### `lambda` Post-`do` Compile-Time Callbacks
 
-~~~flurry
+A `lambda` parameter lets callers pass post-`do` compile-time logic directly to a strategy. The callback runs during implementation generation, and the generated runtime method captures only the computed result:
+
+```flurry
 derive fn transformed(value: bool, lambda action: comptime fn(bool) -> bool)
 for FeatureFlag {
     let result = action(value);
@@ -171,13 +224,15 @@ for FeatureFlag {
 
 struct Transformed {}
 derive FeatureFlag.use(transformed(false) do { not _0 }) for Transformed;
-~~~
+```
 
-也可以显式交付 `transformed(false, |value| not value)`。回调按需执行；未使用的回调仍接受类型与阶段检查，但不会仅因作为实参被交付就调用其主体。多个 lambda 入口的歧义及 runtime 调用泄漏均按普通 comptime 调用规则拒绝。
+Callers may equally write `transformed(false, |value| not value)`. Callbacks execute lazily when invoked by the strategy; an unused callback is still type- and stage-checked, but its body is not executed merely for being passed. Ambiguity across multiple `lambda` parameters and runtime-stage invocation leakage are rejected under standard `comptime` call rules.
 
-变参输入交付一个完整的收集值。下面的策略先在编译时解构两个标志，只让生成方法捕获计算出的布尔结果：
+### Variadic Strategy Parameters
 
-~~~flurry
+Variadic strategy parameters deliver a single collected compile-time value whose type retains its normal-form identity:
+
+```flurry
 trait PairFlags {
     fn enabled() -> bool;
 }
@@ -190,46 +245,238 @@ derive fn from_flags(...flags: Tuple<bool, bool>) for PairFlags {
 
 struct Feature {}
 derive PairFlags.use(from_flags(true, false)) for Feature;
-~~~
+```
 
-本例也可用 `from_flags(.flags = (true, false))` 交付整包，或用 `from_flags(...(true, false))` 展开实参。收集类型保留 Tuple 的 normal-form 身份；空收集、末尾固定参数以及扩展调用中的属性收集均遵循[函数调用](../functions/calls-and-returns.md)的规则。
+This strategy can also be invoked with whole-collection passing (`from_flags(.flags = (true, false))`) or argument spreading (`from_flags(...(true, false))`). Empty collections, trailing fixed parameters, and extended-call property collection all follow [Calls and Returns](../functions/calls-and-returns.md).
 
-选择另一个策略不会制造第二层方法身份：
+### Multi-Trait Anonymous `derive` and `unsafe derive`
 
-~~~flurry
--- 接续上例；加入最后一行将产生冲突。
+```flurry
+enum DeserializeErr {
+    UnexpectedToken,
+    TruncatedInput,
+}
+
+-- Single anonymous derive expanding into independent implementations
+-- sharing the same target type and clauses.
+derive Copy, Eq, Clone, Debug for DeserializeErr;
+```
+
+When deriving an `unsafe trait` such as `std.sync.Send` and `std.sync.Sync`, the request explicitly uses `unsafe derive` (or standard compiler-verified structural derivation where authorized by the trait's rules):
+
+```flurry
+unsafe trait TrustedMarker {}
+
+^attrs.derivation.default
+derive fn marker_default for TrustedMarker {}
+
+struct Handle {
+    id: u32,
+}
+
+unsafe derive TrustedMarker for Handle;
+-- Rejected if written without `unsafe`:
+-- derive TrustedMarker for Handle;
+```
+
+### Rejected Example: Overlapping Implementations from Two Strategies
+
+Choosing a different strategy name never creates a separate interface identity:
+
+```flurry
+-- Continuing FormatLabel and Record from earlier; adding the final line conflicts.
 derive fn compact_json_label for FormatLabel<.json> {
     fn label(*self) -> str {
         "compact json"
     }
 }
 
--- 拒绝：Record 已有同一接口实例的同精度实现。
+-- Rejected: Record already has a same-specificity impl of FormatLabel<.json>.
 derive FormatLabel<.json>.use(compact_json_label) for Record;
-~~~
+```
 
-序列化采用同样的策略入口，例如 `derive Serialize<.json>.use(by_repr) for Student`。策略体可以依据类型的合法结构观察生成序列化方法，但字段编码、格式选择和失败行为仍由 Serialize 及策略自身的契约规定。
+### Parameterized Target Derivation, Named Derivation, and `comptime derive`
 
-## 与 Rust / Zig / C / C++ 的关键差异
+A `derive` declaration may include `where` clauses that propagate directly onto the generated implementation:
 
-Rust derive 属性可调用派生宏生成实现；Flurry 将具名策略选择写进 derive 的接口表达式。[Rust derive](https://doc.rust-lang.org/reference/attributes/derive.html)
+```flurry
+trait Marker {
+    fn is_marked(*self) -> bool;
+}
 
-C 无对等语言机制，可由外部生成器生成函数；Zig 可以用 comptime 构造和检查代码所需信息；C++ 模板可复用实现。Flurry 的产物统一回到普通 implementation 检查。[C11](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[C++ constraints](https://eel.is/c++draft/temp.constr)
+^attrs.derivation.default
+derive fn always_marked for Marker {
+    fn is_marked(*self) -> bool { true }
+}
 
-## 运行时实现设计引导
+struct Wrapper where T {
+    inner: T,
+}
 
-运行时只需要生成后的方法及实际依赖，不需要保留 deriver 的运行引擎。生成的方法仍可能分配、访问环境或产生效应，不能因为生成器在 comptime 执行就将这些行为提前执行或消除。
+-- Propagates `where T :- Marker` onto the generated `impl Marker for Wrapper<T>`.
+derive Marker for Wrapper<T>
+where T :- Marker;
+```
 
-## 编译器实现引导
+Named derivations (`derive:name`) accept exactly one trait expression and remain package-private until explicitly selected or mounted via `impl use`:
 
-1. 解析 derive 的接口表达式；`.use(...)` 的操作数交付显式策略身份。
-2. 解析主体和目标 phase；缺少显式策略时检索默认注册。
-3. 隔离策略候选推断，检查唯一性和开放要求。
-4. 在 Self、接口实参和合法反射环境中实例化策略。
-5. 为产物保留生成来源，执行普通 implementation 全套检查。
-6. 验证成功后登记产物；失败不得留下半份可见实现。
-7. 将生成代码交付后续实例化，保留其 runtime 依赖和效果。
+```flurry
+mod internal {
+    use .Marker;
+    use .always_marked;
 
-递归派生需要记录目标、策略和替换，检测无进展环并限制展开资源。缓存依赖策略主体、输入类型、观察到的结构、接口实参、phase 和实现世界；仅以策略名缓存会混淆不同产物。
+    struct Token {}
 
-诊断同时显示 derive 使用点、策略定义和失败的生成成员。重复处理同一生成请求可以按身份去重；两条独立 derive 产生的重叠实现不能只因方法文本相同就去重。
+    -- Valid: single trait expression for a named derivation.
+    derive:token_marker Marker.use(always_marked) for Token;
+
+    -- Rejected: named derivation `derive:name` accepts only a single trait expression.
+    -- derive:bad_multi Copy, Marker for Token;
+}
+```
+
+For `pure comptime trait` interfaces or the comptime phase of two-phase traits, use `comptime derive`:
+
+```flurry
+pure comptime trait StaticTag {
+    comptime fn tag() -> str;
+}
+
+^attrs.derivation.default
+derive fn default_static_tag for StaticTag {
+    comptime fn tag() -> str { "static" }
+}
+
+struct Config {}
+
+comptime derive StaticTag for Config;
+-- Rejected: ordinary `derive` cannot generate an implementation for a `pure comptime trait`.
+-- derive StaticTag for Config;
+```
+
+### Rejected Examples: Explicit Strategy Failure and Ambiguous Defaults
+
+```flurry
+trait CodeGen {
+    fn version() -> u32;
+}
+
+^attrs.derivation.default
+derive fn v1_gen for CodeGen {
+    fn version() -> u32 { 1 }
+}
+
+derive fn gated_gen(ok: bool) for CodeGen
+where requires ok
+{
+    fn version() -> u32 { 2 }
+}
+
+struct Artifact {}
+
+-- Rejected: explicit `.use(gated_gen(false))` fails precondition `requires ok` directly;
+-- the compiler does NOT silently fall back to `v1_gen`.
+-- derive CodeGen.use(gated_gen(false)) for Artifact;
+```
+
+Likewise, if two distinct `^attrs.derivation.default` strategies both apply to `CodeGen`, an unqualified `derive CodeGen for Artifact;` is rejected as ambiguous regardless of which strategy was imported first; the caller must resolve the ambiguity explicitly with `.use(...)`.
+
+### Strategy `Self` Bounds vs. Generated Method Contracts
+
+Strategy clauses constrain the derivation subject via `Self` during code generation without copying those compile-time checks into every generated runtime method:
+
+```flurry
+trait HasDefaultCode {
+    fn default_code() -> u32;
+}
+
+trait FallbackCode {
+    fn fallback() -> u32;
+}
+
+-- `Self :- FallbackCode` is checked at derivation time using ordinary type evidence.
+derive fn from_fallback(tag: u32) for HasDefaultCode
+where requires Self :- FallbackCode,
+    requires tag > 0
+{
+    fn default_code() -> u32 {
+        Self.as(FallbackCode).fallback() + tag
+    }
+}
+
+struct Endpoint {}
+impl FallbackCode for Endpoint {
+    fn fallback() -> u32 { 10 }
+}
+
+-- Valid: Endpoint implements FallbackCode and `tag > 0` holds at derivation time.
+derive HasDefaultCode.use(from_fallback(5)) for Endpoint;
+
+-- Rejected: `tag > 0` fails strategy precondition before body evaluation.
+-- derive HasDefaultCode.use(from_fallback(0)) for Endpoint;
+```
+
+Here `requires tag > 0` is verified once at compile time during derivation; callers invoking `Endpoint.default_code()` at runtime do not supply `tag` or re-prove `tag > 0`.
+
+### Adapting a Foreign Trait for a Foreign Type via Local `newtype` Derivation
+
+When neither the trait nor the underlying type belongs to the current package, deriving on a local `newtype` preserves orphan rules while giving callers an explicit view:
+
+```flurry
+-- Assume `FormatLabel` and `text_label` are imported from a dependency package.
+newtype LocalCounter = u32;
+
+derive FormatLabel<.text>.use(text_label) for LocalCounter;
+
+fn show_counter(raw: u32.as(LocalCounter)) {
+    println("{}", raw.label<.text>());
+}
+```
+
+This derives `FormatLabel<.text>` strictly for `LocalCounter` (owned by the current package) without registering a global implementation on `u32`.
+
+### Reflection-Based Serialization Entry Points
+
+Reflection-driven serialization uses the exact same strategy interface:
+
+```flurry
+-- Assume `Serialize`, `by_repr`, and `compact_repr` are imported from a serialization library.
+struct Student {
+    id: u32,
+    name: str,
+}
+
+derive Serialize<.json>.use(by_repr) for Student;
+derive Serialize<.binary>.use(compact_repr) for Student;
+```
+
+Here each strategy body inspects `Student`'s legal reflective structure at compile time to emit the corresponding serialization methods for two distinct complete trait instances (`Serialize<.json>` and `Serialize<.binary>`). Field encoding, wire-format conventions, allocator usage, and runtime error rows (such as `!EncodeErr`) remain governed strictly by `Serialize` and each strategy's contract—running reflection at compile time never erases the generated method's runtime failure modes.
+
+## Key Differences from Rust, Zig, C, and C++
+
+Rust attaches `#[derive(...)]` macros as attributes on type definitions; Flurry decouples derivation from the type declaration into standalone `derive ... for ...` items with first-class named strategy selection (`.use(strategy)`) and full compile-time parameter passing. See [Rust derive attributes](https://doc.rust-lang.org/reference/attributes/derive.html).
+
+C relies on external code generators or preprocessor macros; Zig uses `comptime` functions to inspect types and construct code or wrapper types; C++ reuses implementations via class/function templates and CRTP. Flurry routes every derived product uniformly through the standard nominal implementation checker. See [C11](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf), [Zig comptime](https://ziglang.org/documentation/master/#comptime), and [C++ constraints](https://eel.is/c++draft/temp.constr).
+
+## Runtime Implementation Design Guidance
+
+The runtime retains only the generated methods and their actual runtime dependencies; no deriver execution engine exists at runtime. Generated runtime methods may allocate memory, access runtime environments, or trigger algebraic effects; executing the generator at compile time must never prematurely run or optimize away runtime side effects inside generated method bodies.
+
+## Compiler Implementation Guidance
+
+Derivation elaboration executes in seven steps:
+
+1. **Parse interface expression**: Extract any explicit strategy identity from `.use(...)` operands (expanding multi-trait anonymous `derive` lists into independent per-trait derivation requests).
+2. **Resolve subject and phase**: Resolve the target subject type and target phase (`runtime` vs. `comptime`); if no explicit strategy is specified, query legally visible default registrations.
+3. **Isolate strategy selection**: Run isolated candidate inference over matching default strategies, verifying uniqueness and checking open constraints.
+4. **Instantiate strategy**: Execute the selected strategy under `Self`, complete interface arguments, strategy arguments, and the legal reflection environment, checking strategy preconditions and postconditions.
+5. **Run full implementation verification**: Attach generation provenance to the produced items and execute the entire ordinary implementation checker (ownership, coherence, associated items, contracts, phase, dependency delivery).
+6. **Commit atomically**: Register the generated implementation in the implementation world only upon complete success; failure must leave zero partial or visible artifacts.
+7. **Lower generated code**: Hand verified generated bodies to downstream instantiation while preserving all runtime dependencies, error rows, and effect rows.
+
+### Recursion, Caching, and Diagnostics
+
+- **Recursive derivation**: Track active `(target, strategy, substitution)` states to detect non-progressing cycles and enforce expansion resource budgets.
+- **Cache keys**: Memoization keys must include the strategy body, input type, observed reflective structure, complete interface arguments, phase, and relevant implementation world; caching solely by strategy name conflates distinct products.
+- **Diagnostic provenance**: Diagnostics on a failed derivation must report the `derive` use site, the strategy definition, and the specific failing generated member.
+- **Deduplication boundary**: Repeatedly processing the exact same derivation request may be deduplicated by request identity, but two distinct `derive` declarations that produce overlapping implementations must **never** be deduplicated merely because their generated code text happens to be identical.

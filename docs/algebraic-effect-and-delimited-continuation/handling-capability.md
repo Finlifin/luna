@@ -1,56 +1,90 @@
-# 处理能力与接口接入
+# Handling Capabilities and Protocol Integration
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/handling-capability.md)
 
-处理器可以带有状态，也可以由库实现。调用方选择一个具体对象，语法协议把它提供的处理入口接到计算需要的位置。
+## Overview
 
-处理能力描述对象能够回答哪些请求；安装还要确定这一次计算使用哪个对象、哪层入口以及怎样退出。
+Inline `expr# { ... }` and `expr! { ... }` blocks are convenient when a handler is written directly at the call site, but real libraries frequently package stateful handlers, reusable policies, stack pools, or asynchronous runtimes as concrete objects. Flurry connects such library-defined handler objects to computations through trait protocols and handler-capability syntax.
 
-## 语法
+A handling capability describes *which* requests or errors an object is able to answer; installation via `.use(handler)` determines *which concrete instance* services a specific computation, which occurrence layer it occupies, how its environment is accessed, and how cleanup runs when the handled scope exits.
 
-~~~text
+## Syntax
+
+```text
 handler_bind -> pattern handles expr
 handler_application -> expr.use(expr)
 effect_handle -> expr# { case_arm* }
 error_handle -> expr! { error_arm* }
-~~~
+```
 
-多个处理能力在 handles 后用 and 连接。该模式可嵌入元组等已有绑定模式，函数签名中的效应需求继续使用结果的效应限定。
+Multiple capabilities after `handles` are combined with `and` (for example, `let h handles LimitErr and Log = ...;`). A `handler_bind` pattern can be nested inside ordinary destructuring patterns such as tuples or struct patterns. Function signatures continue to declare effect and error requirements through `#row` and `!row` qualifiers on return types, not through `handles` clauses on parameters.
 
-## 正式定义
+## Formal Specification
 
-### Trait 与 elaboration 的分工
+### Division of Labor Between Traits and Elaboration
 
-Trait 协议声明处理入口的要求，实现提供行为；elaboration 在安装处取得选定实例、接收者及环境，把入口接到对应处理位置。
+Flurry splits handler objects cleanly between the trait system and elaboration:
 
-接口选择沿用普通 implementation 的来源、约束与一致性规则。找到一个方法不等于已经消去行：安装仍须检查标签覆盖、结果交付、外层行为、恢复与资源责任。
+1. **Trait protocol layer**: Trait declarations specify the required entry points (methods, associated types, and receiver/resource contracts), and `impl` blocks supply concrete behavior for each handler type.
+2. **Elaboration layer**: At each `.use(handler)` installation site, elaboration resolves the selected implementation, binds the handler instance (its receiver and captured state), and wires each required entry to the corresponding error or effect handling site.
 
-绑定模式中的能力注解描述可使用的处理入口，不为对象补出它没有实现的能力。一次绑定也不隐式处理整个程序中的同名操作；处理计算仍通过相应安装位置接入。
+Crucially, trait resolution and row elimination are distinct checks:
 
-### 环境与结果
+- **Standard trait resolution**: Selecting an implementation follows the ordinary visibility, constraint, and coherence rules defined in [Implementation Resolution](../traits/implementation-resolution.md) and [Coherence](../traits/coherence.md).
+- **Installation verification is still mandatory**: Finding a matching trait implementation does not automatically erase an error or effect row. Elaboration at the installation site must still verify complete tag coverage (or legal outer routing for residual tags), result-type delivery (`Y`, `A`, `B`), outer effect/error obligations of the handler implementation itself, continuation resumption contracts, and resource ownership/liveness.
+- **Capability annotations describe—never synthesize**: A `pattern handles expr` annotation constrains and documents the handling capability of the bound object; it does not synthesize missing implementations that the underlying type does not possess.
+- **Scoped activation only**: Binding a variable with `let h handles Op = ...;` does not globally or implicitly install `h` across the enclosing scope or program. The handler only takes effect for computations explicitly connected to it through `.use(h)` (or an explicit inline handler block).
 
-处理器的接收者和捕获按普通传参与资源规则使用。连续调用可在契约允许时修改状态；同时执行的异步分支则另需满足共享或串行访问的约束。
+### Environments, State, and Entry Categories
 
-错误入口接收错误载荷并产生处理结果。直接效应入口接收操作实参并产生操作结果 Y。可恢复入口还接收 continuation，并遵守整体结果 B 的恢复契约。不能用一个未经区分的函数指针替代这三类入口。
+Handler receivers and captured state obey Flurry's standard parameter-passing and resource rules:
 
-### 路由的完整性
+- **Stateful sequential access**: When a handler method takes `*self` (or mutates interior state permitted by its contract), consecutive synchronous requests within the same handled computation can observe and update the same handler instance.
+- **Concurrent access under `async`**: When multiple asynchronous child tasks share access to the same handler environment, sharing, copying, ownership transfer, or serialization must satisfy the actual resource and concurrency contracts of the captured objects.
+- **Distinct entry categories**: The protocol preserves the exact ABI boundary between different kinds of handler entries:
 
-effect enum 的组只是接口组织方式。单项或整组接入均须保留每个完整操作实例及所选 occurrence。分支向外请求同名操作时使用外层环境，不再次进入自己。
+| Entry category | Inputs delivered to entry | Required output / control contract | Substitutable by an untyped function pointer? |
+|---|---|---|---|
+| Error handling entry | Unwrapped error payload `E` (plus handler environment) | Replacement result compatible with the handled expression's result type | No — only invoked on the error tag path |
+| Direct effect entry | Operation arguments `X` (plus handler environment) | Operation result `Y`; runs in the outer effect context | No — requires outer-context routing and occurrence discipline |
+| Capturing effect entry | Operation arguments `X`, handler environment, and single-shot `builtin.Continuation` | Overall handled result `B`, honoring single-shot consumption, resumption, or abandonment | No — requires delimited control boundary and unwind protocol |
+| Direct-passing entry | Handler environment at installation time | Value `Y` computed once before the body runs | No — must evaluate at installation rather than per request |
 
-部分处理只消去已经覆盖的路径；剩余请求必须有外部路由。错误入口也只消去对应错误，不会因为对象同时有其他方法而抹去其他行。
+Because each category carries different control, liveness, and routing invariants, an undifferentiated raw function pointer can never stand in for these typed entries.
 
-## 常见示例
+### Capability Binding Composition and Destruction Rules
 
-### 将一个有状态接口接入 effect
+When combining multiple handling capabilities in a single binding pattern:
 
-下面的 ProvideNumber 是例子自定义的普通 trait，具体分支显式连接它，不把该名称当作内置效应协议。
+1. **Conjunction with `and`**: Writing `let h handles CapA and CapB = expr;` asserts that the bound object satisfies both handling capabilities simultaneously.
+2. **Nested destructuring**: Because `handler_bind` is a first-class pattern production (`pattern handles expr`), it composes with tuple and struct patterns (for example, `let (err_h handles LimitErr, log_h handles Log) = make_pair();`).
+3. **No implicit installation**: Declaring `let h handles Cap = ...;` checks capability conformance at the binding site but never activates `h` automatically across the surrounding block. Installation always happens explicitly through `.use(h)`.
+4. **Scoped lifetime of installed receivers**: During `comp.use(h)`, the handler object `h` must remain valid for the entire dynamic extent of `comp` (and across any escaping continuation that references `h`'s environment). If `h` owns resources with `Drop`, those resources are cleaned up once when `h` leaves scope—not duplicated across multiple handled operations.
 
-~~~flurry
+### Routing Completeness and Outer Context Preservation
+
+Handling through `.use(handler)` enforces the exact same routing discipline as inline `# { ... }` and `! { ... }` blocks:
+
+- **Operation groups preserve individual identities**: An `effect enum` is a grouping mechanism for declarations and rows. Installing a handler for either a single variant (`#Group.op`) or an entire group (`#Group`) preserves the full instantiated operation identity and occurrence order of each individual operation.
+- **Outer environment for handler bodies**: If a handler implementation requests an operation with the same name it is handling, that request resolves against the *outer* environment surrounding the installation site—never recursively back into the same handler layer.
+- **Partial handling leaves residuals intact**: A handler eliminates only the operations or errors it actually covers. Any uncovered effect must have a legal outer handler route, and any uncovered error must have a legal residual propagation path. Implementing unrelated methods on the same handler object never silently erases other tags from the computation's rows.
+
+For the formal type-level contract of handler types and row subtraction, see [Handler Contracts](../type/handlers.md).
+
+## Common Examples
+
+### Connecting a Stateful Trait Implementation to an Effect
+
+In this example, `ProvideNumber` is an ordinary user-defined trait—not a special compiler-magic effect protocol. An inline handler block delegates each `next_number` request to a stateful `Counter` instance:
+
+```flurry
 trait ProvideNumber {
     fn provide(*self) -> u32;
 }
 
-struct Counter { value: u32, }
+struct Counter {
+    value: u32,
+}
 
 impl ProvideNumber for Counter {
     fn provide(*self) -> u32 {
@@ -68,55 +102,66 @@ fn total() -> #[next_number] u32 {
     first + second
 }
 
-test {
-    var counter = Counter { value: 10u32 }
+test stateful_counter_handler {
+    var counter = Counter { value: 10u32 };
     let result = total()# {
         next_number() => counter.provide(),
-    }
+    };
     println("{} {}", result, counter.value);
 }
-~~~
+```
 
-输出 21 12。trait 的方法访问同一个 Counter，handler 只负责把操作请求接到这个方法。
+This prints `21 12`. Both `next_number()` requests call `counter.provide()` on the same `Counter` instance, receiving `10u32` then `11u32`, while leaving `counter.value` at `12u32`. The trait provides the stateful behavior, and the handler block connects the effect operation to that method.
 
-### 处理能力绑定与 .use
+### Capability Binding (`handles`) and `.use(handler)` for Error Handling
 
-下面把错误入口的接口完整写出：
+Here an error-handling interface is defined explicitly via a trait with a `where` clause, bound with a `handles` capability annotation, and installed with `.use(handler)`:
 
-~~~flurry
+```flurry
 trait HandleError
 where E, R
 {
     fn handle_error(*self, value: E) -> R;
 }
 
-enum LimitErr { TooLarge(u32), }
-struct ClampTo { limit: u32, }
+enum LimitErr {
+    TooLarge(u32),
+}
+
+struct ClampTo {
+    limit: u32,
+}
 
 impl HandleError<LimitErr, u32> for ClampTo {
     fn handle_error(*self, value: LimitErr) -> u32 {
-        value match { .TooLarge(_) => self.limit.*, }
+        value match {
+            .TooLarge(_) => self.limit.*,
+        }
     }
 }
 
 fn checked_count(value: u32) -> !LimitErr u32 {
-    if value <= 8u32 { value } else { error LimitErr.TooLarge(value) }
+    if value <= 8u32 {
+        value
+    } else {
+        error LimitErr.TooLarge(value)
+    }
 }
 
-test {
-    let handler handles LimitErr = ClampTo { limit: 8u32 }
+test capability_error_use {
+    let handler handles LimitErr = ClampTo { limit: 8u32 };
     let result = checked_count(12u32).use(handler);
     println("{}", result);
 }
-~~~
+```
 
-输出 8。正常成功结果不调用 handle_error；错误结果则经选定实例处理。错误的表示仍是错误限定结果，不转成一次可恢复 effect 请求。
+This prints `8`. On a successful call such as `checked_count(5u32).use(handler)`, `handle_error` is not invoked and `5u32` is returned directly. On failure, the error value is routed through the selected `ClampTo` instance. Even though `.use(handler)` shares uniform installation syntax with effect handlers and stack pools, `LimitErr` retains its independent error-qualified result ABI and is never converted into a resumable effect request.
 
-### 保留外层供应
+### Preserving Outer Supply When Transforming Requests
 
-接续 next_number 和 total：
+Continuing with `next_number` and `total` from above:
 
-~~~flurry
+```flurry
 fn total_with_offset() -> #[next_number] u32 {
     total()# {
         next_number() => {
@@ -126,32 +171,194 @@ fn total_with_offset() -> #[next_number] u32 {
     }
 }
 
-test {
-    let result = total_with_offset()# { next_number() => 5u32, }
+test layered_offset_handler {
+    let result = total_with_offset()# {
+        next_number() => 5u32,
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 12。函数仍要求外层 next_number；内层分支只提供变换，不能把自身使用的外层需求一并消去。
+This prints `12`. Inside `total_with_offset`, the inner handler intercepts `next_number`, requests `next_number` from the *outer* environment (getting `5u32`), and adds `1u32` to deliver `6u32` twice. Because the inner arm itself requests `next_number` from outside, `total_with_offset` still declares `#[next_number] u32` in its signature; installing a transforming handler never erases its own outer effect requirement.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Installing Multiple Handlers via Chained `.use(...)`
 
-Rust trait、C++ 虚函数或模板、Zig 的编译时接口和 C 函数表均可承载处理对象。Flurry 的额外契约在安装处：它把这些入口与错误或效应行的消去、occurrence 以及恢复关系连接起来。普通动态分派本身不定义这些控制行为。[Rust trait](https://doc.rust-lang.org/reference/items/traits.html)
+When a computation requires more than one capability (for example, an error handler and an explicit stack pool or runtime), `.use(...)` calls compose cleanly from inner to outer:
 
-## 运行时实现设计引导
+```flurry
+enum BoundsErr {
+    Negative,
+}
 
-安装结果保存选定入口及其实际环境。直接效应按操作传参；错误入口只在错误分支调用；捕获入口按 continuation 协议交接恢复权。
+trait HandleBounds {
+    fn recover(*self, err: BoundsErr) -> u32;
+}
 
-环境只创建和求值一次。若多个入口引用同一个对象，应保留共同对象身份，不因为有多个操作就复制对象。退出时按剩余责任清理，不能对每个入口重复销毁共同环境。
+struct ZeroOnBounds {}
 
-## 编译器实现引导
+impl HandleBounds for ZeroOnBounds {
+    fn recover(*self, err: BoundsErr) -> u32 {
+        err match {
+            .Negative => 0u32,
+        }
+    }
+}
 
-1. 从绑定注解与安装表达式取得需要的处理能力。
-2. 按普通 trait resolution 选择实现，取得关联项、环境与替换。
-3. 分别建立错误映射、直接操作入口、可恢复入口或安装值。
-4. 检查完整行关系和未覆盖路径，保留同名 occurrence。
-5. 检查实际对象的可用性、共享、移动与退出清理。
-6. 将处理分支自己的错误和效应接到其外层环境。
-7. 向 ABI 层交付明确的入口类别，不以通用方法调用掩盖控制契约。
+effect step(catch k: builtin.Continuation) -> u32;
 
-在增量编译中，入口缓存必须依赖所选实现和环境接口；只有同名操作和结果类型不足以复用旧入口。
+fn compute_bounded(flag: bool) -> #[step] !BoundsErr u32 {
+    let n = step()#;
+    if not flag {
+        return error BoundsErr.Negative;
+    }
+    n + 1u32
+}
+
+test chained_use_layers {
+    let bounds_handler handles BoundsErr = ZeroOnBounds {};
+    let outcome = (compute_bounded(false)# {
+        step(k) => {
+            resume 41u32;
+        },
+    }).use(pool);
+    let final_value = outcome.use(bounds_handler);
+    println("{}", final_value);
+}
+```
+
+This prints `0`. The inner `.use(pool)` supplies stack storage for the capturing effect `step`, producing `!BoundsErr u32`; the outer `.use(bounds_handler)` eliminates `BoundsErr` via its error-handling entry without ever mixing the error protocol with continuation capture.
+
+### Combining `handles` with Multiple Capabilities (`and`)
+
+```flurry
+enum QuotaErr {
+    Exceeded,
+}
+
+enum FormatErr {
+    BadHeader,
+}
+
+trait HandleQuota {
+    fn handle_quota(*self, err: QuotaErr) -> u32;
+}
+
+trait HandleFormat {
+    fn handle_format(*self, err: FormatErr) -> u32;
+}
+
+struct FallbackPolicy {
+    default_value: u32,
+}
+
+impl HandleQuota for FallbackPolicy {
+    fn handle_quota(*self, err: QuotaErr) -> u32 {
+        err match {
+            .Exceeded => self.default_value.*,
+        }
+    }
+}
+
+impl HandleFormat for FallbackPolicy {
+    fn handle_format(*self, err: FormatErr) -> u32 {
+        err match {
+            .BadHeader => self.default_value.*,
+        }
+    }
+}
+
+fn parse_with_quota(ok_quota: bool, ok_format: bool) -> ![QuotaErr, FormatErr] u32 {
+    if not ok_quota {
+        return error QuotaErr.Exceeded;
+    }
+    if not ok_format {
+        return error FormatErr.BadHeader;
+    }
+    100u32
+}
+
+test combined_capability_binding {
+    let policy handles QuotaErr and FormatErr = FallbackPolicy { default_value: 7u32 };
+    let value = parse_with_quota(true, false).use(policy);
+    println("{}", value);
+}
+```
+
+This prints `7`. One `FallbackPolicy` instance satisfies both `QuotaErr` and `FormatErr` through one single shared environment; exiting the scope drops `policy` once rather than once per handled capability.
+
+### Rejected Cases
+
+```flurry
+enum AuthErr {
+    Denied,
+}
+
+struct EmptyHandler {}
+
+fn need_auth() -> !AuthErr u32 {
+    error AuthErr.Denied
+}
+
+-- Rejected 1: EmptyHandler does not implement the required handling capability for AuthErr.
+fn missing_capability() -> u32 {
+    let h handles AuthErr = EmptyHandler {};
+    need_auth().use(h)
+}
+
+-- Rejected 2: Binding a handler does not implicitly install it for subsequent calls.
+fn uninstalled_handler() -> u32 {
+    let handler handles LimitErr = ClampTo { limit: 8u32 };
+    let _ = handler;
+    checked_count(12u32)!
+}
+```
+
+In the first case, the `handles AuthErr` annotation cannot manufacture a missing protocol implementation. In the second case, binding `handler` does not implicitly handle `LimitErr` for `checked_count(12u32)!`; without `.use(handler)` or `! { ... }`, the function lacks a legal boundary to propagate `LimitErr`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Trait/interface carriers**: Rust traits, C++ virtual interfaces or template policies, Zig comptime interfaces, and C function-pointer tables can all package stateful handler objects. See [Rust Traits](https://doc.rust-lang.org/reference/items/traits.html).
+- **Installation-site control contracts**: What distinguishes Flurry's handling capability layer is the elaboration contract at `.use(handler)` and `# { ... }`. Ordinary method dispatch or vtable lookup does not by itself track error-row or effect-row subtraction, preserve shadowed occurrence layers, bind outer handler contexts, or enforce single-shot continuation resumption and cleanup.
+
+## Runtime Implementation Design Guide
+
+At runtime, a handler installation binds the resolved entry points together with a single shared handler environment:
+
+1. **Single environment construction**: Evaluate the handler expression in `expr.use(handler)` exactly once. If the handler supplies multiple operations (for example, all variants of an `effect enum`, or both scheduling and stack-pool entries on a runtime), every entry references the same underlying object identity rather than copying the handler per operation.
+2. **Category-appropriate invocation**:
+   - Direct effect entries receive operation arguments and the environment pointer directly.
+   - Error entries are invoked only on the error branch of the tagged result.
+   - Capturing entries receive the environment together with the single-shot continuation handle according to the delimited control protocol.
+   - Direct-passing entries are evaluated once at installation to populate their value slots.
+3. **Single cleanup on scope exit**: When the handled computation exits (normally or via unwinding/abandonment), clean up the shared handler environment at most once according to its remaining ownership obligations—never once per handled operation entry.
+
+### Protocol Elaboration Flow
+
+```mermaid
+flowchart TD
+    Site["Installation Site: expr.use(handler)"] --> Cap["Extract target rows & handler capabilities"]
+    Cap --> Res["Standard trait impl resolution (coherence + bounds)"]
+    Res --> Cat{"Classify entry ABI category"}
+    Cat -->|"Error"| ErrPath["Wire error-tag branch only"]
+    Cat -->|"Direct"| DirPath["Wire evidence entry in outer context"]
+    Cat -->|"Capturing"| CapPath["Wire prompt boundary + Continuation handoff"]
+    Cat -->|"Direct passing"| DpPath["Evaluate once at install -> populate slot"]
+    ErrPath --> Verify["Verify row coverage, outer effects, resource cleanup"]
+    DirPath --> Verify
+    CapPath --> Verify
+    DpPath --> Verify
+```
+
+## Compiler Implementation Guide
+
+Elaborating handler capabilities and `.use` applications follows seven stages:
+
+1. **Extract capability requirements**: Gather declared capability annotations from `pattern handles expr` bindings and the required error/effect rows from the target expression of `.use(handler)`.
+2. **Resolve via standard trait resolution**: Select the governing `impl` using normal trait coherence and resolution rules, yielding associated types, receiver adaptation, substitutions, and environment requirements.
+3. **Classify entries explicitly**: Construct distinct typed descriptors for error handlers, direct operation entries, capturing operation entries, async task entries, or install-time direct-passing values.
+4. **Verify row coverage and occurrence order**: Subtract handled tags from the target row, verify that every uncovered tag has a valid outer route or propagation boundary, and preserve occurrence indices for shadowed operations.
+5. **Check handler resource obligations**: Verify receiver mutability, shared/concurrent access constraints, move/liveness across calls, and single-owner cleanup on all exit paths.
+6. **Bind handler-body outer context**: Type-check any errors or effects produced by the handler implementation itself against the enclosing context outside the installation site.
+7. **Deliver typed ABI descriptors**: Hand explicit entry categories to the ABI and lowering layers—never erase control contracts into generic method calls.
+
+In incremental compilation, cached handler-entry resolutions must depend on both the selected `impl` identity and the handler environment's interface. Sharing an operation name and return type `Y` is never sufficient to reuse a cached handler entry across different implementations or environments.

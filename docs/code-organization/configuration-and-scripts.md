@@ -1,103 +1,208 @@
-# 配置、脚本与构建
+# Configuration, Scripts, and Builds
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/code-organization/configuration-and-scripts.md)
 
-构建先准备输入，再编译使用这些输入的代码。需要生成源码或提供构造宏时，准备工作本身也是工程的一部分。
+## Overview
 
-Flurry 的配置文件使用 comptime 计算。脚本可以服务构建，也可以承担独立选择的工程任务；它们的先后关系由实际依赖决定。
+Building a real project is often multi-staged: before the compiler can parse and type-check application sources, build tasks may need to evaluate engineering configuration, compile construction macros, or generate additional `.fl` source files. Flurry treats these preparation steps as first-class, typed parts of the project rather than ad-hoc external shell glue.
 
-## 语法
+Package configuration files (`package.fl`) are written in `comptime` Flurry using the `build` package interfaces, and build scripts can both prepare compiler inputs (macros, generated code, artifacts) and expose standalone engineering tasks. Execution order between every configuration step, script, macro build, and consumer compilation is governed strictly by explicit artifact dependencies.
 
-~~~text
+## Syntax
+
+```text
 comptime_function -> pure? comptime fn id(parameter*) (-> result)? clauses? (block | (= expr))
 comptime_block -> comptime { (definition | statement)* }
 const_def -> const id (: expr)? = expr
 macro_import -> @use path
-~~~
+```
 
-配置程序复用普通表达式、定义、控制流与 build 提供的工程接口。package.fl 是包描述文件；本篇规定计算和交付关系，接口的具体字段与调用按 build 中相应定义使用。
+Configuration files reuse ordinary Flurry expressions, `comptime` functions, control flow, and the typed project APIs provided by `build`. `package.fl` is the package manifest file; this specification defines the computation, preparation, and artifact-delivery contracts, while concrete manifest fields and builder methods follow the APIs declared in the `build` package.
 
-## 正式定义
+## Formal Specification
 
-### 配置计算
+### Configuration Evaluation vs. Build-Instance Observation
 
-配置文件使用 comptime Flurry，可以抽取函数、复用值并按输入选择结果。luna 的构建层消费工程描述和任务关系，并在同一 CLI 中完成所需语言检查与编译。
+Flurry separates two directions of build interaction cleanly:
 
-配置程序计算工程安排，与被编译的定义读取自身 build 上下文是两个方向。前者组织某次任务的输入，后者观察已经绑定给该构建实例的信息；不能用一份不断变化的全局对象替代所有实例。
+| Direction | Where it runs | What it does |
+|---|---|---|
+| **Configuration computation** (`package.fl`, build setup) | `comptime` evaluation inside `luna`'s build layer | Extracts helper functions, computes targets, dependencies, feature flags, and task graphs for a build |
+| **Build-instance observation** (`build.*` inside compiled sources) | `comptime` / type-checking of a concrete build instance | Reads the immutable inputs already bound to that defining package's build instance |
 
-### 脚本的工作
+`luna` consumes the project description and task graph within the same single-binary CLI that runs language checking and compilation. Because each build instance has its own bound inputs, configuration never degrades into a single mutable global object shared across unrelated packages or targets.
 
-Scripts 可以准备构造宏、生成源码或其他产物，也可以提供独立的工程任务。发现脚本、编译脚本和执行脚本是三个动作；目录扫描不会执行所有脚本。
+### Build Preparation Stages and Contracts
 
-任务向后续步骤交付的内容应明确，例如宏接口、注册的生成源码或其他构建输入。脚本局部变量不自动注入主源码包根；生成声明只有接入所属源码集合并通过检查后才成为程序的一部分。
+Every multi-stage build orchestrated by `luna` progresses through explicit, dependency-checked stages:
 
-### 宏与生成源码
+| Stage | Inputs | Validated outputs | Can depend on consumer `src/`? |
+|---|---|---|---|
+| 1. Manifest configuration (`package.fl`) | Project directory, CLI flags, host/target specs, dependency descriptors | Target graph, feature sets, script & generator registrations | No (defines targets and inputs for `src/`) |
+| 2. Host tool & macro script build | Script sources, tool dependencies, host toolchain | Executable build tasks and compiled construction macro interfaces (`@define_macro1`/`@define_macro2`) | No — attempting to depend on a consumer that imports the macro forms a preparation cycle |
+| 3. Code generation tasks | Explicit declared inputs (schemas, templates, config values) | Registered generated `.fl` files with content digest & module path mapping | No — generated files feed *into* consumer parsing |
+| 4. Consumer parsing & frontend checking | Handwritten `src/` + validated generated sources + compiled macro interfaces | Module trees, resolved names, checked types, comptime values | N/A (consumer stage) |
+| 5. Target lowering & artifact emission | Checked IR, target ABI metadata, link inputs | Target executable, library, or test artifact | N/A (final stage) |
 
-构造宏必须在消费者源码解析前准备好。它可以来自依赖包，也可以由本包先于 src 编译的 scripts 提供。普通 use 不能替代这种准备关系，文件级 `@use` 则负责导入已准备好的宏接口。
+### Distinguishing the Three Script Lifecycle Phases
 
-生成源码须经明确纳入，按所属目标的源码、模块、可见性与类型规则检查。生成任务成功返回某份文本，不等于它已经是合法 Flurry 程序。
+Because `scripts/` may contain developer utilities, release tasks, benchmarks, code generators, and macro builders side by side, `luna` keeps three actions strictly decoupled:
 
-### 依赖失败
+1. **Discovery**: Scans script locations (or reads manifest task registrations) to learn which named tasks and script entry points exist. Discovery performs **zero** script execution and **zero** side effects.
+2. **Compilation**: Compiles only the specific script(s) required by the selected target or explicitly invoked CLI task—using the **host** compiler target so the script can execute on the build machine.
+3. **Execution**: Runs the compiled script with its declared inputs, captures its validated outputs (compiled macro interfaces, generated `.fl` files, or build artifacts), and publishes them to downstream graph nodes.
 
-若解析 A 必须先执行 B，而 B 的准备又必须先解析同一个 A，则形成不能完成的准备依赖环。模块互相引用名称可以由静态声明求解，不能据此证明这个执行环也可完成。
+### Scripts: Discovery, Compilation, and Execution Are Distinct
 
-任务失败、必要 comptime 求值失败或输入缺失时，依赖它的消费步骤不能以旧产物或占位结果继续成功。对外部副作用的回滚须由具体任务契约提供，构建系统不自动保证任意脚本事务化。
+Build scripts may prepare construction macros, generate source files or binary assets, or define standalone developer/CI tasks. Flurry enforces three strict separations:
 
-### 构建实例与复用
+1. **Three distinct actions**: *Discovering* script files, *compiling* a script, and *executing* a script are separate steps. Scanning a project directory never blindly executes every script it finds.
+2. **Explicit artifact handoff**: Every build task explicitly declares what it delivers to downstream steps—such as a compiled macro interface, a registered generated source file, or another build input.
+3. **No implicit scope leakage**: Local variables, functions, or constants defined inside a build script are **not** automatically injected into the package root of `src/`. Generated declarations enter the program *only* after the build graph explicitly registers the generated file into a target's source set and the frontend parses and checks it.
 
-配置和任务复用依据实际输入与依赖。脚本执行的宿主环境与生成产物面向的目标分别记录；本机工具可以为其他目标生成输入，但不能把宿主信息误当作目标信息。
+### Construction Macros and Generated Sources
 
-选择一个 umbrella 成员的目标，只调度其所需工作。共享配置可以影响多个目标，每个受影响的结果都要按依赖失效；共享配置本身不合并语言包身份。
+- **Macros must be ready before consumer parsing**: A construction macro (`@define_macro1` / `@define_macro2`) alters parsing or syntax expansion, so it must be compiled and delivered *before* any consumer source file that imports it is parsed. It may come from a dependency package or from a script in the same package scheduled ahead of `src/`. Ordinary `use` cannot substitute for this build-preparation edge; file-level `@use path;` imports the already-prepared macro interface into the consumer file (see [Construction Macros](../macro/construction-macro.md)).
+- **Generated sources undergo full frontend checking**: Registering a generated `.fl` file into a target places it at a well-defined module path where it is subject to the exact same syntax, module-slot conflict, visibility, name-resolution, and type-checking rules as handwritten code. A generator script returning a string without error never guarantees that the string is valid Flurry source code.
 
-## 常见示例
+### Dependency Cycles and Failure Propagation
 
-### 配置中的选择可以抽成函数
+- **Preparation dependency cycles are rejected**: If parsing source `A` requires first executing task `B` (for example, to prepare a macro or generated file), and preparing `B` requires first parsing that same `A`, the build graph contains an unresolvable **preparation cycle** and is statically rejected. The fact that static name resolution permits mutual `use` cycles between modules never makes an execution/preparation cycle solvable.
+- **Strict failure propagation (no stale fallback)**: Whenever a preparation task fails, a required `comptime` evaluation fails, or an input is missing, every downstream consumer step depending on that task must fail as well. The build system must **never** continue silently using a stale artifact from a previous build or a placeholder empty file.
+- **External side-effect rollback**: If a user script performs arbitrary external I/O side effects before failing, rollback of those external side effects belongs to that task's own contract—the build system does not pretend arbitrary scripts are transactional.
 
-~~~flurry
-pure comptime fn buffer_limit(debug: bool) -> u32 {
-    if debug {
-        8
-    } else {
-        64
+### Failure Modes and Diagnostic Guarantees
+
+| Failure condition | Required build-system response | Forbidden behavior |
+|---|---|---|
+| Preparation dependency cycle (`A` parse -> `B` script -> `A` parse) | Reject statically with the exact directed cycle chain | Retrying in a loop or reusing a previous build's macro artifact |
+| Build script or generator exits with error | Mark all dependent targets unavailable and fail build | Falling back to a stale generated `.fl` file left on disk |
+| Required `comptime` configuration hits step/memory/recursion budget | Report failing task, call stack, and concrete inputs | Publishing truncated generated text or partial configuration |
+| Generator produces syntactically or type-invalid Flurry text | Report standard Flurry syntax/type diagnostics citing generated module provenance | Bypassing frontend checks because the generator script succeeded |
+| Cross-compiled build reads target properties inside a host script | Keep host execution metadata separate from target artifact metadata | Substituting host CPU/OS defaults for target metadata |
+
+### Build Instances, Host/Target Separation, and Reuse
+
+- **Input-driven reuse**: Configuration results and task outputs are cached and reused strictly based on their actual consumed inputs and dependencies.
+- **Host execution vs. target artifact**: The host platform on which a build script executes and the target platform for which generated sources or binaries are produced are tracked separately. A host-side code generator can produce inputs for a cross-compiled target without ever leaking host architecture or OS properties into target metadata.
+- **Target-scoped umbrella scheduling**: Selecting a target belonging to one umbrella member schedules *only* the preparation tasks and packages required by that target. Shared umbrella configuration may affect multiple targets, and changing shared configuration invalidates every affected target according to real dependencies—without merging package identities across members.
+
+## Common Examples
+
+### Comptime Feature Computation Consuming Multiple Build Inputs
+
+Configuration helpers can combine multiple build flags and target properties into structured compile-time constants before registering build tasks:
+
+```flurry
+pure comptime fn choose_ring_capacity(debug: bool, compact: bool) -> u32 {
+    when {
+        compact => 16u32,
+        debug => 64u32,
+        else => 1024u32,
     }
 }
 
-const BUFFER_LIMIT = buffer_limit(build.mode matches .debug);
-~~~
+const DEFAULT_RING_CAPACITY: u32 = choose_ring_capacity(
+    build.mode matches .debug,
+    false,
+);
+```
 
-这段可复用计算为后续工程接口提供一个值，不需要复制两份配置文本。函数的参数、求值与失败仍遵循普通 comptime 规则。
+When `build.mode` changes from `.debug` to `.release`, `DEFAULT_RING_CAPACITY` invalidates only tasks and definitions that actually read it—never forcing unrelated targets in an umbrella to rebuild unnecessarily.
 
-### 生成文本与注册源码分别完成
+### Factoring Reusable Logic in Configuration
 
-下面是生成脚本中的一个辅助函数：
+```flurry
+pure comptime fn buffer_limit(debug: bool) -> u32 {
+    if debug {
+        8u32
+    } else {
+        64u32
+    }
+}
 
-~~~flurry
+const BUFFER_LIMIT: u32 = buffer_limit(build.mode matches .debug);
+```
+
+Configuration logic is ordinary `comptime` Flurry: shared policies can be factored into `pure comptime fn` helpers instead of duplicating configuration blocks across profiles. Parameter checking, evaluation, and failure diagnostics follow standard `comptime` semantics.
+
+### Build-Script Task Contracts vs. Runtime Code Generation
+
+When designing build scripts and generated modules, maintain a strict boundary between what executes at **build time** (host environment) and what executes at **runtime** (target environment):
+
+| Activity | Execution phase & environment | Permitted outputs / effects |
+|---|---|---|
+| Evaluating `package.fl` functions (`pure comptime fn`) | Build configuration phase (host) | Target descriptors, feature flags, dependency graphs, task registrations |
+| Running a macro-preparation script (`@define_macro1`/`@define_macro2`) | Build preparation phase (host, ahead of consumer parsing) | Validated macro interfaces imported via `@use` in consumer files |
+| Running a source-generation script | Build preparation phase (host, ahead of consumer parsing) | Generated `.fl` files explicitly registered into target module paths |
+| Executing generated runtime functions in `generated.*` | Target runtime (compiled artifact) | Ordinary target program behavior; never executed early during build |
+
+### Multi-Step Code Generation + Public Facade Example
+
+A typical generated-code workflow combines a generator script, explicit target registration, and a clean hand-written public facade in `src/lib.fl`:
+
+1. **Generator helper (inside a build script)**:
+
+```flurry
+comptime fn emit_version_module(major: u32, minor: u32) -> str {
+    -- In a real build script, formats or constructs the source string from inputs.
+    "pub const VERSION_MAJOR: u32 = 1u32;\npub const VERSION_MINOR: u32 = 4u32;\n"
+}
+```
+
+2. **Registered generated file** (mapped by the build task to module path `generated.version` inside the target's source set):
+
+```flurry
+pub const VERSION_MAJOR: u32 = 1u32;
+pub const VERSION_MINOR: u32 = 4u32;
+```
+
+3. **Handwritten package root (`src/lib.fl`)** re-exporting explicitly:
+
+```flurry
+pub use generated.version.{VERSION_MAJOR, VERSION_MINOR};
+
+pub fn version_pair() -> (u32, u32) {
+    (VERSION_MAJOR, VERSION_MINOR)
+}
+```
+
+Trace of what guarantees hold across this workflow:
+
+- `generated.version` enters the module tree *only* after the generator task succeeds and registers the output file with the target.
+- If the generator script fails on a subsequent edit, `luna` invalidates `generated.version` and fails the build—never compiling against a stale file left in a build directory.
+- If the generator script emits invalid syntax or a type error (for example, `pub const VERSION_MAJOR: u32 = "bad";`), the frontend catches it during consumer checking with diagnostics pointing back to the generated artifact and its producing task.
+- Because `src/lib.fl` uses explicit `pub use generated.version.{VERSION_MAJOR, VERSION_MINOR};`, the package's public interface stays closed in a single pass (`E4015`-compliant).
+
+### Separating Source Generation from Module Registration
+
+Helper function inside a generator script:
+
+```flurry
 comptime fn packet_source() -> str {
     "pub struct Packet {}"
 }
-~~~
+```
 
-返回值只是源码文本。构建任务取得它并把相应生成文件纳入目标后，前端才建立 Packet 声明。仅定义或调用 packet_source，不会在另一个文件中凭空产生 Packet。
+Evaluating `packet_source()` produces only a `str` value. Defining or calling `packet_source()` does **not** magically create a `Packet` type in any module. Only after the build task captures this text, emits the generated file, and registers it into the target's source set (for example, mapped to module `generated.packet`) does the frontend parse:
 
-纳入目标的生成文件内容为：
-
-~~~flurry
+```flurry
 pub struct Packet {}
-~~~
+```
 
-如果生成文件属于 generated.packet 模块，包根可以提供稳定入口：
+The package root can then expose a stable public entry point using an ordinary explicit re-export:
 
-~~~flurry
+```flurry
 pub use generated.packet.Packet;
-~~~
+```
 
-这里 generated.packet 是构建明确纳入后的模块路径，不是生成函数的局部名字。
+Here `generated.packet` is the module path assigned when the build registered the generated file—not the generator script's internal function name.
 
-### 先准备宏，再解析消费者
+### Preparing a Construction Macro Before Parsing Its Consumer
 
-已有构造宏接口可以在脚本中定义一组模式组合：
+In a macro-preparation script (or dependency package):
 
-~~~flurry
+```flurry
 @use meta.macros.*;
 
 const alternatives = @define_macro1 {
@@ -107,56 +212,136 @@ const alternatives = @define_macro1 {
         });
         {{ $combined => }}
     }
-}
-~~~
+};
+```
 
-任务交付该宏接口并由消费者文件导入后，消费者可以写：
+Once the build delivers this macro interface and the consumer file imports it via `@use`, the consumer can write:
 
-~~~flurry
+```flurry
 use std.prelude.*;
 
-test {
+test macro_alternatives_consumer {
     let answer = "yes";
     if answer is do {
         @alternatives("yes", "Y") println("accepted"),
         _ => println("unknown"),
     }
 }
-~~~
+```
 
-宏路径的导入按实际交付入口指定，具体构造宏契约见[构造宏](../macro/construction-macro.md)。上述消费者的解析已经需要 alternatives，因此不能等解析完消费者后才准备这个宏。
+The exact `@use` path matches the macro entry point published by the preparation task (see [Construction Macros](../macro/construction-macro.md) for full macro contracts). Because the parser itself requires `alternatives` to parse `test macro_alternatives_consumer`, the build scheduler guarantees that the macro task finishes before consumer parsing starts.
 
-### 三种依赖分别观察
+### Umbrella Shared Configuration Without Merging Package Identities
 
-~~~text
-可完成：工具依赖 → 宏脚本 → 宏接口 → 消费者解析 → 消费者检查
-可完成：生成任务 → 已注册的源码 → 源码解析 → 类型检查
-不可完成：消费者解析 → 宏脚本准备 → 同一消费者解析
-~~~
+In an umbrella containing two sibling packages `service_a` and `service_b`, shared `comptime` configuration helpers can compute common compiler flags or feature profiles:
 
-第三条的每一步都等待尚未发生的下一步，没有可先交付的输入。
+```flurry
+-- Shared comptime configuration policy helper:
+pure comptime fn enable_audit_log(is_debug: bool, strict_mode: bool) -> bool {
+    is_debug or strict_mode
+}
+```
 
-## 与 Rust / Zig / C / C++ 的关键差异
+When the developer runs `luna` targeting only `service_a`:
 
-Cargo 使用 TOML 描述包，并可执行 build.rs 完成准备工作；Flurry 的配置文件本身使用 comptime Flurry，工程接口由 build 提供。[Cargo workspace 配置](https://doc.rust-lang.org/cargo/reference/workspaces.html)、[build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html)
+1. `luna` collects only the preparation tasks, macro scripts, generated sources, and dependencies required by `service_a`.
+2. `service_b`'s scripts and source files are not compiled or executed unless `service_a` explicitly depends on `service_b`.
+3. If the shared policy helper `enable_audit_log` changes, `luna` invalidates cached outputs for both `service_a` and `service_b` (on their next builds), while still preserving `service_a` and `service_b` as completely separate packages with separate nominal identities and visibility boundaries.
 
-Zig 的 build.zig 也是用语言编写构建图的实际对应物；Flurry 还需要把构造宏交付与消费者解析的先后关系纳入调度。[Zig 构建系统](https://ziglang.org/learn/build-system/)
+### Valid Acyclic Pipelines vs. Rejected Self-Hosting Cycle
 
-C/C++ 工程可以通过 CMake 自定义命令声明生成物和依赖。这是生成源码任务的实际替代手段；Flurry 用自己的 comptime 配置与 luna 构建层 组织相应任务。[CMake 自定义命令](https://cmake.org/cmake/help/latest/command/add_custom_command.html)
+```text
+Valid:    tool dependency -> macro script -> macro interface -> consumer parse -> consumer type-check
+Valid:    generator task  -> registered source -> source parse -> type-check
+Rejected: consumer parse  -> macro script build -> same consumer parse
+```
 
-## 运行时实现设计引导
+In the third chain, every step waits for a downstream artifact that cannot be produced until that step finishes; no valid execution order exists.
 
-构建脚本的执行与生成程序的 runtime 分别计账。脚本输出不能被移动到应用每次启动时执行；生成代码中的实际运行时表达式也不能因来源是脚本就提前执行。
+### Rejected Patterns in Scripts and Configuration
 
-交付给运行时后端的结果应包含确定的代码、数据和目标约束。宏接口、配置求值栈和目录扫描状态无需成为目标程序的运行时对象。
+```flurry
+-- Rejected 1: expecting a build script's local helper to appear automatically in `src/`.
+-- Script local:
+--   const SCRIPT_MAGIC: u32 = 99u32;
+-- In `src/main.fl`:
+--   use SCRIPT_MAGIC;  -- Error: script locals are never injected into `src/` package root.
 
-## 编译器实现引导
+-- Rejected 2: using ordinary `use` instead of `@use` and a build-preparation edge
+-- for a construction macro that affects consumer parsing.
+-- Construction macros must be prepared ahead of consumer parsing and imported via `@use`.
 
-### 调度契约
+-- Rejected 3: registering a generated file whose module path collides with an existing
+-- handwritten file module (for example, generating `generated/codec.fl` when
+-- `src/generated/codec.fl` already occupies that module slot).
+```
 
-将工作表示为具有输入、输出与失败状态的任务。宏准备、生成任务、消费者解析和后续检查分别建立依赖边。只有前置产物成功交付，消费者才能开始。
+### Comparing Static Name Cycles vs. Build Preparation Cycles
 
-~~~text
+| Cycle kind | Example | Allowed? | Subsystem responsible |
+|---|---|---|---|
+| **Static module import cycle** | `mod left { use .right.*; }` + `mod right { use .left.*; }` (seeded by a real decl) | **Allowed** | Frontend import fixed-point worklist ([Imports and Re-exports](imports-and-reexports.md)) |
+| **Comptime evaluation cycle** | `const A: u32 = B + 1u32; const B: u32 = A + 1u32;` | **Rejected** | Comptime evaluator cycle detection |
+| **Build preparation cycle** | Parsing `src/main.fl` needs `@my_macro`, whose script depends on parsing `src/main.fl` | **Rejected** | `luna` build task scheduler (`diagnose_required_unfinished_tasks`) |
+
+Keeping these three dependency graphs separate ensures neither false rejections of legal mutual imports nor unsound attempts to resolve build bootstrap cycles via name-resolution fixed points.
+
+### Task Scheduling & Invalidation Flowchart
+
+```mermaid
+flowchart TD
+    Sel["Selected Target(s) in `luna`"] --> Collect["Collect required task closure (manifests, macros, generators, packages)"]
+    Collect --> Ready["Seed ready queue with tasks whose inputs are available"]
+    Ready --> Pop["Pop next ready task"]
+    Pop --> Cache{"Valid cache hit on exact consumed inputs?"}
+    Cache -->|"Yes"| Pub["Publish validated outputs"]
+    Cache -->|"No"| Exec["Execute task (host env separate from target env)"]
+    Exec --> Ok{"Succeeded within comptime/task resource limits?"}
+    Ok -->|"No"| Fail["Mark task failed -> mark all dependents unavailable (NO stale fallback)"]
+    Ok -->|"Yes"| Pub
+    Pub --> Enq["Enqueue newly ready downstream consumers"]
+    Enq --> More{"Ready queue non-empty?"}
+    More -->|"Yes"| Pop
+    More -->|"No"| Final["Diagnose any required unfinished tasks (report exact dependency cycle)"]
+```
+
+### Diagnostic Requirements on Build Failures
+
+When `luna` aborts a build due to configuration, script, or macro failure, the diagnostic must include:
+
+1. **Task identity**: Which exact script, configuration item, or macro preparation task failed.
+2. **Concrete trigger**: Whether the failure was a preparation dependency cycle (printing the exact directed chain), a script execution failure, a missing declared input, or a `comptime` resource-limit exhaustion (with call stack and input summary).
+3. **Downstream impact**: Which consumer targets were marked unavailable so developers immediately understand why dependent compilation did not proceed and why no stale artifact was reused.
+
+### Complete Cache Key Checklist
+
+To guarantee soundness under incremental builds, every cached task record must track:
+
+1. Exact consumed configuration keys and computed values (not merely raw `package.fl` text).
+2. Content digests of every source file and template read by the task.
+3. Scanned directory entry snapshots for all relevant source roots.
+4. Resolved macro interface digests for every `@use` dependency.
+5. Distinct host-execution vs. target-artifact environment descriptors.
+6. Explicit provenance tags (`target_id`, assigned `module_path`, `generator_task_id`) for every emitted generated source file.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Cargo (Rust)**: Cargo separates declarative `Cargo.toml` manifests from imperative `build.rs` scripts. Flurry writes package configuration directly in `comptime` Flurry using the `build` package interfaces. See [Cargo Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html) and [Cargo Build Scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html).
+- **Zig**: Zig's `build.zig` similarly expresses build graphs in the language itself. Flurry additionally integrates construction-macro preparation edges directly ahead of consumer parsing in `luna`'s build scheduler. See [Zig Build System](https://ziglang.org/learn/build-system/).
+- **C and C++**: CMake `add_custom_command` rules declare generated sources and build-step ordering externally; Flurry coordinates configuration, macro preparation, and code generation directly through `comptime` configuration and `luna`'s unified build layer. See [CMake Custom Commands](https://cmake.org/cmake/help/latest/command/add_custom_command.html).
+
+## Runtime Implementation Design Guide
+
+- **Strict build-time vs. runtime separation**: Build scripts execute strictly during build preparation and are never deferred to run on every startup of the compiled application. Conversely, runtime expressions inside generated `.fl` files remain ordinary runtime code—originating from a generator script does not cause them to execute early during the build.
+- **Clean runtime deliverables**: Artifacts handed to the runtime/codegen backend contain only resolved target code, static data, and target ABI metadata. Macro definitions, configuration evaluation frames, and directory-discovery state are build-time artifacts and never ship as runtime objects inside the compiled binary.
+
+## Compiler Implementation Guide
+
+### Task Scheduling Contract
+
+Model every unit of build work as a typed task node with explicit **inputs**, **validated outputs**, and **failure state**. Establish explicit dependency edges between macro preparation, code generation, consumer parsing, and downstream semantic checking so no consumer begins until every upstream artifact is published:
+
+```text
 schedule(selected_targets):
     required = collect_required_tasks(selected_targets)
     ready = tasks_whose_inputs_are_available(required)
@@ -169,16 +354,16 @@ schedule(selected_targets):
             publish_validated_outputs(task, result)
             enqueue_newly_ready_consumers(task)
     diagnose_required_unfinished_tasks()
-~~~
+```
 
-有向环分析应给出真实的“需要哪个产物才能开始哪一步”链。不要把静态名称解析允许的循环导入边直接塞进这张执行依赖图；名称查询有自己的求解算法。
+Key scheduling invariants:
 
-### 产物与失效
+- **Actionable cycle diagnostics**: When `diagnose_required_unfinished_tasks()` detects a directed cycle, report the exact chain of *"step X requires artifact Y produced by step Z"*. Never inject static name-resolution import cycles into this execution dependency graph—module name cycles are solved by the import fixed-point engine instead.
+- **Dynamic graph expansion without hiding cycles**: Evaluating configuration may discover additional required tasks. Re-check predecessor invariants after each graph expansion; never rely on bounded retry loops to mask genuine bootstrap cycles.
+- **Scheduling complexity**: For a constructed task graph with $V$ task nodes and $E$ dependency edges, reachability collection and topological scheduling run in $O(V + E)$ time (with configuration evaluation, macro execution, generated-output volume, and compilation work accounted separately).
 
-源码产物记录内容、所属目标、模块映射和生成来源。生成结果不能只凭路径存在就视为本次任务成功。输入变化后先使受影响的产物失效，再重新调度所需消费者。
+### Artifacts, Cache Invalidation, and Resource Limits
 
-缓存依赖至少覆盖实际读取的配置、源内容、目录结构、宏接口及影响结果的宿主／目标信息。只缓存配置文件文本，会漏掉其调用函数或依赖输入的变化。
-
-配置求值可以发现新的必要任务；每次扩展图后检查前置关系，不能靠重复尝试掩盖自举环。对一份已经建立的任务图，依赖收集和拓扑调度为 O(V + E)；配置求值、宏执行、生成物大小和编译成本另计。
-
-必要求值耗尽资源时报告相关任务、调用和输入；不能把截断的生成文本或部分配置当作成功结果交付。
+- **Validated artifact records**: Every generated-source artifact records its exact content digest, owning target, assigned module path, and generator provenance. The mere existence of a file at an output path on disk is never sufficient evidence that the current build task succeeded. Whenever an input changes, invalidate every affected artifact first, then reschedule only the required consumers.
+- **Complete cache dependency sets**: Cache keys must capture actual read configuration fields, source file contents, scanned directory entries, consumed macro interfaces, and relevant host/target environment properties. Hashing only the raw text of `package.fl` is unsound because it misses changes in helper functions or external inputs invoked during configuration evaluation.
+- **Resource-exhaustion diagnostics**: If a required `comptime` configuration or generator evaluation hits a step, memory, or recursion limit, diagnose the failing task, call stack, and inputs—never publish truncated generated source text or partial configuration as a valid build output.

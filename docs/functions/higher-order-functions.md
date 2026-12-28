@@ -1,14 +1,16 @@
-# 函数值与高阶接口
+# Function Values and Higher-Order Interfaces
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/higher-order-functions.md)
 
-高阶函数把一部分计算交给另一个可调用值。接口除了说明参数和结果，还需要说明回调需要什么环境，以及调用会怎样影响资源。
+## Introduction
 
-一个回调可以没有捕获，也可以保存自己的状态。接受两者的接口应当保留环境参数。
+A higher-order function delegates part of its computation to another callable value supplied as an argument, returned as a result, or stored in a data structure. In a language with deterministic resource management and reachability checking, a higher-order interface must express more than parameter and return types alone: it must also specify what capture environment the callback requires, how many times or under what conditions the callback may be invoked, whether argument dependencies may escape, and how effects and return views flow across the call boundary.
 
-## 语法
+A callback passed to a higher-order function may have no captures at all, or it may hold local state and resource responsibilities inside a closure environment. Interfaces intended to accept both should preserve an explicit environment parameter rather than erasing the environment or forcing heap allocation.
 
-~~~text
+## Syntax
+
+```text
 fn_type -> pure? comptime? inline? (unsafe | spec | verified)? fn(parameter_type*) (-> expr)?
     | pure comptime fn<parameter_type*> (-> expr)?
 closure_type -> %closure_context expr
@@ -16,31 +18,39 @@ closure_context -> expr | { environment_binding* }
 environment_binding -> id : expr (= expr)?
 type_bound_decl_clause -> id : expr
 lambda_param -> lambda parameter
-~~~
+```
 
-环境参数使用 `c: Type.vars.Closure`。
+Environment parameters are declared in a `where` clause using `c: Type.vars.Closure`.
 
-函数返回类型中的 `->` 向右结合：`fn() -> fn() -> bool` 表示返回一个
-`fn() -> bool` 函数值的无参函数，即 `fn() -> (fn() -> bool)`。
-`comptime fn` 使用相同的分组规则；括号可以显式划定类型表达式的范围。
+### Right-Associativity of `->`
 
-`pure comptime fn<...> -> Type` 描述范式 callable；尖括号输入属于这个
-函数值的类型，不能改写成圆括号的普通 comptime 函数类型。内置包集中绑定层
-中的 Tuple 声明使用这一形式：
+In function types, the return arrow `->` is **right-associative**:
+
+- `fn() -> fn() -> bool` means a zero-argument function that returns a function value of type `fn() -> bool`, i.e., `fn() -> (fn() -> bool)`.
+- `comptime fn` types obey the exact same grouping rule.
+- Parentheses may always be used to delimit nested type expressions explicitly (for example, `fn(fn() -> bool) -> u32` versus `fn() -> (fn() -> bool)`).
+
+### Normal-Form Callable Types (`pure comptime fn<...> -> Type`)
+
+The form `pure comptime fn<...> -> Type` describes a **normal-form callable** (a type constructor / normal-form head). Its angle-bracket input list is part of the callable's type and CANNOT be rewritten into a parenthesized ordinary `comptime fn(...)` type.
+
+In the centralized binding layer of the built-in packages, `Tuple` is declared using this exact form:
 
 ```flurry
 pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;
 ```
 
-命名输入按顺序进入作用域，后续输入及结果类型可引用前面的绑定；嵌套函数
-类型建立自己的参数作用域。语法、HIR 与 `SemanticPool`/FCU 类型表示均支持
-依赖参数替换、类型身份比较，以及将该类型作为 comptime Type 值返回和传输。
-范式 callable 类型不能作为 runtime 参数或 quote 上下文中的 runtime 绑定。
-当前实现也支持取得源码范式头的 callable 值，经 comptime 函数返回并保存到
-常量，再通过常量别名应用。别名保留原始头身份、形成约束和变参收集位置；
-普通圆括号调用不能执行范式头的函数体。局部值、函数参数和表达式也可以作为
-范式 callee；callee 先求值一次，实参随后按源顺序求值，再检查所选头的形成
-约束并构造保留该头身份的类型。例如：
+Key rules governing normal-form callable types:
+
+1. **Sequential dependent scope**: Named inputs enter scope in declaration order so later inputs and the result type may refer to earlier bindings. Nested function types introduce their own inner parameter scopes.
+2. **Full type-system transport**: Syntax, HIR, and `SemanticPool`/FCU type representations support dependent parameter substitution, structural type identity comparison, and returning or transporting normal-form callable types as comptime `Type` values.
+3. **Stage restriction**: A normal-form callable type CANNOT appear as a runtime function parameter or as a runtime binding inside a `quote` context.
+4. **First-class heads and aliases**: A source-defined normal-form head can be taken as a callable value, returned from a `comptime fn`, stored in a `const` binding, and subsequently applied through that `const` alias. Aliases preserve the original head's identity, formation constraints, and variadic collection position.
+5. **No parenthesized body execution**: Ordinary parenthesized calls (`head(...)`) CANNOT invoke or unfold the body of a normal-form head.
+6. **Dynamic comptime callees**: Local values, function parameters, and arbitrary comptime expressions may serve as normal-form callees. Evaluation follows a strict order:
+   - Evaluate the callee expression **once** first.
+   - Evaluate the angle-bracket arguments in source order next.
+   - Check the selected head's formation constraints and construct the normal-form type retaining that selected head's identity.
 
 ```flurry
 pure comptime fn Identity<T> -> Type { T }
@@ -56,25 +66,69 @@ comptime fn Make(flag: bool, input: Type) -> Type {
 }
 ```
 
-这里的局部 `const` 在所属 invocation 中初始化，不为了提前识别头而在
-elaboration 时执行。当前动态路径支持位置实参、依赖输入、尾部逐项收集或
-单次完整集合展开；动态 callee 的具名入口和混合展开仍待接通。内置包的 Tuple
-与 meta.List 已使用 builtin 常量绑定；其别名和动态调用保留各自的声明身份，
-不需要伪造源码函数体。
+In `Make`, the local `const factory` is initialized during the concrete invocation of `Make`; it is NOT eagerly evaluated during elaboration merely to guess the head statically. Notice also that `Make(true, u32)` produces `Identity<u32>` while `Make(false, u32)` produces `Alternate<u32>`—distinct normal-form types even though both bodies return `T`.
 
-## 正式定义
+#### Step-by-Step Trace of Dynamic Normal-Form Application
 
-### 普通函数值
+For `Make(true, u32)`:
+1. `select(true)` runs at comptime and yields the first-class normal-form head `Identity`.
+2. `const factory` binds that callable value inside this invocation of `Make`.
+3. Evaluating `factory<input>`:
+   - Evaluates the callee `factory` once (`Identity`).
+   - Evaluates `<input>` in source order (`u32`).
+   - Verifies `Identity`'s formation constraints against `u32`.
+   - Constructs the normal-form type `Identity<u32>` preserving `Identity`'s head identity without unfolding its body.
 
-普通 fn 目标接收与该接口相容、无需非空环境的函数值。无捕获 lambda 可通过空环境消去接入。带捕获的 lambda 不能无条件隐式封装到这个目标，更不能暗中分配一个盒子来隐藏环境。
+**Current implementation scope for dynamic normal-form callees**:
+- Supported: positional arguments, dependent inputs, trailing item-by-item variadic collection, and single full-collection spreads.
+- Not yet wired: named argument entries and mixed spreads on dynamic normal-form callees.
+- Built-in `Tuple` and `meta.List` use built-in `const` bindings; their aliases and dynamic applications preserve their respective declaration identities without fabricating synthetic source function bodies.
 
-普通函数值的表示由其合法 ABI 与实现决定，不从“没有捕获”推出所有函数种类都具有同一种机器地址表示。
+#### Comparison of Callable Function Kinds
 
-函数值的取得与调用分开。例如条件表达式可以选择一个与目标相容的普通函数，随后再用它调用。选择时的 runtime 条件不会把函数变成 comptime 函数。函数名字、函数值和调用结果也不能因为共享一段源码就当成同一种对象。
+| Property | `fn(P) -> R` | `comptime fn(P) -> R` | `pure comptime fn<P> -> Type` |
+|---|---|---|---|
+| Evaluation stage | Runtime (or constant-folded without changing semantics) | Compile time (mandatory) | Compile time type-constructor application |
+| Application syntax | `f(args...)` | `f(args...)` | `F<args...>` |
+| Body unfolding on application | Executes body at runtime | Evaluates body at comptime to produce value | **Does NOT unfold body**; preserves normal-form head identity |
+| Allowed as runtime parameter | Yes | No | No |
+| Allowed in `quote` runtime context | Yes | No | No |
+| Dynamic callee expression | Runtime function value | Comptime function value | Comptime normal-form callable value |
 
-### 依赖函数类型
+The following standalone rejections illustrate the strict boundary around normal-form callable types:
 
-显式的 `comptime Type` 输入可以被后续输入和返回类型引用：
+```flurry
+pure comptime fn Identity<T> -> Type { T }
+
+-- Rejected: parenthesized call cannot invoke a normal-form head.
+comptime fn bad_paren_call() -> Type {
+    Identity(u32)
+}
+
+-- Rejected: a normal-form callable type cannot be used as a runtime parameter.
+fn bad_runtime_param(ctor: pure comptime fn<Type> -> Type) -> u32 {
+    0
+}
+```
+
+## Formal Definition
+
+### Plain Function Values
+
+A plain `fn(...) -> R` target accepts callable values that have a compatible signature and require **no** non-empty environment:
+
+- Top-level functions and non-capturing lambdas (via empty-environment elimination `%{} F ≡ F`) fit a plain `fn` target directly.
+- A capturing lambda CANNOT implicitly convert to a plain `fn` target. The compiler MUST NOT secretly allocate a heap box or trampoline to conceal a non-empty environment.
+
+#### Representation and Evaluation Independence
+
+- **ABI-determined representation**: The concrete representation of a plain function value is determined by its legal ABI and backend lowering. Having no capture environment does NOT guarantee that every function kind shares the exact same machine-pointer representation.
+- **Acquisition vs. invocation**: Obtaining a function value and calling it are distinct operations. Selecting between two compatible plain functions with a runtime `if` expression produces a runtime function value; the runtime branch does not promote the function into a `comptime fn`.
+- **Distinct entities**: A function declaration name, a runtime function value referencing it, and the result of calling that function value are three distinct semantic entities even though they refer to the same source definition.
+
+### Dependent Function Types
+
+Explicit `comptime Type` inputs in a function type can be referenced by subsequent parameter types and by the return type:
 
 ```flurry
 typealias IdentityCallback = fn(comptime T: Type, value: T) -> T;
@@ -87,28 +141,95 @@ fn example() -> bool {
 }
 ```
 
-这些名字属于该签名的局部作用域，按参数顺序绑定。嵌套函数类型可以引用外层输入，也可以用自己的同名参数遮蔽它；签名之外不能引用这些名字。形成类型后，名字被抽象为对应层级的参数位置，因此一致重命名不改变类型身份。`comptime fn` 类型遵循相同的绑定规则并保留自身阶段。
+#### Scoping and Identity Rules for Dependent Function Types
 
-显式 comptime 值输入也可以作为 normal-form 参数。例如 `fn(comptime flag: bool, value: Tagged<flag>) -> Tagged<flag>` 保留 `Tagged` 的头和对 `flag` 的依赖，并不展开 `Tagged` 的函数体。值参数的域可以依赖更早的 Type 输入；嵌套函数类型引用外层值时，值与其域都按原绑定层级解释。
+1. **Local parameter scope**: Parameter names belong strictly to the signature's local scope and bind sequentially left-to-right. Names do not leak outside the signature.
+2. **Nesting and shadowing**: A nested function type may reference parameters from an enclosing function type or shadow them with its own parameter of the same name.
+3. **Alpha-equivalence**: Once formed into a semantic type, parameter names are abstracted into positional binding levels, so consistent alpha-renaming (`fn(comptime A: Type, x: A) -> A` vs. `fn(comptime B: Type, y: B) -> B`) preserves exact type identity.
+4. **Comptime function types**: `comptime fn` types obey identical parameter-binding rules while preserving their comptime stage.
+5. **Comptime values in normal-form arguments**: Explicit comptime value inputs may appear as normal-form arguments in later parameter or return types—for example, `fn(comptime flag: bool, value: Tagged<flag>) -> Tagged<flag>`. This preserves both the head `Tagged` and its dependency on `flag` without unfolding `Tagged`'s body. A value parameter's domain may depend on an earlier `Type` input; when a nested function type references an outer value parameter, both the value and its domain are interpreted at the original binding level.
 
-当前编译器已接入上述 Type 依赖、显式 comptime 值向 normal-form 参数的传递、命名位置参数和对应的普通／comptime 函数值调用。普通 runtime 输入不能因此充当静态 Type 或 comptime 值依据。任意依赖值计算，以及可选、隐式等函数类型参数协议仍需独立接入，不由这里的命名语法隐式启用。
+**Current compiler integration boundary**: The compiler currently wires `Type` dependencies, passing explicit comptime values into normal-form arguments, named positional parameters, and calls through both plain and comptime function values. Ordinary runtime inputs CANNOT act as static `Type` or comptime value evidence. Arbitrary dependent value computation inside function types, as well as optional/implicit parameter protocols on first-class function types, require independent wiring and are not implicitly enabled by named parameter syntax.
 
-### 环境参数化
+The following example illustrates explicit comptime value parameters flowing into a normal-form type argument and alpha-equivalence across parameter names:
 
-环境参数化的目的是让高阶函数的签名能同时接受带捕获和无捕获的回调，而不需要类型擦除或隐式堆分配。
-`%c fn(...) -> R` 保留回调环境。c 可以为空，也可以含有捕获及依赖；传参、返回或保存时都必须交付对应的真实环境。
+```flurry
+pure comptime fn Tagged<flag: bool> -> Type {
+    u32
+}
 
-函数体文本不参与名义类型身份，环境中的普通数值也不单独制造一种闭包类型。类型等价仍须满足环境结构、绑定关系及真实参与类型的依赖。
+typealias TaggedTransformA = fn(comptime flag: bool, value: Tagged<flag>) -> Tagged<flag>;
+typealias TaggedTransformB = fn(comptime active: bool, input: Tagged<active>) -> Tagged<active>;
 
-闭包、CMTT 类型与 reachability 等嵌入层类型不能通过用户 impl 创建任意语言操作。泛型实现也不能绕过这一主体资格限制。语言提供的调用与资源能力不要求为每个 lambda 编写 impl。
+fn pass_tagged(comptime flag: bool, value: Tagged<flag>) -> Tagged<flag> {
+    value
+}
 
-### 契约保持
+fn check_alpha_equiv(input: Tagged<true>) -> Tagged<true> {
+    let f: TaggedTransformA = pass_tagged;
+    let g: TaggedTransformB = f;
+    g(true, input)
+}
+```
 
-回调替换不能加强调用者无法满足的前提，不能弱化承诺的结果或扩大允许的效果与环境需求。一个回调只读，另一个会消耗捕获，不能只因为参数和返回类型相同就当作可重复调用的同一种行为。
+Here `TaggedTransformA` and `TaggedTransformB` denote the exact same semantic type because their parameter names abstract to identical binding levels, and `Tagged<flag>` preserves the `Tagged` normal-form head rather than unfolding to `u32`.
 
-高阶函数是否保存回调、调用几次、在哪条路径调用，以及怎样交付结果依赖，都影响资源检查。主体可见时按现有推导检查；跨接口时使用已交付的契约，不能假设回调不逃逸或无限次可调用。
+By contrast, passing a runtime boolean where a `comptime bool` is required is rejected:
 
-公开接口用 `requires repeatable(f)` 要求调用方证明，传入的回调值在每次正常返回和错误返回后，都保留了下一次调用所需的捕获责任。例如下面的函数可以连续调用同一个回调。
+```flurry
+-- Rejected: runtime `flag` cannot satisfy a `comptime bool` parameter.
+fn bad_runtime_to_comptime(flag: bool, input: Tagged<true>) -> Tagged<true> {
+    let f: TaggedTransformA = pass_tagged;
+    f(flag, input)
+}
+```
+
+### Environment Parameterization
+
+Environment parameterization allows a single higher-order function signature to accept both capturing and non-capturing callbacks without type erasure or implicit heap allocation:
+
+```flurry
+fn map_once(value: u32, action: %c fn(u32) -> u32) -> u32
+where c: Type.vars.Closure
+```
+
+- `%c fn(...) -> R` preserves the callback's concrete environment `c`.
+- `c` may instantiate to the empty environment `%{}` (for plain functions or non-capturing lambdas) or to a concrete environment containing captures and their dependencies.
+- Whenever a value of type `%c fn(...) -> R` is passed, returned, or stored, its real runtime environment and resource responsibilities MUST be delivered alongside its code entry.
+
+#### Type Identity and User-`impl` Restrictions
+
+- **No creation-site nominal types**: Neither the textual body of a lambda nor ordinary numeric values stored in its environment mint a unique nominal closure type. Type equivalence compares the body signature, qualifiers, environment structure, binding relationships, and type-relevant dependencies.
+- **No user `impl` on embedded-layer types**: Closures (`%c F`), CMTT code types, and reachability types belong to the language's embedded semantic layer. User code CANNOT write `impl` blocks for them to define arbitrary operations, and blanket generic `impl` blocks (`impl Foo for T where T`) CANNOT bypass this subject-eligibility rule. Language-provided invocation and resource semantics require no per-lambda `impl`.
+
+```flurry
+trait Describe {
+    fn tag(*self) -> u32;
+}
+
+-- Rejected: closure types belong to the embedded semantic layer and are ineligible
+-- as targets of user-defined impl blocks.
+impl Describe for %c fn(u32) -> u32 where c: Type.vars.Closure {
+    fn tag(*self) -> u32 { 0 }
+}
+```
+
+### Contract Preservation
+
+Substitutability for higher-order values obeys standard behavioral subtyping together with Flurry's resource and reachability rules:
+
+- A callback supplied to an interface MUST NOT strengthen preconditions beyond what the caller guarantees.
+- It MUST NOT weaken promised postconditions.
+- It MUST NOT exceed the permitted effect row, error row, or environment requirements.
+- A read-only callback and a capture-consuming callback CANNOT be treated as interchangeable for repeated invocation merely because they share identical parameter and return types.
+
+How a higher-order function uses its callback—whether it stores the callback, invokes it once or in a loop, invokes it conditionally, or propagates return dependencies—directly governs resource checking:
+- When a body is locally visible, existing flow-sensitive analysis checks the actual path behavior.
+- Across public or opaque interface boundaries, checking relies strictly on delivered contracts. An interface NEVER assumes that an arbitrary callback does not escape or can be invoked infinitely many times.
+
+#### `requires repeatable(f)`
+
+Public interfaces use `requires repeatable(f)` to require the caller to prove that callback `f` preserves all capture responsibilities needed for its next invocation after **every** normal return and **every** error return:
 
 ```flurry
 pub fn twice(f: %c fn() -> u32) -> u32
@@ -118,11 +239,23 @@ where c: Type.vars.Closure, requires repeatable(f)
 }
 ```
 
-这条前提约束具体的值。传入闭包时，所有返回路径都要满足它，哪怕某条路径只在返回错误时移出捕获。转发不透明的回调时，调用者也需要交付相应证明。将有前提的函数转成无法表达前提的函数值会丢失调用义务，因而不允许这样转换。
+Normative properties of `repeatable(f)`:
+1. **Value-level obligation**: The predicate constrains the specific callable value `f`. When passing a closure, **every** exit path of that closure must preserve its captures—even an error-return path that moves a capture out violates `repeatable(f)`.
+2. **Forwarding opaque callbacks**: Forwarding an opaque callback `g` into a function requiring `repeatable(f)` requires proving `repeatable(g)` at the forwarding site.
+3. **No obligation-dropping conversion**: Converting a function that has preconditions into a function value whose type cannot express those preconditions would silently drop call obligations and is therefore rejected.
+4. **Exact scope (what `repeatable` does NOT grant)**:
+   - Does NOT grant `Copy` or `Clone` on `f`.
+   - Does NOT guarantee that `f` or its arguments do not escape.
+   - Does NOT guarantee purity (a repeatable callback may still mutate external state via captured pointers).
+   - Moving `f` still transfers ownership of `f`.
+   - Cannot be derived from `Once` or from having an identical `fn` signature.
 
-`repeatable(f)` 不授予 `Copy` 或 `Clone`，不保证回调或参数不逃逸，也不保证纯度。移动 `f` 仍会转移责任。调用者不能从 `Once` 或相同的函数签名推导这个规格。
+#### `requires nonescaping_args(f)`
 
-`requires nonescaping_args(f)` 独立约束每次调用的实参依赖。正常返回值、错误、回调环境和外部存储都不得保留本次实参携带的依赖。回调可以读取实参，具体读写仍受内存契约约束。例如，下面的接口允许回调观察局部值，调用者不能传入把指针存进外部槽位的闭包。
+`requires nonescaping_args(f)` independently constrains the dependencies carried by the arguments of each call to `f`:
+
+- Neither the normal return value, nor any error return, nor `f`'s capture environment, nor external memory may retain dependencies carried by the call's arguments.
+- The callback may still read (or write, if permitted by memory contracts) through those arguments during the call.
 
 ```flurry
 pub fn inspect(f: %c fn(*u32) -> u32) -> u32
@@ -133,9 +266,20 @@ where c: Type.vars.Closure, requires nonescaping_args(f)
 }
 ```
 
-这个规格不限制回调值自身能否被保存，也不允许额外调用。若要在循环里把局部地址交给同一回调，应当分别声明 `requires repeatable(f)` 和 `requires nonescaping_args(f)`，并验证两项前提。
+Here `inspect` safely lends a pointer to its stack-local variable `x`, because callers are prevented from passing a closure that stashes `x.ref` into a captured slot or global storage.
 
-`requires returns_only(f)` 允许本次实参携带的依赖沿声明的结果路径传出。正常和错误出口都必须遵守各自的可达性上界。回调不得把这些依赖保存在捕获环境或外部存储中。调用者仍须检查接收结果时的借用来源与存活期，包装函数也必须声明其结果依赖。
+Notice the independence of these obligations:
+- `nonescaping_args(f)` does NOT prevent `inspect` from storing `f` itself.
+- `nonescaping_args(f)` does NOT authorize invoking `f` more than once.
+- A loop that repeatedly passes a local address to the same callback MUST declare and verify **both** `requires repeatable(f)` and `requires nonescaping_args(f)`.
+
+#### `requires returns_only(f)`
+
+`requires returns_only(f)` relaxes `nonescaping_args(f)` to allow argument dependencies to exit strictly along the callback's declared return paths:
+
+- Normal and error exits must each obey their declared reachability upper bounds.
+- The callback MUST NOT retain argument dependencies in its capture environment or in external storage.
+- The caller still verifies borrow origins and lifetimes on the received return value, and wrapper functions must declare their own output reachability dependencies.
 
 ```flurry
 pub fn relay(p: *i32, f: %c fn(*i32) -> *i32) -> &p &f *i32
@@ -147,9 +291,37 @@ where
 }
 ```
 
-`nonescaping_args(f)` 蕴含 `returns_only(f)`，反向不成立。两者都不承诺 `repeatable(f)`。例如，返回传入指针的闭包可用于上面的 `relay`，把指针写进捕获槽位的闭包则不能。具名回调按接口契约检查，包括它声明的所有 `connect` 来源。
+#### Relationship Between Callback Predicates
 
-在 HO-DOSL 中，`repeatable`、`returns_only`、`nonescaping_args`（位于 `verification` 内置包，默认 prelude 自动导出）以及带 `refines { ... }` 的精化回调字段均统一归约到可调用实体的验证摘要 **`CallSpec { mode, nonescaping_args, returns_only, req, outcomes, ret_view }`** 与子契约检验 `actual_spec ⊑ required_spec`（对运行时 ABI 与 PTC 零影响）。高阶函数可在签名中通过后缀 take-view **`f(a1, ...)'call_outcomes`** 与 **`f(a1, ...)'call_view`** 多态转发回调的实际效果与返回可达性：
+| Predicate | Allows Repeated Calls? | Allows Arg Dep in Return/Error? | Allows Arg Dep in Env / External Store? | Implies |
+|---|---|---|---|---|
+| `repeatable(f)` | Yes | Unrestricted by this predicate | Unrestricted by this predicate | — |
+| `nonescaping_args(f)` | No (independent) | No | No | `returns_only(f)` |
+| `returns_only(f)` | No (independent) | Yes (within declared bounds) | No | — |
+| `repeatable(f)` and `nonescaping_args(f)` | Yes | No | No | `returns_only(f)` |
+
+- `nonescaping_args(f)` strictly implies `returns_only(f)`; the converse does NOT hold.
+- Neither `nonescaping_args(f)` nor `returns_only(f)` implies `repeatable(f)`.
+- For example, a closure returning its passed pointer satisfies `relay`'s `returns_only(f)` requirement, whereas a closure writing that pointer into a captured external slot violates both `nonescaping_args(f)` and `returns_only(f)`.
+- Named function callbacks are checked against their declared interface contracts, including all `connect` sources they declare.
+
+#### HO-DOSL `CallSpec` and Polymorphic Forwarding (`'call_outcomes`, `'call_view`)
+
+In HO-DOSL (Higher-Order Dependent Ownership and Separation Logic), `repeatable`, `returns_only`, and `nonescaping_args` (defined in the built-in `verification` package and exported through the default prelude), together with refined callback fields carrying `refines { ... }`, all reduce uniformly to a single callable verification summary:
+
+```text
+CallSpec { mode, nonescaping_args, returns_only, req, outcomes, ret_view }
+```
+
+Passing a callable into a higher-order parameter checks the sub-contract relation:
+
+```text
+actual_spec ⊑ required_spec
+```
+
+This verification summary has **zero impact** on runtime ABI and **zero impact** on the Propositional Type Checker (PTC).
+
+Higher-order functions can polymorphically forward a callback's actual memory effects and return reachability in their signatures using the postfix take-view forms **`f(a1, ...)'call_outcomes`** and **`f(a1, ...)'call_view`**:
 
 ```flurry
 pub fn apply(f: %c fn(T) -> U, value: T) -> &f(value)'call_view U
@@ -160,27 +332,47 @@ where T, U, c: Type.vars.Closure,
 }
 ```
 
-内部调用 `f(value)` 接受完全正常的调用类型检查，但在规格上下文中不执行运行时调用、不消耗仿射实参。调用点按实参闭包的真实 `CallSpec` 实例化：纯闭包保持纯度与空视图，借用/读写闭包精确传递对应效果与返回依赖，不透明回调保守回退以保证健全性。
+Rules for `'call_outcomes` and `'call_view`:
+1. **Type-checked without execution**: Inside the specification context, `f(value)` undergoes complete, normal call type-checking, but performs **no** runtime invocation and does **not** consume affine arguments (`value` remains fully available for the runtime call in the body).
+2. **Call-site instantiation**: At each call site, the checker instantiates `apply` with the actual callback's `CallSpec`:
+   - A pure callback preserves purity and yields an empty return view.
+   - A borrowing or read/write callback propagates its exact memory effects and return dependencies.
+   - An opaque callback without a concrete body falls back conservatively to preserve soundness.
 
-设计接口时要分别交代：
+#### Component-Wise Sub-Contract Checking (`actual_spec ⊑ required_spec`)
 
-| 行为 | 需要保留的关系 |
+When passing a callable with `actual_spec` into a parameter expecting `required_spec`, each field of `CallSpec` is checked in its sound variance direction:
+
+| `CallSpec` Field | Variance / Ordering Direction | Meaning |
+|---|---|---|
+| `mode` | Actual mode must satisfy required mode (e.g., repeatable satisfies once) | A repeatable callback may be passed where a single-call callback is expected, never vice versa |
+| `nonescaping_args` | `required.nonescaping_args => actual.nonescaping_args` | If the interface forbids argument escape, the callback must prove non-escape |
+| `returns_only` | `required.returns_only => (actual.returns_only or actual.nonescaping_args)` | Non-escaping callbacks automatically satisfy `returns_only` |
+| `req` (preconditions) | Contravariant: `required.req => actual.req` | Callback MUST NOT demand stronger preconditions than the caller guarantees |
+| `outcomes` (effects/ensures) | Covariant: `actual.outcomes ⊆ required.outcomes` | Callback MUST NOT emit undeclared effects or weaken promised postconditions |
+| `ret_view` (return reachability) | Covariant: `actual.ret_view ⊆ required.ret_view` | Returned dependencies MUST stay within the declared reachability upper bound |
+
+#### Higher-Order Interface Design Matrix
+
+When designing a higher-order interface, explicitly account for every usage pattern:
+
+| Usage Pattern | Relationship That Must Be Preserved |
 |---|---|
-| 立即调用一次 | 该次调用前提、结果和出口状态 |
-| 在循环中调用 | 每轮入口重新成立的依据 |
-| 原样返回回调 | 环境及责任随返回值转移 |
-| 组合后返回新回调 | 新环境持有两个回调及各自依赖 |
-| 保存到外层容器 | 环境和全部可达依赖满足目标有效期 |
+| Immediate single call | Call preconditions, result delivery, and post-call environment exit state |
+| Invocation inside a loop | Proof that entry conditions re-hold on every iteration (`repeatable(f)`, plus loop invariants) |
+| Returning the callback unchanged | Transfer of the full environment and all remaining responsibilities to the caller |
+| Composing callbacks into a new callback | New environment owns both callbacks and preserves their combined dependencies and ordering |
+| Storing the callback in an outer container | Environment and every transitively reachable dependency satisfy the container's lifetime bounds |
 
-同样的参数和结果类型不回答“会调用几次”。也不能把具有一次责任交付的回调塞进一个依赖重复交付的接口，再期待优化内联消除冲突。
+Matching parameter and return types alone never answers "how many times will this callback run?" A one-shot callback that consumes its capture MUST NEVER be passed to an interface requiring repeated invocation on the assumption that later inlining might remove the conflict.
 
-内存效果、访问条件与程序状态交给程序验证层。PTC 检查类型命题，不能承担整个高阶程序的行为证明。
+Finally, keep the two verification layers separate: memory effects, access permissions, and post-call program state belong to the **program verification layer**. **PTC** checks type propositions and does not attempt full behavioral proofs of higher-order programs.
 
-## 常见示例
+## Common Examples
 
-### 无环境目标
+### Environment-Free Target
 
-~~~flurry
+```flurry
 fn apply_plain(action: fn(u32) -> u32, value: u32) -> u32 {
     action(value)
 }
@@ -193,13 +385,15 @@ test {
     println("{}", apply_plain(increment, 7));
     println("{}", apply_plain(|value: u32| value + 2, 7));
 }
-~~~
+```
 
-输出 `8`、`9`。两个可调用值都不需要外部局部环境。
+**Output:** `8`, then `9`.
 
-### 在运行时选择一个函数值
+Neither `increment` nor the non-capturing lambda requires an outer local environment, so both match `fn(u32) -> u32`.
 
-~~~flurry
+### Selecting a Function Value at Runtime
+
+```flurry
 fn identity(value: u32) -> u32 {
     value
 }
@@ -220,21 +414,25 @@ fn transform(value: u32, reduce: bool) -> u32 {
 test {
     println("{} {}", transform(20, false), transform(20, true));
 }
-~~~
+```
 
-输出 `20 10`。reduce 是普通参数，选择发生在 runtime。两个目标具有相容的无环境接口；实现可以通过间接调用，或在有证明时化为直接控制流。
+**Output:** `20 10`.
 
-~~~flurry
--- 拒绝：apply_plain 的目标不足以交付 offset。
+`reduce` is an ordinary runtime parameter, so selection happens at runtime. Both `halve` and `identity` satisfy the same environment-free interface; the backend may lower `action(value)` to an indirect call or devirtualize it into direct control flow when proven safe.
+
+Attempting to pass a capturing closure to `apply_plain` is rejected:
+
+```flurry
+-- Rejected: apply_plain's target type cannot deliver the captured offset.
 fn invalid_plain_target(offset: u32) -> u32 {
     let action = |value: u32| value + offset;
     apply_plain(action, 7)
 }
-~~~
+```
 
-### 接收带环境回调
+### Accepting Callbacks with Environments
 
-~~~flurry
+```flurry
 fn apply(action: %c fn(u32) -> u32, value: u32) -> u32
 where c: Type.vars.Closure
 {
@@ -247,13 +445,15 @@ test {
     let second = apply(|value: u32| value, 5);
     println("{} {}", first, second);
 }
-~~~
+```
 
-输出 `15 5`。这里不要求把捕获统一转换为 Any 或某个公共环境结构。
+**Output:** `15 5`.
 
-### 传递时保留完整类型
+`apply` accepts both a capturing closure (`c = %{offset: u32}`) and a non-capturing closure (`c = %{}`) without erasing captures into `Any` or boxing them into a shared heap layout.
 
-~~~flurry
+### Preserving Complete Closure Type Across Forwarding
+
+```flurry
 fn relay(action: %c fn(u32) -> u32) -> %c fn(u32) -> u32
 where c: Type.vars.Closure
 {
@@ -265,13 +465,15 @@ test {
     let action = relay(|value: u32| value + offset);
     println("{}", action(4));
 }
-~~~
+```
 
-输出 `7`。relay 交出完整值及其责任；它没有把捕获环境擦除为普通 fn。
+**Output:** `7`.
 
-### 返回自行拥有的环境
+`relay` transfers the entire closure value and its responsibilities intact without erasing the environment to a plain `fn`.
 
-~~~flurry
+### Returning an Owned Environment
+
+```flurry
 fn make_offset(offset: u32) -> %{offset: u32 = offset} fn(u32) -> u32 {
     |value: u32| value + offset
 }
@@ -280,13 +482,15 @@ test {
     let action = make_offset(10);
     println("{}", action(5));
 }
-~~~
+```
 
-输出 `15`。结果环境保存合法的数值副本，不依赖 make_offset 的局部槽位继续存活。类型里的环境绑定描述与 lambda 的捕获对应，不要求额外执行一次捕获。
+**Output:** `15`.
 
-### 组合两个回调，返回完整环境
+The returned environment owns a valid `u32` copy and does not depend on `make_offset`'s stack frame remaining alive. The environment binding specification in the return type corresponds directly to the lambda's capture without triggering a duplicate capture.
 
-~~~flurry
+### Composing Two Callbacks with Complete Environments
+
+```flurry
 fn compose(
     first: %a fn(u32) -> u32,
     second: %b fn(u32) -> u32,
@@ -316,31 +520,35 @@ test {
     let action = compose(clamp, halve);
     println("{} {}", action(8), action(28));
 }
-~~~
+```
 
-输出 `4 5`。新环境按主体首次引用次序取得 first、second，每个字段都是完整的可调用值；first 内部又保留 limit。两个原参数的局部槽位在 compose 返回后结束，但责任已经交入新环境。
+**Output:** `4 5`.
 
-本例两个回调都可在当前状态下再次调用，因而 action 可以调用两次。compose 的语法本身不使任意输入都获得此性质；若某个输入调用后消耗了捕获，新回调必须保留这一状态变化。
+The composed environment acquires `first` and `second` in order of first lexical occurrence. Each field is itself a full callable value (`first` internally retains `limit`). Once `compose` returns, its parameter slots end, while ownership has moved cleanly into the returned environment.
 
-### 同一环境类型可以装有不同值
+In this test both `clamp` and `halve` remain repeatable in their current state, so `action` can be called twice. Note that `compose`'s syntax itself does NOT make arbitrary inputs repeatable: if either input consumes a capture on call, the composed closure preserves that post-call state transition.
 
-接续 make_offset：
+### Same Environment Type Holding Distinct Runtime Values
 
-~~~flurry
+Continuing with `make_offset`:
+
+```flurry
 test {
     let first = make_offset(10);
     let second = make_offset(20);
     println("{} {}", first(1), second(1));
 }
-~~~
+```
 
-输出 `11 21`。两个环境中的普通数值不同，不单独制造两个名义闭包类型；调用时仍须使用各自的实际环境，不能因为类型比较成功就共用 first 的捕获值。
+**Output:** `11 21`.
 
-### 转交闭包不提前执行它
+Different numeric values inside the environment do NOT create distinct nominal closure types, yet each call MUST run against its own runtime environment—type equivalence never authorizes reusing `first`'s captured `10` when calling `second`.
 
-接续 relay：
+### Forwarding a Closure Does Not Execute It Eagerly
 
-~~~flurry
+Continuing with `relay`:
+
+```flurry
 test {
     let label: u32 = 7;
     let action = relay(|value: u32| {
@@ -350,34 +558,223 @@ test {
     println("relayed");
     println("result {}", action(3));
 }
-~~~
+```
 
-输出 `relayed`、`callback 7`、`result 3`。relay 传递环境及责任，没有为了确定返回类型执行回调主体。
+**Output:** `relayed`, `callback 7`, `result 3`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+`relay` transports the environment and responsibility without invoking the callback body to determine its return type.
 
-Rust 以闭包类型及调用 trait 表达高阶约束；C++ 可用模板接收闭包类型，也可使用库中的类型擦除包装。Flurry 用环境限定和相应契约保留回调需求，不按 lambda 创建点产生独立名义类型。[Rust closures](https://doc.rust-lang.org/reference/types/closure.html)、[C++ lambda](https://eel.is/c++draft/expr.prim.lambda)
+### Contract Rejection Examples: `repeatable` and `nonescaping_args`
 
-C 的函数指针与上下文指针是实际替代；Zig 可以通过显式结构和 comptime 泛型组织回调。保存上下文表示仍不自动证明其指向对象有效。[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig functions](https://ziglang.org/documentation/master/#Functions)
+The following standalone examples illustrate exact contract rejection boundaries:
 
-## 运行时实现设计引导
+```flurry
+struct Token {
+    id: u32,
+}
 
-一种实现是代码入口加合法环境位置，也可以在特化后直接传环境字段。对于被调用者已知的实例，允许消去间接调用；对于动态来源，按实际接口分派。
+fn spend(token: Token) -> u32 {
+    token.id
+}
 
-跨函数交付不强制复制整个环境。移动、共享与间接取得都必须对应真实资源契约；不能把一个指向短命环境的地址当作已经拥有全部环境。
+pub fn twice(f: %c fn() -> u32) -> u32
+where c: Type.vars.Closure, requires repeatable(f)
+{
+    f() + f()
+}
 
-返回闭包时，结果承载位置必须在局部清理之后仍可用。环境中的外部依赖独立检查，不能仅凭结果承载空间存在就判定所有内部指针有效。
+-- Rejected: closure moves token on its first call, failing `requires repeatable(f)`.
+fn invalid_non_repeatable() -> u32 {
+    let token = Token { id: 1 }
+    twice(|| spend(token))
+}
+```
 
-回调组合可将两个环境作为字段保存，也可选择等价的直接传递表示。无论采用哪一种，都要保存调用顺序及所有权：first 的输出成功交付后才调用 second；first 失败时不开始 second；未被调用的环境字段仍有退出清理责任。
+```flurry
+pub fn inspect(f: %c fn(*u32) -> u32) -> u32
+where c: Type.vars.Closure, requires nonescaping_args(f)
+{
+    var x = 42u32;
+    f(x.ref)
+}
 
-## 编译器实现引导
+-- Rejected: closure stashes the argument pointer into an outer slot,
+-- violating `requires nonescaping_args(f)`.
+fn invalid_escaping_arg() -> u32 {
+    var saved: ?*u32 = null;
+    let slot = saved.ref;
+    inspect(|p: *u32| {
+        slot.* = p;
+        p.*
+    })
+}
+```
 
-1. 分别比较主体签名、修饰和环境上下文，应用空环境消去及合法绑定改名。
-2. 保留回调要求、效果、结果依赖和调用后状态，检查替换是否兑现目标契约。
-3. 对每个实际调用实例化环境对应，不用“同类型”代替“同对象”。
-4. 检查高阶主体中的保存、调用及结果传播，组合实际控制路径的资源状态。
-5. 根据逃逸和 ABI 要求选择承载方案，生成代码与环境交付。
+### Polymorphic Effect and View Forwarding with `CallSpec`
 
-泛型 c 未知时保留环境义务；仅凭 c 存在不能推导其 Copy、无依赖或可任意排列。主体实际允许用户 impl 的资格在实现选择中检查，不能用通配泛型实现替代语言提供的调用语义。
+```flurry
+pub fn apply_poly(f: %c fn(T) -> U, value: T) -> &f(value)'call_view U
+where T, U, c: Type.vars.Closure,
+    outcomes f(value)'call_outcomes
+{
+    f(value)
+}
 
-对组合接口，不只组合函数类型，还要组合调用状态变换。每个出口记录哪些环境字段仍持有值、结果依赖哪一份原环境、以及是否需要外部对象继续存活。若无法从接口得到必须的高阶保持关系，应要求足够的程序契约或受检依据；不能把这种不足交给 PTC 猜测。
+test {
+    let pure_res = apply_poly(|x: u32| x + 1, 41);
+    var counter: u32 = 10;
+    let ptr = counter.ref;
+    let borrowed = apply_poly(|p: *u32| p, ptr);
+    println("{} {}", pure_res, borrowed.*);
+}
+```
+
+**Output:** `42 10`.
+
+At the first call site, `apply_poly` instantiates with a pure `CallSpec` and an empty return view. At the second call site, `apply_poly` forwards the dependency on `ptr` through `&f(value)'call_view`, allowing the caller to verify that `borrowed` remains valid while `counter` is live.
+
+### Combining `repeatable` and `nonescaping_args` Inside a Loop
+
+When a higher-order function invokes the same callback across multiple iterations while lending a local address on each iteration, BOTH obligations must be declared explicitly:
+
+```flurry
+pub fn observe_three_times(f: %c fn(*u32) -> u32) -> u32
+where
+    c: Type.vars.Closure,
+    requires repeatable(f),
+    requires nonescaping_args(f),
+{
+    var total: u32 = 0;
+    var step: u32 = 1;
+    while step <= 3 {
+        let local_copy = step * 10;
+        total += f(local_copy.ref);
+        step += 1;
+    }
+    total
+}
+
+test {
+    let sum = observe_three_times(|p: *u32| p.* + 1);
+    println("{}", sum);
+}
+```
+
+**Output:** `63` (`11 + 21 + 31`).
+
+- `repeatable(f)` proves that `f` remains callable on iterations 2 and 3.
+- `nonescaping_args(f)` proves that `local_copy.ref` does not outlive the loop iteration in which `local_copy` is created and destroyed.
+- Omitting either requirement causes verification of `observe_three_times` to fail at its own definition boundary.
+
+### Distinguishing `returns_only` from `nonescaping_args`
+
+```flurry
+pub fn relay_ptr(p: *i32, f: %c fn(*i32) -> *i32) -> &p &f *i32
+where
+    c: Type.vars.Closure,
+    requires returns_only(f),
+{
+    f(p)
+}
+
+test {
+    let number: i32 = 99;
+    let out = relay_ptr(number.ref, |q: *i32| q);
+    println("{}", out.*);
+}
+```
+
+**Output:** `99`.
+
+Here `|q: *i32| q` returns `q` along the declared return path without storing it externally, so it satisfies `returns_only(f)` (whereas it would NOT satisfy `nonescaping_args(f)` because `q` escapes via the return value).
+
+### Rejected: Dropping Preconditions When Forming a Function Value
+
+```flurry
+fn safe_div(lhs: u32, rhs: u32) -> u32
+where requires rhs != 0
+{
+    lhs / rhs
+}
+
+-- Rejected: converting `safe_div` into an unconstrained `fn(u32, u32) -> u32`
+-- drops the `rhs != 0` call obligation.
+fn invalid_drop_precondition() -> u32 {
+    let op: fn(u32, u32) -> u32 = safe_div;
+    op(10, 0)
+}
+```
+
+A function carrying a precondition cannot silently degrade into an unconstrained function value whose callers are not obligated to prove that precondition.
+
+### Storing a Closure in an Outer Scope vs. Escaping Local Pointers
+
+```flurry
+fn store_and_call(action: %c fn(u32) -> u32) -> u32
+where c: Type.vars.Closure
+{
+    let saved = action;
+    saved(10)
+}
+
+test {
+    let base: u32 = 5;
+    println("{}", store_and_call(|x: u32| x + base));
+}
+```
+
+**Output:** `15`.
+
+When a closure is moved into a longer-lived variable or container, every dependency in its environment must outlive that destination. A closure capturing a value copy (`base: u32`) can be returned or stored freely; a closure capturing a pointer to an inner block local is rejected at the escape boundary:
+
+```flurry
+-- Rejected: the closure captures `local.ref`, which expires when the `do` block exits.
+fn invalid_stored_closure() -> u32 {
+    let escaped = do {
+        let local: u32 = 7;
+        let ptr = local.ref;
+        |x: u32| x + ptr.*
+    };
+    store_and_call(escaped)
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust assigns each closure expression a unique anonymous nominal type and expresses higher-order callability through `Fn`, `FnMut`, and `FnOnce` traits ([Rust closures](https://doc.rust-lang.org/reference/types/closure.html)). Flurry uses environment qualification (`%c fn(...) -> R`) plus explicit verification predicates (`repeatable`, `nonescaping_args`, `returns_only`, `CallSpec`) without minting per-creation-site nominal closure types.
+- **C++**: C++ accepts lambdas generically via templates or type-erases them through library wrappers such as `std::function` ([C++ lambda](https://eel.is/c++draft/expr.prim.lambda)). Flurry retains full environment structure in `%c` without type erasure or implicit heap allocation.
+- **C and Zig**: C pairs function pointers with untyped `void*` context pointers ([C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)), and Zig combines explicit structs with `comptime` generics ([Zig functions](https://ziglang.org/documentation/master/#Functions)). Carrying a context representation alone does not prove pointee liveness or non-escape; Flurry checks those obligations directly through reachability and `CallSpec`.
+
+## Runtime Implementation Guide
+
+1. **Callable representation**: A closure value can be represented as a code entry paired with a valid environment location, or lowered during specialization to pass environment fields directly as extra arguments.
+2. **Direct vs. indirect calls**: When the callee target is statically known, the backend may devirtualize and eliminate indirect dispatch; for dynamically selected function values, dispatch proceeds through the actual runtime interface.
+3. **Zero unnecessary copying**: Delivering a closure across function boundaries does NOT mandate copying the entire environment. Moves, shared references, and indirect acquisition must strictly match verified resource contracts; an address pointing to a short-lived stack environment MUST NEVER masquerade as an owned environment.
+4. **Returning closures**: When returning a closure, the result slot carrying the environment must remain valid after local stack cleanup runs. External dependencies embedded inside the environment are verified independently—having a valid return slot never proves that internal captured pointers remain valid.
+5. **Callback composition**: Composed callbacks may store both sub-environments as fields or use an equivalent direct-passing representation. Either lowering MUST preserve execution order and ownership:
+   - Invoke `second` only after `first` successfully delivers its output.
+   - If `first` exits via error or abort, do not start `second`.
+   - Any environment fields belonging to uninvoked callbacks still run cleanup on exit.
+
+## Compiler Implementation Guide
+
+1. **Decomposed comparison**: Compare body signatures, qualifiers/modifiers, and environment contexts separately, applying empty-environment elimination and valid alpha-renaming of local bindings.
+2. **Sub-contract checking**: Preserve callback requirements, effects, return dependencies, and post-call states; verify `actual_spec ⊑ required_spec` at every callback substitution boundary.
+3. **Per-call environment instantiation**: Instantiate environment correspondences separately for each concrete call site; never substitute "same type" for "same runtime object."
+4. **Control-flow resource tracking**: Analyze storage, invocation, and result propagation inside higher-order bodies by combining resource states along actual control-flow paths.
+5. **Representation selection**: Choose physical carrying strategies and calling conventions based on escape analysis and ABI requirements, generating code and environment-delivery instructions last.
+
+### Soundness Boundaries for Generic `c` and Composition
+
+- **Opaque `c: Type.vars.Closure`**: When `c` is unconstrained, retain all environment obligations conservatively. Knowing only that `c` exists NEVER authorizes assuming `Copy`, absence of pointer dependencies, or arbitrary field reordering.
+- **User-`impl` eligibility**: Enforce the ban on user `impl`s for closure, CMTT, and reachability types during trait/impl selection so blanket generic `impl`s cannot override language-defined call semantics.
+- **Composite state transitions**: Composing higher-order callbacks composes not only function types, but also post-call state transitions. Every exit records which environment fields remain live, which original environment(s) the result depends on, and which external objects must remain valid. When a required higher-order preservation property cannot be derived from the interface alone, require explicit program contracts or checked assumptions—never push verification gaps onto PTC to guess.
+
+### Verification Layer Boundary: PTC vs. Program Verification
+
+| Responsibility | Handled By | Examples |
+|---|---|---|
+| Structural type equality & alpha-equivalence | PTC ([Propositional Constraints](../type/propositional-constraints/index.md)) | `%{} F ≡ F`, dependent `fn(comptime T: Type, x: T) -> T` identity, normal-form head preservation |
+| Callback repeatability & argument non-escape | Program Verification (`fcu_verify` / HO-DOSL) | `requires repeatable(f)`, `requires nonescaping_args(f)`, `requires returns_only(f)` |
+| Polymorphic effect & return-view propagation | Program Verification (`CallSpec`) | `f(value)'call_outcomes`, `f(value)'call_view`, `actual_spec ⊑ required_spec` |
+| Post-call capture state & escape safety | Program Verification ([Reachability](../resource-management/reachability.md)) | Tracking moved-out fields across branches and validating pointer lifetimes |

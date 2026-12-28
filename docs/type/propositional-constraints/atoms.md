@@ -1,60 +1,92 @@
-# PTC 原子与性质目录
+# PTC Atoms and Properties Catalog
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/propositional-constraints/atoms.md)
 
-一个原子表达一个不可再由布尔连接词拆分的检查关系。类型相等可以是原子，字段类型则是一个观察结果项；“字段类型等于 u32”由观察与等式共同表达。这种将检查关系分解到原子粒度的方法，使求解器能够独立追踪每个基本事实的依赖与冲突来源，从而支持精确的冲突解释和回溯。
+## Introduction
 
-这种区分使公开查询能够持续增加，同时保持求解器核心清晰。新增一个查询名字，不必新增一套相等或整数比较逻辑。
+An **atom** represents a single elementary checking relation that cannot be decomposed further by Boolean connectives. In PTC, type equality (`Eq`) is an atom, whereas the type of a struct field is an **observation term**; asserting that "field `x` has type `u32`" is expressed by combining an observation term (`field_type(T, .x)`) with an equality atom (`Eq(Type, field_type(T, .x), u32)`). Decomposing constraints to atomic granularity lets the solver track exact premise dependencies and conflict origins for every elementary fact, enabling precise conflict explanations and sound backtracking.
 
-## 语法
+This clean separation between **atoms** (relations) and **terms** (observations) allows the public query surface to grow steadily while keeping the solver core small and uniform. Adding a new public property name does not require duplicating equality, congruence, or integer comparison logic.
 
-公开性质使用普通调用与布尔语法：
+## Syntax
 
-~~~text
+Public type and value properties use standard Flurry function call and pattern-matching expression syntax:
+
+```text
 application -> expr(argument*)
 bool_matches -> expr matches pattern
-~~~
+```
 
-Type.predicates.is_tuple 与 Type.predicates.is_not_sized 是类型性质入口。以下 A01–A19 是实现说明中的原子模式编号，绝不是公开函数名或新的 Flurry 语法。
+Built-in property entry points live under namespaces such as `Type.predicates.is_tuple` and `Type.predicates.is_not_sized`.
 
-## 正式定义
+The identifiers `A01`–`A19` listed in the compiler guidance section are **internal catalog labels** used to specify solver responsibilities. They are never public Flurry function names or surface syntax.
 
-### 性质的解释边界
+## Formal Specification
 
-公开查询必须有确定的输入域与含义。否定表示逻辑否定；未完成查询不能冒充否定。带前提的结构或布局观察，在前提不成立时不返回一个任意结果。
+### Interpretation Boundaries for Properties
 
-类型分类按不同轴观察：结构类别、标量类别、限定和表示性质不构成一个互斥枚举。无符号整数可以属于整数；struct 也可以具有固定大小。newtype 不因底层是整数就自动获得整数接口或分类。
+Every public property admitted into PTC must obey strict domain and negation rules:
 
-固定大小性质是表示性质。对有相应合法表示的类型，is_not_sized 为真表示大小除了类型与目标配置，还依赖值相关信息。尚未确定参数或尚未计算大小不是该命题为真；不适用的 comptime-only 类型不能被判成真或假来掩盖前提错误。
+1. **Defined domain and semantics**: Each query has an explicit input domain and an unambiguous mathematical meaning.
+2. **Logical negation vs. incomplete checking**: `not P` represents the true logical negation of `P` within its domain. An unfinished or out-of-budget query (`Unknown`) must never masquerade as `not P`.
+3. **Preconditioned observations**: Any structural or layout observation that requires a precondition (for example, querying the type of field `f` requires `HasSlot(T, field(f))`; querying `Type.size_of(T)` requires a runtime-representable type) does **not** return an arbitrary placeholder term when its precondition fails. Violated preconditions yield `IllFormed`.
 
-### 公开性质覆盖地图
+#### Orthogonal Classification Axes
 
-下表的中文描述是语义对象，不额外规定 API 拼写。
+Type classification in Flurry is multi-axial rather than a single mutually exclusive enum. The following axes are observed independently:
 
-| 性质组 | 观察范围 | 接合方式 |
+- **Structural category** (tuple, struct, enum, union, newtype, function, pointer, module type);
+- **Scalar category** (bool, integer, signed/unsigned, floating-point, `Symbol`);
+- **Qualifiers** (optional `?T`, error `!E T`, effect `#E T`, closure `%c T`, reachability);
+- **Representation properties** (fixed size vs. value-dependent size, alignment, bit width).
+
+As a consequence:
+
+- An unsigned integer (`u32`) satisfies both the unsigned-integer classification and the broader integer classification.
+- A `struct` can simultaneously satisfy structural classification and fixed-size representation properties.
+- A `newtype` over an integer (`newtype RegisterId = u32`) does **not** automatically inherit the integer scalar classification or integer interfaces; its nominal boundary isolates classification as well as methods.
+
+#### Semantics of `is_not_sized`
+
+Fixed-size vs. value-dependent size is strictly a **representation property**:
+
+- For a type `T` that admits a valid runtime representation on target `target`, `Type.predicates.is_not_sized(T)` is **true** when the storage size of `T` depends on runtime value information in addition to the type and target configuration (for example, a dynamically sized slice or DST).
+- `Type.predicates.is_not_sized(T)` is **false** when `T` has a fixed representation determined solely by type parameters and target configuration (even if some type parameters are still symbolic).
+- **Unknown parameters are not `is_not_sized`**: If `T` is an unconstrained generic parameter or its size has not yet been computed, the query remains unresolved (`Unknown`/residual) rather than returning `true`.
+- **Comptime-only types are out of domain**: Applying `is_not_sized` or layout size queries to a comptime-only type (such as `Type` or `Integer`) violates the domain precondition (`IllFormed`). The solver must never answer `true` or `false` to mask a domain violation.
+
+### Public Property Coverage Map
+
+The table below describes the semantic categories of public properties (the descriptions name semantic domains, not mandatory API spellings):
+
+| Property Group | Observed Semantic Scope | Solver Integration Mechanism |
 |---|---|---|
-| 标量 | bool、整数、有符号/无符号、浮点、Symbol；位宽与精度类别 | 分类及参数等式 |
-| 结构 | tuple、struct、enum、union、newtype、函数、指针、模块类型 | 分类、合法结构观察 |
-| 类型描述 | Type、Any、any、已定义的描述对象 | 宇宙、等式、相容 |
-| 参数化 | 保留头、实参位置、实参关系 | 头形状、匹配、等式 |
-| 限定 | optional、error、effect、closure、reachability | 限定观察及各自载荷 |
-| 字段与变体 | 存在、数量、类型、声明位置、tuple 元素 | 槽观察、序列和等式 |
-| 类型关系 | 相等、匹配、相容、子类型、trait 实例 | 各自独立关系 |
-| 函数 | 参数数量与类型、结果、阶段、行和环境 | 合法签名观察 |
-| 表示 | 固定大小、大小、对齐、偏移、位宽、表示种类 | 布局观察与整数关系 |
-| 形状 | 长度、头尾、元素、拼接、广播契约 | 序列、整数、predicate |
-| 行 | 成员、缺失、相等、错误行包含与不相交 | 行理论；效应路由另给证据 |
-| 位模式 | 固定位、掩码、范围、相交、覆盖 | 位向量与组合查询 |
-| 阶段交界 | 宇宙、已定义 proxy、Splice 实例及前提 | 类型观察与实现证据 |
-| 行为能力 | Copy、Clone、Drop、Deref、Reference 等既有接口 | 对应 trait 与操作契约 |
+| **Scalars** | `bool`, integers, signed/unsigned, floating-point, `Symbol`; bit-width and precision classes | Classification (`Kind`) and parameter equalities (`Eq`) |
+| **Structures** | `Tuple`, `struct`, `enum`, `union`, `newtype`, functions, pointers, module types | Classification (`Kind`) and preconditioned structural observations |
+| **Type Descriptions** | `Type`, `Any`, `any`, defined meta/reflection descriptor objects | Universe membership (`InUniverse`), equality (`Eq`), compatibility (`Compatible`) |
+| **Parameterization** | Preserved normal-form heads, argument positions, argument relations | Head shape (`HasHeadShape`), matching (`Matches`), equality (`Eq`) |
+| **Qualifiers** | Optional (`?T`), error (`!E T`), effect (`#E T`), closure (`%c T`), reachability | Qualifier predicates (`Qualified`) and dedicated payload terms |
+| **Fields and Variants** | Existence, arity/count, field/payload types, declaration positions, tuple elements | Slot predicates (`HasSlot`), sequence relations, and equality (`Eq`) |
+| **Type Relations** | Equality, pattern matching, compatibility, subtyping, trait implementation | Distinct, non-collapsed atomic relations (`A01`, `A07`, `A08`, `A09`, `A10`) |
+| **Functions** | Parameter count and types, return type, stage (`comptime`/`runtime`), rows, closure environment | Preconditioned signature observations |
+| **Representation** | Fixed size (`is_not_sized`), size, alignment, field offsets, bit width, representation kind | Layout observations and integer relations (`LAYOUT`, `INT`) |
+| **Shapes** | Rank/length, head/tail, indexing, concatenation, broadcasting contracts | Sequence theory (`SEQ`), integer theory (`INT`), and executable predicates (`PRED`) |
+| **Rows** | Label membership, absence (`lacks`), row equality, error-row inclusion and disjointness | Row theory (`ROW`); effect routing supplied separately by operational evidence |
+| **Bit Patterns** | Fixed bits, masks, value ranges, intersection (overlap), coverage (exhaustiveness) | Bitvector theory (`BV`) and combined Boolean queries |
+| **Stage Boundaries** | Universes, defined proxies, `Splice` instances and their preconditions | Type observations and trait implementation evidence |
+| **Capabilities** | `Copy`, `Clone`, `Drop`, `Deref`, `Reference`, and other defined interfaces | Trait implementation atoms (`Implements`) and operation contracts |
 
-“可按位复制”“所有位串是否合法”“某 ABI 兼容”必须先由相应表示或资源契约定义。不能从“大小已知”自动推出，也不能用通用 predicate 节点补出一条语言规则。
+#### No Ad-Hoc Derivation of Undocumented Representation Properties
 
-## 常见示例
+Properties such as "bitwise copyable," "all bit patterns are valid inhabitants," or "compatible with a specific calling-convention ABI" must be explicitly defined by the corresponding representation or resource specification. They can **never** be inferred merely from "the type has a known fixed size," nor invented by inserting a generic `PredicateCall` node where no language rule exists.
 
-先把几种性质放进一个实际数据声明的检查中：
+## Examples
 
-~~~flurry
+### Checking Structural, Nominal, Representation, and Layout Properties Together
+
+The following example combines type equality, nominal distinctness, classification, representation predicates, and layout observations on a concrete instruction-operand structure:
+
+```flurry
 typealias Word = u32;
 newtype RegisterId = u32;
 
@@ -81,21 +113,28 @@ test {
     println("sources: {}, {}", left, right);
     println("operand storage: {}", Type.size_of(InstructionOperands));
 }
-~~~
+```
 
-输出源寄存器 `2`、`3`，以及目标相关的结构大小。编译时检查分别涉及类型等式、分类、表示性质和布局观察。最后一项先取得两个大小结果，再比较它们；“大小相等”不需要独立于 Eq 的新原子。
+Output prints `sources: 2, 3` followed by the target-dependent storage size of `InstructionOperands`.
 
-| 源码检查 | 内部关系 |
+Each compile-time assertion lowers into core atoms and observation terms as follows:
+
+| Source-Level Check | Internal PTC Representation |
 |---|---|
-| `Word == u32` | 类型域 Eq |
-| `RegisterId != u32` | 名义类型不等事实 |
-| `is_tuple(...)` | 合法类型分类 |
-| `not is_not_sized(...)` | 适用域内的表示性质否定 |
-| 两个 `size_of` 结果相等 | 带前提的观察项 + 数值等式 |
+| `Word == u32` | `Eq(Type, Word, u32)` (transparent alias resolves to `u32`) |
+| `RegisterId != u32` | `not Eq(Type, RegisterId, u32)` (nominal distinctness) |
+| `Type.predicates.is_tuple(Tuple<u32, u32>)` | `Kind(Tuple<u32, u32>, tuple)` |
+| `not Type.predicates.is_tuple(u32)` | `not Kind(u32, tuple)` (scalar and tuple are formally disjoint) |
+| `not Type.predicates.is_not_sized(InstructionOperands)` | `not NotSized(InstructionOperands, target)` (valid runtime representation) |
+| `Type.size_of(*InstructionOperands) == Type.size_of(usize)` | Two preconditioned layout observation terms compared via `Eq(Int, ...)` |
 
-可执行 predicate 提供另一个入口：
+Notice that comparing two layout sizes does not require a specialized `SameSize` atom: once both `size_of` observation terms satisfy their domain preconditions, standard numeric `Eq` compares their values.
 
-~~~flurry
+### Executable `comptime predicate` Entry Point
+
+User-defined propositions enter PTC through `comptime predicate`:
+
+```flurry
 comptime predicate valid_slot(index: Integer, length: Integer) {
     0 <= index and index < length
 }
@@ -110,60 +149,201 @@ comptime {
     assumes select_slot(2, 4) == 2;
     assumes not valid_slot(4, 4);
 }
-~~~
+```
 
-predicate 调用按其稳定定义接入命题；展开后由布尔合取与整数比较处理。`valid_slot` 是本例定义的谓词，不需要为它新增一种专属核心原子。第二项的否定来自具体边界关系，不来自“没有查到成功结果”。
+A `PredicateCall` (`A19`) connects to the solver through its stable definition: unfolding `valid_slot(index, length)` yields a Boolean conjunction of integer comparisons (`IntLe`), without needing a bespoke atom schema for `valid_slot`. The second assertion (`not valid_slot(4, 4)`) holds because `4 < 4` is definitively false—not merely because a lookup failed to find a positive fact.
 
-若把布局查询的输入换成不适用的 comptime-only 类型，应先报告观察前提错误，不能让 `is_not_sized` 的真假掩盖这一错误。
+### Rejected Cases: Domain Violations and Nominal Isolation
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+newtype Meter = u32;
 
-Rust 的 Sized 和 C++ 类型性质提供真实的表示或分类查询；Zig 提供类型反射，C 提供 sizeof、对齐和静态断言。Flurry 将固定大小性质交给 PTC，并区分未知与值相关大小，不能复制 Rust 对泛型参数的默认 Sized 约束。[Rust Sized](https://doc.rust-lang.org/reference/special-types-and-traits.html#sized)、[C++ 类型性质](https://eel.is/c++draft/meta.unary.prop)
+-- Rejected (IllFormed): Type is comptime-only; is_not_sized is out of domain
+comptime {
+    assumes not Type.predicates.is_not_sized(Type);
+}
 
-## 运行时实现设计引导
+-- Rejected (NotEntailed / compile-time failure): newtype does not inherit underlying scalar identity
+comptime {
+    assumes Meter == u32;
+}
+```
 
-查询结果为静态事实时可消去；布局观察的结果用于分配、字段寻址或调用约定等场景。因此，必须记录结果对应的目标配置和必要环境，不能跨目标或对象依赖错误复用。
+When a layout query receives an inapplicable comptime-only type such as `Type`, the compiler must report an observation precondition error (`IllFormed`) rather than letting `is_not_sized` evaluate to `true` or `false` and mask the domain error.
 
-成员存在事实不是成员地址；效应包含事实不是 handler 入口。需要执行信息的操作应携带实际证据。
+### Multi-Axial Classification and Parametric Observation Examples
 
-## 编译器实现引导
+Because Flurry classifies types along orthogonal axes rather than a single mutually exclusive enum, a single type simultaneously satisfies multiple `Kind` and representation predicates:
 
-### 核心原子模式全集
+```flurry
+struct Header {
+    version: u8,
+    flags: u8,
+}
 
-参数名为内部逻辑记号。Eq 的 sort 不新增语言宇宙；world 表示查询所依赖的合法实现环境。
+newtype Port = u16;
 
-| 编号 | 模式 | 具体含义与主责 | 否定与残余边界 |
+comptime {
+    -- Pointer types have known fixed width even when pointee types vary
+    assumes not Type.predicates.is_not_sized(*Header);
+    assumes not Type.predicates.is_not_sized(*Port);
+    assumes Type.size_of(*Header) == Type.size_of(*Port);
+
+    -- Nominal newtype preserves storage size while staying distinct from u16
+    assumes Port != u16;
+    assumes Type.size_of(Port) == Type.size_of(u16);
+    assumes not Type.predicates.is_not_sized(Port);
+
+    -- Transparent typealias preserves both identity and structural classification
+    typealias Pair = Tuple<u16, Port>;
+    assumes Type.predicates.is_tuple(Pair);
+    assumes Pair == Tuple<u16, Port>;
+}
+```
+
+Each assertion maps cleanly to independent atoms (`A01` `Eq`, `A02` `Kind`, `A11` `NotSized`) and preconditioned observation terms (`size_of`). Notably:
+
+- `Port != u16` prevents `Port` from inheriting integer scalar classification automatically.
+- `Type.size_of(Port) == Type.size_of(u16)` holds through the `LAYOUT` theory's direct representation rule for `newtype`, without collapsing `Port` and `u16` in `EUF`.
+
+### Observation Preconditions and Symbolic Unknowns
+
+Consider a generic helper constrained only by an unconstrained `Type` parameter:
+
+```flurry
+pure comptime fn pointer_width(T: Type) -> usize {
+    -- Valid: *T's own representation width depends only on target pointer size,
+    -- not on T's complete layout.
+    Type.size_of(*T)
+}
+
+-- Rejected in ordinary checking: T is unconstrained, so whether T has a fixed
+-- runtime representation is Unknown (cannot assume not NotSized(T, target)).
+pure comptime fn unchecked_value_size(T: Type) -> usize {
+    Type.size_of(T)
+}
+```
+
+The contrast between `Type.size_of(*T)` and `Type.size_of(T)` demonstrates why preconditions attach to individual observation terms:
+
+| Observation Term | Required Precondition | Status When `T` Is Unconstrained |
+|---|---|---|
+| `Type.size_of(*T)` | Target pointer representation exists | Well-formed; resolves to `Type.size_of(usize)` |
+| `Type.size_of(T)` | `T` is runtime-representable and `not NotSized(T, target)` | Precondition unresolved (`Unknown` / rejected in `ordinary` mode) |
+| `Type.size_of(Type)` | `Type` is runtime-representable | Violated (`IllFormed`; `Type` is comptime-only) |
+| `field_type(T, .x)` | `HasSlot(T, field(.x))` | Violated or unresolved unless `HasSlot` is entailed |
+
+### Row Relations vs. Operational Routing Evidence
+
+Error rows and effect rows illustrate why Boolean atoms alone are not sufficient for runtime lowering:
+
+- `A17` (`RowSubset(error, R, S)`) proves that every unique error label in `R` appears in `S`. Lowering still needs a concrete discriminant/payload remapping plan to embed `!R T` into `!S T`.
+- `A16` (`RowContains(effect, E, op)`) states only that effect row `E` contains at least one occurrence of `op`. Because scoped effect rows allow multiple nested occurrences (`#[op, op]`), dispatching `op()#` requires concrete **occurrence-routing evidence** pointing to the exact handler layer—not a bare Boolean membership fact.
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Models fixed-size types via the `Sized` auto-trait and adds an implicit `T: Sized` bound to most generic type parameters. See [Rust Sized](https://doc.rust-lang.org/reference/special-types-and-traits.html#sized).
+- **C++**: Exposes unary and binary type traits (`std::is_integral`, `std::is_trivially_copyable`, etc.) in `<type_traits>`. See [C++ Type Properties](https://eel.is/c++draft/meta.unary.prop).
+- **Zig**: Provides compile-time type reflection via `@typeInfo` and `@sizeOf`.
+- **C**: Provides `sizeof`, `_Alignof`, and `_Static_assert`.
+
+Flurry assigns fixed-size representation checks to PTC (`NotSized`) and explicitly separates "representation depends on runtime value information" from "type parameter is currently unknown" and from "type has no runtime representation." Implementations must not copy Rust's implicit `Sized` default onto Flurry's generic parameters.
+
+## Runtime Implementation Guidance
+
+- **Static elimination vs. layout-bearing terms**: Purely static boolean facts are erased before code generation. By contrast, values produced by layout observations (`size_of`, `align_of`, `offset_of`) feed directly into allocation, field addressing, and calling-convention lowering. They must therefore remain keyed by target configuration and any required environment dependencies—never reused across incompatible targets or distinct runtime-dependent contexts.
+- **Facts are not operational handles**: A `HasSlot` fact is not a field byte offset or address; a `RowContains` fact is not an effect handler entry point. Every runtime-relevant operation must receive concrete operational evidence from elaboration alongside the PTC proof.
+
+## Compiler Implementation Guidance
+
+### Complete Core Atom Schema Catalog (`A01`–`A19`)
+
+Parameter names below are internal logical notation. Logical sorts used by `Eq` do not introduce new language universes; `world` denotes the active, valid trait implementation environment for the query.
+
+| ID | Schema | Semantic Meaning and Primary Theory | Negation and Residual Boundary |
 |---|---|---|---|
-| A01 | Eq(sort,a,b) | 该逻辑域的语义相等；EUF 与专门理论 | 节点不同不等于值不同 |
-| A02 | Kind(T,k) | 已定义的类型分类；TYPE | 仅正式互斥类别可互相排除 |
-| A03 | InUniverse(T,u) | 既有宇宙归属；TYPE | 不默认两个宇宙互为否定 |
-| A04 | Qualified(T,q) | 规范描述具有指定限定；TYPE | 载荷另作项；只用该限定的消去规则 |
-| A05 | HasSlot(T,s) | 指定字段、位置、变体存在；TYPE/SEQ | s 区分选择器种类；开放信息不能判缺失 |
-| A06 | HasHeadShape(n,h) | 保留对象 n 具有来源头 h；MATCH | 不是任意工厂逆运算；不沿语义等式盲传 |
-| A07 | Matches(d,x,p) | 在域 d 中 x 满足 p；MATCH/SEQ/BV | 成功绑定另给证据；否定不产生绑定 |
-| A08 | Compatible(d,a,b) | 类型或值域的部分信息相容；REL | 不是等式，不取传递闭包 |
-| A09 | Subtype(A,B) | 已定义的方向性类型关系；REL | 不从可转换推导，不自动生成协变 |
-| A10 | Implements(x,t,world) | 主体满足指定 trait 实例；TRAIT | 否定需要完整有效的排除依据 |
-| A11 | NotSized(T,target) | 适用表示依赖值信息决定大小；LAYOUT | 未知输入不为真；非法表示是前提错误 |
-| A12 | IntLe(a,b) | 数学整数小于等于；INT | 与机器整数语义分开 |
-| A13 | IntCongruent(a,r,m) | 正常数模数下同余；INT | 未知/非正 m 不在域内；可降整数见证 |
-| A14 | BVUnsignedLe(a,b,w) | 已知正宽度、同宽无符号比较；BV | 宽度或操作契约不足则残余 |
-| A15 | BVSignedLe(a,b,w) | 同宽有符号比较；BV | 不能与无符号解释混用 |
-| A16 | RowContains(k,R,l) | 行含标签 l；ROW | 开放尾部未知不判缺失；不提供路由 |
-| A17 | RowSubset(error,R,S) | 唯一错误行的包含；ROW | 不自行产生值转换；不是通用效应嵌入 |
-| A18 | RowDisjoint(error,R,S) | 唯一错误行没有共同标签；ROW | 可选派生关系；不用于决定 handler 层 |
-| A19 | PredicateCall(def,args,deps) | 稳定的准入可执行命题；PRED | 可用事实、展开或执行；无规则不是假 |
+| `A01` | `Eq(sort, a, b)` | Semantic equality within logical domain `sort`; `EUF` and specialized theories | Distinct AST/IR nodes do not imply semantic inequality |
+| `A02` | `Kind(T, k)` | Defined type classification; `TYPE` | Only formally disjoint categories exclude one another |
+| `A03` | `InUniverse(T, u)` | Membership in an existing language universe; `TYPE` | Two universes are not assumed mutually exclusive by default |
+| `A04` | `Qualified(T, q)` | Canonical type description carries qualifier `q`; `TYPE` | Qualifier payload is a separate term; apply only that qualifier's elimination laws |
+| `A05` | `HasSlot(T, s)` | Specified field, tuple index, or variant exists on `T`; `TYPE` / `SEQ` | Selector `s` distinguishes slot kinds; open/unknown types cannot assert absence |
+| `A06` | `HasHeadShape(n, h)` | Preserved normal-form object `n` carries origin head `h`; `MATCH` | Not an arbitrary factory inverse; does not propagate blindly across semantic `Eq` |
+| `A07` | `Matches(d, x, p)` | Value or type `x` in domain `d` satisfies pattern `p`; `MATCH` / `SEQ` / `BV` | Successful bindings are returned as operational evidence; negation yields no bindings |
+| `A08` | `Compatible(d, a, b)` | Partial-information compatibility in type or value domain `d`; `REL` | Not an equality; never closed under transitivity |
+| `A09` | `Subtype(A, B)` | Defined directional subtype relation; `REL` | Never derived from implicit convertibility; never invents automatic covariance |
+| `A10` | `Implements(x, t, world)` | Subject `x` satisfies trait application `t` in `world`; `TRAIT` | Negation requires complete, valid candidate-space exclusion |
+| `A11` | `NotSized(T, target)` | Applicable representation requires value information for size on `target`; `LAYOUT` | Unknown parameter does not yield true; invalid/comptime-only representation is `IllFormed` |
+| `A12` | `IntLe(a, b)` | Mathematical integer less-than-or-equal; `INT` | Strictly separated from fixed-width machine integer overflow semantics |
+| `A13` | `IntCongruent(a, r, m)` | Modular congruence `a ≡ r (mod m)` for positive constant modulus `m`; `INT` | Unknown or non-positive `m` is out of domain; lowerable via integer witness |
+| `A14` | `BVUnsignedLe(a, b, w)` | Unsigned comparison on equal, known positive bit width `w`; `BV` | Unknown width or missing operation contract stays residual |
+| `A15` | `BVSignedLe(a, b, w)` | Two's-complement signed comparison on equal width `w`; `BV` | Must never be mixed with unsigned interpretation |
+| `A16` | `RowContains(k, R, l)` | Row `R` of kind `k` contains label `l`; `ROW` | Unknown open tail cannot assert absence; does not supply handler routing |
+| `A17` | `RowSubset(error, R, S)` | Inclusion between unique error rows `R` and `S`; `ROW` | Does not synthesize value coercions; never used as a general effect-row embedding |
+| `A18` | `RowDisjoint(error, R, S)` | Unique error rows `R` and `S` share no common label; `ROW` | Optional derived relation; never determines effect handler layering |
+| `A19` | `PredicateCall(def, args, deps)` | Stable, admissible executable proposition; `PRED` | Resolved via facts, unfolding, or execution; absence of a rule is not `false` |
 
-A13 与 A18 可以降到其他公式；列入目录是为了稳定实现职责，不声称它们在逻辑上不可定义。A17 不用于 scoped effect 行的通用子集公理；效应嵌入必须保留 occurrence 路由。
+#### Design Notes on Redundancy and Scope
 
-### 项与操作
+- `A13` (`IntCongruent`) and `A18` (`RowDisjoint`) are logically expressible using other formulas (`a - r = m * k` and negated shared membership). They are included in the catalog to keep solver module boundaries explicit and stable—not as a claim of logical irreducibility.
+- `A17` (`RowSubset`) applies **exclusively** to unique error rows. Scoped effect rows preserve duplicate label occurrences and layer ordering, so effect embedding must be established through occurrence-preserving routing evidence rather than set inclusion.
 
-字段类型、布局大小、列表长度、限定载荷和关联类型都是项。它们的形成依赖各自前提；形成后才参与 Eq 或其他原子。
+### Terms vs. Operational Evidence
 
-实现选择、接收者适配、构造、行 split 和效应 embedding 是操作。它们可以生成布尔事实，但还要返回来源、替换、载荷映射或路由，不能只留下真假。
+PTC distinguishes three kinds of compiler objects:
 
-### 原子注册与审计
+- **Atoms** (`A01`–`A19`): Boolean logical relations manipulated by the solver.
+- **Observation Terms**: Value-producing projections such as field types, layout sizes, alignments, list lengths, qualifier payloads, and associated types. Every term carries formation preconditions and participates in `Eq` or other atoms only once well-formed.
+- **Operations with Evidence**: Trait implementation selection, receiver adaptation, struct/enum construction, row splitting, and effect embedding. While these operations may emit Boolean facts into PTC, they must also produce concrete operational artifacts (chosen origin, substitution map, payload remapping, or handler route)—never a bare Boolean alone.
 
-每种原子登记：sort、良定义域、具体解释、正负传播规则、依赖身份、冲突解释、覆盖片段、残余条件。新的公开谓词首先尝试展开到已有公式；只有语义需要独立理论关系时才增加核心类别。
+### Detailed Atom Grouping and Dependency Contracts
 
-验收至少覆盖正例、负例、输入不足、前提非法、作用域变化和回退。不能用只调用一次成功路径的测试证明原子可靠。
+To keep theory ownership unambiguous during solver construction, the 19 core schemas partition cleanly across primary solver owners and dependency footprints:
+
+| Primary Theory | Core Atoms Owned | Primary Semantic Dependencies | Key Soundness Guardrail |
+|---|---|---|---|
+| `EUF` | `A01` | Term identity, audited congruence tables | Never admit non-transitive `Any` compatibility or IEEE float `==` |
+| `TYPE` | `A02`, `A03`, `A04`, `A05` | Canonical type descriptors, qualifier payloads | Never infer `not HasSlot` on open/abstract types |
+| `MATCH` / `REL` | `A06`, `A07`, `A08`, `A09` | Preserved normal-form heads, pattern ASTs | Never propagate `HasHeadShape` blindly through arbitrary `Eq`; never take transitive closure of `Compatible` |
+| `TRAIT` | `A10` | Active `world`, trait application args | Never equate failed lookup with `not Implements` under incomplete `world` |
+| `LAYOUT` | `A11` | Active `target`, field representation graph | Classify by-value cycles as `IllFormed`, never as `NotSized` |
+| `INT` | `A12`, `A13` | Mathematical `Integer` terms, positive constant moduli | Keep overflow-free mathematical integers separate from fixed-width machine arithmetic |
+| `BV` | `A14`, `A15` | Known positive bit width `w`, legal `base_type` domain | Never mix signed and unsigned orderings; keep user guards outside pure-mask intersection |
+| `ROW` | `A16`, `A17`, `A18` | Row heads, `lacks` evidence, rigid vs. metavariable tails | Restrict `A17`/`A18` to unique error rows; preserve scoped effect occurrence order |
+| `PRED` | `A19` | Predicate `def`, concrete/symbolic `args`, semantic `deps` | Never treat missing unfolding rule or budget exhaustion as `false` |
+
+### Atom Registration, Auditing, and Acceptance Criteria
+
+Every core atom registered in the solver must declare:
+
+1. Logical sorts of all operands;
+2. Well-formedness domain preconditions;
+3. Concrete interpretation;
+4. Sound positive and negative propagation rules;
+5. Semantic dependency identity (for caching and invalidation);
+6. Minimal conflict explanation format;
+7. Decided/complete fragment;
+8. Explicit residual (`Unknown`) conditions.
+
+Whenever a new public predicate is proposed, the compiler should first attempt to express it by expanding into existing atoms and observation terms. A new core atom schema should be added only when the underlying language semantics require an independent theory relation.
+
+Acceptance test suites for every atom must exercise all six dimensions:
+
+- Positive entailment;
+- Validated negative / counterexample cases;
+- Insufficient symbolic information (`Unknown`/residual);
+- Precondition / domain violations (`IllFormed`);
+- Lexical scope and branch activation changes;
+- Decision-level backtracking and state restoration.
+
+A single happy-path test that invokes a query once is never sufficient evidence that an atom implementation is sound.
+
+#### Example Audit Checklist for a Core Atom (`A11`: `NotSized`)
+
+| Audit Dimension | Concrete Test Case | Expected Verdict |
+|---|---|---|
+| Positive entailment | Dynamically sized slice/DST on active target | `Entailed` (`NotSized` holds) |
+| Negative entailment | Concrete `struct InstructionOperands` or `u32` | `NotEntailed` (`not NotSized` holds) |
+| Insufficient information | Unconstrained generic `T: Type` | `Unknown` (neither `NotSized` nor `not NotSized`) |
+| Illegal domain | Comptime-only `Type` or `Integer`, or by-value recursive `struct` | `IllFormed` (never coerced to `true`/`false`) |
+| Scope/branch guard | `inline if not Type.predicates.is_not_sized(T)` | Fact active in `then` arm only; inactive after join |
+| Backtracking | Speculative branch assuming `T == u32` then backtracking | `NotSized` cache and `LAYOUT` state restored cleanly |

@@ -1,14 +1,16 @@
-# 代数效应与限定 continuation
+# Algebraic Effects and Delimited Continuations
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/index.md)
 
-函数可以提出一个操作请求，由调用环境决定怎样处理。主体说明自己需要什么，handler 提供这一次计算使用的行为；可恢复处理还允许 handler 暂存剩余计算，并在以后继续执行。
+## Overview
 
-先理解请求如何返回，再理解剩余计算如何被保存。错误结果也在本主题中介绍，但它有独立的数据表示和传播 ABI。
+In Flurry, a function can request an operation without fixing how that operation is carried out. The computation states what it needs through its effect row, and an enclosing handler installed by the calling environment supplies the concrete behavior for that execution. Resumable handlers go one step further: they can capture the remaining computation up to a delimited handler boundary, store or transfer that continuation, and resume it later when the required value and runtime dependencies are ready.
 
-## 语法
+The chapter is organized progressively—from value-returning operations and direct handlers, through capability-based handler protocols and install-time direct passing, to explicit delimited continuations, asynchronous effects, and the low-level effect ABI. Error-qualified results are covered in this same topic area because they frequently interact with effectful control flow, even though they maintain a separate data representation and propagation ABI rather than running through effect handlers.
 
-~~~text
+## Syntax
+
+```text
 algebraic_effect -> async? inline? effect id(parameter*) (-> result)? clauses?
 effect_enum -> effect enum id clauses? { effect_variant* }
 effect_variant -> attribute* async? inline? id(parameter*) (-> result)?
@@ -18,45 +20,85 @@ perform_effect -> expr#
 handler_bind -> pattern handles expr
 handler_application -> expr.use(expr)
 resume_statement -> resume expr? (while expr)?
-~~~
+```
 
-独立签名以分号结束；操作组各项以逗号分隔。参数、子句和分支模式复用全局语法。
+Standalone effect declarations terminate with a semicolon (`;`), and omitted return types default to `void`. Entries inside an `effect enum` are separated by commas and declare individual operation signatures rather than tagged data payloads. Parameter lists, `where` clauses, attributes, and match arms reuse the global Flurry grammar defined in [Grammar Overview](../grammar/index.md).
 
-## 正式定义
+## Formal Specification
 
-### 从结果到控制
+### Spectrum from Result Values to Delimited Control
 
-| 形式 | 调用点取得什么 | 谁决定何时继续 |
+Flurry separates result-level failure, synchronous request/response, install-time configuration passing, explicit continuation capture, and structured asynchronous work into distinct categories with explicit contracts:
+
+| Mechanism | What the call site receives | Who decides when execution continues | Primary ABI / control discipline |
+|---|---|---|---|
+| Error-qualified result (`!E T`) | A success value `T` or an error payload from row `E` | Ordinary value branching (`!`, `! { ... }`, `match`) and return propagation | Tagged result representation; no continuation capture or effect row entry |
+| Synchronous direct handling | The operation result `Y` specified by the effect signature | The call site continues immediately after the handler arm returns `Y` (or executes `resume expr;`) | Direct evidence call using the handler's outer effect environment |
+| Explicit continuation capture (`catch`) | Operation result `Y` upon resumption; the handler arm receives both request arguments and the `builtin.Continuation` | Whichever code owns the single-shot resumption right | Delimited control transfer to the selected handler boundary; linear single-shot consumption |
+| Asynchronous effect handling (`async`) | A protocol-defined `Future` representing the spawned child work that will yield `Y` | The caller continues immediately; waiting is mediated by `.await` and the installed runtime protocol | Structured child task spawned under the enclosing handler scope; suspension via typed effect |
+| Direct passing (`^attrs.effects.direct_passing`) | The value already computed once when the handler was installed | Ordinary value delivery; the handler arm is not re-executed on subsequent requests | Install-time synchronous evaluation; implicit value passing along the call chain |
+
+Keeping these five categories distinct allows the type checker, resource analyzer, and backend to apply exact guarantees to each form instead of forcing all computations to pay for general continuation capture or conflating ordinary errors with non-local control flow.
+
+### Effect Rows, Occurrence Order, and Handler Protocols
+
+An effect row specifies the complete set of operation instances that a computation is permitted to request. The type system preserves three critical properties:
+
+1. **Full operation identity**: Parameterized operations are distinguished by their complete instantiated identity (declaration plus type and value arguments), not merely by an unqualified source name. For example, an operation `effect state_get() -> T where T;` instantiated for `u32` and instantiated for `bool` are two completely distinct effect tags.
+2. **Occurrence order for shadowed layers**: When multiple handlers for the same operation are nested, the row preserves the exact occurrence order of those handling layers so each request routes to the intended innermost layer and explicit forwarding reaches the next outer layer deterministically.
+3. **Idempotent request multiplicity**: Calling the same operation zero times, once, or many times inside a computation does not multiply the number of handling layers in the effect row. A single installed handler services every request directed to its layer until the handled computation exits.
+
+Handler capability is integrated through trait protocols together with elaboration rather than hardcoded magic syntax. Installing a handler—whether inline via `expr# { ... }` or through an explicit capability object via `expr.use(handler)`—checks not only that requested operations are covered, but also that every handler arm's own error rows, outer effect rows, and resource obligations are satisfied in its enclosing context.
+
+### Choosing the Right Mechanism
+
+The following decision matrix summarizes how each mechanism in this chapter maps to common systems-programming scenarios:
+
+| Engineering need | Recommended mechanism | Why |
 |---|---|---|
-| 错误限定结果 | 成功值或错误载荷 | 普通结果分支与传播 |
-| 同步直接处理 | 操作签名规定的结果 Y | handler 返回后，调用点继续 |
-| 显式捕获 | handler 同时取得 continuation | 持有恢复权的代码 |
-| async 处理 | 子工作的 Future | 调用者继续；等待由协议接入 |
-| direct passing | 安装时已经取得的值 | 普通传值，不重复执行 handler |
+| Recoverable failure that stops the current computation | Error-qualified result (`!E T`, `expr!`, `expr! { ... }`) | Zero-capture tagged value return; short-circuits cleanly without stack switching |
+| Dependency injection, logging, mockable I/O, or request/response | Direct effect (`effect op(...) -> Y;`, `expr# { ... }`) | Caller supplies behavior dynamically; handler returns `Y` and body continues in place |
+| Read-only ambient configuration or allocator-like context values | Direct passing (`^attrs.effects.direct_passing effect op() -> Y;`) | Evaluated once at install time; zero per-request handler calls; supports fine-grained overrides |
+| Generators, cooperative coroutines, or custom control schedulers | Capturing effect (`catch k: builtin.Continuation`) + `.use(pool)` | Captures delimited suffix up to prompt boundary with single-shot ownership and deterministic cleanup |
+| Concurrent sub-tasks with structured cancellation and `.await` | Asynchronous effect (`async effect ...`) + `.use(runtime)` | Spawns child tasks owned by the handler scope; integrates waiting and cancellation cleanly |
 
-效应行记录允许请求的完整操作实例，并保留同名处理层的 occurrence 顺序。多次调用同一个操作不增加处理层数。处理能力由 trait 协议配合 elaboration 提供；处理分支自己的错误、效应和资源行为仍需要检查。
+### Single-Shot Delimited Continuations and Re-binding
 
-显式 continuation 使用一次恢复权，不提供复制或多次恢复。每次再次挂起取得一个新的 continuation。能否逃逸由实际可达依赖决定；恢复重新安装内部 handler，并从恢复点取得外层入口。挂起计算在线程内恢复。
+Explicit continuations in Flurry follow strict one-shot (affine/linear) ownership semantics:
 
-独立使用栈池时，使用者通过 .use(pool) 显式选择实例。runtime 可以封装并供应栈池，此时只需 .use(runtime)。栈存储与调度各自的职责可以由同一个实例统一接入；每段栈在完成清理后归还其来源池。
+- **Single resumption right**: A captured `builtin.Continuation` grants at most one resumption. Flurry does not provide `Copy` or `Clone` for continuations, and multi-shot resumption is not part of the language contract.
+- **Fresh continuation per suspension**: If a resumed computation suspends again on a subsequent effect request, the handler receives a brand-new continuation representing the newly remaining suffix of the computation.
+- **Reachability-governed escape**: Whether a continuation may escape the lexical scope of its handler installation is determined by its actual reachable dependencies (stack storage pool, handler environment, and captured external objects), not by a blanket prohibition on moving it out of the arm.
+- **Deep handler semantics on resumption**: Resuming a captured computation reinstalls the handlers that lived inside the captured segment, while outer effect entries are supplied fresh from the resumption site.
+- **Same-thread resumption**: A suspended computation resumes on the same thread on which it suspended. Cross-thread work scheduling applies to newly started tasks or values whose own transfer contracts permit cross-thread movement, not to migrating a live suspended stack across OS threads.
 
-### 阅读路线
+### Stack Pools, Runtimes, and Storage Ownership
 
-| 文档 | 主要问题 |
+Delimit-able stack storage and asynchronous task scheduling are decoupled responsibilities that compose cleanly:
+
+- **Standalone stack pools**: When synchronous code uses explicit continuation capture without an asynchronous scheduler, the caller selects a concrete stack pool instance explicitly via `.use(pool)`.
+- **Runtime-encapsulated stack pools**: An asynchronous runtime may encapsulate and supply a stack pool through its own handling protocol. In that case, the caller only installs `.use(runtime)` and does not need to thread a separate pool argument.
+- **Unified interface, distinct identities**: Even when a single runtime instance provides both scheduling and stack storage, storage identity and scheduling identity remain logically distinct. Every allocated stack segment records the pool instance from which it was acquired and is returned to that exact origin pool after all cleanup completes.
+
+### Reading Map
+
+| Document | Core questions addressed |
 |---|---|
-| [操作与处理](algebraic-effect.md) | 声明、操作组、直接返回、嵌套与转发 |
-| [处理能力](handling-capability.md) | trait、绑定与 .use 怎样接入处理环境 |
-| [错误结果与 catch](error-handling.md) | 错误传播、前后 catch 与重试 |
-| [直接传值](direct-passing.md) | 安装时求值、局部覆盖、隐式值接口 |
-| [限定 continuation](multi-prompt-delimited-continuation.md) | 捕获、尾恢复、逃逸、单次使用与清理 |
-| [异步效应](async-algebraic-effect.md) | 子工作、Future、显式 runtime 与结构化退出 |
-| [ABI 与运行时协议](effect-abi.md) | evidence、动态路由、显式栈池实例、中止通道与 FFI |
+| [Operation Declarations and Direct Handling](algebraic-effect.md) | Standalone operations, `effect enum` groups, direct return, `resume`, nested handlers, forwarding, and `inline effect` fusion |
+| [Handling Capabilities and Protocol Integration](handling-capability.md) | Trait protocols, `handles` bindings, `.use(handler)`, stateful handler objects, and outer environment preservation |
+| [Error Results, Propagation, and `catch`](error-handling.md) | Independent error-qualified result ABI, `!` propagation, `! { ... }` elimination, leading/trailing `catch`, and explicit retry loops |
+| [Install-Time Evaluation and Direct Passing](direct-passing.md) | `^attrs.effects.direct_passing`, single install-time evaluation, partial group projection, local overrides, and resumption snapshots |
+| [Delimited Continuations and Single-Shot Resumption](multi-prompt-delimited-continuation.md) | `catch` capture permissions, `Y`/`A`/`B` typing, tail vs. non-tail resumption, escape, linear ownership, abandonment, and C-frame barriers |
+| [Asynchronous Effects and Structured Concurrency](async-algebraic-effect.md) | `async effect`, child task spawning, `Future` and `.await`, explicit `.use(runtime)`, structured scope exit, and cooperative cancellation |
+| [Effect ABI and Replaceable Control Backends](effect-abi.md) | Evidence representation, dynamic routing, explicit stack pool contracts (`StackPool`), Zero-TLS/OSDCU lowering, hidden abort channel, and C FFI boundaries |
 
-类型层的行运算见[效应限定](../type/qualified-types/effect-type.md)与 [handler 契约](../type/handlers.md)。
+Type-level row algebra and handler typing rules are specified in [Effect-Qualified Types](../type/qualified-types/effect-type.md), [Rows](../type/rows.md), and [Handler Contracts](../type/handlers.md).
 
-## 常见示例
+## Common Examples
 
-~~~flurry
+### Direct Effect Handling Across Multiple Requests
+
+```flurry
 effect next_number() -> u32;
 
 fn total() -> #[next_number] u32 {
@@ -65,19 +107,21 @@ fn total() -> #[next_number] u32 {
     first + second
 }
 
-test {
+test direct_total {
     let result = total()# {
         next_number() => 6u32,
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 12。handler 处理两次请求，每次返回 6；主体继续完成加法。这个程序不需要在源码中取得 continuation。
+This prints `12`. The handler services both requests made by `total`, returning `6u32` each time, and `total` continues into the addition after each request. Because the handler returns `u32` directly and does not bind a continuation, the source code never needs to mention `builtin.Continuation` or install a stack pool.
 
-改用错误限定时，失败会阻止后续计算：
+### Contrasting Error-Qualified Results with Resumable Effects
 
-~~~flurry
+When failure should terminate the remaining computation rather than ask the caller to supply a substitute value and continue inside the callee, use an error-qualified return type:
+
+```flurry
 enum InputErr {
     Missing,
 }
@@ -91,34 +135,139 @@ fn doubled(present: bool) -> !InputErr u32 {
     number * 2u32
 }
 
-test {
+test error_short_circuit {
     let result = doubled(false)! {
         .Missing => 0u32,
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 0。错误处理没有给失败位置提供一个数值并恢复乘法；它处理的是已经返回的错误结果。
+This prints `0`. When `require_number(false)` returns `error InputErr.Missing`, the postfix `!` in `doubled` propagates the error immediately and skips `number * 2u32`. The error elimination block `! { .Missing => 0u32, }` handles the already-returned error result; it does not supply a number back into `require_number` or resume the multiplication.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Composing Effects and Errors Cleanly
 
-错误结果可与 Rust Result、Zig error union 或 C 的带标签返回结构对照。可恢复效应没有与这四种语言的通用 handler 机制直接对等的构造；回调、协程和显式状态机是实际替代手段。C++ 协程分别规定挂起与恢复，不等于本章按效应 occurrence 安装 handler 的契约。[Rust Result](https://doc.rust-lang.org/std/result/)、[C++ 协程](https://eel.is/c++draft/dcl.fct.def.coroutine)
+Because errors and effects occupy separate qualification layers, a computation can use both without conflating them:
 
-## 运行时实现设计引导
+```flurry
+enum ParseErr {
+    Empty,
+}
 
-运行时先按所选协议确定入口，再采用对应控制方式：直接调用、读取安装值、捕获并切换，或启动子工作。错误结果维持独立的数据交付路径。
+effect read_token() -> str;
 
-恢复必须同时接入执行位置、handler 环境、返回位置和资源责任。池化存储只有在这些依赖都结束后才能复用。调度器使用控制后端，但同步控制后端无需包含调度器。
+fn parse_non_empty() -> #[read_token] !ParseErr str {
+    let token = read_token()#;
+    if token == "" {
+        return error ParseErr.Empty;
+    }
+    token
+}
 
-## 编译器实现引导
+test effect_then_error {
+    let outcome = parse_non_empty()# {
+        read_token() => "",
+    };
+    let final_token = outcome! {
+        ParseErr.Empty => "default",
+    };
+    println("{}", final_token);
+}
+```
 
-1. 建立完整操作身份、参数角色、结果类型及属性。
-2. 检查计算的允许行和每层处理 occurrence。
-3. 通过协议取得入口、环境及 ABI 描述。
-4. 按直接、捕获、async 或 direct passing 的契约展开控制流。
-5. 独立检查错误结果与非局部控制目标。
-6. 计算可达依赖、清理路径及恢复点的外层供应。
-7. 交付协议兼容的调用接口，并由目标 pipeline 完成其合规检查。
+This prints `default`. The `read_token` effect is satisfied first by the `# { ... }` handler, producing a `!ParseErr str` value. Only then does `! { ... }` eliminate `ParseErr.Empty`. Installing an effect handler never silently swallows or absorbs errors from the error row.
 
-不同 ABI 的入口不能仅因表面结果类型相同而互换。不能把属性丢失后的普通函数指针当成仍然携带处理或恢复契约的入口。
+### Layered Handlers with Outer-Environment Forwarding
+
+Because handler arms execute in the installation site's *outer* effect environment, two handlers for the same operation compose cleanly without infinite self-recursion:
+
+```flurry
+effect next_number() -> u32;
+
+fn sum_two() -> #[next_number] u32 {
+    let a = next_number()#;
+    let b = next_number()#;
+    a + b
+}
+
+fn shifted_sum() -> #[next_number] u32 {
+    sum_two()# {
+        next_number() => next_number()# + 1u32,
+    }
+}
+
+test layered_occurrence {
+    let answer = shifted_sum()# {
+        next_number() => 5u32,
+    };
+    println("{}", answer);
+}
+```
+
+This prints `12`. Inside `shifted_sum`, the inner `next_number()` arm calls `next_number()#` in its *outer* environment, receiving `5u32` from the outer handler in `layered_occurrence`, and returns `6u32` to `sum_two` on each of its two requests.
+
+### Invalid Mixing: Returning an Error from a Non-Error Effect Arm
+
+```flurry
+enum InputErr {
+    Missing,
+}
+
+effect next_number() -> u32;
+
+fn bad_handler() -> u32 {
+    -- Rejected: next_number expects u32, not !InputErr u32.
+    next_number()# {
+        next_number() => error InputErr.Missing,
+    }
+}
+```
+
+Because `next_number` declares return type `u32` (not `!InputErr u32`), a handler arm cannot deliver `error InputErr.Missing` as the operation result.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Error results**: Flurry's error-qualified results (`!E T`) correspond closely in role to Rust's `Result`, Zig's error unions, or C's tagged return structs—they are ordinary return-path values with dedicated propagation syntax and no continuation capture. See [Rust Result](https://doc.rust-lang.org/std/result/).
+- **Scoped resumable effects**: None of Rust, Zig, C, or C++ has a general built-in algebraic effect row and scoped handler mechanism. In those languages, equivalent workflows are expressed with explicit callback parameters, trait objects or closures, manual state machines, or coroutine libraries.
+- **Coroutines vs. effect handlers**: C++ coroutines define suspension and resumption points via promise types and awaitables, which is a different abstraction from installing handlers by effect occurrence and routing nested operations across delimited boundaries. See [C++ Coroutines](https://eel.is/c++draft/dcl.fct.def.coroutine).
+
+## Runtime Implementation Design Guide
+
+A runtime supporting Flurry's effect system separates entry selection from control transfer:
+
+1. **Entry resolution**: Resolve the target entry according to the selected protocol (statically passed evidence parameter, install-time value slot, or dynamic handler chain lookup).
+2. **Dispatch by category**: Execute the control mechanism dictated by the entry's ABI category—direct function call, direct-passing slot read, continuation capture and stack switch, or child task submission. Error-qualified results always stay on their independent value-return path.
+3. **Coordinated resumption state**: Every resumption must simultaneously reconnect four elements:
+   - the suspended execution point (instruction and stack/frame state),
+   - the reinstalled inner handler environment and refreshed outer entries,
+   - the active return destination for the enclosing overall result, and
+   - the remaining resource and cleanup responsibilities.
+4. **Pool reclamation discipline**: Pooled execution stacks may be returned to their origin pool only after every continuation handle, borrow, handler environment reference, and drop obligation attached to that segment has finished.
+5. **Scheduler modularity**: An asynchronous scheduler builds on top of the delimited control backend to decide *when* ready continuations run, while synchronous delimited control backends remain completely usable without pulling in any async scheduler or event loop.
+
+### Control and Cleanup Architecture Overview
+
+```mermaid
+flowchart LR
+    Req["Effect Request op(args)#"] --> Route["Entry Selection (Evidence / Dynamic)"]
+    Route --> Direct["Direct Call -> returns Y"]
+    Route --> DP["Direct Passing -> reads installed slot"]
+    Route --> Cap["Capturing -> suspends to prompt, delivers K"]
+    Route --> Async["Async -> spawns child task, returns Future"]
+    Cap --> Res["Resume K(Y) -> reinstalls inner handlers"]
+    Cap --> Ab["Drop K -> hidden abort unwind + Drop"]
+```
+
+## Compiler Implementation Guide
+
+The compiler lowers and checks algebraic effects and error handling across seven coordinated stages:
+
+1. **Operation identity construction**: Build complete operation identities, parameter roles (ordinary, `comptime`, `catch`, `implicit`), return types, and attributes (`^attrs.effects.direct_passing`, `inline`, `async`).
+2. **Row and occurrence checking**: Verify each computation's permitted effect row and track exact occurrence ordering for nested handlers of the same operation.
+3. **Protocol elaboration**: Resolve handler capabilities through the trait protocol to obtain concrete handler entries, environments, and ABI descriptors.
+4. **Category-specific control lowering**: Expand control flow according to the exact contract of each category—direct handling, explicit capture, `async` child work, or install-time direct passing.
+5. **Independent error and non-local exit verification**: Type-check error-qualified values, `!` propagation, `! { ... }` elimination, and lexical `return`/`break`/`continue` targets separately from effect handler resumption.
+6. **Reachability, cleanup, and outer re-supply analysis**: Compute reachable dependencies across suspension points, build deterministic unwind/abandonment drop plans, and track which outer effect entries must be refreshed at resumption sites.
+7. **ABI-faithful codegen and pipeline verification**: Deliver protocol-compatible call interfaces to code generation and let the target pipeline run its target-specific compliance checks (such as empty effect rows on C ABI exports).
+
+Entries belonging to different effect ABI categories must never be treated as interchangeable solely because they share the same surface result type `Y`. Stripping ABI attributes to coerce an effect entry into a raw function pointer loses required handler, resumption, or cleanup contracts and is forbidden.

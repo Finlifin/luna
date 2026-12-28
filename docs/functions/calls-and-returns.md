@@ -1,12 +1,16 @@
-# 定义、调用与返回
+# Definitions, Calls, and Returns
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/calls-and-returns.md)
 
-调用有自己的执行次序。把一个实参写到另一个实参前面，就决定了它们产生效果的先后；形参的排列决定值交到哪里。
+## Introduction
 
-返回同时决定控制流和责任交付。函数可以交出一个值，不能让结果继续依赖已经销毁的局部存储。
+Every function call in Flurry follows a deterministic execution order. Writing one argument expression before another establishes the exact relative order in which their observable effects occur, while the callee's parameter list determines which slot receives each resulting value. Decoupling *evaluation order* (source order) from *binding destination* (parameter order or named slots) prevents call-site rewrites and ABI register assignments from silently changing program behavior.
 
-## 语法
+Returning from a function simultaneously transfers control flow and settles ownership and validity responsibilities. A function may deliver a value back to its caller, yet it must never allow that returned value to keep depending on local storage that has already been destroyed when the function frame exits.
+
+## Syntax
+
+The surface grammar for function definitions, calls, named results, return statements, receivers, and attribute attachment is:
 
 ~~~text
 function -> pure? comptime? inline? (unsafe | spec | verified | atomic)? fn id(parameter*) (-> result)? clauses? (block | (= expr))
@@ -18,64 +22,175 @@ self_ref_param -> *self
 attr_def -> ^expr definition
 ~~~
 
-## 正式定义
+Key syntactic details:
 
-### 定义与结果
+- **Function bodies**: A concrete function definition terminates either with a block `{ ... }` or with an expression body `= expr;` (terminated by a semicolon). Bodyless signatures omit both and terminate with `;`.
+- **Result annotation**: Omitting `-> result` declares a function with no return value (`void`). Writing `-> name: Type` binds `name` for use in result contracts (`ensures`, `outcomes`) without introducing a mutable local slot.
+- **Conditional return**: `return expr? while condition` evaluates `condition` and returns only when it holds; omitting `expr` is valid in `void`-returning functions.
+- **Receiver parameters**: Method definitions accept either a by-value receiver `self` or a pointer receiver `*self` as their first parameter.
+- **Attribute attachment**: Typed attributes (`^expr`) attach directly to the immediately following definition, including ABI specifications such as `^attrs.abi(.c)`.
 
-`fn` 声明参数、结果和主体。主体最后一个表达式可交付结果；`return` 提前完成当前函数。省略返回类型时，按无结果函数的规则使用 void。具名结果可以在结果契约中引用，不据此自动建立一个未初始化的局部变量。
+## Formal Definition
 
-`return value while condition` 按条件决定是否执行返回。条件不成立时继续主体；成立时交付 value，并执行相应退出清理。
+### Definitions and Results
 
-块主体与 `= expr` 主体交付同一个声明接口。块允许先建立局部值和执行语句，再以最后的表达式交付结果；表达式主体适合直接描述计算。无主体签名描述接口，其定义来源仍须满足所在构造的要求，不能把所有签名声明都解释成外部链接声明。
+A `fn` declaration specifies its parameter list, result specification, optional `where` clauses, and body. Inside a block body, the final tail expression delivers the function's result; a `return` statement completes the current function early. When the return type is omitted, the function follows the rules for `void` (no-result) functions.
 
-| 形式 | 结果来自哪里 | 需要保留的边界 |
+A **named result** (`-> result: T`) introduces an immutable specification name visible inside result contracts (`ensures`, `outcomes`). Naming the result does **not** automatically allocate an uninitialized local variable that the body can assign to or read before returning.
+
+A **conditional return** (`return value while condition`) decides dynamically whether to exit the function:
+- If `condition` evaluates to `false`, execution continues normally with the next statement in the body.
+- If `condition` evaluates to `true`, `value` is delivered as the function's result, and all required exit cleanup for remaining local obligations runs before control returns to the caller.
+
+Block bodies and `= expr` expression bodies define the **exact same** declaration interface:
+- A block body allows introducing local bindings and executing intermediate statements before delivering its tail expression.
+- An `= expr` body expresses direct value computation concisely while preserving identical parameter delivery, result typing, and contract checking.
+- A **bodyless signature** describes an interface whose implementation provenance must still satisfy the enclosing construct (such as a trait item or an explicitly declared foreign interface). Not every bodyless signature may be treated as an external linkage declaration.
+
+| Return / Body Form | Source of Delivered Result | Normative Boundary to Preserve |
 |---|---|---|
-| 块末尾表达式 | 表达式正常交付的值 | 离开主体时清理剩余局部责任 |
-| `= expr` | 该表达式的结果 | 参数交付、结果类型与契约和块主体相同 |
-| `return value` | 提前交付的 value | 跳过后续语句，但执行相应退出清理 |
-| 条件 return | 条件成立的退出路径 | 未退出路径继续检查和执行 |
-| 具名结果 | 上述路径交付的同一结果 | 名字供结果规格引用，不是可任意赋值的局部槽 |
+| Block tail expression | Value delivered normally by the final expression | Clean up all remaining live local obligations upon leaving the block |
+| `= expr` body | Value produced by `expr` | Identical parameter delivery, result type, and contracts as a block body |
+| `return value` | `value` delivered early | Skip all subsequent statements in the body, yet still run exit cleanup |
+| `return value while cond` | `value` along the taken exit path when `cond` is `true` | Untaken path (`cond` is `false`) continues static checking and runtime execution |
+| Named result (`-> r: T`) | Same result delivered by whichever exit path completes | `r` is a specification name for contracts, not a freely assignable local slot |
 
-### 函数 ABI
+### Function ABI
 
-函数 ABI 通过属性指定，例如 `^attrs.abi(.c)` 指定 C ABI。属性表达式的名称解析、编译时求值和附着规则沿用[属性系统](../comptime/attribute.md)。
+A function's calling-convention ABI is declared through typed attributes—for example, `^attrs.abi(.c)` specifies the C ABI. Attribute name resolution, compile-time evaluation, and attachment semantics follow the general [Attribute System](../comptime/attribute.md).
 
-ABI 决定边界上采用的调用约定；参数阶段、访问前提、结果依赖和资源责任仍需分别满足。一个函数使用 C ABI，不据此变成 comptime 函数，也不因参数是裸指针就免除有效性要求。
+Specifying an ABI governs **only** the binary calling convention at the foreign boundary. It never relaxes or alters Flurry's stage, safety, or resource contracts:
 
-### 显式实参
+| Property | Controlled by `^attrs.abi(...)`? | Normative Requirement |
+|---|---|---|
+| Calling convention / entry stub | Yes | Selects how arguments, results, and control words cross the boundary |
+| Parameter stages (`comptime` vs. runtime) | No | Attaching C ABI does not turn a function into a `comptime` function |
+| Pointer validity & memory contracts | No | Raw pointer parameters under C ABI still require valid access contracts |
+| Result dependencies & cleanup | No | Return provenance and resource obligations remain fully enforced |
 
-一次普通调用遵循以下次序：
+### Explicit Arguments
 
-1. 求被调用表达式；方法调用先取得接收者。
-2. 按实参在源码中的次序求显式 runtime 表达式，各一次。
-3. 按形参声明依赖次序求缺失的 implicit 与 optional runtime 输入。
-4. 在实际需要的位置兑现访问和调用前提，然后进入主体。
+Every ordinary runtime call executes in four strict phases:
 
-阶段检查可以在这些计算发生前完成，但不能因此提前执行 runtime 表达式。具名实参按名字绑定，不改其源码求值次序。变参收集也保留输入次序。
+1. **Callee / Receiver Acquisition**: Evaluate the callee expression. For a method call (`receiver.method(...)`), acquire the receiver first.
+2. **Explicit Argument Evaluation**: Evaluate every explicit runtime argument expression in **left-to-right source order**, each exactly once.
+3. **Missing Input Completion**: Evaluate omitted `implicit` and `optional` runtime inputs in **parameter declaration dependency order**.
+4. **Precondition Fulfillment and Entry**: Fulfill access and call preconditions at the points where they are actually required, then enter the callee body.
 
-未被函数体使用的普通参数仍须求值。内联、模板实例化或代码展开不能凭“没有读到参数”丢弃实参的输出、写入或清理。合法的优化必须另有行为依据。
+Important normative consequences of this ordering:
 
-函数调用的次序不替代结构体构造的字段初始化规则；二者分别遵守自己的语义。
+- **Stage checking vs. runtime execution**: Compile-time stage checking may complete before runtime evaluation starts, but it must never execute runtime argument expressions early.
+- **Named arguments**: Writing `.right = expr1, .left = expr2` changes which parameter slot receives each value, **never** the source evaluation order—`expr1` still evaluates before `expr2`.
+- **Variadic collection**: Positional and spread arguments collected into a variadic parameter preserve their exact source order.
+- **Unused ordinary parameters**: Even if the callee body never reads a parameter, its runtime argument expression must still be evaluated once. Inlining, template instantiation, or code expansion cannot drop an argument's observable outputs, memory writes, or resource cleanup solely because the parameter is unread; any elision requires independent behavioral proof.
+- **Separation from struct construction**: Function call evaluation order does not supersede struct literal field initialization rules; each construct adheres to its own specification.
 
-### 方法与接收者
+| Ordering Axis | Governed Order | Example Effect |
+|---|---|---|
+| Callee vs. arguments | Callee / receiver strictly before explicit arguments | `select()(a(), b())` runs `select()` first |
+| Explicit runtime arguments | Left-to-right source order | `show(.right = f(), .left = g())` runs `f()` before `g()` |
+| Omitted `optional` / `implicit` inputs | Parameter declaration dependency order (after all explicit arguments) | Default `.end: u32 = start + 1` reads already-acquired `start` |
+| Variadic / spread arguments | Source order across spreads and interleaved named args | Producers execute once each in written order |
+| Struct literal fields | Struct construction rules (independent of call rules) | Governed by struct initialization semantics |
 
-`self` 按值接收，Copy 时复制，非 Copy 时移动。`*self` 接收普通指针，使用时仍需兑现访问与内存效果契约。方法查找和接收者适配见[接收者适配](../type/receiver-adaptation.md)。
+### Methods and Receivers
 
-取得接收者发生在显式实参之前。适配中取得的指针不冻结对象；后续实参若改变了相关对象状态，调用前提必须针对变化后的状态成立。
+Method parameters accept either a value receiver `self` or a pointer receiver `*self`:
 
-接收者和其余参数使用相同的 Copy、移动与依赖规则。按值 self 可以交出对象中的责任；指针 self 可以就地修改。方法所属类型、所选 implementation 与自动适配共同确定入口，不能只凭方法名字选择一个同名函数。
+- **`self` (by value)**: Follows ordinary value-delivery rules—a `Copy` receiver is copied while preserving the caller's binding, whereas a non-`Copy` (`Once`) receiver moves ownership responsibility into the method. By-value `self` can therefore transfer ownership out of an object or consume it.
+- **`*self` (by pointer)**: Receives an ordinary pointer to the target object, enabling in-place mutation. Every read or write through `*self` must still fulfill Flurry's access and memory-effect contracts.
+- **Lookup and adaptation**: Method resolution and automatic receiver adaptation (`value` to `*value`, dereferencing, etc.) follow [Receiver Adaptation](../type/receiver-adaptation.md). The receiver's type, the selected `impl`, and automatic adaptation jointly identify the entry point; a method call cannot fall back to an unrelated free function merely because it shares the same name.
 
-### 失败与清理
+#### Receiver Acquisition Timing and Non-Freezing Semantics
 
-错误与效应的处理能力由 trait 协议描述，通过 elaboration 接入具体处理行为，见[处理能力](../traits/protocols.md#处理能力)。处理后的结果、剩余错误与效应仍遵守相应的类型与控制流契约。
+Receiver acquisition occurs **before** explicit arguments are evaluated. Crucially, acquiring a pointer through receiver adaptation does **not** freeze the underlying object with an exclusive lock:
 
-某个实参没有正常交付时，不继续执行后面的实参、缺省计算或函数主体。已经取得的非 Copy 值仍有清理责任，沿实际退出路径处理；尚未求值的位置没有相应责任。
+1. In `counter.set(change_then_supply(counter.ref))`, the pointer to `counter` for `set` is acquired first.
+2. Next, `change_then_supply(counter.ref)` executes and mutates `counter.value`.
+3. Finally, `set` enters and must satisfy its preconditions against the **post-mutation** state of `counter`.
 
-进入函数后，局部值、参数及结果的移动和销毁遵循[自动清理](../resource-management/drop-elaboration.md)。错误值、效应转移与提前返回不能跳过这些规则。结果中的指针或视图必须保留有效来源。
+Every access along the way must still satisfy Flurry's memory-effect and reachability contracts, but receiver adaptation itself imposes no artificial freeze across argument evaluation.
 
-## 常见示例
+### Failure and Cleanup
 
-### 用表达式主体解码两个字节
+Error and effect handling capabilities are expressed through trait protocols and connected to concrete handlers during elaboration; see [Handling Capabilities](../traits/protocols.md#handling-capabilities-errors-and-algebraic-effects). Once a handler is connected, the resulting value, any residual error row, and any residual effect row continue to obey their respective type and control-flow contracts.
+
+When an evaluation fails to deliver a normal value—whether via `?` optional propagation, `!` error propagation, early `return`, loop `break`/`continue`, or an algebraic effect transfer—the call obeys strict partial-initialization cleanup:
+
+1. **Immediate halt**: Subsequent arguments, omitted default/implicit computations, and the callee body do **not** execute.
+2. **Cleanup of acquired resources**: Every non-`Copy` value already acquired prior to the failure retains its cleanup obligation and is destroyed along the active exit path.
+3. **No cleanup of unacquired slots**: Argument slots that were never evaluated carry no cleanup responsibility and must not be dropped.
+4. **In-body exits**: Once execution enters the callee body, moves and destruction of locals, parameters, and return values follow [Automatic Cleanup (Drop Elaboration)](../resource-management/drop-elaboration.md). Error values, effect transfers, and early returns cannot bypass drop elaboration.
+5. **Return provenance**: Any pointer, view, or closure contained in a returned value must preserve a valid provenance that outlives the exited frame.
+
+### Dynamic Callees, Brace Calls, and Staged Call Selection
+
+Call preparation rules generalize uniformly beyond direct calls to statically named functions. Because Flurry allows callees to come from arbitrary expressions, blocks, closures, and compile-time/runtime selection trees, the specification defines exact boundaries for each combination.
+
+#### Function Values, Blocks, and Brace Calls
+
+Brace-syntax calls (`callee { ... }`) carrying ordinary inputs or spread inputs (`...expr`) follow the exact same evaluation order as parenthesized calls, and the callee may be any expression—not only a function identifier:
+
+- Blocks (`do { ... }`) and conditional expressions (`if`, `when`, `match`) can deliver a callee.
+- Capturing closures delivered as callees retain their true runtime environment rather than losing or re-binding captures.
+- Early exit while evaluating the callee skips all argument preparation; early exit while evaluating an argument skips all subsequent arguments and the callee body.
+- **No recovery of declaration-only protocols on function values**: Even if an implementation can statically see which declared function produced a function value, a plain function value does **not** regain the original declaration's parameter names, default expressions, or attribute-collection protocols. Function-value carriers for those protocols are not connected.
+
+#### Runtime Selection Among Staged Functions (Functions with `comptime` Parameters)
+
+A runtime control-flow expression may select among concrete runtime functions that themselves declare `comptime` parameters. The current materializer supports concrete targets delivered by `if`, `when`, `match`, and blocks under the following strict rules:
+
+1. **Single evaluation of staged arguments during materialization**: During materialization, any staged (`comptime`) arguments requiring computation are evaluated first in source order, calling each producer **once**, and the resulting frozen data is used to instantiate each candidate target. Supported frozen inputs include scalars, `Type`, tuples, structs, enums, and other values that call preparation can freeze.
+2. **No premature runtime execution**: Materialization never evaluates the runtime selection condition or ordinary runtime arguments. At runtime, the callee is still selected first, and only the ordinary runtime arguments along the chosen path execute.
+3. **Independent candidate boundaries**: Duplicated candidate paths maintain independent local bindings and cleanup boundaries while keeping references to existing caller variables connected. Unselected paths neither construct nor destroy resources.
+4. **Atomic candidate duplication**: If duplicating or materializing a candidate fails, no partial code, source markers, or identity allocations are published.
+5. **Shared comptime computations**: A staged argument may be a comptime computation such as `prepare(config)` reading an outer resolved `comptime` parameter. That computation executes **once** rather than once per candidate branch in the selection tree. If it fails, no partial parameter substitutions are published; ordinary runtime values still cannot cross stages into that computation.
+6. **Nested selection and local resources**:
+   - `match` guards preserve candidate order.
+   - Arms of `match`, branches of `if`/`when`, and `do` blocks may acquire local resources, execute ordinary statements, or perform further nested `if`/`match` selection before yielding a concrete target.
+   - The `match` scrutinee and any arm-local or branch-local resources are cleaned up **before** call argument evaluation begins—their lifetimes are never extended across the callee's execution.
+   - Early exits (`return`, `break`, etc.) during the selection phase prevent argument evaluation from running.
+   - Local resources in argument blocks, owning closure captures, and exits targeting outer loops continue to obey ordinary call rules.
+7. **Adjacent local callee alias preservation**: Capturing other caller variables inside a closure argument does not block resolving an immediately adjacent local callee alias; however, if the closure captures, reads, or mutates that alias itself, its observable binding is preserved rather than folded away.
+
+Step-by-step lifecycle for a runtime-selected staged call `let action = <selection>; action(staged_arg, runtime_arg)`:
+
+| Phase | Time | Exact Behavior |
+|---|---|---|
+| 1. Staged Arg Freezing | Materialization (comptime) | Evaluate `staged_arg` once in source order; freeze result (`bool`, `u32`, `Type`, tuple, struct, enum, etc.) |
+| 2. Candidate Instantiation | Materialization (comptime) | Instantiate every reachable concrete callee candidate using the same frozen staged data; roll back completely on any failure |
+| 3. Candidate Selection | Runtime (first) | Evaluate `<selection>` (scrutinee, guards, branch statements); clean up scrutinee and branch-local resources before proceeding |
+| 4. Ordinary Arg Preparation | Runtime (second) | Only if selection completed normally without `return`/`break`, evaluate `runtime_arg` along the chosen path |
+| 5. Body Execution & Exit | Runtime (third) | Enter the chosen instantiated candidate and settle result + cleanup |
+
+#### Disambiguating Brace Calls vs. Object Construction
+
+Flurry uses brace syntax (`head { ... }`) for both brace calls and object construction. Disambiguation relies strictly on the actual type of `head`:
+
+- If a compile-time computation delivers a `Type`, `head` is consumed as an object construction type without first converting it to runtime data.
+- If `head` evaluates to an ordinary function value (or callable definition), it enters call preparation.
+- This disambiguation does **not** waive `Splice` checks whenever ordinary compile-time constants cross stages into runtime positions.
+
+#### Immediately Invoked `comptime` Function Values and `inline` Selection
+
+Two closely related staging rules govern conditional expressions that yield callables:
+
+- **Immediately invoked `comptime` function values via `if` / `when` / `match`**: An immediately invoked `comptime` function value may be delivered by the tail values of `if`, `when`, or `match` branches. Branch tail values preserve the compile-time call stage, and only the final call result crosses into runtime via `Splice`. Crucially, this call-stage context does **not** leak into the selection condition, pattern guards, or ordinary statements inside the branches. If selection depends on a runtime value unavailable at compile time, the call is rejected—enclosing parentheses or braces cannot force premature evaluation of that runtime dependency.
+- **`inline if` / `inline when` / `inline` pattern selection inside open functions**: Definition checking validates the callable domain of **every** branch as well as the stage of the selection condition. Instantiation chooses the active branch only after receiving concrete `comptime` inputs and delivers that branch's true closure environment. Even when a particular instantiation never selects a given branch, type or stage errors inside unselected branches are never hidden. Both parenthesized calls and brace calls obey identical rules.
+
+| Selection / Call Form | Staged Inputs Evaluated | Ordinary Runtime Args Evaluated | Error / Rejection Boundary |
+|---|---|---|---|
+| Direct call `f(args...)` | At instantiation | Once in source order | Stage mismatch or type/contract error |
+| Runtime-selected staged `fn` (`if`/`when`/`match`/block) | Once during materialization, frozen across candidates | Only after selection, on taken path | Partial duplication publishes nothing; runtime value cannot enter staged arg |
+| Brace head `head { ... }` | Disambiguated by `head`'s type (`Type` vs. callable) | Per construction or call rules | `Splice` checks still enforced on cross-stage constants |
+| Immediate call to `comptime` fn from `if`/`when`/`match` | Tail keeps comptime stage; result crosses via `Splice` | N/A (comptime call) | Rejected if selection depends on unavailable runtime value |
+| Open fn with `inline if`/`when`/match | Selected after instantiation receives `comptime` inputs | On selected path | Definition checking validates **all** branches unconditionally |
+
+## Common Examples
+
+### Decoding Two Bytes with an Expression Body
+
+An expression body (`= expr;`) is suited to direct value transformations with no intermediate statements:
 
 ~~~flurry
 fn decode_word(high: u8, low: u8) -> u32 =
@@ -86,9 +201,13 @@ test {
 }
 ~~~
 
-输出 `258`。两个输入先扩展为 u32，再做乘加；输入范围保证结果至多为 65535。等号后仍是普通表达式，分号结束定义。
+Observable output: `258`.
 
-### 用属性指定 C ABI
+Both byte inputs widen to `u32` before multiplication and addition, ensuring the arithmetic stays within `0..=65535` without overflow. The expression after `=` is an ordinary expression terminated by `;`, and the function satisfies the exact same calling and contract rules as a block body.
+
+### Specifying the C ABI with an Attribute
+
+Attach `^attrs.abi(.c)` directly above a function definition to request a C-compatible entry point:
 
 ~~~flurry
 ^attrs.abi(.c)
@@ -97,11 +216,15 @@ fn identity(value: u32) -> u32 {
 }
 ~~~
 
-ABI 属性附着在 identity 的函数定义上。
+Normative behavior and tooling notes:
+- The ABI attribute attaches to `identity`'s definition and is resolved and evaluated at compile time as a typed attribute object.
+- Running with `--emit attributes` inspects the attribute's name resolution and compile-time `Object` evaluation result.
+- On the LLVM host backend, any `^attrs.abi(.c)` function that passes resource checking and enters the concrete instance graph gets a generated C entry point. That entry point establishes a stack-allocated task context, returns the declared result on normal completion, and traps if an unhandled control transfer escapes across the C boundary.
+- Inside Flurry code, `identity` retains its native Flurry function-value entry point. For C-deliverable representations and control-word conventions, see [Effect ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md).
 
-`--emit attributes` 可检查该属性的名称解析与 comptime Object 求值结果。LLVM host 可为经过资源检查、进入具体实例图的 `^attrs.abi(.c)` 函数生成 C 入口。该入口在栈上建立任务上下文，正常时返回声明结果，发生未处理控制转移时 trap。Flurry 代码保留自己的函数值入口。可交付的 C 表示及控制字约定见[效应 ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md)。
+### Named Binding vs. Source Evaluation Order
 
-### 名字绑定与源码次序
+Named arguments bind values to parameters by name while leaving runtime evaluation strictly in source order:
 
 ~~~flurry
 fn mark(value: u32) -> u32 {
@@ -118,9 +241,18 @@ test {
 }
 ~~~
 
-依次输出 `arg 2`、`arg 1`、`body 1 2`。值按名字交付，计算按书写次序发生。
+Observable output (in exact order):
+~~~text
+arg 2
+arg 1
+body 1 2
+~~~
 
-### 被调用表达式也先求值
+`mark(2)` appears first in source and runs first, binding its value `2` to `.right`; `mark(1)` runs second, binding `1` to `.left`. Inside `show`, `left` is `1` and `right` is `2`.
+
+### Callee Expression Evaluates Before Arguments
+
+Because the callee expression itself may perform observable work, it is evaluated strictly before any explicit argument:
 
 ~~~flurry
 fn combine(first: u32, second: u32) -> u32 {
@@ -143,9 +275,15 @@ test {
 }
 ~~~
 
-输出顺序是 `callee`、`value 3`、`value 4`、`result 34`。
+Observable output:
+~~~text
+callee
+value 3
+value 4
+result 34
+~~~
 
-花括号中的普通输入与展开输入也遵循这一顺序，callee 不限于函数名：
+The same ordering holds for brace calls containing ordinary or spread inputs, regardless of whether the callee is a direct name or an arbitrary expression:
 
 ~~~flurry
 test {
@@ -154,11 +292,13 @@ test {
 }
 ~~~
 
-这里仍先执行 select，再执行两个 produce，最后调用取得的函数。代码块和条件表达式也可以交付 callee；捕获闭包保留真实环境。callee 提前退出时不执行输入，输入提前退出时不执行后续输入和函数主体。函数值不会因为实现中可见其来源，就重新获得声明的参数名、默认值或属性收集协议；这些协议的函数值载体尚未接通。
+This also prints `callee`, `value 3`, `value 4`, `result 34`. `select()` runs first, then `produce(3)`, then `produce(4)`, and finally `combine(3, 4)`.
 
-带 comptime 参数的 runtime 函数也可由 runtime 条件选择：当前物化器支持 `if`、`when`、`match` 和代码块交付的具体目标，物化时先按源码顺序完成需要计算的 staged 实参，每个生产者调用一次，再以冻结的数据构造各候选实例；支持现有调用准备能够冻结的标量、Type、元组、结构体和枚举等输入。这里不调用 runtime 选择条件或普通实参；runtime 仍先确定 callee，再只执行所选路径的普通实参。实参块中的局部资源、拥有型闭包捕获及指向外层循环的退出仍按普通调用规则处理。复制出的候选路径使用独立的局部绑定与清理边界，引用调用者已有变量的连接保持不变；未选路径不会构造或析构资源。候选复制失败不发布部分代码、源码标记或身份分配。
+### Runtime Selection Among Staged Functions
 
-```flurry
+A runtime `match` can choose between two functions that take a `comptime` parameter, binding the staged argument during materialization while deferring branch selection to runtime:
+
+~~~flurry
 fn same(comptime enabled: bool, value: bool) -> bool {
     enabled and value
 }
@@ -174,20 +314,114 @@ fn choose(flag: bool, value: bool) -> bool {
     };
     action(true, value)
 }
-```
+~~~
 
-这里 `flag` 仍在 runtime 选择目标，`true` 在物化时绑定到相应实例。staged 输入也可写成 `prepare(config)` 这样的 comptime 计算，其中 `config` 来自外层已完成的 comptime 参数；同一个输入不会因为选择树具有多个候选而重复计算。所需输入计算失败时，不发布部分参数替换；普通 runtime 值仍不能越阶段进入该计算。`match` 的 guard 保留候选顺序；arm 中还可用 `if` 或 `match` 进一步选择具体目标，或先执行普通语句再交付目标。`if` / `when` 的分支和 `do` 代码块也可取得局部资源、执行普通语句，再返回具体函数。主语和 arm 局部资源在开始求值调用实参之前清理，不会被延长到被调函数执行期间。选择阶段的 `return`、`break` 等退出不执行实参。闭包实参捕获其它调用者变量不会阻止紧邻的局部 callee 别名解析；若捕获、读取或改写该别名本身，则仍保留它的可观察绑定。
+Step-by-step analysis:
+1. `true` is frozen once during materialization and instantiates both `same(true, ...)` and `opposite(true, ...)`.
+2. At runtime, `flag` selects the concrete instantiated target first.
+3. Only the chosen candidate executes with `value`.
 
-相同的花括号语法也用于构造对象，必须按 callee 的实际类型区分：comptime 计算交付的 Type 作为构造类型消费，不先转换成 runtime 数据；普通函数值则进入调用准备。这不会取消普通常量跨阶段进入 runtime 时所需的 Splice 检查。
+#### Shared Comptime Preparation Across Multiple Candidates
 
-立即调用的 comptime 函数值也可以由 if、when、match 的分支交付。分支尾值保留调用阶段，只有最终调用结果经过 Splice；这一上下文不扩散到选择条件、模式 guard 或分支中的普通语句。若选择依赖尚不可用于 comptime 的 runtime 值，则拒绝调用，不能通过外层括号或花括号把该依赖提前求值。
+When the staged argument is itself a compile-time computation reading an outer resolved `comptime` parameter, that producer runs **once** during materialization rather than once per candidate branch:
 
-开放函数中的 inline if、inline when 和 inline 模式选择同样保留这一边界。定义检查验证所有分支的可调用域及选择条件的阶段；实例化取得 comptime 输入后才选择分支，并交付该分支的真实闭包环境。即使本次实例不选择某个分支，也不能隐藏其中的类型或阶段错误。圆括号调用与花括号调用使用相同规则。
+~~~flurry
+comptime fn prepare(config: u32) -> bool {
+    config > 0
+}
 
+fn dispatch(comptime config: u32, flag: bool, value: bool) -> bool {
+    let action = flag match {
+        true => same,
+        false => opposite,
+    };
+    action(prepare(config), value)
+}
+~~~
 
+Here `prepare(config)` executes once, freezes its `bool` result, and instantiates both `same` and `opposite` from that single frozen value. If `prepare(config)` fails at compile time, no partial parameter substitutions are published.
 
+#### Arm-Local Resources Drop Before Call Arguments Run
 
-### 方法通过指针修改已有对象
+When a selection branch acquires local resources before yielding a callee, those resources drop at the end of the selection expression—strictly before the call's arguments begin evaluating:
+
+~~~flurry
+struct ScopeTag {
+    id: u32,
+}
+
+impl Drop for ScopeTag {
+    fn drop(*self) {
+        println("drop tag {}", self.id.*);
+    }
+}
+
+fn produce_arg() -> bool {
+    println("eval arg");
+    true
+}
+
+fn choose_with_local(flag: bool) -> bool {
+    let action = if flag {
+        let tag = ScopeTag { id: 1 }
+        println("selected same");
+        same
+    } else {
+        let tag = ScopeTag { id: 2 }
+        println("selected opposite");
+        opposite
+    };
+    action(true, produce_arg())
+}
+
+test {
+    let result = choose_with_local(true);
+    println("{}", result);
+}
+~~~
+
+Observable output:
+~~~text
+selected same
+drop tag 1
+eval arg
+true
+~~~
+
+`tag` (id 1) is dropped as soon as the `if` branch completes—before `produce_arg()` runs and well before `same` executes. The unselected `else` branch never constructs or drops `ScopeTag { id: 2 }`.
+
+### Unused Ordinary Parameters Still Evaluate Once
+
+An ordinary runtime argument expression cannot be skipped simply because the callee ignores that parameter:
+
+~~~flurry
+fn side_effect(tag: u32) -> u32 {
+    println("effect {}", tag);
+    tag
+}
+
+fn keep_first(first: u32, unused: u32) -> u32 {
+    first
+}
+
+test {
+    let result = keep_first(side_effect(1), side_effect(2));
+    println("result {}", result);
+}
+~~~
+
+Observable output:
+~~~text
+effect 1
+effect 2
+result 1
+~~~
+
+Even if `keep_first` is later inlined by the optimizer, `side_effect(2)` has observable output and must remain evaluated after `side_effect(1)` and before `keep_first` produces `1`.
+
+### Mutating an Existing Object via a Pointer Receiver
+
+A method taking `*self` receives a pointer to the receiver; field projection preserves the pointer, and reading or writing the field value uses `.*`:
 
 ~~~flurry
 struct Counter {
@@ -209,11 +443,11 @@ test {
 }
 ~~~
 
-输出 `9`。字段投影保留指针，读取或写入字段内容通过 `.*` 完成。
+Observable output: `9`.
 
-### 接收者先取得，内容可以被后续实参改变
+### Receiver Acquisition Before Argument Mutation
 
-接续上面的 Counter：
+Continuing the `Counter` definition above, acquiring the receiver for `set` does not freeze `counter` against mutations performed during argument evaluation:
 
 ~~~flurry
 fn change_then_supply(target: *Counter) -> u32 {
@@ -228,9 +462,17 @@ test {
 }
 ~~~
 
-输出 `18`。先为 set 取得接收者；实参计算把同一对象写为 12；随后进入 set 并写为 18。接收者适配没有创建冻结整个对象的独占借用。每次访问仍须满足实际内存契约。
+Observable output: `18`.
 
-### 提前返回及结果契约
+Execution trace:
+1. Receiver acquisition obtains the pointer to `counter` for `set`.
+2. Argument evaluation runs `change_then_supply(counter.ref)`, writing `12` into `counter.value` and returning `18`.
+3. `set` enters with the pointer to `counter` and `next = 18`, overwriting `counter.value` with `18`.
+4. Each access still obeys Flurry's memory-effect contracts, and `set`'s preconditions are checked against the post-argument state of `counter`.
+
+### Early Conditional Return and Result Contracts
+
+Named results and `return ... while ...` let multiple exit paths share a single postcondition:
 
 ~~~flurry
 fn smaller(first: u32, second: u32) -> result: u32
@@ -245,9 +487,24 @@ test {
 }
 ~~~
 
-输出 `3 2`，两个出口都交付同一个结果契约。
+Observable output: `3 2`.
 
-### 实参准备中断
+Both the conditional early exit (`first`) and the tail exit (`second`) deliver the same `result` contract `result <= first and result <= second`.
+
+#### Rejected Counter-Example: Treating a Named Result as a Local Variable
+
+~~~flurry
+-- Rejected: `result` in `-> result: u32` names the contract output only;
+-- it does not create an assignable local variable slot.
+fn bad_named_result(x: u32) -> result: u32 {
+    result = x + 1;
+    result
+}
+~~~
+
+### Argument Preparation Short-Circuiting
+
+When an argument expression propagates absence (`?`), all later arguments and the callee body are skipped:
 
 ~~~flurry
 fn unavailable() -> ?u32 {
@@ -277,11 +534,17 @@ test {
 }
 ~~~
 
-输出 `stop`、`absent`。传播在调用准备时离开 attempt，later 和 add 的主体均未执行。
+Observable output:
+~~~text
+stop
+absent
+~~~
 
-### 准备失败会清理已经取得的资源
+`unavailable()?` exits `attempt` during argument preparation. Neither `later()` nor `add`'s body ever runs.
 
-这是独立的完整例子。Trace 的 Drop 输出用来观察责任最终在哪里结束。
+### Cleaning Up Already Acquired Resources on Preparation Failure
+
+This standalone example uses `Trace`'s `Drop` implementation to observe exactly when and where an already acquired non-`Copy` resource is cleaned up when a later argument aborts call preparation:
 
 ~~~flurry
 struct Trace {
@@ -321,11 +584,64 @@ test {
 }
 ~~~
 
-输出依次为 `acquire`、`unavailable`、`drop 1`、`cancelled`。submit 没有进入；准备期间取得的 Trace 仍须清理。不能把清理只放进 submit 的函数退出路径。
+Observable output:
+~~~text
+acquire
+unavailable
+drop 1
+cancelled
+~~~
 
-### 返回值移走责任，局部清理处理剩余值
+`acquire()` succeeds and registers `Trace { id: 1 }` as an initialized preparation temporary owned by the caller. Next, `unavailable()?` exits `attempt` early. Because `submit` was never entered, cleanup **cannot** live exclusively in `submit`'s exit path—the call-preparation failure edge in `attempt` drops `Trace { id: 1 }` before returning `null`.
 
-接续 Trace 的定义：
+### Error Propagation (`!`) During Call Preparation
+
+The exact same short-circuiting and partial-cleanup rule applies to native error propagation (`!`) alongside optional propagation (`?`). Continuing the `Trace` definition above:
+
+~~~flurry
+enum DecodeErr {
+    Truncated,
+}
+
+fn read_header() -> !DecodeErr u32 {
+    println("header failed");
+    error DecodeErr.Truncated
+}
+
+fn submit_checked(resource: Trace, header: u32) {
+    println("submitted {}", header);
+}
+
+fn attempt_decode() -> !DecodeErr u32 {
+    submit_checked(acquire(), read_header()!);
+    1
+}
+
+test {
+    let outcome = attempt_decode()! {
+        DecodeErr.Truncated => {
+            println("caught truncated");
+            0
+        },
+    };
+    println("outcome {}", outcome);
+}
+~~~
+
+Observable output:
+~~~text
+acquire
+header failed
+drop 1
+caught truncated
+outcome 0
+~~~
+
+`acquire()` initializes `Trace { id: 1 }`; `read_header()!` propagates `DecodeErr.Truncated` before entering `submit_checked`, triggering `drop 1` on the preparation failure edge before the caller's `! { ... }` handler handles the error.
+
+### Moving Ownership on Return While Cleaning Up Remaining Locals
+
+Continuing the `Trace` definition above:
 
 ~~~flurry
 fn select_resource() -> Trace {
@@ -340,17 +656,99 @@ test {
 }
 ~~~
 
-输出 `drop 2`、`received 3`、`drop 3`。selected 的责任随结果离开函数，不能在局部退出时先销毁，再把原字节作为有效返回值。
+Observable output:
+~~~text
+drop 2
+received 3
+drop 3
+~~~
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Returning `selected` transfers its ownership responsibility out of `select_resource` to `result` in the caller. Exit cleanup destroys only the remaining live local `unused` (`drop 2`), never destroying `selected` before returning its bytes. Later, when `test` exits, `result` is dropped (`drop 3`).
 
-Rust 调用操作数也按源码从左到右求值。C11 不给各实参规定这样的先后；C 程序可先用独立语句保存结果来建立次序。[Rust operand order](https://doc.rust-lang.org/reference/expressions.html#evaluation-order-of-operands)、[C11 §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
+### Rejected Boundary Cases
 
-C++ 默认实参不能以被求值的方式读取同一函数的前面参数；Flurry 的缺省计算可以依赖已经取得的前面参数。[C++ default arguments](https://eel.is/c++draft/dcl.fct.default)
+The following standalone snippets illustrate boundaries enforced by call and return semantics:
 
-## 运行时实现设计引导
+~~~flurry
+-- Rejected: returning a pointer to a local stack variable.
+-- Exiting `dangling_ptr` destroys `local`, leaving no valid provenance for the result.
+fn dangling_ptr() -> *u32 {
+    let local: u32 = 42;
+    local.ref
+}
+~~~
 
-为调用准备维护按实际取得次序排列的临时值序列。每一步只有成功交付后才登记已初始化状态；发生退出时按资源规则清理仍由调用者持有的部分。
+~~~flurry
+-- Rejected: a plain function value does not retain declared parameter names or defaults.
+fn greet(.left: u32 = 0, .right: u32 = 0) -> u32 {
+    left + right
+}
+
+fn bad_fn_value_named() -> u32 {
+    let f: fn(u32, u32) -> u32 = greet;
+    f(.right = 2, .left = 1)
+}
+~~~
+
+~~~flurry
+-- Rejected: runtime value `dynamic_flag` cannot cross stages into a `comptime` parameter
+-- during runtime callee selection.
+fn bad_staged_arg(select_first: bool, dynamic_flag: bool, value: bool) -> bool {
+    let action = if select_first { same } else { opposite };
+    action(dynamic_flag, value)
+}
+~~~
+
+~~~flurry
+-- Rejected: immediately invoking a `comptime` function selected by a runtime condition.
+-- Enclosing parentheses or braces cannot force premature evaluation of `runtime_flag`.
+comptime fn pick_a() -> u32 { 10 }
+comptime fn pick_b() -> u32 { 20 }
+
+fn bad_comptime_selection(runtime_flag: bool) -> u32 {
+    (if runtime_flag { pick_a } else { pick_b })()
+}
+~~~
+
+~~~flurry
+-- Rejected: definition checking of open functions validates EVERY `inline if` branch,
+-- even if a particular instantiation only selects the `true` branch.
+fn bad_inline_branch(comptime flag: bool, x: u32) -> u32 {
+    inline if flag {
+        x
+    } else {
+        -- Type error: `bool` does not match declared return type `u32`
+        true
+    }
+}
+~~~
+
+~~~flurry
+-- Rejected: attaching C ABI does not turn a function into a `comptime` function
+-- or permit passing an invalid/dangling pointer across the boundary.
+^attrs.abi(.c)
+fn c_read(ptr: *u32) -> u32 {
+    ptr.*
+}
+
+const BAD_COMPTIME_CALL: u32 = c_read(0);
+~~~
+
+## Key Differences from Rust, Zig, C, and C++
+
+| Feature | Flurry | Rust | C (C11) | C++ |
+|---|---|---|---|---|
+| Argument evaluation order | Strictly left-to-right in source order (including named args) | Left-to-right operand evaluation ([Rust operand order](https://doc.rust-lang.org/reference/expressions.html#evaluation-order-of-operands)) | Unspecified relative order between function arguments ([C11 §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) | Indeterminately sequenced in general |
+| Default argument dependencies | Defaults may depend on earlier acquired parameters in declaration dependency order | No default parameters | No default parameters | Default arguments may not refer to earlier parameters in evaluated contexts ([C++ default arguments](https://eel.is/c++draft/dcl.fct.default)) |
+| Receiver adaptation & mutation | Pointer receiver acquisition does not freeze the object across later argument evaluation; memory contracts check post-mutation state | Two-phase borrows handle common method-receiver patterns under borrow-checker rules | Explicit pointer passing | Explicit `this` pointer; no borrow freeze |
+
+In short:
+- Like Rust ([Rust operand order](https://doc.rust-lang.org/reference/expressions.html#evaluation-order-of-operands)), Flurry evaluates call operands strictly left-to-right in source order. By contrast, C11 leaves the order among function arguments unspecified ([C11 §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)), requiring separate statements when order matters.
+- Unlike C++, where default arguments cannot read earlier parameters in evaluated expressions ([C++ default arguments](https://eel.is/c++draft/dcl.fct.default)), Flurry evaluates omitted defaults after explicit arguments in parameter dependency order and permits defaults to read earlier parameters.
+
+## Runtime Implementation Guidance
+
+Implement call preparation by maintaining an ordered sequence of preparation temporaries matching actual acquisition order. Each preparation slot transitions to the **initialized** state only after its expression delivers normally; on any early exit, unwind and clean up only the live obligations still owned by the caller.
 
 ~~~text
 prepare callee
@@ -365,25 +763,53 @@ execute body
 receive result and remaining state
 ~~~
 
-准备临时量到参数的交付改变责任归属，不能让调用点和函数退出各销毁一次。返回值已经移出局部位置后，局部清理不得再次处理同一责任。
+### Ownership Transfer and Zero Double-Drop Guarantee
 
-| 退出位置 | 谁还持有已取得的输入 | 实现动作 |
+Transferring prepared temporaries into the callee's parameters shifts cleanup ownership from caller to callee. An implementation must guarantee that neither the caller nor the callee destroys the same resource twice. Likewise, once a return value moves out of a local binding into the return slot, local exit cleanup must skip that moved binding.
+
+| Exit Location | Who Owns Already-Acquired Inputs | Required Runtime Action |
 |---|---|---|
-| callee 求值失败 | 已经建立的外层临时量 | 不开始实参求值，沿当前退出边清理 |
-| 某个显式输入失败 | 调用准备持有此前成功输入 | 停止后续输入，清理已取得责任 |
-| 缺省供应失败 | 调用准备持有显式输入及此前缺省值 | 不进入主体，按真实状态清理 |
-| 主体正常或提前返回 | callee 持有已交付参数和局部责任 | 先确定结果交付，再清理剩余责任 |
+| Callee evaluation fails | Outer temporaries already live before the call | Do not start argument evaluation; unwind along the active exit edge |
+| An explicit argument fails | Call preparation owns all previously succeeded explicit inputs | Stop evaluating remaining arguments; clean up acquired obligations |
+| A default or `implicit` supplier fails | Call preparation owns all explicit inputs plus previously succeeded defaults | Do not enter callee body; clean up all acquired obligations |
+| Body returns normally or early | Callee owns delivered parameters and live locals | Settle result delivery first, then clean up remaining live local obligations |
 
-实现可直接把值构造到最终参数或结果位置，前提是这些位置的责任状态与上述过程一致。不要求为了表达语义次序额外复制所有输入。
+### In-Place Construction (Destination Passing)
 
-## 编译器实现引导
+A runtime or code generator may construct argument values directly into their final parameter locations or construct return values directly into the caller's destination slot, provided that the observable initialization and cleanup states remain indistinguishable from the abstract sequence above. Preserving semantic evaluation order does not require copying every input through redundant temporaries.
 
-按通用属性规则读取函数 ABI，并将其作为函数签名及调用降码所需的信息保存。
+## Compiler Implementation Guidance
 
-先建立实参到形参的映射，再按源码生成执行计划。不要为了把机器参数排到 ABI 顺序，就重排有可观察效果的源表达式。机器传参排列发生在值已经取得之后。
+### ABI Metadata and Source-Order Planning
 
-每个准备步骤至少记录来源表达式、目标参数、阶段、适配、已初始化状态和失败后继。对默认表达式还记录定义作用域及其前序参数依赖。
+1. **ABI reading**: Read function ABI specifications through the general attribute evaluation pipeline and record the resulting ABI metadata on the function signature and lowering plan.
+2. **Decouple mapping from execution order**: First construct the logical mapping from call-site arguments to target parameters; then emit the call preparation plan in **source order**. Never reorder source expressions with observable effects merely to match machine calling-convention register order—marshal values into ABI registers or stack slots only after the values have been acquired.
 
-normalization 检查可确定的签名与调用要求，instantiation 完成具体参数与环境交付。资源检查覆盖调用准备、主体和返回；缺少调用契约时不得用类型相同替代访问证明。
+### Preparation Step Records
 
-无协议执行时，n 个实参的映射和计划可用 O(n) 表构造；名字查找采用已建立的参数索引。类型求解、协议与契约验证的成本另计。验收应覆盖具名换序、实参传播、未使用参数、接收者被后续实参影响及结果逃逸。
+Each step in the call preparation plan must record at minimum:
+
+| Field | Purpose | Notes |
+|---|---|---|
+| `source_expr` | Origin expression or default/supplier reference | Preserves span and diagnostics |
+| `target_param` | Bound parameter identity | Links source order to callee parameter slot |
+| `stage` | `comptime`, `runtime`, or `quote` | Prevents cross-stage leakage |
+| `adaptation` | Receiver adaptation or coercion (if any) | E.g., `val` -> `val.ref` for `*self` |
+| `init_state` | State machine: `uninit` -> `live` -> `transferred` | Controls exact drop set on any exit edge |
+| `failure_edge` | Cleanup successor when this step exits early | Drops strictly the prefix of `live` non-`Copy` slots |
+| `default_scope` / `antecedent_deps` | Defining lexical scope and earlier parameter dependencies | Present for omitted `optional` / `implicit` steps |
+
+### Checking Phases, Complexity, and Acceptance Checklist
+
+- **Normalization vs. Instantiation**: Normalization checks statically determinable signatures and call requirements; instantiation resolves concrete parameter values and closure environment delivery. Resource checking spans call preparation, body execution, and return delivery. Missing call contracts cannot be bypassed merely because two types are structurally equal—type equality never substitutes for access proof.
+- **Algorithmic complexity**: When no custom elaboration protocols execute, building the argument-to-parameter mapping and source-order execution plan for `n` arguments takes `O(n)` time using a prebuilt parameter-name index. Constraint solving, protocol execution, and program verification costs are accounted for separately.
+- **Required acceptance coverage**: Compiler test suites for calls and returns should verify at minimum:
+
+| Acceptance Category | Required Verification Case |
+|---|---|
+| Named argument reordering | `.right = a(), .left = b()` runs `a()` then `b()` and binds `left=b, right=a` |
+| Preparation short-circuit & partial cleanup | Earlier `Trace` drops when a later `?` or `!` argument aborts preparation |
+| Unused ordinary parameters | Unread parameter's observable side effects remain executed once even under inlining |
+| Receiver mutation across arguments | `obj.method(mutate(obj.ref))` checks preconditions against post-mutation state |
+| Dynamic / staged selection | Shared comptime producer runs once; arm-local resources drop before arguments evaluate |
+| Result escape & provenance | Returning a pointer or closure referencing destroyed local storage is rejected |

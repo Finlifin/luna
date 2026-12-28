@@ -1,12 +1,19 @@
-# 运行时依赖类型的表示
+# Representation of Runtime-Dependent Types
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/runtime-dependent-types.md)
 
-两个传感器可以使用相同的数据结构，却依赖不同的校准对象。编译器应共享它们重复的类型结构，同时保留每个引用到底指向哪个依赖。
+## Overview
 
-为此，类型表示分成两层：底层是可以 intern 的不可变带洞结构，引用端以 substitution 解释这些洞。共享结构不抹去对象身份。
+Two sensors can share the exact same in-memory data layout while depending on two completely different runtime calibration objects. A scalable compiler should intern and share the duplicated structural type definition without erasing which runtime object each specific value depends on.
 
-## 语法
+To satisfy both goals simultaneously, Flurry separates type representation into two layers:
+
+1. An **immutable, internable holed template (`TypeCore`)** capturing the shared structural type and explicit hole signatures;
+2. A **reference-side substitution (`TypeRef = (core, σ)`)** binding each hole to its concrete compile-time value or runtime dependency identity.
+
+Sharing `core` maximizes memory compactness and structural cache hits, while `σ` preserves exact runtime object identity across calls, aggregates, and cleanups.
+
+## Syntax
 
 ```text
 quote_decl_clause -> quote decl_clause
@@ -14,35 +21,51 @@ lift_type -> lift expr
 normal_form_head_application -> expr<argument*>
 ```
 
-洞、类型模板及 substitution 的内部表示不增加源语法。用户仍用已有的 quote 依赖参数和类型应用表达关系，见[运行时依赖类型](../type/runtime-dependent-type.md)。
+Holes, `TypeCore` templates, and reference-side substitutions are internal compiler representations that add no new surface syntax. User-facing rules for `quote` runtime-dependent parameters and `lift` types are specified in [Runtime-Dependent Types](../type/runtime-dependent-type.md).
 
-## 正式定义
+## Formal Specification
 
-### 类型依赖与对象内容
+### Type Dependencies vs. Runtime Object Contents
 
-类型可以依赖 comptime 可计算输入，或具有 identity 的 runtime 值。后者参与类型及操作环境，不因此成为编译时已知内容。
+A Flurry type may depend on either a `comptime`-computable input or a runtime value possessing a stable **identity**. Participating in a type and its operation environment does **not** promote a runtime object's contents into compile-time constants:
 
-两个对象具有相同类型、相同当前内容或相似取得路径，都不足以证明它们是同一个依赖。依赖一经固定，不能为了匹配另一个接口而任意改绑。
+- **Identity is stronger than value equality**: Two runtime objects having the same type, identical current field values, or structurally similar access paths are still distinct dependencies unless proven to name the same identity.
+- **No silent rebinding**: Once a value's type fixes a runtime dependency identity, the type checker may never silently rebind it to a different object merely to make an interface match.
+- **Three-step admission when constructing a runtime dependency**:
+  1. Identify `quote` argument positions from the callee or type signature;
+  2. Verify that the supplied expression path denotes a stable identity;
+  3. Construct the reference-side environment substitution `σ`.
+- **Mutable `var` bindings are rejected as direct identities**: For a reassignable local `var`, its local stack slot index cannot represent a single stable value identity across all assignment points, and the compiler does **not** silently allocate a hidden snapshot copy. Diagnostics must explicitly identify the mutable `var` binding and advise fixing the read into an immutable `let` binding first.
+- **Address-taking reachability and `.ref` / `.*` cancellation**: When forming a pointer-based runtime dependency via `.ref`, the compiler checks the reachability and validity of the underlying storage location. Paired address-of and dereference operations (for example, `(x.ref).*` or `(p.*).ref`) must be cancelled algebraically *before* judging path stability so redundant syntactic indirections do not distort identity checks.
 
-构造运行时依赖时，先按签名识别 `quote` 实参，检查路径是否稳定，再建立环境替换。对可改绑的局部值，不能直接以局部槽编号代表它在所有赋值点的值身份，也不隐式分配快照。诊断应指出可变绑定并提示用不可变的 `let` 固定本次读取。取址时要检查存储位置的可达性，成对的取址与解引用要先消去再判断路径。
+| Supply Expression | Path Stability Verdict | Compiler Action |
+|---|---|---|
+| Immutable `let cal` (value or pointer) | Stable | Admit directly as `R_cal` |
+| `let cal; cal.ref` (reachable storage) | Stable | Verify storage reachability; preserve address-taking in delivery plan |
+| `let pair; pair.right` (immutable projection) | Stable | Record both base binding and `.right` field index in delivery plan |
+| `(p.ref).*` or `(x.ref).*` | Cancel `.ref`/`.*` first | Judge stability of the simplified path after cancellation |
+| Reassignable `var cur` | **Unstable (Rejected)** | Diagnose mutable `var` binding; suggest `let fixed = cur;` without implicit snapshotting |
 
-### 本体与环境
+### Value Body vs. Runtime Environment
 
-值本体保存其自身数据；操作环境提供解释或使用这些数据所需的对象。多个值可以从共同外层取得同一个环境，不要求每个值逐个保存依赖指针。
+Runtime-dependent values cleanly separate **what is stored per value** from **what is supplied by the enclosing environment**:
 
-知道依赖身份，与在某个使用点能够取得它，是两项要求。跨调用、返回或捕获边界时，必须保留合法交付方式。依赖参数不自动延长被依赖对象的有效期。
+- **Value body**: Stores only the type's own declared data fields.
+- **Operation environment**: Supplies the runtime dependency objects needed to interpret or operate on that data (such as an allocator handle, arena base pointer, or calibration record). Multiple values inside an aggregate or scope may share one ambient environment without storing redundant per-element dependency pointers.
+- **Identity vs. accessibility**: Knowing *which* runtime dependency a type refers to and being able to *acquire* that dependency at a given use site are two separate obligations. Crossing function calls, return boundaries, closure captures, or destructor calls must preserve a legal environment delivery path.
+- **No implicit lifetime extension**: Appearing as a `quote` type dependency never automatically extends the lifetime or storage validity of the referenced runtime object; standard reachability and cleanup rules still apply.
 
-### 类型完成条件
+### Type-Completion Criteria
 
-一个具体实例的类型 comptime 部分必须已经完成。Runtime 依赖仍可以是实例参数、局部绑定或已交付环境中的符号项；它们无须变为常量。
+Entering a concrete instance (IIR) imposes three exact completeness conditions on runtime-dependent types:
 
-合法保留的范式头也属于类型结果。不能为消除表示中的洞而展开 Identity<T>，或把 runtime identity 读取成当前对象内容。
+1. **Completed `comptime` part**: Every `comptime` type computation inside the type has finished. Runtime dependencies may remain symbolic references to instance parameters, in-scope local bindings, or delivered environment slots; they do not need to become compile-time constants.
+2. **Intact normal-form heads**: Legally preserved normal-form heads (such as `Identity<T>`) are valid completed type results. The compiler must never unfold `Identity<T>` or inspect runtime object contents merely to eliminate holes from its internal representation.
+3. **Complete substitution vs. hole-free rewriting**: Requiring that every hole slot in a `TypeRef` carries a legal substitution is fundamentally different from rewriting shared templates into monolithic hole-free copies. Complete substitutions on interned cores preserve full instantiated type identity with zero template duplication.
 
-类型引用中每个槽位都有合法替换，与把所有共享模板改写成完全无洞的对象，是不同的要求。前者足以保留完整的已实例化类型关系。
+## Common Examples
 
-## 常见示例
-
-### 同一类型结构，不同校准依赖
+### Identical Structural Layout, Distinct Runtime Calibration Dependencies
 
 ```flurry
 use std.prelude.*;
@@ -67,7 +90,7 @@ where quote calibration: lift *Calibration
     println("{}", sensor.measure());
 }
 
-test {
+test distinct_calibrations {
     let first = Calibration { offset: 3 }
     let second = Calibration { offset: 8 }
     let first_sensor = Sensor<first.ref> { value: 10 }
@@ -78,23 +101,23 @@ test {
 }
 ```
 
-输出 13、18。类型匹配恢复 calibration 对应谁；读取 offset 发生于方法的 runtime 执行。
+This prints `13` and `18`. Type unification recovers which calibration identity each call to `show_sensor` binds, while reading `calibration.offset.*` happens strictly at runtime inside `measure`.
 
-一种内部表示如下。H0 是模板洞，R_first 与 R_second 是依赖项的身份，不是源代码中的名称字符串。
+Internally, both sensors share a single interned `TypeCore` while carrying distinct substitutions (`H0` is a template hole; `R_first` and `R_second` are semantic runtime identities, not source identifier strings):
 
 ```text
-共享 core：Apply(SensorDeclaration, [H0])
-洞签名： H0 : runtime dependency, lift *Calibration
+Shared core:    Apply(SensorDeclaration, [H0])
+Hole signature: H0 : runtime dependency, lift *Calibration
 
-first_sensor 的类型引用： (core, { H0 ↦ R_first })
-second_sensor 的类型引用：(core, { H0 ↦ R_second })
+TypeRef(first_sensor):  (core, { H0 ↦ R_first })
+TypeRef(second_sensor): (core, { H0 ↦ R_second })
 ```
 
-两个引用具有相同的 core，仍须比较各自 substitution。不能仅凭 core 的 intern ID 相同就认定整个类型相同。
+Even though `first_sensor` and `second_sensor` have identical `core` intern IDs, type equality must still compare their substitutions (`R_first != R_second`). Comparing interned core IDs alone would unsoundly equate distinct dependent types.
 
-### 跨函数保持已固定依赖
+### Preserving Fixed Dependencies Across Function Boundaries
 
-接续上例的声明：
+Continuing with the declarations above:
 
 ```flurry
 fn forward_sensor(sensor: Sensor<calibration>) -> Sensor<calibration>
@@ -104,9 +127,9 @@ where quote calibration: lift *Calibration
 }
 ```
 
-输入与输出使用同一 calibration 绑定。移动 sensor 的值本体不会把依赖换成另一个对象；调用边界须继续提供操作所需的环境。
+Both parameter and return type refer to the exact same `calibration` binder. Moving the `Sensor` value body across `forward_sensor` never changes its dependency to another `Calibration` object, and the caller/callee boundary retains a valid environment delivery plan for every method or destructor that needs `calibration`.
 
-### 运行时依赖不强制增加逐值字段
+### Runtime Dependencies Do Not Force Per-Value Pointer Fields
 
 ```flurry
 struct SensorPair
@@ -117,39 +140,203 @@ where quote calibration: lift *Calibration
 }
 ```
 
-两个字段可从共同外层取得校准环境。该声明不要求两个 Sensor 各自增加一个指针，也不保证任意环境优化都合法；环境取得与资源责任必须仍能兑现。
+Both `first` and `second` obtain `calibration` from the enclosing `SensorPair`'s shared environment. This declaration does not force each `Sensor` element to inflate its body with a hidden pointer field—nor does it license arbitrary environment optimizations that break accessibility or resource cleanup obligations.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Allocator-Parametric Containers as a Canonical Two-Layer Example
 
-C 的句柄加上下文参数、C++ 的有状态对象、Zig 的显式上下文和 Rust 的类型及资源协议，都能表达相关的实现手段。Flurry 在类型依赖中直接保存 runtime identity，不能把它简化成这些语言的静态类型参数。对应关系见[运行时依赖类型的对照](../type/runtime-dependent-type.md#与-rust--zig--c--c-的关键差异)。
+Flurry's runtime-dependent allocator paradigm relies directly on the `(TypeCore, substitution)` split:
 
-本章的两层结构是编译器表示。它本身不为源程序增加一种新的泛型、对象表示或运行时反射机制。
+```flurry
+struct Buffer
+where
+    T,
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    ptr: ?*T,
+    len: usize,
+    cap: usize,
+}
+```
 
-## 运行时实现设计引导
+Tracing how the two-layer representation handles `Buffer`:
 
-对操作实际使用的依赖，生成从形参、外层聚合、合法全局位置或封闭携带者取得环境的计划。相同身份可以有不同合法取得路径；路径不作为类型身份本身。
+1. **Shared `TypeCore`**: `Buffer<u8, .A = ArenaAlloc, .allocator = arena_a.ref>` and `Buffer<u8, .A = ArenaAlloc, .allocator = arena_b.ref>` share the exact same interned `TypeCore` with hole signature `[H0: Type = u8, H1: Type = ArenaAlloc, H2: runtime lift *ArenaAlloc]`.
+2. **Zero per-instance pointer inflation**: The value body stores only `(ptr, len, cap)`—3 machine words—regardless of whether `allocator` is `std.mem.DefaultAllocator.default` or a custom stack arena `arena_a.ref`.
+3. **Exact cleanup delivery**: At scope exit, `Drop` reads `EnvironmentPlan[R_arena_a]` to free `buf_a` back into `arena_a`, and `EnvironmentPlan[R_arena_b]` to free `buf_b` back into `arena_b`.
+4. **Type safety against cross-arena confusion**: Assigning `buf_a` into a slot typed `Buffer<u8, .A = ArenaAlloc, .allocator = arena_b.ref>` fails immediately because `R_arena_a != R_arena_b`, preventing deallocation into the wrong arena.
 
-普通调用、方法见证和隐式析构要取得同一个绑定的值。例如，若 `pair` 的两个字段都有类型 `*i32`，传入 `quote` 的路径是 `pair.right`，则析构时仍取右侧字段保存的指针。交付计划须保留字段序号，不能只记录 `pair` 的局部槽位。传入 `item.ref` 时要保留取址操作。内联或重放可以重排局部槽位，必须同时更新交付计划并保持原有的投影和取址语义。
+### Preserving Field Projections in Environment Delivery Plans
 
-共享代码模板时，分别传递各次调用的环境。不能因为两次调用来自同一源码位置，就复用上次执行捕获的具体对象。
+```flurry
+struct CalPair {
+    left: *Calibration,
+    right: *Calibration,
+}
 
-本体布局只依赖实际影响表示的输入。依赖若仅用于方法操作，不应无条件加入 sizeof 图。值相关大小仍须有合法的 runtime 表示计划，不能与“编译器尚未完成类型计算”混同。
+fn read_right_sensor(pair: CalPair) -> i32 {
+    let s = Sensor<pair.right> { value: 10 }
+    s.measure()
+}
+```
 
-## 编译器实现引导
+Because `pair.left` and `pair.right` have the exact same type `*Calibration`, the environment delivery plan for `s` must record **both** the local slot of `pair` **and** the exact field index `.right`. Every method call, trait witness, and implicit `Drop` cleanup on `s` fetches `pair.right`—never merely the base slot of `pair` or the wrong same-typed field.
 
-### 三种占位分开表示
+### Rejected Examples: Unstable Mutable Binding and Cross-Identity Mismatch
 
-| 对象 | 含义 | 能否由推导器随意赋值 |
+```flurry
+test rejected_unstable_and_mismatched {
+    let first = Calibration { offset: 3 }
+    let second = Calibration { offset: 8 }
+    let s1 = Sensor<first.ref> { value: 10 }
+    -- Rejected: `Sensor<first.ref>` cannot be assigned where `Sensor<second.ref>` is expected,
+    -- even though both share the identical TypeCore and identical runtime `value`.
+    let s2: Sensor<second.ref> = s1;
+
+    var dynamic_cal = first.ref;
+    -- Rejected: `dynamic_cal` is a reassignable `var`; bind it to an immutable `let`
+    -- to establish a stable runtime identity before forming `Sensor<...>`.
+    let bad_sensor = Sensor<dynamic_cal> { value: 10 }
+    dynamic_cal = second.ref;
+}
+```
+
+Both errors catch identity violations statically: the first rejects cross-identity coercion between two sensors sharing a core, and the second refuses to use a mutable `var` slot as a stable runtime identity.
+
+### Fixing a Mutable Read With an Explicit `let` Binding
+
+To construct a valid runtime-dependent value from a pointer currently held in a `var`, bind the read once into an immutable `let`:
+
+```flurry
+test fixed_let_identity {
+    let first = Calibration { offset: 3 }
+    let second = Calibration { offset: 8 }
+    var current = first.ref;
+
+    let snapshot = current;
+    let sensor = Sensor<snapshot> { value: 10 }
+    current = second.ref;
+
+    -- Valid: `sensor` remains bound strictly to `snapshot` (which still points to `first`),
+    -- completely unaffected by reassigning `current`.
+    println("{}", sensor.measure());
+}
+```
+
+Here `snapshot` is an immutable `let` binding whose identity never changes after initialization. Reassigning `current = second.ref` modifies only `current`, leaving `sensor`'s environment plan (`EnvironmentPlan[R_snapshot] = slot(snapshot)`) sound and unambiguous.
+
+### Algebraic Cancellation of Paired `.ref` and `.*` Before Stability Checking
+
+```flurry
+fn measure_via_ptr(cal_ptr: *Calibration) -> i32 {
+    -- `(cal_ptr.*).ref` cancels algebraically to `cal_ptr` before path
+    -- stability and identity comparison run.
+    let s1: Sensor<cal_ptr> = Sensor<(cal_ptr.*).ref> { value: 10 }
+    s1.measure()
+}
+```
+
+Without algebraic cancellation of paired `.ref` and `.*`, `(cal_ptr.*).ref` would appear syntactically distinct from `cal_ptr` and trigger spurious identity mismatches or unnecessary address-taking records in the delivery plan. Cancelling matched pairs normalizes both expressions to the identical runtime binder `R_cal_ptr`.
+
+### Step-by-Step Trace of Substitution Composition Across Nested Calls
+
+Consider `forward_sensor` calling `show_sensor` with a nested runtime binder:
+
+```flurry
+fn forward_and_show(sensor: Sensor<outer_cal>) -> Sensor<outer_cal>
+where quote outer_cal: lift *Calibration
+{
+    show_sensor(sensor.ref);
+    sensor
+}
+```
+
+Tracing `(TypeCore, substitution)` across the call to `show_sensor`:
+
+1. Inside `forward_and_show`, `sensor` has type `(Core_Sensor, { H0 ↦ R_outer_cal })`.
+2. `show_sensor`'s parameter has template type `*(Core_Sensor, { H0 ↦ H_param_cal })`.
+3. Call elaboration builds call substitution `θ = { H_param_cal ↦ R_outer_cal }`.
+4. Composing `compose({ H0 ↦ H_param_cal }, θ)` yields `{ H0 ↦ R_outer_cal }`, matching `sensor.ref`'s pointee type identically without mutating `Core_Sensor`.
+5. `EnvironmentPlan` records that the environment argument for `show_sensor` is forwarded directly from `forward_and_show`'s incoming `outer_cal` parameter slot.
+
+### Body Layout Independence From Non-Layout Environment Dependencies
+
+```flurry
+const SENSOR_BODY_BYTES = Type.size_of(i32);
+
+fn verify_sensor_body_only(sensor: *Sensor<calibration>) -> i32
+where quote calibration: lift *Calibration
+{
+    -- Value body layout depends only on `value: i32` (4 bytes),
+    -- while `measure()` acquires `calibration` through EnvironmentPlan.
+    sensor.measure()
+}
+```
+
+Because `calibration` participates strictly in `Sensor`'s operation environment rather than as a stored struct field:
+
+- `sizeof(Sensor<calibration>)` equals `sizeof(i32)` (4 bytes), independent of `Calibration`'s size or identity.
+- Two `Sensor` values stored side by side in `SensorPair<calibration>` occupy 8 bytes total (not 8 bytes plus two hidden 8-byte pointers).
+- Only when an operation actually accesses `calibration` (such as `sensor.measure()` or an allocator-backed container's `Drop`) does lowering emit the parameter/projection instruction prescribed by `EnvironmentPlan[R_calibration]`.
+
+### Diagnostic Checklist for Runtime-Dependent Representation Failures
+
+| Failure Condition | Root Cause | Required Diagnostic Guidance |
 |---|---|---|
-| 模板洞 | 不可变类型项的显式接口槽位 | 通过引用端替换解释，不改共享节点 |
-| Runtime binder 项 | 已建立的对象身份与绑定关系 | 不能重新选择对象 |
-| 推断元变量 | 本次调用或候选的新鲜未知项 | 在其约束允许的范围内求解 |
+| `Sensor<first.ref>` assigned to `Sensor<second.ref>` | Same `TypeCore`, distinct runtime substitution (`R_first != R_second`) | Print both runtime dependency identities; note identical layout does not equate identities |
+| `Sensor<var_binding>` | Reassignable `var` used directly as `quote` dependency | Point to the `var` declaration; advise binding to an immutable `let` |
+| Returning `Sensor<local.ref>` outside `local`'s scope | Dangling runtime dependency (`local` not in caller environment `Γ`) | Report escaping runtime dependency and storage reachability failure |
+| Control-flow join of `Sensor<first.ref>` and `Sensor<second.ref>` | Incompatible branch substitutions despite equal body width | Reject join; never silently merge by body size |
+| Missing `EnvironmentPlan` entry at implicit `Drop` | Lowering lost field projection (e.g., `pair.right`) or `.ref` step | Internal IIR validator error pointing to the unmapped dependency binder |
 
-定义端的刚性参数同样不能被当作本次调用的自由未知量。临时推断状态保持在局部 solver 中，不写入共享类型模板。
+## Key Differences from Rust, Zig, C, and C++
 
-### 表示与构造
+- **C, C++, Zig, and Rust**: Passing explicit context pointers alongside handles in C, storing stateful references in C++ objects, threading explicit contexts in Zig, and encoding ownership/lifetime protocols in Rust each address subsets of contextual data management. Flurry records runtime object identity directly inside the type system's dependency layer rather than reducing it to a static type parameter or an unchecked raw pointer. See [Runtime-Dependent Types](../type/runtime-dependent-type.md#key-differences-from-rust-zig-c-and-c).
+- **Internal representation vs. surface feature**: The two-layer `(TypeCore, substitution)` split described in this chapter is purely a compiler representation strategy; it does not add a separate kind of generic, hidden object representation, or runtime reflection API to the Flurry language.
 
-以下名称为内部数据结构示意，不要求具体枚举或内存布局：
+## Runtime Implementation Design Guidance
+
+### Exact Environment Delivery Plans
+
+For every dependency actually consumed by an operation, lowering constructs an explicit **environment delivery plan** describing how to acquire the runtime object from parameters, enclosing aggregates, valid static/global locations, or closed capture carriers:
+
+- **Paths are delivery mechanisms, not identities**: The same runtime identity may have multiple valid acquisition paths at different points in a function; the path itself is not the type identity.
+- **Projection and address-taking fidelity**: Ordinary calls, trait method witnesses, and implicit `Drop` cleanups must all fetch the **exact same bound value**. For example, if `pair` contains two fields of type `*i32` and a `quote` argument passed `pair.right`, then implicit destruction must still project field `.right` rather than recording only the local slot of `pair`. Similarly, passing `item.ref` must preserve the address-taking operation.
+- **Transformations must update delivery plans**: When inlining, outlining, or replay passes renumber or relocate local slots, they must update all associated environment delivery plans while preserving original field projections and address-taking semantics.
+
+### Code Sharing and Layout Independence
+
+- **Per-call environment passing for shared code**: When multiple instantiations share a single compiled code template, each call passes its own concrete runtime environment; two calls originating from the same source location must never reuse a concrete runtime object captured during an earlier execution.
+- **Body layout depends only on layout-relevant inputs**: A `quote` dependency used purely by methods or destructors should not unconditionally enter the `sizeof` dependency graph of the value body. Value-dependent sizes still require an explicit legal runtime layout plan and must never be confused with an incomplete compile-time type computation.
+
+## Compiler Implementation Guidance
+
+### Two-Layer Type Architecture
+
+```mermaid
+flowchart LR
+    R1["TypeRef(first_sensor)<br/>σ1 = { H0 ↦ R_first }"] --> C["Interned Immutable TypeCore<br/>Apply(Sensor, [H0: lift *Calibration])"]
+    R2["TypeRef(second_sensor)<br/>σ2 = { H0 ↦ R_second }"] --> C
+    R1 -.-> E1["EnvironmentPlan[R_first] = addr_of(slot_first)"]
+    R2 -.-> E2["EnvironmentPlan[R_second] = addr_of(slot_second)"]
+```
+
+### Separating Three Distinct Placeholder Kinds
+
+A robust compiler never overloads a single placeholder representation across unrelated semantic domains:
+
+| Placeholder Kind | Semantic Role | Mutable by Inference Solver? |
+|---|---|---|
+| **Template hole (`H_i`)** | Explicit interface slot inside an immutable interned `TypeCore` | Never mutated in place; interpreted via reference-side substitution `σ` |
+| **Runtime binder term (`R_i`)** | Established runtime object identity and scope binding | Never rebound to a different object |
+| **Inference metavariable (`?M_i`)** | Fresh unknown allocated for a single call or candidate trial | Solved within its valid constraint and transaction scope |
+
+Definition-site rigid parameters are likewise never treated as free call-site unknowns, and ephemeral solver state lives exclusively in the local solver region—never inside shared `TypeCore` nodes.
+
+### Data Structures and Construction Algorithm
+
+The following pseudocode illustrates the logical structure without prescribing exact Rust enum layouts:
 
 ```text
 TypeCore = immutable_type_term + ordered_hole_signature
@@ -166,38 +353,60 @@ make_type_reference(expression, context):
     return TypeRef(core, substitution)
 ```
 
-统一类型项保存声明身份、类型构造、静态输入及合法范式。洞签名说明每个位置的语义种类与前置依赖；后面的槽位在前面替换建立的环境下检查。类型参数和值参数也可使用对应槽位，不能只靠相同整数编号混合不同语义域。
+Key representation invariants:
 
-同一依赖的重复出现必须保留相同绑定关系。规范化洞编号时可一致重命名局部 binder，但不能把两个不同外部对象变成同一个槽位来提高共享率。
+- **Ordered hole signatures**: Each `TypeCore` stores declaration identities, type constructors, static inputs, valid normal forms, and an ordered hole signature describing each hole's semantic kind and preceding dependencies. Later hole slots are validated inside the environment established by earlier holes. Type parameters and value/runtime parameters carry distinct semantic kinds so integer slot indices cannot silently alias across domains.
+- **Preserve repeated dependency sharing without false merging**: If the same dependency appears twice in a type, both positions share the same hole/binder relationship. Canonicalizing hole numbering may consistently alpha-rename local binders to maximize interning, but must **never** merge two distinct outer runtime objects into a single hole slot merely to increase core-sharing ratios.
 
-### 替换组合
+### Capture-Avoiding Substitution Composition
 
 ```text
 compose(σ, θ)[hole] = substitute_capture_avoiding(σ[hole], θ)
 ```
 
-θ 将 σ 值中的局部引用映射到新上下文；进入 binder 时调整索引或一致改名，避免捕获。可以保存惰性组合，观察时沿组合取得结果，并在适当位置压缩；无论采用何种存储，语义都与逐项的无捕获替换一致。
+Here `θ` maps local references inside `σ`'s values into a new enclosing context. Crossing an inner binder adjusts de Bruijn indices or consistently alpha-renames to prevent variable capture. Implementations may represent composed substitutions lazily—evaluating on observation and compacting at convenient boundaries—provided observable semantics match eager capture-avoiding substitution identically.
 
-引用新的环境只产生新 TypeRef 或 substitution，不原地修改已 intern 的 core。试探失败后丢弃局部替换，不影响其他引用。
+Binding a `TypeCore` into a new environment allocates only a new `TypeRef` or substitution map and never mutates the interned `TypeCore`. When a candidate trial rolls back, its local substitution is discarded cleanly without affecting any other reference.
 
-### 相等、散列与缓存
+### Equality, Hashing, and Persistent Caching
 
-相同 core 是比较的起点。继续解释有关槽位，分别按类型等式、comptime 值关系和 runtime identity 比较。不同 core 也不能仅凭 ID 不同就永久断言语义不等；普通计算结果与符号关系仍按类型系统规定处理。
+| Operation | Soundness Rule |
+|---|---|
+| **Type equality** | Matching `core` IDs is only the fast-path starting point; relevant hole slots must then be compared by type equality, `comptime` value equivalence, or runtime identity respectively. Distinct `core` IDs also do **not** automatically prove permanent semantic inequality where ordinary computations or symbolic equalities apply. |
+| **Hashing** | Used strictly to narrow comparison or cache buckets; hash equality is never a logical proof of type equality. |
+| **Template vs. semantic caching** | Structural templates may be cached purely by immutable `TypeCore`; semantic queries (trait lookup, method resolution, layout) must also include relevant substitutions, branch premises, and environments. A template cache hit never substitutes for use-site accessibility and validity checks. |
+| **Persistent serialization** | Any external dependencies abstracted out of a cached artifact must be promoted into explicit cache parameters and rebound upon load. Never persist raw process addresses, live solver nodes, or bare references to a prior call's runtime environment. |
 
-散列只用于选择比较候选，不能作为逻辑证明。模板缓存可按不可变结构复用；语义查询还要纳入相关替换、前提和环境。使用点的可取得性与有效性检查不能由模板命中代替。
+### IIR Entry Verification
 
-持久缓存若抽象掉外部依赖，必须把它们变成显式缓存参数，并在命中时重新绑定。禁止持久化进程内地址、活动 solver 节点或上次调用环境的裸引用。
+For every concrete instance and its valid binding environment `Γ`, the IIR entry verifier enforces five checks:
 
-### IIR 入口验证
+1. Every template hole carries a substitution matching its semantic kind and stage;
+2. Every runtime binder in a substitution is bound by `Γ` or an explicitly delivered environment (zero dangling dependencies);
+3. After applying substitutions, zero unresolved mandatory inference variables remain;
+4. Every mandatory `comptime` type computation has completed, while valid normal-form heads retain their exact identity;
+5. Every required operation environment has a verified, well-typed delivery plan.
 
-对实例及其有效绑定环境 Γ，逐项检查：
+This verification neither strips legal runtime binders nor demands SSA conversion first. Any subsequent lowering pass that renames locals or restructures control flow must update all affected `TypeRef` substitutions and `EnvironmentPlan` mappings in lockstep.
 
-1. 每个类型洞都有种类及阶段正确的 substitution。
-2. 替换中的 runtime 项由 Γ 或明确交付的环境绑定；没有悬空依赖。
-3. 解释替换后不存在未解决的必需推断变量。
-4. 类型中的必需 comptime 计算已完成，合法范式保留自身身份。
-5. 需要的操作环境具有受检的交付关系。
+| Verification Check | Valid Example | Rejected Example |
+|---|---|---|
+| Hole kind & stage match | `H0: lift *Calibration ↦ R_first` | Type variable substituted into runtime binder slot |
+| In-scope binder (`Γ`) | `R_first` bound in caller frame or delivered parameter | Escaping pointer to destroyed local frame |
+| Complete `comptime` part | Concrete `Sensor<first.ref>` or `Identity<u32>` | Unevaluated `defer SelectType(wide)` |
+| Delivery plan integrity | `EnvironmentPlan[R_p] = field(slot(pair), .right)` | Missing projection or stale pre-inline slot index |
 
-这一过程不清除合法 runtime binder，也不要求先构造 SSA 值。后续重命名或降码须同时更新相关类型引用与环境映射。
+### Acceptance Coverage and Cost Accounting
 
-验收覆盖 core 相同而 substitution 不同、重复依赖槽位、嵌套 binder 组合、候选回退、跨调用重绑定及本体布局与环境分离。Intern 成本按实际访问的共享结构计；替换深度和语义相等求解另计，不能把所有类型比较宣称为一次指针比较。
+Acceptance testing must verify all six behavioral invariants across elaboration, freezing, and IIR lowering:
+
+| Acceptance Scenario | Invariant Verified |
+|---|---|
+| Identical `TypeCore` with distinct substitutions (`Sensor<first.ref>` vs. `Sensor<second.ref>`) | Core interning shares layout while substitution check rejects cross-identity assignment |
+| Repeated dependency slots inside aggregates (`SensorPair`) | Shared environment needs zero per-element hidden pointer fields |
+| Nested binder capture-avoiding substitution composition | `compose(σ, θ)` prevents variable capture across nested calls |
+| Candidate trial rollback | Discarded local substitutions leave shared `TypeCore` and outer `TypeRef` untouched |
+| Cross-call rebinding and field-projected delivery plans (`pair.right`, `item.ref`) | Calls, trait witnesses, and implicit `Drop` fetch the exact projected field or address |
+| Body layout (`sizeof`) separation from non-layout environment dependencies | Non-layout `quote` dependencies do not pollute the `sizeof` graph |
+
+Interning cost is measured by shared structural nodes visited, while substitution depth and semantic equality solving are accounted separately—never claiming that all type comparisons reduce to a single pointer equality check.

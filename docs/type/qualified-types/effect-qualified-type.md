@@ -1,3 +1,5 @@
-# 效应限定类型
+# Effect-Qualified Type
 
-参见[效应限定类型](effect-type.md)及[处理器类型契约](../handlers.md)。
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/effect-qualified-type.md)
+
+See [Effect-Qualified Types](effect-type.md) and [Handler Type Contracts](../handlers.md).

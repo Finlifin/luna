@@ -1,141 +1,291 @@
-# 包与 umbrella
+# Packages and Umbrella
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/code-organization/packages-and-umbrella.md)
 
-包把一组定义作为一个依赖单位交付。调用者使用它的公开接口，包内实现则可以通过默认可见性相互协作。
+## Overview
 
-Umbrella 让多个包共享工程配置和构建安排。成员的定义仍各自属于自己的包。
+A **package** is Flurry's unit of delivery, ownership, and dependency management. External callers interact with a package exclusively through its public interface, while modules inside the package collaborate freely through default package-internal visibility.
 
-## 语法
+An **umbrella** groups multiple packages under one engineering workspace so they can share build configuration, dependency pinning, and coordinated tasks. Crucially, an umbrella is a build-and-project coordination layer—it never merges member packages into a single private namespace, nor does it alter which package owns a nominal declaration.
 
-~~~text
+## Syntax
+
+```text
 use_statement -> visibility? use path
 module_def -> mod id { (configuration | definition | statement)* }
-~~~
+```
 
-包布局使用 package.fl 描述文件和默认 src 源码根。描述文件中的计算使用普通 comptime Flurry；接口见[配置与构建](configuration-and-scripts.md)。
+Package layouts use a `package.fl` manifest file and a default `src/` source root. Configuration logic inside `package.fl` is written in ordinary `comptime` Flurry using the `build` package interface; see [Configuration, Scripts, and Builds](configuration-and-scripts.md).
 
-## 正式定义
+## Formal Specification
 
-### 包、目标与根文件
+### Core Project Entities and Default Root Files
 
-| 对象 | 作用 |
+| Entity | Role in Flurry and `luna` |
 |---|---|
-| package | 定义归属、包内访问与依赖接口的边界 |
-| 构建目标 | 本次要求交付的产物及对应编译输入 |
-| 构建实例 | 一份源码在本次目标、配置与依赖输入下接受检查的上下文 |
-| umbrella | 成员组织、共享配置与构建协调 |
+| **Package** | Boundary for nominal definition ownership, default package-internal visibility, trait coherence, and public dependency interfaces |
+| **Build target** | A concrete requested deliverable (executable, library, test artifact, or task output) together with its selected compilation inputs |
+| **Build instance** | A specific context in which a package's source set is compiled under concrete target, configuration, and dependency inputs |
+| **Umbrella** | Multi-package project coordinator providing member discovery, shared configuration, and coordinated task scheduling |
 
-可执行包默认以 src/main.fl 为根，库包默认以 src/lib.fl 为根。根文件的声明属于包根，不额外嵌套在 main 或 lib 文件模块里。具体构建先确定根和源码集合，再进行目录发现；磁盘上出现另一个根候选文件，本身不建立额外的 package 身份。
+Default root-file conventions:
 
-### 依赖与成员
+- **Executable packages** default to `src/main.fl` as their package root.
+- **Library packages** default to `src/lib.fl` as their package root.
+- Declarations written in the selected root file belong **directly to the package root**, not to an extra nested `main` or `lib` submodule.
+- The build layer determines the selected root file and source set *before* directory discovery runs. Having another candidate file (such as both `src/main.fl` and `src/lib.fl`) present on disk does not implicitly mint a second package identity; the build target chooses which root applies to a given build instance.
 
-一个 umbrella 中的包需要使用另一个包时，仍须具有相应依赖。成员目录的相邻关系不授予名称、私有访问或 implementation 归属权。
+### Boundary Matrix: Package vs. Umbrella vs. Build Instance
 
-共享工程配置不要求每个成员脱离工程后还能独立构建，也不意味着把成员模块树合并。Umbrella 自身不自动成为语言路径的额外一节。
+| Question | Determined by | Key invariant |
+|---|---|---|
+| Who may access an unmarked (default-visibility) declaration? | **Package** | Only modules inside the same defining package; umbrella siblings are excluded |
+| Which package owns a nominal type for trait coherence / orphan rules? | **Package** (original defining package) | Re-exporting via `pub use` or aliasing via `typealias` never transfers ownership |
+| Where does an `open fn` template close its dispersed definitions? | **Package** | Umbrella membership never extends an `open fn` across packages |
+| Which `impl` blocks enter type checking for a target? | **Build instance** (selected target + dependency closure) | Unrelated sibling packages in the same umbrella are excluded; included dependencies cannot be hidden by omitting `use` |
+| Which `build.mode` / target features does a package's code observe? | **Build instance** | Each package observes its own bound build instance inputs, not an ambient consumer global |
+| Who coordinates shared dependencies, build profiles, and multi-package tasks? | **Umbrella** (via `luna`) | Pure engineering coordination; never adds a leading language path segment |
 
-当前构建的合法依赖和静态作用域确定可参与检查的实现世界。仅构建一个成员，不因工程中还有其他成员就纳入所有旁支 implementation。反过来，已进入实现世界的冲突也不能靠减少 use 隐藏。
+### Dependencies, Umbrella Members, and the Implementation World
 
-### 声明身份
+1. **Explicit dependencies between umbrella siblings**: When package `A` and package `B` live in the same umbrella, `A` can import from `B` **only** if `A` explicitly declares a dependency on `B`. Sitting side by side inside an umbrella directory grants neither name access, nor package-internal visibility, nor trait-implementation ownership.
+2. **No merged module trees or umbrella path segment**: Sharing configuration in an umbrella does not require every member package to build in isolation outside the umbrella, nor does it merge member module trees. The umbrella name itself does **not** become an extra leading segment in Flurry `use` paths.
+3. **Closed implementation world per build**: The set of trait implementations participating in type checking and coherence is determined strictly by the current build's legal dependency graph and static scopes:
+   - Building a single member package does not drag in unrelated `impl` blocks from sibling umbrella members that are not in its dependency closure.
+   - Conversely, once a dependency enters the build's implementation world, conflicting implementations inside that world cannot be hidden simply by deleting `use` statements.
 
-再导出的类型、trait 或函数保持原始定义归属。使用者不能通过给外部类型取本地名字，取得本地名义定义的权限。[newtype](../type/user-defined-types/newtype-and-typealias.md)与别名承担不同职责。
+### Nominal Declaration Identity and Package Boundaries
 
-[Open fn 的分散定义](../functions/templates.md)在 package 内封闭；umbrella 不扩大这个边界。
+- **Re-exports never transfer ownership**: Re-exporting a struct, enum, trait, or function via `pub use` preserves its original defining package. A downstream package cannot gain local nominal ownership—or bypass orphan/coherence rules—by importing or aliasing an external type locally. When a genuinely distinct local nominal type is required, use `newtype` rather than a `use` alias or `typealias` (see [Newtype and Typealias](../type/user-defined-types/newtype-and-typealias.md)).
+- **Package-closed `open fn`**: Dispersed definitions of `open fn` templates close at the **package** boundary (see [Templates and Open Functions](../functions/templates.md)). Placing two packages in the same umbrella does **not** widen an `open fn`'s definition boundary across packages.
 
-### 工具职责
+### Explicit Dependency Graph vs. Umbrella Layout
 
-luna 以单二进制 CLI 统一提供语言编译、检查以及包、工程和构建入口。其构建层确定依赖、目标与任务，再把相应输入交给编译管线；不另设 anar 工具。某一配置采用宿主执行环境，不意味着所生成程序也以宿主作为目标。
+```mermaid
+flowchart TD
+    subgraph Umbrella["Umbrella Workspace (Build Coordination Only)"]
+        App["package: app"]
+        Core["package: core"]
+        Tools["package: tools"]
+    end
+    App -->|"Explicit dep in package.fl"| Core
+    Tools -.->|"No dep edge from app -> NOT visible to app"| App
+```
 
-## 常见示例
+When `luna` builds `app`:
+1. `core` enters `app`'s dependency closure and implementation world; `app` may import `core`'s `pub` exports.
+2. `tools` does **not** enter `app`'s dependency closure; `app` cannot import `tools`, and `tools`'s `impl` blocks do not affect `app`'s build.
+3. Neither `core` nor `app` exposes unmarked package-internal declarations to the other.
 
-### 同工程中的应用与库
+### Single-Binary CLI (`luna`) Responsibilities
 
-下面 editor 对 model 具有显式依赖；目录名称只是工程布局。
+`luna` is the unified single-binary CLI for Flurry, combining language compilation/checking with package, umbrella, dependency, target, caching, and artifact management:
 
-~~~text
+- `luna`'s build layer resolves package identities, dependency graphs, targets, configuration inputs, and preparation tasks, then hands validated build instances into the compiler pipeline.
+- Flurry does **not** maintain a separate standalone package-manager binary (no separate `anar` tool).
+- **Host vs. target separation**: Running configuration evaluation or build scripts on the host machine never implies that the compiled program targets the host machine. Host execution environment metadata and target artifact metadata are tracked independently.
+
+## Common Examples
+
+### Application and Library Inside One Umbrella
+
+In this workspace layout, `editor` explicitly depends on `model` in its `package.fl` (directory names merely reflect project layout):
+
+```text
 workspace/
 ├── editor/
 │   ├── package.fl
-│   └── src/main.fl
+│   └── src/
+│       └── main.fl
 └── model/
     ├── package.fl
-    └── src/lib.fl
-~~~
+    └── src/
+        └── lib.fl
+```
 
-`model/src/lib.fl`：
+`model/src/lib.fl`:
 
-~~~flurry
+```flurry
 pub fn default_limit() -> u32 {
-    64
+    64u32
 }
 
 fn internal_limit() -> u32 {
-    8
+    8u32
 }
-~~~
+```
 
-`editor/src/main.fl`：
+`editor/src/main.fl`:
 
-~~~flurry
+```flurry
 use std.prelude.*;
 use model.default_limit;
 
 fn main() {
     println("{}", default_limit());
 }
-~~~
+```
 
-输出 `64`。editor 不能以同处 umbrella 为由调用 model.internal_limit。
+This prints `64`. `editor` accesses `model.default_limit` through its explicit dependency on `model`. Attempting to write `use model.internal_limit;` in `editor/src/main.fl` is statically rejected—sharing an umbrella never opens `model`'s default package-internal declarations to `editor`.
 
-### 再导出仍属于原包
+### Re-exported Types Retain Their Original Package Identity
 
-库包 protocol 定义：
+Library package `protocol`:
 
-~~~flurry
+```flurry
 pub struct Packet {}
-~~~
+```
 
-依赖 protocol 的包 facade 提供：
+Facade package `facade` (which depends on `protocol`):
 
-~~~flurry
+```flurry
 pub use protocol.Packet;
-~~~
+```
 
-同时依赖两者的使用者可以写：
+Consumer package (which depends on both `protocol` and `facade`):
 
-~~~flurry
+```flurry
 use protocol.Packet as OriginalPacket;
 use facade.Packet as PublicPacket;
 
 comptime {
     assumes OriginalPacket == PublicPacket;
 }
-~~~
+```
 
-两个名字指向同一个名义类型。facade 没有因此成为 Packet 的定义包。
+`OriginalPacket` and `PublicPacket` denote the exact same nominal type owned by `protocol`. Re-exporting `Packet` from `facade` creates a convenient public access path, not a second type or a transfer of defining-package ownership to `facade`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Executable + Library Coexistence Within One Package
 
-Cargo workspace 也组织多个 package 并共享工程设置；Flurry 的 umbrella 保持成员独立，语言中的归属与访问仍以 package 为边界。[Cargo workspace](https://doc.rust-lang.org/cargo/reference/workspaces.html)
+A package directory may contain both `src/lib.fl` and `src/main.fl` when its `package.fl` defines both a library target and an executable target:
 
-Zig 构建图可以组织多个模块和产物；Flurry 另以 package 定义名义归属与默认访问范围。[Zig 构建系统](https://ziglang.org/learn/build-system/)
+```text
+my_tool/
+├── package.fl
+└── src/
+    ├── lib.fl
+    ├── main.fl
+    └── core/
+        └── engine.fl
+```
 
-C 的翻译单元、C++ 的模块和命名空间都不能直接等同于这里的 umbrella；C/C++ 工程可以用 CMake 组织多个目标，但构建目标关系本身不建立 Flurry 式包内访问资格。[C 头文件](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html)、[C++ 模块](https://eel.is/c++draft/module.import)、[CMake 构建步骤](https://cmake.org/cmake/help/latest/command/add_custom_command.html)
+How `luna` interprets each target:
 
-## 运行时实现设计引导
+1. **Building the library target**: Selects `src/lib.fl` as the package root. Declarations in `src/lib.fl` live directly at the package root, and `src/core/engine.fl` becomes module `core.engine`.
+2. **Building the executable target**: Selects `src/main.fl` as the package root for the executable build instance. `src/main.fl`'s declarations live at that target's root rather than under a `main` submodule.
+3. **No accidental second package**: Merely placing an extra file named `lib.fl` or `main.fl` on disk never silently creates a second package identity; `package.fl` and the chosen build target determine the active root and source set before discovery runs.
 
-包依赖最终体现为生成程序实际引用的代码、数据及链接要求。工程成员关系没有额外运行时对象。
+### Implementation World Closure Example
 
-链接与实例缓存必须保留声明身份和构建输入。两个包重导出同一声明，不要求生成两份独立存储；两个真正不同的名义声明也不能因名称和布局相同而合并成一个语言类型。
+Suppose an umbrella contains three packages: `app`, `net`, and `experimental_ext`, where `app` depends on `net` but does **not** depend on `experimental_ext`:
 
-## 编译器实现引导
+```text
+umbrella/
+├── app/             (depends on: net)
+├── net/             (defines: pub trait Wire, pub struct Frame)
+└── experimental_ext/ (depends on: net; defines extra impls or tools)
+```
 
-luna 的构建层向编译过程交付包身份、根文件、源码集合、合法依赖和本次构建环境。实现可按以下步骤组织：
+- When compiling `app`, the implementation world contains only `app`, `net`, and their transitive dependencies (plus builtin packages). Any declarations or implementations inside `experimental_ext` are completely outside `app`'s world.
+- Conversely, if `app` *does* depend on `net` and `net` defines an `impl Wire for Frame`, that `impl` is part of `app`'s implementation world even if `app/src/main.fl` never writes `use net.Wire;`—removing a `use` statement never hides a real coherence conflict inside the dependency closure.
 
-1. 从选定目标取得所需的包与准备任务，不先把全部 umbrella 成员并为一个作用域。
-2. 为原始声明保留定义包与模块身份，使用导入边记录其他入口。
-3. 将可见性检查与 implementation 归属检查分别执行，不能用“名字可见”替代“允许定义该实现”。
-4. 对生成定义保持原阶段的线性可见性与整体 coherence 要求。
-5. 以实际消费的配置和依赖结果记录缓存依赖。
+### `open fn` Closure at the Package Boundary
 
-依赖集合大小为 P、依赖边数为 E 时，收集一个已知合法图中的可达集合可用 O(P + E)；配置求值、版本解算与代码检查另计。缺失依赖、非法访问和定义冲突应分别报告，不能统一降为模糊的“找不到包”。
+Because `open fn` dispersed template definitions close at the **package** boundary rather than across an entire umbrella:
+
+- All branches/specializations of an `open fn` defined inside package `model` must live inside `model`'s own modules.
+- Placing a sibling package `editor` in the same umbrella does **not** allow `editor` to add new dispersed branches to an `open fn` owned by `model`.
+- Similarly, each package's `open fn` set is fixed before downstream consumers invoke it, preserving modular compilation and incremental caching across package boundaries (see [Templates and Open Functions](../functions/templates.md)).
+
+### Creating a Distinct Local Nominal Type (`newtype`) vs. Re-exporting (`pub use`)
+
+When a downstream package wants local nominal ownership (for example, to define its own trait implementations without violating coherence), it defines a `newtype` wrapping the external type instead of merely re-exporting it:
+
+```flurry
+-- In package `facade` (which depends on `protocol`):
+use protocol.Packet;
+
+-- Re-export: keeps `protocol` as defining package; `facade` does NOT own `Packet`.
+pub use protocol.Packet as SharedPacket;
+
+-- Distinct nominal wrapper: `LocalPacket` IS owned by `facade`.
+pub newtype LocalPacket = Packet;
+
+fn wrap(p: Packet) -> LocalPacket {
+    p.as(LocalPacket)
+}
+```
+
+Here `SharedPacket == protocol.Packet` (same nominal identity), whereas `LocalPacket` is a brand-new nominal type owned by `facade` and constructed explicitly with `.as(LocalPacket)`.
+
+### Rejected Cross-Package Boundaries
+
+```flurry
+-- Inside package `editor`, which depends on `model`:
+
+-- Rejected 1: `internal_limit` has default package-internal visibility in `model`.
+-- use model.internal_limit;
+
+-- Rejected 2: `editor` cannot refer to an umbrella name as a path prefix.
+-- use workspace.model.default_limit;
+
+-- Rejected 3: `editor` cannot access a sibling package `tools` without an explicit dependency,
+-- even though `tools/` lives in the same umbrella directory.
+-- use tools.helper;
+```
+
+Each rejection enforces a distinct boundary: package encapsulation, absence of umbrella path prefixes, and explicit dependency declarations.
+
+### Host vs. Target Separation Across Build Instances
+
+When cross-compiling `editor` on an x86_64 Linux workstation for an AArch64 target:
+
+- `editor/package.fl` and any build scripts execute on the **host** environment (x86_64 Linux).
+- The compiled `editor` build instance records AArch64 as its **target** environment (`build.target`), while keeping host execution properties strictly separate.
+- If `editor` depends on `model`, `model` compiles under its own bound build instance for that target, and any `build.*` constants inside `model` reflect `model`'s bound build inputs.
+
+### Package Identity and Build Instance Summary
+
+```mermaid
+flowchart LR
+    Manifest["package.fl (comptime config)"] --> BuildInst["Build Instance (pkg_id + target + features + deps)"]
+    BuildInst --> RootSel["Select Root (src/main.fl or src/lib.fl)"]
+    RootSel --> ModTree["Module Tree & Package-Default Visibility"]
+    BuildInst --> ImplWorld["Closed Implementation World (for coherence & trait resolution)"]
+    ModTree --> Artifacts["Linked Target Artifact (canonical decl symbols)"]
+    ImplWorld --> Artifacts
+```
+
+### Diagnostic Classification Checklist
+
+When resolving package graphs and cross-package accesses, `luna` separates four distinct error classes so developers immediately see the true root cause:
+
+1. **Missing package dependency**: Source code references a package name not declared in the current package's dependency table (even if a directory with that name exists in the same umbrella).
+2. **Visibility violation**: The dependency exists and the target declaration exists, but its visibility is package-internal or `private` in the dependency package.
+3. **Coherence / orphan violation**: A package attempts to implement a foreign trait for a foreign type (including one imported via a local `use` alias or `pub use` re-export).
+4. **Root / target ambiguity**: A build invocation does not specify which root target applies when multiple build targets exist in a package manifest.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Cargo workspaces (Rust)**: Cargo workspaces coordinate multiple packages with shared lockfiles and settings; Flurry's umbrella plays a similar coordination role while keeping nominal ownership, default package visibility, and `open fn` closure strictly bounded per package. See [Cargo Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html).
+- **Zig build graphs**: Zig's build system connects modules and compilation artifacts programmatically; Flurry additionally uses the package boundary to define nominal ownership and default package-internal access scope. See [Zig Build System](https://ziglang.org/learn/build-system/).
+- **C and C++**: C translation units and headers, C++ namespaces and modules, and multi-target CMake builds do not directly equate to Flurry packages and umbrellas—linking multiple CMake targets in one build tree does not establish Flurry-style package-internal visibility or coherence ownership. See [C Header Files](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html), [C++ Module Imports](https://eel.is/c++draft/module.import), and [CMake Custom Commands](https://cmake.org/cmake/help/latest/command/add_custom_command.html).
+
+## Runtime Implementation Design Guide
+
+- **No runtime umbrella object**: Umbrella membership is purely a build-time organizational relationship and creates no runtime metadata or initialization code. Package dependencies appear at runtime solely as the actual compiled code, static data, and link dependencies referenced by the final target.
+- **Identity-preserving linking and caching**: Linker symbols and instance caches must track both canonical declaration identity and build-instance inputs:
+  - Two packages re-exporting the same original declaration share one canonical runtime definition and storage—never duplicated per re-export path.
+  - Conversely, two distinct nominal types from different packages (or different definitions) must never be conflated into one language type merely because they share the same source name and memory layout.
+
+## Compiler Implementation Guide
+
+`luna`'s build layer delivers to the compiler frontend a structured build-instance descriptor containing: package identity, selected root file, complete source set, resolved legal dependency interfaces, and build configuration environment. Implementation proceeds across five invariants:
+
+1. **Target-scoped package collection**: Gather only the packages and preparation tasks reachable from the selected build target(s); never merge all umbrella members into a single flat scope.
+2. **Canonical origin tracking**: Tag every original declaration with its defining package and module identity, recording re-exports strictly as import edges referencing that origin.
+3. **Separate visibility from ownership**: Check access permissions and trait-implementation coherence independently—being able to *name* a type via a public path never authorizes defining orphan implementations for it.
+4. **Uniform checks on generated definitions**: Subject code produced by build scripts or macros to the exact same package visibility, linear phase rules, and global coherence verification as handwritten sources.
+5. **Minimal dependency-driven cache keys**: Record only the configuration values and dependency outputs actually consumed by each build instance.
+
+For a validated dependency graph with $P$ packages and $E$ dependency edges, collecting the reachable package subgraph runs in $O(P + E)$ time (with configuration evaluation, version/graph resolution, and semantic checking accounted separately). Missing dependencies, illegal visibility accesses, and declaration conflicts must each produce distinct, actionable diagnostics rather than collapsing into a generic "package not found" error.

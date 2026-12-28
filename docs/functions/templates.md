@@ -1,14 +1,19 @@
-# 函数模板与测试模板
+# Function Templates and Test Templates
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/templates.md)
 
-多个定义可以共用一份签名。需要复用更多代码时，模板还可以建立局部上下文，再把使用者提供的正文接进去。
+## Introduction
 
-这两种用法有不同的复杂度。只想统一参数和结果时，不必先建立一个代码生成框架。
+Software routinely exhibits two distinct tiers of structural reuse across functions and tests:
 
-## 语法
+1. **Signature reuse**: Multiple functions share an identical parameter list, default values, return type, and behavioral contract, while each instance supplies its own implementation body.
+2. **Body and context reuse**: Multiple functions or tests share common setup, validation, error propagation, local runtime bindings, and teardown scaffolding, while each instance supplies a tailored inner body spliced into that shared context.
 
-~~~text
+Flurry separates these two tiers cleanly so simple signature sharing remains lightweight without introducing a full code-generation pipeline, while full body reuse builds directly on Flurry's typed CMTT (Contextual Modal Type Theory) quotation and splicing rules.
+
+## Syntax
+
+```text
 template_signature -> template fn id(parameter*) (-> result)? clauses?
 template_quote_signature -> template quote fn id(parameter*) (-> result)? clauses?
 template_function -> template fn id(parameter*) (-> result)? clauses? block
@@ -21,25 +26,43 @@ test_template_instance -> test id use expr block
 contextual_expr_type -> < runtime_binding* |- expr >
 splice_expr -> ~<expr>
 case_param -> case pattern
-~~~
+```
 
-这些产生式展示本篇使用的普通、inline 和 quote 函数形式。模板可复用所有非 comptime fn 的接口；具体实例仍需满足所用函数修饰及其原有契约。无主体的签名声明以分号结束。
+### Scope of Template Reuse
 
-## 正式定义
+- Templates may reuse interfaces of **any non-`comptime fn` function category** (plain `fn`, `inline fn`, `quote fn`, as well as effectful/verified variants).
+- Each concrete instance must still satisfy the semantic requirements and contracts of its own function modifier (`fn`, `inline fn`, or `quote fn`).
+- Bodyless signature-template declarations (`template_signature` and `template_quote_signature`) terminate with a semicolon (`;`).
+- A template declaration itself has **no executable entry point** and CANNOT be called directly; callers always invoke concrete instances defined via `use`.
 
-### 签名抽象
+#### Template Forms at a Glance
 
-简单模板提供参数、返回值及相关要求；实例提供主体。实例中的参数名字和依赖按照模板接口绑定，不靠运行时查表取得。
+| Template Form | Has Shared Body? | How Instance Supplies Body | Permitted Instance Modifiers |
+|---|---|---|---|
+| `template fn id(...) -> R;` | No (signature only) | `fn name use id { ... }` | `fn`, `inline fn`, `quote fn` (non-`comptime`) |
+| `template quote fn id(...) -> R;` | No (open-code arm interface) | Distributed `quote fn` + `case` branches | `quote fn` |
+| `template fn id(..., quote lambda body: <...>) -> R { ... ~<body> ... }` | Yes (CMTT splicing) | `fn name use id { ... }` binds `body` | `fn`, `inline fn`, `quote fn` (non-`comptime`) |
+| `template test id where body: <...>, ... { ... ~<body> ... }` | Yes (test fixture) | `test name use id { ... }` binds `body` | `test` |
 
-模板不因为复用签名就改变实例的函数类别。普通实例按普通规则调用，quote fn 实例保证代码接入。包含 comptime 参数，也不等于整个实例是 comptime fn。
+## Formal Definition
 
-模板实例继承的是接口中的参数、结果和约束。参数名在实例正文中指向本次接口绑定；函数名则属于实例自身。两份实例可以共享接口却具有不同主体、不同效果和不同的实现代码。
+### Signature Abstraction
 
-签名模板也可以保留显式 `defer` 注解。模板声明检查类型计算、默认值与契约，
-实例调用先取得 comptime 输入，再形成对应的参数和结果类型。模板自身没有
-可执行入口，不能直接调用。
+A simple signature template factors out parameters, defaults, return types, and contracts; each `use` instance supplies its concrete body:
 
-~~~flurry
+- **Direct interface binding**: Inside an instance body, parameter names and dependencies bind directly through the template's interface bindings—never via runtime lookup tables.
+- **Function category preservation**: Reusing a signature template NEVER alters the instance's own function category. A plain `fn` instance obeys ordinary call rules; an `inline fn` instance records inlining intent; a `quote fn` instance guarantees mandatory code splicing. Similarly, declaring a `comptime` parameter on a template does NOT turn instances into `comptime fn`s.
+- **Per-instance independence**: Instances inherit parameters, result types, and contracts; parameter names inside each instance body resolve to that instance's own fresh bindings, while the function name belongs to the instance itself. Two instances of the same template may have completely different bodies, different internal effects (within the shared signature's bounds), and independently generated machine code.
+
+#### Deferred (`defer`) Annotations in Signature Templates
+
+A signature template may preserve explicit `defer` type annotations that depend on earlier `comptime` parameters:
+
+- At template declaration time, the compiler checks the template's type computations, default expressions, and contracts.
+- When an instance is called, `comptime` inputs are resolved first, and the deferred parameter and result types are formed from those concrete inputs.
+- The template itself cannot be called directly.
+
+```flurry
 comptime fn Select(flag: bool) -> Type {
     if flag { bool } else { u8 }
 }
@@ -55,21 +78,38 @@ quote fn second use choose { value }
 fn run() -> bool {
     first(true) and second(false, .value = 9) == 9
 }
-~~~
+```
 
-`first(true)` 使用 bool 默认值；`second(false, .value = 9)` 显式提供 u8。
-`first(false)` 则拒绝：其 bool 默认值不满足本次形成的 u8 域。显式输入不会
-使声明端跳过默认表达式的合法性检查。未使用的模板也不能隐藏非法类型注解
-或契约。
+Tracing the calls above:
+- `first(true)` resolves `Select(true) = bool`, so the default `.value = true` matches `bool` and `first(true)` returns `true`.
+- `second(false, .value = 9)` resolves `Select(false) = u8`; the caller supplies `.value = 9` (of type `u8`), and `second` splices and returns `9u8`.
+- `first(false)` is **rejected**: `Select(false) = u8`, so the `bool` default `true` violates the formed `u8` domain.
 
-显式实例参数注解若与继承注解都形如 `defer T`，并且引用本实例同一个先前
-comptime 输入，则两者共享同一个待取得的 Type 身份。参数改名不改变这一点；
-两个不同输入不能仅因为某次调用恰好提供相同类型，就被当作定义端相等。
-其它延迟计算之间的显式注解兼容证明，以及带共享主体的延迟接口，仍未接通。
+Crucial declaration-time obligations:
+1. Supplying explicit arguments at a call site NEVER causes the declaration side to skip checking default-expression legality.
+2. An unused template CANNOT hide malformed type annotations or invalid contracts—template declarations are checked eagerly.
 
-默认回调也属于复用的接口。例如，下面的默认值构造一个回调；调用实例时，实例正文才调用它。两个 `apply` 各自建立 tactic lambda 边界，因此内层 `_0` 指内层接收的 `false`，不与外层 `_0` 共用参数。
+#### Explicit Instance Annotations with `defer T`
 
-~~~flurry
+If an explicit parameter annotation on an instance and the inherited template annotation both have the form `defer T` referencing the **same** earlier `comptime` input of that instance, they share the same deferred `Type` identity. Consistent alpha-renaming of parameters preserves this identity. Conversely, two distinct `comptime` inputs are NOT treated as equal at definition time merely because a particular call happens to pass the same `Type` to both. Compatibility proofs across arbitrary other deferred computations, as well as deferred interfaces on shared-body templates, remain unimplemented.
+
+```flurry
+template fn pass_deferred(comptime T: Type, value: defer T) -> defer T;
+
+-- Valid: both annotations refer to the same earlier comptime input (even under alpha-renaming).
+fn keep_deferred use pass_deferred { value }
+
+-- Rejected: an unused template cannot hide an illegal type annotation or malformed default.
+template fn broken_template(comptime flag: bool, .value: u8 = true) -> u8;
+```
+
+Even if zero functions ever write `use broken_template`, the compiler checks `broken_template` at declaration time and rejects the type mismatch between `u8` and `true`.
+
+#### Default Callbacks and Tactic Lambdas in Reused Signatures
+
+Default arguments—including default callbacks and tactic lambdas—are part of the reused template interface:
+
+```flurry
 fn apply(value: bool, lambda action: fn(bool) -> bool) -> bool {
     action(value)
 }
@@ -87,13 +127,20 @@ fn second use choose { action(value) }
 fn run() -> bool {
     first(true) and not second(false) and first(false, .action = always)
 }
-~~~
+```
 
-`run()` 返回 `true`。显式 `.action` 覆盖本次默认回调；签名克隆保留 tactic 的边界，模板参数和闭包捕获则映射到本实例的新鲜绑定。默认值形成仍需普通默认值的稳定性与终止性证据，复用签名不免除这些要求。
+`run()` evaluates to `true`. Observe how scoping and cloning work here:
+1. The default `.action` constructs a callback; each instance's body invokes `action(value)` only when that instance is called.
+2. Each `apply` call establishes its own tactic-lambda boundary: the inner `_0` refers to the `false` passed to the inner `apply`, never sharing a parameter with the outer `_0`.
+3. Passing `.action = always` explicitly overrides the default callback for that call.
+4. When cloning the template signature for `first` and `second`, tactic boundaries are preserved while template parameters and closure captures map cleanly to fresh bindings belonging to each instance.
+5. Default expressions still require standard stability and termination evidence—reusing a signature through a template never waives default-value rules.
 
-默认值内部也可以形成代码值并接入 runtime 端口：
+#### Quoted Code Inside Template Default Values
 
-~~~flurry
+A template's default argument expression may itself construct a comptime code value and splice it against a runtime port:
+
+```flurry
 template fn invert(
     seed: bool,
     .value: bool = do {
@@ -108,19 +155,26 @@ fn second_invert use invert { value }
 fn check_invert() -> bool {
     first_invert(false) and not second_invert(true)
 }
-~~~
+```
 
-`code` 是 comptime 代码值，其中 `seed` 是 runtime 上下文端口。隐式接入沿模板声明保存的词法关联连接到本实例的 `seed`，不按实例正文中新出现的同名变量重新查找。复制签名时，contextual 绑定、quote 内部绑定以及 pattern quote 的成功输出一并建立新鲜身份；显式 substitution 和单洞限制仍照常检查。这里接入的是默认值中的代码；函数主体仍由各实例提供。
+`check_invert()` returns `true`. Here:
+- `code` is a comptime code value whose runtime context port is `seed: bool`.
+- Implicit splicing follows the lexical association recorded in the template declaration, connecting `seed` directly to each instance's own `seed` parameter—it NEVER re-resolves by name against a newly declared variable named `seed` inside an instance body.
+- Cloning the signature creates fresh identities for contextual bindings, quote-internal bindings, and pattern-quote success outputs.
+- Explicit substitutions and the CMTT single-hole restriction are checked identically to ordinary code.
+- Only the default expression splices `code`; the function body itself is still supplied independently by `first_invert` and `second_invert`.
 
-不要把“使用模板定义一个函数”与“调用这个函数”混为一步。前者决定具体定义及其代码，后者才按该实例的普通或 quote 调用规则供应 runtime 输入。
+Always keep the two phases distinct: **defining** a function via `fn name use template` constructs the concrete function definition and its code, whereas **calling** `name(...)` supplies runtime arguments according to that instance's ordinary or `quote fn` call semantics.
 
-### 定义时供应子句输入
+### Supplying Clause Inputs at Definition Time
 
-`use template<...>` 在形成实例定义时绑定模板的子句输入。实参沿普通子句规则
-求值、按名称或位置归属，缺省输入在模板的定义环境中取得；后面的默认值可以
-使用前面已经取得的输入。这些值同时进入实例的参数类型、返回类型、契约和正文。
+An instance may bind template `where`-clause inputs at definition time using `use template<...>`:
 
-~~~flurry
+- Clause arguments are evaluated according to normal clause rules (positional or named).
+- Missing optional clause inputs evaluate their defaults in the **template's definition environment**; later defaults may refer to earlier resolved clause inputs.
+- Bound clause values propagate simultaneously into the instance's parameter types, return type, contracts, and body.
+
+```flurry
 template fn identity(value: T) -> T
 where T;
 
@@ -138,46 +192,111 @@ test {
     assumes keep_any<bool>(true);
     assumes invert(false) and retain(true);
 }
-~~~
+```
 
-`keep_flag` 的 Type 输入已经固定，调用时不再接收 `<bool>`；不带应用的
-`keep_any` 仍继承模板的泛型接口。显式空应用 `configured<>` 使用子句默认值，
-并把取得的值固定到该实例。普通值输入遵循自己的域，不限于 Type。
+Notice the three instantiation forms:
+1. **Partially or fully specialized (`use identity<bool>`)**: `keep_flag` fixes `T = bool` at definition time, so callers invoke `keep_flag(true)` without passing `<bool>`.
+2. **Unapplied (`use identity`)**: `keep_any` leaves the template's clause open and inherits the generic interface `keep_any<T>(value: T) -> T`.
+3. **Explicit empty application (`use configured<>`)**: `retain` triggers default evaluation for `.inverted` (`false`) and fixes that value into `retain`. Ordinary value clause inputs obey their declared domains and are not restricted to `Type`.
 
-形成实例时即检查模板的形成要求，未使用的实例也不能绕过它们。实参中的
-comptime 调用在外围环境中检查，不能预先假设尚未形成的实例契约。
-normal-form 输入保留原来的头与身份，不因绑定到模板参数就展开函数体。
-共享正文的模板遵循同样规则：固定子句输入先参与 contextual 接口形成，
-每个实例再取得自己的正文端口与局部绑定。
+#### Definition-Time Checking Rules
 
-### 基于 CMTT 的正文复用
-
-高级 template fn 通过 quote lambda 参数接收正文。代码接口与规则聚合见 [CMTT 模板接入](../cmtt/quote-functions-and-templates.md)。quote 保留代码，lambda 标记正文入口；模板可以先建立接口授予的 runtime 绑定，再通过 splice 接入用户正文。
-
-上下文只能包含 runtime 绑定。编译时元信息在自己的阶段处理，不能把全部模板描述都放进代码的 runtime 上下文。
-
-接入使用绑定对应，保留类型与依赖。默认通过合法的 implicit substitution 取得对应；无须每次把相同的映射手写一遍。两次实例化分别建立自己的局部身份，不能因为接口中的变量同名就共享存储。
-
-模板中的普通后续语句不自动成为退出清理。真正需要覆盖所有出口的责任仍使用资源与清理机制，不能依赖“写在 splice 后面就总会执行”。
-
-| 参与者 | 提供的内容 | 检查依据 |
+| Check | When Performed | Normative Rule |
 |---|---|---|
-| 模板声明 | 签名、共同主体、正文的 contextual 接口 | 参数阶段、局部依赖和代码接入规则 |
-| `fn name use template` | 本实例的正文 | 模板签名与授予正文的绑定 |
-| 实例的调用者 | 本次 runtime 实参及所需编译时输入 | 实例化后的调用接口与契约 |
+| Template formation constraints (`requires`) | At instance definition time | Even an unused instance cannot bypass formation requirements |
+| Comptime calls inside `use template<...>` args | In the enclosing environment | Cannot assume contracts of the not-yet-formed instance |
+| Normal-form type arguments (e.g., `Identity<u32>`) | At binding time | Retain original head and type identity; never unfold bodies |
+| Shared-body template clause specialization | Before body splicing | Fixed clause inputs form the contextual interface first; each instance then binds its body port and fresh locals |
 
-quote lambda 正文参数在定义实例时绑定，不是让每次 runtime 调用再传一份代码。模板私有局部变量也不自动全部暴露给正文；正文依其明确的上下文接口使用 runtime 绑定。
+#### Step-by-Step Clause Resolution for `use template<...>`
 
-### 测试正文
+When elaborating `fn inst use tmpl<args...> { body }`:
 
-template test 通过唯一一个锚定子句参数绑定测试正文。唯一性针对这一种参数角色，不禁止其他允许的子句输入。
+1. **Evaluate explicit clause arguments**: Evaluate all positional and named arguments inside `<args...>` in the enclosing definition environment.
+2. **Resolve missing optional defaults**: Evaluate any omitted optional clause defaults sequentially in the **template's definition environment**, allowing later defaults to reference earlier resolved clause values.
+3. **Check formation requirements**: Verify every `requires` clause of the template immediately—even if `inst` is never called anywhere in the program.
+4. **Substitute into interface and context**: Propagate fixed clause values into parameter types, return type, contracts, and (for shared-body templates) the contextual type `< runtime_binding* |- Result >`.
+5. **Preserve normal-form identity and open clauses**: Normal-form arguments such as `Identity<u32>` keep their head without unfolding; if `<...>` was omitted entirely (`use tmpl`), unbound clauses stay open as generic parameters of `inst`.
 
-模板提供初始化和合法上下文，测试正文在该上下文下检查；实例退出沿实际控制路径清理。一个普通测试不需要为了获得相同的资源清理而先变成模板。
+```flurry
+pure comptime fn Tag<T> -> Type { T }
 
-测试模板的 `meta.List<T>` 变参按元素域 T 接收普通 comptime 值，
-不专门限制为 Type 列表。展开列表保留元素顺序；完整列表可直接具名传入：
+template fn box_tag(value: T) -> T
+where T;
 
-~~~flurry
+-- Retains the normal-form head `Tag<u32>` rather than unfolding it to `u32`.
+fn keep_tagged use box_tag<Tag<u32>> { value }
+
+template fn positive_only(value: u32) -> u32
+where limit: u32, requires limit > 0;
+
+-- Rejected immediately at definition time even if `bad_instance` is never called.
+fn bad_instance use positive_only<0> { value }
+```
+
+### CMTT-Based Body Reuse
+
+An advanced `template fn` with a body block receives the instance's body through a `quote lambda` parameter (see [CMTT Template Splicing](../cmtt/quote-functions-and-templates.md) for the complete formal splicing rules):
+
+- `quote` preserves the supplied body as a typed comptime code value.
+- `lambda` marks that parameter as the instance's body entry slot (bound by the `block` after `fn name use template`).
+- Inside the template body, the template establishes any shared setup and runtime bindings granted by the contextual type `< runtime_binding* |- Result >`, then splices the user body with `~<body>`.
+
+#### Key Semantic Invariants of Body Reuse
+
+1. **Runtime-only code contexts**: The context `< runtime_binding* |- Result >` may contain **runtime bindings only**. Comptime metadata belongs in comptime parameters or clauses—never stuffed into a runtime code context.
+2. **Typed binding correspondence**: Splicing connects each contextual binding by identity, type, and dependency. Standard cases rely on valid implicit substitution so authors do not rewrite identical substitution maps manually.
+3. **Instance isolation**: Two instances of the same shared-body template establish completely independent local identities. Having the same binding name in the contextual interface NEVER shares runtime storage between instances.
+4. **Post-splice statements are NOT automatic cleanup**: Ordinary statements written after `~<body>` run only if `~<body>` completes normally and falls through. If `~<body>` returns early, propagates `null` (`?`), propagates an error (`!`), or aborts via an effect, post-splice statements do NOT run. Cleanup that must cover every exit MUST use deterministic resource ownership (`Drop`).
+5. **Definition-time binding of `quote lambda`**: The `quote lambda` body parameter binds once when defining `fn name use template { ... }`—callers of `name(...)` never pass code at runtime.
+6. **Strict encapsulation of template locals**: Private local variables declared inside the template are NOT exposed to the instance body unless explicitly declared in the `quote lambda` contextual type.
+
+#### Roles and Verification Responsibilities
+
+| Participant | Supplies | Verified Against |
+|---|---|---|
+| Template declaration | Signature, shared control-flow body, and contextual interface of `quote lambda` | Parameter stages, local dependencies, single-hole and CMTT splicing rules |
+| Instance (`fn name use template`) | Instance-specific body block (and optional clause arguments) | Template signature, formation constraints, and bindings explicitly granted by the contextual type |
+| Instance caller | Runtime call arguments (and any remaining comptime/clause inputs) | Instantiated function signature, error/effect rows, and contracts |
+
+#### Execution Trace: Normal Exit vs. Early Exit in Shared-Body Templates
+
+When a shared-body template splices `~<body>` after acquiring local resources (such as `trace: RequestTrace`), every exit path traverses one unified cleanup graph:
+
+| Path | Setup Runs? | Spliced Body Runs? | Post-Splice Statements Run? | Template `Drop` Locals Clean Up? |
+|---|---|---|---|---|
+| Normal completion of `~<body>` | Yes | Yes | Yes | Yes (reverse order) |
+| Early exit before `~<body>` (e.g., `request?` is `null`) | Yes | No | No | Yes (for all initialized locals) |
+| Early exit inside `~<body>` (`return`, `?`, `!`) | Yes | Partially (up to exit) | **No** | Yes (body locals first, then template locals) |
+
+Because post-splice statements are bypassed whenever `~<body>` exits early, universal cleanup MUST be attached to owned local values implementing `Drop`.
+
+The following standalone rejection highlights the runtime-only restriction on contextual code types:
+
+```flurry
+-- Rejected: CMTT code contexts hold runtime bindings only; comptime inputs belong
+-- in ordinary comptime parameters or where clauses, never inside `< ... |- ... >`.
+template fn invalid_comptime_context(
+    quote lambda body: < comptime scale: u32 |- u32 >,
+) -> u32 {
+    ~<body>
+}
+```
+
+### Test Bodies
+
+A `template test` packages reusable test fixtures, initialization, and teardown around a test body:
+
+- `template test` binds the instance's test body through **exactly one anchored clause parameter** (for example, `where body: < counter: *u32 |- void >`).
+- Uniqueness applies specifically to this anchored body-parameter role; the template may freely declare additional non-body clause parameters (optional flags, variadic lists, requirements, etc.).
+- The template establishes initialization and valid runtime context, checks the test body against that context, and cleans up resources along every actual exit path.
+- An ordinary `test { ... }` block already has deterministic resource cleanup; turning a test into a template is solely for sharing fixture scaffolding, never a prerequisite for `Drop`.
+
+#### Variadic `meta.List<T>` Clause Parameters on Test Templates
+
+A `template test` may declare variadic `meta.List<T>` clause parameters accepting ordinary comptime values of any element domain `T` (not restricted to `Type` lists). Spreading preserves element order, and a complete list may be supplied directly by name:
+
+```flurry
 template test samples
 where body: <|- void>, ...values: meta.List<u8>,
     .valid: bool = values.len() == 2 and values[0] == 7 and values[1] == 9,
@@ -188,20 +307,39 @@ where body: <|- void>, ...values: meta.List<u8>,
 
 test collected use samples<7, ...[9]> {}
 test supplied use samples<.values = [7, 9]> {}
-~~~
+```
 
-默认子句在收集完成后读取列表。空收集得到相应域的空列表；嵌套列表仍是
-普通元素。域不匹配或同时提供完整列表和待收集元素时拒绝，不静默转换或合并。
+Normative rules for variadic list clauses on templates:
+1. Dependent defaults (such as `.valid`) evaluate **after** variadic collection finishes and read the completed list.
+2. An empty collection produces an empty `meta.List<T>` of the declared element domain `T`.
+3. Nested lists are treated as ordinary elements of their domain rather than flattened implicitly.
+4. Domain mismatches (e.g., passing a `bool` into `meta.List<u8>`) or simultaneously providing a named full list (`.values = ...`) AND positional collected elements are **rejected** without silent conversion or merging.
 
-### 分散定义的衔接
+#### Test Template Clause Matrix
 
-template 的 open code 能力还可以组织多入口规则集合，通过 quote fn 与函数级模式表达 quoted arm。模式、成功绑定及主体需要一起交付，不能把同名局部变量当作已有绑定关系。该机制适合编译器 pass 的大量规则等场景；完整分工见[函数级模式与分散定义](pattern-functions.md)。
+| Clause Feature on `template test` | Allowed? | Normative Rule |
+|---|---|---|
+| Exactly one anchored body parameter (`where body: <... \|- void>`) | Yes (required) | Binds the test instance's block body |
+| Two anchored body parameters | **No** | Anchored test-body role is strictly unique |
+| Additional optional / positional / variadic clauses (`...xs: meta.List<T>`) | Yes | Evaluated at test definition time; defaults see finished collection |
+| Empty variadic collection (`use tmpl<>`) | Yes | Yields empty `meta.List<T>` with declared element domain `T` |
+| Nested lists (`meta.List<meta.List<u8>>`) | Yes | Inner lists remain ordinary list elements without implicit flattening |
+| Mixing `.values = [...]` with positional variadic elements | **No** | Rejected without silent merging |
+| Element outside declared domain `T` | **No** | Rejected without silent coercion |
 
-## 常见示例
+### Connecting to Distributed Definitions
 
-### 只共用签名
+A template's open-code capability can also organize multi-entry rule sets by combining `template quote fn` interfaces with `quote fn` + function-level `case` patterns (`quoted arm`):
 
-~~~flurry
+- Each rule delivers its pattern, exported success bindings, and body together as one coherent unit.
+- A same-named local variable in an enclosing scope NEVER fabricates a pattern-to-body binding link.
+- This pattern is intended for large rule sets such as compiler passes; see [Function-Level Patterns and Distributed Definitions](pattern-functions.md) for the complete specification of distributed arms and coverage checking.
+
+## Common Examples
+
+### Sharing Only a Signature
+
+```flurry
 template fn unary_u32(value: u32) -> u32;
 
 fn doubled use unary_u32 {
@@ -215,13 +353,15 @@ quote fn doubled_code use unary_u32 {
 test {
     println("{} {}", doubled(6), doubled_code(6));
 }
-~~~
+```
 
-两个结果都是 `12`。doubled_code 的应用必须展开；模板本身没有把 doubled 改成 quote fn。
+**Output:** `12 12`.
 
-### 同一签名的普通与 inline 实例
+`doubled_code` must expand via code splicing at its call site, while `doubled` remains an ordinary runtime function—using `unary_u32` never converts `doubled` into a `quote fn`.
 
-~~~flurry
+### Plain and `inline` Instances Sharing a Contract
+
+```flurry
 template fn bounded(value: u32, limit: u32) -> result: u32
 where ensures result <= limit;
 
@@ -240,13 +380,26 @@ inline fn zero use bounded {
 test {
     println("{} {}", clamp(20, 8), zero(20, 8));
 }
-~~~
+```
 
-输出 `8 0`。两个主体都必须兑现 result 不超过 limit 的保证；inline 只改变该实例的内联意向。若把 clamp 的主体直接改为 value，输入 value 大于 limit 时便违背共享接口。
+**Output:** `8 0`.
 
-### 模板建立局部上下文
+Both `clamp` and `zero` inherit and must prove the postcondition `ensures result <= limit`. Marking `zero` as `inline fn` records inlining intent for that instance only. Replacing `clamp`'s body with `value` would be rejected because `value > limit` violates the shared postcondition.
 
-~~~flurry
+### Directly Calling a Template Is Rejected
+
+Continuing with `unary_u32`:
+
+```flurry
+-- Rejected: a template has no executable entry point and cannot be called directly.
+fn invalid_direct_template_call() -> u32 {
+    unary_u32(6)
+}
+```
+
+### Template Establishing Local Context
+
+```flurry
 template fn with_adjusted(
     value: u32,
     quote lambda body: < adjusted: u32 |- u32 >,
@@ -262,13 +415,17 @@ fn doubled_adjusted use with_adjusted {
 test {
     println("{}", doubled_adjusted(20));
 }
-~~~
+```
 
-输出 `42`。body 在模板授予的 adjusted 下检查；调用 doubled_adjusted 时只提供实例接口中的 value，不再手工传入一份 body。模板接入将 adjusted 对应到本次建立的局部值。
+**Output:** `42`.
 
-### 两个实例不共享模板局部变量
+The body `adjusted * 2` is checked against the contextual interface `< adjusted: u32 |- u32 >`. Callers of `doubled_adjusted(20)` pass only the runtime parameter `value`—never a `body` code argument. Splicing connects `adjusted` to the `let adjusted = value + 1` created during that call.
 
-~~~flurry
+### Two Instances Do Not Share Template Locals
+
+Continuing with `with_adjusted`:
+
+```flurry
 fn keep_adjusted use with_adjusted {
     adjusted
 }
@@ -278,15 +435,17 @@ test {
     let second = keep_adjusted(5);
     println("{} {}", first, second);
 }
-~~~
+```
 
-输出 `42 6`。第二个实例不会读取前一个实例的 adjusted。
+**Output:** `42 6`.
 
-### 带提前失败与清理的共同主体
+Each instance gets its own local `adjusted` binding; `keep_adjusted` never observes `doubled_adjusted`'s state.
 
-下面的模板为每次请求建立一个有清理行为的局部对象。只有输入存在时，才向具体正文提供 number。
+### Shared Body with Early Failure and Deterministic Cleanup
 
-~~~flurry
+This template creates a traced local resource for every request and binds `number` for the user body only when the optional input is present:
+
+```flurry
 struct RequestTrace {
     id: u32,
 }
@@ -329,27 +488,35 @@ test {
         null => println("absent"),
     }
 }
-~~~
+```
 
-输出依次为 `halve 8`、`finish request 1`、`result 4`、`finish request 1`、`absent`。第二次在共同主体中传播缺失，正文不执行，trace 仍须清理。number 只在成功路径绑定，因此正文不能接入缺失路径。
+**Output:**
+1. `halve 8`
+2. `finish request 1`
+3. `result 4`
+4. `finish request 1`
+5. `absent`
 
-这个例子只需要模板提供一个正文入口。无需把两个普通处理函数组织成 open code 规则集合。
+On the second call (`clamp_request(null)`), `request?` propagates `null` before `~<body>` is reached: the user body never executes, yet `trace` still runs its `Drop` cleanly. Because `number` is only bound on the present path, the user body is structurally unreachable on the `null` path.
 
-### 正文只能使用公开的上下文
+Notice also that this scenario needs only a single body entry point—there is no need to model `halve_request` and `clamp_request` as an open-code rule collection.
 
-接续 checked_request，以下是拒绝例：
+### Bodies May Access Only Exposed Context Bindings
 
-~~~flurry
+Continuing with `checked_request`, the following is a standalone rejected example:
+
+```flurry
+-- Rejected: `trace` is a private local of checked_request, not in `< number: u32 |- u32 >`.
 fn inspect_template_local use checked_request {
     trace.id
 }
-~~~
+```
 
-trace 是模板内部局部变量；正文接口只提供 number。模板中存在一个同名变量，不意味着正文已经获得它的绑定。扩大接口必须明确改变 contextual 类型及实际交付，而不是让文本拼接绕过检查。
+The existence of a local variable named `trace` inside `checked_request` does NOT expose it to instance bodies. Expanding what a body may see requires explicitly updating the contextual type and its delivered bindings—never bypassing hygiene via textual splicing.
 
-### 测试模板提供上下文
+### Test Template Providing Context
 
-~~~flurry
+```flurry
 template test with_counter
 where body: < counter: *u32 |- void >
 {
@@ -362,26 +529,30 @@ where body: < counter: *u32 |- void >
 test increment use with_counter {
     counter.* += 1;
 }
-~~~
+```
 
-输出 `final 1`。body 是唯一锚定子句参数，counter 是正文可用的 runtime 绑定。测试退出时按实际路径处理局部值；若正文提前离开，不能把后面的 println 当作保证执行的清理动作。
+**Output:** `final 1`.
 
-### 每个测试有自己的初始化
+Here `body` is the single anchored clause parameter, and `counter: *u32` is the runtime binding granted to the test body. Exit cleanup follows actual control flow: if a test body exits early (for example via `return` or `?`/`!`), the `println("final {}", value)` statement after `~<body>` is skipped and MUST NOT be relied upon as guaranteed teardown.
 
-~~~flurry
+### Each Test Instance Gets Independent Initialization
+
+Continuing with `with_counter`:
+
+```flurry
 test increment_twice use with_counter {
     counter.* += 1;
     counter.* += 1;
 }
-~~~
+```
 
-接续 with_counter，这个测试单独输出 `final 2`。它的初值仍为 0，不承接 increment 测试的状态；两个测试的总体运行次序由测试执行机制决定，本例不依赖它们的先后。
+This test independently outputs `final 2`. Its `value` starts fresh at `0` without inheriting any state from `increment`. Overall test execution ordering is determined by the test runner, and neither test depends on running before the other.
 
-### 测试模板也保留资源退出
+### Test Templates Preserve Resource Cleanup
 
-接续 RequestTrace：
+Continuing with `RequestTrace`:
 
-~~~flurry
+```flurry
 template test traced_test
 where body: < |- void >
 {
@@ -392,38 +563,307 @@ where body: < |- void >
 test prints_message use traced_test {
     println("test body");
 }
-~~~
+```
 
-该测试输出 `test body`、`finish request 2`。空 contextual 接口表示正文不需要模板局部绑定，不表示代码纯或没有 runtime 行为。清理来自 trace 的责任，不来自一条放在 splice 后面的普通语句。
+**Output:** `test body`, then `finish request 2`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+An empty contextual interface `< |- void >` means only that the test body needs no template-local bindings—it does NOT mean the body is pure or free of runtime effects. Teardown runs because `trace` owns a `Drop` responsibility, not because of an ordinary statement placed after `~<body>`.
 
-C++ 函数模板按模板实参形成函数实例；C 的函数式宏替换预处理 token。Flurry 的签名模板与带绑定上下文的正文接入分别承担接口复用和代码复用，不能只按文本替换理解。[C++ function templates](https://eel.is/c++draft/temp.fct)、[C11 §6.10.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
+### Rejected Variadic Clause Mixing on a Test Template
 
-Rust 宏与 Zig comptime 可承担各自语言中的代码组织任务；Flurry 的这套模板不是它们的同名机制，其正文必须兑现明确的 CMTT 上下文及接入限制。[Rust macros](https://doc.rust-lang.org/reference/macros.html)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)
+Continuing with `samples` from the Formal Definition section:
 
-## 运行时实现设计引导
+```flurry
+-- Rejected: cannot combine named full-list `.values` with positional collected elements.
+test mixed_invalid use samples<7, .values = [9]> {}
 
-模板实例交付检查后的函数或测试主体。运行时无需查找模板定义，也不把正文作为源码字符串解释。
+-- Rejected: `true` does not satisfy the `u8` element domain of `meta.List<u8>`.
+test domain_invalid use samples<true, 9> {}
+```
 
-模板建立的局部值与用户正文共享本实例的合法绑定关系。接入后仍按真实控制流计算、返回和清理；不因为代码来自两个定义位置，就执行两套互不知情的析构。
+### Empty Collection and Nested Lists in `template test`
 
-函数级分支可实现为匹配决策结构；quote arm 则在接入后成为目标匹配的一部分。布局或代码共享不得把一个分支引入的绑定交给另一个未成功匹配的分支。
+```flurry
+template test matrix_case
+where
+    body: <|- void>,
+    ...rows: meta.List<meta.List<u8>>,
+    .row_count: usize = rows.len(),
+{
+    ~<body>;
+}
 
-## 编译器实现引导
+-- Empty collection yields an empty `meta.List<meta.List<u8>>` (`row_count == 0`).
+test empty_matrix use matrix_case<> {}
 
-### 签名与正文
+-- Nested lists are preserved as elements rather than flattened.
+test two_rows use matrix_case<[1, 2], [3, 4]> {}
+```
 
-1. 确定模板及其实参，检查实例所属的非 comptime 函数类别。
-2. 建立签名绑定映射，实例主体在该接口下检查。
-3. 若存在 quote lambda 正文参数，取得代码描述及其 contextual 接口。
-4. 在模板建立绑定的位置取得对应，检查类型、依赖及单洞要求。
-5. 以绑定替换接入，交付完整控制流，再执行普通函数的资源和契约检查。
+### Why Post-Splice Statements Are Not Guaranteed Teardown
 
-模板缓存保留定义、实例类别、语义输入及上下文接口；不能只用 body 的文字内容作为身份。诊断同时指出模板接入点、实例正文和失败的绑定关系。
+Continuing with `RequestTrace`:
 
-### 分散规则
+```flurry
+template fn guarded_step(
+    value: ?u32,
+    quote lambda body: < n: u32 |- ?u32 >,
+) -> ?u32 {
+    let trace = RequestTrace { id: 9 }
+    let n = value?;
+    let out = ~<body>;
+    println("after splice");
+    out
+}
 
-分散实例先按模板身份与所属 package 归组，再向目标交付带绑定关系的规则。模板实例形成过程与目标匹配结构的覆盖、效果及资源检查分别执行，详见[函数级模式的编译器引导](pattern-functions.md#编译器实现引导)。
+fn bail_early use guarded_step {
+    if n == 0 {
+        return null;
+    }
+    n + 1
+}
 
-普通模板的检查可以把正文接入视为一个带前后接口的节点：进入时提供声明的 runtime 绑定，退出时接收目标结果及状态变换。所有来自模板和正文的局部责任最终在同一份控制流中检查，不能各自生成一份互不知情的清理。
+test {
+    let _ = bail_early(0);
+}
+```
+
+**Output:** `finish request 9`.
+
+Because `bail_early(0)` executes `return null` inside the spliced body, `"after splice"` is skipped—yet `trace`'s `Drop` still runs unconditionally before `bail_early` returns.
+
+### Rejected: Multiple Anchored Body Parameters on `template test`
+
+```flurry
+-- Rejected: `template test` permits only one anchored test-body clause parameter.
+template test invalid_two_bodies
+where
+    first: <|- void>,
+    second: <|- void>,
+{
+    ~<first>;
+}
+```
+
+### Clause Specialization on a Shared-Body Template
+
+When a shared-body template declares `where` clause parameters, `use template<...>` binds those clause values first, forms the contextual interface, and then splices each instance's body into its own fresh local bindings:
+
+```flurry
+template fn scaled_pipeline(
+    value: u32,
+    quote lambda body: < scaled: u32 |- u32 >,
+) -> u32
+where factor: u32, requires factor > 0
+{
+    let scaled = value * factor;
+    ~<body>
+}
+
+fn triple_plus_one use scaled_pipeline<3> {
+    scaled + 1
+}
+
+fn five_times_minus_two use scaled_pipeline<5> {
+    scaled - 2
+}
+
+test {
+    println("{} {}", triple_plus_one(4), five_times_minus_two(4));
+}
+```
+
+**Output:** `13 18`.
+
+Here `factor` is resolved and verified (`3 > 0`, `5 > 0`) at each instance's definition site. Neither caller supplies `<3>` or `<5>` at runtime, and each instance receives its own independent local `scaled` binding.
+
+### Error Propagation (`!E T`) Inside Shared-Body Templates
+
+When a shared-body template and its spliced instance body share an error row, both template-owned locals and user-body locals participate in one unified cleanup graph along both normal and error exits:
+
+```flurry
+enum ValidateErr {
+    OutOfRange,
+}
+
+struct ScopeGuard {
+    label: u32,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(*self) {
+        println("drop guard {}", self.label.*);
+    }
+}
+
+template fn checked_range(
+    input: u32,
+    quote lambda body: < valid: u32 |- !ValidateErr u32 >,
+) -> !ValidateErr u32 {
+    let outer = ScopeGuard { label: 1 }
+    if input > 100 {
+        error ValidateErr.OutOfRange
+    }
+    let valid = input;
+    ~<body>
+}
+
+fn require_even use checked_range {
+    let inner = ScopeGuard { label: 2 }
+    if valid % 2 != 0 {
+        error ValidateErr.OutOfRange
+    }
+    valid / 2
+}
+
+test {
+    let a = require_even(10)! { ValidateErr.OutOfRange => 0 };
+    let b = require_even(11)! { ValidateErr.OutOfRange => 0 };
+    let c = require_even(120)! { ValidateErr.OutOfRange => 0 };
+    println("{} {} {}", a, b, c);
+}
+```
+
+**Output trace:**
+1. `require_even(10)`: `drop guard 2`, then `drop guard 1` (normal completion returns `5`).
+2. `require_even(11)`: `drop guard 2`, then `drop guard 1` (error raised inside spliced body unwinds `inner` first, then `outer`).
+3. `require_even(120)`: `drop guard 1` only (error raised before `~<body>`; `inner` was never constructed).
+4. `5 0 0`.
+
+### Combining Default Arguments and Function Modifiers Across Instances
+
+```flurry
+template fn stepped(value: u32, .delta: u32 = 1) -> u32;
+
+fn add_step use stepped {
+    value + delta
+}
+
+inline fn sub_step use stepped {
+    if value > delta { value - delta } else { 0 }
+}
+
+quote fn mul_step use stepped {
+    value * delta
+}
+
+test {
+    println("{} {} {}", add_step(10), sub_step(10, .delta = 3), mul_step(10, .delta = 4));
+}
+```
+
+**Output:** `11 7 40`.
+
+All three instances reuse the exact same parameter signature and default `.delta = 1` while preserving their distinct execution categories: `add_step` is an ordinary function, `sub_step` records inlining intent, and `mul_step` must splice at its call site.
+
+### Rejected: `comptime fn` Cannot Instantiate a Function Template
+
+Continuing with `stepped`:
+
+```flurry
+-- Rejected: templates reuse non-comptime function interfaces only;
+-- a `comptime fn` cannot be defined via `use stepped`.
+comptime fn bad_comptime_instance use stepped {
+    value + delta
+}
+```
+
+### Multi-Binding Contextual Interface in a Shared-Body Template
+
+A shared-body template may grant multiple runtime bindings simultaneously in its `quote lambda` contextual type, preserving exact types and mutability/pointer contracts for every binding:
+
+```flurry
+template fn with_bounds(
+    low: u32,
+    high: u32,
+    quote lambda body: < min_val: u32, max_val: u32 |- u32 >,
+) -> u32 {
+    let min_val = if low <= high { low } else { high };
+    let max_val = if low <= high { high } else { low };
+    ~<body>
+}
+
+fn span_width use with_bounds {
+    max_val - min_val
+}
+
+fn midpoint use with_bounds {
+    min_val + (max_val - min_val) / 2
+}
+
+test {
+    println("{} {}", span_width(14, 4), midpoint(14, 4));
+}
+```
+
+**Output:** `10 9`.
+
+Both `span_width` and `midpoint` receive normalized `min_val` and `max_val` bindings established by `with_bounds`, while the raw template parameters `low` and `high` remain private unless explicitly exposed in the contextual type:
+
+```flurry
+-- Rejected: `low` is not listed in `< min_val: u32, max_val: u32 |- u32 >`.
+fn bad_raw_param use with_bounds {
+    low
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **C++ function templates**: C++ function templates instantiate parameterized definitions from template arguments ([C++ function templates](https://eel.is/c++draft/temp.fct)). Flurry separates signature-only reuse (`template fn ...;`), definition-time clause specialization (`use template<...>`), and typed CMTT body splicing (`quote lambda`), avoiding untyped post-instantiation name lookup.
+- **C function-like macros**: C macros perform lexical token replacement before type checking ([C11 §6.10.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)). Flurry's templates check contextual types, hygiene, and contracts on the template itself before splicing.
+- **Rust macros and Zig `comptime`**: Rust macros ([Rust macros](https://doc.rust-lang.org/reference/macros.html)) and Zig `comptime` ([Zig comptime](https://ziglang.org/documentation/master/#comptime)) each provide code-organization mechanisms within their own models. Flurry's function and test templates are governed specifically by CMTT's runtime-only contextual interfaces and single-hole splicing rules rather than token-tree expansion or general AST rewrites.
+
+## Runtime Implementation Guide
+
+1. **Zero runtime template overhead**: Every template instance delivers an ordinary compiled function or test body. The runtime never looks up template declarations and never parses or interprets body source text.
+2. **Unified control-flow and cleanup graph**: After splicing, template-created locals and user-body locals inhabit one coherent control-flow and ownership graph. Early returns, error propagations, and normal exits run one unified reverse-order destructor plan rather than two mutually unaware cleanup regimes.
+3. **Pattern branches and quoted arms**: Function-level branches lower to unified matching decision structures; spliced `quote arm` rules integrate directly into the target match. Code sharing or layout optimization MUST NEVER expose bindings produced by one matched arm to an unmatched arm.
+
+## Compiler Implementation Guide
+
+### Signatures and Bodies
+
+1. **Resolve template and instance category**: Resolve the template declaration and any `use template<...>` clause arguments, and verify that the instance's function category is a legal non-`comptime fn` kind.
+2. **Build signature binding map**: Clone signature parameters, defaults, deferred annotations, and contracts with fresh identities; check the instance body against that mapped interface.
+3. **Acquire `quote lambda` body code**: When the template carries a `quote lambda` body parameter, capture the instance body as a typed code value together with its declared contextual interface.
+4. **Check contextual correspondence and holes**: At the template's splice site, match every required contextual binding against the template's live runtime bindings, checking types, dependencies, and the CMTT single-hole rule.
+5. **Splice and verify unified CFG**: Substitute bindings hygienically to produce the complete instance control-flow graph, then run standard FCU elaboration, resource verification (`fcu_verify`), and contract checking over the unified body.
+
+**Caching and diagnostics**:
+- Template instantiation caches MUST key on `(template_def, instance_category, semantic_clause_inputs, contextual_interface)`—never on the raw source text of the body alone.
+- Diagnostics MUST report three correlated spans whenever splicing or binding fails: the template splice point, the instance body site, and the mismatched binding relationship.
+
+| Cache / Diagnostic Element | Why It Is Required |
+|---|---|
+| `template_def` | Distinguishes two templates that happen to share identical surface signatures |
+| `instance_category` (`fn` / `inline fn` / `quote fn`) | Prevents conflating ordinary call lowering with mandatory `quote fn` splicing |
+| `semantic_clause_inputs` | Preserves normal-form heads and value domains rather than collapsing by layout or text |
+| `contextual_interface` | Tracks exact runtime binding identities, types, and dependencies |
+| Three-span error reporting | Links the template's `~<body>` splice site, the instance's `use` body, and the failing binding/contract |
+
+### Distributed Rules
+
+- Group distributed instances first by canonical `(template_identity, owning_package)`, then deliver their bound `arm` rules to the target site.
+- Keep template-instance formation cleanly separated from target-site exhaustiveness, effect, and resource verification (see [Compiler Implementation Guide for Pattern Functions](pattern-functions.md#compiler-implementation-guide)).
+- During checking of an ordinary shared-body template, model the `~<body>` splice as a structured boundary node: entry provides the declared runtime bindings and their ownership states, and exit receives the body's result value plus post-execution state transitions. All local responsibilities originating from both template scaffolding and spliced user body are then verified together in one unified CFG so cleanup edges remain exact across every normal and abrupt exit.
+
+#### Structured Boundary-Node Model for `~<body>`
+
+| Boundary Edge | Information Carried Across the Node | Verification Invariant |
+|---|---|---|
+| Entry into `~<body>` | Live runtime bindings declared in `< runtime_binding* \|- Result >`, plus their current ownership/reachability states | Private template locals not listed in `< ... \|- ... >` remain inaccessible to the body |
+| Normal exit from `~<body>` | Result value of type `Result`, plus updated post-body states of any referenced pointers or consumed context bindings | Result flows into template continuation; body locals have already finalized in reverse order |
+| Abrupt exit from `~<body>` (`return`, `?`, `!`, effect abort) | Error/return payload plus residual live template locals | Post-splice template statements are skipped; body locals drop first, followed by live template locals in reverse order |
+| Unreached `~<body>` (early exit before splice) | No body locals constructed | Only template locals initialized prior to the early exit are dropped |
+
+Modeling `~<body>` in this way guarantees that hygienic name scoping, reachability tracking, and deterministic `Drop` elaboration remain completely uniform between handwritten functions and template-instantiated functions.
+
+### Choosing the Right Reuse Mechanism
+
+| Engineering Need | Recommended Construct | Why |
+|---|---|---|
+| Share only parameter types, defaults, return type, and contracts | `template fn id(...) -> R;` | Lightweight signature reuse with no code-splicing overhead |
+| Share setup, validation, local bindings, and teardown across bodies | `template fn id(..., quote lambda body: <...>)` | Checked CMTT splicing into one unified control-flow and cleanup graph |
+| Share reusable test fixtures and variadic comptime test matrices | `template test id where body: <...>` | Isolates initialization per test instance with deterministic `Drop` |
+| Organize many distributed pattern-matching rules across one package | `template quote fn` + `quote fn (case ...)` | Keeps each rule's pattern, success bindings, and body cohesive as an `arm` |
+| Guarantee call-site expansion of a single parameterized helper | `quote fn` | Enforces compile-time splicing without template scaffolding |

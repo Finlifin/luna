@@ -1,36 +1,141 @@
-# newtype 与 typealias
+# `newtype` and `typealias`
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/user-defined-types/newtype-and-typealias.md)
 
-typealias 给已有类型另一个名字。newtype 建立需要独立区分的类型，同时保持与底层类型的直接表示关系。这种"零成本抽象边界"的思路源自 Haskell 的 newtype 概念：在不引入运行时开销的前提下获得类型系统层面的身份隔离，从而防止语义不同但表示相同的值被误用。
+## Introduction
 
-当程序要区分两个同样编码的概念时，选身份隔离；当程序只想给复杂类型计算结果命名时，别名更合适。
+Flurry provides two distinct declarations for introducing a named type backed by an existing type:
 
-## 语法
+- **`typealias`** introduces a **transparent alias** for an existing type (or type computation). It adds no new nominal type identity—the alias and its target denote the exact same type everywhere.
+- **`newtype`** introduces a **distinct nominal type** with its own type identity while preserving a direct representation relationship with its underlying type. Inspired by Haskell's zero-cost `newtype` abstraction boundary, it prevents semantically distinct values that share the same physical representation (such as `UserId` vs. `OrderId`, or meters vs. seconds) from being accidentally mixed, without paying any runtime wrapper overhead.
 
-~~~text
+Choose **`newtype`** whenever two concepts sharing an encoding must be separated by the type system; choose **`typealias`** whenever you want a readable name for an existing type or parameterized type computation without creating a nominal barrier.
+
+## Syntax
+
+```text
 typealias_def -> typealias id (<parameter*>)? = expr
 newtype_def -> newtype id (<parameter*>)? = pub? expr
 as_expr -> expr.as(expr)
-~~~
+```
 
-参数与表达式沿用全局语法。
+Parameter lists (supporting `Type` parameters, comptime value parameters, trait constraints, and optional defaults `.name: T = default`) and right-hand type expressions follow the global Flurry grammar.
 
-## 正式定义
+## Formal Specification
 
-typealias 不增加类型身份。参数化 alias 的目标仍按其表达式的计算与身份规则确定。
+### `typealias` Semantics
 
-newtype 与底层类型及其他 newtype 声明具有不同身份；保持底层本体的大小、对齐和合法值编码。这个保证不推广为任意同大小类型可以互转。
+1. **Zero nominal identity**: A `typealias` creates no new type identity. Anywhere an alias is referenced, it resolves transparently to the type produced by its right-hand expression.
+2. **Parameterized alias targets**: For a parameterized `typealias Name<params...> = target_expr`, the target type's identity follows the normal evaluation and identity rules of `target_expr` (for instance, `typealias Pair<T> = Tuple<T, T>` resolves to `Tuple<T, T>`, not a new nominal `Pair` head).
+3. **Pure factory caching unchanged**: Repeated invocations of pure comptime type factories retain their standard memoization and result-reuse semantics; naming a factory application through a `typealias` does not alter caching or normal-form head preservation.
 
-newtype 不继承底层字段使用、构造、方法或 trait 实现。底层表示默认仅在定义模块及其子模块内可通过 `.as(...)` 包装或拆包；若需跨模块暴露透明强类型表示转换，须显式声明 `newtype Name = pub Underlying`。对实现 `Linear` 的 newtype，包装与拆包仅限定义模块内执行，外部模块须通过公开接口构造与消费；对实现 `Drop` 的 newtype，安全区禁止用 `g.as(Underlying)` 静默跳过 `Drop.drop`。独立定义的新接口与资源操作遵循自己的契约。
+### `newtype` Semantics
 
-纯类型工厂的重复调用沿用缓存及结果复用规则，alias 不额外改变该模型。
+1. **Independent nominal identity**: Every `newtype` declaration defines a fresh nominal type identity distinct from its underlying type and distinct from every other `newtype` declaration (even one wrapping the same underlying type).
+2. **Direct representation preservation**: A `newtype` preserves the exact physical size, alignment, and valid value encoding of its underlying type. This guarantee applies strictly along the declared direct representation edge—it **never** generalizes into permission to cast between arbitrary same-size types.
+3. **Complete interface isolation (no inheritance)**: A `newtype` does **not** automatically inherit any of its underlying type's:
+   - Struct fields or enum variants;
+   - Constructors;
+   - Inherent methods;
+   - Trait implementations (including scalar/numeric traits, `Copy`, `Clone`, or custom traits).
+   Any methods, traits, or resource operations desired on the `newtype` must be declared or derived explicitly on the `newtype` itself and follow their own contracts.
 
-## 常见示例
+### Representation Visibility and Resource Safety
 
-把用户编号与订单编号都保存成 `u32`，同时要求接口区分二者：
+Access to the direct representation conversion (`value.as(Newtype)` to wrap and `wrapped.as(Underlying)` to unwrap) is governed by module visibility and resource traits:
 
-~~~flurry
+| `newtype` Declaration / Trait | Inside Defining Module & Submodules | Outside Defining Module |
+|---|---|---|
+| `newtype Name = Underlying` (default private repr) | Direct `.as(Name)` / `.as(Underlying)` allowed | Direct `.as(...)` wrap/unwrap **rejected**; external code uses public constructors/methods |
+| `newtype Name = pub Underlying` (public repr) | Direct `.as(Name)` / `.as(Underlying)` allowed | Transparent strong-type `.as(Name)` / `.as(Underlying)` conversion allowed |
+| `newtype` implementing `Linear` | Direct `.as(...)` wrap/unwrap allowed inside defining module only | **Rejected** even with `pub`; external modules must construct and consume via public APIs |
+| `newtype` implementing `Drop` | Safe `g.as(Underlying)` **forbidden** from silently bypassing `Drop.drop` | Safe `g.as(Underlying)` **forbidden** from silently bypassing `Drop.drop` |
+
+Summary of the resource invariants:
+
+- **Default encapsulation**: By default, the representation edge is private to the defining module and its submodules so a module can enforce domain invariants (e.g., non-empty, sorted, validated IDs) in its constructors.
+- **Opt-in transparent representation (`= pub Underlying`)**: Use `newtype Name = pub Underlying` when you want strong nominal separation *plus* open cross-module explicit conversion via `.as(...)`.
+- **`Linear` protection**: A `Linear` newtype's linear consumption discipline cannot be bypassed from outside its defining module via `.as(...)`.
+- **`Drop` protection**: In safe code, unwrapping a `Drop`-implementing newtype via `g.as(Underlying)` is forbidden because extracting the inner representation would silently skip `Drop.drop`.
+
+#### Worked Module Visibility, `Linear`, and `Drop` Boundaries
+
+The following sketch contrasts default encapsulated `newtype`, transparent `= pub Underlying`, and resource-bearing `newtype` declarations:
+
+```flurry
+-- 1. Default private representation: only this module and submodules may use .as(...)
+pub newtype ValidatedPort = u16;
+
+pub fn make_port(raw: u16) -> ?ValidatedPort {
+    if raw == 0u16 {
+        null
+    } else {
+        raw.as(ValidatedPort)
+    }
+}
+
+pub fn port_number(port: ValidatedPort) -> u16 {
+    port.as(u16)
+}
+
+-- 2. Transparent strong-type representation: external modules may explicitly wrap/unwrap
+--    via .as(Millimeters) and .as(u32), while still preventing accidental mixing with Seconds.
+pub newtype Millimeters = pub u32;
+pub newtype Seconds = pub u32;
+```
+
+In an external module importing these declarations:
+
+```flurry
+-- Valid: Millimeters uses `= pub u32`
+let length = 250u32.as(Millimeters);
+let raw_mm = length.as(u32);
+
+-- Rejected: Millimeters and Seconds remain distinct nominal types despite `= pub u32`
+let bad_time: Seconds = length;
+
+-- Rejected: ValidatedPort has private representation; external code must call make_port(...)
+let bypassed = 0u16.as(ValidatedPort);
+```
+
+And when a `newtype` carries a `Drop` destructor (such as a file descriptor or guard token):
+
+```flurry
+newtype GuardToken = u32;
+
+impl Drop for GuardToken {
+    fn drop(*self) {
+        -- Release external resource cleanly without moving out of *self
+        println("releasing guard token");
+    }
+}
+
+fn rejected_drop_bypass(token: GuardToken) -> u32 {
+    -- Rejected in safe code: cannot silently unwrap a Drop newtype and skip Drop.drop
+    token.as(u32)
+}
+```
+
+By preventing safe `.as(Underlying)` on `Drop` newtypes and blocking external `.as(...)` on `Linear` newtypes, Flurry guarantees that zero-cost representation wrapping can never be abused to leak resources or forge linear proofs.
+
+### Comparison Matrix: `typealias` vs. `newtype` vs. Single-Field `struct`
+
+| Dimension | `typealias A = T` | `newtype N = T` | `struct S { value: T }` |
+|---|---|---|---|
+| **Type identity** | Identical to `T` (`A == T`) | Distinct nominal type (`N != T`) | Distinct nominal type (`S != T`) |
+| **Layout / size / alignment** | Identical to `T` | Guaranteed identical to `T` | Compiler-managed struct layout |
+| **Inherits methods & traits of `T`** | Yes (transparent) | **No** | **No** |
+| **Conversion syntax** | None needed (same type) | Explicit `.as(N)` / `.as(T)` along direct edge | Construction `S { value: x }` and field access `s.value` |
+| **Cross-module conversion** | Transparent | Private by default; opt-in via `= pub T` | Controlled by field visibility (`pub value: T`) |
+| **Generic parameter syntax** | `typealias A<...> = ...` | `newtype N<...> = ...` | `struct S where ... { ... }` |
+
+## Core Examples
+
+### Nominal Separation (`newtype`) vs. Transparent Naming (`typealias`)
+
+Store both user identifiers and order identifiers as `u32`, while statically preventing callers from mixing them up:
+
+```flurry
 typealias Count = u32;
 newtype UserId = u32;
 newtype OrderId = u32;
@@ -51,29 +156,40 @@ test {
     show_user(user);
     show_order(order);
 }
-~~~
+```
 
-两个接口分别输出 `user 42`、`order 42`。数值相同，但参数要求不同。两个函数都在内部显式回到 `u32`，供底层数值接口使用；调用者不再使用已经交出的 newtype 值。
+Output:
 
-以下调用分别是静态错误：
+```text
+user 42
+order 42
+```
 
-~~~flurry
+Both `show_user` and `show_order` explicitly unwrap their parameter back to `u32` inside the defining module before formatting. Notice also that `count: Count` is interchangeable with `u32` because `Count` is a transparent `typealias`, whereas `user` and `order` are distinct nominal types and are moved when passed to `show_user` / `show_order`.
+
+The following calls are **statically rejected**:
+
+```flurry
 test {
+    -- Rejected: OrderId has a distinct nominal identity from UserId
     let order = 42u32.as(OrderId);
     show_user(order);
 }
 
 test {
+    -- Rejected: Count is transparent for u32, not UserId
     let count: Count = 42;
     show_user(count);
 }
-~~~
+```
 
-`Count` 没有新身份，`OrderId` 有自己的身份；二者都不能凭宽度相同就充当 `UserId`。
+Neither `Count` (no new identity, equal to `u32`) nor `OrderId` (its own distinct nominal identity) can satisfy a `UserId` parameter merely because all three share a 32-bit representation.
 
-表示关系也不带来成员继承：
+### No Automatic Member or Method Inheritance
 
-~~~flurry
+Wrapping a `struct` in a `newtype` isolates its methods and fields completely:
+
+```flurry
 struct Point {
     x: i32,
     y: i32,
@@ -89,15 +205,19 @@ test {
     let screen = (Point { x: 12, y: 8 }).as(ScreenPoint);
     println("x: {}", screen.as(Point).horizontal());
 }
-~~~
+```
 
-调用先显式取得 `Point` 视角，才使用该类型的方法。`screen.horizontal()` 不能由 newtype 声明本身获得调用依据。
+Output: `x: 12`.
 
-### 容器内的表示类型
+Calling `screen.as(Point).horizontal()` succeeds because it explicitly unwraps `ScreenPoint` to `Point` first. Writing `screen.horizontal()` directly is a compile-time error—a `newtype` declaration never grants direct access to the underlying type's methods or fields.
 
-容器内的 newtype 可以在表示中引用外层类型参数或 `Self`。这些引用随所属类型实例一起实例化；不会把不同实例中的内部类型合并成只有声明名的类型。
+## Nested Representation Types Inside Containers
 
-~~~flurry
+### Referencing Outer Type Parameters and `Self`
+
+A `typealias` or `newtype` nested inside a generic container (`struct`, `enum`, etc.) may reference enclosing generic parameters or `Self`. Each instantiation of the enclosing container produces its own distinct member identity—nested types from different outer instantiations are never collapsed into a single parameterless declaration:
+
+```flurry
 struct Holder where T {
     value: T,
 
@@ -113,13 +233,15 @@ struct Holder where T {
 fn run() -> bool {
     Holder<bool> { value: true }.get()
 }
-~~~
+```
 
-这里 `Wrapped` 没有自己的显式泛型参数，使用时不必补写外层 `T`。编译器内部的名义实参仍保留所属实例的类型环境，供表示实例化与类型身份比较使用。若表示写成 `Self`，它指向所属的完整 `Holder<T>`，包装和拆包仍各自只跨越一条直接表示边。
+Although `Wrapped` declares no explicit `<...>` parameter list of its own (so callers inside `Holder` do not repeat `T`), the compiler's internal nominal identity for `Wrapped` captures the enclosing `Holder<T>` environment for representation instantiation and type equality. If the underlying representation were written `newtype Wrapped = Self;`, `Self` would refer to the full `Holder<T>` instance, and each `.as(...)` step would still traverse exactly one direct representation edge.
 
-公开的内部类型也可以通过参数化容器投影，外层实参与成员自身实参分别填写：
+### Projecting Public Nested Types From Parameterized Containers
 
-~~~flurry
+Public nested `typealias` and `newtype` members can be projected from outside the container, supplying outer container arguments and member arguments separately:
+
+```flurry
 struct Tagged where Context {
     pub typealias Payload = Context;
     pub newtype Wrapped<T> = T;
@@ -132,11 +254,16 @@ fn accept(value: Tagged<bool>.Payload) -> Tagged<bool>.Wrapped<bool> {
 fn run() -> bool {
     accept(true).as(bool)
 }
-~~~
+```
 
-`Tagged<bool>.Wrapped<bool>` 与 `Tagged<char>.Wrapped<bool>` 即使拥有相同表示，也保留不同的外层实例环境。类型成员的可访问性仍由成员声明和公开入口决定，提供参数不会绕过 package 或 private 边界。
+Key identity and visibility boundaries:
 
-透明别名同样保留容器的成员和实例环境：
+- `Tagged<bool>.Wrapped<bool>` and `Tagged<char>.Wrapped<bool>` are **distinct types**, even though both have underlying representation `bool`, because their captured outer container environments (`Context = bool` vs. `Context = char`) differ.
+- Accessibility of nested type members is still enforced strictly by visibility (`pub`, package, private)—supplying explicit outer/member arguments never bypasses module encapsulation.
+
+### Transparent Container Aliases Preserve Members and Environments
+
+A `typealias` pointing to a parameterized container preserves all of that container's members and its captured instance environment without re-declaring anything:
 
 ```flurry
 typealias FlagTag = Tagged<bool>;
@@ -146,11 +273,13 @@ fn preserve(value: FlagTag.Wrapped<bool>) -> Tagged<bool>.Wrapped<bool> {
 }
 ```
 
-这里的两种参数类型相同。别名不会重新声明 `Wrapped`，也不会把原本不可访问的成员变成公开成员；成员默认参数仍在 `Tagged<bool>` 的环境中解释。
+`FlagTag.Wrapped<bool>` and `Tagged<bool>.Wrapped<bool>` are identical types. The alias neither re-declares `Wrapped` nor escalates visibility of private members, and any member default arguments are still interpreted in `Tagged<bool>`'s environment.
 
-别名也可以把计算得到的 Type 传给容器，或串接多个类型成员：
+### Chaining Parameterized Aliases and Multi-Hop Projections
 
-~~~flurry
+Aliases can forward computed `Type` values into containers and chain projections across multiple layers:
+
+```flurry
 typealias Tag<Context> = Tagged<Context>;
 
 comptime fn WrappedType(context: Type, value: Type) -> Type {
@@ -164,13 +293,30 @@ struct Catalog where Context {
 comptime fn SelectedType(context: Type, value: Type) -> Type {
     Catalog<context>.Selected.Wrapped<value>
 }
-~~~
+```
 
-每一层投影使用该层实际选定的容器环境。展开别名不会重复调用产生外层 Type 的函数，也不会省略别名或容器的形成检查；外层检查通过后才求值下一层的成员参数。
+At every hop in a chained projection:
 
-当类型来自函数调用时，类型位置先完成该调用，再从结果选取成员：
+1. Each projection resolves inside the concrete container environment selected by the preceding layer.
+2. Unfolding a transparent alias never re-executes the function call that produced the outer `Type`.
+3. Well-formedness checks on the outer container and alias are never skipped: the outer layer must succeed **before** the next layer's member arguments are evaluated.
 
-~~~flurry
+Trace of `SelectedType(bool, char)`:
+
+```text
+Step 1: Construct and validate Catalog<bool>   (outer environment: Context = bool)
+Step 2: Project .Selected in Catalog<bool>     -> resolves transparent alias to Tagged<bool>
+Step 3: Project .Wrapped<char> in Tagged<bool> -> evaluates `char` in caller scope,
+                                                  constructs Tagged<bool>.Wrapped<char>
+```
+
+Notice that `Catalog<bool>.Selected` does not re-construct `Catalog<bool>` when `.Wrapped<char>` is projected, and if `Catalog<Context>` had a violated formation constraint (such as a missing trait bound), step 1 fails before `.Wrapped<value>`'s argument `value` is ever evaluated.
+
+### Projecting Members From Computed Function-Call Types
+
+When a type position begins with a `comptime` function call, the call completes first to produce a concrete `Type` value, and member lookup then resolves on that returned container:
+
+```flurry
 comptime fn SelectTag(flag: bool) -> Type {
     if flag { Tagged<bool> } else { Tagged<char> }
 }
@@ -178,36 +324,72 @@ comptime fn SelectTag(flag: bool) -> Type {
 fn character(value: SelectTag(false).Payload) -> char {
     value
 }
-~~~
+```
 
-这里需要完成的结果是 Type 值，成员查找使用返回容器的身份和原有访问权限。它不等同于展开 normal-form 头：即使某个 normal-form 函数的主体返回 `Tagged<T>`，也不能由此把该头当作 `Tagged<T>` 查找成员。
+Important boundary with normal-form heads:
 
-已完成的局部函数常量也保留工厂的 comptime 调用类别：
+- Member projection on `SelectTag(false)` works because `SelectTag` executes to a concrete `Type` (`Tagged<char>`), using `Tagged<char>`'s identity and original access permissions.
+- This is **not** equivalent to unfolding a normal-form head (`pure comptime fn Id<T> -> Type { T }`): even when a normal-form function's body returns `Tagged<T>`, the preserved normal-form head `Id<T>` cannot be unfolded to look up `Tagged<T>`'s members.
 
-~~~flurry
+Local `const` bindings to factory functions preserve their comptime-callable category in type positions:
+
+```flurry
 fn preserve_flag(value: bool) -> bool {
     const Factory = SelectTag;
     let preserved: Factory(true).Payload = value;
     preserved
 }
-~~~
+```
 
-外层和成员的 Type 实参都可以由 comptime invocation 中的计算产生：
+### Evaluation Order and Lexical Scope Split in Dynamic Member Construction
 
-~~~flurry
+Outer and member `Type` arguments can both come from runtime-of-comptime (`comptime fn`) computations:
+
+```flurry
 comptime fn Wrapped(context: Type, value: Type) -> Type {
     Tagged<context>.Wrapped<value>
 }
-~~~
+```
 
-先求得并检查外层 `Tagged<context>`，再构造成员。每一层的显式实参按源码顺序各求值一次，随后按声明次序补默认参数；默认参数可复用前面已经求得的输入。外层检查失败或控制流提前返回时，不执行成员实参。名义构造保留形成条件，依赖动态输入的 trait bound 在实际 Type 已知后检查，通过检查才产生类型值。
+Dynamic nested nominal construction follows strict ordering and scoping rules:
 
-显式成员实参在调用者的词法环境中解释；成员默认值和主体使用选定的容器环境。因此在 `Tagged<T>` 内写 `Tagged<bool>.Wrapped<T>`，显式 `T` 仍指调用者的参数，而不是被选定容器的 `bool` 替换。成员中的 `Self` 对应已经构造并检查的外层类型值。
+1. **Outer before inner**: Evaluate and check `Tagged<context>` completely before evaluating `Wrapped`'s arguments. If outer checking fails or an outer argument performs an early `return`, member arguments are **never** evaluated.
+2. **Single evaluation & defaults**: At each layer, explicit arguments are evaluated **once each in source order**, followed by omitted default parameters in **declaration order** (where later defaults may reference already-evaluated earlier inputs).
+3. **Deferred dynamic well-formedness**: Nominal construction retains its formation obligations (such as trait bounds on dynamic `Type` parameters) and verifies them once concrete `Type` values are known, emitting the constructed `Type` only after all checks pass.
+4. **Caller vs. container lexical scope**:
+   - **Explicit member arguments** are resolved in the **caller's lexical environment**;
+   - **Member defaults and the member body** are resolved in the **selected container's environment**.
+   For example, inside `Tagged<T>`, writing `Tagged<bool>.Wrapped<T>` binds the explicit argument `T` to the caller's `T`—never substituting the selected container's `bool`. Inside the member definition itself, `Self` always denotes the already-constructed and checked outer container type.
 
-外层的值参数也能决定成员参数的类型：
+#### Worked Lexical Scope Split Example
+
+```flurry
+struct Outer where T {
+    pub newtype Member<U, .SameAsOuter: Type = T> = Tuple<U, SameAsOuter>;
+
+    fn project_with_caller_t(x: Tuple<T, bool>) -> Outer<bool>.Member<T> {
+        -- Explicit argument `T` resolves in the caller's scope (Outer<T>'s T).
+        -- Omitted default `.SameAsOuter` resolves in the selected container's scope (Outer<bool>'s T = bool).
+        -- Therefore Outer<bool>.Member<T> has underlying representation Tuple<T, bool>.
+        x.as(Outer<bool>.Member<T>)
+    }
+}
+```
+
+| Expression Position in `Outer<bool>.Member<T>` | Resolution Scope | Bound Value (inside `Outer<char>`) |
+|---|---|---|
+| Outer argument `bool` | Caller scope | `bool` |
+| Explicit member argument `T` | **Caller scope** | `char` |
+| Omitted member default `.SameAsOuter = T` | **Selected container scope (`Outer<bool>`)** | `bool` |
+| `Self` inside `Member`'s definition | **Selected container scope** | `Outer<bool>` |
+
+### Outer Value Parameters Governing Member Parameter Types
+
+An outer container's comptime value parameter can determine the **type** of a nested `newtype`'s own value parameter:
 
 ```flurry
 struct Config where enabled: bool { flag: bool }
+
 struct Holder where enabled: bool {
     pub newtype Wrapped<config: Config<enabled>> = bool;
 }
@@ -217,9 +399,11 @@ comptime fn Build() -> Type {
 }
 ```
 
-这里成员参数的类型是选定实例给出的 `Config<true>`。改传 `Config<false>` 不满足要求，即使两个结构的字段类型相同。若外层布尔实参由 comptime 调用取得，则先求值一次，再依据实际值完成成员参数检查；不会把调用者自身的 `enabled` 当成所选实例的参数。
+Here, selecting `Holder<true>` fixes the member parameter `config`'s domain to `Config<true>`. Passing `Config<false> { flag: true }` is **rejected**, even though `Config<true>` and `Config<false>` have identical field types. If the outer `bool` argument comes from a `comptime` call, that call executes exactly once, and its resulting value determines `config`'s required type—the caller's own local `enabled` variable is never confused with the selected outer instance's parameter.
 
-完整结构值也可以作为 newtype 的参数，并由固有 impl 的主体读取：
+### Complete Struct Values as `newtype` Parameters Read Inside Inherent `impl`
+
+A `newtype` may take complete composite comptime values (such as structs) as parameters and read them inside inherent `impl` methods:
 
 ```flurry
 struct Settings { enabled: bool }
@@ -234,17 +418,33 @@ fn run() -> bool {
 }
 ```
 
-`settings` 是从接收者类型身份推导出的完整值。候选匹配与最终证据检查都验证它对应的声明布局和字段类型；方法主体使用该实例的参数，不重新执行构造表达式。
+When `read()` is called, `settings` is deduced directly from the receiver's nominal type identity (`Packet<Settings { enabled: true }>`). Both candidate matching and final evidence checking validate the declared layout and field types of `Settings`; the method body reads the concrete instance parameter without re-evaluating the constructor expression.
 
+#### Inherited Preconditions at Definition Site
 
+Nested definitions inherit their enclosing container's declared type preconditions. However, definition-site well-formedness still applies strictly: a caller happening to pass a type that satisfies an extra constraint never excuses a generic nested definition that omitted a required precondition on its own signature.
 
-内部定义的形成条件也继承外层已声明的类型前提。调用者恰好传入满足要求的类型，不足以弥补泛型定义本身缺失的前提。
+```flurry
+trait Keyed {}
+impl Keyed for u32 {}
 
-### 透明别名的动态形成检查
+struct Table where K :- Keyed {
+    -- Valid: nested member inherits K :- Keyed from Table
+    pub newtype Entry = K;
+}
 
-透明别名的参数约束不会因为实参来自 comptime 计算而消失：
+struct OpenBox where T {
+    -- Rejected at definition site: T is not constrained by Keyed on OpenBox or on BadAlias,
+    -- even if some caller later instantiates OpenBox<u32>.
+    pub typealias BadAlias = Table<T>.Entry;
+}
+```
 
-~~~flurry
+## Dynamic Well-Formedness Checking of Transparent Aliases
+
+Parameter constraints (`where` / trait bounds) on a transparent `typealias` are enforced even when arguments arrive dynamically during `comptime` evaluation:
+
+```flurry
 trait Allowed {}
 impl Allowed for bool {}
 
@@ -253,15 +453,42 @@ typealias Accepted<T :- Allowed> = T;
 comptime fn AcceptedType(value: Type) -> Type {
     Accepted<value>
 }
-~~~
+```
 
-`AcceptedType(bool)` 得到 `bool`，没有额外的别名类型身份。若实际输入不能建立 `Allowed` 证据，invocation 在展开别名主体前失败。实参和默认项先各求值一次，形成检查通过后才继续主体；这与只检查最终结果类型不同，主体即使不使用某个受约束参数，也不能省略该参数的形成条件。
+Trace of `AcceptedType`:
 
-## 作为 comptime 输入
+- `AcceptedType(bool)` proves `bool :- Allowed`, unfolds the alias body, and returns plain `bool` with zero extra nominal identity.
+- `AcceptedType(char)` fails during `comptime` invocation **before** unfolding the alias body because no `Allowed` evidence exists for `char`.
+- Explicit arguments and defaults are evaluated once each, and **all** declared formation conditions are verified prior to expanding the alias body. Even if the alias body never mentions a constrained parameter (e.g., `typealias Guarded<T :- Allowed> = u32;`), that parameter's domain and trait bounds are still enforced and cannot be skipped.
 
-newtype 值可作为 runtime 函数的显式 comptime 输入。省略的默认值、引用前项的默认别名和计算型展开包保留包装身份；实例化消除参数槽时，实例身份仍记录包装声明、类型实参及其表示值。
+```flurry
+typealias Guarded<T :- Allowed> = u32;
 
-~~~flurry
+comptime fn checked_guarded(ty: Type) -> Type {
+    -- Even though Guarded's body returns u32 without mentioning T,
+    -- checked_guarded(char) MUST fail because char does not implement Allowed.
+    Guarded<ty>
+}
+
+comptime {
+    assumes checked_guarded(bool) == u32;
+}
+```
+
+#### Formation Check Ordering for Parameterized `typealias`
+
+| Step | Action | Failure Behavior |
+|---|---|---|
+| 1 | Evaluate explicit arguments once each in source order | Early `return` or error aborts immediately; defaults & body never run |
+| 2 | Evaluate omitted default parameters in declaration order | Rejects self-reference, forward reference, or domain mismatch |
+| 3 | Check all declared parameter domains and trait bounds (including unused parameters) | Fails invocation **before** copying or unfolding alias body |
+| 4 | Instantiate alias body in a private per-call IR copy | Produces final `Type` with zero added alias identity |
+
+## Using `newtype` Values as `comptime` Inputs
+
+A `newtype` value can be supplied as an explicit `comptime` parameter to a runtime function. Omitted default parameters, default parameters aliasing earlier parameters, and computed parameter-pack expansions all preserve the exact nominal wrapper identity. Even when specialization erases the compile-time parameter slot from the runtime ABI, the generated specialization key records the wrapper declaration, its type/value arguments, and its underlying representation value:
+
+```flurry
 newtype Flag = bool;
 newtype Policy = Flag;
 
@@ -278,32 +505,96 @@ fn enabled(
 
 fn default_enabled() -> bool { enabled() }
 fn configured_enabled() -> bool { enabled(.policy = make_policy()) }
-~~~
+```
 
-两个入口分别得到 true 和 false。Policy、Flag 和 bool 在冻结的输入中仍有不同身份，包装层次不因底层都是布尔值而消失。泛型实例取得类型实参后，也可以执行返回 newtype 的编译期工厂，再交给 runtime 实例。
+- `default_enabled()` returns `true` and `configured_enabled()` returns `false`.
+- Inside frozen specialization keys, `Policy`, `Flag`, and `bool` remain three distinct identities—layered wrapping never collapses simply because all three share a `bool` representation.
+- Once a generic runtime function receives its concrete type arguments, it may invoke a `comptime` factory returning a `newtype` value and pass that value into another specialized runtime instance.
 
-staging 读取已检查的新类型表示声明来区分包装和解包，核对每一步的表示类型。没有声明布局、表示类型不符或转换方向不成立时不能构造实例键；不能仅因目标看起来是 nominal 类型就把 cast 当成包装。表示查询也不展开普通 normal-form 头。
+### Staging Representation Verification and Callback Boundaries
 
-包装具名 comptime 回调的 newtype 可以参与调用点类型计算，回调依赖递归保留；这不使捕获可变环境的闭包获得不可变快照表示。可变闭包、指针和资源的交付限制仍由各自的内存与阶段规则决定。
+- **Step-by-step representation verification**: Staging consults checked `newtype` representation declarations to distinguish wrapping (`Underlying -> Newtype`) from unwrapping (`Newtype -> Underlying`) and validates every step's exact representation type. Missing layouts, representation mismatches, or inverted cast directions fail before constructing an instance key—staging never treats an arbitrary cast targeting a nominal type as a `newtype` wrap, and representation queries never unfold ordinary normal-form heads.
+- **Named comptime callbacks vs. mutable closures**: A `newtype` wrapping a named `comptime` callback may participate in call-site type computation with its callback dependencies recursively preserved. Wrapping does **not**, however, grant an immutable snapshot representation to a closure capturing mutable state—mutable closures, raw pointers, and linear/drop resources remain bound by their own memory and cross-stage delivery rules.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+pure comptime fn pick_word() -> Type {
+    u32
+}
 
-Rust tuple struct 和 C++ 包装类可建立独立身份，但表示保证需看各自规则。Rust alias、C typedef 和 C++ alias 则是命名手段；Zig 可给类型值命名。Flurry newtype 的直接表示与接口隔离同时成立。[Rust alias](https://doc.rust-lang.org/reference/items/type-aliases.html)、[C++ alias](https://eel.is/c++draft/temp.alias)、[Rust 布局](https://doc.rust-lang.org/reference/type-layout.html)
+newtype TypeProducer = pure comptime fn() -> Type;
 
-## 运行时实现设计引导
+comptime fn invoke_producer(p: TypeProducer) -> Type {
+    let f = p.as(pure comptime fn() -> Type);
+    f()
+}
 
-允许复用底层存储布局，但不复用未经定义的行为入口。转换是否需要运行时指令由合法降码决定；零指令转换也必须保留静态身份变化。
+comptime {
+    let producer = pick_word.as(TypeProducer);
+    assumes invoke_producer(producer) == u32;
+}
+```
 
-## 编译器实现引导
+Here `TypeProducer` wraps the named `pure comptime fn` `pick_word` and carries its dependency cleanly through call-site type computation. Conversely, wrapping a closure that captures mutable local state in a `newtype` never turns that closure into a freezable cross-stage snapshot; its stage and memory eligibility remain governed by the closure environment and resource contracts.
 
-alias 解析到目标，newtype 保存独立声明身份及底层表示边。结构和接口查询不能无条件穿透该边。
+#### Staging Key Structure for Layered `newtype` Inputs
 
-类型等式、布局查询、cast 和成员解析分别访问所需信息。验收应同时检查：alias 相等、newtype 不等、布局一致、字段不继承、trait 不自动继承以及合法双向转换。
+When `enabled` is specialized in the example above, the frozen comptime inputs preserve the entire nominal wrapper stack:
 
+```text
+default_enabled()    -> specialization key: Policy(Flag(true: bool))
+configured_enabled() -> specialization key: Policy(Flag(false: bool))
+```
 
-共享 `SemanticPool` / FCU 的 newtype 描述保存有序参数域，能区分 `Type` 与 comptime value binder。后续参数域可以引用前面的 `Type` 参数；未声明引用、前向引用、错误 sort 和域数量不匹配均被拒绝。表示替换保留值索引与 opaque head；即使底层表示相同，两个不同索引的 wrapper 也不会获得彼此之间的直接 cast。参数域参与 S-expression dump 与复制预算，已完成实参另有域校验入口。
+Compare what happens on invalid staging casts:
 
-源码 newtype 已接入自身声明的值子句、依赖前序 Type 的值域和默认值；具体 IIR 布局及 comptime 值校验使用相同参数域。转换只沿声明的直接表示边，不把不同值索引的 wrapper 视为相等：
+| Staging Cast | Valid? | Reason |
+|---|---|---|
+| `true.as(Flag)` | Yes | Matches declared direct wrap edge `bool -> Flag` |
+| `flag.as(Policy)` | Yes | Matches declared direct wrap edge `Flag -> Policy` |
+| `true.as(Policy)` | **No** | Skips intermediate `Flag`; not a single direct representation edge |
+| `Identity<Flag>` representation query | **No** | Normal-form head `Identity` is never unfolded to look up `Flag`'s layout |
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Single-field tuple structs (`struct UserId(u32);`) establish nominal identity, while `#[repr(transparent)]` opts into ABI representation transparency; `type Alias = T;` creates transparent aliases. See [Rust Type Aliases](https://doc.rust-lang.org/reference/items/type-aliases.html) and [Rust Type Layout](https://doc.rust-lang.org/reference/type-layout.html).
+- **C++**: Wrapper classes create distinct nominal types (with representation and ABI guarantees governed by standard-layout/class rules); `using Alias = T;` and alias templates create transparent names. See [C++ Alias Templates](https://eel.is/c++draft/temp.alias).
+- **C**: `typedef` introduces transparent aliases only; nominal separation requires wrapping in a `struct`.
+- **Zig**: Assigns `type` values to `const` identifiers for transparent naming, and uses `struct` or `enum(T)` for distinct types.
+
+Flurry's `newtype` guarantees **both** direct representation identity (size, alignment, valid value encodings) and complete interface/member isolation simultaneously, with explicit module-scoped or `pub` representation edges via `.as(...)`.
+
+## Runtime Implementation Guidance
+
+- **Storage reuse without behavior leakage**: Lowering may share the exact physical storage layout and register ABI of the underlying type, while keeping all method dispatch, trait tables, and drop behavior strictly keyed to the `newtype`'s own nominal identity.
+- **Zero-instruction casts keep static boundaries**: Whether `x.as(Newtype)` or `x.as(Underlying)` emits machine instructions or lowers to a zero-cost register move is decided by valid lowering; even a zero-instruction conversion must preserve the static nominal identity transition throughout elaboration, verification, and drop checking.
+
+## Compiler Implementation Guidance
+
+### Core Architecture: Alias Resolution vs. Nominal Representation Edges
+
+- A `typealias` resolves transparently to its target type after discharging formation obligations.
+- A `newtype` stores an independent nominal declaration identity plus a single **direct representation edge** to its underlying type. Structural field lookup, method resolution, and trait resolution must **never** traverse that representation edge automatically.
+- Type equality, layout queries, `.as(...)` casts, and member resolution each query only the specific facet they are authorized to read.
+- Baseline acceptance tests must verify all six properties together:
+  1. `typealias` equality (`Count == u32`);
+  2. `newtype` inequality (`UserId != u32`, `UserId != OrderId`);
+  3. Identical size/alignment layout (`Type.size_of(UserId) == Type.size_of(u32)`);
+  4. No inherited fields or methods;
+  5. No automatically inherited traits;
+  6. Valid bidirectional `.as(...)` conversion respecting visibility, `Linear`, and `Drop` rules.
+
+### `SemanticPool` / FCU Ordered Parameter Domains and Value Parameters
+
+In the shared `SemanticPool` and FCU representation, every `newtype` descriptor stores an **ordered parameter domain list** distinguishing `Type` binders from comptime value binders:
+
+- Later parameter domains may depend on earlier `Type` parameters (e.g., `<T, tag: T>`).
+- Undeclared parameter references, forward references, sort mismatches (supplying a value where a `Type` is expected or vice versa), and arity mismatches are rejected at declaration checking.
+- Representation substitution preserves value indices and opaque normal-form heads: even when two instantiations share the same underlying physical representation, distinct value indices produce distinct types with **no** direct cast between them.
+- Parameter domains participate in canonical S-expression dumps and copy budgets, with a dedicated domain-validation entry point for completed arguments.
+
+#### Source-Level Value Clauses on `newtype`
+
+Source `newtype` declarations support value parameters, domains dependent on earlier `Type` parameters, and default arguments; concrete IIR layout computation and comptime value validation share the exact same parameter domain table:
 
 ```flurry
 newtype Flag<tag: bool> = bool;
@@ -313,41 +604,104 @@ fn read(value: Flag<true>) -> bool { value.as(bool) }
 fn run() -> bool { read(true.as(Flag<true>)) }
 ```
 
-`Flag<false>` 不能传给 read，即使两个实例的底层表示都是 bool。`newtype Tagged<T, tag: T> = T;` 的第二个实参按已选定的 T 检查；整数值域不允许通过截断接收越界索引。comptime 常量中的 wrapper 可在 comptime 解包，运行时使用仍遵守原有 Splice 协议，不能借名义转换绕过跨阶段规则。
+- `Flag<false>` cannot be passed to `read`, even though both `Flag<true>` and `Flag<false>` wrap `bool`.
+- In `newtype Tagged<T, tag: T> = T;`, the second argument is validated strictly against the chosen `T`; fixed-width integer domains reject out-of-range values rather than silently truncating them.
+- A `newtype` wrapper stored inside a `comptime` constant may be unwrapped during `comptime` evaluation; crossing into runtime still obeys the standard `Splice` protocol—nominal `.as(...)` conversions never bypass cross-stage rules.
 
-嵌套 newtype 已接入父级 Type／值子句捕获；父级参数参与类型身份，也可用于自身参数的域、默认值和底层表示。显式实参在调用者环境中检查，省略的默认值在选定父级实例的环境中计算。
+#### Rejected Value-Indexed `newtype` Cases
 
 ```flurry
-struct Holder where T, tag:T {
-    pub newtype Wrapped<.value:T=tag> = T;
+newtype Tagged<T, tag: T> = T;
+
+-- Rejected: Flag<false> and Flag<true> have distinct nominal identities despite both wrapping bool
+fn wrong_index(v: Flag<false>) -> bool {
+    read(v)
 }
 
-fn read(value:Holder<bool,false>.Wrapped) -> bool {
+-- Rejected: no direct cast across distinct value indices (must unwrap to bool, then wrap if permitted)
+fn direct_cross_index(v: Flag<false>) -> Flag<true> {
+    v.as(Flag<true>)
+}
+
+-- Rejected: 256 overflows u8; fixed-width value indices never silently truncate
+typealias BadByteTag = Tagged<u8, 256>;
+```
+
+#### Ordered Parameter Domain Validation Rules (`SemanticPool` / FCU)
+
+| Invalid Parameter Declaration | Rejected Stage | Diagnostic Reason |
+|---|---|---|
+| `newtype Bad<x: U, U> = bool;` | Declaration check | Forward reference: `x` references `U` before `U` is declared |
+| `newtype Bad<x: Unknown> = bool;` | Declaration check | Undeclared domain reference `Unknown` |
+| `newtype Bad<T, .x: T = x> = T;` | Declaration check | Self-referential default parameter `.x` |
+| `Tagged<bool, u8>` | Call / type check | Sort mismatch: supplied `Type` (`u8`) where value of type `bool` is required |
+| `Tagged<u8, true>` | Call / type check | Domain mismatch: `true: bool` does not inhabit `u8` |
+| `Flag<true, false>` | Call / type check | Arity mismatch: expected 1 argument, received 2 |
+
+### Nested `newtype` Parent Captures and Identity Ordering
+
+Nested `newtype` declarations capture both `Type` and value parameters from enclosing containers. Captured parent parameters participate in the nested type's identity and may appear in the nested type's own parameter domains, defaults, and underlying representation:
+
+```flurry
+struct Holder where T, tag: T {
+    pub newtype Wrapped<.value: T = tag> = T;
+}
+
+fn read(value: Holder<bool, false>.Wrapped) -> bool {
     value.as(bool)
 }
 
 fn run() -> bool {
-    read(true.as(Holder<bool,false>.Wrapped<.value=false>))
+    read(true.as(Holder<bool, false>.Wrapped<.value = false>))
 }
 ```
 
-这里显式指定 `.value=false` 与省略该参数得到相同的身份；改成 `.value=true`，或改用另一个父级实例，不能传给 `read`。内部身份仍按“自身参数、父级捕获”排列，域检查则按词法作用域先检查父级捕获，再检查自身参数。一般程序前置规格不因这一支持自动进入类型求解器。
+Key invariants:
 
+- Omitting `.value` (using default `tag = false`) and explicitly writing `.value = false` yield the **exact same** nominal type identity.
+- Passing `.value = true` or changing the parent to `Holder<bool, true>` produces an incompatible type and is rejected by `read`.
+- **Internal identity order vs. domain-checking order**:
+  - Canonical internal identity stores arguments in the order `[self_args..., parent_captures...]`;
+  - Domain validation checks binders in **lexical scope order**—validating `parent_captures` first, then `self_args`—so self-parameter domains can depend on parent captures cleanly.
+- General program-level preconditions (`requires` over runtime state) do not automatically enter PTC via this mechanism.
 
-调用时的 nominal 类型构造现在也接入值参数，而不只支持静态类型位置。普通 comptime 函数可以根据调用实参返回不同身份的类型：
+#### Identity Order vs. Validation Order Table
+
+| Operation | Parameter Order Used | Rationale |
+|---|---|---|
+| Canonical nominal identity key | `[self_args..., parent_captures...]` | Keeps member-local arguments grouped ahead of captured enclosing environment |
+| Parameter domain validation | `[parent_captures..., self_args...]` | Follows lexical scope so `self_args` domains and defaults can depend on `parent_captures` |
+| Omitted default evaluation | Declaration order within `self_args`, reading `parent_captures` from completed parent | Prevents forward references while allowing defaults to read parent values |
+
+### Dynamic Nominal Type Construction and Argument-Pack Expansion
+
+Call-site nominal type construction supports comptime value arguments as well as static type positions, allowing ordinary `comptime fn`s to compute and return distinct nominal types dynamically:
 
 ```flurry
-comptime fn Wrapped(tag:bool) -> Type {
-    Holder<bool,tag>.Wrapped
+comptime fn Wrapped(tag: bool) -> Type {
+    Holder<bool, tag>.Wrapped
 }
 
-fn use(value:Wrapped(false)) -> bool {
+fn use_wrapped(value: Wrapped(false)) -> bool {
     value.as(bool)
 }
 ```
 
-父级构造先于成员输入执行；各显式输入只求值一次，再按声明顺序补齐默认值。解释器在返回构造出的类型前检查完整值域及形成条件，失败不会导出半完成类型。该路径已覆盖 struct、enum、newtype 的独立值域、静态 Type 实参及成员父级值捕获。计算所得的混合 tuple 参数包已支持展开，保留各字段的 Type／值类别；包的生产者只求值一次，空包的副作用也会执行。多个展开包与具名参数按照源码顺序准备，然后补齐默认值。结构视图仅用于解构，不展开绑定的 Tuple normal-form 头。值域依赖尚未求得的 Type 输入时，已有独立类型的值表达式会保留到调用阶段检查；这包括展开包中的字段、引用前序值的默认值，以及稍后才提供的具名 Type 实参。位置参数、具名参数、字面量展开和省略默认项已接入依赖目标类型的整数字面量、条件、match 和块输入；值实参可以出现在决定其域的具名 Type 实参之前，仍按源码顺序各执行一次。默认项在显式输入之后按声明顺序求值，能够引用前项的结果；默认 Type 就绪后，先前暂存的字面量完成定型而不重放副作用。计算所得展开包也可与这些上下文输入组合：生产者按源码顺序执行一次，字段保留其自身类型；包中的 Type 字段可以为此前暂存的上下文输入完成定型。空包保留副作用，提前返回会跳过后续输入。计算包中的普通已定型整数不会因展开而重新解释成目标整数类型，不能把当前支持理解为任意输入均可延迟 elaboration。
+#### Unified Evaluation Pipeline for Nominal Construction and Packs
 
+Across `struct`, `enum`, and `newtype` (including independent value domains, static `Type` arguments, and nested parent value captures), dynamic construction obeys one unified pipeline:
+
+1. **Parent before member**: Evaluate and validate the outer container completely before evaluating member arguments.
+2. **Single-pass source-order evaluation**: Every explicit positional argument, named argument, and spread/pack producer (`...expr`) executes **exactly once in source order**.
+3. **Computed mixed-tuple packs**: A computed tuple pack may mix `Type` and value elements, preserving each field's exact `Type`/value sort. Structural tuple destructuring reads the pack without unfolding any bound `Tuple` normal-form head. Even an **empty pack** executes its producer so observable comptime side effects still run.
+4. **Deferred contextual inputs for dependent domains**: When a value argument's domain depends on a `Type` parameter that has not yet been supplied (for instance, a positional or named value argument appearing *before* a later named `Type` argument or a later `Type`-producing pack):
+   - Already-typed value expressions keep their concrete types and defer domain verification until the `Type` input arrives;
+   - Contextual inputs—untyped integer literals, `if`, `match`, and block expressions whose typing depends on the target domain—are staged after executing their source-order control flow and finalized once the `Type` parameter is ready, **without replaying prior side effects**.
+   - Already-typed integer values inside a computed pack retain their original type and are **never** silently reinterpreted as a different integer width. (Deferred contextual typing is restricted to these specified contextual constructs, never arbitrary delayed elaboration.)
+5. **Defaults after explicit inputs**: Omitted defaults evaluate in **declaration order** after all explicit arguments and may read earlier evaluated arguments without re-evaluating them. If a default `Type` resolves an earlier staged contextual literal, that literal finalizes without replaying side effects.
+6. **Complete validation before export**: The interpreter validates all parameter domains and formation conditions before returning the constructed `Type`; any failure aborts without leaking a half-constructed type.
+
+#### Computed Pack Expansion with Comptime `self` Value Reference
 
 ```flurry
 newtype Flags<a: bool, b: bool> = bool;
@@ -367,50 +721,107 @@ comptime fn Selected() -> Type {
 }
 ```
 
-`Selected()` 返回 `Flags<true, false>`；展开不会重复调用 `packet`，且通过 comptime `self` 值引用就地更新 `flag` 而无需指针。包宽度不匹配、字段值域不匹配和非 tuple 展开均被拒绝。
+`Selected()` evaluates `flag.packet()` **once**, updating `flag.value` in place through comptime `self` value-reference semantics (with zero comptime pointers), and returns `Flags<true, false>`. Pack arity mismatches, element domain mismatches, and attempting to spread a non-tuple value are all statically rejected.
 
+#### Exact Value-Type Checking on Dynamic Dependent Domains
 
 ```flurry
-newtype Tagged<T,value:T> = T;
+newtype Tagged<T, value: T> = T;
 
-comptime fn TaggedBool(ty:Type,value:bool) -> Type {
-    Tagged<ty,value>
+comptime fn TaggedBool(ty: Type, value: bool) -> Type {
+    Tagged<ty, value>
 }
 ```
 
-`TaggedBool(bool,true)` 得到 `Tagged<bool,true>`；`TaggedBool(char,true)` 在 comptime invocation 中失败。构造入口既检查已完成索引是否属于最终值域，也核对值表达式的实际类型，不能因为不同定宽整数都编码为整数索引而忽略原来的 `u8`／`u16` 区别。normal-form 头不因此展开，值域检查也不成为 PTC 的程序命题。
+- `TaggedBool(bool, true)` succeeds and returns `Tagged<bool, true>`.
+- `TaggedBool(char, true)` fails during comptime invocation because `true: bool` does not inhabit `char`.
+- Construction validates both that the finalized value lies within the target domain and that the expression's actual type matches `T`—for example, a `u8` and a `u16` are never conflated merely because both encode as integer indices internally. Normal-form heads are not unfolded, and domain checking does not turn into a runtime program-verification proposition in PTC.
 
-
-嵌套成员的参数域使用选定父级实例的输入进行替换，而显式实参表达式仍在调用者环境中检查和求值。父级 Type 本身尚未确定时，成员的依赖值域延续到同一次 comptime invocation 中校验：
+#### Nested Dependent Member Domains
 
 ```flurry
-struct Container where T, enabled:bool {
-    pub newtype Entry<value:T,.copy:T=value> = T;
+struct Container where T, enabled: bool {
+    pub newtype Entry<value: T, .copy: T = value> = T;
 }
 
-comptime fn SelectedEntry(ty:Type,enabled:bool,value:bool) -> Type {
-    Container<ty,enabled>.Entry<value>
+comptime fn SelectedEntry(ty: Type, enabled: bool, value: bool) -> Type {
+    Container<ty, enabled>.Entry<value>
 }
 ```
 
-`SelectedEntry(bool,false,true)` 得到 `Container<bool,false>.Entry<true>`；将 `ty` 改成 `char` 会因成员值域不匹配而失败。调用者自身属于哪个 `Container` 实例，不会替代这里显式选定的父级实例。
+`SelectedEntry(bool, false, true)` produces `Container<bool, false>.Entry<true>` (with `.copy = true`); calling `SelectedEntry(char, false, true)` fails on member domain mismatch. Even if called from inside another `Container` instantiation, the explicitly selected parent `Container<ty, enabled>` determines the member's domain, never the caller's enclosing `Container` instance.
 
+#### Early Exit (`return`) Inside Pack Expansion
 
-调用时的参数展开保留提前退出：`Flag<...do { return result; (false,) }>` 中的 `return` 退出当前函数，后续参数和构造都不执行。退出后的尾表达式仍接受类型和宽度检查；没有尾表达式时，可以使用无歧义的目标参数宽度完成检查，不会任意划分多个未知展开包。
-
+Early control-flow exits inside an argument pack (such as `Flag<...do { return result; (false,) }>`) immediately return from the enclosing `comptime fn`, skipping all subsequent arguments, defaults, and nominal type construction. The unreachable tail expression `(false,)` is still type- and width-checked; when no tail expression exists after an unconditional exit, an unambiguous single target parameter width may be used for checking, without arbitrarily partitioning multiple unknown packs.
 
 ```flurry
-newtype Indexed<T,value:T> = bool;
+newtype Flag<a: bool> = bool;
 
-comptime fn ByteIndexed(ty:Type,choose:bool) -> Type {
-    Indexed<ty,if choose {7} else {255}>
+comptime fn maybe_flag(early: bool) -> Type {
+    Flag<...do {
+        if early {
+            return Flag<true>;
+        }
+        (false,)
+    }>
+}
+
+comptime {
+    assumes maybe_flag(true) == Flag<true>;
+    assumes maybe_flag(false) == Flag<false>;
 }
 ```
 
-`ByteIndexed(u8,true)` 按 u8 检查两个整数字面量，得到 `Indexed<u8,7>`。将未选中的 `255` 改成 `256` 仍会失败；字面量的合法性不取决于执行时选中了哪一条分支。普通已具备类型的值保留其类型，不能借上下文输入把一个 u16 值隐式当作 u8。FCU 的 nominal 构造复用上下文输入表示，dump 保留字面量拼写、块、分支和源码位置；延迟处理不会重复执行已经发生的副作用。
+#### Named Value Argument Preceding a `Type`-Supplying Pack
 
+When a named value argument appears *before* a computed pack that later supplies its dependent `Type` parameter, source-order execution and deferred contextual finalization work together without replaying side effects:
 
-省略的值参数也保留上下文输入，不先把整数字面量固定为某种默认整数类型。例如：
+```flurry
+newtype Indexed<T, .value: T = 0> = bool;
+
+struct Counter { steps: u32 }
+
+impl Counter {
+    comptime fn next_type(self) -> Tuple<Type> {
+        self.steps = self.steps + 1u32;
+        (u8,)
+    }
+
+    comptime fn bump_and_literal(self) -> u32 {
+        self.steps = self.steps + 10u32;
+        self.steps
+    }
+}
+```
+
+Step-by-step trace when evaluating an argument list where a contextual value precedes a `Type`-providing pack:
+
+1. Execute any side effects in the earlier value argument **once** in source order, staging any untyped contextual integer literal (`7`, `if ... { 7 } else { 255 }`) without prematurely picking a default integer width.
+2. Execute the pack producer **once** in source order, extracting the concrete `Type` (`u8`) without unfolding any bound `Tuple` normal-form head.
+3. Finalize the staged contextual literal against `u8` (checking **all** branches against `u8`'s exact range `0..=255`) **without replaying** step 1's side effects.
+4. Evaluate any remaining omitted defaults in declaration order, run complete domain and formation checks, and return the finalized `Type`.
+
+### Contextual Integer Literals and Branch Exhaustiveness in Nominal & Alias Arguments
+
+When an untyped integer literal (or conditional/block yielding integer literals) fills a parameter whose domain is a dynamic `Type` variable `T`, **every branch** is validated against the concrete `T`—not merely the dynamically taken branch:
+
+```flurry
+newtype Indexed<T, value: T> = bool;
+
+comptime fn ByteIndexed(ty: Type, choose: bool) -> Type {
+    Indexed<ty, if choose { 7 } else { 255 }>
+}
+```
+
+- `ByteIndexed(u8, true)` checks **both** `7` and `255` against `u8` and returns `Indexed<u8, 7>`.
+- Changing the untaken branch `255` to `256` causes `ByteIndexed(u8, true)` to **fail**: literal domain legality never depends on which branch happens to execute at comptime.
+- Conversely, an already-typed `u16` value is never implicitly coerced to `u8` via contextual typing.
+- In FCU IR, nominal construction retains the full contextual input representation (literal spelling, blocks, branches, and source spans) in dumps, and finalizing deferred contextual inputs never replays already-executed side effects.
+
+#### Omitted Default Parameters With Dependent Contextual Literals
+
+The exact same rule applies to omitted defaults whose domain depends on an earlier `Type` parameter:
 
 ```flurry
 newtype Indexed<T, choose: bool, .value: T = if choose { 7 } else { 8 }> = bool;
@@ -420,15 +831,37 @@ comptime fn DefaultIndexed(ty: Type) -> Type {
 }
 ```
 
-`DefaultIndexed(u8)` 得到 `Indexed<u8,true,.value=7>`；若将未选中分支的 `8` 改成 `256`，调用仍失败。默认值还可直接引用前面的值参数，或形成连续默认项；这些引用读取已求得的输入，不重新执行其源码表达式。
+`DefaultIndexed(u8)` produces `Indexed<u8, true, .value = 7>`. Replacing the untaken `8` with `256` still causes `DefaultIndexed(u8)` to fail. Defaults may also directly reference earlier value parameters or chain across multiple default parameters—reading already-evaluated values without re-executing their source expressions.
 
+#### Direct Nominal Parent Projection Reusing Contextual Construction
 
-直接名义父级的成员投影已复用完整的上下文构造路径。例如 `Parent<ty,7>.Wrapped` 可以先按实际 `ty` 为 `7` 定型、补齐引用它的父级默认参数，再选择 `Wrapped`。计算参数包仍只执行一次。父级形成条件检查失败时，成员实参不会执行；投影读取已完成类型值的参数，不重新执行父级输入。
+Member projection from a direct nominal parent (such as `Parent<ty, 7>.Wrapped`) reuses this exact contextual construction path:
 
-透明别名的抽象参数会继续保持开放：例如 `typealias Alias<T> = Parent<T>` 可以保留父级依赖 `T` 的默认字面量，`typealias Alias<T> = Parent<T,7>` 也可以保留显式字面量。声明检查不提前选择整数表示；具体调用再检查全部分支及值域。多层透明别名沿用此规则，不展开 normal-form 头，也不在不同具体调用间共享定型结果。
+1. Resolve `ty` and type-check contextual literal `7` against `ty`;
+2. Complete any parent default parameters referencing `7`;
+3. Verify parent formation conditions (aborting before member arguments if parent checking fails);
+4. Project `Wrapped` by reading the completed parent type's parameters without re-executing parent inputs or computed packs.
 
+#### Contextual Literal Finalization Matrix
 
-源码中的透明别名现已支持值参数和命名默认参数。例如下面的别名保留 `Indexed` 的身份：
+| Input Form | Dynamic `T = u8` | Dynamic `T = u16` | Already-Typed `7u16` Passed to `T = u8` |
+|---|---|---|---|
+| Bare literal `7` | Valid (`7u8`) | Valid (`7u16`) | **Rejected** (`u16 != u8`, no implicit narrowing) |
+| `if choose { 7 } else { 255 }` (`choose = true`) | Valid (`7u8`, both `7` and `255` fit `u8`) | Valid (`7u16`) | N/A |
+| `if choose { 7 } else { 256 }` (`choose = true`) | **Rejected** (`256` overflows `u8` in untaken branch!) | Valid (`7u16`) | N/A |
+| Default `.value: T = if choose { 7 } else { 256 }` | **Rejected** on `T = u8` even when `choose = true` | Valid (`7u16`) | N/A |
+| Typed value inside computed pack `(7u16,)` | **Rejected** (`u16` in pack is never re-typed as `u8`) | Valid (`7u16`) | **Rejected** |
+
+### Transparent Aliases With Value Parameters, Open Abstract Parameters, and Member Aliases
+
+#### Open Abstract Parameters in Transparent Aliases
+
+Transparent aliases keep abstract parameters open during declaration checking:
+
+- Both `typealias Alias<T> = Parent<T>;` (preserving a parent default literal that depends on `T`) and `typealias Alias<T> = Parent<T, 7>;` (preserving an explicit contextual literal `7`) defer integer-width selection until concrete instantiation.
+- Multi-layer transparent aliases follow the same rule recursively, never unfolding normal-form heads and **never** sharing finalized contextual literal typing across distinct concrete instantiations.
+
+#### Value Parameters and Named Defaults on Source `typealias`
 
 ```flurry
 newtype Indexed<flag: bool, .copy: bool = flag> = bool;
@@ -447,12 +880,17 @@ fn example() -> bool {
 }
 ```
 
-显式实参按源码顺序各求值一次，默认参数读取已绑定的前序输入；别名主体可以重新排列或多次使用这些输入，但不会重新执行实参。未被主体使用的输入也必须满足声明域。声明检查拒绝默认参数的自引用、前向引用及已确定的类型错误；形成条件在展开主体前检查。
+Normative rules for value-parameterized transparent aliases:
 
-当前实现也支持 `typealias Alias<T, value: T> = Indexed<T, value>` 的动态类型输入。依赖字面量、条件分支和默认值保留上下文结构，等对应类型输入完成后检查全部分支及整数范围；不会先把整数字面量固定为默认整数类型。
+1. Explicit arguments evaluate **once each in source order**; defaults read already-bound prior inputs.
+2. The alias body may reorder or reference bound inputs multiple times without re-evaluating any call-site argument expression.
+3. Even an input parameter unused by the alias body must satisfy its declared domain and formation conditions.
+4. Declaration checking rejects self-referential defaults, forward-referencing defaults, and statically known type errors; formation conditions run before unfolding the body.
+5. Dynamic dependent inputs (`typealias Alias<T, value: T> = Indexed<T, value>;`) retain contextual structure across literals, conditional branches, and defaults until `T` is concrete, checking all branches and integer ranges without prematurely defaulting literals to a fixed integer type.
 
+#### Member Aliases Reading Parent Value Inputs and Formation Captures
 
-成员别名的值默认参数也可以读取父级已完成的输入：
+A nested `typealias` inside a container can read completed parent value arguments in its defaults, body, and formation trait bounds:
 
 ```flurry
 newtype Indexed<T, value: T> = bool;
@@ -466,12 +904,32 @@ comptime fn Build(value: u8) -> Type {
 }
 ```
 
-这里先构造并检查 `Parent<u8, value>`，再从完成的类型中取得参数。`Alias` 的默认值读取父级 `value`；显式 `.copy` 可以覆盖它。已明确的父级类型输入会在投影时保留，父级的动态值输入仍只求值一次。经由透明父级别名访问该成员也遵循相同规则。
+- `Parent<u8, value>` is constructed and checked once; `Alias` reads `value` from the completed parent type (overridable via explicit `.copy = ...`).
+- Accessing `Alias` through a transparent alias of `Parent` preserves the exact same single-evaluation and environment semantics.
+- Outer parent value indices (such as a parent's `flag: bool`) may also appear inside a member alias's formation trait bounds (such as `Allowed<flag>`): formation checking extracts the captured parent arguments first, then checks the member's own arguments—remaining strictly within type-level PTC checking rather than runtime program-state specifications.
 
-成员别名形成条件中的外层值索引由捕获环境提供。例如父级的 `flag: bool` 可以出现在成员的 `Allowed<flag>` trait 约束中。形成条件记录捕获域及其依赖，先取得捕获参数，再检查成员自己的输入；这仍是类型命题检查，不将程序状态规格交给 PTC。
+```flurry
+trait Allowed where flag: bool {}
+impl Allowed<true> for u8 {}
 
+struct GatedParent where flag: bool {
+    pub typealias GatedAlias<T :- Allowed<flag>> = T;
+}
 
-动态父级输入也会带入成员别名主体。把上例的构造函数改为：
+comptime {
+    -- Valid: parent capture flag = true satisfies u8 :- Allowed<true>
+    assumes GatedParent<true>.GatedAlias<u8> == u8;
+}
+
+-- Rejected: parent capture flag = false requires u8 :- Allowed<false>, which has no impl
+comptime fn bad_gated() -> Type {
+    GatedParent<false>.GatedAlias<u8>
+}
+```
+
+#### Dynamic Parent Inputs and Isolated Per-Call Body Instantiation
+
+Generalizing `Build` to accept a dynamic `Type`:
 
 ```flurry
 comptime fn Build(ty: Type) -> Type {
@@ -479,11 +937,44 @@ comptime fn Build(ty: Type) -> Type {
 }
 ```
 
-调用 `Build(u8)` 时，父级先完成上下文字面量 `7` 的检查与构造；成员别名读取已完成的值，检查自己的形成条件，再以同一组具体类型实例化主体，得到 `Indexed<u8, 7>`。嵌套的透明别名沿用这组类型信息。主体实例化只修改本次调用的私有 IR 副本，失败不污染后续调用；形成条件失败时不会提前复制或执行主体。别名自身的输入也使用同一套上下文求值规则：`Alias<ty, 7>` 及依赖 `ty` 的默认字面量可以等待类型输入完成后定型。
+When `Build(u8)` runs:
 
+1. `Parent<ty, 7>` finalizes contextual literal `7` against `u8` and completes parent construction;
+2. `Alias` reads the finalized value, checks its own formation conditions, and instantiates its body in a **private per-call IR copy** with that concrete type environment, yielding `Indexed<u8, 7>`.
+3. Nested transparent aliases inherit the same concrete type environment.
+4. Because each call instantiates into a private IR copy, a failed call never pollutes subsequent calls—and if formation checking fails, the alias body is neither copied nor executed.
+5. Arguments supplied directly to an alias (`Alias<ty, 7>`) and defaults depending on `ty` use the exact same deferred contextual typing path.
 
-别名的展开参数同样遵循源码求值顺序。例如命名值参数出现在提供类型的计算型参数包之前时，先保存值参数中已执行的控制流和副作用，再读取参数包；类型域就绪后只完成字面量定型，不重放前面的计算。实参提前返回时，后续参数、默认值和别名主体均不执行。局部参数绑定在正常完成、错误或提前返回时释放，不进入调用者作用域。
+#### Spread/Pack Order and Lifetime on Transparent Aliases
 
+Argument-pack expansion on transparent aliases obeys identical source-order and lifetime rules:
+
+- If a named value argument appears *before* a computed pack that supplies its `Type` domain, the compiler executes the value argument's control flow and side effects once in source order, evaluates the pack next, and then finalizes the staged contextual literal once the `Type` domain is ready—without replaying earlier side effects.
+- An early `return` inside any argument skips all remaining arguments, defaults, and the alias body.
+- Local alias parameter bindings are released cleanly on normal completion, error, or early return and never leak into the caller's lexical scope.
+
+```flurry
+newtype Indexed<T, value: T> = bool;
+typealias IndexedAlias<T, .value: T = 0> = Indexed<T, value>;
+
+comptime fn alias_early_exit(stop: bool) -> Type {
+    IndexedAlias<...do {
+        if stop {
+            return Indexed<u8, 1>;
+        }
+        (u16,)
+    }, .value = 7>
+}
+
+comptime {
+    assumes alias_early_exit(true) == Indexed<u8, 1>;
+    assumes alias_early_exit(false) == Indexed<u16, 7>;
+}
+```
+
+When `stop == true`, `return Indexed<u8, 1>` exits `alias_early_exit` immediately: `.value = 7` is never evaluated, `IndexedAlias`'s defaults never run, its body is never instantiated, and no temporary parameter bindings leak into the enclosing scope.
+
+#### Non-Sharing Verification Across Distinct Concrete Types
 
 ```flurry
 newtype Indexed<T, value: T> = bool;
@@ -494,4 +985,19 @@ comptime fn Build(ty: Type) -> Type {
 }
 ```
 
-`Build(u8)` 和 `Build(u16)` 分别形成各自的 `Indexed` 类型。把未选中的 `255` 改为 `256` 后，`Build(u8)` 仍然失败；`Build(u16)` 可以成功。不同调用不会共享已定型的默认值。成员别名也适用，包括类型域来自动态父级的显式字面量和默认字面量；显式实参仍读取调用者环境，默认值读取选中的父级环境。
+- `Build(u8)` yields `Indexed<u8, 7>` and `Build(u16)` yields `Indexed<u16, 7>`.
+- Changing the untaken branch `255` to `256` causes `Build(u8)` to **fail** (because `256` overflows `u8`) while `Build(u16)` continues to **succeed**—confirming that distinct concrete instantiations never share finalized default typing.
+- The same isolation holds for member aliases whose parameter domains come from dynamic parents (both explicit contextual literals and default contextual literals), preserving the strict lexical boundary that explicit arguments evaluate in the **caller's environment** while defaults evaluate in the **selected parent's environment**.
+
+### Comprehensive Compiler Verification Checklist for `newtype` and `typealias`
+
+| Verification Domain | Required Passing Case | Required Rejection / Guardrail Case |
+|---|---|---|
+| **Identity & layout** | `typealias` equals target; `newtype` distinct yet same `size_of`/`align_of` | No cast between unrelated same-size types or distinct `newtype`s over same base |
+| **Encapsulation & resources** | `= pub T` allows cross-module `.as(...)`; defining module wraps/unwraps private `newtype` | External `.as(...)` on private or `Linear` `newtype`; safe `.as(Underlying)` bypassing `Drop` |
+| **Member & trait isolation** | Inherent `impl` on `newtype` (including struct value params) resolves cleanly | Direct field/method/trait access inherited from underlying type without `.as(...)` |
+| **Nested captures** | `Holder<bool>.Wrapped` != `Holder<char>.Wrapped`; explicit args use caller scope, defaults use selected parent scope | Missing outer precondition fixed only at call site; visibility bypassed by passing outer args |
+| **Dynamic construction & packs** | Mixed `Tuple` packs evaluated once; empty pack executes side effects; early `return` skips later args | Pack width mismatch; non-tuple spread; unfolding bound `Tuple` normal-form head |
+| **Contextual literals** | `At<u8>` vs. `At<u16>` finalize independently without cross-call sharing | Untaken-branch overflow (`256` in `u8`); already-typed `u16` coerced to `u8`; side-effect replay |
+| **Formation & isolation** | Unused constrained `typealias` parameter still checked before unfolding; per-call private IR copy | Formation failure leaking partial state to later calls; unfolding normal-form head to look up members |
+| **Staging & comptime inputs** | Layered `Policy(Flag(bool))` key preserved across defaults and specialization | Multi-hop `.as(...)` skipping intermediate wrapper; mutable closure receiving snapshot representation |

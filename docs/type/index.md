@@ -1,63 +1,113 @@
-# 类型系统
+# Type System
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/index.md)
 
-类型决定一个值可以怎样使用，也决定程序需要准备怎样的表示。Flurry 允许程序在编译时计算类型；检查一段程序时，编译器还能使用关于类型的已知事实，而不必先把每个类型参数算成具体结果。
+## Overview
 
-从 C 迁移时，可以先分清三个问题：这是不是同一个类型，这个值能否交给某个操作，这个值需要怎样的存储。三个问题有关联，却没有同一个答案。两个大小相同的结构体仍可以是不同类型；一个指针的大小已经确定时，其指向对象的大小仍可以依赖运行时信息。
+A type governs two distinct but connected aspects of a Flurry program: the operations that are valid on a value, and the storage and runtime environment a program must prepare to represent and manipulate that value. Flurry treats types as first-class compile-time values (`Type`), allowing programs to compute types directly during compilation. At the same time, Flurry does not require every type parameter to be reduced to a concrete result before type checking begins: the compiler checks generic and parameterized code directly against known facts—declarations, trait bounds, refinement requirements, structural observations, and verified contracts.
 
-## 语法
+Developers coming from C-family systems languages benefit from keeping three questions strictly separated:
 
-以下是阅读入口，具体产生式随各篇给出；`expr`、`parameter`、`clauses` 同[全局语法](../grammar/syntax)。
+1. **Identity:** Are two expressions of the *same type*?
+2. **Compatibility and conversion:** Can a value of one type be passed to an operation expecting another?
+3. **Representation:** What memory layout and runtime environment does a value require?
 
-~~~text
-typealias_def -> typealias id (<parameter*>)? = expr
-newtype_def -> newtype id (<parameter*>)? = expr
-pointer_type -> *expr
-optional_type -> ?expr
-error_type -> !expr expr
-effect_type -> #expr expr
-closure_type -> %expr expr
+Although these three questions interact, they do not share a single answer. Two structs with identical field names, types, and byte layouts remain distinct nominal types. Conversely, a pointer type can have a statically known, fixed representation size even when the size of the object it points to depends on runtime information. Likewise, a `newtype` shares the direct in-memory representation of its underlying type while establishing an independent nominal identity and separate interface surface.
+
+Flurry's type system is organized around explicit boundaries: between compile-time values and runtime execution, between nominal identity and structural observation, between static proof and deferred instantiation obligations, and between type-level propositions and program-level memory or resource verification.
+
+## Syntax
+
+The productions below serve as the syntactic entry point for type declarations and type constructors. Each chapter specifies its own detailed grammar; `expr`, `parameter`, and `clauses` follow the [Global Syntax](../grammar/syntax).
+
+```text
+typealias_def   -> typealias id (<parameter*>)? = expr
+newtype_def     -> newtype id (<parameter*>)? = expr
+pointer_type    -> *expr
+optional_type   -> ?expr
+error_type      -> !expr expr
+effect_type     -> #expr expr
+closure_type    -> %expr expr
 refinement_type -> refines { expr } expr
-~~~
+```
 
-## 正式定义
+In addition to these prefix constructors and nominal type definitions, Flurry uses ordinary expression and call syntax for type computation:
 
-### 阅读地图
+- **Type factories** are written as `pure comptime fn` calls (`PairOf(u32)`).
+- **Normal-form heads** are written with angle-bracket applications (`Tuple<u32, bool>`, `Array<u8, 16>`).
+- **Data declarations** (`struct`, `enum`, `union`) introduce nominal types with optional `where` clauses for type, value, and `quote` runtime-dependent parameters.
+- **Qualified types** compose directly on the left of a value type, such as `!IoErr ?u32` or `#Log !DecodeErr Frame`.
 
-| 要回答的问题 | 章节 |
+## Formal Definition
+
+### Reading Map
+
+The type system specification is organized by the specific engineering and semantic questions each chapter answers:
+
+| Question to Answer | Chapter |
 |---|---|
-| 类型怎样参与计算，与运行时怎样交界？ | [两层类型](2-level-type.md) |
-| 声明、别名、工厂产生的类型怎样比较？ | [类型身份与关系](type-identity.md) |
-| 跨会话、跨包、跨版本的 ABI 类型哈希身份怎样定义？ | [Type ID（不稳定）](type_id.md) |
-| Any、参数化与分支汇合怎样检查？ | [参数化与上下文检查](comptime-gradual-dependent-type.md) |
-| 约束能够提供哪些事实？ | [精化要求](refined-type.md)、[PTC](propositional-constraints/index.md) |
-| 编译器具体能证明什么？ | [原子目录](propositional-constraints/atoms.md)、[理论求解器](propositional-constraints/theory-solvers.md)、[组合与诊断](propositional-constraints/solver-protocol.md) |
-| 类型模式能够观察什么？ | [类型模式](type-patterns.md)、[出现位置事实](propositional-constraints/occurrence-typing.md) |
-| 字段、大小与表示怎样查询？ | [反射与布局](reflection-and-layout.md) |
-| 成员从哪里来，三个反身代词指什么？ | [成员投影](member-projection.md)、[Self / Itself / itself](self-reference.md) |
-| 为什么有些调用会自动取址或转换？ | [接收者适配与隐式转换](receiver-adaptation.md) |
-| 实现参数如何恢复，运行时依赖如何交付？ | [替换与依赖交付](substitution-inference.md)、[Trait 总览](../traits/index.md) |
-| 怎样定义数据？ | [struct](user-defined-types/structs.md)、[enum](user-defined-types/enums.md)、[union](user-defined-types/unions.md)、[newtype 与 alias](user-defined-types/newtype-and-typealias.md) |
-| 缺失、失败与效应怎样进入类型？ | [optional](qualified-types/optional-type.md)、[error](qualified-types/error-type.md)、[effect](qualified-types/effect-type.md)、[两类行](rows.md)、[handler 类型契约](handlers.md) |
-| 值依赖运行时对象时怎样传递？ | [运行时依赖](runtime-dependent-type.md)、[闭包环境](qualified-types/closure-type.md) |
+| How do types participate in computation, and where is the boundary with runtime? | [Two-Level Types and Stage Boundaries](2-level-type.md) |
+| How are declared types, aliases, newtypes, and factory results compared? | [Type Identity and Type Relations](type-identity.md) |
+| How is a cross-session, cross-package, cross-version ABI type hash identity defined? | [Type ID (Unstable)](type_id.md) |
+| How are `Any`, parameterization, and control-flow branch joins checked? | [Parameterization and Contextual Checking](comptime-gradual-dependent-type.md) |
+| What facts can refinement constraints and propositional contracts supply? | [Refinement Requirements](refined-type.md), [PTC Overview](propositional-constraints/index.md) |
+| What exact propositions can the compiler prove and combine? | [Atom Catalog](propositional-constraints/atoms.md), [Theory Solvers](propositional-constraints/theory-solvers.md), [Composition and Diagnostics](propositional-constraints/solver-protocol.md) |
+| What can type patterns inspect and bind? | [Type Patterns](type-patterns.md), [Occurrence Typing](propositional-constraints/occurrence-typing.md) |
+| How are fields, sizes, alignments, and layouts queried? | [Reflection and Layout](reflection-and-layout.md) |
+| Where do members come from, and what do the three reflexive keywords denote? | [Member Projection](member-projection.md), [`Self` / `Itself` / `itself`](self-reference.md) |
+| Why do some calls automatically take addresses, dereference, or convert receivers? | [Receiver Adaptation and Implicit Conversions](receiver-adaptation.md) |
+| How are implementation parameters recovered and runtime dependencies delivered? | [Substitution and Dependency Delivery](substitution-inference.md), [Traits Overview](../traits/index.md) |
+| How are concrete data representations defined? | [`struct`](user-defined-types/structs.md), [`enum`](user-defined-types/enums.md), [`union`](user-defined-types/unions.md), [`newtype` and `typealias`](user-defined-types/newtype-and-typealias.md) |
+| How do absence, failure, and algebraic effects enter types? | [Optional Types](qualified-types/optional-type.md), [Error Types](qualified-types/error-type.md), [Effect Types](qualified-types/effect-type.md), [Error and Effect Rows](rows.md), [Handler Type Contracts](handlers.md) |
+| How are values carrying runtime object dependencies typed and passed? | [Runtime-Dependent Types](runtime-dependent-type.md), [Closure Types](qualified-types/closure-type.md) |
 
-### 四条贯穿全章的规则
+For end-to-end worked demonstrations, see the [ADD/SUB Fixed-Width Enum](user-defined-types/fixed-width-enum-example.md) tutorial (deriving disjointness and exhaustiveness from concrete bit tables) and [Static-Shaped Tensors](../comptime/static-shaped-tensors.md) (parameterized compile-time shape computation).
 
-1. 类型值属于编译时。计算类型可以观察编译时输入，也可以保留对运行时对象的依赖；保留依赖不等于读取未来的运行时值。
-2. 操作需要的事实必须有依据。声明、已成立的要求、类型结构、合法实现和已验证契约都可以提供依据；信息不足不能自行补成肯定或否定。
-3. 相等、匹配、相容、子类型和实际转换分别定义。某次调用接受了一个值，不因此证明源类型和目标类型相等。
-4. 程序实例交付时，需要的类型、操作来源、表示和阶段义务必须兑现。编译器在定义端保留未知信息，并不授予程序在运行时猜测这些信息的能力。
+### Four Core Principles
 
-定宽编码教学见[ADD/SUB](user-defined-types/fixed-width-enum-example.md)，从具体位表推导互斥和覆盖；参数化计算教学见[静态形状张量](../comptime/static-shaped-tensors.md)。
+Four invariants hold across every chapter of the type system:
 
-资源有效性、安全等级和 trait 实现选择有各自的契约。类型中携带的信息可以参与这些检查；单独存在一个类型描述，不能代替它们所要求的证据。
+1. **Types belong to the compile-time universe.**
+   Computing a type may observe compile-time inputs and may preserve a dependency on a runtime object's identity (for example, an allocator handle or a table arena). Preserving a runtime dependency never grants the compile-time evaluator access to that object's future runtime memory contents.
 
-## 常见示例
+2. **Every operation requires documented evidence.**
+   Valid sources of evidence include nominal declarations, established `requires` / `refines` constraints, observed type structure (such as type patterns), verified trait implementations, and verified contracts. When available information is insufficient to prove a proposition, the compiler keeps the fact unknown or rejects the operation—it never fabricates an affirmative or negative conclusion from missing information.
 
-下面的程序同时用到声明身份、显式转换、命名构造和 optional。屏幕坐标与世界坐标具有相同直接表示，但接口有意区分二者：
+3. **Equality, matching, compatibility, subtyping, and conversion are distinct relations.**
+   Each relation has its own formal definition and algebraic properties. The fact that a particular call accepts an argument of type `A` where `B` is expected does not imply `A == B`, nor does it imply that `A` and `B` share storage layout or participate in symmetric substitution.
 
-~~~flurry
+4. **Every instantiation delivery point must discharge all required obligations.**
+   When an executable instance is delivered, every required type, member resolution, concrete layout, runtime environment carrier, and stage obligation must be fully discharged. Retaining symbolic or unknown information at a generic definition site permits modular checking; it never authorizes a compiled program to guess or dynamically fabricate missing static contracts at runtime.
+
+### Separation of Orthogonal Contracts
+
+Type checking interacts with—but does not replace—three sibling verification domains:
+
+| Sibling Domain | What It Governs | Boundary with the Type System |
+|---|---|---|
+| **Resource Management** | Move semantics (`Once`), initialization, aliasing, pointer validity, and drop elaboration | Types describe what resources exist and which runtime dependencies they reference; having a well-formed type does not by itself prove a pointer is live or unaliased. |
+| **Safety Tiers** | `unsafe` boundaries, raw memory operations, and verified contracts | Type compatibility does not waive `unsafe` obligations or precondition proofs. |
+| **Trait Resolution & Coherence** | Orphan rules, implementation selection, and associated item delivery | Type identity and structural patterns feed trait lookup, but nominal type equality alone does not synthesize missing implementations. |
+
+### Relation Matrix at a Glance
+
+The table below summarizes why Flurry separates the five core relations across the specification:
+
+| Relation | Directionality | Transitive? | Implies Identical Layout? | Primary Chapter |
+|---|---|---|---|---|
+| **Equality (`==`)** | Symmetric | Yes | Yes (for concrete runtime types) | [Type Identity](type-identity.md) |
+| **Pattern Matching** | Scrutinee $\to$ Pattern | No | No | [Type Patterns](type-patterns.md) |
+| **Compatibility** | Context-dependent | No (`Any` is compatible with distinct types) | No | [Parameterization](comptime-gradual-dependent-type.md) |
+| **Subtyping (`<:`)** | Source $\to$ Target | Yes (within defined rules) | Not necessarily | [Type Identity](type-identity.md), [Rows](rows.md) |
+| **Conversion / Adaptation** | Source $\to$ Target | No (limited chains, explicit casts) | Only for specific rules (e.g., `newtype`) | [Receiver Adaptation](receiver-adaptation.md) |
+
+## Common Examples
+
+### Nominal Identity, Aliases, Newtypes, and Optional Values
+
+The program below combines nominal struct identity, a transparent `typealias`, an opaque `newtype`, explicit `.as(...)` conversion, and native optional types (`?T`). Screen coordinates and world coordinates share the exact same underlying layout (`x: i32`, `y: i32`), yet the API deliberately prevents accidental mixing of the two coordinate spaces:
+
+```flurry
 struct Position {
     x: i32,
     y: i32,
@@ -92,50 +142,153 @@ test {
     show_marker(true);
     show_marker(false);
 }
-~~~
+```
 
-输出为 `world position: (12, 8)`、`marker hidden`。`ScreenPosition` 只是已有类型的名字；`WorldPosition` 有新身份，因此调用中显式转换。这里约定两套坐标的数值映射为恒等，cast 本身不会计算平移或缩放。
+Running this test prints `world position: (12, 8)` followed by `marker hidden`.
 
-`locate_marker` 的返回目标使结构值进入 optional，匹配再取出完整的坐标值。整个过程不需要把 `Type` 存入对象，也不需要让缺失值伪装成特殊坐标。
+Notice how each construct obeys the four core principles:
 
-可沿下列代码路线继续阅读：
+- `ScreenPosition` is an alias for `Position`; it introduces no new identity, so `ScreenPosition { x: 12, y: 8 }` directly constructs a `Position`.
+- `WorldPosition` is a `newtype` over `Position`; it establishes an independent nominal identity while guaranteeing identical direct representation. Passing a `ScreenPosition` directly to `show_world_position` without `.as(WorldPosition)` is rejected at compile time.
+- The explicit conversion `position.as(WorldPosition)` re-tags the representation according to the `newtype` contract; it assumes an identity numeric mapping here and does not perform coordinate translation or scaling.
+- The return type `?ScreenPosition` lifts a valid `ScreenPosition` into the optional result without inventing sentinel coordinates, and `match` unwraps the full coordinate struct without storing any `Type` metadata at runtime.
 
-| 想实际写出的程序 | 示例入口 |
+### Rejected Example: Conflating Layout Similarity with Type Identity
+
+Two independent structs with identical fields are never interchangeable, even when their memory layouts are byte-for-byte identical:
+
+```flurry
+struct Meter {
+    amount: i32,
+}
+
+struct Second {
+    amount: i32,
+}
+
+fn log_distance(d: Meter) {
+    println("distance: {}m", d.amount);
+}
+
+fn invalid_call(t: Second) {
+    -- Compile error: `Second` and `Meter` have distinct nominal identities.
+    log_distance(t);
+}
+```
+
+### Rejected Example: Ignoring Error Qualification
+
+Error-qualified types (`!E T`) are distinct from their bare value types (`T`). A function returning `!DecodeErr u32` cannot be used as a plain `u32` without explicitly handling or propagating the error row:
+
+```flurry
+enum DecodeErr {
+    Truncated,
+}
+
+fn parse_tag(byte: u8) -> !DecodeErr u32 {
+    if byte == 0 {
+        error DecodeErr.Truncated
+    } else {
+        byte.as(u32)
+    }
+}
+
+fn valid_use(byte: u8) -> u32 {
+    parse_tag(byte)! {
+        DecodeErr.Truncated => 0,
+    }
+}
+
+fn invalid_use(byte: u8) -> u32 {
+    -- Compile error: expected `u32`, found `!DecodeErr u32`.
+    parse_tag(byte)
+}
+```
+
+### Separating Identity, Compatibility, and Representation in One Example
+
+The snippet below illustrates why the three introductory questions have three independent answers:
+
+```flurry
+struct Pixel {
+    raw: u32,
+}
+
+newtype ColorKey = u32;
+typealias SampleWord = u32;
+
+comptime {
+    -- Same byte layout (4 bytes), different identity outcomes:
+    assumes SampleWord == u32;
+    assumes ColorKey != u32;
+    assumes Pixel != u32;
+    assumes Type.size_of(Pixel) == Type.size_of(u32);
+    assumes Type.size_of(ColorKey) == Type.size_of(u32);
+}
+```
+
+- `SampleWord` and `u32` share **identity**, **compatibility**, and **representation**.
+- `ColorKey` and `u32` share **direct representation** (`newtype` guarantee) and have an explicit `.as(...)` conversion path, yet have **distinct nominal identities**.
+- `Pixel` and `u32` may happen to share a 4-byte size on the target, yet have **distinct identities** and **no** implicit or direct `newtype` representation cast between them.
+
+### Example Navigation Map
+
+Follow these code paths to see each major type-system mechanism in action:
+
+| Program Pattern | Entry Point |
 |---|---|
-| 用编译时输入生成字段类型，再构造运行时值 | [PairOf 类型工厂](2-level-type.md#常见示例) |
-| 查询数组头参数并取得长度 | [类型模式](type-patterns.md#常见示例) |
-| 为索引调用建立可证明的边界 | [PTC 契约链](propositional-constraints/index.md#常见示例) |
-| 从原始指令字绑定寄存器编号 | [ADD/SUB 解码](user-defined-types/fixed-width-enum-example.md#常见示例) |
-| 区分没有修改、清除配置与设置配置 | [嵌套 optional](qualified-types/optional-type.md#常见示例) |
-| 观察同名效应的内外处理顺序 | [handler](handlers.md#常见示例) |
-| 用整数索引访问指定存储的一列 | [NodeIndex](runtime-dependent-type.md#常见示例) |
+| Generate field types from compile-time inputs and construct runtime values | [`PairOf` Type Factory](2-level-type.md#common-examples) |
+| Query an array normal-form head and extract its length parameter | [Type Patterns](type-patterns.md#common-examples) |
+| Build a provable bounds chain for indexed access | [PTC Contract Chain](propositional-constraints/index.md) |
+| Decode register indices directly from raw instruction words | [ADD/SUB Decoding](user-defined-types/fixed-width-enum-example.md) |
+| Distinguish unchanged, cleared, and updated settings | [Nested Optional Types](qualified-types/optional-type.md) |
+| Observe inner and outer handler ordering for same-named effects | [Handler Contracts](handlers.md#common-examples) |
+| Index a specific storage column using a runtime-dependent integer handle | [`NodeIndex`](runtime-dependent-type.md#common-examples) |
 
-## 与 Rust / Zig / C / C++ 的关键差异
+## Key Differences from Rust, Zig, C, and C++
 
-| 对照机制 | 阅读 Flurry 时需要调整的预期 |
+Developers familiar with other systems languages can use the following mapping to calibrate expectations when reading Flurry's type specification:
+
+| Reference Mechanism | Calibration for Flurry |
 |---|---|
-| C 的声明类型、typedef 和显式数据表示 | 不要把类型计算理解成预处理文本替换；其结果参与正式的类型检查。[C11 草案 §6.7](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| Rust 的名义数据类型与泛型 | 可以类比声明身份；Flurry 的 Type 参数本身不附带额外布局或 trait 事实。[Rust 类型](https://doc.rust-lang.org/reference/types.html) |
-| Zig 的编译时 type 值 | 类型可以由计算得到这一点接近；Flurry 还在未知输入下依据要求与结果契约检查操作。[Zig 0.15.2：comptime](https://ziglang.org/documentation/0.15.2/#comptime) |
-| C++ 模板与约束 | 约束是有用的类比；PTC 的具体原子、阶段兑现和 Unknown 结果要按 Flurry 的契约理解。[C++ 约束](https://eel.is/c++draft/temp.constr) |
+| C declared types, `typedef`, and explicit data representation | Compile-time type computation in Flurry is typed evaluation, not preprocessor text substitution; its results participate directly in formal type checking and nominal identity. See [C11 Draft §6.7](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf). |
+| Rust nominal data types and generics | Nominal declaration identity is closely analogous. In Flurry, a `Type` parameter carries no implicit layout, sizing, or trait assumptions until declared via clauses or observed via contracts. See [Rust Reference: Types](https://doc.rust-lang.org/reference/types.html). |
+| Zig compile-time `type` values | Treating types as values computed at compile time is closely analogous. Flurry additionally checks generic definitions under unknown inputs using propositional requirements and result contracts rather than deferring all checking to monomorphization. See [Zig 0.15.2: Comptime](https://ziglang.org/documentation/0.15.2/#comptime). |
+| C++ templates and constraints | Constraints are a helpful conceptual parallel. Flurry's Propositional Type Constraint (PTC) system defines explicit atoms, staged obligation discharge, and a three-valued `Unknown` outcome with its own solver protocol. See [C++ Draft: Constraints](https://eel.is/c++draft/temp.constr). |
 
-## 运行时实现设计引导
+## Runtime Implementation Guide
 
-运行时需要交付值表示和操作所需环境，不需要把完整 Type 或 PTC 求解器带入程序。
+At runtime, a compiled Flurry program delivers value representations and the environments required by operations; it never ships the compiler's `Type` universe or PTC solver inside the executable.
 
-对每个交付位置建立清单：主体表示、所需环境、调用入口、实际转换、错误或效应路由。全部静态确定的内容可直接降为目标程序；需要运行时取得的环境必须由有效的承载位置提供。禁止以一个未定义的通用动态盒子替代无法兑现的项目。
+For every delivery site (a concrete function instantiation, struct layout, closure invocation, or trait object), the backend should maintain an explicit delivery checklist:
 
-零额外环境、共享环境、逐值环境是不同的布局选择。优化可以消除冗余存储，但必须保持相同的值含义、对象依赖和处理器路由。
+1. **Primary value representation:** Size, alignment, field offsets, tag niches, and valid bit encodings.
+2. **Required runtime environment:** Any `quote` runtime-dependent object references, allocator handles, or captured closure environments.
+3. **Call entry points:** Direct function addresses, monomorphized trait implementations, or dynamic interface dispatch tables.
+4. **Materialized conversions:** Explicit casts, receiver adaptations, and representation coercions.
+5. **Error and effect routing:** Error-row return channels, direct-passing handler pointers, or multi-prompt continuation frames.
 
-## 编译器实现引导
+Everything statically determined lowers directly to target machine code and static data layouts. Anything requiring a runtime environment must be sourced from a verified, live carrier specified by the delivery plan. Implementations must never fall back to an unspecified dynamic box to paper over an undischarged static obligation.
 
-建议将类型检查组织为以下可独立验证的契约：
+Zero-overhead environment elimination (such as default global allocators), shared environment carriers, and per-value environment fields are distinct layout strategies. Optimizations may eliminate redundant storage only when they preserve identical value semantics, runtime object dependencies, and handler routing.
 
-1. 建立类型项与声明身份，保留需要后续实例化的输入。
-2. 从词法环境和当前路径收集带来源的事实；按具体操作提出证明目标。
-3. 记录成员来源、关联项证据和转换动作；不要把这些信息压成一个兼容性布尔值。
-4. 推进类型计算与求解；对未决项保留阶段、作用域和依赖。
-5. 实例化时替换允许替换的参数，继续兑现义务。
-6. 在表示交付点核验布局、环境和路由，输出可执行的表示计划。
+## Compiler Implementation Guide
 
-检查失败应指出缺的是哪一项契约。类型不相等、要求未证明、布局非法与求解预算耗尽应当能被区分。
+Organize type checking into six independently verifiable contract stages so that each phase produces explicit, inspectable evidence rather than opaque booleans:
+
+1. **Term construction and nominal identity:** Assign stable declaration identities to type definitions and preserve symbolic inputs awaiting later instantiation.
+2. **Provenance-tracked fact collection:** Gather facts from lexical scopes, signatures, `where` clauses, and control-flow paths with explicit provenance; emit concrete proof goals for each checked operation.
+3. **Explicit resolution records:** Record member origins, trait and associated-item evidence, and exact conversion or adaptation actions; never collapse these distinct decisions into a single "is-compatible" boolean.
+4. **Interleaved computation and solving:** Advance compile-time type evaluation and PTC solving together; for deferred obligations, preserve their stage, lexical scope, and runtime/comptime dependencies.
+5. **Instantiation and substitution:** Substitute eligible parameters at instantiation sites, resume pending computations, and continue discharging deferred obligations.
+6. **Delivery verification:** At representation and codegen delivery points, validate concrete layouts, runtime environment carriers, and effect/error routing, emitting an executable representation plan.
+
+Diagnostics must clearly distinguish the specific contract that failed: nominal type inequality, an unproven propositional requirement (`Unknown` vs. refuted `False`), an illegal runtime layout (such as attempting to store a comptime-only type in a runtime struct), and solver budget exhaustion must each surface distinct, actionable errors:
+
+| Diagnostic Category | Trigger Condition | Expected Guidance |
+|---|---|---|
+| **Identity mismatch** | Two nominal types or normal-form heads are provably distinct | Show both canonical names/arguments; suggest explicit `.as(...)` only when a legal conversion exists |
+| **Unproven requirement (`Unknown`)** | Active context lacks facts to establish a `requires`, trait bound, or pattern | Identify the missing predicate or bound and point to the declaration requiring it |
+| **Refuted requirement (`False`)** | Active facts contradict the required proposition or pattern | Highlight the conflicting facts with provenance |
+| **Illegal layout / universe violation** | By-value layout cycle or comptime-only type reaching runtime storage | Distinguish cycle/universe error from `is_not_sized` |
+| **Solver / expansion budget exhausted** | Finite proof or expansion limit reached | Report exact stalled goal rather than misreporting it as `False` or "no member" |

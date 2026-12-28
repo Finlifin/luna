@@ -1,147 +1,297 @@
-# 增量编译加速架构与语言局部性约束
+# Incremental Compilation Architecture and Language Locality Constraints
+
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/incremental-architecture.md)
 
 > [!NOTE]
-> 本文沉淀 Flurry 增量编译加速策略的阶段性架构结论与对应的语言层面局部性约束。具体底层查询协议及当前包级快照缓存实现状态见[增量查询与诊断](incremental-queries.md)。后续专题（编译期/`build` 受管副作用统一模型、Streaming Service、DOD 数据结构）将在此基础上继续展开。
+> This specification captures the architectural design of Flurry's incremental compilation strategy alongside the language-level locality constraints that make sub-second rebuilds structurally possible. For the low-level query validation protocol and current package/FCU cache mechanics, see [Incremental Queries and Diagnostics](incremental-queries.md). Related companion specifications cover DOD memory/disk layout ([DOD Data Layout, Isomorphic Persistence, and Parallelism](dod-and-parallelism.md)), unified compile-time/`build` managed side effects, and the resident Streaming Service.
 
 ---
 
-## Intro
+## Overview
 
-增量编译的上限首先由语言语义决定，其次才由编译器缓存算法决定。如果语言放任全工程任意位置注入隐式依赖（如链式通配重导出、无局部性限制的全局游离 `impl`、跨函数体逃逸的宏展开或全包开放集合反射），任何缓存架构都会在编辑后退化为大面积重算。
+The upper bound on incremental compilation speed is set first by **language semantics**, and only second by **compiler caching algorithms**. If a language allows arbitrary remote files to inject implicit collection-wide dependencies—such as chained wildcard re-exports, unrestricted global orphan `impl`s, macros that escape function bodies to rewrite surrounding signatures, or open whole-package reflection—then any edit invalidates global state and degrades every cache architecture into broad recomputation.
 
-Flurry 采用 **推拉混合（Push-Pull）+ 分层缓存边界 + 早期截断（Early Cutoff）** 的五级增量漏斗架构，并通过一组克制而统一的语言局部性约束，把“集合级隐式依赖”压缩为“点对点显式槽位”或“静态可数的局部子树”。
-
----
-
-## 一、核心原则
-
-> **所有跨边界语义连接，要么是显式具名的点对点 `ExportSlot` 边（普通声明、`impl:name`、`derive:name` 及显式 `pub use` 重导出），要么被严格封锁在静态可数的局部子树内（匿名 `impl` / `derive` / `open fn` / 默认 `deriver`）。编译器必须能够建立不会被工程另一头无关代码隐式破坏的稳定依赖连接。**
+Flurry solves this structurally by pairing a **five-stage Push-Pull incremental funnel with Early Cutoff** and a **minimal, unified set of six language locality constraints**. Together, these rules replace collection-wide implicit dependencies with either **point-to-point named slots** or **statically enumerable local subtrees**.
 
 ---
 
-## 二、推拉混合架构与五级增量过滤漏斗
+## 1. Core Architectural Principle
 
-### 1. 两阶段调度与分层缓存边界
+> **Every cross-boundary semantic connection is either an explicit, named point-to-point `ExportSlot` edge (ordinary declarations, `impl:name`, `derive:name`, and explicit `pub use` re-exports) or strictly confined within a statically enumerable local subtree (anonymous `impl`, anonymous `derive`, `open fn`, and default `deriver`). The compiler must always be able to establish stable dependency edges that unrelated edits on the opposite side of a workspace cannot implicitly invalidate.**
 
-相较于纯推送架构（缺按需计算边界、全局可变池难并发）与纯拉取架构（全路径递归校验开销高、细粒度持久化缓存内存膨胀），新架构将“变更传播”与“按需计算”解耦：
+---
 
-- **Push 阶段（仅推脏标记，不执行计算）**：局部定位变动声明后，沿反向依赖边向下游推送轻量的 `Maybe-Dirty` 标记，不触发类型检查、elaboration 或代码生成。
-- **Pull 阶段（按需拉取 + Early Cutoff）**：当 CLI 构建或 IDE 查询某个目标节点时，反向拉取前置依赖；遇到 `Maybe-Dirty` 节点时优先重算其对外接口指纹，若指纹未变则直接触发 **Early Cutoff** 恢复为 `Clean`，阻断下游级联重算。
-- **持久化边界 vs 线程局部 Arena**：
-  - 仅在 **文件语法树**、**顶层声明公开签名/头部** 与 **函数级 IR / 摘要** 三个粗细适中的边界层保留持久化缓存与依赖边；
-  - 函数体内部的双向 elaboration（活动推断变量、waiter、候选事务）、控制流分析、寄存器分配等细粒度步骤，全部在独立线程局部线性分配器（Arena）中运行，产出冻结边界产物后整块释放内存。
+## 2. Hybrid Push-Pull Scheduling and the Five-Stage Incremental Funnel
 
-### 2. 五级增量过滤漏斗
+### 1. Decoupling Change Propagation from Demand-Driven Recomputation
 
-每次增量编译按从粗到细的五级漏斗逐级过滤与截断：
+Pure push architectures lack clean demand-driven cutoffs and struggle with concurrent mutation of global dependency tables, whereas pure pull architectures pay high recursive verification overhead along deep call chains and accumulate bloated fine-grained persistent caches. Flurry's hybrid Push-Pull design decouples invalidation from execution:
 
-```text
-Stage 1: 包级变更检查   ── 依赖拓扑、目标平台、受追踪 build 配置键、闭上游包 Merkle 快照
-   ↓（仅变更包进入）
-Stage 2: 包内 FS 检查   ── 区分“目录树/文件增删（改模块拓扑）”与“仅已有文件内容变更”
-   ↓（仅变更文件进入）
-Stage 3: 源码级 Diff    ── 定位改动字节区间 → 决定重跑哪些宏、重 parse 哪些顶层项
-   ↓（仅受影响项进入）
-Stage 4: AST 级 Hash    ── 剥离空白/注释/绝对位置，分 HeaderAstHash 与 BodyAstHash 截断
-   ↓（仅 Header 变更才更新 ExportSlot / ImplSlot，再做增量 Resolve）
-Stage 5: HIR 级 Hash    ── 绑定稳定 DefId 后，分 HeaderHirHash 与 BodyHirHash 截断下游
+- **Push phase (mark propagation only, zero recomputation)**: After locating modified declarations locally, the engine walks reverse dependency edges and propagates lightweight `Maybe-Dirty` marks downstream. No parsing, type checking, elaboration, or code generation executes during Push.
+- **Pull phase (on-demand evaluation + Early Cutoff)**: When a CLI build or IDE query requests a specific target node, it pulls upstream prerequisites on demand. Encountering a `Maybe-Dirty` node first recomputes its public interface fingerprint; if the fingerprint is unchanged, **Early Cutoff** immediately restores the node to `Clean`, blocking all cascading recomputation downstream.
+- **Coarse-to-medium persistence boundaries vs. ephemeral thread-local arenas**:
+  - Persistent caches and dependency graph edges are maintained strictly at three stable, high-leverage boundaries:
+    1. **File syntax tree** (AST + relative `SpanMap`),
+    2. **Top-level declaration public signatures / headers**, and
+    3. **Function-level IR and verification summaries**.
+  - All fine-grained intra-body state—bidirectional elaboration, active inference variables, wait queues, candidate transactions, control-flow analysis, and register allocation—executes inside a dedicated **thread-local linear Bump Arena** and is freed in one `O(1)` cursor reset once the frozen boundary artifact is produced.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clean : Initialized / Loaded from .flimg
+    Clean --> MaybeDirty : Upstream Edit Pushes Dirty Mark
+    MaybeDirty --> Computing : Pull Request Reaches Node
+    Computing --> Verified : Fingerprint Recomputed (Changed)
+    Computing --> Clean : Early Cutoff (Fingerprint Unchanged)
+    Verified --> Clean : Consumers Notified & Committed
 ```
 
-每一级守住 Early Cutoff 的关键工程约束：
+| Boundary Layer | Persisted Across Edits? | Typical Granularity | Early Cutoff Trigger |
+|---|---|---|---|
+| **File syntax tree & `TopLevelSpanTable`** | Yes | Per source file / top-level item | Source byte diff + `HeaderAstHash` / `BodyAstHash` |
+| **Declaration headers & slot tables** | Yes | Per `ExportSlot` / `ImplSlot` / signature | `HeaderHirHash` unchanged |
+| **Function-level `BodyIr` & `FnVerificationSummary`** | Yes | Per function / method body | Body hash or verification summary hash unchanged |
+| **Intra-body solver / CFG / regalloc state** | **No** (thread-local arena) | Ephemeral per-body execution | Discarded immediately upon freezing |
 
-1. **Stage 3（源码级 Diff → 局部宏展开与局部重 parse）**：
-   - 文件维护轻量的顶层项字节区间表（`TopLevelSpanTable`）。当改动字节区间完全落在某一顶层项（如某函数体）内部且未破坏括号平衡时，仅重 parse 该顶层项，其余未变顶层项直接复用（仅平移顶层基址）。
-   - 模板宏 `define` 定义变更仅波及同文件内其后实际引用对应 `$name` 的项；顶层构造宏在输入、宏实现闭包及受管外部输入未变时命中展开缓存跳过重跑。
-2. **Stage 4（AST 级 Hash：相对偏移 + 头体分离）**：
-   - **AST 语义 Hash 严格剥离注释、空白与文件绝对字节偏移（`BytePos`）**。源码位置单独存储在侧表 `SpanMap` 中，且项内采用相对于顶层项起点的相对偏移，防止文件头部插入空行引发全文件后续声明 Hash 雪崩。
-   - 每个顶层项在 AST 级即拆分为 `HeaderAstHash`（签名、可见性、子句、`outcomes`、结构体字段、`impl` 头部）与 `BodyAstHash`（函数/方法体）。仅 `BodyAstHash` 变化时不触碰任何模块级符号表与 `ImplSlot`，直接进入该函数的 HIR lowering。
-3. **Stage 5（HIR 级 Hash：消除拼写/顺序噪声 + 透明/不透明体分流）**：
-   - 经过基于 `ExportSlot` / `ImplSlot` 的增量名字解析归一为稳定 `DefId` 后，仅改变 `use ... as` 别名、声明书写顺序或等价语法糖的修改会在 HIR Hash 层被完全截断。
-   - 再次分离 `HeaderHirHash` 与 `BodyHirHash`：
-     - **不透明体（普通非泛型 `pub fn`、`pub impl` 方法）**：`HeaderHirHash` 不变即触发强 Early Cutoff，下游 elaboration、类型检查与内存效果验证全部保持 `Clean`；
-     - **透明体（`comptime fn`、`quote fn`、`inline fn`、泛型函数体、以及同模块私有推导函数）**：`BodyHirHash` 变更向引用者推送 `Maybe-Dirty`；Pull 阶段若实际求值或推导结果未变（例如 `pure comptime fn` 对相同输入返回相同 `Type`），在结果层执行二次 Early Cutoff。
+### 2. The Five-Stage Incremental Filter Funnel
+
+Every incremental compilation passes through five progressively finer filtering stages:
+
+```text
+Stage 1: Package-Level Check  ── Dependency topology, target platform, tracked build config keys,
+                                 closed upstream package Merkle snapshots
+   ↓ (only changed packages proceed)
+Stage 2: Package FS Check     ── Distinguish directory/file additions & removals (module topology change)
+                                 from in-place content edits of existing files
+   ↓ (only changed files proceed)
+Stage 3: Source-Level Diff    ── Locate modified byte ranges → determine which macros to re-run
+                                 and which top-level items to re-parse
+   ↓ (only affected items proceed)
+Stage 4: AST-Level Hash       ── Strip whitespace/comments/absolute positions;
+                                 split HeaderAstHash and BodyAstHash for early cutoff
+   ↓ (only Header changes update ExportSlot / ImplSlot and trigger incremental Resolve)
+Stage 5: HIR-Level Hash       ── Bind stable DefIds; split HeaderHirHash and BodyHirHash
+                                 to cut off downstream elaboration, verification, and codegen
+```
+
+Three engineering invariants guard Early Cutoff across Stages 3–5:
+
+1. **Stage 3 (Source-level diff -> local macro expansion and local re-parse)**:
+   - Each file maintains a lightweight `TopLevelSpanTable` recording the byte span of every top-level item. When an edit's byte range falls entirely inside a single top-level item (such as a function body) without disturbing delimiter balance, the parser re-parses **only that item** and reuses all untouched top-level items directly (updating only their top-level base offsets).
+   - Editing a template macro (`define`) invalidates only subsequent items within the **same file** that actually invoke `$name`. Top-level construction macros hit their expansion cache and skip re-execution whenever their input tokens, macro implementation closure, and managed external inputs remain unchanged.
+2. **Stage 4 (AST-level hash -> relative offsets + header/body separation)**:
+   - **AST semantic hashes strictly exclude comments, whitespace, and absolute file byte offsets (`BytePos`)**. Source locations live in a parallel cold `SpanMap` side table using offsets **relative to the start of each top-level item**, ensuring that inserting blank lines or comments at the top of a file never triggers a hash avalanche across every subsequent declaration.
+   - At the AST boundary, every top-level item splits into `HeaderAstHash` (signature, visibility, clauses, `outcomes`, struct fields, `impl` head) and `BodyAstHash` (function/method body). When only `BodyAstHash` changes, module symbol tables and `ImplSlot` indices are never touched; compilation jumps directly to HIR lowering for that single function body.
+3. **Stage 5 (HIR-level hash -> spelling/order normalization + opaque vs. transparent body routing)**:
+   - After incremental name resolution via `ExportSlot` and `ImplSlot` normalizes all references into stable `DefId`s, edits that only rename `use ... as` local aliases, reorder independent declarations, or swap equivalent surface syntax are cut off completely at the HIR hash boundary.
+   - HIR again separates `HeaderHirHash` from `BodyHirHash`, routing consumers according to body opacity:
+     - **Opaque bodies** (ordinary non-generic `pub fn` and `pub impl` methods): An unchanged `HeaderHirHash` triggers a **strong Early Cutoff**—all downstream elaboration, type checking, and memory-effect verification remain `Clean`.
+     - **Transparent bodies** (`comptime fn`, `quote fn`, `inline fn`, generic function bodies, and same-module private functions with inferred contracts): A `BodyHirHash` change pushes `Maybe-Dirty` to direct consumers; during Pull, if the actual evaluated or inferred output is unchanged (for example, a `pure comptime fn` still returns the identical `Type` for the same arguments), a **secondary Early Cutoff** stops propagation at the result boundary.
+
+### Worked Edit-Propagation Trace Across the Funnel
+
+| Developer Edit | Deepest Stage Reached | Work Skipped by Early Cutoff |
+|---|---|---|
+| Insert 20 blank lines / comments at top of file | **Stage 4** (`HeaderAstHash` & `BodyAstHash` identical) | Zero HIR lowering, zero elaboration, zero verification, zero codegen |
+| Change a constant literal inside a non-generic `pub fn` body | **Stage 5** (`BodyHirHash` changes; `HeaderHirHash` identical) | All callers skip re-elaboration and re-verification; only edited function rebuilds |
+| Rename `use math.Order as Ord;` alias inside a module | **Stage 5** (`HeaderHirHash` & `BodyHirHash` identical after `DefId` normalization) | Zero re-elaboration of the function body or downstream callers |
+| Add new unrelated function `pub fn helper()` to upstream module `A` | **Stage 4–5** on `ExportSlot(A, "helper")` only | Downstream modules using `use A.*;` keep negative deps `ExportSlot(A, "foo") == None` `Clean` |
+| Edit body of a `pure comptime fn` without changing its output for a call site | **Pull evaluation** (secondary Early Cutoff on `(BodyHash, NormArgsHash)` output) | Callers whose evaluated `Type` did not change skip downstream re-checking |
 
 ---
 
-## 三、面向增量加速的六项语言局部性约束
+## 3. Six Language Locality Constraints for Incremental Acceleration
 
-### 1. 公开接口自包含（不做基于函数体的自动推导）
+### 1. Self-Contained Public Interfaces (No Body-Driven Inference Across Public Boundaries)
 
-- `pub fn`、`open fn`、`trait` 接口**不应用基于函数体的自动推导**，必须在签名中详写类型、返回可达性（无 `&...` 表示无输入视图依赖）及内存效果契约（见[内存效果](../resource-management/memory-effects.md#接口边界默认规则与写法优化)与[可达依赖](../resource-management/reachability.md#接口边界与推导边界)）。
-- 私有函数与局部闭包的自动推导严格限于同模块内部，不跨公开接口穿透。
-- 所有活动推断变量、waiter 与候选事务封闭在单函数体 Arena 内，不跨顶层声明泄露。
+- Public and dispatch interfaces—`pub fn`, `open fn`, and `trait` declarations—**never perform body-based automatic inference**. Their signatures must explicitly state parameter and return types, return reachability dependencies (omitting `&...` explicitly states zero input view dependency), and memory-effect contracts (see [Memory Effects](../resource-management/memory-effects.md#interface-boundaries-default-rules-and-ergonomic-signature-conventions) and [Reachability Dependencies and Validity](../resource-management/reachability.md#interface-boundaries-and-inference-boundaries)).
+- Automatic signature or contract inference for private functions and local closures is strictly confined within the owning module and never penetrates a public interface boundary.
+- All active inference variables, wait tickets, and speculative candidate transactions are sealed inside a single function body's thread-local arena and never leak across top-level declarations.
 
-### 2. `glob import`：禁止通配重导出，保留局部通配与负依赖
+| Declaration Visibility / Kind | Body-Driven Contract Inference? | Downstream Dependency Surface |
+|---|---|---|
+| `pub fn` / `open fn` / `trait` method | **No** (fully explicit signature) | `HeaderHirHash` only (strong Early Cutoff) |
+| Private `fn` / local closure | **Yes** (strictly module-local) | Same module only; never crosses package boundary |
+| `comptime fn` / `inline fn` / generic `fn` | Body-transparent to consumers | Secondary Early Cutoff on evaluated output |
 
-- **禁止跨模块链式通配重导出（禁止 `pub use A.*;`）**：公开再导出（包括 `prelude`）必须显式列出重导出符号清单（如 `pub use A.{Foo, Bar};`），确保单趟扫描即可闭合任意模块的导出集合，消除名字解析的跨模块不动点迭代。
-- **保留模块内 `use A.*;`**：Flurry 的 lex-parse 本身足够轻量，模块内部继续允许 `use A.*;`。本模块直接声明与显式导入优先级高于通配项，内部通配歧义延迟到实际使用点报告。
-- **按名分片槽与负依赖（Negative Dependency）**：模块导出表不作为单一缓存节点，而是拆分为 `ExportSlot(Module, Name)`。下游写了 `use A.*;` 且引用了外层符号 `foo` 时，仅订阅负依赖边 `ExportSlot(A, "foo") == None`；上游 `A` 新增无关符号 `bar` 只标脏 `ExportSlot(A, "bar")`，下游完全不受影响。
-- **Trait 点号扩展隔离**：普通 `glob import` 不自动激活 Trait 的点号方法扩展（或在缓存层彻底分离 `ExportedTraits(Module)`），防止上游新增普通函数/结构体污染下游方法查找。
+### 2. `glob import`: Ban Wildcard Re-Exports, Retain Local Wildcards with Negative Dependencies
 
-### 3. 两级孤儿规则阶梯与具名 `impl:name` / `derive:name`
+- **No chained cross-module wildcard re-exports (`pub use A.*;` is forbidden)**: Every public re-export—including package `prelude` modules—must enumerate its exported symbols explicitly (for example, `pub use A.{Foo, Bar};`). This guarantees that any module's complete export set closes in a single local scan, eliminating cross-module fixed-point iterations during name resolution.
+- **Retain module-internal `use A.*;`**: Because Flurry's lexing and parsing are lightweight, modules may still write internal `use A.*;` imports. Direct declarations and explicit imports within the module take precedence over wildcard imports, and internal wildcard ambiguities are diagnosed lazily only at actual use sites.
+- **Sharded `ExportSlot` and negative dependencies**: A module's export table is never tracked as a single monolithic cache node; it is sharded per symbol name as `ExportSlot(Module, Name)`. When a downstream module writes `use A.*;` and resolves an outer symbol `foo`, it subscribes solely to the **negative dependency** `ExportSlot(A, "foo") == None`. Adding an unrelated symbol `bar` to upstream module `A` dirties only `ExportSlot(A, "bar")`, leaving the downstream module completely unaffected.
+- **Trait dot-method extension isolation**: Ordinary wildcard imports do not implicitly activate trait dot-method extensions—or, at the cache boundary, `ExportedTraits(Module)` is tracked separately from value/type exports—so adding an ordinary function or struct upstream never invalidates downstream method resolution.
 
-为同时满足“高增量局部性”、“公开 Coherence 健全性”以及“同包大模块拆文件与多策略并存”，`impl` 与 `derive` 采用清晰的两级孤儿阶梯：
+### 3. Two-Tier Orphan Rule Ladder and Named `impl:name` / `derive:name`
 
-| 类别 | 孤儿规则与可定义位置 | 索引槽位与可见性 | Coherence 语义 |
+To reconcile **strict incremental locality**, **sound global coherence**, and **ergonomic multi-file organization / multi-strategy coexistence**, Flurry organizes `impl` and `derive` into a clean two-tier ladder:
+
+| Category | Orphan Rule & Permitted Location | Index Slot & Visibility | Coherence & Usage Semantics |
 |---|---|---|---|
-| **匿名 `impl` / 匿名 `derive`** | **模块子树级**：匿名 inherent `impl`、匿名 `impl Trait for Type`、匿名 `derive` 仅允许定义在 `Type` 或 `Trait` 所在模块及其**非包根子模块**；Blanket `impl` 与默认策略 `^attrs.derivation.default` 锁定在 `Trait` 所在模块及其非包根子模块。**包根模块（`lib.fl` / `main.fl`）不向下扩散**，避免退化为全包扫描。 | 进入双键分片槽 `ImplSlot(TraitID, TypeHeadID)` 与 `BlanketList(TraitID)`；头体分离，改方法体不标脏槽位。 | 公开 `(Trait, Type)` 保证全局唯一（Coherence）；点号方法调用需显式 `use Trait`。 |
-| **具名 `impl:name` / `derive:name`** | **包级**：放宽模块限制，但仍遵循**包级孤儿规则**（须位于 `Trait` 所在包或 `Type` 所在包内）。 | **不进入全局 `ImplSlot`**，作为普通具名符号挂载于 `ExportSlot(Module, Name)`，**支持正常可见性与显式 `pub use` 重导出**。 | 不参与隐式全局搜索与重叠竞争；经显式视角（如 `.as(name)`）或显式证据供应使用（注入带不变量容器时其声明身份进入 Normal-Form 类型身份）。 |
+| **Anonymous `impl` / anonymous `derive`** | **Module-subtree level**: Anonymous inherent `impl`, anonymous `impl Trait for Type`, and anonymous `derive` may be defined only in the module declaring `Type` or `Trait`, or in its **non-package-root submodules**. Blanket `impl`s and default derivation strategies (`^attrs.derivation.default`) are locked to `Trait`'s module and its non-package-root submodules. **The package root (`lib.fl` / `main.fl`) does not cascade downward**, preventing degeneration into whole-package scanning. | Indexed into sharded `ImplSlot(TraitID, TypeHeadID)` and `BlanketList(TraitID)`. Header and body are separated so editing a method body never dirties the slot. | Public `(Trait, Type)` pairs are globally unique (coherence); dot-method invocation requires explicit `use Trait`. |
+| **Named `impl:name` / `derive:name`** | **Package level**: Relaxes the module-subtree restriction while preserving the **package-level orphan rule** (must reside in the package owning `Trait` or the package owning `Type`). | **Never enters global `ImplSlot`**. Mounted as an ordinary named declaration in `ExportSlot(Module, Name)`, supporting standard visibility modifiers and explicit `pub use` re-exports. | Excluded from implicit global candidate search and overlap competition. Used via explicit view (`.as(name)`) or explicit evidence supply; when injected into invariant-bearing containers, its declaration identity becomes part of the Normal-Form type identity. |
 
-示例：
+Example of named implementations and explicit point-to-point re-export:
 
 ```flurry
-impl:sort_for_ord_vec Sort for Vec<T> where T:- math.Order { ... }
+impl:sort_for_ord_vec Sort for Vec<T>
+where T :- math.Order
+{
+    -- Named sorting strategy kept outside global ImplSlot
+}
+
 derive:some_derivation Debug for SomeData;
 
--- 可在包内任意模块显式重导出，建立精确的点对点 ExportSlot 依赖
+-- Explicitly re-exported anywhere in the package via a point-to-point ExportSlot edge
 pub use internal.sorts.sort_for_ord_vec;
 ```
 
-- **大类型拆文件**：非包根目录模块（如 `vec/mod.fl`）可在其子模块（`vec/iter.fl`、`vec/display.fl`）中放置匿名 `impl`，修改 `vec/display.fl` 不会标脏 `vec/mod.fl`；跨同包模块组织多套策略或拆分超大模块时，使用 `impl:name` / `derive:name` 并通过 `pub use` 显式暴露。
-- *(六个内置包对 builtin 类型的既有 `impl` 豁免属于闭上游 Wave 0 SCC，作为编译器内置白名单独立处理。)*
+- **Splitting large types across files**: A non-package-root directory module (such as `vec/mod.fl`) may place anonymous `impl` blocks in sibling submodules (`vec/iter.fl`, `vec/display.fl`). Editing `vec/display.fl` never dirties `vec/mod.fl`. To organize multiple competing strategies or split across unrelated modules within the same package, define `impl:name` or `derive:name` and expose them explicitly via `pub use`.
+- **Builtin package exemption**: The existing exemption allowing the six builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) to implement traits and inherent methods for compiler builtin types belongs strictly to the closed upstream Wave 0 SCC and is handled via a dedicated compiler-internal whitelist.
 
-### 4. 严格区分 `case def` 与 `open fn`
+#### Rejected Example: Illegal Chained Wildcard Re-Export and Package-Root Cascade
 
-- **`case def`** 专指类型上自定义的 pattern（pattern view），随所属类型及其 `impl` 的局部性边界管理。
-- **`open fn`**（函数级多候选分派）在开放代码性质上与匿名 `impl` 类似：其所有 candidate **不得超出 signature 所在模块**（及非包根子模块），避免跨工程收集分派候选；并且其公开契约须在主 signature 上详写，各 candidate 均受其核验。
+```flurry
+-- Rejected: chained wildcard re-export (`pub use ...*`) breaks single-pass
+-- export closure and forces whole-graph fixed-point invalidation.
+pub use internal_helpers.*;
+```
 
-### 5. 宏与 `comptime` 的边界说明
+Public facades must list exported names explicitly (`pub use internal_helpers.{Parser, Token};`), ensuring every consumer binds to stable per-name `ExportSlot` edges. Similarly, placing a type in `lib.fl` does not permit scattering anonymous `impl` blocks across arbitrary unrelated submodules of the package; use a dedicated directory module (`foo/mod.fl` + submodules) or named `impl:name`.
 
-Flurry 的模板宏（单文件先定义后使用）与构造宏（来自依赖包或前置 `scripts/`、`@use` 本身不可重导出）天然具备阶段分离优势；为守住 Stage 3–4 的局部重 parse 与懒跳过能力，补充以下结构边界：
+#### Worked Example: Splitting a Large Type Across Submodules Without Dirtying Core Files
 
-- **括号平衡与容器封闭**：顶层宏仅能展开为 0 个或多个完整顶层项，不得跨边界吃掉外侧源码 token；函数/方法体内的宏（含模板宏 `$` 与构造宏 `@`）展开结果必须括号平衡且严格封闭在函数体内部，绝不逃逸影响顶层签名头部。顶层头部扫描阶段因而可 100% 跳过函数体内部宏的展开。
-- **原始文本宏 `^macro4` 可静态定界**：`^macro4` 边界必须可由词法器在不执行宏的前提下静态切出（配对花括号 `{ ... }`），保住快速跳体与局部源码 Diff。
-- **模块内 `@use` 保留通配**：`@use` 本身不支持重导出，模块内继续保留 `@use M.*;`，结合显式 `@name` 词法收集与按名分片槽避免无关宏变动引发重解析。
-- **宏产物零豁免与头体截断**：宏展开结果同样受孤儿规则、`open fn` 规则与禁止 `pub use .*` 约束，且仅作用于调用点所在容器；顶层宏展开结果同样参与 `HeaderAstHash` / `BodyAstHash` 早期截断。
-- **暂不对 `comptime` 与宏的语言子集施加额外限制**：本阶段不提前裁切 `comptime` 或构造宏的语言表达能力；加速优先从缓存记忆化、增量世界共享、VM 优化与预编译等执行引擎侧推进。构造宏的外部副作用追踪与 `build` 包成员的编译期副作用归属同一套受管外部输入机制，留待后续与 `build` 体系统一设计。
+Consider a standard library container organized as a non-package-root directory module:
 
-### 6. 单向包依赖隔离（上游惰性按需加载的语义基石）
+```text
+std/collections/vec/
+  mod.fl       -- defines `pub struct Vec where ...` and core inherent methods
+  iter.fl      -- defines anonymous `impl Iterator for VecIter<T>` (valid submodule of `vec/`)
+  display.fl   -- defines anonymous `impl Display for Vec<T>` (valid submodule of `vec/`)
+```
 
-- **禁止下游包的任何行为反向影响上游包已导出的类型检查或 Coherence 结论**。
-- 上游包（如 `builtin`/`std` 等闭上游包或第三方依赖）在其自身依赖闭包内独立完成类型检查、接口一致性校验与签名/实现冻结后，即构成封闭的只读世界；任何下游包的新增声明、具名 `impl:name`、`derive` 或配置不得回溯改写上游已确立的导出语义或 Coherence 判定。
-- 配合两级孤儿规则与 `pub use .*` 禁令，本规则使下游编译得以彻底放弃对上游包的全量 Eager 扫描（不再重复检查上游未被引用的数千个签名、默认值、常量与接口），将编译复杂度从 $O(|\text{全工程} + \text{sysroot}|)$ 压降至 $O(|\text{本次改动实际触及闭包}|)$。
+When a developer edits formatting logic inside `vec/display.fl`:
+
+1. **Stage 2–3**: Only `vec/display.fl` enters source diff and local re-parse; `vec/mod.fl` and `vec/iter.fl` are completely untouched.
+2. **Stage 4**: Only `BodyAstHash` of the `fmt` method changes; `HeaderAstHash` of `impl Display for Vec<T>` is identical, so `ImplSlot(Display, Vec)` stays `Clean`.
+3. **Stage 5**: All callers of `Vec` across the workspace—including callers of `Display`—stay `Clean` at elaboration and verification; only the edited `fmt` function body lowers and recompiles.
+
+#### Worked Example: Negative Dependency Isolation Under Module-Internal `use A.*;`
+
+Suppose module `client.fl` writes:
+
+```flurry
+use upstream_a.*;
+
+fn local_name() -> i32 { 1i32 }
+
+fn run() -> i32 {
+    -- `local_name` resolves to this module's own declaration;
+    -- `helper` resolves from an outer scope, subscribing ONLY to
+    -- negative dependency `ExportSlot(upstream_a, "helper") == None`.
+    local_name() + helper()
+}
+```
+
+| Upstream Edit in `upstream_a` | Slots Dirtied | Does `client.fl` Re-Resolve? |
+|---|---|---|
+| Add `pub fn unrelated() -> i32` | `ExportSlot(upstream_a, "unrelated")` | **No** — neither `local_name` nor `"helper"` changed |
+| Modify body of `upstream_a.other()` | `BodyHirHash(other)` only | **No** — zero `ExportSlot` changes |
+| Add `pub fn helper() -> i32` | `ExportSlot(upstream_a, "helper")` | **Yes** — negative dependency `ExportSlot(upstream_a, "helper") == None` invalidated |
+| Add `pub fn local_name() -> i32` | `ExportSlot(upstream_a, "local_name")` | **No** — direct module declaration strictly shadows wildcard imports |
+
+### 4. Strict Separation of `case def` and `open fn`
+
+- **`case def`**: Designates custom user-defined pattern views associated with a type; its visibility and incremental index follow the owning type and its `impl` locality boundaries.
+- **`open fn`** (multi-candidate function dispatch): Shares the open-world locality profile of anonymous `impl` blocks. All candidates of an `open fn` must reside within the **module declaring its primary signature** (and that module's non-package-root submodules), preventing cross-workspace candidate harvesting. The primary signature must declare the complete public contract, and every candidate is verified against it.
+
+| Construct | Semantic Purpose | Allowed Location of Extensions | Contract Ownership |
+|---|---|---|---|
+| **`case def`** | Custom pattern matching view on a type | Same locality boundary as the owning type and its `impl`s | Bound to the type's pattern-view signature |
+| **`open fn`** | Multi-candidate function-level dispatch | Module declaring primary signature + its non-package-root submodules | Declared completely on primary signature; every candidate checked against it |
+
+#### Locality Boundary Examples for `open fn`
+
+```text
+format/
+  mod.fl        -- declares primary `pub open fn format_item(...) -> str`
+  numbers.fl    -- valid: submodule of `format/` adding numeric candidates
+  strings.fl    -- valid: submodule of `format/` adding string candidates
+
+other_mod.fl    -- rejected: unrelated module outside `format/` cannot inject
+                   new candidates into `format.format_item`
+```
+
+Because every candidate of `format.format_item` lives inside the statically enumerable subtree `format/`, the compiler closes the candidate set locally without scanning unrelated modules across the package or downstream workspaces.
+
+### 5. Structural Boundaries for Macros and `comptime`
+
+Flurry's template macros (single-file define-before-use) and construction macros (supplied by upstream dependency packages or pre-built `scripts/`, with non-re-exportable `@use`) already provide strong stage separation. Five structural boundaries preserve Stage 3–4 local re-parsing and lazy body skipping:
+
+1. **Delimiter balance and container enclosure**: A top-level macro expands strictly to zero or more complete top-level items and may never consume tokens outside its invocation. Any macro invoked inside a function or method body (whether a `$` template macro or `@` construction macro) must produce balanced delimiters strictly enclosed inside that body, never escaping to modify enclosing signatures. Header-scanning passes can therefore skip 100% of intra-body macro expansion.
+2. **Static delimitation of raw-text `^macro4` macros**: The lexer must be able to locate the boundaries of a `^macro4` invocation statically (via balanced `{ ... }` braces) without executing the macro, preserving fast body skipping and accurate Stage 3 source diffs.
+3. **Module-internal `@use M.*;` retained**: Because `@use` cannot be publicly re-exported, modules may continue to write `@use M.*;`. Combining lexical `@name` collection with sharded macro export slots prevents unrelated upstream macro edits from invalidating untouched files.
+4. **Zero exemptions for macro output**: Code emitted by macros remains fully subject to the two-tier orphan rules, `open fn` locality, and the `pub use .*` ban, and affects only the container where the macro was invoked. Top-level macro output likewise participates in `HeaderAstHash` / `BodyAstHash` early cutoff.
+5. **Preserve full `comptime` and macro expressiveness**: Flurry does not artificially restrict the expressive subset of `comptime` or construction macros for caching convenience; acceleration is pursued on the execution-engine side via memoization, shared incremental worlds, VM optimization, and precompilation. Tracking external side effects of construction macros shares the same managed external-input model as `build` package members.
+
+#### Summary of Macro Incremental Impact by Kind
+
+| Macro Kind | Scope of Definition | Stage 3–4 Header-Scan Behavior | Invalidation Scope on Edit |
+|---|---|---|---|
+| **Template macro (`define` / `$name`)** | Single source file (define-before-use) | Body invocations skipped during header scan | Only later items in the same file invoking `$name` |
+| **Top-level construction macro (`@name`)** | Upstream dependency package or `scripts/` | Cached by `(input tokens, macro closure, managed external inputs)` | Only invocations whose inputs or macro closure changed |
+| **Intra-body construction macro (`@name`)** | Upstream dependency package or `scripts/` | 100% skipped during header scan (balanced & enclosed) | Only the enclosing function body (`BodyAstHash`) |
+| **Raw-text macro (`^macro4 { ... }`)** | Upstream dependency package or `scripts/` | Statically delimited by balanced `{ ... }` without running macro | Local to the enclosing item/body |
+
+### 6. Unidirectional Package Dependency Isolation (Semantic Foundation for Lazy Upstream Loading)
+
+- **Downstream packages can never retroactively influence upstream type checking or coherence**: Once an upstream package (such as `builtin`, `std`, or a third-party dependency) completes type checking, coherence validation, and signature/implementation freezing within its own dependency closure, it forms a **sealed read-only world**. No declaration, named `impl:name`, `derive`, or build setting in a downstream package may retroactively alter an upstream package's exported semantics or coherence verdicts.
+- Combined with the two-tier orphan rule ladder and the ban on `pub use .*`, unidirectional isolation allows downstream builds to completely abandon eager whole-sysroot scanning—never re-checking thousands of unreferenced upstream signatures, defaults, constants, or interfaces. Compilation work drops from $O(|\text{entire workspace} + \text{sysroot}|)$ to $O(|\text{closure actually touched by the current edit}|)$.
+
+### Summary Matrix of the Six Language Locality Constraints
+
+| # | Locality Constraint | Global Coupling Eliminated | Incremental Dependency Bound |
+|---|---|---|---|
+| **1** | Self-contained public interfaces (`pub fn` / `open fn` / `trait`) | Cross-module body-driven signature/effect inference | Downstream depends strictly on `HeaderHirHash` |
+| **2** | Ban `pub use A.*;`; sharded `ExportSlot` + negative deps | Cross-module wildcard fixed-point resolution | Single-pass export closure + per-name slot invalidation |
+| **3** | Two-tier orphan ladder + named `impl:name` / `derive:name` | Whole-package scanning for anonymous `impl` / `derive` | Module subtree for anonymous; point-to-point `ExportSlot` for named |
+| **4** | `open fn` candidates confined to signature subtree | Cross-workspace dispatch candidate harvesting | Closed local subtree under declaring module |
+| **5** | Balanced enclosed body macros + static `^macro4` bounds | Running body macros during signature header scan | 100% lazy body skipping in Stages 3–4 |
+| **6** | Unidirectional package dependency isolation | Retroactive downstream coherence / check changes | `O(\|touched closure\|)` lazy `O(1)` upstream `.flimg` pull |
 
 ---
 
-## 四、迈向毫秒级反馈的五大端到端加速支柱
+## 4. Five End-to-End Acceleration Pillars Toward Millisecond Feedback
 
-仅靠局部缓存、DOD 数据布局与多核并行只能加速传统的“全包批处理编译器”；要使增量编译与 IDE 检查在大型工程与庞大标准库下持续保持数十毫秒级响应，架构沿以下五条支柱协同推进：
+Local caching, DOD layouts, and multi-core scheduling alone optimize traditional batch compilers; sustaining tens-of-milliseconds interactive feedback across large workspaces and rich standard libraries requires five cooperating pillars:
 
-1. **彻底惰性按需的上游隔离（Demand-Driven Upstream）**：依赖上述单向包依赖隔离规则，下游构建绝不急切遍历已冻结上游包的全部声明，仅在实际引用某个外部 `DefId` 或 `(Trait, TypeHead)` 槽位时从只读镜像 O(1) 按需拉取。
-2. **DOD 内存/磁盘同构布局与模块/函数级并行化**：将 `Term` / `Expr` / AST / HIR / 槽位表改造为 32 位密集句柄、SoA 冷热分离、无指针 `mmap` 零拷贝镜像，并以函数级线程局部 Bump Arena 打通全包无锁并行（详见 [DOD 数据布局、同构持久化与并行化](dod-and-parallelism.md)）。
-3. **常驻 Streaming Service**：让 CLI（`luna check` / `build` / `test`）与 LSP 共享同一个常驻编译服务进程；sysroot 与未变上游常驻内存，结合 OS 文件监听在保存瞬间沿五级漏斗流式推送脏标记并预热前端，消灭冷进程启动、全树 `stat`、重复绑定与缺页开销。
-4. **验证下沉至单函数并行单元与 Comptime 引擎提速**：
-   - 依托公开接口详写内存效果与可达性契约，将 `flow` / `purity` / `cleanup` 从旧整包全局后处理下沉到单函数并行工作单元内部（`fcu_verify` / `FnVerificationSummary`），就地签发单函数验证证书，杜绝整包深拷贝与重复扫描；
-   - 保持 `comptime` 与宏语言表达力不收窄的前提下，从引擎侧加速：常驻增量共享 `RequiredWorld`、`pure comptime fn` 按 `(BodyHash, NormArgsHash)` 跨会话记忆化、VM 自身 DOD 化（紧凑字节码 / Tagged 值 / 校验标记免重复 O(N) 扫描 / 唯一引用原地 COW），以及面向 `scripts/` 构造宏与重型 `derive` 的宿主 AOT 预编译或轻量 JIT。
-5. **开发期极速后端、同 ABI 单态共享与快速/增量链接**：
-   - Debug / `luna test` 等开发期构建可采用直出机器码的轻量快速后端（如 Cranelift 或从 IIR 直接降码的原生后端），`-O2`/`-O3` 发布构建再交由 LLVM；
-   - 在代码生成层按物理 ABI 表示合并无关类型参数的单态实例（如不同指针目标的 `Vec<*T>` 或共享布局 core 的运行时依赖类型），抑制单态化膨胀；
-   - 配合细粒度 CGU 缓存、`lld`/`mold` 高速链接器，长远支持开发期增量二进制原地补丁链接。
+```mermaid
+flowchart LR
+    P1["1. Demand-Driven Upstream<br/>O(1) Lazy Pull"] --> Target["Millisecond Incremental Feedback"]
+    P2["2. DOD Layout & Parallelism<br/>SoA + mmap + Bump Arena"] --> Target
+    P3["3. Resident Streaming Service<br/>Shared CLI/LSP + FS Watcher"] --> Target
+    P4["4. Per-Fn Verify & Fast VM<br/>fcu_verify + COW + AOT Macros"] --> Target
+    P5["5. Fast Dev Backend & Linker<br/>Cranelift/Native + ABI Sharing + lld/mold"] --> Target
+```
+
+1. **Fully demand-driven upstream isolation**: Relying on unidirectional package isolation, downstream compilation never eagerly traverses all declarations of frozen upstream packages; it pulls only the exact referenced `DefId` or `(Trait, TypeHead)` slot in `O(1)` from read-only mapped images.
+2. **DOD memory/disk isomorphic layout and module/function lock-free parallelism**: Represents `Term`, `Expr`, AST, HIR, and slot tables using 32-bit position-independent handles, SoA hot/cold splits, and zero-copy `mmap` immutable images, paired with thread-local bump arenas for lock-free function-level parallelism (see [DOD Data Layout, Isomorphic Persistence, and Parallelism](dod-and-parallelism.md)).
+3. **Resident Streaming Service**: Shares a single warm daemon process between CLI commands (`luna check`, `luna build`, `luna test`) and LSP editors. The sysroot and unchanged upstream closures stay resident in memory while OS file-system watchers stream dirty marks through the five-stage funnel immediately upon save, eliminating cold process startup, full-tree `stat` scans, repeated binding, and cold page faults.
+4. **Per-function verification sinking and `comptime` engine acceleration**:
+   - Leveraging self-contained public memory-effect and reachability contracts, `flow`, `purity`, and `cleanup` checks sink out of legacy whole-package post-processing directly into each function's parallel work unit (`fcu_verify` / `FnVerificationSummary`), issuing per-function verification certificates in place without whole-package deep copies.
+   - Without narrowing `comptime` or macro expressiveness, engine-side acceleration combines a resident shared incremental `RequiredWorld`, cross-session memoization of `pure comptime fn` keyed by `(BodyHash, NormArgsHash)`, a DOD VM (compact bytecode, tagged values, validation marks eliminating repeated `O(N)` re-scans, and unique-reference in-place COW), and host AOT precompilation or lightweight JIT for `scripts/` construction macros and heavy `derive` generators.
+5. **Fast development-mode backend, ABI-identical monomorphization sharing, and fast/incremental linking**:
+   - Development workflows (Debug builds and `luna test`) can target a fast direct-to-machine-code backend (such as Cranelift or a native backend lowering directly from IIR), reserving LLVM for `-O2` / `-O3` release builds.
+   - At code generation, monomorphic instances sharing an identical physical ABI representation (such as `Vec<*T>` across distinct pointer pointee types, or runtime-dependent types sharing an identical layout `TypeCore`) share compiled code to curb monomorphization bloat.
+   - Pairing fine-grained Code Generation Unit (CGU) caches with fast linkers (`lld` / `mold`) lays the groundwork for development-mode incremental in-place binary patching.
 
 ---
 
-## 五、后续专题索引
+## 5. Companion Topic Index
 
-1. **[DOD 数据布局、同构持久化与并行化](dod-and-parallelism.md)**（已展开）：64B 缓存行 SoA 布局、`1+31` 位置无关句柄、两层 `Term` Interning、`mmap` 安全与分片校验、单函数并行调度与渐进迁移路线。
-2. **编译期与 `build` 包受管副作用统一模型**（待展开）：统一构造宏外部输入与 `build` 脚本/`build` 包成员的副作用追踪与缓存失效契约。
-3. **Streaming Service 协议与调度细节**（待展开）：常驻服务进程管理、FS 事件接入 Stage 2、并发取消、确定性错误汇聚与 IDE/CLI 共享内存态协议。
+| # | Companion Specification | Status | Scope |
+|---|---|---|---|
+| **1** | [DOD Data Layout, Isomorphic Persistence, and Parallelism](dod-and-parallelism.md) | **Published** | 64B cache-line SoA layout, `1+31` position-independent handles, two-tier `Term` interning, `mmap` safety and chunked checksums, per-function parallel scheduling, and deployed pure-FCU status |
+| **2** | Unified Managed Side-Effect Model for `comptime` and `build` | **Planned** | Unifies external input tracking and cache invalidation contracts across construction macros, build scripts, and `build` package members |
+| **3** | Streaming Service Protocol and Scheduling | **Planned** | Daemon lifecycle management, OS file-system event ingestion into Stage 2, cooperative cancellation, deterministic diagnostic aggregation, and shared memory-state protocol between IDE and CLI clients |
+
+For the operational query-execution protocol, cycle diagnostics, and FCU `.flimg` caching details that realize this architecture, continue to [Incremental Queries and Diagnostics](incremental-queries.md).

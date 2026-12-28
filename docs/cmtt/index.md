@@ -1,10 +1,23 @@
-# CMTT：带上下文的代码生成
+# CMTT: Contextual Code Generation
 
-## 当前实现边界
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/cmtt/index.md)
 
-当前 luna 已接通局部 `const` 表达式代码的解析、类型检查、卫生接入、IIR 实例化与解释执行。引用保留 runtime 绑定身份；可以推导上下文，也可以用 `< Ψ |- T >` 声明虚拟接口。默认对应、构造时暴露端口、接入时同时替换、代码别名、编译时条件选择和单洞组合均进入实际源码测试。
+Contextual Modal Type Theory (CMTT) is Flurry's type-directed mechanism for staged, hygienic code generation. Rather than treating generated code as untyped token streams or raw syntax trees, Flurry attaches an explicit runtime context interface to every quoted code value. Generators manipulate code values at compile time (`comptime`), combine them through hygienic substitutions, and splice the finished code into runtime execution sites where it undergoes the same type, ownership, cleanup, effect, and contract checks as hand-written code.
 
-代码值绑定支持 `_` 丢弃和 `as` 整体别名，无须为代码值构造 runtime 表示：
+This index serves two coordinated roles:
+
+1. **Current Implementation Boundaries** documents the exact subset of CMTT, generator functions, type pre-inspection, `quote fn` expansion, contracts, effects, and method dispatch that is currently wired end-to-end in `luna`, including precise diagnostic and semantic boundaries.
+2. **Full Language Specification & Implementation Guides** specifies the complete CMTT syntax, formal staging model, companion reading roadmap, generator method scope, neutral design comparisons, runtime model, and compiler architecture. The full specification defines the authoritative language contract and is never narrowed to fit partial implementation stages.
+
+---
+
+## Current Implementation Boundaries
+
+The current `luna` compiler connects parsing, type checking, hygienic splicing, IIR instantiation, and reference interpretation for local `const` expression code, explicit `comptime fn` code generators, and `quote fn` templates. Quotations preserve runtime binding identity; their contextual interfaces can either be inferred from captured bindings or declared explicitly with `< Ψ |- T >`. Default correspondence, construction-time port exposure, simultaneous splice-time substitution, code aliasing, compile-time conditional selection, and single-hole composition are all exercised in source-level compiler tests.
+
+### Local Expression Code, Bindings, Discards, and Aliases
+
+A local `const` binding in a runtime function may hold an expression code value without constructing any runtime representation for that code value. Code value bindings support wildcard discard (`_`) and whole-value aliasing (`as`):
 
 ```flurry
 fn same(flag: bool) -> bool {
@@ -14,22 +27,82 @@ fn same(flag: bool) -> bool {
 }
 ```
 
-丢弃只省略保存结果，仍执行生成器、检查其契约及所声明的代码接口；quoted 主体不会因此执行。多个别名保留同一代码及上下文证据。在生成器内，`var first as second = '(false)` 创建两个可重新赋值的绑定，随后改写 first 不会改写 second；`let` 与局部 `const` 的别名仍不可重新赋值。这里不提供代码结构的解构或反射。
+#### Normative Rules for Discards and Aliases
 
-~~~flurry
+1. **Discard executes the generator, never the quoted body.** Writing `const _ = expr;` omits storing the resulting code value in a local name, yet the compiler still evaluates the generator expression, validates its preconditions and postconditions, and checks any declared contextual code interface. The quoted runtime expression inside `'(...)` is **not** evaluated at discard time; it would only run if spliced into an executed runtime position.
+2. **Aliases preserve identical code and context evidence.** Multiple `as` aliases attached to a code binding refer to the same underlying quoted code value and carry identical context-port and default-correspondence witnesses.
+3. **Mutability follows binding kind inside generators.** Inside a generator body, `var first as second = '(false)` creates two independently reassignable local code bindings initialized to the same code value. Reassigning `first = '(true)` later does **not** mutate `second`. By contrast, `let` bindings and local `const` bindings (including all of their `as` aliases) remain non-reassignable.
+4. **No structural code destructuring or reflection.** Binding patterns for code values only support whole-value identifiers, `_` discards, and `as` aliases. Destructuring the internal AST or inspecting subexpressions of a `< Ψ |- T >` code value through patterns is intentionally unsupported.
+
+#### Hygiene and Capture Preservation
+
+Quoted expressions capture the lexical binding identity visible at quotation time, not the textual name visible at splice time:
+
+```flurry
 fn selected(value: bool) -> bool {
     const original: < input: bool |- bool > = '(input);
     const combined = '(not ~[input = value]<original>);
     let value = false;
     not ~<combined>
 }
-~~~
+```
 
-`selected(true)` 返回 `true`：虚拟 `input` 在组合时接到原形参，后来的同名局部不改变这条绑定关系。代码创建本身不读取或消费形参。每次接入分配独立的内部局部身份和展开位置，生成程序继续接受原有的资源、清理、效应及阶段检查。
+Calling `selected(true)` returns `true`:
 
-显式 `comptime fn`（可带 pure）已能接收完成的数据及具有具体接口的表达式代码参数，组合并返回表达式代码。数据支持标量、Type、Tuple、匿名记录与 struct/enum 值；保留完整名义类型身份，Tuple 使用绑定的 normal-form 头。生成器内支持不可变局部、直接返回和条件表达式；数据参数通过既有 comptime invocation 求值并冻结，代码参数保留上下文见证。
+- Step 1: `original` declares an explicit open port `input: bool` and quotes `input`.
+- Step 2: `combined` splices `original` by binding its virtual port `input` to the function parameter `value` (`bool`). That binding identity is fixed inside `combined`'s inferred context witness.
+- Step 3: `let value = false;` introduces a new local binding that shadows the parameter name `value` in subsequent source text. It does **not** alter the binding identity already recorded in `combined`.
+- Step 4: `not ~<combined>` splices `combined`, resolving its runtime dependency to the original parameter `true` rather than the shadowing local `false`. Therefore `~<combined>` evaluates to `not true` (`false`), and `not ~<combined>` yields `true`.
 
-~~~flurry
+Creating `original` or `combined` neither reads nor consumes the parameter `value`. Each splice allocates fresh internal local identities and distinct expansion source locations, and the resulting expanded program remains subject to Flurry's ordinary move, cleanup (`Drop`), effect, and stage checks.
+
+#### Binding Forms and Semantics Summary
+
+| Binding Form | Where Permitted | Reassignable | Preserves Context Evidence | Evaluates Quoted Body |
+|---|---|---|---|---|
+| `const _ = '(...)` | Runtime & generator scopes | No | Checked, then discarded | No |
+| `const a as b = '(...)` | Runtime & generator scopes | No | Shared by `a` and `b` | No |
+| `let a as b = '(...)` | Generator bodies | No | Shared by `a` and `b` | No |
+| `var a as b = '(...)` | Generator bodies | Yes (independently) | Copied into each slot | No |
+| Pattern destructuring on `< Ψ \|- T >` | Nowhere | N/A | Rejected (not supported) | N/A |
+
+#### Rejected Counter-Examples
+
+```flurry
+-- REJECTED: code values cannot be structurally destructured in bindings.
+fn bad_destructure(flag: bool) -> bool {
+    const (inner) = '(flag);
+    ~<inner>
+}
+
+-- REJECTED: local `const` aliases cannot be reassigned.
+comptime fn bad_reassign_const() -> <|- bool> {
+    const first as second = '(true);
+    first = '(false);
+    second
+}
+```
+
+---
+
+### Explicit `comptime fn` Generators and Purity Rules
+
+Explicit `comptime fn` definitions (with or without `pure`) can accept completed compile-time data alongside expression-code parameters that have concrete contextual interfaces, compose those inputs, and return expression code.
+
+#### Supported Generator Data Domains
+
+| Data Category | Supported as Generator Data Input | Identity & Representation Notes |
+|---|---|---|
+| Scalars (`bool`, integers, `char`, etc.) | Yes | Evaluated via comptime invocation and frozen before crossing into quotes |
+| `Type` values | Yes | Stay in comptime; normal-form heads are preserved without expansion |
+| `Tuple<...>` | Yes | Preserves the bound normal-form `Tuple` head rather than erasing to an ad-hoc form |
+| Anonymous records | Yes | Preserves field names, field order, and per-field types |
+| Nominal `struct` / `enum` / newtypes | Yes | Preserves full nominal type identity and instantiated field/variant layouts |
+| Expression code `< Ψ \|- T >` | Yes (as code parameter) | Preserves context ports, fixed dependencies, and correspondence witnesses |
+
+Inside a generator body, immutable locals, mutable locals (`var`), direct returns, early returns, and conditional expressions are supported. Data arguments are evaluated and frozen through the standard comptime invocation pipeline, while code arguments carry their context witnesses through composition:
+
+```flurry
 pure comptime fn invert(code: < x: bool |- bool >) -> < x: bool |- bool > {
     '(not ~<code>)
 }
@@ -39,16 +112,29 @@ fn twice(value: bool) -> bool {
     const generated = invert(invert(original));
     ~[x = value]<generated>
 }
-~~~
+```
 
-`twice(true)` 返回 `true`。生成器在编译时完成，生成的 runtime 程序仍接受移动、清理及效应检查。未调用的生成器也检查定义，包括未选中的分支；递归构造受预算约束。已有代码可以重新标注兼容接口，改名保留原绑定对应；固定依赖不能借重新标注变成自由端口。
+Calling `twice(true)` returns `true`:
 
-生成器不要求 pure。普通 comptime 生成器可调用同阶段的数据函数、更新自己的数据状态、计算默认值并检查程序契约：
+1. `original` has interface `< x: bool |- bool >`.
+2. The inner `invert(original)` splices `original` by default correspondence (`x` matches `x`) into `'(not ~<code>)`, yielding code semantically equivalent to `'(not x)` with interface `< x: bool |- bool >`.
+3. The outer `invert(...)` wraps it a second time, yielding `'(not (not x))`.
+4. `~[x = value]<generated>` connects the open port `x` to the runtime parameter `value`.
+
+#### Definition-Site Checking, Budgets, and Interface Re-Annotation
+
+- **Uncalled generators are fully checked.** Every generator definition is type-checked and stage-checked at its declaration site, including branches that are never selected at any call site.
+- **Recursion is budget-bounded.** Recursive code construction consumes a shared compilation budget; exceeding the budget terminates generation with a diagnostic rather than hanging or emitting partial code.
+- **Compatible re-annotation and renaming.** Existing code can be re-annotated with a compatible contextual interface. Renaming open ports preserves the original binding correspondence. However, a **fixed runtime dependency** (captured directly without being exposed as a port) can **never** be converted into a free substitutable port merely by re-annotating the interface.
+
+#### Non-Pure `comptime fn` Generators
+
+Code generators do **not** have to be marked `pure`. An ordinary `comptime fn` generator may call same-stage comptime data functions, update its own compile-time data state, evaluate default parameters, and verify program contracts:
 
 ```flurry
 comptime fn opposite(value: bool) -> bool { not value }
 
-comptime fn build_opposite(value: bool) -> <|-bool> {
+comptime fn build_opposite(value: bool) -> <|- bool> {
     let result = opposite(value);
     '(result)
 }
@@ -59,15 +145,51 @@ fn generated() -> bool {
 }
 ```
 
-pure 仍按 [comptime 纯性规则](../comptime/purity-and-normal-form.md)作为可信承诺处理，不能把未标 pure 当成拒绝代码生成的理由。定义检查不会执行生成器；每次实际构造仍需完成输入与代码结果，并遵守阶段、契约和资源预算。去掉 pure 不允许读取 quoted runtime 上下文、不开放 runtime 调用，也不使 quote fn 变成 comptime fn。方法生成器同样遵循 comptime `self` 值引用语义。
+Purity follows the [comptime purity and normal-form rules](../comptime/purity-and-normal-form.md) as a trusted promise rather than a prerequisite for code generation:
 
-生成器也能接收 comptime 函数作为数据回调，包括已命名函数、显式泛型实例和无捕获 lambda：
+- Omitting `pure` is **never** a reason to reject a code generator.
+- Definition-site checking validates types, contracts, and stage boundaries without executing the generator body.
+- Every actual invocation still completes its data inputs and resulting code value while respecting stage isolation, program contracts, and resource budgets.
+- Omitting `pure` does **not** grant permission to read quoted runtime context variables, does **not** open runtime function calls during comptime execution, and does **not** turn a `quote fn` into a `comptime fn`.
+- Method generators likewise follow comptime `self` value-reference semantics (no source-level comptime pointers).
+
+#### Rejected Counter-Examples
+
+```flurry
+fn runtime_helper(x: bool) -> bool { not x }
+
+-- REJECTED: non-pure `comptime fn` still cannot call a runtime function directly.
+comptime fn bad_runtime_call(x: bool) -> <|- bool> {
+    let y = runtime_helper(x);
+    '(y)
+}
+
+-- REJECTED: non-pure `comptime fn` cannot read a quoted runtime port as comptime data.
+comptime fn bad_read_port(code: <x: bool |- bool>) -> <|- bool> {
+    if x { code } else { '(false) }
+}
+
+-- REJECTED: re-annotating a fixed capture cannot expose it as a free port.
+fn bad_reannotate(flag: bool) -> bool {
+    const captured = '(flag);
+    const widened: <x: bool |- bool> = captured;
+    ~[x = false]<widened>
+}
+```
+
+---
+
+### Comptime Callbacks, Runtime Function Identities, and Value-Clause Assembly
+
+Generators can receive compile-time functions as data callbacks, including named `comptime fn` declarations, explicit generic instantiations, and capture-free lambdas:
 
 ```flurry
 comptime fn invert(value: bool) -> bool { not value }
 
-comptime fn build_with(action: comptime fn(bool) -> bool,
-                      value: bool) -> <|-bool> {
+comptime fn build_with(
+    action: comptime fn(bool) -> bool,
+    value: bool,
+) -> <|- bool> {
     let result = action(value);
     '(result)
 }
@@ -78,34 +200,52 @@ fn generated_callback() -> bool {
 }
 ```
 
-已命名回调保存声明身份和实例实参，无捕获 lambda 保留已检查的函数体；两者都不序列化活动捕获图。普通数据运算、默认值与 implicit 具名供应均可转发它；执行时保留回调契约与 comptime 阶段检查。comptime 阶段不存在源语言指针类型；需要就地更新调用方数据时使用 comptime 方法 `self` 值引用语义，活动值引用不能冻结为代码常量或运行时结果。runtime 已命名函数及静态 trait 方法可以作为声明身份传递，包括泛型实例；生成器不能直接调用它们，但可以将调用放入返回的 quote，由生成后的 runtime 代码执行。显式闭包类型可以携带经快照验证的拥有型捕获环境；回调可修改自己的捕获状态，不能传输活动值引用或循环捕获图。结构元组、匿名记录、结构体、枚举和 newtype 可以递归保存无捕获 comptime 回调，各字段独立经过生成器数据重建边界。结构体和枚举按已实例化的字段布局重建，newtype 按表示类型重建，并保留各自的类型身份。这不改变 quoted-code 接口的 rank-1 限制。
+#### Rules Governing Callbacks and Declaration Identities
 
-例如，生成阶段选择 runtime 函数，调用留在代码内部：
+1. **Named callbacks and capture-free lambdas.** A named callback stores its declaration identity together with any instantiation arguments. A capture-free lambda stores its already type-checked body. Neither representation serializes an active capture graph.
+2. **Forwarding and contract preservation.** Ordinary data operations, default expressions, and explicit `implicit` named supplies can forward callbacks freely. Executing a callback preserves both its program contracts and its comptime stage check.
+3. **No comptime pointers.** The comptime stage has no source-level pointer types (`*T`, `.ref`, `.*`). When a caller's compile-time data must be mutated in place, it uses comptime method `self` value-reference semantics; an active value reference can never be frozen as a code constant or exported as a runtime result.
+4. **Runtime named functions and static trait methods as declaration identities.** A generator may accept runtime named functions and static trait methods (including explicit generic instantiations) as compile-time data values representing their declaration identities. The generator **cannot** invoke them at compile time, but it **can** place calls to them inside a returned quotation so that the generated runtime code executes them.
+5. **Explicit closure types and aggregate reconstruction.** Explicit closure types carry snapshot-verified owned capture environments; such callbacks may mutate their own captured state, but cannot transport active value references or cyclic capture graphs. Structural tuples, anonymous records, structs, enums, and newtypes can recursively store capture-free comptime callbacks, with each field crossing the generator data-reconstruction boundary independently. Structs and enums reconstruct according to their instantiated field layouts, newtypes reconstruct through their representation types, and all preserve their nominal type identities. None of this relaxes the rank-1 restriction on quoted-code interfaces.
+
+#### Passing Runtime Function Identities into Quotes
+
+The generator selects a runtime function at compile time while keeping the actual call strictly inside the quoted runtime expression:
 
 ```flurry
 fn invert(value: bool) -> bool { not value }
-comptime fn emit(action: fn(bool) -> bool) -> <|-bool> {
+
+comptime fn emit(action: fn(bool) -> bool) -> <|- bool> {
     '(action(false))
 }
+
 fn run() -> bool {
     const code = emit(invert);
     ~<code>
 }
 ```
 
-函数身份重建保留声明与实例参数，不转成普通标量 normal term。调用阶段及函数契约仍由正常检查保证；不能通过传递身份抹去前置条件。接收函数身份时，即使某个值子句未出现在普通函数签名中，也必须检查它的声明域。依赖前序 Type 输入的域先替换再检查；把身份放进元组等聚合中，不会免除这一步。静态 trait 方法身份遵循相同规则。
+Function-identity reconstruction preserves both the declaration identity and all instantiation arguments; it does **not** collapse the function into an ordinary scalar normal term. Call-stage checks and function contracts remain enforced normally—passing a function by identity never erases its preconditions.
 
-生成器的值子句可以先组成结构数据，再作为函数实例参数。定义检查保留当前子句身份，实际生成时使用本次实例的值；不会为了组装结构体而读取尚未具现化的局部绑定：
+When receiving a function identity, **every** value clause of that function is domain-checked even if the value clause does not appear in the ordinary runtime parameter signature. If a value clause's domain depends on a preceding `Type` input, the domain is substituted first and checked afterward. Placing a function identity inside a tuple or other aggregate does not bypass this domain check, and static trait method identities obey the exact same rules.
+
+#### Assembling Structured Data from Generator Value Clauses
+
+A generator's own value clauses may be assembled into structured data and passed as instantiation arguments to a runtime function identity. Definition-site checking preserves the symbolic clause identity without attempting to read an uninstantiated local binding; actual code generation supplies the concrete instance value:
 
 ```flurry
 struct Config { enabled: bool }
+
 comptime fn config(enabled: bool) -> Config { Config { enabled: enabled } }
+
 fn apply(value: bool) -> bool where config: Config {
     if config.enabled { not value } else { value }
 }
-comptime fn configured() -> <|-bool> where enabled: bool {
+
+comptime fn configured() -> <|- bool> where enabled: bool {
     emit(apply<config(enabled)>)
 }
+
 fn configured_result() -> bool {
     const yes = configured<true>();
     const no = configured<false>();
@@ -113,77 +253,121 @@ fn configured_result() -> bool {
 }
 ```
 
-同样适用于嵌套结构体、枚举载荷及经只读 comptime 闭包转交的函数身份。构造函数仍须属于 comptime 阶段并满足契约；保留符号输入不授权对未知值执行分支判断。
+This mechanism extends uniformly to nested structs, enum payloads, and function identities forwarded through read-only comptime closures. Constructor helpers such as `config` must remain in the comptime stage and satisfy their contracts; preserving a symbolic input during definition checking does **not** authorize branching on an unknown value.
 
-只读 comptime 闭包也可以捕获这种身份，再把它交给生成器。捕获检查递归处理嵌套闭包，保留函数实例及静态 trait 方法身份，并检查实例输入已完成或属于获准的 Type 参数作用域：
+#### Read-Only Comptime Closures Capturing Function Identities
+
+A read-only comptime closure can capture a runtime function identity and deliver it to a generator. Capture validation recurses through nested closures, preserves function-instance and static-trait-method identities, and verifies that all instantiation arguments are either completed or within an authorized `Type`-parameter scope:
 
 ```flurry
 typealias Selector = %{action: fn(bool) -> bool}
     comptime fn() -> fn(bool) -> bool;
+
 comptime fn make_selector(action: fn(bool) -> bool) -> Selector {
     || action
 }
-comptime fn emit_selected(select: Selector) -> <|-bool> {
+
+comptime fn emit_selected(select: Selector) -> <|- bool> {
     let action = select();
     '(action(false))
 }
+
 fn selected_result() -> bool {
     const code = emit_selected(make_selector(invert));
     ~<code>
 }
 ```
 
-这里只在 comptime 调用 selector 来取得函数身份，实际 action 调用仍在 runtime。若 selector 的正文直接调用 action，阶段检查会拒绝。这个能力也不把 comptime 中构造的普通 lambda 改成 runtime 闭包；捕获图中的指针、可观察的可变状态及未完成实例参数仍受快照边界约束。
+Here `select()` executes at compile time solely to return the function identity `action`, while `action(false)` executes at runtime inside the spliced quote. If the body of `select` attempted to call `action(false)` directly at compile time, the stage checker would reject it. Nor does this convert a comptime lambda into a runtime closure: pointers, disallowed live references, and unfinished instantiation arguments in the capture graph remain blocked by snapshot boundaries.
 
-只读捕获的名义值保留完整 Type／值参数。例如 `Flag<true>` 中的 true 是布尔索引，不能按 Type 参数冻结：
+#### Value-Indexed Nominal Values in Read-Only Captures
+
+Nominal values captured by read-only closures preserve both `Type` and value parameters with their distinct kinds. For instance, `true` in `Flag<true>` is a boolean value index and must never be frozen as a `Type` parameter:
 
 ```flurry
 struct Flag where enabled: bool { value: bool }
+
 typealias Reader = %{data: Flag<true>} comptime fn() -> bool;
+
 comptime fn make_reader() -> Reader {
-    let data = Flag<true>{value: true};
+    let data = Flag<true> { value: true };
     || data.value
 }
-comptime fn emit_reader(read: Reader) -> <|-bool> {
+
+comptime fn emit_reader(read: Reader) -> <|- bool> {
     let value = read();
     '(value)
 }
+
 fn reader_result() -> bool { ~<emit_reader(make_reader())> }
 ```
 
-同样的规则适用于 enum、混合 Type／值参数和结构化值索引。函数身份也可携带 `Config{...}` 一类实例参数；实例形成仍按声明域与名义布局检查字段类型、字段数量和定宽数值范围。快照检查只确认已通过域检查的输入具备稳定表示，不执行参数计算，也不改变类型身份。
+The same preservation rule applies to value-indexed `enum` types, mixed `Type`/value parameter lists, and structured value indices. Function identities may likewise carry structured instantiation arguments such as `Config { enabled: true }`: instance formation validates field types, field counts, and fixed-width numeric bounds against the declared domain and nominal layout. Snapshot verification confirms only that already domain-checked inputs possess stable representations; it neither runs arbitrary argument computations nor alters type identity.
 
-回调也可以作为名义配置对象的一部分：
+#### Rejected Counter-Examples
+
+```flurry
+fn runtime_invert(x: bool) -> bool { not x }
+
+-- REJECTED: comptime closure body cannot directly invoke a captured runtime function.
+comptime fn bad_selector(action: fn(bool) -> bool) -> comptime fn() -> bool {
+    || action(false)
+}
+
+-- REJECTED: passing a closure with a non-empty capture environment to a capture-free slot.
+comptime fn bad_env_mismatch(flag: bool) -> <|- bool> {
+    build_with(|x| x and flag, false)
+}
+```
+
+---
+
+### Nominal Wrappers, Owned Captures, and Snapshot Sharing Boundaries
+
+Comptime callbacks can be embedded inside nominal configuration objects such as structs and enums:
 
 ```flurry
 struct Action { callback: comptime fn(bool) -> bool }
+
 enum Choice { none, some(Action) }
+
 comptime fn invert(value: bool) -> bool { not value }
-comptime fn configured(choice: Choice) -> < |- bool > {
+
+comptime fn configured(choice: Choice) -> <|- bool> {
     let result = choice match {
         .some(action) => action.callback(false),
         .none => false,
     };
     '(result)
 }
+
 fn configured_result() -> bool {
     const code = configured(Choice.some(Action { callback: invert }));
     ~<code>
 }
 ```
 
-这份配置在 comptime 使用。包含 comptime 回调的名义类型仍不能成为 quoted runtime 接口；包装也不能隐藏指针或尚不支持的可变捕获状态；runtime 函数身份作为数据保存，不改变其调用阶段。
+Such configuration objects live exclusively in comptime:
 
-捕获需要在闭包类型中声明环境，不能把有环境的闭包当作无捕获函数值传入：
+- A nominal type containing a comptime callback **cannot** appear in a quoted runtime interface (`< Ψ |- T >`).
+- Wrapping a disallowed value inside a nominal struct or enum cannot hide pointers or unsupported mutable capture states.
+- Storing a runtime function identity inside a comptime configuration object preserves its declaration identity without changing its runtime call stage.
+
+#### Declaring Capture Environments Explicitly
+
+Any closure that captures bindings must declare its capture environment in its closure type (`%{...}`); a capturing closure cannot be passed where a capture-free function type is expected:
 
 ```flurry
 typealias Reader = %{flag: bool} comptime fn() -> bool;
+
 comptime fn make_reader(flag: bool) -> Reader { || flag }
-comptime fn read_twice(action: Reader) -> < |- bool > {
+
+comptime fn read_twice(action: Reader) -> <|- bool> {
     let first = action();
     let second = action();
     '(first and second)
 }
+
 fn captured_result() -> bool {
     const yes = read_twice(make_reader(true));
     const no = read_twice(make_reader(false));
@@ -191,9 +375,18 @@ fn captured_result() -> bool {
 }
 ```
 
-生成器重建回调前递归验证捕获数据和闭包主体。捕获的只读回调也接受同样检查，转发不会重新从原变量取得值。快照验证支持标量、元组、匿名记录、结构体、枚举、newtype 及嵌套回调。名义类型实参按当前 Type 作用域验证，字段递归检查；泛型布局与 variant 身份由重建路径保留。回调自身放入名义包装和回调捕获名义对象均已接通。拥有型捕获可以修改：同一快照内重复引用的闭包节点保持共享，连续调用观察同一环境的更新；独立物化的快照从保存时的当前值开始，互不串状态。通过 comptime `self` 修改捕获对象也遵循这一规则，活动值引用不能随捕获逃逸。循环捕获图仍未支持。
+Before a generator reconstructs a callback across a boundary, the compiler recursively validates both the captured data and the closure body:
 
-~~~flurry
+- Captured read-only callbacks undergo the same recursive validation; forwarding a callback never re-reads the original variable from its creation site.
+- Snapshot validation supports scalars, tuples, anonymous records, structs, enums, newtypes, and nested callbacks.
+- Nominal type arguments are validated against the active `Type` scope, and all fields are checked recursively while preserving generic layouts and enum variant identities.
+- Placing callbacks inside nominal wrappers and capturing nominal objects inside callbacks are both supported.
+
+#### Owned-Capture Mutation and Snapshot Identity
+
+Owned captures in a comptime closure can be mutated when invoked:
+
+```flurry
 typealias Toggle = %{flag: bool} comptime fn() -> bool;
 
 comptime fn make_toggle() -> Toggle {
@@ -210,38 +403,67 @@ comptime fn build(action: Toggle) -> <|- bool> {
 fn run() -> bool {
     ~<build(make_toggle())>
 }
-~~~
+```
 
-这里两次调用更新同一闭包的私有状态；它不借用创建处的 `flag` 存储。同一次生成过程把闭包转交给另一个生成器时，保留该闭包的身份和当前环境，不能在每次传参时重新构造快照而丢失更新；聚合内重复引用的同一闭包也遵循此规则。独立常量物化才建立新的快照边界。聚合可同时携带 runtime 函数实例或静态 trait 方法的声明身份，实际调用仍按执行阶段检查。
+In `build(make_toggle())`, the two calls to `action()` mutate the closure's private owned `flag` slot—the first returns `true`, the second returns `false`, and the generated expression evaluates to `true and not false` (`true`). Crucially, the closure owns its captured `flag`; it does **not** borrow the local storage at `make_toggle`'s creation site.
 
+The sharing and isolation rules are strict:
 
-例如，捕获配置对象的工厂可以保留泛型字段类型：
+1. **Intra-snapshot sharing.** Within a single snapshot or a single generation invocation, repeated references to the same closure node share identity: successive calls observe the same environment updates.
+2. **Forwarding preserves live state.** Forwarding a closure from one generator to another during the same generation invocation preserves both its node identity and its current mutated environment; the compiler does **not** re-snapshot on every argument handoff and silently lose updates. Repeated references to the same closure inside an aggregate obey the same sharing rule.
+3. **Independent constant materialization creates a fresh snapshot boundary.** Independently materialized constants each begin from the state recorded at their respective snapshot creation points and never bleed mutations into one another.
+4. **`self` value-reference updates and non-escaping limits.** Mutating a captured object through a comptime `self` method follows the same owned-state rules, while active value references cannot escape through captures. Cyclic capture graphs remain unsupported.
+5. **Mixed aggregates.** Aggregates may simultaneously hold runtime function identities or static trait method declaration identities alongside comptime data; every actual call continues to be checked against its execution stage.
+
+#### Generic Nominal Objects Inside Captures
+
+Factory functions can capture generic nominal configuration objects while preserving instantiated field types:
 
 ```flurry
 struct Box where T { value: T }
+
 comptime fn make_box_reader(value: T)
     -> %{data: Box<T>} comptime fn() -> T where T {
     let data = Box<T> { value: value };
     || data.value
 }
+
 comptime fn read_box(action: %{data: Box<T>} comptime fn() -> T)
-    -> < |- T > where T {
+    -> <|- T> where T {
     let value = action();
     '(value)
 }
+
 fn boxed_result() -> bool {
     const code = read_box(make_box_reader(true));
     ~<code>
 }
 ```
 
-嵌套名义对象不能隐藏可变回调或指针。即使外层闭包只调用某个字段，快照检查仍进入该字段保存的回调；其主体若修改自己的捕获状态，整个捕获图仍拒绝。
+Nested nominal wrappers are completely transparent to capture-graph validation: even if an outer closure invokes only one field of a captured struct, snapshot verification still inspects every callback stored inside the entire captured object. Any disallowed capture state, pointer, or cyclic graph inside a nested field causes the entire capture graph to be rejected.
 
-标记为 lambda 的 comptime 回调参数复用 tactic lambda 与 post do 路由，可以使用 `_0` 等参数占位符：
+#### Callback & Capture Boundary Matrix
+
+| Construct | Allowed in Comptime Generator Data | Allowed Inside `< Ψ \|- T >` Interface | Notes |
+|---|---|---|---|
+| Capture-free `comptime fn` | Yes | No | Stores declaration identity or checked body |
+| Owned-capture `%{...} comptime fn` | Yes (acyclic) | No | Shared within invocation; fresh per constant snapshot |
+| Runtime `fn(...)` declaration identity | Yes (as data only) | No (cannot invoke at comptime; callable inside quote) | Preserves declaration, instance args, and value-clause domains |
+| Cyclic capture graph | Rejected | Rejected | Snapshot boundary rejects cycles |
+| Active comptime `self` value reference | Local method execution only | Rejected | Cannot freeze or escape via capture/return |
+| Runtime pointer (`*T`) | Rejected in comptime data | Valid in runtime quote body/context | No comptime source-level pointers |
+
+---
+
+### Tactic Lambdas, Post-`do` Routing, and Partial Function Context
+
+A comptime callback parameter annotated with `lambda` reuses Flurry's tactic-lambda and trailing `post do` routing, including positional argument placeholders such as `_0`:
 
 ```flurry
-comptime fn build_with(value: bool,
-                      lambda action: comptime fn(bool) -> bool) -> <|-bool> {
+comptime fn build_with(
+    value: bool,
+    lambda action: comptime fn(bool) -> bool,
+) -> <|- bool> {
     let result = action(value);
     '(result)
 }
@@ -252,53 +474,86 @@ fn generated_tactic() -> bool {
 }
 ```
 
-同一位置也接受 `build_with(false, not _0)`、显式 lambda 或函数值。计算型参数包可以与 post do 和 implicit 供应组合，回调槽不必在最后；尾随槽先确定，再推导剩余参数包的宽度。多个 lambda 槽导致尾随目标不唯一、占位符越界或调用 runtime 函数时拒绝。回调即使最终未调用也检查正文，但不会为了检查而执行不终止的正文。尚不能证明快照保持行为的捕获环境，以及 lambda 标记的 quoted-code 参数，仍未接通。
+#### Call-Site Routing Rules for `lambda` Callbacks
 
-回调的参数类型可以先完成，返回类型则从主体继续推断，不必为整个函数类型先给出注解：
+1. **Uniform call-site acceptance.** The same `lambda`-annotated slot accepts trailing `do { not _0 }`, an inline tactic expression `build_with(false, not _0)`, an explicit lambda `|x| not x`, or a named comptime function value.
+2. **Interaction with variadic packs and `implicit` supplies.** Computed variadic packs can combine with trailing `post do` and explicit `implicit` named arguments. The `lambda` callback parameter does not need to be declared last: the router resolves the trailing `post do` slot first and then derives the remaining pack width from the remaining positional slots.
+3. **Rejection conditions.** A call is rejected if multiple `lambda` parameters leave the trailing `post do` target ambiguous, if a placeholder index (`_0`, `_1`, ...) exceeds the callback's parameter arity, or if a comptime callback body calls a runtime function.
+4. **Definition-site body validation without execution.** Even if the generator chooses never to invoke the supplied callback, the compiler still type-checks and stage-checks the callback body. Checking never runs a non-terminating callback body.
+5. **Current scope boundary.** Capture environments whose snapshot-preserving semantics cannot yet be proven, as well as `lambda`-marked quoted-code parameters, are not yet wired.
+
+#### Partial Function Context and Return-Type Inference
+
+A callback's parameter types may be determined before its return type; the return type is then inferred from the callback body without requiring an explicit full function-type annotation at the call site:
 
 ```flurry
-comptime fn transform(lambda action: comptime fn(T) -> U, value: T)
-    -> < |- U > where T, U {
+comptime fn transform(
+    lambda action: comptime fn(T) -> U,
+    value: T,
+) -> <|- U> where T, U {
     let result = action(value);
     '(result)
 }
+
 fn selected() -> char {
     const code = transform(if _0 { 'a' } else { 'b' }, true);
     ~<code>
 }
 ```
 
-这里 `true` 提供 `T = bool`，回调主体随后确定 `U = char`。部分函数上下文同样用于普通无捕获 lambda 和收集包内的函数字段，例如参数包类型 `Tuple<comptime fn(bool) -> U, bool>`；嵌套元组与具名整包供应也保留此上下文。准备回调的表达式仍按源码顺序执行，推断不调用回调主体，未调用正文仍检查执行阶段。
+In `selected()`:
 
-直接收集变参时，每个元素检查完成后都会更新调用候选，后续元素立即获得新的类型上下文。例如下面的 lambda 确定 `U = u8`，随后 `200` 就按 `u8` 检查：
+- Step 1: The inherent literal `true` establishes `T = bool`.
+- Step 2: With `T` known, the callback slot acquires partial context `comptime fn(bool) -> ?U`, binding `_0: bool`.
+- Step 3: Checking `if _0 { 'a' } else { 'b' }` determines `U = char`.
+- Step 4: Both arguments evaluate in strict source order during actual invocation; inference never executes the callback body, and even an uncalled body remains stage-checked.
+
+The same partial function context applies to ordinary capture-free lambdas and to function-typed fields inside collected variadic packs such as `Tuple<comptime fn(bool) -> U, bool>`, as well as nested tuples and named full-packet supplies.
+
+#### Progressive Element-by-Element Candidate Updates in Direct Variadic Collection
+
+When a generator directly collects variadic arguments, each checked element immediately updates the active call candidate so subsequent elements receive the newly acquired type context:
 
 ```flurry
 comptime fn narrow(value: bool) -> u8 {
     if value { 200 } else { 0 }
 }
-comptime fn collect(...items: Tuple<comptime fn(bool) -> U, U>)
-    -> < |- U > where U {
+
+comptime fn collect(
+    ...items: Tuple<comptime fn(bool) -> U, U>,
+) -> <|- U> where U {
     let (action, value) = items;
     let result = action(true);
     '(value)
 }
+
 fn collected() -> u8 {
     const code = collect(|value| narrow(value), 200);
     ~<code>
 }
 ```
 
-新取得的 Type 证据也可以推进子句默认计算，并用于后续交错供应的代码参数。这里只传递已检查元素的类型，不重复调用生产函数，也不提前执行后面的元素。
+Here the first element `|value| narrow(value)` determines `U = u8`, allowing the second element `200` to be type-checked directly against `u8`. Newly obtained `Type` evidence can also advance pending clause default computations and provide target types for later interleaved code arguments. Only the checked types of earlier elements are propagated—producers are never re-invoked and later arguments are never evaluated early.
 
-具名整包若直接供应元组字面量，也沿用逐字段检查：`collect(.items = (|value| narrow(value), 200))` 与上面的直接收集获得相同的类型上下文，不额外嵌套一层元组。字面量中的字段仍按源码顺序执行；`collect(.items = packet())` 或带语句的 `do` 块保留整体计算边界，不为获得字段类型而拆开或重复调用生产函数。
+#### Named Full-Packet Tuple Literals vs. Opaque Packet Expressions
 
+When a variadic parameter is supplied by name with a tuple literal, such as `collect(.items = (|value| narrow(value), 200))`, the compiler applies the same element-by-element checking without introducing an extra wrapper tuple layer, while evaluating literal fields in source order. By contrast, a computed expression such as `collect(.items = packet())` or a statement-bearing `do` block preserves its whole-expression evaluation boundary: the compiler neither splits it nor calls `packet()` twice to extract per-field types.
 
+---
 
-泛型回调写在数据实参之前时，后面的固有类型字面量可以先提供类型信息，无需重排求值：
+### Static Type Evidence Pre-Inspection Across Expressions and Patterns
+
+When a generic callback or a numeric-literal quotation appears **before** the argument that determines its type parameter, Flurry's type pre-inspector extracts already-available static type evidence from later arguments **without reordering runtime or comptime evaluation**.
+
+#### 1. Inherent-Type Literals and Named Function Values
+
+Inherent-type literals (`bool`, `char`, etc.) supply type evidence immediately:
 
 ```flurry
-comptime fn transform(lambda action: comptime fn(T) -> T,
-                      value: T) -> <|-T> where T {
+comptime fn transform(
+    lambda action: comptime fn(T) -> T,
+    value: T,
+) -> <|- T> where T {
     let result = action(value);
     '(result)
 }
@@ -309,56 +564,76 @@ fn transformed() -> bool {
 }
 ```
 
-命名函数值也能在实际准备之前提供完整函数类型，包括函数值的 comptime 阶段。显式泛型函数值和静态 Type 默认项可以代入签名，但预检不执行默认计算：
+Named function values likewise provide their full function signature—including the `comptime` stage distinction—before argument preparation runs. Explicit generic function values and static `Type` defaults can be substituted into the signature during pre-inspection without executing arbitrary default computations:
 
 ```flurry
 comptime fn narrow(value: u8) -> u8 { value }
-comptime fn keep(code: < |- T >, action: comptime fn(T) -> T)
-    -> < |- T > where T {
+
+comptime fn keep(
+    code: <|- T>,
+    action: comptime fn(T) -> T,
+) -> <|- T> where T {
     code
 }
+
 fn narrow_code() -> u8 {
     const code = keep('(200), narrow);
     ~<code>
 }
 ```
 
-这里后面的 `narrow` 先确定 `T = u8`，前面的 quote 因而按 `u8` 检查数字字面量。读取函数签名不调用它；即使函数体发散，单纯传递且不调用这个函数值也不会因此发散。函数类型实参的约束和执行阶段仍在实际准备实参时检查，不能用预检绕过。
+In `narrow_code()`, the trailing `narrow` establishes `T = u8` first so that `'(200)` checks `200` as `u8`. Reading a function's signature never invokes its body: even if `narrow` diverged, passing it uncalled does not diverge. All constraints, contracts, and stage rules on the function argument are still checked normally during actual argument preparation; pre-inspection never bypasses them.
 
-已知布局的内建字段也提供同样的证据。沿用上面的 `narrow` 与 `keep`：
+#### 2. Built-In Owned Struct and Anonymous Record Field Layouts
+
+Field projections on known owned struct or anonymous record types supply the same static evidence (reusing `narrow` and `keep` above):
 
 ```flurry
 struct Config { action: comptime fn(u8) -> u8 }
+
 comptime fn config() -> Config { Config { action: narrow } }
+
 fn configured_code() -> u8 {
     const code = keep('(200), config().action);
     ~<code>
 }
 ```
 
-预检先从 `config` 的返回类型取得字段布局，并据此检查代码字面量；`config()` 仍在其原实参位置求值一次。泛型结构体按类型实参实例化字段类型，匿名记录按字段名读取类型，字段本身若是元组包也可为展开提供宽度和元素类型。当前只读取内建拥有型字段布局，不据此调用 getter、选择方法或读取指针目标。实际字段访问继续检查生产函数的阶段、约束和契约。
+Pre-inspection reads the field layout of `Config` from `config`'s declared return type to type-check `'(200)`, while `config()` still evaluates exactly once in its original source position:
 
-对于已知函数类型的计算结果，调用的返回类型也可继续传递证据。例如下面的 `factory()()` 先提供 `Tuple<bool>` 接口，因而可以为更早的 tactic lambda 确定参数类型：
+- Generic structs instantiate their field types using the supplied type arguments.
+- Anonymous records resolve field types directly by field name.
+- If the projected field is itself a tuple pack, pre-inspection can supply both pack width and element types for a spread.
+- Pre-inspection inspects **built-in owned field layouts only**: it never invokes getter methods, dispatches trait methods, or dereferences pointers. Actual field evaluation retains all producer stage, constraint, and contract checks.
+
+#### 3. Computed Function-Value Calls
+
+When an expression has a known function type, calling it passes its declared return type as static evidence. Here `factory()()` supplies `Tuple<bool>` to resolve `T = bool` for the earlier tactic lambda:
 
 ```flurry
 comptime fn packet() -> Tuple<bool> { (false,) }
+
 comptime fn factory() -> comptime fn() -> Tuple<bool> { packet }
-comptime fn transform_packet(lambda action: comptime fn(T) -> T, value: T)
-    -> < |- T > where T {
+
+comptime fn transform_packet(
+    lambda action: comptime fn(T) -> T,
+    value: T,
+) -> <|- T> where T {
     let result = action(value);
     '(result)
 }
+
 fn packet_result() -> bool {
     const code = transform_packet(not _0, ...factory()());
     ~<code>
 }
 ```
 
-配置字段中的回调、工厂返回的闭包以及具有共同函数类型的条件分支沿用此规则。预检不调用工厂或回调，也不选择分支。若返回类型仍依赖本次调用的普通实参值，则不能仅凭函数类型提前确定；实际调用的参数、阶段和契约检查始终保留。
+The same rule covers callbacks stored in configuration fields, closures returned by factories, and conditional branches sharing a common function type. Pre-inspection neither invokes the factory/callback nor selects a branch. If the function's return type still depends on ordinary argument values supplied at that call, it cannot be resolved statically from the function type alone; full argument, stage, and contract checking remain intact at actual call time.
 
+#### 4. Tuple Spreads, Producer Signatures, and Numeric-Literal Restraint
 
-
-类型信息预检不调用实参生产函数，不执行回调，也不对数值字面量提前选用默认类型；显式目标代码接口仍可指定 u8 等类型。字面 tuple、已有局部包的类型，以及返回类型不依赖尚未实例化形参的生产函数签名，都可在展开前提供元素类型：
+Pre-inspection never invokes argument producers, never executes callbacks, and never prematurely picks a default numeric type (such as `Integer`) for unsuffixed numeric literals—leaving an explicit target code interface free to specify `u8` or another width. Literal tuples, existing local pack bindings, and producer signatures whose return types do not depend on uninstantiated parameters all supply element types before spreading:
 
 ```flurry
 comptime fn packet() -> Tuple<bool> { (false,) }
@@ -369,10 +644,10 @@ fn from_packet() -> bool {
 }
 ```
 
-同样的信息也适用于普通数据实参，并可来自函数值参数的调用签名：
+The same evidence works for ordinary data arguments and calls through function-valued parameters:
 
 ```flurry
-comptime fn from_producer(producer: comptime fn() -> bool) -> <|-bool> {
+comptime fn from_producer(producer: comptime fn() -> bool) -> <|- bool> {
     transform(not _0, producer())
 }
 
@@ -382,67 +657,93 @@ fn generated() -> bool {
 }
 ```
 
-如果 if／when／match 的各分支已有相同的结果类型，也可以合并为类型证据，包括产生展开包的分支：
+If a generic producer returns a concrete type such as `bool` or `Tuple<bool>`, that concrete return type participates in inference; if the return type still contains an uninstantiated type parameter of the producer, it is not treated as caller evidence.
+
+#### 5. Branch-Type Merging Across `if`, `when`, and `match`
+
+When every branch of an `if`, `when`, or `match` expression produces the same statically known type (including branches producing spreadable tuple packs), pre-inspection merges that common type as evidence:
 
 ```flurry
-comptime fn choose(flag: bool) -> <|-bool> {
+comptime fn choose(flag: bool) -> <|- bool> {
     transform(not _0, ...if flag { packet() } else { packet() })
 }
 ```
 
-该预检不求值条件、主语、守卫或任何分支；实际执行只运行选中分支。普通检查仍验证所有分支、阶段限制和模式覆盖。分支信息缺失或类型不同则不从这里提供类型证据，不根据看似恒真的条件跳过另一分支。
+- Pre-inspection evaluates **no** condition, subject, guard, or branch body.
+- Actual execution evaluates only the selected branch.
+- Ordinary type checking still validates every branch, all stage boundaries, and pattern exhaustiveness.
+- If any branch lacks static evidence or branches disagree in type, pre-inspection emits no evidence—it never skips an alternative branch merely because a condition appears constant-true.
 
-显式供应完整子句实参时，预检也可替换生产函数的类型参数：
+#### 6. Explicit Clause Arguments, Type Aliases, Function Types, and Closure Qualifiers
+
+When a producer call supplies complete explicit clause arguments, pre-inspection substitutes those arguments into the producer's return type:
 
 ```flurry
 comptime fn identity(value: T) -> T where T { value }
 
-comptime fn explicitly_typed() -> <|-bool> {
+comptime fn explicitly_typed() -> <|- bool> {
     let Flag = bool;
     transform(not _0, identity<Flag>(false))
 }
 ```
 
-当前可读取 builtin 类型、指针／tuple 类型语法、普通 Type 参数和已完成的不可变局部 Type 值，并按普通子句规则对应位置或具名实参。不带泛型子句或约束的 typealias 可递归转发这些类型，例如 `typealias Flag = bool; typealias Enabled = Flag;`；预检不会执行别名右侧的 Type 生产函数。
+Currently supported static type forms in pre-inspection include:
 
-函数类型也能作为这类静态证据：预检递归读取普通位置参数及返回类型，保留 `fn`／`comptime fn` 的阶段差别，并替换签名内的 Type 与值索引。例如生产函数显式供应 `comptime fn(Flag<flag>) -> bool` 后，外层自动 lambda 可以据此检查 `_0(Flag<flag>{})`。预检不调用这个函数值。闭包限定 `%{flag: bool} comptime fn() -> bool` 同时保留环境字段类型和顺序；环境绑定可以一致改名，空环境限定消去，但非空环境不能被省略或改成不同类型。带环境来源表达式或尚未支持的函数参数协议不由此提前接受，仍需正常类型检查。
+- Builtin types (`bool`, `u8`, `char`, etc.), pointer/tuple type syntax, ordinary `Type` parameters, and already-completed immutable local `Type` values, matched via standard positional and named clause rules.
+- Non-generic, unconstrained `typealias` chains (e.g., `typealias Flag = bool; typealias Enabled = Flag;`), resolved recursively without executing `Type`-producing functions on the right-hand side.
+- Function types, recursively reading ordinary positional parameter types and return types, preserving `fn` vs. `comptime fn` stage distinctions, and substituting both `Type` and value indices (for example, supplying `comptime fn(Flag<flag>) -> bool` lets an outer tactic lambda check `_0(Flag<flag> {})` without calling the function).
+- Closure qualifiers such as `%{flag: bool} comptime fn() -> bool`, preserving environment field types and order. Consistent environment-binding renaming is permitted and empty environment qualifiers are elided, whereas non-empty environments cannot be dropped or altered in type. Environment source expressions or unsupported function-parameter protocols are not accepted early by pre-inspection and proceed through ordinary type checking.
 
-生产函数的值子句同样可以提供签名证据。预检读取字面值、调用者的值子句及引用前序参数的静态默认值，按声明顺序完成依赖域；具名实参的书写顺序不改变这种依赖。例如：
+#### 7. Producer Value Clauses and Static Normal-Form Applications
+
+Producer value clauses also contribute static signature evidence. Pre-inspection reads literals, caller value clauses, and static defaults referencing earlier parameters in **declaration order** (regardless of named-argument source order):
 
 ```flurry
 struct Flag where enabled: bool {}
+
 comptime fn identity(value: Flag<flag>) -> Flag<flag>
-where .flag: bool = true { value }
-comptime fn build(lambda action: comptime fn(T) -> bool, value: T) -> <|-bool>
-where T
-{
+    where .flag: bool = true {
+    value
+}
+
+comptime fn build(
+    lambda action: comptime fn(T) -> bool,
+    value: T,
+) -> <|- bool> where T {
     let result = action(value);
     '(result)
 }
+
 fn run() -> bool {
-    const code = build(do { _0; true }, identity<.flag=true>(Flag<true>{}));
+    const code = build(do { _0; true }, identity<.flag = true>(Flag<true> {}));
     ~<code>
 }
 ```
 
-这里 `identity` 的已特化返回类型先为前面的 lambda 确定参数类型。省略 `.flag` 时，其静态默认值也提供相同证据。若值参数的域引用尚待默认补齐的 Type 参数，调用者值子句保留为符号输入，域完成后再检查；不会尝试执行尚未具现化的调用者参数。一般计算仍留给正常调用阶段，预检不提前执行生产函数或任意默认计算。值域、契约及输入与返回类型的完整检查仍不可省略。
+Omitting `.flag` yields the same evidence via its static default `true`. If a value parameter's domain references a `Type` parameter still awaiting its default, the caller's value clause remains symbolic until that domain is completed—pre-inspection never evaluates uninstantiated caller parameters or arbitrary default computations, and complete domain, contract, input, and return checks always run at call time.
 
-静态 normal-form 应用也可提供类型证据：普通头支持混合 Type／值输入、具名可选输入，以及依赖前序参数的静态默认值。值输入可取字面值或当前值子句；默认值按声明顺序形成，定宽数值仍检查其域。Tuple 额外支持类型列表展开和 `.Es=...` 整包供应。`Tuple<bool, .char'builtin>` 始终保留 Tuple 头，其输入是一个 `TypeListValue`；不会因为 Tuple 的定义正文返回 bool 就与 bool 相等。类型列表可来自字面量或已完成的不可变局部列表。未知的列表计算仍留到正常调用阶段。生成器转调时，normal-form 参数计划保留已有符号值，不为了获得类型证据而读取尚未具现化的局部参数。省略的类型槽可使用静态默认类型，包括引用前序参数的默认值；预检不执行任意 Type 生产函数，也不展开 normal-form 的头。生产函数的类型约束、参数契约及执行阶段仍由实际调用检查。
+Static normal-form applications also supply type evidence:
 
-无显式类型实参的泛型生产函数，也可从已有参数类型、固有类型字面量及嵌套调用的结果取得推断证据：
+- Ordinary normal-form heads accept mixed `Type`/value inputs, named optional inputs, and static defaults referencing preceding parameters in declaration order, with fixed-width numeric bounds checked against their declared domains.
+- `Tuple` additionally supports type-list spreads and full-packet `.Es = ...` supplies. `Tuple<bool, char>` always preserves its `Tuple` normal-form head with a `TypeListValue` argument; it is never collapsed to a bare type based on body evaluation.
+- Type lists may come from literals or completed immutable local lists; unknown list computations wait for normal invocation.
+- When a generator forwards a call, normal-form parameter plans preserve symbolic values rather than reading uninstantiated local parameters. Omitted type slots may use static default types (including references to earlier parameters), while arbitrary `Type` producers are never executed and normal-form heads are never expanded during pre-inspection.
+
+#### 8. Unannotated Generic Producers, Defaulted Clauses, Variadic Packs, and Property Collectors
+
+Generic producers without explicit type arguments reuse the ordinary call type inferencer on existing parameter types, inherent-type literals, and nested calls:
 
 ```flurry
-comptime fn inferred() -> <|-bool> {
+comptime fn inferred() -> <|- bool> {
     transform(not _0, identity(identity(false)))
 }
 ```
 
-此处复用普通调用的类型推断器，尚未解出的变量不会进入生成器接口。数值字面量不在预检中默认成 Integer，目标代码接口仍可指定 u8。生产函数的变参收集、字面 tuple 展开及具名整包供应也可提供信息；空包和异构包均适用，已注册 Tuple 时保留其 normal-form 头。可选 Type／值子句中的静态默认值在推断前固定，依赖前序参数的默认值随该参数完成；例如 `.mirror: T = tag` 保留前序 `tag: T` 的待推导身份，不另建一个可任意选择的参数。固定的布尔默认值也不会因实参冲突而改变。需要执行生产函数的默认值，仍走正常调用检查，必要时需要显式接口。计算型展开包若有已知元素类型，也能参与推断；多个包按源码顺序组成收集类型，包本身仍在原位置执行一次。数据参数默认值、生产函数正文及契约不会为了获得类型证据提前执行。
+Unsolved inference variables never leak into generator interfaces, and numeric literals remain un-defaulted during pre-inspection. Static defaults in optional `Type` or value clauses are fixed before inference, and defaults referencing an earlier parameter track that parameter's identity rather than inventing an independent choice:
 
 ```flurry
 comptime fn second(first: T, second: U) -> U
-where T, .U: Type = T
-{
+    where T, .U: Type = T {
     second
 }
 
@@ -453,15 +754,17 @@ fn defaulted() -> bool {
 }
 ```
 
-两次调用的 U 都沿用 T，不能根据第二个实参另行推断。显式 `.U=...` 覆盖时跳过原默认表达式；即使原默认计算不终止，已覆盖的调用也不执行它。
+In both calls, `U` follows `T` and cannot be inferred independently from `second`. For example, `.mirror: T = tag` preserves the pending identity of `tag: T`, and a fixed boolean default never flips to accommodate a conflicting argument. Supplying `.U = ...` explicitly skips the default expression completely—even if that default expression would diverge. Defaults requiring function execution remain in normal call checking and may require explicit interfaces.
 
-
+Variadic collection producers and property collection producers likewise feed pre-inspection:
 
 ```flurry
 comptime fn pack(...items: T) -> T where T { items }
 
-comptime fn inspect(lambda action: comptime fn(T) -> bool,
-                    value: T) -> <|-bool> where T {
+comptime fn inspect(
+    lambda action: comptime fn(T) -> bool,
+    value: T,
+) -> <|- bool> where T {
     let result = action(value);
     '(result)
 }
@@ -475,38 +778,37 @@ fn packed() -> bool {
 }
 ```
 
-pack 的元素类型先决定整个收集包的类型，再为 inspect 的回调提供参数类型；各元素的实际生产过程仍在原位置执行一次。
+For `transform(not _0, identity(...packet()))`, pre-inspection reads `Tuple<bool>` from `packet`'s signature, infers `identity`'s result as `bool`, and checks `not _0` without calling `packet`. Computed spreads with known element types compose in source order, while each spread evaluates once in its original source position. Unknown computed packs are never guessed.
 
-例如 `transform(not _0, identity(...packet()))` 可以从 packet 的 `Tuple<bool>` 返回接口取得元素类型，推断 identity 的结果为 bool，再检查回调。这里不会为了推断而调用 packet；它的执行阶段和参数契约仍在正常准备实参时检查。类型尚未取得的计算型包不会被假设成某种元素类型。
-
-
-属性收集也可以提供匿名记录类型，字段名和顺序随类型证据保留：
+Property collection produces an anonymous record type preserving field names and order:
 
 ```flurry
 comptime fn schema(...properties: T) -> T where T { properties }
 
 fn configured() -> bool {
-    const code = inspect(_0.enabled and _0.letter == 'x',
-                         schema { enabled: true, letter: 'x' });
+    const code = inspect(
+        _0.enabled and _0.letter == 'x',
+        schema { enabled: true, letter: 'x' },
+    );
     ~<code>
 }
 ```
 
-这里只读取属性表达式已有的类型，或不依赖目标类型的字面量类型；不会提前计算属性。属性入口使用普通调用的选择规则，实际调用仍检查重复属性、字段访问、契约和执行阶段。
+Property pre-inspection reads only already-known or inherent literal types without pre-evaluating property expressions; ordinary call checking still verifies duplicate properties, field access, contracts, and stage boundaries.
 
+#### 9. Block-Tail Expressions, Local Annotations, and Pattern Destructuring
 
-producer 不会在检查 transform 的回调前执行。泛型生产函数若返回固定的 bool 或 `Tuple<bool>`，其结果也可参与推断；若结果仍包含该生产函数未实例化的类型参数，则不能把它当作调用者的类型证据。
-
-这里先从 packet 的返回类型取得 bool，再检查前面的回调。packet 仍在其原源码位置执行一次；它的前置条件、阶段检查及状态更新不会被类型预检跳过。预检可以读取块尾表达式的返回类型，并沿块内简单按值绑定、内建元组解构以及结构体／匿名记录字段解构传递已知类型。静态类型注解可以提供数字字面量所需的目标类型；没有注解时，只读取初始化表达式已有的类型证据，不提前选择数字默认类型。嵌套块按各自的绑定身份处理，预检结束或出错后恢复外层类型环境。整个过程不执行块内语句。需要实例化泛型或代入生产函数形参才能取得的包类型，仍可能要求显式类型实参或代码接口注解；这尚不是任意表达式之间的完整双向推断调度。
-
-例如，局部注解可以跨块边界为前面的 tactic lambda 提供参数类型：
+Pre-inspection reads the tail expression type of a `do { ... }` block and propagates known types through simple by-value local bindings, built-in tuple destructuring, and struct/anonymous-record field destructuring:
 
 ```flurry
-comptime fn map_value(lambda action: comptime fn(T) -> T, value: T)
-    -> < |- T > where T {
+comptime fn map_value(
+    lambda action: comptime fn(T) -> T,
+    value: T,
+) -> <|- T> where T {
     let result = action(value);
     '(result)
 }
+
 fn annotated_block() -> u8 {
     const code = map_value(_0, do {
         let value: u8 = 200;
@@ -516,16 +818,21 @@ fn annotated_block() -> u8 {
 }
 ```
 
-初始化表达式仍按正常路径检查和求值；若这里把 `200` 改为 `256`，已有的 `u8` 类型证据不能使越界初始化合法。
+- Static local annotations (`let value: u8 = 200;`) supply the target type for numeric literals; without an annotation, only existing evidence from the initializer is read, never a default numeric type.
+- Initializers are still fully checked and evaluated along the normal path: changing `200` to `256` above is still rejected as out of range for `u8`.
+- Nested blocks maintain isolated binding scopes, restoring the outer environment upon completion or error; no statements inside the block are executed during pre-inspection.
+- Field destructuring preserves instantiated generic field types, renaming, and nested tuple patterns: `keep('(200), do { let {action: selected} = config(); selected })` determines `u8` for `'(200)` without running pattern protocols, guards, or `config()`. Unknown fields, duplicate fields, and invalid patterns remain rejected by normal pattern checking.
+- Pack types that require generic instantiation or producer-parameter substitution may still require explicit type arguments or code interface annotations; pre-inspection is a deterministic evidence pass, not arbitrary full bidirectional inference scheduling.
 
-字段解构会保留泛型字段的实例化类型，并支持重命名和与元组模式嵌套。沿用前面的配置例子，`keep('(200), do { let {action: selected} = config(); selected })` 也可以为 quote 确定 `u8` 上下文。预检只读取内建布局，不执行模式协议、guard 或生产函数；未知字段、重复字段和其它无效模式仍由正常模式检查拒绝。
+#### 10. `match` Arms: Tuples, Records, Enums, `as`, `or`, and Guards
 
-match 分支同样可以使用已知 subject 类型，为内建元组和记录模式中的绑定取得类型。预检按分支隔离绑定，只有各分支结果类型相同才向外提供证据。例如下面的两个 `action` 属于各自的分支，但具有同一函数类型：
+Inside a `match` expression with a known subject type, pre-inspection extracts binding types from built-in tuple, record, and enum variant patterns in each arm independently, emitting evidence only when every arm yields the same result type:
 
 ```flurry
 comptime fn narrow_pair() -> Tuple<comptime fn(u8) -> u8, bool> {
     (narrow, true)
 }
+
 fn matched_callback() -> u8 {
     const code = keep('(200), narrow_pair() match {
         (action, true) => action,
@@ -535,18 +842,18 @@ fn matched_callback() -> u8 {
 }
 ```
 
-这里沿用前面定义的 `narrow` 与 `keep`。预检不运行 subject、guard 或模式计算，也不根据已知值选择某一分支；实际 match 继续检查覆盖性、模式合法性和分支类型。
-
-已知枚举类型也提供载荷布局，包括泛型实例化、命名字段和嵌套解构。下面两个分支都向前面的 quote 提供 `u8` 类型证据：
+Known enum types provide payload layouts including generic instantiations, named variant fields, contextual dot-variant resolution (`.direct`, `.configured`), and nested destructuring:
 
 ```flurry
 enum Callback where T {
     direct(comptime fn(T) -> T),
     configured { action: comptime fn(T) -> T, enabled: bool },
 }
+
 comptime fn callback() -> Callback<u8> {
     Callback<u8>.configured { action: narrow, enabled: true }
 }
+
 fn enum_callback() -> u8 {
     const code = keep('(200), callback() match {
         .direct(action) => action,
@@ -556,9 +863,10 @@ fn enum_callback() -> u8 {
 }
 ```
 
-此处支持根据上下文枚举类型解析的变体模式。取得载荷类型不执行 `callback()`；它仍在实际参数求值时执行一次。预检不使缺失分支、重复字段、未知字段或错误的载荷形状合法。
+Pattern combinators preserve evidence with strict consistency checks:
 
-模式组合也保留这些证据。`(action, _) as whole` 同时提供内层回调与整个元组的类型；`or` 模式只导出各候选一致的绑定类型。例如沿用上面的定义，可以写：
+- `as` patterns such as `(action, _) as whole` provide types for both the inner bindings and the entire matched tuple without altering matching semantics.
+- `or` patterns evaluate each alternative in a temporary binding environment and export a binding's type only when every alternative agrees on that binding's type:
 
 ```flurry
 fn combined_callback() -> u8 {
@@ -569,18 +877,34 @@ fn combined_callback() -> u8 {
 }
 ```
 
-候选分别使用临时绑定环境，最终绑定身份与正常模式 elaboration 一致。不同候选的同名绑定类型不一致时，不提供该绑定的提前类型证据；正常模式检查仍拒绝类型冲突和绑定名称不一致。`as` 不改变内部模式的匹配条件，带 guard 的模式也只从内部结构取得证据，guard 留在实际匹配过程中检查和执行。
+- When alternatives assign inconsistent types to a shared binding name, pre-inspection suppresses early evidence for that binding, and ordinary pattern checking rejects the type conflict or mismatched binding sets.
+- Guarded patterns extract type evidence only from their inner structural pattern; guards are neither checked for truth nor executed during pre-inspection, and ordinary `match` checking enforces exhaustiveness, guard legality, and branch compatibility.
 
+#### Summary of Static Pre-Inspection Capabilities and Invariants
 
+| Expression / Pattern Source | Evidence Extracted | Side Effects or Calls Run? | Normal Checking Preserved? |
+|---|---|---|---|
+| Inherent literals (`true`, `'a'`) | Exact scalar type | None | Yes |
+| Unsuffixed numeric literals (`200`) | None (never defaulted to `Integer`) | None | Yes (target width checked) |
+| Named functions / explicit generics | Full signature + stage (`fn` vs `comptime fn`) | Never calls body or defaults | Yes (constraints & stage) |
+| Owned struct / anonymous record field | Instantiated field type / pack width | Never runs producer/getter/deref | Yes |
+| `if` / `when` / `match` branches | Common type iff all arms agree | Never runs condition/subject/guards | Yes (all arms & exhaustiveness) |
+| `do { ... }` blocks & destructuring | Tail type via annotations & built-in layouts | Never runs statements or protocols | Yes |
+| `or` / `as` / guarded `match` arms | Consensus binding types & whole types | Never runs guards or pattern logic | Yes |
 
+---
 
+### Implicit Parameters, Optional Defaults, Variadic Collection, and Property Calls
 
+#### Explicit Named `implicit` Supply
 
-生成器的 implicit 参数现在可通过 `.name = value` 显式供应，数据与表达式代码都适用。普通位置实参与展开包不会占用 implicit 槽；泛型展开包的目的布局也排除这些槽。显式 `comptime` 参数标记可以保留，生成器输入本来就必须在构造阶段取得。
+Generator `implicit` parameters can be supplied explicitly by name using `.name = value` for both data and expression-code parameters. Ordinary positional arguments and tuple spreads never occupy `implicit` parameter slots, and generic spread target layouts exclude `implicit` slots. An explicit `comptime` marker may be written on generator parameters for clarity (all generator inputs are already required at construction time):
 
 ```flurry
-pure comptime fn enabled_code(implicit comptime enabled: bool,
-                             .code: <|-bool> = '(enabled)) -> <|-bool> {
+pure comptime fn enabled_code(
+    implicit comptime enabled: bool,
+    .code: <|- bool> = '(enabled),
+) -> <|- bool> {
     code
 }
 
@@ -590,11 +914,15 @@ fn selected() -> bool {
 }
 ```
 
-具名供应仍按源码位置求值，随后计算缺省项和验证调用契约。这里的 implicit 是供应入口，不授予 quoted runtime 上下文的捕获或替换权限。缺少供应、重复供应及 runtime 值越阶段传入均拒绝；自动 implicit 供应仍未实现。其它生成器参数协议尚未接通。
+1. **Evaluation order.** Named supplies evaluate in source order, followed by missing default expressions and call contract verification.
+2. **Scope boundary.** `implicit` is strictly a parameter supply mechanism; it does **not** grant capture or substitution authority over quoted runtime contexts.
+3. **Rejections and current limit.** Missing `implicit` supplies, duplicate supplies, and runtime values crossing into comptime are rejected. Automatic ambient `implicit` resolution and other generator parameter protocols are not yet wired.
 
-生成器的普通参数支持具名可选入口及默认表达式，数据与表达式代码均可作为默认值。显式实参按源码顺序计算一次；随后按参数顺序计算缺省项，默认值可使用前序参数，不能读取自身或后序参数。覆盖默认值会跳过其执行，定义检查仍核验所有默认值的类型与阶段。这里执行的是 comptime 默认计算，遵循 comptime invocation 政策，不套用 runtime 默认值的 P3 限制。
+#### Optional Parameters and Comptime Default Expressions
 
-~~~flurry
+Ordinary generator parameters support named optional entries (`.name: T = default`) for both data and expression code:
+
+```flurry
 pure comptime fn select(
     first: < x: T |- T >,
     .second: < x: T |- T > = first,
@@ -606,23 +934,30 @@ fn selected(value: bool) -> bool {
     const generated = select('[input = value](value));
     ~<generated>
 }
-~~~
+```
 
-默认代码沿用前序代码的绑定对应，不复制其 runtime 资源。默认 quote 可以使用自身接口声明的虚拟名字，这些名字只在该默认表达式中可见。省略具有发散默认计算的参数仍会耗尽编译时预算；显式覆盖该参数不运行被跳过的默认计算。数据变参可按普通位置收集规则组成元组，支持空包、异构包和 `.name = packet` 整包供应；有绑定的 Tuple 构造器时保留其 normal-form 身份。收集包仍是一个数据参数，其声明类型约束整个包。位置元素与具名代码实参交错时按原源码顺序计算，再完成收集。元组字面量实参可使用 `...(a, b)` 展开：元素直接进入原参数检查及收集路径，保留目标类型和交错求值顺序。普通元组表达式也可展开：参数包在原源码位置完成一次 comptime invocation，元素冻结后按顺序供应，空包仍执行原表达式的检查。包宽度由已有元组接口确定；只有一个未知宽度且目标位置数量唯一时，也可由目标布局确定宽度。多个未知宽度不能任意分配，开放变参没有唯一宽度时需要明确包接口。代码容器及自动供应协议仍未接通。
+- **Order and dependencies.** Explicit arguments evaluate once in source order. Missing optional parameters then evaluate sequentially in declaration order; each default may reference earlier parameters, never itself or later parameters.
+- **Override skipping.** Explicitly overriding an optional parameter skips evaluating its default expression entirely—even if the omitted default would diverge and exhaust the compilation budget. Definition-site checking still validates the type and stage of every default expression.
+- **Comptime default policy.** Generator default evaluation obeys the comptime invocation policy rather than the runtime default-parameter `P3` restriction.
+- **Code defaults.** A default code expression such as `.second = first` inherits `first`'s binding correspondence without duplicating runtime resources. A default quotation may refer to virtual port names declared in its own contextual interface; those names are scoped exclusively to that default expression.
 
-~~~flurry
-pure comptime fn pack(...items: T) -> < |- T > where T { '(items) }
+#### Variadic Data Collection and Tuple Spreads
+
+Data variadic parameters (`...items: T`) collect positional arguments into a tuple following standard variadic rules, supporting empty packs, heterogeneous packs, and named full-packet supply (`.items = packet`) while preserving the bound `Tuple` normal-form head:
+
+```flurry
+pure comptime fn pack(...items: T) -> <|- T> where T { '(items) }
 
 fn packed() -> bool {
     const code = pack(true, 'a');
     let (enabled, letter) = ~<code>;
     enabled and letter == 'a'
 }
-~~~
+```
 
-普通包生产者同样保留收集语义：
+Computed tuple producers preserve the same collection semantics when spread with `...`:
 
-~~~flurry
+```flurry
 pure comptime fn packet() -> Tuple<bool, char> { (true, 'a') }
 
 fn expanded() -> bool {
@@ -630,53 +965,65 @@ fn expanded() -> bool {
     let (enabled, letter, extra) = ~<code>;
     enabled and letter == 'a' and not extra
 }
-~~~
+```
 
-`packet()` 只在编译时求值一次；结果元素与额外的 false 一起交给 pack。包中的数据不能冒充 quoted code 证据，runtime 包生产者也不能因出现 `...` 而提前执行。
+Key variadic and spread rules:
 
-`pack(.items = (true, 'a'))` 供应相同的完整包，不会多包一层元组。收集类型不能仅写成某个元素类型，也不能把收集后的元组解释成 Type 值。
+1. **Whole-pack type constraint.** The declared parameter type constrains the **entire collected pack** (`pack(.items = (true, 'a'))` supplies the exact same pack without adding a nested tuple). Writing a single element type for a multi-element pack, or attempting to treat a collected tuple as a `Type` value, is rejected.
+2. **Interleaved evaluation order.** When positional pack elements, spreads, and named code arguments interleave at a call site, every argument evaluates once in exact source order before final pack assembly.
+3. **Literal spreads vs. computed spreads.** A literal tuple spread `...(a, b)` feeds its elements directly into normal argument checking and collection while preserving target types and interleaved order. A computed tuple spread `...packet()` runs one comptime invocation at its source site, freezes its elements, and supplies them sequentially; even an empty-pack producer is still checked and executed.
+4. **Pack width determination.** Spread width comes from the pack's known tuple interface, or—when exactly one spread has unknown width and the target parameter count is uniquely fixed—from the target layout. Multiple unknown-width spreads cannot be partitioned arbitrarily, and open variadic targets require explicit pack interfaces.
+5. **No cross-category smuggling.** Data inside a tuple pack can never masquerade as quoted-code evidence, and a runtime tuple producer cannot be executed at compile time merely because it appears behind `...`. Code containers and automatic supply protocols are not yet wired.
 
-生成器直接收集变参时，完整的元素类型也可以为前面的回调提供上下文，不必先写一个独立的 `pack` 调用：
+#### Direct Variadic Pre-Inspection and Partial Collection Evidence
+
+When a generator collects variadic arguments directly, complete or partial element types supply context to earlier callbacks without requiring an intermediate `pack` helper:
 
 ```flurry
-comptime fn inspect(lambda action: comptime fn(T) -> bool, ...items: T)
-    -> < |- bool > where T {
+comptime fn inspect(
+    lambda action: comptime fn(T) -> bool,
+    ...items: T,
+) -> <|- bool> where T {
     let result = action(items);
     '(result)
 }
+
 fn checked() -> bool {
     const code = inspect(
         do { let (flag, letter) = _0; flag and letter == 'a' },
-        true, 'a'
+        true,
+        'a',
     );
     ~<code>
 }
 ```
 
-空包、具名整包、属性记录及已有返回类型的展开包可以提供相应的集合证据；有注册 Tuple 构造器时保留其 normal-form 头。预检只取得类型，不执行元素生产函数，也不为缺少上下文的数字字面量选择默认数值类型。实参仍在源码位置检查并求值，runtime 调用不能借预检进入 comptime。集合的部分类型信息也可以参与推断。例如收集参数声明为 `(T, u8)` 时，布尔字段足以确定 `T = bool`，另一个数字字段继续等待 `u8` 上下文：
+Empty packs, named full packets, property records, and spread packs with known return types all emit corresponding collection evidence while preserving the registered `Tuple` normal-form head. Partial collection evidence also participates in inference:
 
 ```flurry
 comptime fn inspect_number(
     lambda action: comptime fn(T) -> bool,
-    ...items: Tuple<T, u8>
-) -> < |- bool > where T {
+    ...items: Tuple<T, u8>,
+) -> <|- bool> where T {
     let (value, number) = items;
     let result = action(value) and number == 200;
     '(result)
 }
+
 fn checked_number() -> bool {
     const code = inspect_number(not _0, false, 200);
     ~<code>
 }
 ```
 
-这类证据可以递归通过嵌套元组，并推进依赖已知 Type 的默认计算。未知部分只存在于调用候选中，不作为带推断变量的 `SemanticPool` 类型发布。尚不能由字段、参数声明或目标接口确定的类型仍需要注解；这不意味着任意循环依赖都能自动解开。
+Here `false` resolves `T = bool` inside `Tuple<T, u8>`, while `200` waits for the `u8` slot. Such partial evidence recurses through nested tuples and can unblock dependent defaults, while unknown inference parts remain strictly local to the active call candidate and are **never** published into `SemanticPool` as types containing unresolved inference variables. Types that cannot be determined from fields, parameter declarations, or target interfaces still require explicit annotations; arbitrary cyclic dependencies are not solved automatically.
 
+#### Extended Property Calls (`name: value`)
 
-扩展调用中的 `name: value` 属性已能收集到生成器的数据变参，组成匿名记录。它与 `.name = value` 的参数整包供应不同：属性名属于记录字段，而不是生成器的形参名。
+Extended call syntax collects `name: value` properties into a generator's variadic data parameter as an anonymous record. Property names denote **record field names**, completely distinct from `.name = value` parameter-level full-packet supplies:
 
-~~~flurry
-pure comptime fn configure(...properties: T) -> < |- T > where T {
+```flurry
+pure comptime fn configure(...properties: T) -> <|- T> where T {
     '(properties)
 }
 
@@ -685,20 +1032,54 @@ fn configured() -> bool {
     let config = ~<code>;
     config.enabled and config.letter == 'a'
 }
-~~~
+```
 
-属性可与普通位置实参、元组展开和代码实参交错，各项仍按源码顺序计算一次；收集不会把分散的属性提前到同一个求值位置。记录字段接受声明 schema 提供的目标类型，显式 Type 实参和目标代码接口也可帮助确定收集入口。当前需要唯一的合格记录收集入口，重复属性或多个不能消歧的入口会报错。生成器属性调用仍限于编译时代码构造位置，不能通过扩展调用语法在 runtime 执行。
+- Properties may interleave with ordinary positional arguments, tuple spreads, and code arguments; every expression evaluates once in exact source order (collection never hoists scattered properties to a single earlier evaluation point).
+- Declared schema types, explicit `Type` arguments, and target code interfaces may all narrow property types and disambiguate the collector slot.
+- Exactly one qualified record-collector parameter is required; duplicate property names or ambiguous multiple collectors are rejected.
+- Generator property calls are restricted to compile-time code-construction positions and cannot execute at runtime via extended call syntax.
 
-生成器的 if、when、match 和提前返回路径统一检查代码结果与 runtime 上下文接口。局部代码绑定不能只按第一分支推导，然后把另一分支所需的上下文隐藏起来；即使生成器未调用，也会拒绝这类不兼容分支。接口兼容的上下文改名仍按既有对应规则处理，不把固定依赖变成可替换端口。
+#### Unified Context-Interface Checking Across Control-Flow Branches
 
-生成器还支持 Type 泛型子句、trait／类型命题约束和具名 Type 默认值。`where T` 和 `where T: Type` 使用相同的类型参数身份；显式域也可写成 Type 的别名。类型参数可从数据类型、输入代码的结果与上下文类型、目标代码接口推导，也可以显式指定。实例化同时替换输入接口、输出接口与正文的类型绑定；嵌套生成调用各自保存类型环境，normal-form 头不展开。
+Across `if`, `when`, `match`, and early `return` paths inside a generator, all branches are checked uniformly for both result type and runtime context interface. A local code binding can never infer its interface solely from the first branch while silently concealing a runtime binding required by another branch; incompatible branches are rejected even when the generator is never called. Compatible port renaming follows existing correspondence rules and never promotes a fixed dependency into a substitutable port.
 
-显式 `comptime fn` 生成器也支持可冻结数据的值子句，包含标量、聚合值及 `T, value: T` 这样的依赖值域。值子句在构造阶段取得，可以选择生成分支或提升为 quoted 主体中的常量，不会成为新的 runtime 上下文端口：
+---
+
+### Generator Type Clauses, Value Clauses, Dependent Domains, and Default Chains
+
+Generators support `Type` generic clauses, trait and type-proposition constraints, named `Type` defaults, and freezable comptime value clauses.
+
+#### Type Clauses and Normal-Form Preservation
+
+- `where T` and `where T: Type` denote the identical type-parameter identity; an explicit domain may also be written through an alias of `Type`.
+- Type parameters can be inferred from data arguments, input code result and context types, or the expected target code interface, or supplied explicitly with `<...>`.
+- Instantiation substitutes input code interfaces, output code interfaces, and the generator body together. Nested generator invocations isolate their type environments, and normal-form heads are never expanded.
+
+```flurry
+pure comptime fn forward(code: < x: T |- T >) -> < x: T |- T > where T {
+    code
+}
+
+pure comptime fn compose(code: < x: T |- T >) -> < x: T |- T > where T {
+    forward(code)
+}
+
+fn original(value: bool) -> bool {
+    const generated = compose('[input = value](value));
+    let value = false;
+    ~<generated>
+}
+```
+
+`original(true)` returns `true`. Type inference grants no new binding correspondence: explicitly exposed ports adapt to renamed interfaces (`input` maps to `x`), whereas fixed dependencies remain immovable. Named `Type` clause defaults follow ordinary function rules and are never overwritten by call-site inference; all type constraints are verified before running the generator. Already-bound local code and data types participate in inference before argument evaluation, and completed earlier arguments propagate their type evidence to later code arguments and variadic elements without evaluating expressions early or reading runtime data. Context polymorphism and automatic `implicit quote` supply are not yet included in this tier.
+
+#### Freezable Value Clauses in Explicit `comptime fn` Generators
+
+Explicit `comptime fn` generators support value clauses over freezable comptime data, including scalars, aggregates, and dependent domains such as `where T, value: T`. Value clauses resolve at construction time to choose generation branches or lift constants into quoted bodies; they never introduce new runtime context ports:
 
 ```flurry
 comptime fn configured() -> < input: bool |- bool >
-where .inverted: bool = false
-{
+    where .inverted: bool = false {
     if inverted {
         '(not input)
     } else {
@@ -713,56 +1094,63 @@ fn apply(value: bool) -> Tuple<bool, bool> {
 }
 ```
 
-位置值子句可以通过尖括号显式供应，也可以从数据或代码接口中的类型身份推导；具名可选子句沿用默认值规则；默认计算可以使用前序子句，显式覆盖会跳过其执行。未调用的定义仍检查默认值、主体的所有分支和阶段边界；实际生成继续检查程序契约。嵌套生成调用保存各自的数据环境，数据在进入 quote 前冻结，运行时输入不能借值子句越阶段传入。
+1. **Supply and inference.** Positional value clauses may be supplied via `<...>` or inferred from nominal type indices in data arguments or code interfaces; named optional value clauses follow default-evaluation rules and may reference earlier clauses, with explicit overrides skipping default execution.
+2. **Definition-site & stage discipline.** Uncalled generator definitions still check all defaults, all branches, and stage boundaries. Actual invocations enforce program contracts, freeze data before quoting, isolate nested invocation data environments, and reject runtime values attempting to cross via value clauses.
 
-值默认计算也会等待前序值子句本身确定；表达式具有已知的 `bool` 类型，不代表它引用的布尔值已经取得。
+#### Waiting on Preceding Value Clauses and Data/Context-Port Value-Index Inference
+
+A value default computation waits until any preceding value clause it depends on has been resolved—merely knowing the expression has type `bool` does not mean its boolean value is available:
 
 ```flurry
 struct Flag where enabled: bool {}
-comptime fn enabled(code: <|-Flag<flag>>) -> <|-bool>
-where flag: bool, .fallback: bool = flag
-{
+
+comptime fn enabled(code: <|- Flag<flag>>) -> <|- bool>
+    where flag: bool, .fallback: bool = flag {
     if fallback { '(true) } else { '(false) }
 }
+
 fn run() -> bool {
-    const yes = enabled('(Flag<true>{}));
-    const no = enabled('(Flag<false>{}));
+    const yes = enabled('(Flag<true> {}));
+    const no = enabled('(Flag<false> {}));
     ~<yes> and not ~<no>
 }
 ```
 
-这里从 quoted code 的结果类型推导 `flag`，不执行 quoted 主体；随后才计算 `fallback`。同一值子句若从两个输入得到互相冲突的值，调用会被拒绝。
+Here `flag` is inferred from the quoted code's result type `Flag<flag>` **without** executing the quoted body, and `fallback` is evaluated only afterward. If two inputs deduce conflicting values for the same value clause, the call is rejected.
 
-普通数据参数中的值索引也可提供推导证据，包括经过泛型 comptime 生产函数和计算型参数包转交的值。例如：
+Value indices inside ordinary data arguments—including values forwarded through generic comptime producers and computed packs—also feed value-clause inference:
 
 ```flurry
 comptime fn make(value: Flag<flag>) -> Flag<flag> where flag: bool { value }
-comptime fn enabledData(value: Flag<flag>) -> <|-bool> where flag: bool {
+
+comptime fn enabled_data(value: Flag<flag>) -> <|- bool> where flag: bool {
     if flag { '(true) } else { '(false) }
 }
-fn runData() -> bool {
-    const code = enabledData(make(Flag<true>{}));
+
+fn run_data() -> bool {
+    const code = enabled_data(make(Flag<true> {}));
     ~<code>
 }
 ```
 
-类型预检保留 Type 与值参数的种类，读取可静态取得的类型身份、字面值索引和已有子句绑定。泛型包装中尚未具体化的值保留原子句身份；实际调用时使用当前实例的替换环境，因此连续生成 `true` 与 `false` 两个实例不会共用旧绑定。定宽数字按声明域检查；一般值计算仍由正常调用检查取得，预检不额外调用生产函数。
+Pre-inspection preserves the distinction between `Type` and value parameters, reading static type identities, literal value indices, and existing clause bindings. Uninstantiated values inside generic wrappers retain their symbolic clause identity so successive invocations (`true` then `false`) never share stale bindings. Fixed-width integer indices are checked against their declared domains, while general value computations remain in ordinary call checking without extra producer calls.
 
+Value indices can likewise be inferred from explicit code context ports (`x: Flag<flag>`): the port preserves its full indexed type identity so splicing cannot substitute a runtime binding with a mismatched index, and fixed captures still cannot be promoted into substitutable ports.
 
-后续值子句的声明域可以依赖前序值索引，默认值也在替换后的域中检查：
+#### Dependent Value Domains and Multi-Step Default Chains
+
+Later value clauses may declare domains that depend on earlier value indices, with their defaults checked inside the substituted domain:
 
 ```flurry
-comptime fn witnessed() -> <|-bool>
-where flag: bool, .witness: Flag<flag> = (Flag<flag>{}) {
+comptime fn witnessed() -> <|- bool>
+    where flag: bool, .witness: Flag<flag> = (Flag<flag> {}) {
     if flag { '(true) } else { '(false) }
 }
 ```
 
-`witnessed<true>()` 的默认见证类型是 `Flag<true>`，显式供应 `Flag<false>{}` 会被拒绝。前序输入按声明顺序可见，不能用后声明的值参数形成较早的域。
+For `witnessed<true>()`, the default witness has type `Flag<true>`, and supplying `Flag<false> {}` is rejected. Earlier parameters are visible in declaration order only; a later value parameter cannot appear in an earlier parameter's domain.
 
-值索引也可以从代码上下文端口推导。显式暴露的 `x: Flag<flag>` 端口保留其完整类型身份，接入时不能换成不同索引的 runtime 绑定；普通固定捕获仍不能被提升为可替换端口。
-
-值默认计算可以等待普通实参类型或目标代码接口确定 Type，再按子句声明顺序完成；后续 Type 默认项也可以使用此前已完成的值默认项。例如，目标代码接口可以先确定 T，随后选择相应的 comptime trait 方法取得默认数据：
+Value defaults can also wait for an ordinary argument or the expected target code interface to resolve a `Type` clause, and subsequent `Type` defaults can consume that newly computed value default:
 
 ```flurry
 trait Initial {
@@ -773,30 +1161,31 @@ impl Initial for bool {
     comptime fn initial() -> bool { true }
 }
 
-comptime fn build() -> < |- T >
-where T :- Initial, .value: T = T.as(Initial).initial()
-{
+comptime fn build() -> <|- T>
+    where T :- Initial, .value: T = T.as(Initial).initial() {
     '(value)
 }
 
 fn enabled() -> bool {
-    const code: < |- bool > = build();
+    const code: <|- bool> = build();
     ~<code>
 }
 ```
 
-默认项依赖探查只读取类型与绑定信息，不调用其生产函数。所需 Type 信息就绪后，实际默认计算可在检查后续实参之前完成，为数字字面量、quoted code 参数和展开包提供上下文；同一次调用复用已完成默认项。例如：
+Dependency inspection on default chains reads only types and binding identities without running producer functions. Once prerequisite `Type` evidence arrives, the default chain executes before checking subsequent arguments so numeric literals, quoted code arguments, and spreads receive the resulting target types, reusing each computed default within the same call:
 
 ```flurry
 comptime fn is_bool(kind: Type) -> bool { kind == bool }
+
 comptime fn Width(flag: bool) -> Type {
     if flag { u8 } else { u16 }
 }
-comptime fn choose(code: < |- U >, first: T) -> < |- U >
-where T, .flag: bool = is_bool(T), .U: Type = Width(flag)
-{
+
+comptime fn choose(code: <|- U>, first: T) -> <|- U>
+    where T, .flag: bool = is_bool(T), .U: Type = Width(flag) {
     code
 }
+
 fn widths() -> Tuple<u8, u16> {
     const narrow = choose('(200), true);
     const wide = choose('(500), 'a');
@@ -804,31 +1193,48 @@ fn widths() -> Tuple<u8, u16> {
 }
 ```
 
-此处后面的 `true` 与 `'a'` 先提供固有类型信息，默认链确定 `U` 后才检查前面的代码字面量。`choose('(256), true)` 必须拒绝，不能为容纳字面量而覆盖默认得到的 `u8`。未调用的生成器和被显式覆盖的默认项仍接受执行阶段检查，不能隐藏 runtime 调用。
+In `widths()`:
 
-尚不提供一般的值子句反向推断。若尚未完成的默认项本身决定检查实参所需的类型或代码接口，仍可能要求显式子句实参；这也不开放 quote fn 的值泛型子句。
+1. `true` determines `T = bool`; the chain computes `flag = true` and `U = u8`; then `'(200)` checks `200` against `u8`.
+2. `'a'` determines `T = char`; the chain computes `flag = false` and `U = u16`; then `'(500)` checks `500` against `u16`.
+3. `choose('(256), true)` is **rejected**: the compiler never overrides a derived `U = u8` default to accommodate an out-of-range numeric literal.
+4. Both uncalled generators and explicitly overridden defaults undergo stage checking so runtime calls can never hide inside an unused default.
 
-~~~flurry
-pure comptime fn forward(code: < x: T |- T >) -> < x: T |- T > where T {
-    code
+General reverse inference for arbitrary value clauses is not provided: if an unfinished default itself determines the type or code interface needed to check arguments, explicit clause arguments may still be required. Value-clause support in `comptime fn` generators does not open value generic clauses on `quote fn`.
+
+#### Rejected Counter-Examples
+
+```flurry
+-- REJECTED: out-of-range numeric literal cannot override the default chain `U = u8`.
+fn bad_width_override() -> u8 {
+    const code = choose('(256), true);
+    ~<code>
 }
 
-pure comptime fn compose(code: < x: T |- T >) -> < x: T |- T > where T {
-    forward(code)
+-- REJECTED: conflicting value-clause inference for `flag` (`true` vs `false`).
+comptime fn pair_flags(a: Flag<flag>, b: Flag<flag>) -> <|- bool>
+    where flag: bool {
+    '(flag)
+}
+fn bad_flag_conflict() -> bool {
+    ~<pair_flags(Flag<true> {}, Flag<false> {})>
 }
 
-fn original(value: bool) -> bool {
-    const generated = compose('[input = value](value));
-    let value = false;
-    ~<generated>
+-- REJECTED: mismatched witness domain (`Flag<false>` supplied where `flag = true`).
+fn bad_witness() -> bool {
+    ~<witnessed<true, .witness = Flag<false> {}>>()
 }
-~~~
+```
 
-`original(true)` 返回 true。类型推导不授予新的绑定对应：显式暴露的端口可以适配接口名，固定依赖仍不能被转换成任意可替换输入。Type 子句默认值沿用普通函数规则，不被调用推导覆盖；所有类型约束先核验，才运行本次生成器。目标接口可以为 quoted 数值字面量供应类型。已保存代码值和数据绑定的类型也会在实参计算前参与推导；前序实参完成后，其类型信息继续传给后续代码参数和变参元素。这里只提前读取已有类型证据，不提前执行生成表达式或读取 runtime 数据，也不改变原有上下文对应。未解出的类型不会进入生成程序；需要后序任意计算结果才能确定的类型，仍可能要求显式类型实参或目标接口。上述支持尚不包括上下文多态或 `implicit quote` 的自动供应。
+---
 
-结构化配置可以选择生成结果，也可以在 quote 中提升已完成的字段数据：
+### Structured Data Destructuring, `match`, `var` Reassignment, and Loops in Generators
 
-~~~flurry
+#### Irrefutable Destructuring and Enum Matching on Comptime Data
+
+Structured configuration objects can guide code-generation branches or have their completed fields lifted directly into quotations:
+
+```flurry
 struct Options { invert: bool }
 
 pure comptime fn configured(options: Options) -> < x: bool |- bool > {
@@ -840,13 +1246,15 @@ fn negate(value: bool) -> bool {
     const code = configured(Options { invert: true });
     ~[x = value]<code>
 }
-~~~
+```
 
-数据局部可以使用不可反驳的 let 模式直接解构，也可以使用普通 match 检查 enum 载荷。let 解构复用普通模式规则，包含嵌套结构、析取绑定重映射及顺序模式计算；未调用的生成器也检查字段、类型、覆盖和阶段。数据计算不能提前读取 quote 的 runtime 上下文或调用 runtime 函数。把 runtime 函数身份交给 comptime 辅助函数本身不等于调用该函数；最终提升的数据仍须通过不可变值冻结。
+Irrefutable `let` patterns in generators reuse Flurry's standard pattern rules, including nested record and tuple destructuring, disjunction binding remapping, and sequential pattern computations (`and ... is ...`). Even uncalled generators check field names, types, exhaustiveness, and stage boundaries. Data computations cannot inspect quoted runtime contexts or invoke runtime functions; handing a runtime function identity to a comptime helper does not constitute calling it, and any data lifted into a quote must freeze through immutable values.
 
-生成器的 `match` 既可选择表达式代码，也可驱动构造程序的控制流。主语只求值一次，模式和守卫复用普通匹配器；只有成功分支的绑定进入该分支，未选择的分支仍接受定义检查。
+#### Control-Flow-Driving `match` in Generators
 
-~~~flurry
+A generator's `match` expression can either produce expression code directly or drive imperative construction control flow (`return`, `break`, `continue`). The subject evaluates exactly once, patterns and guards reuse the ordinary matcher, bindings from the winning arm enter only that arm, and every unchosen arm still undergoes definition-site checking:
+
+```flurry
 enum Step { skip, wrap(bool), stop }
 
 pure comptime fn generated(first: Step) -> < x: bool |- bool > {
@@ -864,13 +1272,18 @@ pure comptime fn generated(first: Step) -> < x: bool |- bool > {
         };
     }
 }
-~~~
+```
 
-`generated(.skip)` 生成取反，`generated(.stop)` 保留原代码。分支中的 `return`、`break`、`continue` 作用于构造程序，quote 内部的控制流仍作用于生成后的 runtime 程序。尾部 match 的所有有限路径均返回代码时，不需要额外尾表达式；存在漏返回、类型不兼容、覆盖不足或阶段非法的分支则拒绝。各分支可以解构不同类型的载荷，匹配器传递绑定所用的内部类型不发布到 runtime 产物。
+- `generated(.skip)` wraps `x` in `not` once and returns `'(not x)`; `generated(.stop)` returns `'(x)` unchanged.
+- `return`, `break`, and `continue` inside generator `match` arms target the **generator** itself; control flow written inside a quotation `'(...)` targets the generated runtime program.
+- When every finite path of a tail `match` returns code, no redundant trailing expression is required. Missing returns, incompatible result or context interfaces, insufficient exhaustiveness, or stage violations are rejected.
+- Different arms may destructure different payload types; internal matcher types used to carry arm bindings are never published into runtime artifacts.
 
-生成器的数据与代码局部支持 `var` 和整值赋值，可以逐步包裹已有代码。代码别名保存原值，赋值不会改动已经保存的别名：
+#### Mutable `var` Bindings and Whole-Value Reassignment
 
-~~~flurry
+Both data locals and code locals inside generators support `var` declarations and whole-value reassignment, enabling iterative wrapping of quoted code:
+
+```flurry
 pure comptime fn twice() -> < x: bool |- bool > {
     var code: < x: bool |- bool > = '(x);
     const original = code;
@@ -878,13 +1291,18 @@ pure comptime fn twice() -> < x: bool |- bool > {
     code = '(not ~<code>);
     code
 }
-~~~
+```
 
-赋值维持变量原有的结果类型和上下文接口；兼容代码的接口改名可以适配，默认对应随被赋入的代码值传递。推导出的固定依赖只能接到原有对应，不能凭赋值新增或任意替换 runtime 输入；对应有歧义时需要显式端口。嵌套构造块内对外层变量的更新保留，新声明的局部不泄漏。
+- **Snapshot aliasing.** Copying `code` into `const original = code;` preserves the value held at that moment; subsequent reassignments to `code` never modify `original`.
+- **Interface stability.** Reassignment must preserve the variable's result type and contextual interface. Compatible port renamings adapt automatically, and default correspondences travel with the assigned code value.
+- **No synthetic port promotion.** Inferred fixed runtime dependencies stay bound to their original correspondence—reassignment cannot inject new runtime inputs or turn a fixed dependency into an arbitrarily substitutable port. Ambiguous correspondences require explicit ports.
+- **Block scoping.** Mutations to outer `var` bindings from nested construction blocks persist after the block exits, while locals declared inside the nested block never leak outward.
 
-`while` 已能驱动代码累积，支持语句 if、嵌套循环、带标签的 break/continue、循环内提前返回和数据局部复合赋值：
+#### `while` Loops, Explicit Code-Block Annotations, and Reachability Analysis
 
-~~~flurry
+`while` loops drive iterative code accumulation and support statement `if`, nested loops, labeled `break`/`continue`, early `return` from inside loops, and compound assignment on data locals:
+
+```flurry
 pure comptime fn invert_times(count: u8) -> < x: bool |- bool > {
     var remaining = count;
     var code: < x: bool |- bool > = '(x);
@@ -895,14 +1313,14 @@ pure comptime fn invert_times(count: u8) -> < x: bool |- bool > {
     }
     code
 }
-~~~
+```
 
-零次迭代保留初始代码。未调用的生成器只检查循环体，不运行循环；调用时，迭代、环境快照和代码复制共同消耗构造预算，超限不发布部分结果。quote 内的 runtime 循环与生成器循环保持不同控制目标。
+Zero iterations leave the initial code untouched. Uncalled generators check the loop body without executing it. At invocation time, loop iterations, environment snapshots, and code copies all draw from the shared construction budget; exceeding the budget fails cleanly without emitting partial code. Runtime `while` loops inside quotations remain strictly isolated control targets from generator loops.
 
-局部代码绑定的显式 `< Ψ |- T >` 注解同样用于选择代码构造检查路径。构造块可以通过 while 或 inline for 中的 return 交付代码，不必在末尾重复写一个 quote。例如：
+An explicit `< Ψ |- T >` annotation on a local code binding selects the code-construction checking path, allowing a `do` block to deliver code solely via `return` inside `while` or `inline for`:
 
 ```flurry
-pure comptime fn build() -> <|-bool> {
+pure comptime fn build() -> <|- bool> {
     let code = do {
         inline for index in 0..1 { return '(true); }
     };
@@ -910,9 +1328,21 @@ pure comptime fn build() -> <|-bool> {
 }
 ```
 
-这只识别结果的代码类别，不证明路径一定返回。空范围和可能零次执行的循环仍须提供后续结果。显式代码接口也允许定义端检查没有有限出口的构造块，例如 `let code: <|-bool> = do { while true {} };`；检查不执行它，实际调用仍受构造预算约束。
+The annotation identifies the expected code category without serving as a termination or return proof: empty ranges and loops that might execute zero times still require a fallback return. An explicit interface also allows definition-site checking of non-terminating construction blocks such as `let code: <|- bool> = do { while true {} };`—checking never executes the loop, while actual invocation fails upon exhausting the construction budget.
 
-控制流检查区分继续、返回、各个循环目标的 break/continue，以及没有有限出口的路径。所有能结束的路径都返回代码时，可以省略尾表达式，例如 `while true { return '(true); }`；可能跳出循环却不返回代码则拒绝。不会结束的定义不是漏返回，但实际调用仍会受构造预算限制。检查不运行生成器来证明终止，只对布尔字面量及 not/and/or 作有限的控制流判断；未取得依据的条件保留两条路径，不会跳过不可达代码的类型与阶段检查。协议驱动的普通 `for` 生成尚未接通。生成器已支持有界 Integer 范围上的 `inline for`：
+Control-flow analysis classifies every statement and expression across five distinct outcomes:
+
+1. Normal fallthrough;
+2. Generator `return`;
+3. `break` targeting a specific enclosing loop label;
+4. `continue` targeting a specific enclosing loop label;
+5. Divergence (no finite exit).
+
+Whenever every finite reachable path returns code (for example `while true { return '(true); }`), a trailing expression may be omitted; if any path can exit the loop without returning code, the generator is rejected. A non-terminating definition is not treated as a missing return, though invoking it hits the budget limit. The checker never runs the generator to prove termination: it performs only finite static reasoning over boolean literals combined with `not`, `and`, and `or`. Any condition lacking static proof retains both paths, and unreachable code is never skipped during type or stage checking.
+
+#### Bounded `inline for` Ranges and `tuple_enumerate`
+
+Protocol-driven ordinary `for` generation is not yet wired. Generators support `inline for` over bounded `Integer` ranges (`..` and `..=`) and over tuples via `'tuple_enumerate`:
 
 ```flurry
 pure comptime fn invert_times(count: Integer) -> <|- bool> {
@@ -926,10 +1356,18 @@ pure comptime fn invert_times(count: Integer) -> <|- bool> {
 fn run() -> bool { ~<invert_times(3)> }
 ```
 
-范围端点先取得完成的 comptime Integer 值，按升序迭代；支持 `..=`，空范围和反向范围执行零次。循环索引及不可反驳模式产生的绑定在每次迭代中独立建立，不能被赋值，离开迭代后不泄漏。可以用 `inline for index if index != 1 in 0..count` 过滤，也支持嵌套循环、带标签的 break/continue 和提前返回代码。空范围仍检查模式、守卫和循环体，包括模式内部 `and … is …` 调用的执行阶段；即使生成器未被调用，其中的 runtime 调用也会被拒绝。实际构造不执行空范围的模式计算、守卫或循环体，合法但不终止的 comptime 模式计算因此不会在空范围被调用。定义侧只从已检查的整数常量边界取得非空证据，不调用端点函数，也不为抽象索引选取样本值。范围确定非空、守卫确定为真且循环体所有路径都返回代码时，可以省略尾返回，例如 `inline for index in 0..1 {return '(true);}`。空范围、未知边界、可能不命中的守卫，以及 body 中正常完成、break 或 continue 的路径，仍要求相应的后续代码返回；指向外层循环的转移按原目标传播。展开次数、端点算术、模式选择和代码复制共享构造预算；当前每个范围最多展开 100,000 次。生成器也支持 tuple 的 `tuple_enumerate`（直接产出元素本身），见下例。
+Normative rules for bounded `Integer` `inline for`:
+
+- **Endpoints and direction.** Range bounds evaluate to completed comptime `Integer` values and iterate in ascending order (`..` exclusive, `..=` inclusive). Empty and reversed ranges execute zero iterations.
+- **Per-iteration binding isolation.** The loop index and any bindings introduced by an irrefutable loop pattern are freshly created per iteration, cannot be reassigned, and do not leak outside the iteration.
+- **Filtering and transfers.** Guards such as `inline for index if index != 1 in 0..count`, nested loops, labeled `break`/`continue`, and early `return` of code are supported.
+- **Empty-range checking vs. execution.** Even for a statically empty range, definition-site checking validates the pattern, guard, and loop body—including stage checks on `and ... is ...` computations inside the pattern so runtime calls are rejected even in uncalled generators. During actual construction, an empty range does **not** run pattern computations, guards, or the body, so a valid non-terminating comptime pattern computation is never triggered by an empty range.
+- **Non-emptiness evidence and budget.** Definition-site reachability derives non-emptiness exclusively from checked constant integer bounds (never by calling endpoint functions or fabricating sample values for abstract indices). Only when a range is proven non-empty, the guard is proven true, and every body path returns code may the trailing return be omitted (`inline for index in 0..1 { return '(true); }`). Otherwise—for empty ranges, unknown bounds, fallible guards, or fallthrough/`break`/`continue` paths—a subsequent code return is required; transfers to outer loops propagate to their target labels. Unrolling, endpoint arithmetic, pattern selection, and code copying share the construction budget, with a current cap of **100,000** unrolled iterations per range.
+
+For tuples, `'tuple_enumerate` yields each element directly at its exact static type:
 
 ```flurry
-pure comptime fn toggleSelected(values: Tuple<bool, bool, bool>) -> <|-bool> {
+pure comptime fn toggle_selected(values: Tuple<bool, bool, bool>) -> <|- bool> {
     var code = '(false);
     inline for element in values'tuple_enumerate {
         if element { code = '(not ~<code>); }
@@ -938,10 +1376,15 @@ pure comptime fn toggleSelected(values: Tuple<bool, bool, bool>) -> <|-bool> {
 }
 ```
 
-输入 tuple 在实际构造时求值一次，每个元素按照自己的类型检查循环体，元素绑定不可赋值；异构 tuple 不被收窄为共同元素类型。定义检查不为元素编造值，也不会为了验证生成器而调用输入函数。过滤、continue、break、外层标签转移和提前返回沿用范围遍历规则；被过滤、空元组或先前返回遮蔽的元素仍检查类型与执行阶段。无过滤的非空 tuple 若必然返回代码，可以省略尾返回；空 tuple 仍检查一次抽象元素类型的模式、守卫与主体但不产生展开迭代。输入与展开工作计入共享构造预算。
+- The input tuple evaluates once during actual construction.
+- Each element checks the loop body under its **own** individual type—heterogeneous tuples are never narrowed to a common supertype—and the element binding is non-reassignable.
+- Definition-site checking never fabricates element values or calls input functions.
+- Filtering, `continue`, `break`, outer-label transfers, and early returns mirror range-loop rules. Even elements skipped by filters, shadowed by earlier returns, or belonging to an empty tuple are still type- and stage-checked.
+- An unfiltered non-empty tuple whose body unconditionally returns code may omit a trailing return; an empty tuple checks the pattern, guard, and body once against an abstract element type without unrolling any runtime iterations. All input and unrolling work counts against the shared construction budget.
 
+#### `when`, `inline if`, and `inline when` in Generators
 
-生成器支持按顺序选择的 `when`，既可选择代码值，也可执行赋值、返回和循环转移：
+Generators support sequential `when` expressions and statements, as well as `inline if`, `inline when`, and `inline if value is do { ... }` for choosing code values, updating mutable locals, returning early, or branching inside generator loops:
 
 ```flurry
 pure comptime fn choose(first: bool, second: bool) -> <|- bool> {
@@ -963,16 +1406,40 @@ pure comptime fn early(enabled: bool) -> <|- bool> {
 fn run() -> bool { ~<choose(false, true)> }
 ```
 
-生成器中的 `inline if`、`inline when` 和 `inline if value is do { … }` 也可选择代码值，支持局部初始化和代码实参，例如 `let code = inline if enabled { '(true) } else { '(false) };`。其构造决策仍在 comptime 完成；inline 标记不跳过未选分支的类型、阶段或代码接口检查。作为语句时同样保留 return、break、continue 和无 else 的继续路径。
+- `let code = inline if enabled { '(true) } else { '(false) };` performs its decision strictly at comptime; the `inline` qualifier never skips type, stage, or contextual-interface checking on unselected branches.
+- At invocation time, `when` evaluates conditions sequentially and stops at the first matching arm, leaving subsequent conditions and arm bodies unexecuted. Definition-site checking validates all conditions and arms regardless.
+- Arm-local bindings stay scoped to their arm, while mutations to outer `var` bindings persist.
+- A code-producing `when` expression **must** include an `else` arm; statement-form `when` without `else` falls through when no arm matches.
+- When all finite reachable paths return code—such as `when { false => return '(false), true => return '(true) }`—a trailing expression may be omitted.
+- `break` and `continue` inside a generator `while`'s `when` target the generator loop and never leak into quoted bodies.
 
-调用时只求值到首个命中的条件，后续条件和分支体不运行；定义检查仍检查所有条件与分支体的类型和阶段。分支局部绑定不逃出分支，对外层可变绑定的赋值则保留。产生代码值的 when 必须带 else；不带 else 的 when 遵循语句规则，未命中时继续执行。若有限可达路径全部返回代码，也可以不写尾表达式，例如 `when {false => return '(false), true => return '(true)}`。生成器 while 内的 when 可执行 break 或 continue，控制目标仍属于生成器，不进入 quote 主体。
+#### Generator Control-Flow Constructs Summary
 
-生成器也支持 `let-else`／`var-else`，包括模式守卫。成功匹配的绑定进入后续构造作用域，失败候选的绑定不进入 else；else 必须返回、跳转循环或不终止，不能继续到绑定使用处。`var` 的成功绑定可以重新赋值。
+| Construct | Unselected Branches Checked? | Tail Return Omissible When All Finite Paths Return? | Budget & Limit Notes |
+|---|---|---|---|
+| `if` / `inline if` | Yes (types, stages, context interfaces) | Yes | Evaluates selected branch only |
+| `when` / `inline when` | Yes | Yes (code-value form requires `else`) | Evaluates sequentially until first match |
+| `match` | Yes (including payload & exhaustiveness) | Yes | Subject evaluated once; arms isolated |
+| `while` | Yes | Yes (e.g., `while true { return ...; }`) | Iterations & copies draw from construction budget |
+| `inline for` (range) | Yes (even empty ranges) | Only for constant non-empty range + true guard | Shared budget + max 100,000 iterations per range |
+| `inline for` (`tuple_enumerate`) | Yes (per-element types; empty checks abstract elem) | Only for unfiltered non-empty tuple | Heterogeneous per-element typing; shared budget |
 
-代码值也可以使用带 guard 的整体绑定，支持名字、`_` 和 `as` 别名：
+---
+
+### Guarded Bindings, Comptime State Frames (`ComptimeSlots`), and Mutation Snapshots
+
+#### `let-else`, `var-else`, and Guarded Whole-Code Bindings
+
+Generators support `let-else` and `var-else` with pattern guards:
+
+- Winning bindings enter the enclosing construction scope (`var` bindings remain reassignable).
+- Candidate bindings from a failed match or failed guard never enter the `else` block.
+- The `else` block must diverge (`return`, enclosing loop jump, or non-terminating loop) so execution cannot fall through to uses of unbound names.
+
+Whole-value code bindings also support guarded bindings with identifiers, `_`, and `as` aliases:
 
 ```flurry
-comptime fn choose(enabled: bool) -> <|-bool> {
+comptime fn choose(enabled: bool) -> <|- bool> {
     let selected if enabled = '(true)
         else { return '(false); };
     selected
@@ -982,9 +1449,16 @@ fn yes() -> bool { ~<choose(true)> }
 fn no() -> bool { ~<choose(false)> }
 ```
 
-初始化器先构造一次代码值，随后在 comptime 求值 guard。guard 失败不会撤销初始化器或 guard 已经完成的外层修改，但候选绑定不进入 else；同名外层绑定在 else 中仍指向原值。初始化只构造 quote，不执行其 runtime 主体。成功的代码绑定保留上下文端口与默认对应，`var` 可重新赋值；`let` 仍不可重新赋值。定义期检查失败分支的接口、阶段和发散性，即使 guard 是常量 true。这里仍只绑定整个代码值，不提供对代码内部结构的模式解构。
+1. The initializer constructs the code value once (without executing its quoted runtime body), and the guard then evaluates at comptime.
+2. If the guard evaluates to `false`, outer comptime mutations already performed by the initializer or guard are **not** rolled back; the candidate code binding stays out of `else`, and any shadowed outer name resolves to its original outer binding inside `else`.
+3. On success, the code binding preserves all context ports and default correspondences (`var` is reassignable; `let` is not).
+4. Definition-site checking validates the `else` branch's code interface, stage, and divergence even when the guard is the constant `true`. Structural pattern destructuring on code values remains unsupported.
 
-生成器局部模式匹配与 `let ... else` 使用独立的 comptime 数据帧（`ComptimeSlots`）。初始化表达式只求值一次；模式不匹配时跳过其 guard，guard 返回 false 后已经发生的外层数据修改仍对后续候选或 else 可见。comptime 阶段不使用 `.ref` 或 `.*` 指针，需要修改生成器局部状态时直接更新 `var` 绑定、结构体字段或调用 comptime 方法的 `self` 值引用：
+#### Independent Comptime Data Frames (`ComptimeSlots`)
+
+Generator local pattern matching, `match`, and `let ... else` execute inside an independent comptime data frame (`ComptimeSlots`). Initializers evaluate once; a failing pattern skips its guard, while a guard returning `false` leaves any outer data mutations visible to subsequent arms or `else`.
+
+Because the comptime stage has no `.ref` or `.*` pointers, mutating generator local state uses `var` bindings, struct/record fields, or comptime methods with value-reference `self`:
 
 ```flurry
 struct FlagState { enabled: bool }
@@ -1004,28 +1478,40 @@ comptime fn build(enabled: bool) -> <|- bool> {
 }
 ```
 
-普通生成器 `match` 使用同一活动数据帧；候选绑定不会泄漏到其他 arm 或失败分支，quote 捕获的是冻结后的数据值快照而非活动存储槽位。
+Ordinary generator `match` shares the same active `ComptimeSlots` frame: candidate bindings never leak to sibling arms or failure branches, and any quotation captures a **frozen value snapshot** rather than a live storage slot.
 
+Destructuring completed enum data with `let-else` works identically:
 
-~~~flurry
+```flurry
 enum Input { none, some(bool) }
 
 pure comptime fn configured(input: Input) -> < x: bool |- bool > {
     let .some(enabled) = input else { return '(x); };
     '(x and enabled)
 }
-~~~
+```
 
-`.none` 生成原输入，`.some(false)` 生成与 false 的合取。即使从未调用，定义中的 else 也检查阶段与结果类型；不会执行其中的无限循环。实际调用若进入不终止的 else，仍按构造预算失败。此处只解构完成的数据，不把代码见证伪装成普通可匹配的数据对象。
+Here `.none` produces `'(x)`, and `.some(false)` produces `'(x and false)`. Uncalled definitions still check `else` for stage and result type without executing infinite loops; invoking a diverging `else` fails on construction budget. Only completed data is destructured—code witnesses are never disguised as matchable data objects.
 
-完成的数据支持 `var` 绑定赋值、struct／匿名记录的嵌套字段赋值与复合赋值，以及 `BitVec` 字段视图的普通与复合写回。更新复用普通位置检查，在独立 comptime 调用帧中执行，成功后再保存完成的数据；不会修改已创建 quote 保存的数据快照。`let` 的字段写入沿用[绑定规则](../resource-management/bindings.md)，不把绑定不可重赋值误解为对象只读。写入 runtime 上下文仍拒绝。comptime 生成器帧中不允许形成 `.ref` 或解引用 `.*`；跨语句或跨方法更新生成器数据时，统一通过 `var` 绑定、嵌套字段路径或 comptime 方法的 `self` 值引用完成。`BitVec` 索引、切片及嵌套切片也支持复合赋值：位置与选择器按源码顺序准备一次，随后读取旧片段、执行右侧和所选运算协议，再写回原位置。右侧对同一对象其它位的修改予以保留。运算协议必须能在 comptime 执行；`BitVec` 不因支持写回就自动取得 `Integer` 算术。动态索引继续进行边界检查；活动值引用不会作为运行时代码或常量逃逸。
+#### Nested Field Updates, `BitVec` Writebacks, and Transactional Update Frames
 
-例如，按条件选择并更新两个局部数据根后，两者都仍可用于构造代码：
+Completed comptime data supports:
 
-~~~flurry
+- Whole-value `var` reassignment;
+- Nested `struct` and anonymous-record field assignment and compound assignment;
+- `BitVec` field-view, index, slice, and nested-slice normal and compound writebacks.
+
+Rules governing generator state mutation:
+
+1. **Binding vs. field mutability.** Field writes on a `let` struct binding follow Flurry's [binding rules](../resource-management/bindings.md): `let` prevents rebinding the variable name, not mutating fields inside a mutable place. Attempting to write into a quoted runtime context is always rejected.
+2. **No `.ref` or `.*` in comptime.** Comptime generator frames reject forming `.ref` addresses or dereferencing `.*`. All cross-statement and cross-method updates happen via `var` bindings, nested field paths, or comptime `self` value-reference methods.
+3. **`BitVec` compound writeback order.** For `BitVec` index, slice, and nested-slice compound assignments, the target place and all selectors are prepared once in source order; the old bit-slice is read; the right-hand side and the selected operator protocol execute at comptime; and the resulting bits are written back to the original slice while preserving any mutations the right-hand side made to disjoint bits of the same object. `BitVec` does not automatically acquire `Integer` arithmetic merely by supporting writeback, dynamic indices remain bounds-checked, and active value references can never escape as runtime code or constants.
+4. **Frozen quotation snapshots.** Updating generator state never mutates data snapshots already captured by previously created quotations:
+
+```flurry
 struct Flag { enabled: bool }
 
-pure comptime fn choose(select: bool) -> < |- bool> {
+pure comptime fn choose(select: bool) -> <|- bool> {
     var first = Flag { enabled: false };
     var second = Flag { enabled: false };
     if select {
@@ -1037,16 +1523,14 @@ pure comptime fn choose(select: bool) -> < |- bool> {
 }
 
 fn run() -> bool { ~<choose(true)> and ~<choose(false)> }
-~~~
+```
 
-quote 捕获的是更新后完成的数据快照，不暴露或冻结活动存储身份。
-
-赋值更新帧也保存本次选择器和右侧引用的其它数据绑定。整个表达式按普通求值顺序执行，所有结果冻结成功后才一起写回生成器环境；失败时不发布部分状态。这个规则同时适用于直接 var 赋值、字段赋值与 BitVec 复合写回：
+5. **Atomic transactional commit and rollback.** Every update frame captures all data roots referenced by both selectors and the right-hand side. The entire expression runs in ordinary evaluation order, and all modified roots are written back to the generator environment **only after every result freezes successfully**; any failure rolls back without publishing partial state:
 
 ```flurry
 struct State { flag: bool }
 
-pure comptime fn update_pair() -> <|-bool> {
+pure comptime fn update_pair() -> <|- bool> {
     let first = State { flag: false };
     let second = State { flag: false };
     const before = '(not second.flag);
@@ -1058,14 +1542,14 @@ pure comptime fn update_pair() -> <|-bool> {
 }
 ```
 
-实际构造后 first 与 second 都已更新，而 before 继续保存创建时的 false。更新帧只复制本次表达式引用的数据根，复制、执行及冻结仍受构造预算限制；右侧的嵌套写入不能绕过 let 的重新赋值限制或修改 quoted runtime 上下文。
+After evaluating `update_pair()`, both `first.flag` and `second.flag` become `true`, while `before` retains the snapshot `true` (`not false`) captured before the update. The update frame copies only the data roots actually referenced by that expression, charges copying, execution, and freezing against the construction budget, and never lets nested right-hand-side writes bypass `let` rebinding restrictions or mutate quoted runtime contexts.
 
-同一状态帧也用于生成器的数据初始化、if／when／while 条件、调用实参与展开包、match 主语和 inline 范围端点。每个实际求值的表达式交付结果及更新后的数据，后续表达式读取新状态；`and`／`or` 短路、未选分支和 when 后续条件仍不执行。
+The same transactional state frame governs data initializers, `if`/`when`/`while` conditions, call arguments and spreads, `match` subjects, and `inline for` range endpoints:
 
 ```flurry
 struct Counter { count: u8 }
 
-pure comptime fn count_conditions() -> <|-bool> {
+pure comptime fn count_conditions() -> <|- bool> {
     let state = Counter { count: 0 };
     let ready = do { state.count += 1; true };
     while do { state.count += 1; state.count < 3 } {}
@@ -1073,16 +1557,18 @@ pure comptime fn count_conditions() -> <|-bool> {
 }
 ```
 
-实现上，相邻数据求值复用与当前快照匹配的局部存储；进入求值时检查已知标量及记录字段的快照事实，让普通契约验证继续成立。求值或数据冻结失败时恢复存储内容与所有权状态，成功后一起发布更新的快照。旧 quote 仍保留构造时的值；局部指针绑定与指针参数可以在生成器正文的多条语句之间使用，原所有者必须保持存活；包含指针的元组、记录、枚举 payload 和 newtype 可作为局部数据及普通参数传递；变参收集、属性包及展开包同样保留活动指针。包生产表达式仍按源码位置求值一次，展开不复制指针目标，也不允许将这些指针嵌入 runtime code。
+Short-circuit `and`/`or` right-hand sides, unselected branches, and later `when` arms still do not execute. Internally, adjacent data evaluations reuse local storage slots matching the current snapshot, verify known scalar and record-field snapshot facts upon entry so contract verification remains sound, and restore storage contents and ownership state on evaluation or freezing failure before committing updates atomically. Where internal evaluator storage frames track live references across statements or inside tuples, records, enum payloads, newtypes, variadic collections, property packs, and spread packs, original owners must remain alive throughout, pack producers still evaluate once in source order without duplicating targets, and no live reference or pointer may ever be embedded into runtime code or frozen constants. Definition-site checking still validates types and stages without executing updates, and ordinary local `const` closure-graph snapshots keep their dedicated freezing path.
 
-定义检查仍只检查类型与阶段，不运行这些更新。普通局部 const 的闭包图快照使用原有冻结机制，不因生成器状态帧而改成普通数据冻结。
+---
 
-不可变局部绑定可以保留已检查表达式中明确的 Type 值，用于后续类型注解和泛型实参。嵌套 tuple／记录解构与整体别名也保留这些信息；记录字面量及已完成的记录常量还支持直接字段投影：
+### Local `Type` Evidence, Schema Projections, and `meta.List<Type>`
+
+Immutable local bindings inside generators preserve statically determined `Type` values so they can serve as subsequent local type annotations and generic arguments. Nested tuple/record destructuring, whole-value aliases, and direct field projections on record literals or completed record constants all preserve this `Type` evidence:
 
 ```flurry
 pure comptime fn identity(value: T) -> T where T { value }
 
-pure comptime fn typed_code() -> <|-bool> {
+pure comptime fn typed_code() -> <|- bool> {
     let (Word, Flag) = (u8, bool);
     let value: Word = 17;
     let copied = identity<Word>(value);
@@ -1091,14 +1577,14 @@ pure comptime fn typed_code() -> <|-bool> {
 }
 ```
 
-例如 `let {word: Word} = Description {word: .u8'builtin};` 和 `let Word = Description {word: .u8'builtin}.word;` 都能交付已知 Type，前提是 Description 已声明相应 Type 字段。字段对应保留记录声明身份与字段索引，匿名记录还核对字段名。取得投影的类型信息不会跳过构造执行：其它字段的计算和契约仍在实际生成时执行并可能失败。
+Both `let {word: Word} = Description { word: u8 };` and `let Word = Description { word: u8 }.word;` deliver `Word = u8`, provided `Description` declares a `Type`-typed `word` field. Field mapping preserves nominal declaration identity and field indices (and checks field names for anonymous records). Extracting projected `Type` evidence never skips runtime construction checks—other fields' computations and contracts still execute during actual generation and may fail.
 
-完整已知的局部 schema 可以先保存为对象，再经别名和嵌套字段取得 Type：
+A fully known local schema object can be saved, aliased, and projected through nested fields:
 
 ```flurry
 struct Description { word: Type, flag: Type }
 
-comptime fn described_code() -> <|-bool> {
+comptime fn described_code() -> <|- bool> {
     let schema = Description { word: u8, flag: bool };
     let alias = schema;
     let Word = alias.word;
@@ -1109,14 +1595,14 @@ comptime fn described_code() -> <|-bool> {
 }
 ```
 
-这里取得的是已知结构证据，不是调用 schema 工厂。`let` 对象的字段仍可能被修改；当前定义检查在调用、写入或取址后保守丢弃这类结构快照，不能用旧字段值证明后续类型。独立取得的不可变 Type 绑定仍保留其身份。尚未建立精确的位置与别名失效分析，因此不能据此推断所有无关调用都能保留 schema 信息。
+Important boundaries on local `Type` tracking:
 
-这里保留的是语法检查已经得到的类型，不调用未知 Type 生产函数，也不猜测可变 Type 绑定经过控制流后的值。当前这些未知输入仍不能充当要求完成 Type 的局部注解。normal form 头保持原样；`Identity<Word>` 不因函数体返回 Word 而与 Word 建立相等关系。
-
-已知的不可变 `meta.List<Type>` 也能沿局部绑定和别名传递，作为 Tuple 的展开输入或完整收集输入。类型列表保留为一个输入，不把 Tuple 改成结构元组身份：
+1. **Conservative invalidation of mutable object snapshots.** Because a `let` struct binding's fields can still be mutated, definition-site checking conservatively discards schema field snapshots after any call, field write, or place mutation so stale field values can never justify later types. Independent immutable `Type` bindings retain their identity. Fine-grained place and alias invalidation analysis is not yet implemented, so unrelated calls cannot be assumed to preserve schema snapshots.
+2. **No speculative evaluation or normal-form head expansion.** Only statically determined types from syntax/type checking are tracked—the checker never runs unknown `Type`-producing functions, never guesses the value of a `var` `Type` binding after control-flow joins, and never expands normal-form heads (`Identity<Word>` does not become equal to `Word` merely because its body returns `Word`).
+3. **Known immutable `meta.List<Type>` propagation.** Completed immutable type lists travel through local bindings and aliases and feed `Tuple` spreads or full-packet `.Es = ...` supplies while keeping `Tuple`'s normal-form head intact:
 
 ```flurry
-comptime fn typed_pair() -> <|-bool> {
+comptime fn typed_pair() -> <|- bool> {
     let fields: meta.List<Type> = [bool, u8];
     let Product = Tuple<.Es = fields>;
     let pair: Product = (true, 17);
@@ -1125,19 +1611,27 @@ comptime fn typed_pair() -> <|-bool> {
 }
 ```
 
-这里依赖已绑定的 meta.List 与 Tuple 构造器。`Tuple<.Es=fields>` 与已知空类型列表同样可用；空类型列表参与类型构造不等于接通空 tuple 的循环体检查。定义端复用结构化 normal-form 信息分析，不执行列表中的未知 Type 生产函数；实际生成仍按原表达式执行并验证形成契约。
+This relies on bound `meta.List` and `Tuple` constructors and also supports known empty type lists (noting that empty-type-list type construction does not imply empty-tuple loop-body verification). Definition-site checking reuses structured normal-form analysis without invoking unknown `Type` producers inside the list, while actual generation executes the original expressions and validates formation contracts.
 
+4. **Strict comptime boundary for `Type` and data freezing.** `Type` values remain strictly in comptime (where they support type equality comparisons) and can never be delivered across a runtime interface—not even when wrapped inside a nominal struct or enum. Data freezing likewise rejects pointers, callable identities, and active storage even inside nominal wrappers, and never expands user normal-form heads to accept data. Refutable `let` patterns always require a diverging `else` branch.
 
+---
 
+### Quote Functions (`quote fn`): Templates, Expansion, Generics, Methods, Variadics, and Staged Comptime Parameters
 
+#### Template Storage and Guaranteed Expansion
 
-Type 数据留在 comptime，可以参与类型比较；不能将 Type 或包含它的对象交付到 runtime 接口。数据冻结不接受指针、可调用身份或活动存储，即使它们包在 nominal 对象里；也不会为接纳数据而展开用户 normal-form 头。可反驳 let 模式必须提供发散的 else 分支。
+The checked body of a `quote fn` is stored separately in the FCU's `quote_templates` table and rendered in S-expression dumps inside `(quote-template ...)`. A quote template retains its generics, contracts, default expressions, and source origins:
 
-quote 函数的已检查正文独立保存在 FCU 的 `quote_templates` 中，dump 使用 `(quote-template ...)` 包装。模板保留泛型、契约、默认值和来源，不是 runtime 入口，也不能转换成普通函数指针。模板内部尚待展开的直接应用可以保留；可执行函数中的直接 quote 应用则必须完成展开。Elaboration 检查同时检查模板正文，拒绝身份冲突及阶段错误。
+- A `quote fn` has **no** runtime function entry point and **cannot** escape as a runtime function pointer (`fn(...) -> ...`).
+- Direct applications of a `quote fn` inside another quote template may remain unexpanded until the outer template is instantiated; direct applications inside executable runtime functions **must** expand completely.
+- Elaboration checks template bodies directly, rejecting identity conflicts and stage violations even before expansion.
 
-具体的普通参数 `quote fn` 已接通源码展开。普通实参按调用顺序各求值一次，未使用的实参仍执行；主体与形参建立新鲜身份，应用没有对应的 runtime 函数调用。逻辑返回边界使用私有结果枚举及循环出口，保留闭包自身的 return；未返回资源在应用内清理，返回资源交给调用者。
+#### Core Expansion, Evaluation Order, Logical Return Boundary, and `DR-0019`
 
-~~~flurry
+Concrete ordinary-parameter `quote fn` applications expand directly into source-equivalent IR:
+
+```flurry
 quote fn choose(value: bool) -> bool {
     while true {
         if value { return true; }
@@ -1149,31 +1643,43 @@ quote fn choose(value: bool) -> bool {
 fn inverted(value: bool) -> bool {
     not choose(value)
 }
-~~~
+```
 
-`choose` 内的 return 只完成这次应用，因此 `inverted(true)` 仍返回 false；同理，普通表达式 quote `'(...)` 亦建立封闭控制边界，不允许未在 quote 内部闭合的 `return`/`break`/`continue`/`resume` 劫持外层调用者（DR-0019）。每份 quote／quote fn 主体独立检查单洞：一个显式 splice 与一个 quote fn 应用不能同时出现；普通 fn 的主体可以包含多次应用。生成器可以返回含 quote fn 应用的表达式代码。递归展开消耗预算，失败不退回 runtime 调用。作为 runtime 函数指针逃逸会拒绝。
+Normative expansion rules:
 
-默认参数复用普通调用路由：先按源码顺序求值所有显式实参，再在定义的形参环境中依次补齐缺省项。默认表达式读取的是已取得的绑定，不重新求值实参，也不会被调用者的同名局部捕获。对前序资源对象直接读取 Copy 字段，不要求整个对象是 Copy；对象可用性仍由移动检查保证，带构造或调用的取字段表达式不会因结果是 Copy 就自动取得稳定性证据。
+1. **Strict single evaluation of ordinary arguments.** Every ordinary argument evaluates exactly once in call-site order before entering the expanded body—including arguments that the body never uses.
+2. **Fresh binding identities and zero runtime call.** The expanded body and its parameters receive fresh lexical identities, leaving no runtime function call behind.
+3. **Closed logical return boundary (`DR-0019`).** `return true;` inside `choose` completes only that `quote fn` application (implemented via a private compiler-origin result enum and loop exit that leaves nested closures' own `return` intact), so `inverted(true)` evaluates `not true` and returns `false`. Unreturned local resources are cleaned up inside the expanded application, while the returned resource transfers ownership to the caller. By the same closed-boundary rule (`DR-0019`), ordinary expression quotations `'(...)` also enforce a closed control boundary: unclosed `return`, `break`, `continue`, or `resume` inside `'(...)` cannot hijack the outer splicing caller.
+4. **Independent single-hole limit per quote or `quote fn` body.** Every quote body and every `quote fn` body enforces the single-hole rule independently: an explicit splice `~<...>` and a `quote fn` application cannot both appear inside the same quote/`quote fn` body. Ordinary runtime `fn` bodies are **not** quotes and may contain arbitrarily many `quote fn` applications. Generators may return expression code containing `quote fn` applications.
+5. **Budgeted recursion with no runtime fallback.** Recursive `quote fn` expansion draws from the compilation budget; exhausting the budget fails compilation rather than silently falling back to a runtime call.
 
-~~~flurry
+#### Default Parameters in `quote fn`
+
+Default parameters on `quote fn` reuse ordinary call routing: all explicit arguments evaluate once in source order, and missing optional parameters then evaluate sequentially in the callee's parameter environment without re-evaluating earlier arguments or being captured by shadowing locals in the caller:
+
+```flurry
 fn opposite(value: bool) -> bool { not value }
 
-quote fn choose(first: bool,
+quote fn choose(
+    first: bool,
     .second: bool = opposite(first),
-    .third: bool = opposite(second)) -> bool {
+    .third: bool = opposite(second),
+) -> bool {
     second and not third
 }
 
 fn selected() -> bool {
     choose(true, .second = true)
 }
-~~~
+```
 
-这里仅运行一次 `opposite`，用于 third。默认计算仍须满足稳定观测和有限完成的要求；这些证据在 quote 模板退出可执行函数表前检查，展开不会放宽默认值规则。内部返回包具有编译器来源标记，只用于证明结构化清理没有额外用户行为，不为其中的资源授予 Copy。
+In `selected()`, `opposite` runs only once (for `.third`). Reading a `Copy` field directly from a preceding resource parameter does not require the whole resource object to be `Copy`, while move checking still enforces object availability; expressions that construct or call functions to project a field do not automatically obtain stability evidence just because their result is `Copy`. Default computations must satisfy stability and finite-completion evidence before the template exits the executable function table; expansion never relaxes default-parameter rules. The internal return wrapper carries a compiler-origin tag solely to prove structured cleanup runs no extra user destructor code—it never grants `Copy` to wrapped resources.
 
-Type 泛型复用普通调用的推导与实例化，支持 `where T`、`where T :- Trait` 和 requires 类型命题。实例化先替换模板中的类型、默认表达式和普通调用信息，再卫生展开；不会展开 normal form 的头。泛型调用者中的内部返回存储保留同一组类型参数，随调用者实例化。
+#### `Type` Generics, Constraints, and Named `Type` Defaults on `quote fn`
 
-~~~flurry
+`quote fn` supports `where T`, `where T: Type`, `where T :- Trait`, `requires` type propositions, and named `Type` defaults:
+
+```flurry
 quote fn identity(value: T) -> T where T { value }
 
 pure fn forward(value: T) -> T where T { identity(value) }
@@ -1181,23 +1687,27 @@ pure fn forward(value: T) -> T where T { identity(value) }
 fn checked() -> bool {
     forward(true) and identity('a') == 'a'
 }
-~~~
+```
 
-trait 约束与类型等式要求必须在展开前取得证据；不能以删除函数调用绕过它们。显式 `identity<bool>(true)` 也计作 quote 主体的一个接入点。内部返回包的空包覆盖位置和已移出载荷的清理状态有独立证据，因此泛型转发不要求凭空证明任意 T 可销毁，也不会授予 T 额外的复制能力。
-
-Type 子句支持具名默认值；缺省时采用声明默认值，不以调用推导替换它，显式具名实参可覆盖并继续检查约束。默认值可引用前序类型参数。
-
-~~~flurry
+```flurry
 quote fn keep(value: T) -> T where .T: Type = bool { value }
 
 fn defaults() -> bool {
     keep(true) and keep<.T = char>('a') == 'a'
 }
-~~~
+```
 
-固有 `quote` 方法可声明在 struct／enum 内部或固有 impl 中。接收者先求值一次，再按普通参数规则绑定；`*self` 保留指向原位置的引用，展开不会复制被引用的对象。容器和方法自身的类型参数均参与实例化；具名可选实参可以观察已绑定的接收者。方法调用与普通 quote 函数调用一样计入单洞限制，不能通过方法语法绕过 runtime 阶段要求。
+- Instantiation substitutes types, default expressions, and ordinary call metadata before hygienic expansion, never expanding normal-form heads.
+- Trait bounds and type-equality obligations must obtain valid proof evidence before expansion—eliminating the runtime call never bypasses constraints.
+- Explicit instantiations like `identity<bool>(true)` still count as a splice hole inside a quote body.
+- Inside a generic caller, the internal return storage retains the caller's type parameters and instantiates alongside the caller. Empty-slot overwrites and moved-out payloads carry independent cleanup evidence, so generic forwarding neither demands proving arbitrary `T` droppable nor grants extra `Copy` capabilities.
+- Omitted named `Type` defaults take their declared default (potentially referencing earlier type parameters) and are never overwritten by call-site inference; explicit named arguments override them and undergo full constraint checks.
 
-~~~flurry
+#### Inherent `quote` Methods (Runtime `*self` and `self`)
+
+Inherent `quote` methods may be declared inside a `struct`/`enum` or an inherent `impl` block. Because a `quote fn` expands into **runtime** code, runtime pointer receivers (`*self`) are valid here:
+
+```flurry
 struct Flag { value: bool }
 
 impl Flag {
@@ -1210,13 +1720,18 @@ fn changed() -> bool {
     flag.flip();
     flag.read()
 }
-~~~
+```
 
-展开保留所有普通实参的求值和资源义务：未使用的资源实参也必须求值并清理，按值返回的接收者把资源义务交给调用者，不产生额外复制。运行产物中没有这些 quote 方法的函数入口。
+- The receiver evaluates once before any remaining arguments and binds via ordinary parameter rules.
+- `*self` preserves a reference to the caller's place without copying the target object.
+- Both container and method type parameters instantiate together, and named optional defaults may observe the bound receiver.
+- Inherent `quote` method calls count toward the single-hole rule, obey runtime stage requirements, clean up unused resource arguments, transfer ownership of by-value returned receivers without extra copies, and emit no runtime method entry.
 
-变参 quote 函数复用普通调用的收集规则，整包类型仍约束整个参数。位置展开和属性收集在展开主体之前建立参数帧，普通实参按原源码顺序各求值一次，空包生产者也执行；默认值随后使用已绑定的完整包。
+#### Variadic, Property, `lambda`, and `implicit` Parameters on `quote fn`
 
-~~~flurry
+Variadic `quote fn` reuses standard whole-pack collection, positional tuple spreads, and extended property calls:
+
+```flurry
 quote fn pack(...items: T) -> T where T { return items; }
 
 fn configured() -> bool {
@@ -1224,16 +1739,18 @@ fn configured() -> bool {
     let config = pack { enabled: enabled, letter: letter };
     config.enabled and config.letter == 'a'
 }
-~~~
+```
 
-这里两次 pack 都确定性展开，返回的元组／记录正常参与移动与清理；属性不是具名形参。固有方法的接收者先于包和属性求值，展开后仍保留独立的 return 边界。
+Arguments build the parameter frame in source order before body expansion (including empty-pack producers); defaults observe the bound full pack; returned tuples/records obey normal move and cleanup rules; property names remain distinct from named parameter supplies; and inherent method receivers evaluate before packs and properties while preserving an independent return boundary.
 
-普通 `lambda` 参数也复用调用路由，支持占位符闭包与尾随 `do`；普通 `implicit` 参数支持显式具名供应。先构造一次闭包值，再展开 quote 主体，捕获发生在它原来的实参位置。属性生产者先于尾随 `do` 执行时，闭包捕获其执行后的状态。闭包自己的 return、参数位置身份和仿射资源义务保持不变。
+Ordinary runtime `lambda` parameters (supporting tactic placeholders and trailing `do`) and ordinary `implicit` parameters (explicitly supplied via `.name = value`) likewise expand cleanly:
 
-~~~flurry
-quote fn apply(value: T, implicit enabled: bool, lambda action: fn(T) -> T) -> T
-    where T
-{
+```flurry
+quote fn apply(
+    value: T,
+    implicit enabled: bool,
+    lambda action: fn(T) -> T,
+) -> T where T {
     if enabled { return action(value); }
     value
 }
@@ -1241,21 +1758,34 @@ quote fn apply(value: T, implicit enabled: bool, lambda action: fn(T) -> T) -> T
 fn transformed() -> bool {
     apply(false, .enabled = true) do { not _0 }
 }
-~~~
+```
 
-这里的 `action` 是普通 runtime 闭包参数，`enabled` 是按值传入的普通 implicit 参数。两者都不授予 contextual 绑定对应。缺少 implicit 供应时，当前仍报告自动供应协议尚未实现；多个 lambda 槽导致尾随正文目标不唯一时拒绝。trait 接口中的参数标记同样在选择实现前完成路由，泛型调用者晚期展开不改变其规则。
+Here `action` is an ordinary runtime closure parameter and `enabled` is an ordinary by-value `implicit` parameter—neither grants contextual CMTT binding correspondence. The closure constructs once at its original argument position (after any earlier property producers), keeping its own `return`, parameter identities, and affine resource obligations intact. Missing `implicit` supplies currently report that automatic supply is not yet implemented, and multiple `lambda` slots reject ambiguous trailing `do` targets. Parameter markers on trait interfaces are routed before implementation selection and remain unaffected by late generic expansion.
 
-当前支持普通参数及上述参数协议、位置与属性变参收集、元组包展开、具名可选参数、默认表达式、Type 泛型子句及默认值、类型命题约束和固有 quote 方法。Type 子句同时接受 `where T` 与 `where T: Type`，两者共享类型推导、显式实例化与依赖默认值检查。contextual 参数、值泛型子句及 arm/template 汇合仍未接通。trait 中的 quote 方法声明、默认正文及 quote 实现已能检查与展开，方法契约及 S-expression dump 保留 quote 类别；普通函数实现不能满足它的确定性展开要求。将 quote 实现用于普通 trait 方法所需的 callable 适配仍未接通。其它无主体 quote 声明可进入 HIR，但不能据此生成可执行函数；quote 与 comptime 组合仍拒绝。
+#### Trait `quote` Methods and Current `quote fn` Feature Boundary
 
-`quote fn` 的显式 `comptime` 参数沿用普通分阶段调用规则。输入先完成并冻结，Type 输入可以决定后续参数与结果的类型；展开后的普通实参仍按源码顺序求值一次。comptime 形参不会成为 runtime 参数槽，quote 函数本身仍属于 runtime 代码类别。
+Trait `quote` method declarations, default bodies, and `quote` implementations are type-checked and expanded, preserving the `quote` category in method contracts and S-expression dumps:
 
-~~~flurry
+- An ordinary `fn` implementation cannot satisfy a trait `quote fn` method's deterministic expansion requirement.
+- Adapting a `quote` implementation to satisfy an ordinary non-`quote` trait method (callable adapter) is not yet wired.
+- Other bodyless `quote` declarations may enter HIR without generating executable functions.
+- Combining `quote` with `comptime` on the same function is rejected.
+- Contextual parameters, value generic clauses, and arm/template convergence on `quote fn` are not yet wired.
+
+#### Staged `comptime` Parameters on `quote fn`
+
+Explicit `comptime` parameters on a `quote fn` follow ordinary staged-call semantics:
+
+```flurry
 quote fn identity(comptime T: Type, value: T) -> T { value }
 
 comptime fn opposite(value: bool) -> bool { not value }
 
-quote fn choose(comptime flag: bool, value: bool,
-    comptime .enabled: bool = opposite(flag)) -> bool {
+quote fn choose(
+    comptime flag: bool,
+    value: bool,
+    comptime .enabled: bool = opposite(flag),
+) -> bool {
     if enabled { return value; }
     false
 }
@@ -1263,34 +1793,77 @@ quote fn choose(comptime flag: bool, value: bool,
 fn checked() -> bool {
     identity(bool, true) and choose(false, true)
 }
-~~~
+```
 
-调用可以通过另一函数的 comptime 参数转发尚未取得的输入。FCU/`BodyIr` 保留 checked template 与阶段明确的调用；待调用者实例化后，共享的 staged binder 完成输入、默认值与依赖类型，重新检查替换后的类型命题，再卫生展开主体。trait 方法先选择实现并重绑定接口默认形参，随后采用同一路径。IIR 中不保留 quote runtime 入口。
+- Comptime inputs complete and freeze first; `Type` inputs may govern subsequent parameter and return types.
+- Comptime parameters occupy no runtime slots, while the `quote fn` itself remains in the runtime code category and its ordinary arguments still evaluate once in source order.
+- A caller may forward its own unfinished `comptime` parameter into a `quote fn`: FCU/`BodyIr` retains the checked template and stage-explicit call until the caller instantiates, at which point the shared staged binder completes inputs, defaults, and dependent types, re-verifies substituted type propositions, and hygienically expands the body (trait methods select the implementation and rebind interface default parameters first). No `quote` runtime entry remains in IIR.
+- Comptime inputs cannot read future runtime parameters or call runtime functions; supported data domains and freeze boundaries match ordinary staged inputs (no live pointers or arbitrary closure graphs). Recursive expansion remains budget-bounded with no runtime fallback, and effect rows remain intact across expansion.
 
-输入不得读取未来的 runtime 参数或调用 runtime 函数。支持的数据域和冻结限制与普通 staged 输入一致；这里不额外开放活动指针或任意闭包图。递归展开受预算限制，耗尽时拒绝，不回退成运行时调用。效应结果沿用下面的 computation 边界，不因接通 comptime 参数而抹去效应行。
+---
 
-`quote fn` 已支持现有可检查程序谓词形式的 `requires`、`ensures` 和参数 `old`。它们属于程序验证层：调用处证明前置条件，每个正常返回路径证明后置条件。展开不会把证明义务变成隐式 `assumes`，也不会通过 PTC 求解程序状态。
+### Quote Function Program Contracts (`requires`, `ensures`, and `'old`)
 
-~~~flurry
+`quote fn` supports Flurry's checkable program predicates—`requires`, `ensures`, and entry-state parameter snapshots (`param'old`). These predicates belong strictly to the **program verification layer**, not to PTC (Pure Type Checking):
+
+- At every call site, the caller must discharge the precondition (`requires`).
+- Along every normal return path of the expanded body, the body must discharge the postcondition (`ensures`).
+- Expanding a `quote fn` never downgrades a proof obligation into an implicit `assumes`, and never routes program-state predicates through PTC.
+
+```flurry
 quote fn flip(value: bool) -> result: bool
-    where requires value, ensures result == not value'old
-{
+    where requires value, ensures result == not value'old {
     value = not value;
     return value;
 }
 
 fn checked_flip() -> bool { not flip(true) }
-~~~
+```
 
-入口快照在实参绑定后建立，仍要求相应类型具有 Copy 权限。后置条件检查放在每条返回路径的值完成之后、离开该逻辑作用域之前；尾表达式也经过同样处理。嵌套闭包的 return 属于闭包自身。结果只求值和交付一次，谓词观察不会消费仿射结果。显式 `assumes` 检查失败时，活跃资源仍沿原清理规则释放。
+#### Step-by-Step Contract Execution and Expansion Semantics
 
-trait 接口契约与所选实现契约同时保留，形参、结果及旧值快照按身份重绑定；实现使用不同名字或放宽前置条件，均不能抹掉接口要求。尚未调用的模板也要验证其声明的后置条件。带 comptime 参数的模板在绑定输入后沿用同一契约展开路径。
+1. **Argument evaluation and entry snapshots.** Ordinary arguments evaluate once in source order and bind to fresh parameter identities. Immediately after parameter binding—and before any body statement executes—entry snapshots (`'old`) are captured. Taking an `'old` snapshot requires the corresponding parameter type to possess `Copy`.
+2. **Precondition verification.** The `requires` predicate executes after ordinary arguments are prepared and before entering the expanded body. If a precondition check fails, all already-prepared argument resources are cleaned up according to standard ownership rules, and body-local resources are never constructed.
+3. **Postcondition placement on every normal return.** Both explicit `return expr;` statements and the final tail expression evaluate the returned value once, check `ensures` while the return value is complete and before leaving the logical application scope, and then transfer ownership of the result to the caller. Observing the result inside `ensures` never consumes an affine return value. Any `return` inside a nested closure targets only that closure and does not trigger the outer `quote fn` postcondition.
+4. **Explicit `assumes` failure cleanup.** If an explicit `assumes` check fails inside the expanded body, all live resources unwind along ordinary cleanup rules.
+5. **Trait interface and implementation contract preservation.** When a trait `quote` method is expanded, **both** the trait interface's contracts and the selected implementation's contracts are retained. Parameter references, result bindings, and `'old` snapshots are rebound by parameter identity so that renaming parameters or weakening preconditions in an implementation can never erase the trait interface's obligations. Uncalled templates also verify their declared postconditions, and staged templates with `comptime` parameters follow the identical contract-expansion path after comptime inputs bind.
 
-内部 IR 以 `(snapshot ...)`、`(require-predicate ...)` 和 `(ensure-predicate ...)` 区分快照、调用义务与返回义务；它们有运行时检查语义，但程序验证不能将后两者当作凭空获得的事实。实际内存规格仍受现有程序验证器的可表达和可证明范围限制。
+#### Internal IR Contract Representation
 
-效应结果已能随 `quote fn` 展开，包含带 comptime 输入和 trait 实现选择的应用。实参准备留在调用者的效应环境中，主体进入自己声明的 computation 环境；内部返回汇合只保存完成值，效应行及出现位置不进入普通返回存储。
+| IR Form | Role in Expanded `quote fn` | Runtime Check Semantics | Static Verification Status |
+|---|---|---|---|
+| `(snapshot ...)` | Captures `'old` entry state after arg binding | Copies `Copy` parameter value at entry | Establishes entry-value equality for `'old` |
+| `(require-predicate ...)` | Encodes caller precondition obligation | Checked before body entry; cleans up args on failure | Proof obligation at call site (never a free assumption) |
+| `(ensure-predicate ...)` | Encodes callee postcondition obligation | Checked after result completion, before scope exit | Proof obligation on every normal return path |
 
-~~~flurry
+Memory-specification predicates remain bounded by the expressive and provable subset currently supported by the program verifier.
+
+#### Rejected Counter-Examples
+
+```flurry
+struct NonCopy { flag: bool }
+
+-- REJECTED: taking `'old` on a parameter requires `Copy`.
+quote fn bad_old(item: NonCopy) -> bool
+    where ensures item'old.flag {
+    item.flag
+}
+
+-- REJECTED: calling `flip` without satisfying `requires value`.
+fn bad_flip_call() -> bool {
+    flip(false)
+}
+```
+
+---
+
+### Effect-Qualified Quote Functions, Resource Cleanup, Inline Effect Elimination, and Trait Quote Dispatch
+
+#### Effect Rows and Computation Boundaries in `quote fn`
+
+Effect-qualified results expand cleanly across `quote fn`, including applications with staged `comptime` parameters and trait implementation dispatch:
+
+```flurry
 effect read() -> bool;
 
 quote fn subject(value: bool) -> #read bool {
@@ -1301,21 +1874,26 @@ quote fn subject(value: bool) -> #read bool {
 fn resumed() -> bool {
     subject(true)# { read() => resume false, }
 }
-~~~
+```
 
-这里 `resume false` 只交付 read 的结果，subject 继续执行并返回 true。调用者安装的 handler 若执行 return，仍返回它所属的调用者；quote 主体内部安装的 handler 执行 return，则只完成该 quote 应用。
+Key effect-expansion invariants:
 
-现有 direct／direct-passing 执行路径保留安装、求值和请求顺序。direct-passing provider 先于受处理表达式的实参求值，重复请求不会重复安装；仿射槽位的请求次数检查仍有效，不能通过展开变成可复制资源。缺少匹配的效应环境和 comptime 中的 runtime 应用仍拒绝。
+1. **Caller vs. callee effect environments.** Argument preparation stays in the **caller's** effect environment, while the expanded `quote fn` body executes inside its own declared computation environment. The internal return join storage holds only the completed return value—neither the effect row nor effect occurrence positions enter ordinary return storage.
+2. **Handler control boundaries.** In `resumed()`, `resume false` delivers `false` as the result of `read()#`, after which `subject` continues and returns `true`. A `return` inside a handler installed by the **caller** exits that caller; a `return` inside a handler installed **inside the `quote fn` body** completes only that `quote fn` application.
+3. **Direct and direct-passing ordering.** Existing `direct` and `direct-passing` execution paths preserve handler installation, argument evaluation, and effect-request order. A `direct-passing` provider evaluates **before** the handled expression's arguments, repeated requests never re-install a provider, and affine slot request-count checks remain fully enforced (expansion never makes an affine handler slot duplicable). Missing matching effect environments and runtime effectful `quote fn` applications inside comptime remain rejected.
+4. **Named result bindings in effect-qualified signatures.** In a signature such as `-> result: #poll bool`, the named binding `result` refers to the `bool` value delivered upon normal completion of the computation—not to the effect environment. Ordinary `fn`, `quote fn`, staged parameters, and trait methods share this rule uniformly. Scalar and aggregate facts about the returned value propagate to the caller, whereas facts about external mutable storage that the handler could modify must be invalidated. An early `return` from a handler must discharge the contract of the enclosing caller it exits and cannot borrow unfinished guarantees from the interrupted callee.
 
-效应限定结果中的命名绑定现在指向 computation 正常完成后交付的值。例如 `-> result: #poll bool` 的 `ensures` 中，result 是 bool；它不表示效应环境。普通 fn、quote fn、staged 参数和 trait 方法共用这一规则。返回值的标量／聚合事实可以传给调用者，但 handler 可修改的外部存储事实必须失效；handler 提前返回需要证明它所退出的调用者契约，不能借用尚未完成的 callee 保证。
+#### Cleanup Scheduling Across `direct` Effects, `resume`, Early `return`, and Contract Failures
 
-带清理调度的 direct 效应执行已接通 quote 展开，包括带 comptime 参数的泛型 quote 函数。载荷按值转入 handler 后，handler 局部资源和载荷先清理；随后退出展开主体，再退出安装者。resume 和从 handler 提前 return 都保留各自的控制边界，不复制载荷，也不重复清理。
+`direct` effect execution with deterministic resource cleanup is wired end-to-end through `quote fn` expansion, including generic `quote fn` templates with `comptime` parameters:
 
 ```flurry
 trait Retire { fn drop(*self); }
+
 struct Ticket { flag: bool }
 struct Producer {}
 struct Sink {}
+
 impl Retire for Ticket { fn drop(*self) {} }
 impl Retire for Producer { fn drop(*self) {} }
 impl Retire for Sink { fn drop(*self) {} }
@@ -1338,117 +1916,211 @@ fn entry() -> bool {
 }
 ```
 
-在 Retire 绑定为 Drop 协议的测试环境中，该例按 Sink、Ticket、Producer 的顺序清理；produce 没有 runtime 函数入口。把 resume 改为 `return ticket.flag;`，返回目标是安装 handler 的 entry，展开主体仍先完成清理。comptime 绑定新增的外层作用域与原主体即使指向同一源码范围，也保留不同的清理边界。当 enabled 为 false 时，普通实参 Ticket 仍已求值，但没有转入 handler：先清理 Producer，再清理仍由调用作用域持有的 Ticket，不创建 Sink。重复调用与嵌套 quote 转发分别保留这一所有权判定，不把某次调用的“已转移”状态复用到另一次调用。
+When `Retire` is bound as the `Drop` protocol, `produce` has no runtime entry point, and every execution path enforces exact ownership transfer and deterministic reverse-order cleanup:
 
-契约拒绝同样保留清理义务。前置条件检查发生在普通实参求值之后、quote 主体执行之前；拒绝时清理已准备的 Ticket，不创建 Producer 或 Sink。后置条件拒绝已完成的结果时，按实际控制路径清理剩余所有者，不能再次清理由 handler 消耗的 Ticket。这些异常路径有参考解释器回归：在已检查 IR 中注入失败谓词，分别核验尚未转移和已经转移的载荷；源程序的静态契约证明要求不因此放宽。
+| Execution Scenario | Payload Transfer (`Ticket`) | Exact Cleanup Order | Control Target / Notes |
+|---|---|---|---|
+| `enabled = true`, handler executes `resume ticket.flag;` | Moved into handler | `Sink` -> `Ticket` -> `Producer` | `produce` returns `true` to `entry` |
+| `enabled = true`, handler executes `return ticket.flag;` | Moved into handler | `Sink` -> `Ticket` -> `Producer` | Returns directly from `entry` after unwinding expanded body |
+| `enabled = false` | Never moved into handler | `Producer` -> `Ticket` (no `Sink` created) | `Ticket` was still evaluated once as an ordinary argument and cleaned up by caller scope |
+| Precondition failure (`requires` false) | Prepared, never entered body | `Ticket` only (no `Producer`, no `Sink`) | Fails after argument evaluation, before body execution |
+| Postcondition failure (`ensures` false) | Depends on actual path taken | Remaining live owners only (never double-drops transferred `Ticket`) | Verified via reference-interpreter fault-injection regressions |
 
-把 deliver 声明为 inline effect 时，物化阶段会在 comptime 参数绑定、quote 展开和类型替换完成后，再尝试一次封闭 direct handler 的展开。上述用例的物化 IR 不再包含 handler 安装或 effect request，resume 与提前 return 的资源清理顺序仍相同。早期 elaboration 尚未取得 staged quote 主体时，不再因此永久错过展开机会。
+Additional scoping and ownership invariants:
 
-这一步复用已有展开器的适用条件和失败回退：尚有未展开的效应调用、未支持的路由或控制结构时保留完整安装，不只删除 handler 的一部分。新生成的返回存储布局与源码追踪一并进入实例图，资源检查和清理计划在转换之后运行。
+- The outer scope created by binding staged `comptime` parameters preserves a distinct cleanup boundary from the original template body even when both map to the same source span.
+- Repeated calls and nested `quote fn` forwarding track payload transfer state independently per invocation—never leaking a "transferred" flag from one call to another.
+- Fault-injection regression tests inject failing predicates directly into checked IR to verify both pre-transfer and post-transfer cleanup paths without relaxing any static contract proof requirements on source programs.
 
-这一路径也覆盖 trait quote 方法：先选择实现并替换关联类型，再绑定 comptime 参数、卫生展开方法主体，最后消除封闭的 inline handler。按值接收者与传给效应的载荷保留各自所有权；正常完成或程序谓词拒绝时，handler 的局部值、载荷、方法局部值、接收者及调用者依次完成所需清理。接口继承的前后置条件不随方法入口消失；回归中单独注入接口后置条件失败，确认它仍能拒绝结果并触发剩余清理。
+#### Post-Expansion `inline effect` Elimination
 
-trait quote 方法在取得实现选择证据后展开。具体调用可在 elaboration 阶段完成；普通泛型调用者先保留接口调用，待 IIR 实例化完成类型实参后选择正文并展开。接口默认实参仍引用接口的形参帧，展开时按参数位置对应到所选实现的新鲜绑定，不因实现改用不同形参名而改变默认值。
+When `deliver` is declared as `inline effect`, the materialization phase runs an additional closed-direct-handler elimination pass **after** comptime parameter binding, `quote fn` expansion, and type substitution complete:
 
-~~~flurry
+- In the example above, the materialized IR contains neither a handler installation nor an effect request, while preserving the exact `Sink` -> `Ticket` -> `Producer` cleanup order for both `resume` and early `return`.
+- Staged `quote fn` bodies that were not yet available during early elaboration no longer miss inline-effect elimination permanently.
+- The pass reuses the standard inliner's eligibility rules and fallback safety: if unexpanded effect calls, unsupported routing, or unsupported control structures remain, the entire handler installation is preserved intact rather than partially stripped.
+- Newly synthesized return storage layouts and source provenance enter the instance graph before resource checking and cleanup planning run.
+
+The exact same pipeline covers **trait `quote` methods**:
+
+1. Select the trait implementation and substitute associated types;
+2. Bind staged `comptime` parameters and hygienically expand the method body;
+3. Eliminate closed `inline effect` handlers;
+4. Enforce ownership and cleanup across handler locals, moved payloads, method locals, by-value receivers, and caller locals on both normal completion and contract failure—including inherited trait-interface postconditions (explicitly regression-tested by injecting interface postcondition failures to confirm result rejection and remaining cleanup).
+
+#### Trait `quote` Method Dispatch and Late Generic Expansion
+
+Trait `quote` methods expand as soon as implementation-selection evidence is available: concrete calls expand during elaboration, while calls inside generic functions retain the interface call until IIR instantiation supplies concrete type arguments and selects the implementation body:
+
+```flurry
 trait Read { quote fn read(self) -> bool; }
+
 struct Flag { value: bool }
+
 impl Read for Flag {
     quote fn read(self) -> bool { return self.value; }
 }
 
 fn read(value: T) -> bool where T :- Read { value.as(Read).read() }
+
 fn run() -> bool { read(Flag { value: true }) }
-~~~
+```
 
-这里普通函数 read 仍可保留调用，trait 方法 read 必须展开。默认 trait 正文、泛型 impl、方法 Type 参数及引用接收者使用同一选择路径。递归展开仍受深度与工作预算约束；选择失败或缺少代码模板时拒绝，不回退 runtime 分派。延后生成的返回存储及来源进入当前实例图，清理规划使用对应布局，析构依赖扩展实例图时重新计算相关清理计划。
+- The ordinary wrapper function `read` may remain a normal runtime call, whereas the trait `quote` method `.read()` **must** expand deterministically.
+- Default trait bodies, generic `impl` blocks, method-level `Type` parameters, and reference receivers all share this selection path.
+- Interface default parameter expressions remain scoped to the trait interface's parameter frame and map positionally to the selected implementation's fresh bindings during expansion, unaffected if the implementation renames parameters.
+- Recursive expansion remains bounded by depth and work budgets; implementation selection failure or missing templates cause immediate rejection with no runtime dynamic-dispatch fallback.
+- Late-generated return storage layouts and origins enter the active instance graph, and whenever destructor dependencies grow the instance graph, affected cleanup plans are recomputed.
 
-代码生成函数现在可以用程序 `requires` 检查已绑定的数据输入，包括默认参数。定义端检查谓词的 bool 类型、无效应限制及 comptime 阶段；实际调用在显式实参和默认值准备完成后、进入生成主体之前验证。失败即停止本次生成，不运行主体，也不把该谓词交给 PTC。
+---
 
-~~~flurry
+### Generator Program Contracts (`requires`, `ensures`, Structural Destructuring, and `match` Predicates)
+
+Code-generating `comptime fn` functions support program-level `requires` and `ensures` contracts over bound compile-time data inputs, including default parameters and `'old` entry snapshots.
+
+#### Preconditions (`requires`) on Generators
+
+```flurry
 pure comptime fn build(allowed: bool, .flag: bool = allowed) -> <|- bool>
-    where requires allowed and flag
-{
+    where requires allowed and flag {
     '(flag)
 }
 
 fn run() -> bool { ~<build(true)> }
-~~~
+```
 
-`build(false)` 或 `build(true, .flag=false)` 在生成前被拒绝。谓词不能读取 quoted runtime 上下文中的绑定；未使用的生成函数也要检查这条阶段边界。当前沿用普通程序谓词支持的表达式范围。
+- Definition-site checking verifies that every predicate has type `bool`, is effect-free, and stays within the comptime stage—even for uncalled generators.
+- At invocation time, `requires` runs **after** explicit arguments and default expressions complete and **before** the generator body executes. Failing `requires` (e.g., `build(false)` or `build(true, .flag = false)`) aborts generation immediately without executing the body and without routing the predicate into PTC.
+- Predicates can never inspect quoted runtime context bindings.
 
-生成器也支持只观察数据输入的 `ensures`，包括不可变参数的入口快照：
+#### Postconditions (`ensures`) and Entry Snapshots (`'old`) on Generators
 
-~~~flurry
+```flurry
 pure comptime fn checked(allowed: bool) -> <|- bool>
-    where ensures allowed and allowed == allowed'old
-{
+    where ensures allowed and allowed == allowed'old {
     return '(allowed);
 }
-~~~
+```
 
-尾表达式和提前 return 在代码构造完成后统一检查后置条件，失败时不向调用者交付代码。未使用的定义检查谓词而不运行生成主体；不终止的实际生成也不会提前验证后置条件。这里的快照只涉及已冻结、不可变的数据参数，不观察 quoted runtime 上下文。对 quoted code 结果本身的程序规格观察尚未接通。
+- Both tail expressions and early `return` paths verify `ensures` after code construction finishes; failure rejects the invocation without delivering code to the caller.
+- Uncalled definitions validate `ensures` without running the generator body, and a non-terminating invocation never prematurely checks postconditions.
+- Snapshots apply only to frozen, immutable data parameters (and comptime `self` entry values, detailed in the Compiler Implementation Guide below)—never to quoted runtime contexts. Program-specification observations over the returned quoted code value itself are not yet wired.
 
-这些检查同样适用于完成的结构体和枚举输入，不限于标量。例如：
+#### Structured Inputs (`struct` and `enum`) in Generator Contracts
 
-~~~flurry
+Contracts work identically over completed structs and enums, including field access and enum `'tag_name` observations:
+
+```flurry
 struct Input { flag: bool }
 
-pure comptime fn checked_input(input: Input, .copy: Input = input) -> <|- bool>
+pure comptime fn checked_input(
+    input: Input,
+    .copy: Input = input,
+) -> <|- bool>
     where requires input.flag,
-          ensures copy.flag and copy'old.flag
-{
+          ensures copy.flag and copy'old.flag {
     '(true)
 }
-~~~
+```
 
-显式传入 `.copy=Input {flag:false}` 会使后置条件失败；省略时，默认值保留已完成输入的字段值。枚举的 `'tag_name` 观察也保留原名义身份。契约在输入的抽象类型上检查，然后代入完成数据求值；不会因常量展开成结构体构造节点而改变谓词的合法性，也不会重新运行实参的原始生成过程。
+Supplying `.copy = Input { flag: false }` fails `ensures`, while omitting `.copy` preserves `input`'s completed field values. Enum `'tag_name` observations preserve nominal identity. Contracts are type-checked against the input's abstract type and then evaluated against the completed data—constant expansion into struct constructor nodes neither alters predicate validity nor re-runs argument producers.
 
-变参入口完成收集后，契约可以通过纯结构解构观察整个参数包：
+#### Variadic Structural Destructuring and `and ... is ...` Computations in Contracts
 
-~~~flurry
+After a variadic parameter finishes collection, generator contracts may inspect the entire collected pack through pure structural destructuring:
+
+```flurry
 pure comptime fn all_ready(...items: Tuple<bool, bool>) -> <|- bool>
     where requires do { let (first, second) = items; first and second } {
     '(true)
 }
 
 fn run() -> bool { ~<all_ready(...(true, true))> }
-~~~
+```
 
-位置实参、展开输入与 `.items=(true,true)` 的整包供应经过同一检查；契约不会在收集尚未完成时提前求值。元组、结构体和匿名记录支持结构解构；已证明不可反驳的 let 模式也可使用无效应的 `and ... is ...` 计算，例如 `let flag and (not flag) is inverted=input;`。其中计算与 match 模式采用同一程序谓词检查，绑定在 trait 契约继承和 quote 方法展开时一并重映射。覆盖检查按计算结果类型检查后续模式，因此也支持 `flag and (not flag,true) is (inverted,enabled)` 这样的元组解构；计算本身不会为了证明覆盖性而执行。后续模式必须覆盖其完整结果域，不能因当前输入恰好匹配就省略失败处理。带独立 guard 或失败分支的 let 仍未接通，不能借解构隐藏函数调用或控制转移。
+- Positional elements, tuple spreads, and named `.items = (true, true)` full-packet supplies all route through this same post-collection check; contracts never run before collection finishes.
+- Tuples, structs, and anonymous records support structural destructuring.
+- Proven-irrefutable `let` patterns in predicates also support effect-free `and ... is ...` computations such as `let flag and (not flag) is inverted = input;` or `let flag and (not flag, true) is (inverted, enabled) = input;`.
+- The computation expression follows the same program-predicate checker as `match` patterns, and its bindings remap automatically during trait contract inheritance and `quote` method expansion.
+- Exhaustiveness checks subsequent patterns against the computation's **result type** without executing the computation to prove exhaustiveness; the subsequent pattern must cover the entire result domain rather than relying on one concrete input matching.
+- Standalone `let` guards and refutable `let-else` inside contract predicates remain unsupported, and destructuring cannot smuggle unsupported calls or control transfers.
 
-条件依赖枚举状态时，可以在程序契约中使用穷尽的 match：
+#### Exhaustive `match`, `or`-Patterns, and Guards in Program Contracts
 
-~~~flurry
+When preconditions depend on enum variants or conditional payloads, contracts may use exhaustive `match` expressions:
+
+```flurry
 enum State { ready(bool), closed }
 
 pure comptime fn checked_state(input: State) -> <|- bool>
-    where requires (input match
-{
+    where requires (input match {
         .ready(flag) if flag => true,
         .ready(_) => false,
         .closed => false,
     }) {
     '(true)
 }
-~~~
+```
 
-模式可观察字面量、枚举载荷及结构字段并绑定局部值；match 守卫和各分支结果分别接受程序谓词检查。`State.ready(false)` 和 `State.closed` 都不满足上述前提。该检查也可用于普通函数或 trait 方法契约，不进入 PTC。当前还支持绑定一致的 or-pattern，例如 `.left(flag) or .right(flag)`：各候选的内部绑定映射到同一出口绑定，后续守卫与分支主体读取选中候选的值。契约复制到 trait 实现或 quote 方法时，同时替换候选绑定和出口绑定。`and … is …` 也可以使用已支持的无效应程序表达式，例如 `flag and (not flag) is inverted`。计算结果继续匹配后续模式，成功才向分支交付绑定；匹配失败则继续尝试后续候选。计算部分与守卫、分支结果采用同一套程序谓词检查，不能执行未经支持的调用、写入或控制转移。分类时也会检查模式内部的值依赖：常量主语不使其中对函数参数的读取变成 PTC 命题。类型模式尚未接通。
+- Patterns may match literals, enum payloads, and record fields and introduce local bindings; guards and arm bodies each undergo program-predicate validation. Both `State.ready(false)` and `State.closed` fail `requires`.
+- The same `match` predicate support works in ordinary functions and trait method contracts without entering PTC.
+- Binding-consistent `or`-patterns (such as `.left(flag) or .right(flag)`) map every alternative's internal binding to a single unified exit binding read by subsequent guards and arm bodies; copying contracts into trait implementations or `quote` methods substitutes both alternative and exit bindings together.
+- `and ... is ...` computations inside `match` patterns (such as `flag and (not flag) is inverted`) match their computed result against the subsequent pattern, exposing bindings to the arm only on success and falling through to the next candidate on failure—still rejecting unsupported calls, writes, or control transfers.
+- Predicate classification inspects value dependencies deep inside patterns: even when the `match` subject is a constant, reading a function parameter inside a pattern guard or `and ... is ...` computation keeps the predicate in the program-verification layer rather than misclassifying it as a PTC proposition.
+- Type patterns inside contract predicates are not yet wired.
 
+#### Contract Layer Boundary Summary
 
+| Predicate Construct | Program Verification Layer | Routed to PTC? | Notes |
+|---|---|---|---|
+| `requires` / `ensures` over comptime data or `quote fn` params | Yes | Never | Checked at definition site; enforced at call/return |
+| `'old` entry snapshots | Yes | Never | Requires `Copy` on snapshotted parameter |
+| Structural `let` / `match` / `or`-pattern / `and ... is ...` | Yes | Never | Exhaustive, effect-free; remapped across trait/quote expansion |
+| Type equality (`T == U`) & trait bounds (`T :- Trait`) | N/A | Yes (PTC) | Normal-form heads never expanded |
+| Quoted runtime context bindings inside generator predicates | Rejected | Rejected | Stage violation even in uncalled generators |
+| Program observations over returned `< Ψ \|- T >` code value | Not yet wired | Never | Reserved for future specification layers |
 
+---
 
-这尚不是完整 CMTT 实现。代码值目前保存在 elaboration 的代码环境中；值子句的完整推断、方法生成器、异构代码容器与 `Any`/`any` 证据、上下文多态、依赖 runtime identity 的类型替换、模式生成函数的完整参数／控制流协议与 arm/template 接入尚未接通，均不能据此宣称可用。局部模式代码已支持显式接口、别名、默认／显式成功输出连接及基本位置数据参数的模式生成函数，见[模式代码](patterns-and-arms.md)。普通局部 `const` 已支持可冻结数据、Type 和不可反驳的聚合解构；数据 const 的模式／guard 已可在编译期选择并转入 runtime 发散 else；quoted code 仍要求无条件绑定，外部活跃指针及循环闭包图尚未接通；普通局部常量已可保存函数声明身份及拥有的闭包环境快照，并保留图内共享闭包身份。以下章节描述完整语言契约，不能为了适配这个实现子集而缩减。
+### Explicit Unimplemented Boundaries (Not Yet Part of Complete CMTT)
 
-## Intro
+The current `luna` implementation does **not** yet cover the full CMTT language specification. Code values currently reside in elaboration's code environment, and the following capabilities are explicitly **not yet wired** and must not be claimed as available:
 
-代码生成不仅要保存一段程序，还要知道它使用哪些绑定、产生什么结果。CMTT 把这些信息放在代码的接口中，使生成器可以组合尚未获得真实运行时输入的程序。
+| Capability | Current Status in `luna` | Authoritative Reference |
+|---|---|---|
+| Full value-clause reverse inference | Not wired (forward/signature inference only) | This chapter |
+| Heterogeneous code containers & `Any`/`any` code evidence | Not wired | [Any and Code Evidence](any-and-code-evidence.md) |
+| Rank-1 context polymorphism | Not wired | [Quotation and Stages](quotation-and-stages.md) |
+| Runtime-identity-dependent type substitution in CMTT | Not wired | [Contexts and Substitution](contexts-and-substitution.md) |
+| Full parameter & control-flow protocol for pattern generators | Partial (local pattern code, explicit interfaces, aliases, default/explicit success-output connection, and basic positional data-param pattern generators wired) | [Patterns and Quoted Arms](patterns-and-arms.md) |
+| Quoted `arm` and template convergence | Not wired | [Patterns and Quoted Arms](patterns-and-arms.md), [Quote Functions and Templates](quote-functions-and-templates.md) |
+| Automatic ambient `implicit` / `implicit quote` supply | Not wired (explicit `.name = value` only) | This chapter |
+| Callable adapter for `quote` impl satisfying ordinary trait `fn` | Not wired | [Quote Functions and Templates](quote-functions-and-templates.md) |
+| Program contracts observing returned code values | Not wired | This chapter |
+| Cyclic closure capture graphs & external live pointers in `const` | Not wired | This chapter |
+| Protocol-driven ordinary `for` loops in generators | Not wired (`while` and `inline for` wired) | [Constructing Finite Programs](program-construction.md) |
 
-表达式代码使用上下文，模式代码在匹配成功后产生上下文，arm 代码把模式与使用其绑定的主体一起保存。
+**Status of local `const` bindings:** Ordinary local `const` currently supports freezable data, `Type`, and irrefutable aggregate destructuring; data `const` patterns and guards can select at compile time and branch into a runtime diverging `else`; local `const` also preserves function declaration identities and owned closure environment snapshots with intra-graph node sharing. By contrast, quoted-code `const` bindings still require unconditional bindings, and external live pointers and cyclic closure graphs remain unsupported.
 
-## 语法
+All sections below specify the **complete authoritative language contract** for Flurry's CMTT system. The specification is never reduced to match the current implementation subset.
 
-~~~text
+---
+
+## Introduction
+
+Staging and code generation require more than storing a fragment of syntax: the compiler must know **which runtime bindings** a generated fragment depends on, **which runtime bindings** it introduces upon matching, and **what result type, safety tier, error row, and effect row** it delivers once spliced into a program.
+
+Flurry's Contextual Modal Type Theory (CMTT) records this contract directly inside the type of every quoted code value. Because the runtime context is part of the type interface, compile-time generators can compose, transform, and pass around code fragments long before concrete runtime inputs exist, while guaranteeing hygiene, scope safety, and full type soundness at definition time rather than deferring errors to macro-expansion sites:
+
+- **Expression code (`< Ψ |- T >`)** consumes a runtime context `Ψ` and produces a runtime expression of type `T`.
+- **Pattern code (`< T -| Ψ >`)** matches a runtime subject of type `T` and, when matching succeeds, exports a runtime context `Ψ` of newly bound variables.
+- **Arm code** bundles an ambient runtime context, a pattern, its success-output bindings, and a body expression that consumes those bindings into a single composable rule.
+
+---
+
+## Syntax
+
+```text
 contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 contextual_pattern_type -> < expr -| runtime_binding* >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
@@ -1457,42 +2129,128 @@ splice_expr -> ~<expr> | ~[ substitution* ] <expr>
 splice_pattern -> ~<expr> | ~[ substitution* ] <expr>
 substitution -> id = id
 runtime_binding -> id : expr
-~~~
+```
 
-替换表中的项以逗号分隔。pattern splice 的操作数也是一个 comptime 表达式，它求得模式代码；操作数本身不是源码模式。
+### Syntactic Rules and Production Breakdown
 
-## 正式定义
+1. **Comma-separated lists.** Multiple entries in `runtime_binding*` and `substitution*` are separated by commas (for example, `< x: i32, y: bool |- i32 >` and `~[x = lhs, y = flag]<code>`). An empty context is written with nothing to the left of `|-` (`< |- u32 >`) or nothing to the right of `-|` (`< bool -| >`).
+2. **Optional `unsafe` safety qualifier on expression code.** Prefixing a contextual expression type with `unsafe` (`unsafe < Ψ |- R >`) records that the quoted expression performs `unsafe` runtime operations and may only be spliced into an `unsafe` runtime context (or inside another `unsafe < ... >` quotation). Safe expression code `< Ψ |- R >` may be spliced into either safe or `unsafe` contexts.
+3. **Quotation forms (`quote_expr` and `quote_pattern`).**
+   - `'(expr)` quotes a runtime expression with implicit capture or contextual-interface inference; `'[x = a, y = b](expr)` explicitly exposes virtual port names (`x`, `y`) mapped from lexical bindings (`a`, `b`) at quotation construction time.
+   - `'<pattern>` quotes a runtime pattern; `'[p = out]<pattern>` explicitly connects pattern-exported bindings to interface port names.
+   - CMTT quotations **always** use `'(...)` or `'<...>` (optionally with `[...]`). Block keywords such as `quote { ... }` are not Flurry quotation syntax; the `quote` keyword is reserved for `quote fn` templates and runtime-dependent `quote` parameter clauses.
+4. **Splice forms (`splice_expr` and `splice_pattern`).**
+   - `~<expr>` splices a code value using default name correspondence; `~[x = local]<expr>` supplies explicit simultaneous substitutions binding each port in the code's interface to a runtime binding visible at the splice site.
+   - **Critical syntactic rule for `splice_pattern`:** Even when `~<expr>` or `~[...]<expr>` appears in a **pattern position**, its operand `expr` inside `<...>` is always a **comptime expression** that evaluates to a pattern-code value (`< T -| Ψ >`)—never a raw source-level pattern.
+5. **Simultaneous substitution entries (`id = id`).** Each substitution entry binds a port identifier to a runtime binding identifier. All entries in `[ ... ]` take effect simultaneously rather than sequentially, preventing accidental cross-capture when swapping names (e.g., `~[x = y, y = x]<code>`).
 
-### 两种阶段，三种代码
+### Syntax Reference Table
 
-所有 quoted code 都是 comptime 值。生成器在编译时取得、保存和组合这些值；生成的主体在 runtime 执行。引用运行时绑定保存的是绑定关系，不读取未来对象的内容。
+| Form | Syntax | Stage of Operand | Meaning |
+|---|---|---|---|
+| Closed expression code type | `< \|- T >` | Type position (comptime) | Expression code needing no open runtime ports, yielding `T` |
+| Open expression code type | `< x: A, y: B \|- T >` | Type position (comptime) | Expression code requiring runtime ports `x: A` and `y: B`, yielding `T` |
+| Unsafe expression code type | `unsafe < Ψ \|- T >` | Type position (comptime) | Expression code requiring an `unsafe` splice site |
+| Pattern code type | `< T -\| x: A, y: B >` | Type position (comptime) | Pattern code matching `T` and exporting `x: A, y: B` on success |
+| Expression quotation | `'(expr)` / `'[s*](expr)` | Quoted runtime expression | Constructs expression code without executing `expr` |
+| Pattern quotation | `'<pat>` / `'[s*]<pat>` | Quoted runtime pattern | Constructs pattern code without matching `pat` |
+| Expression splice | `~<e>` / `~[s*]<e>` | Comptime expr yielding expr code | Inserts expression code at runtime expression site |
+| Pattern splice | `~<e>` / `~[s*]<e>` | Comptime expr yielding pattern code | Inserts pattern code at runtime pattern site |
 
-| 类别 | 接口方向 | 使用时机 |
-|---|---|---|
-| expr | 给定上下文 Ψ，产生 T | 接入表达式位置 |
-| pattern | 匹配 T，成功产生 Ψ | 接入模式位置 |
-| arm | 外部上下文、模式、成功绑定及主体连在一起 | 接入函数级分支或匹配规则 |
+---
 
-上下文 Ψ 只包含 runtime 绑定，可以有多个成员并保持依赖次序。类型、代码值及生成器元信息处于 comptime 环境，不是 Ψ 中的运行时数据。
+## Formal Definition
 
-上下文多态采用 rank-1：生成器或模板的最外层可以量化上下文，使用时实例化；不能把仍可任意实例化的上下文多态方案塞进一个单态代码参数。
+### Two Stages, Three Code Categories
 
-每段 quote 至多一个代码接入点。显式 splice 和 runtime 位置的 quote fn 应用均计数；普通函数体不自动是一段 quote。单洞不限制生成器最终能生成多少语句、状态或分支。
+Flurry's CMTT separates program execution cleanly into two stages:
 
-### 阅读路线
+1. **Compile time (`comptime`):** All quoted code values live exclusively at compile time. Generators acquire, store, transform, and combine code values without ever reading the runtime contents of future objects. Referencing a runtime binding inside a quotation records a **lexical binding relationship**, never a runtime value load.
+2. **Runtime:** Only the final spliced program executes at runtime. Once splicing completes, code values cease to exist as first-class objects, and the spliced AST/IR undergoes Flurry's complete static and runtime discipline—type checking, affine move checking (`Once`), deterministic cleanup (`Drop`), effect handling, error rows, and program verification.
 
-| 文档 | 内容 |
+#### The Three Code Categories
+
+| Category | Interface Direction | Splice Position | Role in Program Composition |
+|---|---|---|---|
+| `expr` | Given runtime context `Ψ`, produces result `T` (`< Ψ \|- T >`) | Expression position | Computes runtime values, branches, loops, and effectful computations |
+| `pattern` | Matches subject `T`; on success produces runtime context `Ψ` (`< T -\| Ψ >`) | Pattern position | Deconstructs runtime values and exports typed bindings to subsequent code |
+| `arm` | Couples outer context, pattern, success bindings, and body expression | Function-level branch or match rule | Combines matching and body execution as one hygienically sealed unit |
+
+#### Runtime-Only, Dependency-Ordered Contexts (`Ψ`)
+
+A contextual interface `Ψ` contains **exclusively runtime bindings**. It may list zero, one, or multiple bindings, and those bindings preserve **dependency order** from left to right (allowing a later binding's type to depend on an earlier runtime binding's identity where runtime-dependent types apply).
+
+Compile-time entities—including `Type` values, other quoted code values, and generator metadata—reside in the enclosing **comptime environment**, never inside `Ψ`. Keeping `Ψ` strictly runtime-only guarantees that splicing never leaks compile-time-only artifacts into runtime frames and that context substitution operates purely on runtime binding identities.
+
+#### Rank-1 Context Polymorphism
+
+Context polymorphism in Flurry is strictly **rank-1**:
+
+- A generator function or template may quantify over a context variable at its outermost generic level, and every call site instantiates that context variable to a concrete runtime context.
+- A first-class monomorphic code parameter **cannot** hold an uninstantiated universally quantified context-polymorphic scheme (i.e., higher-rank context polymorphism is excluded by design).
+
+**Engineering rationale:** Rank-1 context polymorphism makes context inference, substitution verification, and monomorphic splicing decidable and predictable during elaboration, without requiring higher-rank unification over modal contexts or opaque runtime closures over contexts.
+
+#### The Single-Hole Rule
+
+Every individual quotation (`'(...)`, `'<...>`) and every `quote fn` body may contain **at most one code-insertion point (hole)**:
+
+- Both an explicit splice (`~<...>` / `~[...]<...>`) and a `quote fn` application in runtime position count as one hole.
+- An ordinary runtime `fn` body is **not** a quotation; it may contain any number of splices and `quote fn` applications.
+- The single-hole limit is checked independently per quote body.
+
+**Why single-hole does not restrict program expressiveness:**
+
+A generator is never limited in how many statements, states, branches, or expressions it can assemble. Instead of splicing two independent sub-codes into the same syntactic quote literal in parallel, a generator sequences them cleanly by composing single-hole quotations step by step (for example, threading a state accumulator or binding intermediate results inside a loop). Keeping each quote single-holed ensures linear, predictable hygiene and substitution tracking while letting generators construct arbitrarily large finite programs, state machines, and decision trees.
+
+#### Rejected Counter-Examples for Formal Rules
+
+```flurry
+-- REJECTED: two splice holes inside the same quotation body.
+pure comptime fn bad_two_holes(
+    a: <|- bool>,
+    b: <|- bool>,
+) -> <|- bool> {
+    '(~<a> and ~<b>)
+}
+
+-- REJECTED: mixing an explicit splice and a `quote fn` application in one quote.
+quote fn flip_rt(x: bool) -> bool { not x }
+
+pure comptime fn bad_mixed_hole(a: <|- bool>) -> <|- bool> {
+    '(flip_rt(~<a>))
+}
+
+-- REJECTED: `Type` value cannot appear inside runtime context `Ψ`.
+pure comptime fn bad_comptime_in_psi(code: < T: Type |- bool >) -> <|- bool> {
+    '(true)
+}
+```
+
+---
+
+### Reading Roadmap
+
+The full CMTT specification is organized across six focused companion documents. Each document owns a specific pillar of the contextual code-generation system:
+
+| Document | Core Specification Scope |
 |---|---|
-| [代码引用与阶段](quotation-and-stages.md) | 封闭与开放代码、两阶段、rank-1、单洞 |
-| [上下文与替换](contexts-and-substitution.md) | 默认对应、显式改名、依赖与新鲜绑定 |
-| [模式与 quoted arm](patterns-and-arms.md) | 成功上下文、定向检查和规则接合 |
-| [Any 与代码见证](any-and-code-evidence.md) | 通配描述、真实接口与安全接入 |
-| [Quote 函数与模板](quote-functions-and-templates.md) | 参数化代码、一次求值、逻辑返回和模板正文 |
-| [组装有限程序](program-construction.md) | 循环生成、状态分派与正则自动机示例 |
+| [Quotation and Stages](quotation-and-stages.md) | Closed vs. open code, strict two-stage separation, rank-1 context polymorphism, safety propagation, closed control boundaries, and the single-hole rule |
+| [Contexts and Substitution](contexts-and-substitution.md) | Default name correspondence, explicit port exposure and splice-time renaming, dependent context ordering, hygiene, and fresh internal bindings |
+| [Patterns and Quoted Arms](patterns-and-arms.md) | Pattern code `< T -\| Ψ >`, success-output contexts, bidirectional pattern checking, and arm composition coupling patterns with bodies |
+| [Any and Code Evidence](any-and-code-evidence.md) | Existential/wildcard code descriptions (`Any`/`any`), witnessing concrete runtime interfaces, and safe evidence-backed splicing |
+| [Quote Functions and Templates](quote-functions-and-templates.md) | Parameterized `quote fn` templates, single argument evaluation, logical return boundaries (`DR-0019`), trait templates, and template bodies |
+| [Constructing Finite Programs](program-construction.md) | Multi-step loop generation, state dispatch tables, finite-program construction patterns, and an end-to-end regular-expression automaton example |
 
-## 常见示例
+---
 
-~~~flurry
+## Common Examples
+
+### 1. Closed Expression Code (`< |- T >`)
+
+Closed expression code requires no runtime context bindings. The generator runs entirely at compile time and returns a code value that splices directly into a runtime function:
+
+```flurry
 pure comptime fn answer_code() -> < |- u32 > {
     '(42u32)
 }
@@ -1504,26 +2262,104 @@ fn answer() -> u32 {
 test {
     println("{}", answer());
 }
-~~~
+```
 
-answer_code 在 comptime 返回代码值；answer 的生成主体在 runtime 交付 42。代码值不会作为一个通用运行时代码对象传到目标程序。
+Step-by-step execution:
 
-开放代码需要绑定供应：
+1. During elaboration of `answer()`, `answer_code()` runs in the comptime stage and produces the closed expression code `'(42u32)` with interface `< |- u32 >`.
+2. `~<answer_code()>` splices the expression `42u32` directly into `answer()`'s runtime body.
+3. No code object exists at runtime; `answer()` compiles to the exact same runtime code as `fn answer() -> u32 { 42u32 }`.
 
-~~~flurry
+### 2. Open Expression Code with Explicit Splice Substitution (`< x: i32 |- i32 >`)
+
+Open expression code declares the runtime inputs it expects in `Ψ` and receives concrete runtime bindings at the splice site via `~[port = binding]<code>`:
+
+```flurry
 fn increment(value: i32) -> i32 {
     const code: < x: i32 |- i32 > = '(x + 1i32);
     ~[x = value]<code>
 }
 
-test { println("{}", increment(41i32)); }
-~~~
+test {
+    println("{}", increment(41i32));
+}
+```
 
-x 是代码接口中的绑定，value 是接入处的真实 runtime 绑定；结果为 42。
+Here `x` is a virtual port in `code`'s interface `< x: i32 |- i32 >`, and `value` is the concrete runtime parameter supplied at `~[x = value]<code>`. Calling `increment(41i32)` produces `42i32`.
 
-### 生成器方法的当前实现范围
+### 3. Composing Open Code Through a Parameterized Generator
 
-下面的代码可以检查生成器方法契约和默认正文；`ready` 仍使用普通 trait 调用路径：
+Generators transform open code without inspecting or evaluating the runtime binding it will eventually receive:
+
+```flurry
+pure comptime fn add_steps(
+    base: < x: i32 |- i32 >,
+    steps: u8,
+) -> < x: i32 |- i32 > {
+    var acc = base;
+    var remaining = steps;
+    while remaining > 0 {
+        const prev = acc;
+        acc = '(~<prev> + 1i32);
+        remaining -= 1;
+    }
+    acc
+}
+
+fn plus_three(value: i32) -> i32 {
+    const start: < x: i32 |- i32 > = '(x);
+    const expanded = add_steps(start, 3);
+    ~[x = value]<expanded>
+}
+```
+
+Notice how each iteration of the `while` loop constructs a single-hole quotation `'(~<prev> + 1i32)`, respecting the single-hole rule while unrolling an arbitrary compile-time number of additions. The port `x` propagates automatically through default correspondence until `plus_three` binds it to `value`.
+
+### 4. Hygienic Capture vs. Lexical Shadowing
+
+```flurry
+fn hygienic_capture(flag: bool) -> bool {
+    const captured = '(flag);
+    let flag = false;
+    ~<captured>
+}
+```
+
+Calling `hygienic_capture(true)` returns `true`: the quotation `'(flag)` captured the binding identity of the parameter `flag`, so the later shadowing declaration `let flag = false;` has zero effect on `~<captured>`.
+
+### 5. Common Rejected Counter-Examples
+
+```flurry
+-- REJECTED: open port `x` is missing a substitution and no `x` is in scope.
+fn bad_missing_port(value: i32) -> i32 {
+    const code: < x: i32 |- i32 > = '(x + 1i32);
+    ~<code>
+}
+
+-- REJECTED: runtime value `value` cannot be passed as a comptime data argument.
+pure comptime fn lift_num(n: i32) -> <|- i32> { '(n) }
+
+fn bad_stage_cross(value: i32) -> i32 {
+    const code = lift_num(value);
+    ~<code>
+}
+
+-- REJECTED: unclosed `return` inside ordinary `'(...)` violates closed control boundary (DR-0019).
+fn bad_unclosed_return() -> bool {
+    const code: <|- bool> = '(return true);
+    ~<code>
+}
+```
+
+---
+
+### Current Implementation Scope of Generator Methods
+
+Beyond standalone `comptime fn` generators, `luna` supports generator methods declared in traits, inherent `impl` blocks, and generic containers, together with value-reference `self` receivers, method- and trait-level value clauses, contextual data-consumer methods, and definition-site contract compatibility verification.
+
+#### 1. Trait Generator Methods, Default Bodies, and Supertrait Views
+
+A trait may combine ordinary runtime methods with `comptime fn` generator methods (either with default bodies or bodyless semicolon declarations):
 
 ```flurry
 trait CodeBuilder {
@@ -1532,10 +2368,13 @@ trait CodeBuilder {
     }
     fn ready(self) -> bool;
 }
+
 struct Builder {}
+
 impl CodeBuilder for Builder {
     fn ready(self) -> bool { true }
 }
+
 fn builder_ready() -> bool {
     Builder {}.as(CodeBuilder).ready()
 }
@@ -1547,18 +2386,25 @@ fn builder_flag(value: bool) -> bool {
 }
 ```
 
-不写默认正文时，生成器方法可用分号声明，impl 必须提供兼容实现。接口比较检查数据／代码参数类别、上下文与结果类型；默认参数和正文即使未调用也要通过定义检查。静态 trait 调用使用 trait 声明中的参数名、默认值与契约，再将已准备的实参映射到选中的实现。实现内部的参数和代码端口可以改名；结果会映射回公开接口，保留合法的默认上下文连接。输入生产函数只执行一次。
+Normative dispatch and compatibility rules for trait generator methods:
 
-父 trait 的成员查找仍要求调用者所请求的子 trait 视图成立；只有父 trait 的实现不能取得子 trait 的调用资格。泛型生成器和 trait 默认正文可以依据已声明的约束检查成员调用；真正 invocation 时再选择具体实现，不产生 runtime 的代码对象分派。生成器方法的引用接收者及代码结果绑定契约仍有明确的实现限制，这些限制不改变完整语言契约。
+1. **Ordinary methods stay unaffected.** `ready` continues to dispatch through the ordinary trait-method path, while `Builder.as(CodeBuilder).build(original)` dispatches statically at compile time without creating any runtime code-object dispatch.
+2. **Semicolon declarations and interface compatibility.** When a trait declares a generator method with `;` and no default body, every `impl` must provide a compatible implementation. Compatibility checks parameter category (data vs. code), contextual interfaces (ports, fixed dependencies, default connections), and result types. Default parameters and default bodies are always checked at definition time, even when never called.
+3. **Public interface framing and renaming.** Static trait calls use the **trait declaration's** parameter names, default expressions, and public contracts. Prepared arguments then map to the selected implementation's parameter frame. An implementation may freely rename its internal parameters and code ports; its returned code maps back onto the public interface while preserving valid default context connections. Every input producer expression executes exactly once.
+4. **Supertrait eligibility.** Looking up a generator member from a parent trait still requires the caller's requested subtrait view to hold—implementing only the parent trait never grants call eligibility through a subtrait view.
+5. **Generic generators and default bodies.** Generic generators and trait default bodies type-check member calls against declared trait constraints and resolve the concrete implementation at actual invocation time.
+6. **Current scope note.** Non-`self` pointer/reference receivers and program contracts observing returned code values retain explicit implementation limits that do not narrow the full CMTT contract.
 
-固有静态生成器方法已经可以调用，容器可以带 Type 参数，既支持嵌套声明，也支持独立 `impl`。方法自身的 Type 参数可以显式给出或推导：
+#### 2. Inherent Static Generator Methods and Generic Containers
+
+Inherent static generator methods can be called directly on concrete or generic types, whether declared inside the type definition or in a standalone `impl` block. Method-level `Type` parameters may be supplied explicitly or inferred:
 
 ```flurry
 struct CodeBuilder {}
+
 impl CodeBuilder {
     comptime fn forward(code: <input: T |- T>) -> <result: T |- T>
-        where T
-    {
+        where T {
         code
     }
 }
@@ -1570,14 +2416,14 @@ fn forward_flag(value: bool) -> bool {
 }
 ```
 
-该调用先选择适用的固有实现并检查访问权限，再走生成器共用的参数推导、默认参数、展开参数和属性调用流程。无类型标注的 `const` 也能识别这一代码结果。数据实参仍须在 comptime 求值，不能传入 runtime 数据，也不能把生成器成员取作普通函数值。父级 Type 参数会替换代码上下文、数据参数及正文；方法的默认 Type 参数也可引用父级参数。trait 与 impl 的父级值参数已经可捕获；值引用接收者 `self` 已接入固有方法与 trait 分派，接收者表达式按源码顺序先求值一次，正文直接读写 `self` 及其字段（不使用 `*self` 或 `self.*`），写回结果同步反映在调用方槽位中。
+Container-level `Type` parameters substitute directly into code contexts, data parameters, method bodies, and method-level default `Type` clauses:
 
 ```flurry
 struct TypedBuilder where T {}
+
 impl TypedBuilder<T> where T {
     comptime fn build(code: <|- U>) -> <|- U>
-        where .U: Type = T
-    {
+        where .U: Type = T {
         code
     }
 }
@@ -1588,46 +2434,69 @@ fn generated_flag() -> bool {
 }
 ```
 
-这里 `T` 来自已选中的容器实例，`U` 属于方法自己的子句，默认取 `T`。同一方法以不同容器实例调用时分别取得环境；递归调用也不会覆盖外层的类型绑定。
+Execution and scoping guarantees:
 
-生成器也可以接收 comptime 的对象值。接收者仍必须属于可支持的不可变数据域；runtime 对象不能借方法语法进入代码生成阶段：
+- Inherent dispatch selects the applicable inherent `impl`, validates visibility, and then enters the shared generator call pipeline (type inference, optional defaults, tuple spreads, and extended property calls).
+- An unannotated local `const` automatically recognizes the resulting expression-code type.
+- Data arguments must still evaluate at comptime (runtime values are rejected), and generator members cannot be reified as ordinary runtime function values.
+- In `TypedBuilder<bool>.build('(true))`, `T = bool` comes from the selected container instantiation while `U` belongs to the method clause and defaults to `T`. Distinct container instantiations maintain isolated environments, and recursive calls never overwrite outer type bindings.
+- Trait and `impl` parent value parameters can likewise be captured into generator environments.
+
+#### 3. Comptime `self` Value-Reference Receivers
+
+Generator methods can accept a comptime receiver object via `self` value-reference semantics. The receiver must belong to the supported comptime data domain; runtime objects cannot sneak into code generation via method-call syntax:
 
 ```flurry
 struct FlagBuilder { flag: bool }
+
 impl FlagBuilder {
     comptime fn build(self) -> <|- bool> {
         let flag = self.flag;
         '(flag)
     }
 }
+
 fn generated_value() -> bool {
     const code = FlagBuilder { flag: true }.build();
     ~<code>
 }
 ```
 
-值接收者先于其余显式实参求值一次。trait 方法可以同样声明 `self`，并通过 `builder.as(Build).build()` 选择实现；trait 默认正文中的 `self` 转调也使用同一接口检查。展开参数、属性调用和代码参数的上下文连接继续遵循既有规则。comptime 生成器方法一律使用 `self` 值引用语义，拒绝 `*self` 指针接收者声明。
+Normative receiver rules for comptime generator methods:
 
-方法自己的值子句也进入生成器实例化，trait 调用仍使用公开声明的默认值和名称：
+1. **Single source-order receiver evaluation.** The receiver expression evaluates exactly once before any remaining explicit arguments.
+2. **Inherent and trait dispatch parity.** Trait generator methods may declare `self` and dispatch via `builder.as(Build).build()`; trait default bodies forwarding `self` undergo the exact same interface checks.
+3. **Value-reference semantics without pointers.** Comptime generator methods read and write `self` and its fields directly without `*self` or `self.*`, reflecting mutations synchronously into the caller's slot. Declaring a `*self` pointer receiver on a `comptime fn` generator method is always rejected.
+4. **Protocol consistency.** Tuple spreads, extended property calls, and code-argument context connections all continue to follow standard generator rules.
+
+#### 4. Method Value Clauses and Trait Value Parameters
+
+Both generator methods and enclosing traits can declare compile-time value clauses. Trait calls always evaluate defaults from the **public trait declaration**, not from an implementation's private default override:
 
 ```flurry
 trait EnabledBuilder {
     comptime fn build() -> <|- bool> where .enabled: bool = true;
 }
+
 struct SwitchBuilder {}
+
 impl EnabledBuilder for SwitchBuilder {
     comptime fn build() -> <|- bool> where .flag: bool = false {
         '(flag)
     }
 }
+
 fn default_enabled() -> bool {
     ~<SwitchBuilder.as(EnabledBuilder).build()>
 }
 ```
 
-这里结果为 `true`，因为调用采用 trait 的 `.enabled` 默认值。值域可以依赖前面的 Type 子句，例如 `where T, value: T`；实现即使没有使用该值，也必须匹配其域，不能把 `bool` 值参数换成 Type 参数。引用值子句的布尔前置条件属于程序规格，不能送入 PTC；比较带值索引的 normal-form 类型仍是类型命题，且不展开其头。
+`default_enabled()` returns `true` because calling through `EnabledBuilder` binds the trait's `.enabled = true` default before mapping that value into `SwitchBuilder`'s `.flag` parameter. Additional rules:
 
-trait 自身的值参数也可以参与生成代码，并成为方法默认值的来源：
+- Method value domains may depend on preceding `Type` clauses (e.g., `where T, value: T`); an implementation must match the exact domain even if it ignores the value, and cannot substitute a `Type` parameter for a `bool` value parameter.
+- Boolean preconditions referencing value clauses belong to the program-specification layer and are never routed to PTC; comparing value-indexed normal-form types remains a type proposition without expanding normal-form heads.
+
+Trait-level value parameters participate directly in code generation and can serve as sources for method default clauses:
 
 ```flurry
 trait ConfiguredBuilder where enabled: bool {
@@ -1635,7 +2504,9 @@ trait ConfiguredBuilder where enabled: bool {
         '(flag)
     }
 }
+
 struct ConfiguredSwitch {}
+
 impl ConfiguredBuilder<true> for ConfiguredSwitch {}
 impl ConfiguredBuilder<false> for ConfiguredSwitch {}
 
@@ -1644,35 +2515,46 @@ fn configured_flag() -> bool {
 }
 ```
 
-两个 trait 实例分别保存自己的值；嵌套调用另一个实例后，外层仍使用原来的绑定。父 trait 继承会保留这些参数。默认值在包含父级绑定的完整环境中接受定义检查，调用时显式提供实参不能掩盖错误默认值。
+Each trait instantiation (`ConfiguredBuilder<true>` vs. `ConfiguredBuilder<false>`) preserves its own isolated value binding; nested calls into another instantiation never clobber the outer binding. Supertrait inheritance retains parent value parameters. Default expressions are checked at definition time in the complete environment containing parent bindings, so supplying explicit arguments at a call site can never mask an invalid default.
 
-生成器实现也不能加强 trait 的程序前置条件。这在定义阶段检查，即使方法尚未调用；普通数据形参和方法值子句按绑定身份对应，父 trait 的值实参先代入。例如，接口允许 `count > 10` 时，实现可以只要求 `n > 0`，但不能要求 `n > 20`：
+#### 5. Precondition Non-Strengthening and Verifier-Backed Contract Compatibility
+
+A generator method implementation can **never** strengthen the program precondition declared by its trait interface. This compatibility check runs at **definition time**, even when the method is never called:
 
 ```flurry
 trait SizedBuilder {
     comptime fn build(count: u8) -> <|- bool>
         where requires count > 10;
 }
+
 struct SmallBuilder {}
+
 impl SizedBuilder for SmallBuilder {
     comptime fn build(n: u8) -> <|- bool>
-        where requires n > 0
-    {
+        where requires n > 0 {
         '(true)
     }
 }
 ```
 
-省略实现的前置条件时，trait 调用仍检查公开条件。显式条件的兼容性证明还包括谓词自身的定义性，例如除法的分母非零。证明只读取 comptime 数据，不把代码参数的 runtime 上下文当作可用程序事实，也不经过 PTC。当前检查复用有预算限制的程序验证器。任意精度整数的单边比较也能推导，例如 `n > 10` 可以证明 `n > 0`；取得同一值的有限上下界后，还会建立区间供后续多项式推导使用。单边事实绑定于程序值的版本，赋值后不能沿用旧事实，分支合并只能保留两侧共同成立的条件。尚未支持的谓词、无法建立所需边界或预算耗尽仍可能返回 Unknown，此时拒绝兼容性证明并保留原因，不能视为已满足契约。公开后置条件在选定实现返回后，按该次调用的退出参数状态检查；`'old` 仍引用公开调用入口的独立快照。表达式生成器、pattern 生成器和 contextual data consumer 共用这一分派边界。普通值参数在实现内的更新不写回调用者的对象，comptime `self` 值引用则保留自身的写回规则。代码结果绑定契约仍未实现。
+Here `count > 10` logically implies `n > 0` (after mapping `count` to `n` by parameter identity), so `SmallBuilder` is accepted; requiring `n > 20` would be rejected.
 
-接收 quoted code、返回普通 comptime 数据的方法同样支持值引用 `self`。
-固有方法、显式 trait view 和 trait 默认方法转发复用相同的接收者准备规则：
-接收者先求值一次，再按源码顺序准备普通、具名或展开实参。
-显式类型调用也可供应接收者，例如 `Inspector.inspect(reader, '(true))`。
-它仍是 contextual 方法，不能擦除其代码参数接口而作为普通函数值保存。
+Step-by-step contract compatibility rules:
 
-~~~flurry
+1. **Identity alignment and parent substitution.** Parent trait value arguments substitute first; ordinary data parameters and method value clauses align by parameter identity (allowing arbitrary renaming such as `count` -> `n`).
+2. **Omitting an impl precondition.** If an implementation omits `requires`, trait calls still verify the public trait precondition.
+3. **Well-definedness obligations.** Compatibility proofs also verify that the implementation's precondition itself is well-defined under the trait precondition (for example, proving a denominator is non-zero before division).
+4. **Stage and PTC isolation.** Proofs inspect only comptime data; a code parameter's runtime context is never treated as an available program fact, and program contracts never enter PTC.
+5. **Budget-bounded program verifier with conservative `Unknown` rejection.** If a predicate uses an unsupported construct, lacks required bounds, or exhausts verification budget, the verifier returns `Unknown` and **rejects** the compatibility proof while reporting the reason—`Unknown` is never treated as satisfied.
+6. **Public postconditions and `'old`.** After the selected implementation returns, public trait postconditions check against the exit parameter state of that call, with `'old` referring to an independent entry snapshot captured at the public call boundary. Ordinary by-value parameter mutations inside an implementation do not write back to the caller's object, whereas comptime `self` value references preserve their writeback semantics. Expression generators, pattern generators, and contextual data consumers all share this dispatch boundary. Code-result binding contracts remain unimplemented.
+
+#### 6. Contextual Data-Consumer Methods
+
+Methods that accept quoted code parameters and return ordinary comptime data (rather than returning code) share the same `self` value-reference semantics and dispatch framing:
+
+```flurry
 struct Inspector { seen: bool }
+
 impl Inspector {
     comptime fn inspect(self, code: <|- bool>) -> bool {
         self.seen = true;
@@ -1686,60 +2568,223 @@ comptime fn build_checked() -> <|- bool> {
     let updated = reader.seen;
     '(accepted and updated)
 }
-~~~
+```
 
+- Inherent calls, explicit trait views, trait default forwarding, and explicit type calls (such as `Inspector.inspect(reader, '(true))`) all evaluate the receiver once first, followed by ordinary, named, or spread arguments in source order.
+- Because the method accepts a contextual code parameter, it remains a **contextual method** and cannot have its code-parameter interface erased to store it as an ordinary function value.
 
-单边整数条件还可以随 comptime 局部副本、参数、返回值和元组解构传递。复制建立新值身份，后续写入原变量不会改变副本的既有条件；经 `self` 值引用方法改写的局部值则不能沿用旧事实。缺少有限区间时，精确复制等式作为程序规格证据保留，不从等式虚构区间。`Integer` 仍是 comptime 值：比较也须在 comptime 完成，再把 bool 等可接入值交给 runtime。
+#### 7. Arbitrary-Precision Integer Reasoning, Value Versioning, and Cubic Polynomial Provenance
 
-次数不超过三次的 comptime 整数表达式也保留精确来源，例如 `n + 1`、`n * n` 和 `x * y * z + x`。局部绑定、返回值及元组字段可以携带这些表达式关系；缺少有限上下界只会限制区间推导，不会自动抹去仍然有效的精确表达式。关系引用的是计算当时的输入版本：输入被改写后不能把旧结果解释为新输入的函数，需要引用入口值时使用 `n'old`。比较两边可以先消去相同的多项式项，例如 `n + 1 > n`、`n * n + 1 > n * n` 不要求给 n 提供有限区间。消项之前仍检查每个输入的版本；即使旧变量会在数学式中相消，也不能用过期证据证明当前程序。不可满足的条件（例如 `n < n`）会标记该假设路径不可达。这里仍不承诺任意无界多项式的不等式求解，表达式证据也不替代溢出、除零等检查。
+Within the comptime program verifier backing generator contract proofs, Flurry tracks both one-sided inequalities and exact low-degree polynomial relations over arbitrary-precision `Integer` values:
 
-生成器方法的程序契约也能读取关联标量，接口实例参数属于观察身份的一部分：
+| Verifier Mechanism | Normative Behavior | Soundness Guardrail |
+|---|---|---|
+| **One-sided inequalities** | `n > 10` implies `n > 0` without needing a finite upper bound | Bound strictly to the specific SSA/value version of `n` |
+| **Interval synthesis** | Combining finite lower and upper bounds on the same value builds an interval for subsequent polynomial bounds | Never fabricates intervals from equalities alone |
+| **Propagation across copies & destructuring** | Flows through local copies, arguments, return values, and tuple destructuring | Copy creates a fresh identity; mutating the original never invalidates the copy; mutating a local via `self` value-ref invalidates stale facts |
+| **Branch joins** | Retains only inequalities/facts holding on **all** merged paths | Never retains single-branch assumptions after join |
+| **Exact polynomial provenance (degree <= 3)** | Preserves exact expressions like `n + 1`, `n * n`, `x * y * z + x` across locals, returns, and tuple fields | Bound to the input version at computation time; mutating `n` prevents treating old result as `f(current n)` (use `n'old` for entry value) |
+| **Common-term cancellation** | Proves `n + 1 > n` and `n * n + 1 > n * n` without finite bounds on `n` | Checks input version identity **before** cancelling terms so stale variables cannot cancel away |
+| **Unsatisfiable path detection** | Conditions such as `n < n` mark that assumption branch unreachable | Never promises arbitrary unbounded polynomial solving; never skips overflow or div-by-zero checks |
+
+`Integer` remains a comptime-only type: integer comparisons must finish in comptime before delivering runtime-compatible values such as `bool` into quoted expressions.
+
+#### 8. Associated Scalar Observations in Generator Method Contracts
+
+Generator method contracts can observe associated scalar constants through trait views, with trait instantiation arguments forming part of the observation identity:
 
 ```flurry
 trait Flags where enabled: bool { assoc flag: bool = enabled; }
+
 struct Holder where enabled: bool {}
+
 trait Builder where enabled: bool {
     comptime fn build(code: <x: bool |- bool>) -> <x: bool |- bool>
         where requires Holder<enabled>.as(Flags<enabled>).flag,
-              ensures Holder<enabled>.as(Flags<enabled>).flag
-    {
+              ensures Holder<enabled>.as(Flags<enabled>).flag {
         code
     }
 }
+
 impl Builder<enabled> for Holder<enabled> where enabled: bool {}
 impl Flags<enabled> for Holder<enabled> where enabled: bool {}
 
 fn invert(value: bool) -> bool {
     const original: <source: bool |- bool> = '(not source);
     const code = Holder<true>.as(Builder<true>).build(original);
-    ~[x=value]<code>
+    ~[x = value]<code>
 }
 ```
 
-这里先在生成阶段检查 `Flags<true>` 的条件，再交付代码；返回的代码仍依赖显式 runtime 端口 x，接入后才读取 value。切换为 `Builder<false>` 会在前置条件检查时拒绝，不能用另一个实例的事实替代。显式实现可以改名数据参数和代码端口，但不能增加公开契约不能推出的条件；后置条件在生成器交付代码时也实际检查。这些条件不等于对返回代码对象进行相等比较，也不建立生成后程序的额外假设。
+- `Holder<true>.as(Builder<true>).build(original)` checks `Flags<true>.flag` (`true`) at generation time and delivers code still depending on the open runtime port `x`, which reads `value` only after splicing.
+- Switching to `Holder<false>.as(Builder<false>).build(original)` fails the precondition—facts from `Flags<true>` can never substitute for `Flags<false>`.
+- Implementations may rename data parameters and code ports without adding conditions unprovable from the public contract; postconditions are checked on code delivery.
+- These contracts neither compare returned code objects for equality nor inject unverified assumptions into the generated runtime program.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+#### Rejected Counter-Examples for Generator Methods
 
-C 预处理宏和 Rust 声明宏组织 token，C++ 模板与 Zig comptime 可按编译时输入生成不同程序。这些构造不直接提供本篇把显式 runtime 上下文放进代码类型、并让模式输出上下文的组合接口。[Rust 声明宏](https://doc.rust-lang.org/reference/macros-by-example.html)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)
+```flurry
+-- REJECTED: comptime generator method cannot declare `*self` pointer receiver.
+struct BadBuilder { flag: bool }
+impl BadBuilder {
+    comptime fn build(*self) -> <|- bool> { '(true) }
+}
 
-理论基础中的显式上下文与替换可参照 [Contextual Modal Type Theory](https://www.cs.cmu.edu/~fp/papers/tocl07.pdf) 与[上下文多态扩展](https://arxiv.org/abs/1801.09225)。Flurry 的 pattern、arm、单洞及 Any 接合由本主题自己的规则规定，不从论文自动继承其元理论结论。
+-- REJECTED: implementation strengthens trait precondition (`n > 20` not implied by `count > 10`).
+struct TooStrictBuilder {}
+impl SizedBuilder for TooStrictBuilder {
+    comptime fn build(n: u8) -> <|- bool>
+        where requires n > 20 {
+        '(true)
+    }
+}
 
-## 运行时实现设计引导
+-- REJECTED: passing a runtime struct value as receiver to a comptime generator method.
+fn bad_runtime_receiver(b: FlagBuilder) -> bool {
+    const code = b.build();
+    ~<code>
+}
 
-runtime 只执行接入后的程序。普通调用、分支、对象访问和清理保持原有契约；quote 本身不要求在 runtime 分配代码对象或解释源码。
+-- REJECTED: erasing a contextual consumer method's code parameter into an ordinary function value.
+comptime fn bad_erase_consumer() -> comptime fn(Inspector, bool) -> bool {
+    Inspector.inspect
+}
+```
 
-代码共享不等于资源共享或复制。两次接入如果使用同一份运行时 owner，必须检查生成后的真实使用顺序。
+---
 
-## 编译器实现引导
+## Key Differences from Rust, Zig, C, and C++
 
-编译器分别保存阶段环境、runtime 绑定上下文、代码类别、安全级别（含 `unsafe < Ψ |- R >` 传播）、结果契约和控制接口。quote 构造这些信息并强制普通 `'(...)` / `'<...>` 的封闭控制边界（拒绝未闭合 `return`/`break`/`continue`/`resume`，错误行 `!E` 与效应行 `#Eff` 留存于结果类型 `R`）；splice 恢复接口、检查 `unsafe` 代码类型所需的接入点安全上下文、建立合法替换、新鲜化内部绑定，并接回目标程序。
+Compile-time metaprogramming systems in mainstream languages solve distinct slices of the code-generation problem with different trade-offs:
 
-表达式代码接口由 `SemanticPool` / FCU 的 `ExpressionCodeInterface` 保存；完整生成器签名使用 `CodeFunctionSignature`，其中 `CodeInput` 显式区分 comptime 数据参数和代码参数。生成器实例化通过统一入口替换所有参数和输出，不能把代码参数的 runtime 结果类型当成该参数自身的类型。结果类型和上下文中的类型一起替换，绑定身份、开放端口及默认连接保持不变；替换失败不发布半完成接口。复制预算同时覆盖类型结构、端口名称和连接表。方法契约的 `MethodSignature` 显式区分普通 callable 和生成器签名，并保留这一类别进行泛型替换。普通函数摘要、协议入口、解释执行和 IIR 调用必须取得普通 callable 签名；生成器类别不能通过这些入口抹去代码上下文。trait 兼容性流程已增加代码签名分支：先比较数据／代码类别、上下文对应、固定依赖和默认连接，再检查其中的类型等价。上下文身份与连接关系不交给 PTC；类型比较保留 normal-form 头。源码中的静态／值接收者生成器方法声明、实现签名检查和默认正文检查均支持引用 `Self` 和父级类型参数。生成阶段成员保留在 elaboration 的接口世界中，普通执行产物移除这些成员，同一 trait 的普通方法和 comptime 方法仍可使用。固有静态生成器方法接入实现选择、证据校验和普通生成器参数流程；父级 Type 参数使用 invocation 局部环境，不改写共享生成器声明。签名替换与正文／默认值环境一起传递，调用结束或失败时恢复旧环境。静态 trait 分派先建立公开接口的输入帧和前置契约，再映射到实现帧；实现结果重映射回公开接口后检查公开后置契约。值接收者通过相同的编译期数据准备流程成为首个输入；预检只取类型证据，接收者本身先于其他实参求值一次。方法值子句的域保存于共享代码签名，实例化保留 Type／comptime value 的类别；trait 父级值参数在定义期保留抽象数据绑定，在调用时按声明域物化；只有 Type 捕获加入类型相等假设。泛型 impl 中从 nominal subject 推导出的父级值参数可传入生成器环境；comptime 生成器方法的 `self` 遵循 comptime 值引用语义（`ComptimeSlots`），不使用 `*self` 或 `self.*`，接收者表达式只求值一次，方法内对 `self` 字段的写回直接更新调用方持有的值。
+- **C preprocessor macros** operate on lexical text/token streams prior to parsing and type checking, providing lightweight syntactic substitution without lexical hygiene or type interfaces.
+- **[Rust Declarative Macros](https://doc.rust-lang.org/reference/macros-by-example.html)** organize hygiene-aware token trees (`macro_rules!`) that expand into AST fragments prior to type checking; macro signatures describe syntactic fragment kinds (`expr`, `pat`, `ty`, `ident`) rather than typed runtime contexts.
+- **C++ templates** specialize parameterized declarations at compile time, validating template bodies primarily upon instantiation against concrete template arguments.
+- **[Zig comptime](https://ziglang.org/documentation/master/#comptime)** runs ordinary language expressions and type constructors at compile time, enabling compile-time branching and generic specialization over types and values without introducing a separate macro sublanguage.
 
-接入后的程序仍接受阶段、类型、效果、可达性和资源检查。普通 Splice trait 的数据转换不替代这里的代码接入检查。
+None of these mechanisms directly combines **explicit runtime contexts inside first-class code types (`< Ψ |- T >`)** with **patterns that export typed runtime contexts (`< T -| Ψ >`)** and **definition-site hygienic composition** across separate generator functions.
 
+### Architectural Comparison Matrix
 
-当前实现也支持 struct／enum 的已完成值索引，并可在具体索引上选择固有生成器方法。例如，以下两个实现保持不同的 nominal 类型身份：
+| Dimension | C Preprocessor | Rust `macro_rules!` | C++ Templates | Zig `comptime` | Flurry CMTT |
+|---|---|---|---|---|---|
+| **Primary unit of abstraction** | Token/text stream | Token trees (`TokenStream`) | Parameterized AST/declarations | Comptime values & types | Typed contextual code (`expr`, `pattern`, `arm`) |
+| **Runtime context in type signature** | None | None (syntactic fragment kinds) | Implicit in instantiation scope | Implicit in enclosing function | Explicit `< Ψ \|- T >` and `< T -\| Ψ >` |
+| **Pattern code exporting bindings** | Unchecked text | Syntactic fragment capture | Not modeled as code value | Not modeled as code value | First-class `< T -\| Ψ >` with typed success context |
+| **Hygiene & binding identity** | Non-hygienic | Mixed-site token hygiene | Two-phase lookup / ADL | Lexical scope per specialization | Lexical binding identity + simultaneous substitution |
+| **When generator body is checked** | At expansion site | At expansion site | Primarily at instantiation | Per specialization | At definition site (including unselected branches) |
+| **Post-generation safety checks** | Ordinary C compilation | Ordinary Rust borrow/type check | Ordinary C++ type check | Ordinary Zig semantic check | Full Flurry type, `Once`/move, `Drop`, effect, & contract checks |
+
+### Relationship to Formal Modal Type Theory
+
+Flurry's explicit runtime contexts (`Ψ`) and simultaneous substitutions (`~[x = v]<code>`) draw inspiration from [Contextual Modal Type Theory](https://www.cs.cmu.edu/~fp/papers/tocl07.pdf) and [Contextual Polymorphism Extensions](https://arxiv.org/abs/1801.09225). However, Flurry is a systems programming language with affine ownership, deterministic destructors, algebraic effects, and structured patterns; accordingly:
+
+- Flurry's **pattern code** (`< T -| Ψ >`), **quoted arms**, **single-hole quotation rule**, **closed control boundaries (`DR-0019`)**, **`quote fn` templates**, and **`Any`/`any` code-evidence splicing** are defined exclusively by Flurry's own specification chapters in this directory.
+- Flurry does **not** automatically inherit external metatheoretical theorems or side-conditions from those papers; every normative guarantee is established by the rules specified in `docs/cmtt/`.
+
+---
+
+## Runtime Implementation Design Guide
+
+From the perspective of the compiled runtime binary, CMTT introduces **zero runtime representation overhead**:
+
+1. **No runtime code objects or dynamic interpretation.** Quotations (`'(...)`, `'<...>`) exist solely at compile time. The runtime executes only the final spliced program—never allocating code objects, never serializing ASTs, and never invoking an interpreter or JIT compiler to evaluate `~<...>`.
+2. **Ordinary runtime contracts remain unchanged.** After splicing, generated function calls, branches, struct/record field accesses, algebraic effect operations, error propagations, and deterministic `Drop` cleanups obey the exact same ABI, performance model, and safety semantics as equivalent hand-written code.
+3. **Code sharing is not resource sharing or duplication.** Holding two aliases to the same quoted code value (or splicing the same code value at two different program points) duplicates the *syntax* at compile time; it **never** duplicates an affine (`Once`) runtime resource or bypasses move checking.
+
+### Resource Semantics Under Multiple Splices
+
+Consider a non-`Copy` affine resource `Token` bound at runtime:
+
+```flurry
+struct Token { id: u32 }
+
+fn consume(token: Token) -> u32 { token.id }
+
+-- VALID: two splices connect to two distinct affine owners.
+fn valid_two_owners(a: Token, b: Token) -> u32 {
+    const use_token: < t: Token |- u32 > = '(consume(t));
+    ~[t = a]<use_token> + ~[t = b]<use_token>
+}
+
+-- REJECTED: splicing the same affine owner `a` twice violates `Once` move checking.
+fn bad_double_move(a: Token) -> u32 {
+    const use_token: < t: Token |- u32 > = '(consume(t));
+    ~[t = a]<use_token> + ~[t = a]<use_token>
+}
+```
+
+In `bad_double_move`, creating `use_token` neither moves nor reads `a`. At runtime lowering, however, the two splices expand to `consume(a) + consume(a)`, and Flurry's standard post-splice move checker rejects the second use of `a` because `a` was already moved by the first splice.
+
+| Runtime Lowering Stage | What Exists | Invariants Enforced |
+|---|---|---|
+| **Pre-splice (Elaboration / Comptime)** | Code values `< Ψ \|- T >`, `quote_templates`, `ComptimeSlots` | Stage isolation, single-hole rule, closed control boundaries, generator contracts, construction budgets |
+| **Splice & Template Expansion** | Fresh lexical bindings, substituted IR nodes, compiler-origin return wrappers | Port/type compatibility, `unsafe` site matching, simultaneous substitution, hygiene |
+| **Post-splice IIR & Verification** | Pure runtime IR (zero code values, zero `quote fn` entries) | Full type checking, `Once` move checking, deterministic `Drop` scheduling, effect/error rows, runtime program contracts |
+| **Codegen / Machine Code** | Standard lowered functions & control flow | Zero runtime metadata for CMTT quotations |
+
+---
+
+## Compiler Implementation Guide
+
+This section documents the internal compiler architecture, IR representations, elaboration invariants, value-indexed nominal mechanics, abstract-value interpreter rules, and comptime `self` state-frame rules implemented in `luna`.
+
+### Core Compiler Architecture, IR Entities, and Trait Dispatch Pipeline
+
+The compiler keeps six orthogonal dimensions strictly separated throughout elaboration and lowering:
+
+1. **Stage environment** (`comptime` vs. `runtime`);
+2. **Runtime binding context (`Ψ`)** (open ports, fixed captures, and default correspondences);
+3. **Code category** (`expr`, `pattern`, `arm`, or `quote fn` template);
+4. **Safety tier** (including `unsafe < Ψ |- R >` propagation from quotation to splice site);
+5. **Result contract** (result type `R`, error row `!E`, effect row `#Eff`, and program predicates);
+6. **Control interface** (closed boundaries for `'(...)`, `'<...>`, and `quote fn`).
+
+#### Quotation Construction vs. Splice Restoration
+
+- **On quotation (`'(...)`, `'<...>`):** The compiler constructs the contextual interface, records fixed captures and explicitly exposed ports, propagates `unsafe` if any operation inside the body requires `unsafe`, and enforces the closed control boundary (`DR-0019`) by rejecting any unclosed `return`, `break`, `continue`, or `resume` targeting an outer scope. Error rows (`!E`) and effect rows (`#Eff`) remain part of the quoted expression's result type `R` rather than being stripped or prematurely handled.
+- **On splice (`~<...>`, `~[...]<...>`):** The compiler recovers the code value's interface, verifies that splicing an `unsafe < Ψ |- R >` code value occurs inside an `unsafe` runtime context (or an enclosing `unsafe` quotation), validates the simultaneous substitution against all open ports and fixed dependencies, allocates fresh internal binding identities and distinct expansion spans for all body-local declarations, and inserts the resulting IR into the target program.
+- **Post-splice verification:** The spliced program always passes through stage, type, effect, reachability, and affine resource checking. Ordinary `Splice`-trait data conversion (lifting comptime data into runtime constants) is an orthogonal mechanism and **never** substitutes for CMTT code-splice interface checking.
+
+#### Key Internal Data Structures and Responsibilities
+
+| Compiler Structure | Location / Layer | Responsibility & Invariants |
+|---|---|---|
+| `ExpressionCodeInterface` | `SemanticPool` / FCU | Stores expression-code result type `R`, safety tier, open port list, fixed runtime dependencies, and default correspondence table |
+| `CodeFunctionSignature` | Elaboration / Signature DB | Full generator signature separating `CodeInput` entries into comptime data parameters vs. contextual code parameters |
+| `CodeInput` | `CodeFunctionSignature` | Discriminates data inputs (evaluated via comptime invocation) from code inputs (passing context witnesses without collapsing code to its runtime result type) |
+| `MethodSignature` | Trait & Inherent Method DB | Explicitly distinguishes ordinary callable methods from code-generator methods and preserves this category through generic substitution |
+| `quote_templates` | FCU | Stores checked `quote fn` templates (dumped as `(quote-template ...)`) outside the executable runtime function table |
+| `ComptimeSlots` | Comptime Generator Evaluator | Independent active data frame for generator locals, `var` updates, `let-else`/`match`, and `self` value-reference writebacks |
+
+#### Instantiation, Substitution, and Copy Budgets
+
+1. **Unified substitution entry point.** Generator instantiation substitutes all parameters and outputs through one unified entry point. A code parameter's runtime result type `R` is **never** mistaken for the parameter's own type `< Ψ |- R >`: both the result type and every binding type inside `Ψ` substitute together while preserving binding identities, open ports, and default connections.
+2. **Atomic failure semantics.** If any substitution step fails, no half-completed `ExpressionCodeInterface` or signature is ever published into `SemanticPool`.
+3. **Copy budget accounting.** Compilation budgets cover type-structure cloning, port-name tables, and connection tables alike, preventing exponential blowup in nested generic code generation.
+
+#### Method Category Separation and Trait Compatibility Pipeline
+
+- **Strict callable vs. generator separation.** Ordinary function summaries, protocol dispatch hooks, runtime interpreters, and IIR call lowering **must** obtain an ordinary callable `MethodSignature`; a generator method can never slip through these paths and have its contextual code interface erased.
+- **Dedicated code-signature branch in trait compatibility.** When checking whether an `impl` method satisfies a trait generator method, the compatibility checker runs a dedicated branch:
+  1. Compare data vs. code parameter categories for every parameter;
+  2. Verify contextual-interface alignment (open ports, fixed dependencies, and default connections);
+  3. Verify type equivalence across parameter, context, and result types while preserving normal-form heads (never expanding them).
+  Context identities and connection tables are **never** sent to PTC.
+- **Elaboration interface world vs. runtime artifacts.** Source-level static and value-receiver generator method declarations, implementation signature checks, and default body checks all support referencing `Self` and parent type parameters. Generation-stage members live exclusively in elaboration's interface world and are stripped from ordinary executable artifacts while leaving ordinary runtime and comptime methods on the same trait fully usable.
+- **Invocation-local environments.** Inherent static generator methods reuse implementation selection, evidence verification, and the shared generator argument pipeline. Parent `Type` parameters bind in an invocation-local environment rather than mutating shared generator declarations; signature substitution travels with the body and default-expression environment and restores the prior environment cleanly upon completion or failure.
+- **Static trait dispatch framing.** Static trait generator calls construct the public interface's input frame and check public `requires` first, map prepared inputs into the selected implementation's frame, run the implementation, remap the returned code back onto the public interface, and finally verify public `ensures`.
+- **Value-receiver and value-clause handling.** A `self` value receiver enters as the first input through the shared comptime data-preparation pipeline (evaluating once before remaining arguments while pre-inspection reads only type evidence), mutating the caller's slot via `ComptimeSlots` value-reference semantics without `*self` or `self.*`. Method value-clause domains live in the shared code signature with `Type` vs. comptime-value kinds preserved; trait parent value parameters remain abstract data bindings at definition time and materialize against their declared domains at call time; only `Type` captures enter type-equality assumptions. Generic `impl` blocks forward parent value parameters inferred from nominal subjects directly into the generator invocation environment.
+
+---
+
+### Value-Indexed Nominal Types, Generic `impl` Inference, and Partial Open-Record Coherence
+
+Modern Flurry code generation frequently dispatches on nominal types indexed by completed compile-time values (such as boolean flags, widths, or structured configuration records). `luna` integrates value-indexed nominal identities directly with inherent and trait generator selection, generic `impl` inference, and conservative coherence checking.
+
+#### 1. Concrete Value-Indexed Nominal Types and Disjoint Inherent Implementations
+
+Completed scalar and structured value indices form distinct nominal type identities. Two inherent `impl` blocks specializing a nominal type on distinct completed scalar indices do not overlap and can expose completely independent generator methods:
 
 ```flurry
 struct Flag where tag: bool {}
@@ -1747,6 +2792,7 @@ struct Flag where tag: bool {}
 impl Flag<true> {
     comptime fn build() -> <|- bool> { '(true) }
 }
+
 impl Flag<false> {
     comptime fn build() -> <|- bool> { '(false) }
 }
@@ -1756,10 +2802,38 @@ fn run() -> bool {
 }
 ```
 
-这一支持包括混合 Type／值子句、引用前序 Type 参数的值域、具名默认子句及字段默认值。具体布局入口重新检查值域，定宽整数索引不能通过截断进入声明域。不同已完成标量索引的 nominal 身份可用于具体 impl 的互斥判断；这不是把一般值运算或程序规格交给 PTC。newtype 已支持自身声明的值参数、依赖域和默认值，以及嵌套声明的父级 Type／值参数捕获。捕获参与类型身份和底层布局特化；成员的值域与默认值可以引用父级参数，显式实参仍取调用者环境。nominal 声明的一般程序前置规格仍有实现限制。
+Normative rules governing value-indexed nominal declarations:
 
+1. **Mixed `Type` and value clauses.** Structs, enums, and newtypes support arbitrary mixes of `Type` parameters and value parameters, value domains that depend on earlier `Type` parameters (e.g., `where T, value: T`), named default clauses, and default field initializers.
+2. **Concrete layout domain re-checking (no silent truncation).** Every concrete layout entry re-verifies every value argument against its declared domain. A fixed-width integer value index (such as `u8`) can **never** slip into its declared domain by truncating an out-of-range integer (`256` is rejected rather than silently wrapped to `0`).
+3. **Disjointness without PTC pollution.** Distinct completed scalar indices on the same nominal head (`Flag<true>` vs. `Flag<false>`) prove concrete `impl` disjointness directly by value identity. This never delegates general arithmetic equations or program-state specifications to PTC.
+4. **Newtype value parameters and nested parent capture.** Newtypes support their own value parameters, dependent domains, and default clauses, and nested nominal declarations capture their enclosing parent's `Type` and value parameters. Captured parent parameters participate in both nominal type identity and underlying layout specialization: member value domains and defaults may reference captured parent parameters, while explicit instantiation arguments still evaluate in the caller's environment. General program preconditions (`requires`) on nominal declarations retain implementation boundaries.
 
-泛型 impl 可以从 nominal subject 的参数位置推导已完成值，再将该值传入本次生成器 invocation 的环境：
+```flurry
+-- Mixed Type + value clause with a default value.
+struct Tagged where T, .tag: bool = false {
+    payload: T,
+}
+
+-- Newtype carrying a value index that participates in nominal identity.
+newtype Channel<active: bool> = u8;
+
+-- REJECTED: fixed-width integer index cannot enter `u8` via silent truncation.
+struct Lane where id: u8 {}
+comptime fn bad_lane() -> <|- bool> {
+    let _lane = Lane<256> {};
+    '(true)
+}
+
+-- REJECTED: duplicate concrete value-indexed impl on identical index `true`.
+impl Flag<true> {
+    comptime fn build() -> <|- bool> { '(false) }
+}
+```
+
+#### 2. Generic `impl` Inference from Nominal Subject Positions
+
+A generic `impl` block may quantify over a value parameter and infer its completed value directly from the corresponding argument position of the nominal subject, then bind that value inside the generator's invocation environment:
 
 ```flurry
 struct Flag where tag: bool {}
@@ -1775,116 +2849,347 @@ fn run() -> bool {
 }
 ```
 
-`tag` 的声明域随 impl 保存，匹配与证据重放都检查推导结果属于该域。混合 `T, tag: T` 的输入按声明顺序替换前序参数；它们不是一组默认属于 Type 的变量。固有生成器与 trait 生成器复用这一选择结果，捕获环境在每次 invocation 后恢复。普通实例方法的签名替换及物化同样保留值参数类别。
+Step-by-step selection and replay protocol:
 
-当前这里实现的是从 nominal 类型身份中的输入位置推导值。它不反解不透明 normal-form 函数，也不把算术或程序状态断言变成 PTC 命题；trait 实参中的直接值绑定现已可用于推导，完整记录型索引也可以作为一个值捕获。
+1. **Domain storage on `impl`.** The `impl` declaration records `tag`'s declared domain (`bool`) alongside its parameter kind (`value`, not `Type`).
+2. **Subject matching.** Calling `Flag<true>.build()` matches `Flag<true>` against `Flag<tag>`, deducing `tag = true` and verifying that `true` inhabits `bool`.
+3. **Ordered substitution for mixed `T, tag: T` clauses.** When an `impl` declares both type parameters and type-dependent value parameters (such as `where T, tag: T`), earlier parameters substitute in declaration order before later value domains are checked; value parameters are never treated as a uniform list of `Type` variables.
+4. **Evidence replay and environment restoration.** Both inherent generator dispatch and trait generator dispatch consume this verified selection result. Evidence replay re-checks that every deduced value satisfies its substituted domain. Upon completion or error of each generator invocation, the captured parent value environment is restored cleanly so successive invocations (`Flag<true>` followed by `Flag<false>`) never leak bindings across calls.
+5. **Consistency with ordinary instance methods.** Ordinary runtime and comptime instance methods on the same value-indexed `impl` preserve value-parameter kinds identically throughout signature substitution and materialization.
 
+**Explicit boundary:** This inference matches direct value positions inside nominal type identities. It does **not** invert opaque normal-form type functions (e.g., it will not solve `SomeOpaqueTypeFn(tag) == T` for `tag`), and it never converts arithmetic or program-state assertions into PTC propositions.
 
-值参数也可以只从 trait 实参取得，不必出现在 nominal subject 中：
+```flurry
+-- REJECTED: inference does not invert an opaque normal-form head to solve for `tag`.
+pure comptime fn Wrap<x: bool> -> Type { Flag<x> }
+
+trait Inspect { comptime fn check() -> <|- bool>; }
+
+-- Impl matching an opaque normal-form application cannot reverse-infer `tag` from `Flag<true>`.
+impl Inspect for Wrap<tag> where tag: bool {
+    comptime fn check() -> <|- bool> { '(tag) }
+}
+```
+
+#### 3. Trait-Argument Value Inference and Multi-Position Consistency
+
+A value parameter does not have to appear inside the nominal subject at all—it may be inferred solely from the trait's own value arguments, and an entire completed record index may be captured as a single value:
 
 ```flurry
 trait Build where flag: bool {
     comptime fn build() -> <|- bool>;
 }
+
 struct Host {}
+
 impl Build<flag> for Host where flag: bool {
     comptime fn build() -> <|- bool> { '(flag) }
 }
+
 fn run() -> bool {
     ~<Host.as(Build<true>).build()>
         and not ~<Host.as(Build<false>).build()>
 }
 ```
 
-同一绑定出现在多个索引位置时，所有位置必须一致。匹配记录型索引时，值字段的身份检查与 Type 字段的类型证明分开；后者保留在选择证据中，重放不能仅检查最终替换列表而跳过原始查询。`T, value: T` 的值域在类型输入推导完成后检查。
+Normative matching rules for trait-argument and record-index inference:
 
-对尚未确定的值关系，impl 一致性检查保守地允许其可能相交，再尝试利用 subject 与类型约束证明互斥。例如两个不同结构类型各自实现 `Build<flag>` 不需要引入值方程；同一 subject 的潜在重叠不能因此被放行。不反解任意 comptime 计算，也不向 PTC 添加程序谓词。
+- **Multi-position consistency.** When the same value parameter appears in multiple index positions (for example, in both the nominal subject `Flag<flag>` and the trait argument `Build<flag>`), **every** occurrence must match the exact same completed value; any discrepancy rejects the `impl` candidate.
+- **Separation of value-field identity vs. `Type`-field proof.** When matching a structured record index containing both value fields and `Type` fields, value-field identity checks are kept distinct from `Type`-field type proofs. Type proofs remain attached to the selection evidence, and evidence replay re-verifies the original query rather than trusting only the final substitution list.
+- **Deferred dependent-domain verification.** For mixed clauses like `where T, value: T`, the value domain `T` is verified immediately after type-input inference completes.
 
+```flurry
+trait MatchPair where a: bool, b: bool {
+    comptime fn ok() -> <|- bool>;
+}
 
-实现选择层现可利用部分开放记录的固定字段证明互斥。例如两个记录索引都含尚待推导的 `value` 字段，但嵌套的 `tag` 字段分别固定为 `true`、`false`，这两个实现可以共存。未知字段仍保留可能相交；不透明值计算不能被当成已知常量。选择证据和一致性证明都由原始声明重新构造并校验。
+struct PairHost {}
 
-impl 头部也可以通过 comptime 调用组装这样的开放记录。调用搬运尚未具体化的输入，返回值保留原声明身份；实现选择随后从记录字段推导这些输入。
+impl MatchPair<flag, flag> for PairHost where flag: bool {
+    comptime fn ok() -> <|- bool> { '(flag) }
+}
+
+-- VALID: both positions agree (`flag = true`).
+fn pair_ok() -> bool {
+    ~<PairHost.as(MatchPair<true, true>).ok()>
+}
+
+-- REJECTED: `a = true` and `b = false` disagree for single parameter `flag`.
+fn bad_pair() -> bool {
+    ~<PairHost.as(MatchPair<true, false>).ok()>
+}
+```
+
+#### 4. Conservative Coherence Checking and Partial Open-Record Disjointness
+
+When checking coherence across multiple `impl` blocks whose value arguments contain unresolved value parameters, Flurry enforces strict soundness without pushing arbitrary value equations into PTC:
+
+1. **Conservative overlap assumption.** For unresolved value relations, coherence conservatively assumes two value expressions *might* intersect unless proven disjoint by structure, and then attempts to prove disjointness using the nominal subject and type constraints. For example, two distinct structs `HostA` and `HostB` can each implement `Build<flag>` without needing any value equation, whereas two potentially overlapping `impl` blocks for the same `Host` are rejected.
+2. **Partial open-record fixed-field disjointness.** The implementation-selection and coherence layer can prove two `impl` blocks disjoint using **fixed scalar fields inside partially open records**. Suppose two record indices both contain an uninstantiated `value` field, but their nested `tag` fields are concretely fixed to `true` and `false` respectively: the two implementations are provably disjoint and may coexist cleanly. Unknown fields remain conservatively overlapping, and opaque value computations are never treated as known constants. Both selection evidence and coherence proofs are reconstructed and verified from the original declarations.
+3. **Open-record assembly in `impl` headers.** An `impl` header may invoke a comptime helper to assemble such a partially open record while carrying uninstantiated value parameters with their original declaration identities intact:
 
 ```flurry
 comptime fn settings(...properties: T) -> T where T { properties }
+
 typealias Settings = (settings { tag: true, enabled: true })'type;
-trait Build where mode: Settings { comptime fn build() -> <|- bool>; }
+
+trait Build where mode: Settings {
+    comptime fn build() -> <|- bool>;
+}
+
 struct Host {}
+
 impl Build<(settings { tag: true, enabled: flag })> for Host where flag: bool {
     comptime fn build() -> <|- bool> { '(flag) }
 }
+
 impl Build<(settings { tag: false, enabled: flag })> for Host where flag: bool {
     comptime fn build() -> <|- bool> { '(not flag) }
 }
+
 fn run() -> bool {
     ~<Host.as(Build<(settings { tag: true, enabled: true })>).build()>
         and ~<Host.as(Build<(settings { tag: false, enabled: false })>).build()>
 }
 ```
 
-这里执行的是记录组装，不是反解一个不透明 normal-form 头。嵌套组装和同一输入的多次使用保留相同身份；若两个使用位置给出不一致的具体值，该 impl 不适用。
+Why this is sound and distinct from opaque inversion:
 
+- Evaluating `settings { tag: true, enabled: flag }` performs **forward record assembly** using the abstract-value interpreter (preserving `flag`'s declaration identity inside the `enabled` field), rather than attempting to invert an opaque normal-form head.
+- Nested record assembly and repeated appearances of the same parameter (`flag`) preserve identical parameter identity across fields; if two fields carrying the same `flag` receive conflicting concrete values at a lookup site, that `impl` does not match.
 
-值索引 nominal 类型也可通过实际 comptime 调用构造、返回和保存：
+#### Coherence & Inference Decision Matrix
+
+| Scenario | Coherence / Selection Result | Rationale |
+|---|---|---|
+| `impl Flag<true>` + `impl Flag<false>` | Disjoint (accepted) | Distinct completed scalar indices |
+| `impl Build<flag> for HostA` + `impl Build<flag> for HostB` | Disjoint (accepted) | Distinct nominal subjects; no value equation needed |
+| `impl Build<flag> for Host` + `impl Build<true> for Host` | Overlap (rejected) | Unresolved `flag` may equal `true` on same `Host` |
+| `impl Build<(settings { tag: true, enabled: flag })>` + `impl Build<(settings { tag: false, enabled: flag })>` for `Host` | Disjoint (accepted) | Fixed field `tag` differs (`true` vs. `false`) inside partially open record |
+| Two open records differing only in opaque comptime calls `f(flag)` vs. `g(flag)` | Conservative overlap (rejected) | Opaque value computations are never treated as known constants or inverted |
+| Same `flag` in two record fields matched against `(true, false)` | Non-matching candidate | Multi-position identity check rejects inconsistent concrete bindings |
+
+---
+
+### Value-Indexed Materialization and Abstract-Value Invocation Infrastructure
+
+#### 1. Value-Indexed Nominal Construction, Constant Materialization, and `comptime_vm` Execution
+
+Value-indexed nominal types are not restricted to phantom marker tags—they can be constructed, returned from `comptime fn`, stored in module or local `const` declarations, projected by field, and executed inside `comptime_vm`:
 
 ```flurry
 struct Flag where tag: bool { value: bool }
+
 comptime fn make() -> Flag<true> { Flag<true> { value: true } }
+
 const saved = make();
 const result = saved.value;
+
 comptime fn run() -> bool { result }
 ```
 
-常量物化、生成器字段推导和 `comptime_vm` 解释执行复用保留 Type／值类别的布局替换。具体值进入解释器时还要检查声明域；即使没有任何字段，错误的索引也不能被空布局掩盖。定义期字段推导则允许合法的抽象参数，不把它误作已经完成的具体值。这个支持同样覆盖 enum payload 和带值参数的 trait 分派；它不取消 runtime 使用常量时的 Splice 要求。
+Unified layout-substitution and domain-validation guarantees across all three execution consumers:
 
+1. **Shared kind-preserving layout substitution.** Constant materialization, generator field inference, and `comptime_vm` interpretation all share the same layout-substitution engine that preserves the exact distinction between `Type` arguments and comptime value arguments.
+2. **Domain re-checking even on zero-field structs.** Whenever a concrete value-indexed nominal value enters the interpreter or constant materializer, every value argument is validated against its declared domain. Even if a struct has zero fields (empty runtime layout), an out-of-domain value index (such as an out-of-range integer for a `u8` index) is never masked by an empty layout.
+3. **Definition-site abstract parameter tolerance.** During definition-site field inference inside a generic declaration (where `tag` is still an abstract value parameter), the checker permits valid abstract parameters without misclassifying them as completed concrete values.
+4. **Enum payloads and value-parameterized trait dispatch.** The exact same substitution and domain-checking rules govern enum variants carrying value-indexed payloads and trait dispatch over value-indexed trait arguments.
+5. **Runtime `Splice` boundary unchanged.** Materializing a value-indexed nominal constant in comptime does **not** waive the ordinary `Splice` protocol requirement when lifting that constant into runtime code.
 
-抽象值 invocation 的解释器基础现已加入：调用宿主可以显式提供声明身份及类型域，解释器据此接收不透明数据输入。输入可以被传递、封装到记录并再次投影；提供错误类型域、未授权身份或把 Type 输入冒充数据输入都会被拒绝。需要观察实际值的条件、标量比较和判别模式不会据此选择结果，已完成常量导出也拒绝包含这类输入的对象。其 dump 保留声明身份与类型域。
+```flurry
+-- Value-indexed enum payload materialized and inspected at comptime.
+enum Packet where compact: bool {
+    empty,
+    flag(Flag<compact>),
+}
 
-源码 elaboration 已接入当前声明的值参数作用域；调用成功或失败后恢复原来的局部环境。结果回传只在明确的声明域授权下生成带原参数身份的残余值，不能通过已完成常量或普通 invocation 快照导出接口逃逸。当前支持数据搬运和组装：需要按未知值选择分支时会报告未决，Type 结果调用已接入同一调度器：可以接收并传递抽象数据，返回经原有类型检查接受的结果；仍不能按未知数据选择类型，也不能据此执行任意符号算术。上述开放记录源码验收已启用。已知左侧的布尔短路遵守普通求值顺序：`true and flag`、`false or flag` 可以原样传递抽象输入，`false and …`、`true or …` 不求值右侧。未知左侧、逻辑取反、数值运算和模式守卫需要观察数据，报告 `AbstractValueUnresolved`；不能借右侧常量猜测结果，也不能跳过未知守卫选择后续 arm。
+comptime fn make_packet() -> Packet<true> {
+    Packet<true>.flag(Flag<true> { value: true })
+}
 
+comptime fn read_packet() -> <|- bool> {
+    let pkt = make_packet();
+    let ok = pkt match {
+        .flag(inner) => inner.value,
+        .empty => false,
+    };
+    '(ok)
+}
 
-类型计算不会仅因捕获抽象数据就被拒绝。例如，下面的字段类型计算不观察 `tag`，可以在泛型声明检查时完成：
+-- REJECTED: empty layout does not hide an invalid value index domain.
+struct EmptyIndexed where level: u8 {}
+
+comptime fn bad_empty_index() -> EmptyIndexed<300> {
+    EmptyIndexed<300> {}
+}
+```
+
+#### 2. Abstract-Value Invocation Interpreter Host
+
+To support open-record assembly inside `impl` headers and generic type computations that pass value parameters through comptime helpers without inspecting them, `luna` includes an abstract-value invocation host inside the comptime interpreter:
+
+1. **Explicit authorization via declaration identity and domain.** The invocation host supplies each abstract input explicitly as a pair of `(declaration_identity, declared_type_domain)`. The interpreter accepts the input only as an opaque value inhabiting that domain.
+2. **Permitted structural operations on opaque abstract values.** An abstract value may be:
+   - Bound to local variables and passed across comptime function arguments;
+   - Placed into tuples, structs, enums, or anonymous records (including `...properties` record collectors);
+   - Projected back out of tuples or records while preserving its exact original declaration identity and domain;
+   - Returned as a residual value to an authorized host caller.
+3. **Strict rejection of unauthorized or invalid inputs.** The interpreter rejects:
+   - Any abstract input whose supplied value violates its declared type domain;
+   - Any reference to an unauthorized or undeclared identity;
+   - Any attempt to pass a `Type` argument masquerading as an abstract data value (or vice versa).
+4. **No observation of opaque data.** Operations that require inspecting the concrete runtime/comptime value—including `if`/`when` branching on an abstract condition, scalar equality or ordering comparisons, arithmetic, and discriminant `match` inspection—refuse to guess a result and report `AbstractValueUnresolved`.
+5. **No leakage into completed constants.** Completed-constant export rejects any value containing residual abstract inputs. Diagnostic dumps preserve both the declaration identity and the type domain of every abstract value node.
+
+#### 3. Source Elaboration Integration and `Type`-Result Scheduling
+
+Source elaboration connects directly to the active declaration's value-parameter scope when evaluating comptime calls inside generic headers, type expressions, and `impl` clauses:
+
+- Upon entering a scoped evaluation, the active declaration's value parameters are registered as authorized abstract inputs; upon completion or failure, the prior local environment is restored atomically.
+- Residual abstract values may be returned **only** under explicit declaration-domain authorization—they can never escape through completed-constant materialization or ordinary invocation snapshot exports.
+- Calls returning `Type` execute on the exact same scheduler: they may receive and forward abstract data arguments and return any `Type` accepted by normal type checking, while still refusing to branch on unknown data to select between types or perform arbitrary symbolic arithmetic.
+- Open-record source acceptance (such as `impl Build<(settings { tag: true, enabled: flag })> for Host where flag: bool`) runs directly on this infrastructure.
+
+#### 4. Short-Circuit Boolean Semantics with Abstract Inputs
+
+When evaluating boolean `and` and `or` expressions involving abstract `bool` inputs, the interpreter strictly follows ordinary left-to-right short-circuit evaluation order without speculative lookahead:
+
+| Expression (with abstract `flag: bool`) | Left Operand Known? | Right Operand Evaluated? | Interpreter Outcome | Rationale |
+|---|---|---|---|---|
+| `true and flag` | Yes (`true`) | Yes (returns `flag`) | Residual abstract `flag` | Identity law under left-to-right semantics; returns `flag` verbatim |
+| `false or flag` | Yes (`false`) | Yes (returns `flag`) | Residual abstract `flag` | Identity law under left-to-right semantics; returns `flag` verbatim |
+| `false and <expr>` | Yes (`false`) | **No** (short-circuited) | Concrete `false` | Right operand is never evaluated, even if it references `flag` or diverges |
+| `true or <expr>` | Yes (`true`) | **No** (short-circuited) | Concrete `true` | Right operand is never evaluated, even if it references `flag` or diverges |
+| `flag and false` | **No** (abstract LHS) | Not reached | `AbstractValueUnresolved` | Cannot peek at RHS constant to guess `false` when LHS is unknown |
+| `flag or true` | **No** (abstract LHS) | Not reached | `AbstractValueUnresolved` | Cannot peek at RHS constant to guess `true` when LHS is unknown |
+| `not flag` | **No** (abstract operand) | N/A | `AbstractValueUnresolved` | Logical negation observes the boolean value |
+| `n + 1` (abstract `n`) | **No** | N/A | `AbstractValueUnresolved` | Arbitrary symbolic arithmetic is not performed by the abstract-value evaluator |
+| `match` / `if` guard on `flag` | **No** | N/A | `AbstractValueUnresolved` | Never skips an unknown guard to fall through to a later `match` arm |
+
+#### 5. Non-Observing vs. Observing Type Computations
+
+A `Type`-producing comptime function is **not** rejected merely because an abstract value parameter is in scope or passed as an argument. If the function's execution never observes the abstract value, type checking succeeds at generic declaration time:
 
 ```flurry
 comptime fn Payload(flag: bool) -> Type { bool }
-struct Flag where tag: bool { value: Payload(tag) }
+
+struct Flag where tag: bool {
+    value: Payload(tag),
+}
 ```
 
-若正文改为 `if flag { bool } else { bool }`，当前解释执行仍报告未决；即使两个分支文本相同，也不据此绕过条件求值。这个入口不放宽 Type 描述中的开放值索引检查，也不展开 normal-form 的头。
+Step-by-step comparison of non-observing vs. observing bodies:
 
+1. **Accepted (non-observing):** In `Payload(tag)` above, `tag` is passed into `Payload` as an authorized abstract `bool`. The body immediately returns `bool` without branching on or comparing `flag`, so `Flag<tag>.value` resolves cleanly to `bool` during generic declaration checking.
+2. **Rejected (observing, even with syntactically identical branches):** If `Payload` is rewritten as:
 
-值引用接收者通过生成阶段的数据环境修改调用者对象，然后返回独立的代码值：
+```flurry
+-- REJECTED during generic declaration checking: observes abstract `flag`.
+comptime fn ObservingPayload(flag: bool) -> Type {
+    if flag { bool } else { bool }
+}
+
+struct BadFlag where tag: bool {
+    value: ObservingPayload(tag),
+}
+```
+
+the interpreter reports `AbstractValueUnresolved` upon reaching `if flag`. Even though both branches happen to contain the identical text `bool`, the evaluator never bypasses condition evaluation by comparing branch syntax.
+3. **Invariant preservation:** This abstract-value entry point never relaxes open value-index checks inside `Type` descriptions and never expands normal-form heads (`PureHead<tag>` remains unexpanded).
+
+#### Abstract-Value Infrastructure Summary Matrix
+
+| Operation on Abstract Input `v` | Allowed? | Result / Error |
+|---|---|---|
+| Pass `v` to another `comptime fn` | Yes | Preserves `(decl_id, domain)` |
+| Pack `v` into tuple / struct / anonymous record | Yes | Residual aggregate containing `v` |
+| Project field `r.enabled` holding `v` | Yes | Recovers `v` with original `(decl_id, domain)` |
+| `true and v` / `false or v` | Yes | Returns `v` unchanged |
+| `false and v` / `true or v` | Yes | Short-circuits to `false` / `true` without touching `v` |
+| `v and false` / `v or true` / `not v` | Rejected | `AbstractValueUnresolved` |
+| `if v { ... } else { ... }` (even identical arms) | Rejected | `AbstractValueUnresolved` |
+| Pattern discriminant / guard observing `v` | Rejected | `AbstractValueUnresolved` |
+| Export residual `v` into finalized `const` | Rejected | Unresolved abstract value cannot freeze as final constant |
+| Pass `Type` value into abstract data slot | Rejected | Kind mismatch (`Type` vs. data domain) |
+
+---
+
+### Comptime `self` Value-Reference Mutation, Snapshots, Entry `'old`, Budgets, and Data `'tuple_enumerate`
+
+#### 1. Value-Reference `self` Mutation Returning Independent Quoted Code
+
+In the comptime stage, generator methods mutate caller-owned compile-time objects through `self` value-reference semantics—never through `*self`, `.ref`, or `.*` pointers—and return an independent quoted code value capturing the frozen result:
 
 ```flurry
 struct Builder { flag: bool }
+
 impl Builder {
-    comptime fn build(self) -> <|-bool> {
+    comptime fn build(self) -> <|- bool> {
         self.flag = true;
         let flag = self.flag;
         '(flag)
     }
 }
-comptime fn build_code() -> <|-bool> {
+
+comptime fn build_code() -> <|- bool> {
     var builder = Builder { flag: false };
     let code = builder.build();
     if builder.flag { code } else { '(false) }
 }
+
 fn run() -> bool { ~<build_code()> }
 ```
 
-值引用 `self` 直接更新 `var builder` 或其嵌套字段的生成期存储，返回的 quote 保存读取到的布尔值。comptime 阶段不使用 `*self`、`.ref` 或 `.*` 指针；trait 分派按值引用转发同一个接收者位置，公开前置／后置条件仍在公开接口的参数环境中检查。运行时指针不能作为生成器数据传入，也不能成为无上下文 quote 的运行时结果。
+Step-by-step execution trace of `run()`:
 
+1. `var builder = Builder { flag: false };` allocates a comptime slot in `build_code`'s `ComptimeSlots` frame with `flag = false`.
+2. `builder.build()` binds `self` by comptime value reference directly to `builder`'s active slot (evaluating the receiver expression once).
+3. Inside `build`, `self.flag = true;` updates `builder.flag` directly in generation-stage storage.
+4. `let flag = self.flag; '(flag)` reads the boolean `true`, freezes it as an immutable scalar snapshot inside the returned quotation `<|- bool>`, and returns that code value independently of `builder`'s storage.
+5. Back in `build_code`, `if builder.flag` observes `true` (reflecting the writeback from `build`) and returns `code`, so `~<build_code()>` evaluates to `true` at runtime.
 
-局部值拷贝保留原始快照，而值引用接收者只修改对应可变位置：
+Nested field mutation and trait forwarding follow the identical place-forwarding rule:
+
+```flurry
+struct Inner { ready: bool }
+struct Outer { inner: Inner }
+
+trait Activator {
+    comptime fn activate(self) -> <|- bool>;
+}
+
+impl Activator for Outer {
+    comptime fn activate(self) -> <|- bool> {
+        self.inner.ready = true;
+        let ready = self.inner.ready;
+        '(ready)
+    }
+}
+
+comptime fn run_nested() -> <|- bool> {
+    var outer = Outer { inner: Inner { ready: false } };
+    let code = outer.as(Activator).activate();
+    if outer.inner.ready { code } else { '(false) }
+}
+```
+
+- Trait dispatch forwards the **exact same** receiver storage place by value reference while checking public `requires` and `ensures` contracts in the public trait interface's parameter environment.
+- Runtime pointers (`*T`) can neither enter a generator as compile-time data nor be returned as the runtime result of a context-free quotation `<|- *T>`.
+
+#### 2. Local Copy Snapshots vs. Mutable Place Updates
+
+Assigning a comptime struct into a `let` local copies its current value into an independent snapshot; subsequent `self` value-reference updates to the original `var` place do not alter that snapshot:
 
 ```flurry
 struct Flag { value: bool }
+
 impl Flag {
     comptime fn enable(self) {
         self.value = true;
     }
 }
-comptime fn build_snapshot() -> <|-bool> {
+
+comptime fn build_snapshot() -> <|- bool> {
     var flag = Flag { value: false };
     let saved = flag;
     flag.enable();
@@ -1893,20 +3198,61 @@ comptime fn build_snapshot() -> <|-bool> {
 }
 ```
 
-`var` 绑定可以重新绑定，也可以作为值引用 `self` 方法的接收者；`let` 绑定保留独立快照，不随原绑定后续修改而改变。读取产生的普通值可以进入 quote；`.ref` 与 `.*` 等指针操作只能在 runtime 或 quote 主体内使用，不能在生成器数据求值中执行。
+Here `saved.value` remains `false` while `flag.value` becomes `true`, so `build_snapshot()` produces `'(true)`.
 
+#### Comptime Storage vs. Runtime Pointer Semantics Comparison
 
-同样地，在元组或结构体中保存值只会保留当时快照，需要跨函数更新对象时应通过值引用 `self` 显式传入目标位置，或在 `var` 结构字段上调用方法。含 runtime 指针字段的名义数据不被生成器数据域接纳，也不会被转成可冻结常量。聚合中同时出现回调时，仍检查回调的捕获图；不能让可变捕获或 runtime 回调绕过既有边界。
+| Operation / Binding | Permitted in Comptime Generator Data? | Shares Live Storage with Source? | Notes |
+|---|---|---|---|
+| `var x = S { ... };` | Yes | Owns mutable slot | Reassignable; valid receiver for mutating `self` methods |
+| `let saved = x;` | Yes | **No** (independent snapshot) | Subsequent mutations to `x` never change `saved` |
+| `x.method()` (`comptime fn method(self)`) | Yes | **Yes** (value-reference writeback) | Directly updates `x` or nested fields in `ComptimeSlots` |
+| `(x, y)` or `Wrapper { item: x }` | Yes (if data domain valid) | **No** (stores snapshot at construction) | To mutate in place across calls, pass target via `self` or invoke on `var` field |
+| `x.ref` / `ptr.*` | **Rejected** in comptime evaluation | N/A | Legal only in runtime code or inside quoted runtime bodies `'(...)` |
+| Nominal struct containing `*T` field | **Rejected** in generator data domain | N/A | Cannot enter comptime data or freeze into constants |
+| Aggregate containing comptime callbacks | Yes (subject to capture-graph checks) | Shared closure node within invocation | Capture graph still recursively checked; rejects disallowed mutable/runtime leaks |
 
+Notice the crucial consequence for aggregates:
 
-生成器后置条件中的入口快照保留接收者进入本次调用时的值，即使正文通过值引用 `self` 修改了它：
+- Placing a comptime value inside a tuple or struct captures only its snapshot at that instant—it does **not** create a hidden reference back to the original local. Whenever an object must be updated across helper calls, either invoke a `comptime fn(self)` method on a `var` binding (or `var` struct field) or return the updated value explicitly.
+- Nominal types containing runtime pointer fields are never accepted into the generator data domain and never frozen into compile-time constants.
+- When an aggregate combines data fields with comptime callbacks, capture-graph validation still traverses every callback inside the aggregate; wrapping a callback in a struct or tuple can never bypass mutable-capture or runtime-callback boundaries.
+
+#### Rejected Counter-Examples for Comptime Value References and Pointers
+
+```flurry
+-- REJECTED: taking `.ref` or dereferencing `.*` during comptime generator evaluation.
+comptime fn bad_comptime_ref() -> <|- bool> {
+    var flag = Flag { value: false };
+    let ptr = flag.ref;
+    let v = ptr.*.value;
+    '(v)
+}
+
+-- REJECTED: nominal data with a runtime pointer field cannot enter generator data domain.
+struct PtrHolder { ptr: *bool }
+
+comptime fn bad_ptr_data(h: PtrHolder) -> <|- bool> {
+    '(true)
+}
+
+-- REJECTED: returning a runtime pointer as a context-free quote result from comptime data.
+comptime fn bad_context_free_ptr() -> <|- *bool> {
+    var local = true;
+    '(local.ref)
+}
+```
+
+#### 3. Entry `'old` Snapshots on Comptime `self` Receivers in Generator Postconditions
+
+When a comptime generator method mutates its receiver via `self` value reference, postconditions (`ensures`) may inspect `self'old` to compare the receiver's exit state against its exact state upon entering that invocation:
 
 ```flurry
 struct Flag { value: bool }
+
 impl Flag {
-    comptime fn build(self) -> <|-bool>
-        where ensures self.value and not self'old.value
-    {
+    comptime fn build(self) -> <|- bool>
+        where ensures self.value and not self'old.value {
         self.value = true;
         '(self.value)
     }
@@ -1918,22 +3264,78 @@ fn run() -> bool {
 }
 ```
 
-这里 `self'old.value` 为 `false`，返回时的 `self.value` 为 `true`。聚合参数与接收者的入口字段也保持原值。嵌套调用和 trait 分派分别保存自己的入口值，不会覆盖外层的快照。入口复制消耗同一 invocation 预算，并检查存储仍具有有效的构造责任。
+In `run()`:
 
-活动数据的读取、接收者更新后的位置写回和 trait 方法转发也消耗 invocation 预算。转发保留共享值引用接收者与回调身份，不等同于语言级 Copy；预算耗尽或存储责任无效时拒绝本次生成，不发布部分刷新的快照。
+1. Upon entering `f.build()`, the evaluator captures an independent entry snapshot of `self` with `self'old.value == false`.
+2. The method body updates `self.value = true;` and constructs `'(true)`.
+3. Before returning `code`, `ensures self.value and not self'old.value` evaluates `true and not false`, succeeding cleanly.
 
+Multi-level and aggregate `'old` guarantees:
 
-生成器的 `tuple_enumerate` 也可遍历数据元组。每次迭代的元素绑定按值访问，循环体可以通过局部 `var` 绑定或值引用 `self` 方法按执行顺序累积状态；元素绑定本身不可重新赋值。
+- Aggregate parameters and receiver fields preserve their full entry field values in `'old` snapshots.
+- Nested generator method calls and trait dispatches each maintain their own independent entry snapshot frame: an inner call's `self'old` never overwrites or aliases an outer call's `self'old`.
+- Capturing an entry snapshot draws from the active invocation budget and verifies that the underlying storage slot still holds valid construction responsibility.
+
+```flurry
+struct CounterPair { low: u8, high: u8 }
+
+impl CounterPair {
+    comptime fn bump_low(self) -> <|- u8>
+        where ensures self.low == self'old.low + 1 and self.high == self'old.high {
+        self.low += 1;
+        let current = self.low;
+        '(current)
+    }
+
+    comptime fn bump_both(self) -> <|- u8>
+        where ensures self.low == self'old.low + 1 and self.high == self'old.high + 1 {
+        let _ = self.bump_low();
+        self.high += 1;
+        let total = self.low + self.high;
+        '(total)
+    }
+}
+
+-- REJECTED at invocation: `f` starts with `value: true`, violating `not self'old.value`.
+fn bad_old_entry() -> bool {
+    const code = do { var f = Flag { value: true }; f.build() };
+    ~<code>
+}
+```
+
+#### 4. Unified Invocation Budget and Atomic Rollback Accounting
+
+Every operation that accesses or transforms live comptime state inside a generator invocation draws from a single unified invocation budget and respects strict storage-responsibility checks:
+
+| Operation in Generator Invocation | Draws from Invocation Budget? | Preserves Shared Identity? | On Failure / Budget Exhaustion |
+|---|---|---|---|
+| Active-data reads from `ComptimeSlots` | Yes | Reads active slot | Aborts without partial publish |
+| `self` value-reference place writebacks | Yes | Updates caller slot | Rolls back frame; no partial flush |
+| Trait method forwarding (`self` & callbacks) | Yes | Preserves receiver place & callback node identity (not language-level `Copy`) | Restores outer frame & snapshots |
+| Entry `'old` snapshot capture | Yes | Independent snapshot copy | Rejects if storage responsibility invalid |
+| `while` / `inline for` iterations & code copies | Yes (plus 100,000 cap per range) | Per-iteration fresh bindings | Aborts without emitting partial IR |
+| Type-structure, port-name, & connection-table cloning | Yes | Preserves port/correspondence witnesses | No half-completed interface published |
+
+Crucial semantic boundary: forwarding a shared value-reference receiver or callback identity across nested generator or trait calls is **not** equivalent to granting language-level `Copy` to the underlying type. If the invocation budget is exhausted or storage responsibility becomes invalid at any step, the entire generation fails atomically without publishing partially flushed state snapshots.
+
+#### 5. Data-Tuple `'tuple_enumerate` in Generators
+
+In addition to enumerating tuples of booleans to conditionally wrap code, a generator's `inline for ... in tuple'tuple_enumerate` loop iterates directly over compile-time data tuples—supporting sequential state accumulation via local `var` bindings or `self` value-reference methods:
 
 ```flurry
 struct Pair { first: bool, second: bool }
+
 impl Pair {
     comptime fn flip(self, pick_first: bool) {
-        if pick_first { self.first = not self.first; }
-        else { self.second = not self.second; }
+        if pick_first {
+            self.first = not self.first;
+        } else {
+            self.second = not self.second;
+        }
     }
 }
-comptime fn toggle() -> <|-bool> {
+
+comptime fn toggle() -> <|- bool> {
     var pair = Pair { first: false, second: false };
     let steps = (true, false, true);
     inline for pick_first in steps'tuple_enumerate {
@@ -1944,4 +3346,670 @@ comptime fn toggle() -> <|-bool> {
 }
 ```
 
-这里 `pair.first` 被翻转两次，`pair.second` 被翻转一次。循环不会为元素引入 comptime 指针，也不能把 runtime 指针通过 quote 导出。
+Execution trace of `toggle()`:
+
+1. `steps` evaluates once to `(true, false, true)`.
+2. Iteration 0 (`pick_first = true`): `pair.first` flips `false -> true`.
+3. Iteration 1 (`pick_first = false`): `pair.second` flips `false -> true`.
+4. Iteration 2 (`pick_first = true`): `pair.first` flips `true -> false`.
+5. After the loop, `not pair.first and pair.second` evaluates to `not false and true` (`true`), and `'(result)` freezes `true` into the returned code.
+
+Normative guarantees for data-tuple `'tuple_enumerate`:
+
+- Each iteration binds its element **by value** at that tuple position's exact static type (heterogeneous tuples are preserved per element rather than widened to a common supertype).
+- The loop element binding itself is non-reassignable; mutable accumulation happens on outer `var` bindings or via `self` value-reference methods.
+- Unrolling `'tuple_enumerate` never introduces comptime pointers for tuple elements and never allows runtime pointers to be exported through returned quotations.
+
+```flurry
+-- REJECTED: the `inline for` element binding cannot be reassigned.
+comptime fn bad_reassign_elem() -> <|- bool> {
+    let steps = (true, false);
+    inline for pick_first in steps'tuple_enumerate {
+        pick_first = false;
+    }
+    '(true)
+}
+```
+
+---
+
+### End-to-End CMTT Elaboration, Stage-Crossing, and Verification Matrices
+
+To aid both compiler contributors implementing CMTT passes in `luna` and library authors writing generators and `quote fn` templates, this section consolidates the phase-by-phase compilation pipeline, stage-crossing boundaries, control-flow isolation rules, and call-routing interactions established throughout this chapter.
+
+#### 1. Eight-Phase CMTT Compilation Pipeline
+
+| Phase | Primary Inputs | Primary Outputs | Core Invariants & Failure Semantics |
+|---|---|---|---|
+| **1. Parsing & Syntactic Disambiguation** | Source tokens (`'(...)`, `'<...>`, `~<...>`, `~[...]<...>`, `< Ψ \|- T >`, `< T -\| Ψ >`, `quote fn`) | AST with distinct expression-quote, pattern-quote, splice, and `quote fn` nodes | Comma-separated bindings and simultaneous substitutions; pattern-splice operand parsed as a comptime expression; `quote` + `comptime` on the same declaration rejected |
+| **2. Definition-Site Elaboration** | Uncalled `comptime fn` generators, generator trait/inherent methods, `quote fn` templates | Checked `CodeFunctionSignature`, `MethodSignature`, `ExpressionCodeInterface`, FCU `quote_templates` | Checks **all** branches (including unselected `if`/`when`/`match`, empty `inline for`, and overridden defaults), closed control boundaries (`DR-0019`), single-hole rule per quote/`quote fn` body, trait precondition non-strengthening, and `unsafe` propagation; never executes generator bodies |
+| **3. Static Type Evidence Pre-Inspection** | Call-site argument lists (inherent literals, named fns, owned fields, blocks, `match` arms, spreads, properties, explicit clauses, NF apps) | Partial/complete candidate type & value-clause evidence | Evaluates **zero** producers, callbacks, conditions, guards, or defaults; never defaults unsuffixed numeric literals; never expands normal-form heads; never leaks inference variables into `SemanticPool` |
+| **4. Comptime Invocation & `ComptimeSlots`** | Completed comptime data args, code witnesses, `self` value-ref slots, abstract-value host inputs | Frozen comptime values, updated `ComptimeSlots`, returned `< Ψ \|- T >` / `< T -\| Ψ >` code values | Evaluates explicit args once in source order, then sequential defaults; enforces generator `requires` before body and `ensures` (with `'old`) before delivery; atomic rollback on failure or budget exhaustion; `AbstractValueUnresolved` on opaque observation |
+| **5. Hygienic Splicing & `quote fn` Expansion** | Code values at `~<...>`/`~[...]<...>`, checked `quote_templates` at direct/trait/staged call sites | Freshly renamed runtime IR with compiler-origin logical return wrappers and `(snapshot ...)` / `(require-predicate ...)` / `(ensure-predicate ...)` nodes | Validates `unsafe` splice sites, port correspondence, fixed dependencies, and trait/equality evidence before expansion; single evaluation of ordinary args; zero `quote fn` runtime entries; recursive expansion budget-bounded with no runtime fallback |
+| **6. Post-Expansion `inline effect` Elimination** | Materialized IR after comptime binding, `quote fn` expansion, and trait impl selection | Inlined direct handlers with requests removed where eligible | Runs after staged `quote fn` bodies become concrete; preserves full handler installation on any unsupported routing/control/unexpanded request rather than partially stripping |
+| **7. IIR Instantiation & Full Program Verification** | Pure runtime IR (all code values & `quote fn` entries eliminated) | Verified, cleanup-scheduled IIR | Recomputes instance graph & cleanup plans for late-expanded return storage/destructors; enforces `Once` move semantics, deterministic `Drop` order across `resume`/early `return`/contract failure, effect rows, and program contracts |
+| **8. Runtime Codegen** | Verified IIR | Target executable code | Zero runtime representation for quotations, contexts, or `quote fn` templates |
+
+#### 2. Complete Stage-Crossing and Freeze Boundary Matrix
+
+Every Flurry value and declaration category has an exact, non-negotiable status across comptime inputs, frozen quote constants, local `const` bindings, and runtime contextual interfaces:
+
+| Entity / Value Kind | Valid Generator Data Input? | Freezable into Quote Constant? | Valid in Local `const`? | Valid Inside `< Ψ \|- T >` Runtime Interface? | Special Boundary Conditions |
+|---|---|---|---|---|---|
+| **Scalars (`bool`, fixed-width ints, `char`)** | Yes | Yes | Yes | Yes | Fixed-width integer indices checked against declared domain without truncation |
+| **`Integer` (arbitrary precision)** | Yes | Comptime-only (compare in comptime; deliver runtime-typed result) | Yes (comptime) | No | One-sided inequalities & degree <= 3 polynomial provenance tracked by verifier |
+| **`Type` & `meta.List<Type>`** | Yes | **No** (stays in comptime) | Yes (comptime) | **No** | Normal-form heads (`Tuple`, `Identity<T>`) never expanded; cannot cross to runtime even inside structs/enums |
+| **`Tuple<...>` / Anonymous records** | Yes (if all fields valid) | Yes (if all fields freezable) | Yes | Yes (if all fields runtime-valid) | Preserves bound `Tuple` NF head; anonymous records preserve field names & order |
+| **Nominal `struct` / `enum` / `newtype`** | Yes (if fields valid & no `*T`) | Yes (if fields freezable) | Yes | Yes (if fields runtime-valid) | Preserves full nominal identity & value-index domains; cannot hide pointers or disallowed callbacks |
+| **Capture-free `comptime fn`** | Yes | **No** | Yes (as identity/body) | **No** | Preserves declaration identity + instance args or checked body; stage-checked on call |
+| **Owned-capture `%{...} comptime fn`** | Yes (if acyclic & valid captures) | **No** | Yes (owned snapshot) | **No** | Shared node identity within single invocation/snapshot; fresh snapshot per independent `const`; cycles rejected |
+| **Runtime `fn(...)` / static trait method identity** | Yes (as declaration identity only) | Callable inside returned quote | Yes (as identity) | Call stays in quote body | Cannot invoke in comptime; all value-clause domains checked even if absent from ordinary signature |
+| **Active comptime `self` value reference** | Receiver slot only | **No** | **No** | **No** | Updates caller `ComptimeSlots` synchronously; cannot escape via captures, returns, or constants |
+| **Runtime pointer (`*T`, `.ref`, `.*`)** | **Rejected** | **Rejected** | **Rejected** (external live ptrs) | Valid inside runtime quote body / `Ψ` | Valid as `*self` on runtime `quote fn` methods; never permitted in comptime evaluation |
+| **Expression code (`< Ψ \|- T >`)** | Yes (as `CodeInput`, not data) | Spliced via `~<...>` | Yes (unconditional) | N/A (meta-level code) | No structural pattern destructuring; aliases share witness; `var` aliases independent |
+| **Unsafe expression code (`unsafe < Ψ \|- T >`)** | Yes (as `CodeInput`) | Spliced only in `unsafe` site | Yes (unconditional) | Requires `unsafe` splice site | `unsafe` propagates outward if spliced into another quotation |
+| **Pattern code (`< T -\| Ψ >`)** | Partial (local + basic positional data-param generators) | Spliced via pattern `~<...>` | Yes (explicit interface/alias) | Exports `Ψ` on match | See [Patterns and Quoted Arms](patterns-and-arms.md) |
+| **`quote fn` template** | **No** (not first-class value) | Expanded directly at call sites | **No** | **No** | Cannot escape as runtime function pointer; zero runtime entry |
+
+#### 3. Control-Flow, Single-Hole, and Resource-Cleanup Interaction Matrix
+
+| Construct | Target of `return` | Target of `break` / `continue` | Target of `resume` | Counts Toward Single-Hole Rule? | Resource Cleanup Boundary |
+|---|---|---|---|---|---|
+| **Ordinary `'(...)` expression quote** | Rejected if unclosed (`DR-0019`) | Rejected if unclosed (`DR-0019`) | Rejected if unclosed (`DR-0019`) | Outer quote owns max 1 hole (splice or `quote fn` call) | Cleaned up at spliced runtime scope; `!E` and `#Eff` stay in result type `R` |
+| **`quote fn` template body** | Completes that `quote fn` application only (private return enum) | Targets loop inside `quote fn` body | Targets handler inside `quote fn` body (or caller handler if effect propagates) | Each `quote fn` body enforces max 1 hole independently | Unreturned locals & unused args cleaned up inside application; returned owner moves to caller; staged `comptime` binder keeps distinct scope |
+| **Closure inside `quote fn` body** | Targets closure itself | Targets loop inside closure | Targets handler inside closure | Closure body checked inside enclosing quote | Closure retains its own `return`, positions, and affine resource obligations |
+| **Generator `match` / `when` / `while` / `inline for`** | Exits enclosing `comptime fn` generator with code value | Targets enclosing generator loop (with optional label) | N/A (comptime generators are effect-free) | N/A (generator body constructs quotes; each quote enforces single-hole) | Atomic rollback of `ComptimeSlots` on failure/budget exhaustion |
+| **Caller `direct` effect handler over `quote fn`** | Exits caller installing the handler | Targets caller loop | Resumes suspended `quote fn` computation | Handler sits in caller; `quote fn` call sits in handled expr | Handler locals -> moved payload -> expanded `quote fn` locals -> caller locals (reverse order) |
+| **Internal `direct` effect handler inside `quote fn`** | Completes that `quote fn` application | Targets loop inside `quote fn` | Resumes inner handled expr | Same `quote fn` body | Unwinds inner handler before exiting `quote fn` application |
+
+#### 4. Call-Routing, Pre-Inspection, Defaults, and Coherence Interaction Matrix
+
+| Feature Combination | Exact Evaluation Order | Type / Value Evidence Flow | Key Rejection Conditions |
+|---|---|---|---|
+| **`lambda` callback + `post do` + variadic pack + `implicit`** | Trailing `do` routed to `lambda` slot first; remaining args & named `implicit` evaluate once in source order; missing defaults follow in declaration order | Later inherent literals / producers / spreads supply parameter types to earlier `lambda`; body infers return type | Multiple `lambda` slots (ambiguous `do`); out-of-bounds `_k`; runtime call in comptime callback; missing/duplicate `implicit` |
+| **Direct variadic collection (`...items`) + interleaved named code args** | Every positional element, spread, and named code arg evaluates once in exact source order before pack assembly | Each checked element immediately updates call candidate for subsequent elements & clause defaults | Multiple unknown-width spreads; open variadic without unique width; writing element type instead of whole-pack type |
+| **Named full-packet tuple literal `.items = (a, b)` vs. `.items = packet()`** | Tuple literal fields evaluate in source order; `packet()` evaluates once as whole expression | Literal enables element-by-element checking without extra wrapper; `packet()` keeps whole-expression boundary | Double-wrapping confusion; runtime producer behind `...` |
+| **Extended property call `gen { k: v }` + positional/code args** | All properties, positional args, spreads, and code args evaluate once in exact source order (no hoisting) | Reads already-known or inherent types of properties to build anonymous-record schema | Duplicate property name; zero or multiple ambiguous record collectors; executing generator property call at runtime |
+| **Dependent clause defaults (`where T, .flag: bool = f(T), .U: Type = g(flag)`)** | Explicit clause args first; defaults wait for prerequisite `Type`/value clauses, then run in declaration order before checking dependent args | Once `T` arrives (from args or target code interface), chain resolves `flag` and `U` to type-check numeric literals & quotes | Out-of-range literal cannot override derived `U`; circular/unresolvable defaults; runtime calls in overridden defaults |
+| **Open-record `impl` headers (`impl Build<(settings { tag: true, enabled: flag })>`)** | Abstract-value host runs forward record assembly preserving `(decl_id, domain)` of `flag` | Coherence compares fixed fields (`tag: true` vs. `false`); lookup infers `flag` and checks multi-position consistency | Observing `flag` via `if`/comparison (`AbstractValueUnresolved`); overlapping unknown fields on same subject; inconsistent multi-position bindings |
+
+---
+
+### End-to-End Worked Walkthroughs
+
+The following three end-to-end walkthroughs trace how multiple CMTT mechanisms—value-indexed traits, `self` value-reference state frames, `'old` entry snapshots, `'tuple_enumerate`, hygienic splicing, `quote fn` templates, `inline effect` elimination, and static pre-inspection—compose across all eight compiler phases.
+
+#### Walkthrough A: Value-Indexed Trait Generator with `self` Mutation, `'old`, `'tuple_enumerate`, and Hygienic Splicing
+
+```flurry
+struct PipelineState {
+    steps_applied: u8,
+    inverted: bool,
+}
+
+trait StepEmitter where allow_invert: bool {
+    comptime fn emit_chain(
+        self,
+        steps: Tuple<bool, bool, bool>,
+        base: < input: bool |- bool >,
+    ) -> < input: bool |- bool >
+        where ensures self.steps_applied == self'old.steps_applied + 3;
+}
+
+impl StepEmitter<true> for PipelineState {
+    comptime fn emit_chain(
+        self,
+        steps: Tuple<bool, bool, bool>,
+        base: < input: bool |- bool >,
+    ) -> < input: bool |- bool >
+        where ensures self.steps_applied == self'old.steps_applied + 3 {
+        var acc = base;
+        inline for toggle in steps'tuple_enumerate {
+            self.steps_applied += 1;
+            if toggle {
+                self.inverted = not self.inverted;
+                const prev = acc;
+                acc = '(not ~<prev>);
+            }
+        }
+        acc
+    }
+}
+
+impl StepEmitter<false> for PipelineState {
+    comptime fn emit_chain(
+        self,
+        steps: Tuple<bool, bool, bool>,
+        base: < input: bool |- bool >,
+    ) -> < input: bool |- bool >
+        where ensures self.steps_applied == self'old.steps_applied + 3 {
+        inline for _ in steps'tuple_enumerate {
+            self.steps_applied += 1;
+        }
+        base
+    }
+}
+
+fn evaluate_pipeline(signal: bool) -> bool {
+    const start: < input: bool |- bool > = '(input);
+    const built = do {
+        var state = PipelineState { steps_applied: 0, inverted: false };
+        let chain = state.as(StepEmitter<true>).emit_chain((true, false, true), start);
+        if state.steps_applied == 3 and not state.inverted {
+            chain
+        } else {
+            '(not ~<chain>)
+        }
+    };
+    let signal = false;
+    ~[input = signal]<built>
+}
+```
+
+Phase-by-phase compiler trace of `evaluate_pipeline(true)`:
+
+1. **Phase 1 (Parsing):** Parses `< input: bool |- bool >`, `'(input)`, `'(not ~<prev>)`, `'(not ~<chain>)`, and `~[input = signal]<built>`. Confirms every quotation contains at most one splice hole (`~<prev>` in the loop quote; `~<chain>` in the `else` quote).
+2. **Phase 2 (Definition-Site Elaboration & Coherence):**
+   - Verifies that `impl StepEmitter<true>` and `impl StepEmitter<false>` for `PipelineState` are provably disjoint by completed scalar value indices (`true` vs. `false`), without sending value equations to PTC.
+   - Checks both `impl` bodies and their `ensures` postconditions against `StepEmitter`'s `MethodSignature` (data vs. code `CodeInput` categories, `< input: bool |- bool >` context compatibility, and program-contract compatibility).
+   - Verifies that `self` uses comptime value-reference semantics (no `*self`, `.ref`, or `.*`) and that both branches of `if state.steps_applied == 3 and not state.inverted` produce the identical contextual interface `< input: bool |- bool >`.
+3. **Phase 3 (Pre-Inspection & Dispatch Selection):** Inside `evaluate_pipeline`, `state.as(StepEmitter<true>)` selects `impl StepEmitter<true> for PipelineState`, binds parent trait value `allow_invert = true` in an invocation-local environment, and verifies `start` carries `ExpressionCodeInterface` `< input: bool |- bool >`.
+4. **Phase 4 (Comptime Invocation & `ComptimeSlots`):**
+   - Allocates `state` in `ComptimeSlots` (`steps_applied = 0`, `inverted = false`).
+   - Evaluates the receiver `state` once and captures an entry snapshot `self'old` (`steps_applied = 0`, `inverted = false`), charging the invocation budget.
+   - Evaluates `steps = (true, false, true)` once and unrolls `inline for toggle in steps'tuple_enumerate`:
+     - Iteration 0 (`toggle = true`): `self.steps_applied` becomes `1`, `self.inverted` becomes `true`, `acc` becomes `'(not input)`.
+     - Iteration 1 (`toggle = false`): `self.steps_applied` becomes `2`, `self.inverted` stays `true`, `acc` stays `'(not input)`.
+     - Iteration 2 (`toggle = true`): `self.steps_applied` becomes `3`, `self.inverted` becomes `false`, `acc` becomes `'(not (not input))`.
+   - Verifies public `ensures self.steps_applied == self'old.steps_applied + 3` (`3 == 0 + 3`), succeeding and writing `state` back to the caller slot.
+   - In the caller `do` block, `state.steps_applied == 3 and not state.inverted` is `true`, so `built` binds to `'(not (not input))` with open port `input: bool`.
+5. **Phase 5 (Hygienic Splicing):**
+   - Notice that `let signal = false;` directly precedes `~[input = signal]<built>`. Because `~[input = signal]<built>` explicitly references the lexical binding `signal` in scope at the **splice site**, `input` binds to the shadowing local `signal = false` (producing `not (not false)` -> `false`).
+   - By contrast, if `start` had captured the original parameter `signal` **before** `let signal = false;` via `const start = '(signal);` (fixed capture, closed interface `<|- bool>`), then `~<built>` would retain the original parameter binding `true` regardless of the later `let signal = false;` shadowing declaration!
+6. **Phases 7–8 (IIR & Codegen):** All `ComptimeSlots`, `StepEmitter` generator methods, and `PipelineState` compile-time data disappear completely from the runtime binary. Only the pure runtime boolean expression `not (not signal)` remains.
+
+---
+
+#### Walkthrough B: Staged Trait `quote fn` with `inline effect`, Contracts, and Deterministic Affine Cleanup
+
+```flurry
+trait Retire { fn drop(*self); }
+
+struct Lease { active: bool }
+struct StageGuard {}
+struct HandlerAudit {}
+
+impl Retire for Lease { fn drop(*self) {} }
+impl Retire for StageGuard { fn drop(*self) {} }
+impl Retire for HandlerAudit { fn drop(*self) {} }
+
+inline effect dispatch_lease(lease: T) -> bool where T;
+
+trait LeaseRunner {
+    quote fn run_staged(
+        self,
+        comptime forward_effect: bool,
+        enabled: bool,
+        lease: T,
+    ) -> #dispatch_lease<T> bool
+        where T,
+              requires enabled;
+}
+
+struct Runner {}
+
+impl LeaseRunner for Runner {
+    quote fn run_staged(
+        self,
+        comptime forward_effect: bool,
+        enabled: bool,
+        lease: T,
+    ) -> #dispatch_lease<T> bool
+        where T,
+              requires enabled {
+        let guard = StageGuard {};
+        if forward_effect {
+            return dispatch_lease<T>(lease)#;
+        }
+        false
+    }
+}
+
+fn execute_runner(flag: bool) -> bool {
+    let runner = Runner {};
+    runner.as(LeaseRunner).run_staged(true, true, Lease { active: flag })# {
+        dispatch_lease<Lease>(held) => do {
+            let audit = HandlerAudit {};
+            resume held.active;
+        },
+    }
+}
+```
+
+Phase-by-phase compiler trace of `execute_runner(true)`:
+
+1. **Phase 2 (Template Storage):** `Runner.as(LeaseRunner).run_staged` is checked and recorded in FCU `quote_templates` (dumped as `(quote-template ...)`), retaining its `comptime forward_effect: bool` staged parameter, type parameter `T`, `requires enabled` precondition inherited from `LeaseRunner`, effect row `#dispatch_lease<T>`, and source origins. No runtime function symbol is emitted for `run_staged`.
+2. **Phase 4–5 (Trait Selection, Staged Binding & Hygienic Expansion):**
+   - Trait dispatch selects `impl LeaseRunner for Runner` and substitutes `T = Lease`.
+   - The shared staged binder freezes `forward_effect = true` and removes `forward_effect` from runtime slots while maintaining a distinct outer cleanup scope for the staged binding.
+   - Ordinary arguments evaluate once in strict source order: first receiver `runner`, then `enabled`, then `Lease { active: flag }` (inside the caller's effect environment).
+   - `(require-predicate enabled)` checks `enabled` after argument preparation and before entering the expanded body.
+   - Inside the expanded body, `return dispatch_lease<Lease>(lease)#;` targets only `run_staged`'s private compiler-origin return enum (`DR-0019`), preserving a clean logical return boundary.
+3. **Phase 6 (Post-Expansion `inline effect` Elimination):**
+   - Because `dispatch_lease` is declared `inline effect` and `run_staged`'s body is now concrete after staged binding and expansion, materialization runs closed-direct-handler elimination.
+   - The handler installation and `dispatch_lease<Lease>(lease)#` request are eliminated into direct control flow while preserving exact ownership transfer and cleanup scopes.
+4. **Phase 7 (Ownership & Reverse-Order Cleanup Verification):**
+   - **Normal `resume held.active;` path:** `Lease` moves into the handler (`held`), `audit` is constructed, `held.active` (`true`) is delivered back to `run_staged`, and cleanup runs in exact reverse lifetime order: `HandlerAudit` -> `Lease` -> `StageGuard` -> `Runner`.
+   - **Early `return held.active;` inside handler:** Exits `execute_runner` directly while still unwinding `HandlerAudit` -> `Lease` -> `StageGuard` -> `Runner` with zero double-drops.
+   - **Alternate call with `forward_effect = false`:** `Lease { active: flag }` still evaluates once as an ordinary argument, is never moved into the handler, creates no `HandlerAudit`, and unwinds in order `StageGuard` -> `Lease` -> `Runner`.
+   - **Precondition failure (`enabled == false`):** Fails at `(require-predicate enabled)` before constructing `StageGuard` or `HandlerAudit`, cleaning up only the already-prepared `Lease` and `Runner`.
+
+---
+
+#### Walkthrough C: Static Type Pre-Inspection, Dependent Default Chain, and Partial Variadic Evidence
+
+```flurry
+comptime fn is_char(kind: Type) -> bool { kind == char }
+
+comptime fn ByteOrWord(wide: bool) -> Type {
+    if wide { u16 } else { u8 }
+}
+
+comptime fn build_checked(
+    lambda check_num: comptime fn(U) -> bool,
+    ...items: Tuple<T, U>,
+) -> <|- Tuple<T, U>>
+    where T,
+          .wide: bool = is_char(T),
+          .U: Type = ByteOrWord(wide) {
+    let (tag, num) = items;
+    let ok = check_num(num);
+    if ok { '((tag, num)) } else { '((tag, num)) }
+}
+
+fn verify_narrow_and_wide() -> Tuple<Tuple<bool, u8>, Tuple<char, u16>> {
+    const narrow = build_checked(_0 == 200, true, 200);
+    const wide = build_checked(_0 == 500, 'a', 500);
+    (~<narrow>, ~<wide>)
+}
+```
+
+Deterministic type-evidence resolution trace (with zero out-of-order execution):
+
+1. **For `build_checked(_0 == 200, true, 200)`:**
+   - Pre-inspection sees the partial variadic slot `Tuple<T, U>` paired with `(true, 200)`.
+   - `true` has inherent type `bool`, establishing `T = bool` while leaving `200` un-defaulted (never assuming `Integer`).
+   - With `T = bool` ready, the dependent clause default chain executes in declaration order: `.wide = is_char(bool) = false`, then `.U = ByteOrWord(false) = u8`.
+   - Now `U = u8` supplies the parameter type `u8` to the earlier tactic lambda `_0 == 200` (checking `200` as `u8`) **and** supplies the target type `u8` to the second variadic element `200`.
+   - All arguments evaluate once in source order, and `~<narrow>` yields `(true, 200u8)`.
+2. **For `build_checked(_0 == 500, 'a', 500)`:**
+   - `'a'` establishes `T = char`; the default chain resolves `.wide = true` and `.U = u16`; both `_0 == 500` and `500` check cleanly against `u16`.
+3. **If `build_checked(_0 == 256, true, 256)` were written:**
+   - `T = bool` fixes `U = u8`; checking `256` against `u8` is **rejected** immediately rather than overriding the default chain to widen `U`.
+
+---
+
+### Consolidated Diagnostic and Rejection Quick-Reference
+
+The five reference tables below map every major CMTT rejection condition to the exact specification rule violated, the phase in which `luna` reports it, and the valid Flurry pattern that satisfies the contract.
+
+#### 1. Context, Hygiene, Re-Annotation, and Single-Hole Diagnostics
+
+| Rejected Pattern / Symptom | Violated Invariant | Phase Caught | Valid Alternative |
+|---|---|---|---|
+| Splicing `< x: T \|- R >` with `~<code>` when `x` is not in scope | Unbound open context port | Splice checking | Supply explicit substitution `~[x = local]<code>` |
+| Re-annotating fixed capture `'(flag)` as `< x: bool \|- bool >` | Fixed runtime dependencies cannot be promoted into free substitutable ports | Elaboration / re-annotation | Explicitly expose the port at quotation time: `'[x = flag](flag)` |
+| Two `~<...>` splices inside one `'(...)` body | Single-hole rule (at most one hole per quotation) | Definition-site elaboration | Sequence single-hole quotes via intermediate bindings or a generator loop |
+| Explicit `~<...>` plus a `quote fn` call in the same `'(...)` or `quote fn` body | Single-hole rule counts both explicit splices and runtime `quote fn` applications | Definition-site elaboration | Move one hole into a separate quotation or expand in an ordinary runtime `fn` body |
+| Unclosed `return`, `break`, `continue`, or `resume` inside `'(...)` | Closed control boundary (`DR-0019`) | Definition-site elaboration | Keep loop/closure control closed inside the quote, or use `!E`/`#Eff` in result type `R` |
+| Splicing `unsafe < Ψ \|- R >` inside a safe runtime function | Safety-tier propagation on contextual code types | Splice checking | Splice inside an `unsafe` block/function or an enclosing `unsafe < ... >` quotation |
+| Destructuring `< Ψ \|- T >` with tuple/struct patterns (`const (inner) = '(x);`) | No structural pattern destructuring or AST reflection on code values | Elaboration | Use whole-value bindings, `_` discards, `as` aliases, or guarded whole-code `let` |
+| Reassigning a `let` or local `const` code alias (`const a as b = '(true); a = '(false);`) | Only `var` bindings are reassignable | Elaboration | Declare `var first as second = '(true);` inside a generator |
+| Branch mismatch in generator (`if c { '(x) } else { '(true) }` with conflicting contexts) | Unified context-interface checking across all branches | Definition-site elaboration | Align context interfaces across every branch (even in uncalled generators) |
+| Substituting a binding of mismatched value index (`Flag<false>` into `x: Flag<true>`) | Context ports preserve full value-indexed nominal identity | Splice checking | Supply a runtime binding whose indexed type matches the port exactly |
+| Writing `Type` or `< Ψ \|- T >` inside runtime context `Ψ` | `Ψ` holds runtime bindings exclusively | Elaboration | Pass `Type` and code values via comptime parameters or `where` clauses |
+| Splicing the same `Once` owner twice (`~[t = a]<c> + ~[t = a]<c>`) | Code sharing never duplicates affine runtime resources | Post-splice move checking | Splice with distinct owners or borrow/copy where `Copy` is available |
+
+#### 2. Stage-Crossing, Comptime Pointers, Closures, and Data-Freezing Diagnostics
+
+| Rejected Pattern / Symptom | Violated Invariant | Phase Caught | Valid Alternative |
+|---|---|---|---|
+| Calling a runtime `fn` directly inside a `comptime fn` (even non-`pure`) | Stage isolation (omitting `pure` does not open runtime calls) | Definition-site elaboration | Pass runtime `fn` by declaration identity and emit its call inside `'(...)` |
+| Passing a runtime variable as a comptime data arg or `self` receiver | Runtime values cannot cross backward into comptime | Call-site elaboration | Pass runtime values as quoted context ports (`< x: T \|- R >`) |
+| Reading a quoted runtime port `x` inside generator data logic (`if x { ... }`) | Quoted runtime bindings represent binding identity, not readable comptime values | Definition-site elaboration | Keep runtime branching inside `'(if x { ... } else { ... })` |
+| Declaring `*self` on a `comptime fn` method, or using `.ref` / `.*` in comptime | Comptime has no source-level pointer types | Definition-site elaboration | Use `comptime fn method(self)` value-reference semantics and `var` bindings |
+| Passing a struct containing `*T` into generator data or freezing it | Runtime pointer fields cannot enter comptime data or freeze into constants | Data domain / freeze check | Keep pointers inside runtime code or runtime quote bodies |
+| Returning `Type` or a struct holding `Type` across a runtime interface | `Type` stays strictly in comptime | Freeze / interface check | Compute runtime-compatible data (`bool`, integers, etc.) before quoting |
+| Passing a capturing closure `\|x\| x and flag` to capture-free `comptime fn(bool) -> bool` | Closures with environments must declare `%{...}` explicitly | Type checking | Declare `%{flag: bool} comptime fn(bool) -> bool` |
+| Capturing a cyclic closure graph or escaping an active `self` value reference | Cyclic capture graphs and escaping live value references are rejected by snapshots | Snapshot validation | Keep capture graphs acyclic and return frozen values rather than live slots |
+| Hiding a disallowed mutable callback or pointer inside a nested nominal struct field | Snapshot validation traverses nominal wrappers recursively | Snapshot validation | Ensure every nested field in a captured object obeys snapshot boundaries |
+| Returning a runtime pointer as a context-free quote result (`< \|- *bool >`) | Active comptime storage cannot escape as a runtime pointer | Stage / freeze checking | Quote a runtime binding from `Ψ` or return by-value frozen data |
+| Invoking a captured runtime function inside a comptime selector closure | Capturing a runtime function identity never elevates it to comptime | Definition-site elaboration | Return the function identity from the selector and emit the call inside `'(...)` |
+| Treating a generator or contextual consumer method as an ordinary `fn` value | `MethodSignature` forbids erasing contextual code parameters | Elaboration | Invoke the generator or contextual method directly at a code-construction site |
+
+#### 3. Type Pre-Inspection, Call-Routing, Defaults, and Variadic/Property Diagnostics
+
+| Rejected Pattern / Symptom | Violated Invariant | Phase Caught | Valid Alternative |
+|---|---|---|---|
+| Multiple `lambda` parameters with trailing `post do` | Ambiguous trailing `do` target | Call-site routing | Pass explicit lambdas or keep a single `lambda` slot for `post do` |
+| Tactic placeholder `_2` when callback takes only 1 parameter | Out-of-bounds placeholder index | Call-site checking | Match placeholder indices (`_0` .. `_(k-1)`) to callback arity |
+| Missing or duplicate explicit `.name = value` supply for an `implicit` generator parameter | Automatic ambient `implicit` supply is not yet wired; duplicates forbidden | Call-site routing | Supply each required `implicit` parameter once via `.name = value` |
+| Relying on positional arg or `...spread` to fill an `implicit` slot | Positional args and spreads exclude `implicit` slots | Call-site routing | Supply `implicit` parameters explicitly by name |
+| Writing element type `bool` on `...items: bool` expecting `(bool, bool)` | Variadic declared type constrains the **entire** collected pack | Type checking | Declare `...items: T where T` or `...items: Tuple<bool, bool>` |
+| Multiple unknown-width tuple spreads in one call (`f(...a(), ...b())`) | Pack widths cannot be partitioned arbitrarily | Variadic layout resolution | Provide explicit tuple interfaces or leave at most one unknown spread on a fixed layout |
+| Passing a runtime tuple producer behind `...` in a generator call | Spread syntax cannot promote runtime evaluation into comptime | Stage checking | Produce tuple packs with `comptime fn` |
+| Duplicate property keys (`configure { a: true, a: false }`) or multiple ambiguous collectors | Extended property calls require unique keys and a unique record collector | Call-site routing | Deduplicate property names and ensure a single qualified collector |
+| Executing a generator property call at runtime | Generator property calls are confined to compile-time code-construction sites | Stage checking | Bind the result in a `const` / splice position or use a runtime `quote fn` |
+| Expecting an out-of-range numeric literal (`256`) to override derived `U = u8` default chain | Derived clause defaults are fixed and never widened to accommodate invalid literals | Argument checking | Supply an in-range literal or override `.U = u16` explicitly |
+| Conflicting value-clause inference (`pair_flags(Flag<true> {}, Flag<false> {})`) | Single value clause cannot bind to two distinct concrete values | Clause inference | Use separate value clauses (`flag_a`, `flag_b`) or matching indices |
+| Invalid runtime call hidden inside an overridden default or unselected `inline if` arm | Definition-site checking validates all defaults and all branches unconditionally | Definition-site elaboration | Keep every default expression and branch stage-valid |
+
+#### 4. Generator Control-Flow, Method Dispatch, Value-Index, Coherence, and Abstract-Value Diagnostics
+
+| Rejected Pattern / Symptom | Violated Invariant | Phase Caught | Valid Alternative |
+|---|---|---|---|
+| Code-producing `when` expression without an `else` arm | Expression-form `when` must be exhaustive | Definition-site elaboration | Add `else => ...` or use statement-form `when` followed by a tail code expression |
+| Potentially zero-iteration `while` / empty `inline for` with no fallback return | Control-flow analysis requires every finite exit path to return code | Definition-site elaboration | Provide a fallback code return after the loop |
+| `inline for` range exceeding 100,000 iterations or infinite `while` during invocation | Shared construction budget and per-range 100,000 unroll cap | Comptime invocation | Bound loop iterations within compilation budget |
+| Reassigning an `inline for` range index or `'tuple_enumerate` element binding | Loop index and element bindings are immutable per iteration | Elaboration | Accumulate changes into an outer `var` binding or via `self` value-reference methods |
+| `let ... else { ... }` where `else` falls through without diverging | Refutable `let-else` requires a diverging `else` (`return`, loop jump, or non-termination) | Definition-site elaboration | Return fallback code or jump to an enclosing loop in `else` |
+| Out-of-range fixed-width value index (`Lane<256> {}` for `id: u8`, even on zero-field struct) | Concrete value indices never truncate to fit fixed-width domains | Domain checking | Supply an in-range index within `0..=255` |
+| Overlapping `impl` blocks on same subject (`impl Build<flag>` + `impl Build<true>` for `Host`) | Conservative coherence assumes unresolved values may intersect | Coherence checking | Disambiguate via distinct nominal subjects or distinct fixed fields in open records |
+| Trait `impl` strengthening generator `requires` (`n > 20` vs. trait `count > 10`) or verifier returning `Unknown` | Implementations cannot strengthen public trait preconditions; `Unknown` rejects proof | Definition-site verification | Weaken or match the trait precondition using verifier-supported bounds |
+| Calling a supertrait generator method via a subtrait view without implementing the subtrait | Subtrait view must actually hold for the receiver/subject type | Trait lookup | Implement the subtrait or invoke through the parent trait view explicitly |
+| Branching (`if flag`), negating (`not flag`), or comparing on an abstract value parameter | Abstract-value interpreter refuses to observe opaque inputs (`AbstractValueUnresolved`) | Abstract-value invocation | Pass abstract values structurally (records/tuples/forward calls) or instantiate concretely |
+| Exporting a completed `const` containing a residual abstract value | Residual abstract values cannot escape into finalized constants | Constant export | Materialize constants only from concrete, fully resolved inputs |
+| Inverting an opaque normal-form head inside an `impl` header (`impl T for Wrap<tag>`) | Impl inference matches nominal/open-record positions, never opaque NF inversion | `impl` matching / coherence | Index the nominal type or open record directly without wrapping behind an opaque head |
+| Failing `ensures self.value and not self'old.value` on `self` value-reference method | Public and inherent postconditions check exit state against independent `'old` entry snapshot | Comptime invocation | Ensure entry preconditions establish the state required by the postcondition |
+
+#### 5. `quote fn`, Effect, Contract, and Cleanup Diagnostics
+
+| Rejected Pattern / Symptom | Violated Invariant | Phase Caught | Valid Alternative |
+|---|---|---|---|
+| Taking a `quote fn` as a runtime function pointer (`let f: fn(bool) -> bool = choose;`) | `quote fn` templates have zero runtime entries and cannot escape as pointers | Elaboration | Wrap the call inside a runtime closure or ordinary `fn` |
+| Declaring `comptime quote fn` or `quote comptime fn` | `quote` (runtime template) and `comptime` (compile-time generator) cannot combine | Parsing / elaboration | Use `comptime fn` returning `< Ψ \|- T >` or `quote fn` with `comptime` parameters |
+| Satisfying a trait `quote fn` method with an ordinary non-`quote` `fn` impl | Ordinary `fn` cannot satisfy deterministic template expansion | Trait compatibility | Implement the method as `quote fn` |
+| Exceeding recursive `quote fn` expansion budget | Budget exhaustion fails cleanly without falling back to a runtime call | Template expansion | Break recursion with a `comptime` depth bound or use an ordinary runtime `fn` |
+| Taking `'old` on a non-`Copy` parameter in a `quote fn` contract | Entry `'old` snapshots require `Copy` on the snapshotted parameter | Contract elaboration | Restrict `'old` snapshots to `Copy` parameters or `Copy` fields |
+| Calling a `quote fn` with unsatisfied `requires` or exiting with failing `ensures` | Program contracts remain full proof obligations (never downgraded to `assumes`) | Verification / runtime check | Discharge `requires` at call site and `ensures` on every normal return path |
+| Calling an effectful `quote fn` (`-> #read bool`) without a matching handler or in comptime | Effect rows survive expansion and cannot run inside comptime | Effect / stage checking | Handle `#read` at the runtime call site or propagate `#read` in the caller's return type |
+| Relying on stale external-store facts after an effect handler runs | External mutable storage facts invalidate across handlers | Program verification | Re-establish external storage invariants after handling the effect |
+| Expecting a handler's early `return` to borrow unfinished callee postconditions | Handler early `return` must discharge the enclosing caller's contract directly | Program verification | Prove the enclosing caller's `ensures` from facts valid at the handler's return point |
+| Reading a function parameter inside a constant-subject `match` contract and expecting PTC | Deep value dependencies inside patterns classify the predicate in program verification, not PTC | Predicate classification | Use type propositions (`T == U`, `T :- Trait`) for PTC and `requires`/`ensures` for value contracts |
+
+---
+
+### Subtle Edge Cases and Interaction Deep Dives
+
+Even experienced users of metaprogramming systems occasionally encounter subtle interactions where two individually simple rules meet. The ten edge cases below illustrate exact boundary behaviors governed by the normative rules of this chapter.
+
+#### Edge Case 1: Simultaneous Substitution Without Cross-Capture
+
+When a contextual interface declares two or more open ports, splice-time substitution `~[x = y, y = x]<code>` substitutes **all ports simultaneously**, never sequentially from left to right:
+
+```flurry
+fn swapped_difference(x: i32, y: i32) -> i32 {
+    const diff: < x: i32, y: i32 |- i32 > = '(x - y);
+    ~[x = y, y = x]<diff>
+}
+```
+
+Tracing `swapped_difference(10i32, 3i32)`:
+
+1. `diff`'s interface has two distinct port identities: `port_x: i32` and `port_y: i32`.
+2. In `~[x = y, y = x]<diff>`, the left-hand names (`x`, `y`) select `port_x` and `port_y` in `diff`'s interface, while the right-hand names (`y`, `x`) both resolve in the **caller's lexical environment** (`y = 3i32`, `x = 10i32`).
+3. Because substitution is simultaneous rather than sequential, binding `port_x -> caller_y` does **not** cause the subsequent entry `y = x` to read `caller_y`. Instead, `port_y` binds cleanly to `caller_x` (`10i32`), so `~[x = y, y = x]<diff>` evaluates `3i32 - 10i32` (`-7i32`).
+4. For the same reason, writing `~[x = a, x = b]<diff>` (duplicate target port) is rejected, and omitting a port that does not have a compatible binding of the same name in scope is rejected.
+
+#### Edge Case 2: `let` Field Mutation vs. Whole-Value `var` Rebinding and Frozen Quote Snapshots
+
+Inside a `comptime fn` generator's `ComptimeSlots` frame, `let` and `var` obey Flurry's [binding rules](../resource-management/bindings.md):
+
+- `let` prevents **rebinding the local name** (`s = ...`), **not** mutating fields of a struct value (`s.flag = true`).
+- `var` permits both field mutation and whole-value reassignment (`s = ...`), and is required when invoking mutating `self` value-reference methods on the binding.
+- Constructing a quotation `'(s.flag)` freezes a **value snapshot** at the exact point the quotation is evaluated; later mutations to `s.flag` never retroactively alter previously constructed quotations.
+
+```flurry
+struct Switch { flag: bool }
+
+-- VALID: `let` allows field write; `before` keeps the pre-mutation snapshot.
+comptime fn field_mutation_vs_snapshot() -> <|- bool> {
+    let s = Switch { flag: false };
+    const before = '(not s.flag);
+    s.flag = true;
+    if s.flag { before } else { '(false) }
+}
+
+-- REJECTED: whole-value reassignment requires `var`, not `let`.
+comptime fn bad_let_rebind() -> <|- bool> {
+    let s = Switch { flag: false };
+    s = Switch { flag: true };
+    '(s.flag)
+}
+```
+
+In `field_mutation_vs_snapshot()`, `before` captures `true` (`not false`) before `s.flag = true;` executes, and returning `before` produces `'(true)`—completely unaffected by the subsequent write to `s.flag`. If `s.flag = do { ... };` fails partway through evaluating or freezing the right-hand side, the transactional update frame rolls back all referenced data roots atomically without publishing partial state.
+
+#### Edge Case 3: Empty-Range `inline for` Definition Checking vs. Invocation Non-Execution
+
+For `inline for` over bounded `Integer` ranges, definition-site checking and invocation-time execution maintain a deliberate, strict separation:
+
+- **At definition time:** Even if the range is statically empty (`0..0`) and even if the generator is never called, the compiler type-checks and stage-checks the loop pattern, any `and ... is ...` computations inside the pattern, the guard, and the loop body. A runtime function call hidden inside an empty-range pattern computation is **always rejected**.
+- **At invocation time:** When a range evaluates to empty (`count <= 0` or `0..0`), the evaluator executes **zero** iterations—skipping the pattern computation, guard, and loop body entirely. Consequently, a **stage-valid** comptime helper that happens to diverge is never triggered by an empty range.
+
+```flurry
+comptime fn spin(n: Integer) -> Integer { spin(n) }
+
+-- VALID: `0..0` is empty at invocation, so `spin` never executes;
+-- at definition site, `spin` is a stage-valid `comptime fn`.
+comptime fn empty_range_skips_diverging_pattern() -> <|- bool> {
+    inline for idx and spin(idx) is _ in 0..0 {
+        return '(false);
+    }
+    '(true)
+}
+
+fn runtime_only(n: i64) -> bool { n == 0i64 }
+
+-- REJECTED at definition site even though `0..0` is empty and generator is uncalled:
+-- `runtime_only` violates the comptime stage boundary inside the loop pattern.
+comptime fn bad_empty_range_runtime_pattern() -> <|- bool> {
+    inline for idx and runtime_only(0i64) is _ in 0..0 {
+        return '(false);
+    }
+    '(true)
+}
+```
+
+Similarly, a non-empty constant range such as `0..1` with a provably true guard and an unconditionally returning body (`inline for index in 0..1 { return '(true); }`) allows omitting the trailing fallback return, whereas `0..count` (unknown bound) or `0..0` (empty bound) always requires a fallback return after the loop.
+
+#### Edge Case 4: Trait `quote fn` Default Parameter Frame Rebinding Under Parameter Renaming
+
+When a trait declares a `quote fn` method with default parameters and an implementation renames its parameters, default expressions **always** evaluate inside the **trait interface's** parameter frame and then bind positionally to the selected implementation's fresh runtime bindings—unaffected by either the implementation's local parameter names or shadowing locals at the call site:
+
+```flurry
+fn invert_rt(x: bool) -> bool { not x }
+
+trait Selector {
+    quote fn pick(
+        first: bool,
+        .second: bool = invert_rt(first),
+    ) -> bool;
+}
+
+struct DefaultSelector {}
+
+impl Selector for DefaultSelector {
+    quote fn pick(
+        lhs: bool,
+        .rhs: bool = lhs,
+    ) -> bool {
+        lhs and not rhs
+    }
+}
+
+fn check_rebind() -> bool {
+    let first = false;
+    DefaultSelector.as(Selector).pick(true)
+}
+```
+
+Step-by-step evaluation of `check_rebind()`:
+
+1. Explicit argument `true` evaluates once and binds to the interface's parameter 0 (`first = true`). The caller's shadowing local `let first = false;` is completely invisible to the trait's default expression.
+2. Because `.second` was omitted, the trait interface's default `invert_rt(first)` evaluates once using `first = true`, yielding `false`. Notice that `DefaultSelector`'s own default `.rhs = lhs` is **not** used when calling through `Selector`.
+3. Positional binding maps `(true, false)` onto fresh identities `(lhs = true, rhs = false)` in `DefaultSelector.pick`'s expanded body.
+4. `lhs and not rhs` evaluates `true and not false`, returning `true` with zero runtime method call.
+
+#### Edge Case 5: Overridden Diverging Defaults vs. Stage-Invalid Overridden Defaults
+
+Explicitly overriding an optional parameter or optional `Type`/value clause skips executing the default expression at invocation time, **even if the default expression would diverge**. However, overriding a default **never** exempts it from definition-site type and stage checking:
+
+```flurry
+comptime fn diverge_bool() -> bool { diverge_bool() }
+
+comptime fn guarded_default(.flag: bool = diverge_bool()) -> <|- bool> {
+    '(flag)
+}
+
+-- VALID: overriding `.flag = true` skips `diverge_bool()` completely.
+fn overridden_ok() -> bool {
+    const code = guarded_default(.flag = true);
+    ~<code>
+}
+
+-- REJECTED at invocation: omitting `.flag` evaluates `diverge_bool()` and exhausts budget.
+fn omitted_diverges() -> bool {
+    const code = guarded_default();
+    ~<code>
+}
+
+fn runtime_flag() -> bool { true }
+
+-- REJECTED at definition site even if every caller overrides `.flag = true`:
+-- the default expression illegally calls a runtime function in comptime.
+comptime fn bad_overridden_stage(.flag: bool = runtime_flag()) -> <|- bool> {
+    '(flag)
+}
+```
+
+The identical rule holds for named `Type` defaults (`where T, .U: Type = DivergingTypeFn(T)`) and generator value-clause defaults (`where .inverted: bool = diverge_bool()`): explicit overrides skip execution while preserving unconditional definition-site validation.
+
+#### Edge Case 6: `BitVec` Compound Writeback Preserving Disjoint Right-Hand-Side Mutations
+
+Inside a generator's `ComptimeSlots` frame, `BitVec` index, slice, and nested-slice compound assignments follow a strict four-step transactional sequence:
+
+1. **Single source-order preparation.** The target `BitVec` place and all index/slice selectors evaluate once in source order (dynamic indices undergo bounds checking).
+2. **Old slice read.** The targeted bit-slice is read from the prepared place.
+3. **RHS & operator protocol evaluation.** The right-hand side executes in the same transactional update frame—meaning any writes the right-hand side performs to **other, disjoint bits** of the same `BitVec` object are recorded in the frame. The selected compound operator protocol then executes at comptime on the old slice and RHS value (`BitVec` does **not** automatically inherit `Integer` arithmetic unless the chosen operator protocol supports comptime execution).
+4. **Targeted writeback & atomic commit.** Only the selected bit-slice is written back to the prepared target place, **preserving** any disjoint bit mutations performed during Step 3. All modified data roots freeze and commit atomically—or roll back entirely if bounds checking, operator evaluation, or freezing fails.
+
+No `.ref` address or `.*` dereference is formed at any point during `BitVec` compound writeback, and no active value reference can escape into a quotation or frozen constant.
+
+#### Edge Case 7: Conservative Schema-Snapshot Invalidation vs. Independent `Type` Bindings
+
+When a generator stores `Type` values inside a local struct schema (`let schema = Description { word: u8, flag: bool };`), remember that `let` still permits field mutation (`schema.word = u16;`). Because `luna` does not yet perform fine-grained alias/place invalidation analysis for schema snapshots, any call, field write, or place mutation conservatively drops the schema object's cached field-type snapshot—whereas an **already-extracted immutable `Type` binding** (`let Word = schema.word;`) keeps its static `Type` identity unconditionally:
+
+```flurry
+struct Description { word: Type, flag: Type }
+
+comptime fn noop() {}
+
+-- VALID: `Word` is extracted into an independent immutable `Type` binding before `noop()`.
+comptime fn extracted_before_call() -> <|- bool> {
+    let schema = Description { word: u8, flag: bool };
+    let Word = schema.word;
+    noop();
+    let value: Word = 17;
+    '(value == 17)
+}
+
+-- CONSERVATIVELY REJECTED: `noop()` discards `schema`'s cached field-type snapshot
+-- because `schema`'s fields are mutable under `let` and precise alias tracking is not yet active.
+comptime fn projected_after_call() -> <|- bool> {
+    let schema = Description { word: u8, flag: bool };
+    noop();
+    let Word = schema.word;
+    let value: Word = 17;
+    '(value == 17)
+}
+```
+
+When writing comptime generators that combine schema structs with helper calls, extract needed `Type` fields into immutable local `Type` bindings (or destructure them via `let {word: Word, flag: Flag} = schema;`) **before** invoking helper functions or mutating state. Normal-form type heads (such as `Identity<Word>` or `Tuple<.Es = fields>`) remain unexpanded across both binding extraction and subsequent annotations.
+
+#### Edge Case 8: Owned-Capture Closure Sharing Within an Invocation vs. Independent `const` Snapshots
+
+A comptime closure with an owned capture environment (`%{flag: bool} comptime fn() -> bool`) preserves **shared node identity** whenever it is forwarded between generators or referenced twice inside the same generation invocation or aggregate—while establishing a **fresh, isolated snapshot boundary** whenever materialized independently into separate `const` bindings:
+
+```flurry
+typealias Counter = %{hits: u8} comptime fn() -> u8;
+
+comptime fn make_counter() -> Counter {
+    var hits: u8 = 0;
+    || {
+        hits += 1;
+        hits
+    }
+}
+
+comptime fn step_once(c: Counter) -> u8 { c() }
+
+comptime fn share_across_helpers(c: Counter) -> <|- Tuple<u8, u8>> {
+    let first = step_once(c);
+    let second = step_once(c);
+    '((first, second))
+}
+
+fn shared_vs_independent() -> bool {
+    -- Within one invocation, forwarding `c` shares the same closure node: (1, 2).
+    const same_node = share_across_helpers(make_counter());
+
+    -- Two independent constant materializations start from separate snapshots.
+    const snap_a = do { let c = make_counter(); let v = c(); '(v) };
+    const snap_b = do { let c = make_counter(); let v = c(); '(v) };
+
+    let (first, second) = ~<same_node>;
+    first == 1 and second == 2 and ~<snap_a> == 1 and ~<snap_b> == 1
+}
+```
+
+Key sharing invariants demonstrated here:
+
+1. Forwarding `c` into `step_once(c)` twice does **not** re-snapshot `c` on each call boundary and discard the increment; both calls mutate the same closure node (`first == 1`, `second == 2`).
+2. Storing two references to the same closure inside a tuple or struct within a single snapshot likewise shares the underlying closure node.
+3. Separate constant materializations (`snap_a` and `snap_b`) never share mutable state.
+4. Any cyclic capture graph or escaping active `self` value reference inside a capture environment is rejected unconditionally by snapshot validation.
+
+#### Edge Case 9: Associated Scalar Identity Across Value-Indexed Trait Views
+
+When a generator method contract observes an associated scalar constant through a trait view (`Holder<enabled>.as(Flags<enabled>).flag`), the trait's instantiation argument (`enabled`) is part of the observation identity:
+
+- Facts established for `Holder<true>.as(Flags<true>).flag` **never** bleed into `Holder<false>.as(Flags<false>).flag`.
+- Switching the trait view at a call site from `Builder<true>` to `Builder<false>` re-evaluates the precondition against `Flags<false>.flag` (`false`) and rejects the call before the generator body runs.
+- An implementation may rename its data parameters and contextual code ports freely without breaking compatibility, provided it adds no precondition unprovable from the public trait contract.
+- Checking these compile-time preconditions and postconditions never equates two returned code values and never injects extra runtime assumptions into the generated program.
+
+#### Edge Case 10: Normal-Form `Tuple<.Es = fields>` Integrity vs. Type-List Spreads
+
+In both pre-inspection and generator bodies, `Tuple` is a normal-form head receiving a single `meta.List<Type>` comptime value (`pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`):
+
+1. **Prefer named full-list assignment when a list already exists.** Writing `let Product = Tuple<.Es = fields>;` passes the completed immutable `meta.List<Type>` directly rather than unpacking and re-collecting via `Tuple<...fields>`.
+2. **Normal-form head never expands.** `Tuple<bool, char>` retains its `Tuple` normal-form head with a `TypeListValue` argument; neither pre-inspection, trait compatibility, nor data freezing ever expands a normal-form head to equate it with its body's return type.
+3. **Empty type lists vs. empty tuple loops.** Passing an empty `meta.List<Type>` (`[]`) into `Tuple<.Es = empty_fields>` constructs the empty tuple type cleanly at definition and generation time; empty-tuple `inline for ... in values'tuple_enumerate` still checks the loop pattern, guard, and body once against an abstract element type without unrolling any iterations.
+
+---
+
+### Design Invariants Summary for Library and Compiler Authors
+
+When designing new Flurry libraries or extending `luna`'s CMTT implementation, ten core architectural invariants hold across every stage and feature:
+
+1. **Explicit interfaces over untyped syntax.** Every quoted fragment declares or infers its exact runtime context (`< Ψ |- T >` or `< T -| Ψ >`); runtime bindings never capture or shadow by textual accident.
+2. **Strict two-stage separation.** Quotations live exclusively in `comptime`; runtime binaries contain zero code objects and zero `quote fn` entries.
+3. **Definition-site soundness.** Uncalled generators, unselected branches, empty `inline for` loops, overridden defaults, and uncalled `quote fn` templates are all fully type-, stage-, contract-, and single-hole-checked at definition time.
+4. **No comptime pointers.** Compile-time mutation uses `var` bindings, nested field paths, and `self` value-reference methods in `ComptimeSlots`; `.ref`, `.*`, and `*self` belong strictly to runtime code and runtime `quote fn` bodies.
+5. **Pre-inspection without side effects.** Static type pre-inspection extracts already-available evidence without calling producers, selecting branches, defaulting numeric literals, or expanding normal-form heads.
+6. **Normal-form head integrity.** User-defined and built-in normal-form heads (including `Tuple`) never expand during type checking, pre-inspection, trait compatibility, or data freezing.
+7. **PTC vs. program-verification separation.** Type equalities and trait bounds live in PTC; `requires`, `ensures`, `'old`, arbitrary-precision integer inequalities, polynomial provenance, and structural `match` predicates live in the program-verification layer.
+8. **Closed control boundaries (`DR-0019`).** Neither `'(...)` nor `quote fn` permits unclosed control transfers to hijack the caller; error rows (`!E`) and effect rows (`#Eff`) remain explicitly typed in the result.
+9. **Code sharing never duplicates resources.** Spliced programs obey Flurry's full `Once` move semantics and deterministic reverse-order `Drop` scheduling across normal completion, `resume`, early handler `return`, and contract failures.
+10. **Budgeted, atomic compilation.** Generator loops, snapshot copies, interface substitutions, and recursive template expansions all share explicit compilation budgets and roll back atomically on failure without publishing half-formed IR or falling back to unsound runtime paths.

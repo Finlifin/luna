@@ -1,14 +1,16 @@
-# enum
+# `enum`
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/user-defined-types/enums.md)
 
-enum 描述一个封闭的变体集合。一个值属于其中某个变体，而变体可以没有载荷，也可以带位置载荷或命名字段。
+## Introduction
 
-判别变体既可以依靠 tag，也可以依靠明确的编码约束。这种双重判别机制使 enum 既能表达高层逻辑分支（如消息类型），又能直接映射底层编码格式（如指令字节），因此不要假定每个 enum 都额外保存一个独立 tag 字段。
+An `enum` defines a closed nominal set of variants. Every inhabited value belongs to exactly one leaf variant, which may carry no payload (unit variant), positional payloads (tuple variant), or named fields (struct variant).
 
-## 语法
+In Flurry, variant discrimination can be backed either by a compiler-managed discriminant tag **or** by explicit value/bit-pattern encoding constraints directly inside a chosen representation. This dual capability allows a single `enum` construct to serve both high-level algebraic data types (such as protocol messages or AST nodes) and zero-overhead binary formats (such as hardware instruction words or sentinel-encoded handles). Consequently, programs must never assume that every `enum` physically allocates a separate tag field beside its payload.
 
-~~~text
+## Syntax
+
+```text
 enum_def -> enum id clauses? { (configuration | enum_variant | definition | statement)* }
 enum_variant -> id
     | id(expr*)
@@ -16,41 +18,64 @@ enum_variant -> id
     | id: pattern
     | id = expr
     | id.{ enum_variant* }
-~~~
+```
 
-id: pattern 与 id = expr 是不同形式。圆括号只表达位置载荷；命名字段用大括号。`base_type`、`width`、`discrete_tag`、`dst` 等官方布局属性一律通过[属性系统](../../comptime/attribute.md)的 `^attrs.layout.*` 前缀接口（见[官方属性键集中规范](../../comptime/official-attribute-keys.md)）声明，不再使用定义体内的 `.id expr` configuration 写法。
+Key syntactic distinctions:
 
-## 正式定义
+- `id` declares a unit variant without payload.
+- `id(expr*)` declares a tuple variant with positional payloads (parentheses).
+- `id { struct_field* }` declares a struct variant with named fields (braces, optionally with field defaults).
+- `id: pattern` declares a **pattern-encoded variant** (distinct from `id = expr`).
+- `id = expr` declares an **explicit-expression-encoded variant** (distinct from `id: pattern`).
+- `id.{ enum_variant* }` declares a **variant group** organizing nested leaf variants.
+- Generic parameters use `where` clauses (`enum Choice where T, enabled: bool { ... }`).
+- Official layout attributes (`base_type`, `width`, `discrete_tag`, `dst`) are declared exclusively through prefix attributes under `^attrs.layout.*` (see [Attributes](../../comptime/attribute.md) and [Official Attribute Keys](../../comptime/official-attribute-keys.md)). Legacy in-body `.id expr` configuration syntax is no longer used.
 
-### 变体与分组
+## Formal Specification
 
-enum 的变体集合封闭。普通变体可以用 tag 区分；指定 pattern 或 expr 的变体按相应约束区分。分组支持整组匹配，其含义是覆盖该组叶变体，不由此额外推出组名有独立类型身份。
+### Variants, Expression Encodings, and Variant Groups
 
-表达式变体只接纳该表示机制支持的结果域；Symbol 属于可用域。不能由“这里是 expr”推出所有 comptime 值都能编码为变体。
+1. **Closed variant set**: The set of leaf variants of an `enum` is fixed and closed at its declaration site. Ordinary variants are distinguished by a compiler-managed tag; pattern (`id: pattern`) and expression (`id = expr`) variants are distinguished by their explicit encoding constraints.
+2. **Variant groups (`id.{ ... }`)**: Grouping organizes leaf variants into a hierarchy and supports whole-group matching (matching `.group` covers every descendant leaf variant in that group). A group name does **not** introduce a separate nominal type identity and cannot be instantiated as a value.
+3. **Supported expression-variant domains**: An `id = expr` variant admits only encoding domains supported by the active representation mechanism (such as fixed-width integer `base_type`s and `Symbol`). The fact that the grammar accepts `expr` does **not** mean arbitrary comptime values can be encoded as enum discriminants.
 
-### 模式表示
+### Pattern Representations
 
-pattern 变体的模式作用于 base type。对于 enum 表示中的位模式，u8、u16、u32、u64、usize、u128 与无符号 ArbitrarySizedInteger 可作为相应主语；普通整数的位模式匹配仍按[BitVec](../../control-flow/pattern-matching/bitvec.md)要求显式取位视图。
+When an `enum` declares pattern variants (`id: pattern`), each pattern operates over the enum's `base_type`:
 
-每个 pattern 变体 `id: pattern` 的构造与匹配形态由模式所描述的值集合与绑定集合静态决定（三路规则）：
+- **Bit-pattern subjects in `enum` representations**: Inside an `enum` layout definition, bit patterns may directly target `u8`, `u16`, `u32`, `u64`, `usize`, `u128`, and unsigned `ArbitrarySizedInteger` as the `base_type`. Outside enum layout declarations, bit-pattern matching on ordinary integer values still requires an explicit `'bitvec` view as specified in [BitVector Patterns](../../control-flow/pattern-matching/bitvec.md).
 
-1. **单值集合（无绑定）→ 单元变体（unit variant）**：若模式在静态上精确对应唯一一个编码值且不产生绑定（如 `invalid: 0xFFFF`、`empty: 0`、`ready: .wire_ready`、`zero: 0b0000_0000`），该变体不带载荷，以 `E.invalid` / `.invalid` 构造和匹配。
-2. **多值集合且不产生绑定 → 单位置载荷元组变体（tuple variant）**：若模式覆盖多个合法编码值且不产生任何命名绑定（如 `at: 0..0xFFFF`、`even: 0bxxxxxxx0`、`at: 0b0 (_: BitVec<7>)`、`any: _`），该变体具有一个类型为 `base_type`（未指定 `base_type` 时为对应位宽的 `BitVec<W>`）的位置载荷，以 `E.at(v)` / `.at(v)` 构造和匹配。构造时校验实参落在该变体的合法编码域内（comptime 拒绝非法值，runtime 越界触发 trap）；需要受检转换时使用 `E.try_from(raw) -> ?E`。
-3. **产生绑定 → 结构体变体（struct variant）**：若模式显式产生命名绑定——无论是整数/位模式上的外层 `as` 绑定（如 `at: (0..0xFFFF) as index`、`low: 0b0001xxxx as raw`）还是位模式中的命名位段（如 `data: 0xA (payload: BitVec<4>)`）——该变体成为命名字段结构体变体，字段名与类型与所产生的绑定一一对应，以 `E.data { payload: 5 }` / `.data { payload }` 构造和匹配。
+#### The Three-Way Pattern Variant Rule
 
-discrete_tag 使判别布局由所写模式承担，变体区分依赖模式约束的互斥性。不能再附加一个并未声明的 tag 来掩盖编码冲突。
+Every pattern variant `id: pattern` has its construction and matching form determined **statically** by the size of the encoded value set matched by `pattern` and whether `pattern` introduces any named bindings:
 
-width 约束整个 enum 表示，包括载荷。设置 base type 时，以 base type 的表示约束为准。不能把 width 当作只限制判别字段。
+| Category | Static Condition on `pattern` | Resulting Variant Kind | Construction & Matching Form | Domain Checking |
+|---|---|---|---|---|
+| **1. Unit variant** | Matches a **singleton value set** and produces **no bindings** (e.g., `invalid: 0xFFFF`, `empty: 0`, `ready: .wire_ready`, `zero: 0b0000_0000`) | Unit variant (no payload) | `E.invalid` / `.invalid` | Singleton value is fixed statically |
+| **2. Single-payload tuple variant** | Matches **multiple legal encodings** and produces **no named bindings** (e.g., `at: 0..0xFFFF`, `even: 0bxxxxxxx0`, `at: 0b0 (_: BitVec<7>)`, `any: _`) | Tuple variant with 1 positional payload of type `base_type` (or `BitVec<W>` if `base_type` is omitted) | `E.at(v)` / `.at(v)` | Construction validates `v` lies in the variant's encoding domain (compile error in comptime; runtime trap on out-of-range). Use `E.try_from(raw) -> ?E` for checked conversion |
+| **3. Struct variant** | Explicitly produces **named bindings**—either via an outer `as` binding (e.g., `at: (0..0xFFFF) as index`, `low: 0b0001xxxx as raw`) or named bitfields (e.g., `data: 0xA (payload: BitVec<4>)`) | Struct variant whose field names and types correspond 1-to-1 with the bindings | `E.data { payload: 5 }` / `.data { payload: p }` | Each named field validates against its bitfield/binding type and domain |
 
-### 覆盖和合法域
+#### `discrete_tag` and Overall `width`
 
-互斥性检查判断两个变体是否能同时接纳一个合法编码。覆盖检查判断合法域中是否有编码不属于任何变体。两者是不同问题；掩码不冲突不等于带 guard 的完整模式一定相交。
+- **`^attrs.layout.discrete_tag`**: Places discrimination responsibility entirely on the explicitly written pattern/expression encodings. Variant distinction relies strictly on mutual exclusion of those encodings; the compiler must **never** silently append an undeclared extra tag field to hide an encoding collision.
+- **`^attrs.layout.width(W)`**: Constrains the **entire** enum representation—including both discrimination bits and all payloads—not merely a tag subfield. When `^attrs.layout.base_type(B)` is specified, `B`'s representation constraints govern the layout.
 
-编码规则没有授予任意混合布局、跨成员读取或自动构造载荷的许可。具体值构造必须满足所选变体自己的契约。
+### Mutual Exclusion, Coverage, and Representation Boundaries
 
-## 常见示例
+Two distinct PTC/BV properties apply to encoded `enum`s:
 
-### 从载荷补全类型，保留值索引
+1. **Mutual exclusion (disjointness)**: Determines whether any legal encoding in the `base_type` domain can match two distinct leaf variants simultaneously. Mutual exclusion is mandatory across all leaf variants (including across variant group boundaries).
+2. **Coverage (exhaustiveness)**: Determines whether every legal encoding in the `base_type` domain belongs to at least one leaf variant. Coverage is separate from mutual exclusion—a valid `enum` (such as a sparse instruction decoder or a `Symbol`-encoded enum) need not cover every value of its `base_type`.
+
+Note the boundary with guards: two bit masks that do not conflict prove full mutual exclusion even if guards exist, whereas two compatible bit masks do **not** by themselves prove that guarded patterns have a non-empty intersection.
+
+Finally, explicit encoding rules grant **no** license for arbitrary mixed physical layouts, cross-member memory reinterpretation, or automatic payload synthesis. Every value construction must satisfy the chosen variant's own contract.
+
+## Examples
+
+### Inferring Type Parameters From Payloads While Preserving Value Indices
+
+Contextual expected types combine with payload evidence to complete generic `enum` parameters without confusing type parameters and comptime value indices:
 
 ```flurry
 enum Choice where T, enabled: bool {
@@ -69,24 +94,33 @@ fn run() -> bool {
 }
 ```
 
-`keep` 的参数上下文已经固定 enabled 为 true；`.some(true)` 的载荷再提供 T 为 bool 的信息。因此 stored 的类型是 `Choice<bool, true>`，不需要另一个实参先补全类型。推断不会把值索引当作 Type 参数，也不能把 `Choice<bool, false>` 当作同一个类型。
+Here:
 
-位置载荷的展开和命名载荷的默认值沿用同一规则：保留上下文中已知的输入，再从载荷类型取得剩余证据，最后检查完整参数域和变体字段。值索引也可以由载荷的类型身份确定：
+1. `keep`'s parameter type fixes the value index `enabled = true`.
+2. The payload of `.some(true)` supplies `T = bool`.
+3. `stored` is inferred completely as `Choice<bool, true>` without needing another argument.
+4. Type inference never treats the value index `enabled` as a `Type` parameter and never equates `Choice<bool, false>` with `Choice<bool, true>`.
+
+Positional payload expansion and named payload defaults follow the exact same rule: retain already-known contextual arguments, gather remaining parameter evidence from payload types, then verify the complete parameter domains and variant fields. Value indices can also be inferred from the **type identity** of a payload:
 
 ```flurry
 struct Flag where enabled: bool {}
 enum Wrapped where flag: bool { item(Flag<flag>) }
+
 fn read(value: Wrapped<flag>) -> bool where flag: bool { flag }
+
 fn run() -> bool {
-    read(.item(Flag<true>{})) and not read(.item(Flag<false>{}))
+    read(.item(Flag<true> {})) and not read(.item(Flag<false> {}))
 }
 ```
 
-这里推导依据是 `Flag<true>` 与 `Flag<false>` 的类型身份，不读取 runtime 载荷值。计算得到的参数包展开也能提供这类证据。没有载荷证据、没有完整上下文的值索引不能猜定；同一索引从多个字段得到冲突值时拒绝构造。默认值只能使用已确定的输入。
+Inference determines `flag` strictly from the static type identities `Flag<true>` and `Flag<false>`—never by reading runtime payload values. Computed parameter-pack expansions can supply this evidence as well. If neither contextual type nor payload evidence determines a value index, construction is rejected rather than guessed; conflicting values deduced for the same index from multiple fields are also rejected. Field default expressions may reference only already-determined inputs.
 
-用一个小型绘图消息协议展示无载荷、位置载荷与命名载荷。处理函数必须把每个变体解释成相应动作：
+### Unit, Tuple, and Struct Variants with Target-Typed Shorthand
 
-~~~flurry
+A compact drawing message protocol illustrates all three ordinary variant payload forms:
+
+```flurry
 enum Message {
     quit,
     repeat(u32),
@@ -106,27 +140,35 @@ test {
     dispatch(Message.repeat(3));
     dispatch(Message.move_to { y: 20, x: 10 });
 }
-~~~
+```
 
-输出是 `quit`、`repeat 3 times` 和 `move to (10, 20)`。`repeat` 用位置参数构造，也用位置模式取出载荷；`move_to` 的字段按名字对应，调用中交换输入书写顺序不交换坐标。
+Output:
 
-调用目标也可以为 Symbol 提供变体上下文：
+```text
+quit
+repeat 3 times
+move to (10, 20)
+```
 
-~~~flurry
+`repeat` constructs and matches positionally; `move_to` binds fields by name, so reversing `y: 20, x: 10` does not swap coordinates.
+
+When the call site already establishes the expected enum type, dot-prefixed shorthand resolves directly to the matching variant:
+
+```flurry
 test {
     dispatch(.quit);
 }
-~~~
+```
 
-这里 `dispatch` 的参数已经要求 `Message`。这不意味着脱离目标上下文的任意 Symbol 都具有某个 enum 类型。
+Because `dispatch` expects `Message`, `.quit` resolves to `Message.quit`. Outside a target enum context, a bare `Symbol` literal such as `.quit` does **not** automatically acquire an enum type.
 
-上例从逻辑变体组织程序。若身份已经编码在现有比特中，可以使用模式变体；[ADD/SUB 编码教学](fixed-width-enum-example.md)给出完整声明、原始指令字匹配和寄存器载荷输出。
+For a full bit-level hardware decoding example using pattern variants, see [Fixed-Width Enum: From Instruction Encoding to Discrimination](fixed-width-enum-example.md).
 
-### 显式编码值与模式共用表示
+### Mixing Explicit Encoded Values and Bit Patterns in One Representation
 
-固定宽度的表示也可以直接写一个编译时值。下面的空包编码为零，数据包使用高四位作为判别条件：
+Fixed-width representations may combine `id = expr` and `id: pattern` variants inside a single `base_type`:
 
-~~~flurry
+```flurry
 ^attrs.layout.base_type(u8)
 ^attrs.layout.discrete_tag
 enum Packet {
@@ -142,13 +184,20 @@ fn example() -> bool {
     encode(Packet.empty) == 0
         and encode(Packet.data { payload: 5 }) == 0xa5
 }
-~~~
+```
 
-表达式编码按 base type 检查，`empty = 256` 不属于 `u8` 的域；`empty = 0xa5` 则与 data 的模式重叠，两者均拒绝。没有载荷的表达式变体仍通过成员名构造、通过成员模式匹配，并不授予任意整数到 Packet 的转换。同一编码出现在不同 enum 中，也不改变各自的名义类型身份。
+Validation boundaries on `Packet`:
 
-利用三路模式变体规则，可以直接写出零额外 tag 的紧凑哨兵索引类型（单值哨兵自动成为单元变体，无绑定范围自动成为 `base_type` 元组变体）：
+- `empty = 256` is **rejected** because `256` lies outside the `u8` `base_type` domain.
+- `empty = 0xa5` is **rejected** because `0xa5` overlaps `data: 0xA (payload: BitVec<4>)`.
+- Payload-less expression variants (`Packet.empty`) are still constructed and matched by variant name—they never grant implicit conversion from arbitrary `u8` values into `Packet`.
+- Two distinct `enum` declarations using identical encodings remain distinct nominal types.
 
-~~~flurry
+### Zero-Overhead Sentinel Handle Using the Three-Way Pattern Rule
+
+Using the three-way pattern variant rule, a compact 16-bit sentinel index requires zero extra tag bytes:
+
+```flurry
 ^attrs.layout.base_type(u16)
 ^attrs.layout.width(16)
 enum SlotId {
@@ -168,38 +217,139 @@ test {
     assumes slot_or_default(SlotId.invalid) == 0u16;
     assumes slot_or_default(SlotId.at(42u16)) == 42u16;
 }
-~~~
+```
 
-Symbol 可以作为独立的编码域：
+`invalid: 0xFFFF` matches a singleton without bindings and becomes a unit variant; `at: 0..0xFFFF` matches `0..65534` without bindings and becomes a single-position tuple variant whose payload type is `u16`. Constructing `SlotId.at(0xFFFFu16)` is rejected in comptime and traps at runtime; checked construction uses `SlotId.try_from(raw) -> ?SlotId`.
 
-~~~flurry
+### Complete Three-Way Pattern Variant Showcase (Unit, Tuple, and Struct Variants)
+
+All three pattern variant forms can coexist in a single fixed-width `enum` whenever their value sets are mutually exclusive:
+
+```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum ByteFrame {
+    -- 1. Singleton set, no bindings -> unit variant (ByteFrame.idle)
+    idle: 0b0000_0000,
+
+    -- 2. Multi-value set, no bindings -> single-payload tuple variant (ByteFrame.control(u8))
+    control: 0b0000_0001..0b0001_0000,
+
+    -- 3. Named binding via outer `as` -> struct variant (ByteFrame.raw_tag { raw: u8 })
+    raw_tag: (0b0001xxxx) as raw,
+
+    -- 3b. Named bitfield binding -> struct variant (ByteFrame.packet { kind: u2, payload: u4 })
+    packet: 0b10 (kind: u2) (payload: u4),
+}
+
+fn describe_frame(frame: ByteFrame) -> u8 {
+    frame match {
+        .idle => 0u8,
+        .control(code) => code,
+        .raw_tag { raw: r } => r,
+        .packet { kind: k, payload: p } => (k.as(u8) * 16u8) + p.as(u8),
+    }
+}
+
+test {
+    let a = ByteFrame.idle;
+    let b = ByteFrame.control(5u8);
+    let c = ByteFrame.raw_tag { raw: 0x1Au8 };
+    let d = ByteFrame.packet { kind: 2, payload: 9 };
+
+    assumes describe_frame(a) == 0u8;
+    assumes describe_frame(b) == 5u8;
+    assumes describe_frame(c) == 0x1Au8;
+    assumes describe_frame(d) == 41u8;
+
+    -- Checked decoding from untrusted raw u8 values uses try_from -> ?ByteFrame
+    ByteFrame.try_from(0xFFu8) match {
+        _? => assumes false,
+        null => {},
+    }
+}
+```
+
+Validation boundaries on `ByteFrame`:
+
+- `ByteFrame.control(0u8)` fails at comptime (and traps at runtime) because `0` belongs to `.idle`, not `1..16`.
+- `ByteFrame.raw_tag { raw: 0x20u8 }` fails at comptime (and traps at runtime) because `0x20` violates the fixed high nibble `0b0001`.
+- `ByteFrame.try_from(0xFFu8)` safely returns `null` because `0b1111_1111` matches none of the four variants.
+
+#### Bit-Pattern Subject Exemption vs. Ordinary Integer Matching
+
+| Position | Subject Type | Allowed Bit Pattern? |
+|---|---|---|
+| Inside `enum` representation (`id: pattern`) | `u8`, `u16`, `u32`, `u64`, `usize`, `u128`, unsigned `ArbitrarySizedInteger`, or `BitVec<W>` | Yes, directly via `base_type` exemption |
+| Ordinary `match` / `if ... is` expression | `BitVec<W>` (e.g., `x'bitvec`) | Yes |
+| Ordinary `match` / `if ... is` expression | Plain `u8` / `u32` without `'bitvec` | **Rejected**; must take explicit `'bitvec` view first |
+
+### `Symbol`-Encoded `enum`
+
+`Symbol` serves as a dedicated discrete encoding domain:
+
+```flurry
 comptime fn ready_code() -> Symbol { .wire_ready }
 
 ^attrs.layout.base_type(Symbol)
 ^attrs.layout.discrete_tag
-enum Message {
+enum WireState {
     ready = ready_code(),
     waiting: .wire_waiting,
     closed = .wire_closed,
 }
 
-fn is_ready(message: Message) -> bool {
-    message match {
+fn is_ready(state: WireState) -> bool {
+    state match {
         .ready => true,
         _ => false,
     }
 }
-~~~
+```
 
-`Message.ready` 的编码是 `.wire_ready`，但它的类型仍是 Message；编码相同的另一 enum 不因此成为同一 nominal 类型。编码之间必须互斥，重复时诊断给出冲突变体与 Symbol。有限个变体也不覆盖所有 Symbol，未列出的符号不属于这个 enum 的合法编码域。
+Normative rules for `Symbol`-encoded enums:
 
-Symbol 编码要求显式 `^attrs.layout.base_type(Symbol)` 与 `^attrs.layout.discrete_tag`，各叶变体提供表达式或单个常量 Symbol 模式；支持分组及已可求值的 comptime 表达式。Symbol 表示没有隐含整数位宽，不能同时指定 `^attrs.layout.width(...)`，也不能借此接纳载荷。表示表随 FCU/IIR 保留并在执行入口验证，底层编码／判别接口共用此表；runtime Symbol 的独立存储不替代 enum 的合法编码接纳检查。
+1. Requires explicit `^attrs.layout.base_type(Symbol)` and `^attrs.layout.discrete_tag`.
+2. Each leaf variant provides either a comptime-evaluable `Symbol` expression (`= expr`) or a singleton constant `Symbol` pattern (`: .sym`); variant groups are supported.
+3. **No integer width or payloads**: `Symbol` has no implicit integer bit width, so combining `^attrs.layout.base_type(Symbol)` with `^attrs.layout.width(...)` is rejected, and `Symbol`-encoded variants cannot carry payloads.
+4. **Nominal & disjointness rules**: `WireState.ready` encodes as `.wire_ready` while keeping nominal type `WireState`; another `enum` reusing `.wire_ready` remains a distinct type. Duplicate `Symbol` encodings within one `enum` are rejected with diagnostics naming both conflicting variants and the colliding `Symbol`. Finitely many variants never cover all `Symbol`s—unlisted symbols are not valid inhabitants.
+5. **Representation table retention**: The variant-to-`Symbol` encoding table is preserved across FCU/IIR and validated at execution boundaries; runtime `Symbol` storage does not bypass the enum's legal-encoding admission check.
 
-### 分组构造与整组匹配
+Rejected `Symbol`-encoded declarations:
 
-`'tag_name` 取得当前叶变体的声明名称，返回 `str`。例如 `Message.ready'tag_name` 是 `"ready"`，不会返回它的 Symbol 编码 `"wire_ready"`。分组变体保留路径：
+```flurry
+-- Rejected: Symbol has no integer bit width; width(...) is forbidden with base_type(Symbol)
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
+^attrs.layout.width(64)
+enum BadWidthSymbol {
+    ready = .wire_ready,
+}
 
-~~~flurry
+-- Rejected: Symbol-encoded variants cannot carry payloads
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
+enum BadPayloadSymbol {
+    ready(u32),
+}
+
+-- Rejected: duplicate Symbol encoding across variants (collision on .dup)
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
+enum DuplicateSymbol {
+    first = .dup,
+    second: .dup,
+}
+```
+
+### Variant Name View (`'tag_name`)
+
+The `'tag_name` view inspects the active leaf variant's **declared name** and returns a `str`:
+
+- For `WireState.ready`, `WireState.ready'tag_name` evaluates to `"ready"`—**never** its underlying `Symbol` encoding `"wire_ready"`.
+- For grouped variants, `'tag_name` preserves the full dot-separated declaration path:
+
+```flurry
 enum Status where T {
     network.{ready(T)},
     closed,
@@ -213,13 +363,50 @@ test {
     assumes describe(Status<bool>.network.ready(true)) == "network.ready";
     assumes describe(Status<bool>.closed) == "closed";
 }
-~~~
+```
 
-操作数只求值一次。读取已有局部或字段的标签不转移它的载荷，取名后仍可使用原值；已移动的值不能再取名。临时 enum 的载荷仍按资源规则清理，返回的字符串不依赖原对象存活。这一视图支持 runtime 与 comptime invocation，所得字符串可作为 normal-form 值参数或 staged 参数。具有闭合、可冻结载荷的 enum 值本身也可作为普通函数的 comptime 参数，见[阶段参数的 nominal 值](../../functions/comptime_fn.md)。
+Operational semantics of `'tag_name`:
 
-分组组织同一 enum 的叶变体，不引入新的载荷类型：
+- **Single evaluation**: The operand expression is evaluated exactly once.
+- **Non-moving on places**: Taking `'tag_name` of an existing local binding or field inspects only its discriminant without moving its payload, leaving the original value usable afterward. Taking `'tag_name` of an already-moved binding is rejected.
+- **Temporary cleanup and independent string**: When applied to a temporary `enum` value, the temporary's payload is still cleaned up according to normal resource rules, and the returned `str` does not depend on the temporary remaining alive.
+- **Stage support**: `'tag_name` works in both runtime execution and comptime invocation; the resulting `str` may be passed as a normal-form value argument or staged parameter. Closed, freezable `enum` values themselves can also be passed as explicit `comptime` parameters to ordinary functions (see [Comptime Functions](../../functions/comptime_fn.md)).
 
-~~~flurry
+```flurry
+struct NonCopyToken {
+    id: u32,
+}
+
+enum Job {
+    pending(NonCopyToken),
+    done,
+}
+
+fn inspect_then_consume(job: Job) -> u32 {
+    -- Non-moving inspection: job remains valid after reading job'tag_name
+    let label: str = job'tag_name;
+    println("job state: {}", label);
+
+    -- job can still be matched and moved afterward
+    job match {
+        .pending(token) => token.id,
+        .done => 0u32,
+    }
+}
+
+fn rejected_after_move(job: Job) -> str {
+    let moved = job;
+    let _ = moved;
+    -- Rejected: job has already been moved and cannot be inspected with 'tag_name
+    job'tag_name
+}
+```
+
+### Variant Group Construction and Whole-Group Matching
+
+Variant groups organize related leaf variants inside one `enum` without creating new payload types:
+
+```flurry
 enum Event {
     network.{
         connected,
@@ -242,32 +429,134 @@ fn example() -> bool {
         and is_network(.network.nested.stalled)
         and not is_network(Event.stopped)
 }
-~~~
+```
 
-`.network` 模式覆盖该组全部后代叶变体，包括 `nested.stalled`。它不绑定载荷，也不消除载荷原有的资源清理责任。需要取出载荷时，使用 `.network.received(byte)` 等具体叶模式。分组名本身不是值，不能构造 `Event.network`，也不能把它作为独立类型。
+Normative rules for variant groups:
 
-整组匹配按完整路径计算成员集合：`a` 不包含邻组 `ab`；空组不匹配任何值。嵌套命名载荷仍使用叶变体自身的字段默认值，泛型叶变体仍属于外层 enum 的同一实例。编码表示的互斥检查跨越分组边界，不能用分组掩盖两个叶变体的重叠。
+1. **Transitive leaf coverage**: Matching `.network` covers every descendant leaf variant (`network.connected`, `network.received(_)`, and `network.nested.stalled`).
+2. **No payload binding; cleanup intact**: A group pattern never binds payloads and never suppresses normal resource cleanup (`Drop`) of any payload inside matched leaf variants. To extract a payload, match the concrete leaf pattern (e.g., `.network.received(byte)`).
+3. **Not a value or type**: A group name is neither a constructible value (`Event.network` is rejected) nor an independent type (`x: Event.network` is rejected).
+4. **Full path-segment matching**: Membership is computed strictly by full path segments—group `a` never matches sibling group `ab`, and an empty group matches no values.
+5. **Defaults, generics, and cross-group disjointness**: Nested named-field leaf variants retain their own field defaults; generic leaf variants belong to the single enclosing `enum` instance; encoding mutual-exclusion checks cross group boundaries so grouping can never hide colliding encodings.
+6. **Current lowering strategy**: Whole-group patterns expand into a disjunction of leaf patterns preserving group paths and stable leaf indices. In the LLVM backend, groups whose leaf encodings are truly contiguous (including explicit contiguous constants, `usize`/fixed-word integer tags, and prefix bit patterns) or single-point complements across unit, tagged-union, niche, and fixed-encoding enums lower to equivalent unsigned range comparisons **without** reordering author-specified encodings; non-contiguous mask groups retain exact mask checks.
 
-当前实现将整组模式展开为叶模式的析取，保留分组路径及稳定叶索引；在 LLVM 后端对编码确实连续（含显式连续常量、`usize`/固定字整数 tag 与前缀型位模式）或单点补集的单元 / Tagged-Union / Niche / 固定编码组降低为等价的无符号范围比较（不重排作者编码），其余非连续掩码组保留精确掩码检查。
+Rejected variant-group usages:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+-- Rejected: a group name is not a constructible value
+let bad_val = Event.network;
 
-Rust enum 可携带载荷；C/C++ enum 主要命名整数值，带载荷数据需要其他结构。Zig 可使用 tagged union。Flurry 的模式变体可以直接以编码约束判别，没有一一对应的 Rust enum 声明形式；真实替代是显式掩码、解析和载荷结构。[Rust enum](https://doc.rust-lang.org/reference/items/enumerations.html)、[C++ enum](https://eel.is/c++draft/dcl.enum)
+-- Rejected: a group name is not an independent type
+fn bad_param(e: Event.network) -> bool {
+    true
+}
 
-## 运行时实现设计引导
+-- Rejected: mutual exclusion crosses group boundaries (0x01 collides across a and b)
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum CollidingGroups {
+    a.{ one = 1 },
+    b.{ also_one = 1 },
+}
+```
 
-为每个叶变体生成判别条件和载荷取得计划。普通 tag、模式和表达式编码分别遵循自己的表示契约，不强制使用同一物理结构。
+#### Whole-Group Lowering Matrix
 
-分组匹配可以在编码确实连续且语义等价时降低为范围判断；不能为了优化而重排作者规定的模式编码。构造与判别必须使用同一编码域和合法值约束。
+| Encoding Layout of Group Leaves | Example Group Leaves | Lowered LLVM Discrimination Strategy | Reorders Author Encodings? |
+|---|---|---|---|
+| Contiguous `usize`/integer tags | Leaves `0, 1, 2` | Single unsigned range check `(tag - lo) <= (hi - lo)` | No |
+| Explicit contiguous constants | `10, 11, 12` | Equivalent unsigned range check `10 <= raw and raw <= 12` | No |
+| Prefix bit patterns | `0b10xx_xxxx` | Equivalent range / prefix mask check | No |
+| Single-point complement | All leaves except one sentinel | Single inequality `raw != sentinel` | No |
+| Non-contiguous sparse masks | `0x01`, `0x10`, `0x80` | Exact leaf-disjunction mask / switch checks | No |
 
-## 编译器实现引导
+#### Summary of Generic Parameter Inference on `enum` Construction
 
-1. 编译器建立封闭变体树与叶索引。
-2. 区分普通载荷、模式、表达式和分组语法。
-3. 确定 base type 与整体宽度约束。
-4. 检查模式/表达式定义域及载荷契约。
-5. 在合法编码域内检查所需互斥与覆盖。
-6. 生成构造、判别和载荷访问计划。
-7. 验证分组优化与原始叶集合等价。
+| Evidence Source | Can Determine `Type` Parameter? | Can Determine Value Index? | Rejected Cases |
+|---|---|---|---|
+| Expected parameter / return type | Yes | Yes | Contradictory outer type |
+| Payload value's static type (`Flag<flag>`) | Yes | Yes (from type identity, never runtime value) | Conflicting values from two fields |
+| Computed parameter-pack expansion | Yes | Yes | Missing evidence (never guessed) |
+| Declared field defaults | Uses already-determined inputs only | Uses already-determined inputs only | Forward or unresolved references |
 
-纯掩码可使用 BV 快路径；带 guard 或复杂模式按 PTC 能力保留残余。一般匹配自动机和跨元素解析使用其专门契约，不能由一次定宽 SAT 检查代替。
+## Design Comparison with Other Systems Languages
+
+- **Rust**: `enum` supports unit, tuple, and struct variants with payloads, plus integer discriminants (`#[repr(u8)]`), without built-in bit-pattern discrimination directly in variant declarations. See [Rust Enumerations](https://doc.rust-lang.org/reference/items/enumerations.html).
+- **C / C++**: `enum` / `enum class` name integer constants; tagged payloads require combining an `enum` with a `union` or `std::variant`. See [C++ Enumerations](https://eel.is/c++draft/dcl.enum).
+- **Zig**: Provides `enum` and `union(enum)` tagged unions.
+
+Flurry's pattern-encoded `enum` variants integrate bit-mask and range discrimination directly into the type declaration and PTC/BV checking, eliminating manual shift/mask decoding boilerplate while keeping nominal safety.
+
+## Runtime Implementation Guidance
+
+- **Per-leaf discrimination and payload plans**: Generate explicit discrimination conditions and payload extraction plans for every leaf variant. Ordinary tagged layouts, pattern-encoded layouts, and expression-encoded layouts each obey their own representation contract rather than forcing one uniform physical struct.
+- **Semantics-preserving group optimization**: Lowering a whole-group match to an unsigned range check is valid **only** when the leaf encodings are provably contiguous and semantically identical to the leaf disjunction; the compiler must never reorder author-mandated pattern or expression encodings to manufacture contiguity.
+- **Construction/discrimination symmetry**: Construction and discrimination must share the exact same encoding domain and validity predicates.
+
+## Compiler Implementation Guidance
+
+1. **Build the closed variant tree**: Assign stable leaf indices and full dot-separated group paths.
+2. **Classify variant syntax**: Separate unit, tuple, struct, pattern (`:`), expression (`=`), and group (`.{ ... }`) forms, applying the three-way rule to every pattern variant.
+3. **Resolve layout attributes**: Determine `base_type`, overall `width`, and `discrete_tag` constraints, checking incompatibilities (such as `base_type(Symbol)` with `width(...)` or payloads).
+4. **Validate domains and payloads**: Check that every expression and pattern operates within the legal `base_type` domain and that every payload satisfies its own type contract.
+5. **Discharge mutual exclusion and coverage**: Verify pairwise mutual exclusion across all leaf variants (crossing group boundaries) and perform coverage queries where required.
+6. **Emit plans**: Generate symmetric construction, discrimination, `'tag_name`, and payload extraction plans.
+7. **Verify group lowering equivalence**: Confirm any range-comparison lowering matches the exact leaf set.
+
+#### Fast Path vs. General Residuals
+
+Pure fixed-width bit-mask variants use the `BV` fast path (`((v1 XOR v2) AND (m1 AND m2)) != 0`). Patterns with arbitrary user guards or non-fixed widths preserve PTC residuals according to the solver protocol. General multi-element matching automata and stream parsing follow their own dedicated specifications and are never replaced by a single fixed-width SAT query.
+
+### Comprehensive `enum` Acceptance Test Matrix
+
+A conforming compiler implementation should verify every dimension below when validating `enum` declarations, patterns, and lowering:
+
+| Test Area | Positive Case | Negative / Boundary Case |
+|---|---|---|
+| **Three-way pattern rule** | Singleton (`0xFFFF`) -> unit; binding-free range (`0..0xFFFF`) -> tuple(`u16`); `as` / named bitfield -> struct | Out-of-domain construction traps at runtime and fails at comptime |
+| **Mutual exclusion** | Opposite fixed bits or distinct integer/`Symbol` constants | Overlapping bit masks, colliding `id = expr` and `id: pattern`, cross-group collisions |
+| **`Symbol` encoding** | `base_type(Symbol)` + `discrete_tag` + comptime `Symbol` exprs/patterns + groups | Combining with `width(...)`, adding payloads, duplicate `Symbol`, assuming exhaustive `Symbol` coverage |
+| **`'tag_name` view** | Returns `"network.ready"` (declared path, not `Symbol` encoding), non-moving on locals | Rejects moved bindings; drops temporary payloads while returning independent `str` |
+| **Variant groups** | Whole-group `.network` covers nested leaves; `a` does not match `ab` | Constructing `Event.network`, using `Event.network` as a type, empty group matching any value |
+| **Generic inference** | Payload type infers `T` and value index (`Flag<flag>`) | Missing evidence guessed, conflicting value indices across fields, runtime value used as index |
+| **LLVM lowering** | Contiguous encodings lower to unsigned range checks without reordering | Non-contiguous masks stay exact; author-mandated bit encodings never reordered |
+
+### Explicit Attribute Compatibility Table for `enum`
+
+| Attribute Combination | Valid? | Normative Effect |
+|---|---|---|
+| No layout attributes | Yes | Compiler-chosen discriminant tag (with niche optimization where applicable) |
+| `^attrs.layout.base_type(uN)` + `^attrs.layout.discrete_tag` | Yes | Zero extra tag; discrimination strictly via mutually exclusive patterns/exprs in `uN` |
+| `^attrs.layout.base_type(uN)` + `^attrs.layout.width(N)` | Yes | Total representation (including payloads) equals `N` bits matching `uN` |
+| `^attrs.layout.base_type(u16)` + `^attrs.layout.width(8)` | **No** | Width conflict with `base_type` |
+| `^attrs.layout.base_type(Symbol)` + `^attrs.layout.discrete_tag` | Yes | Discrete `Symbol` encoding table (unit leaf variants only) |
+| `^attrs.layout.base_type(Symbol)` + `^attrs.layout.width(...)` | **No** | `Symbol` has no integer bit width |
+
+### Nested Generic Variant Defaults and Leaf Scoping
+
+When a generic `enum` contains grouped struct variants with default field values, each leaf variant's defaults resolve inside the enclosing `enum`'s instantiated generic parameters:
+
+```flurry
+enum Packet where T {
+    control.{
+        ping { retries: u32 = 3u32, tag: T },
+        reset,
+    },
+    data(T),
+}
+
+fn default_ping_retries() -> u32 {
+    let p = Packet<bool>.control.ping { tag: true };
+    p match {
+        .control.ping { retries: r, tag: _ } => r,
+        .control.reset => 0u32,
+        .data(_) => 0u32,
+    }
+}
+
+test {
+    assumes default_ping_retries() == 3u32;
+}
+```
+
+All leaf variants (`control.ping`, `control.reset`, and `data`) belong to the single nominal instance `Packet<bool>`, and matching `.control` covers both `control.ping` and `control.reset` while still running any required cleanup on `tag: T`.

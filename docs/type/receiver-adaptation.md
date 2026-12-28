@@ -1,81 +1,121 @@
-# 接收者适配与隐式转换
+# Receiver Adaptation and Implicit Conversions
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/receiver-adaptation.md)
 
-调用方法时，值的现有形态不一定正好是方法需要的接收者。Flurry 沿有序的视角和解引用路径找到成员，再取得所需指针。
+## Overview
 
-这些适配减少重复操作，但不会免除对象有效性、效果和资源检查。程序仍能明确写出实际访问的接口和目标。
+When calling a method on an expression, the receiver's current surface form does not always match the exact parameter form declared by the method—for example, a caller might hold a value `Counter` or a double pointer `**Counter` when invoking a method expecting `*self`, or might access a field through a pointer `*Counter` where the surrounding context expects a copied `u32`.
 
-## 语法
+Flurry handles these mismatches through a deterministic, strictly ordered **receiver adaptation** pipeline along explicit type views, dereference paths, and targeted address-taking or `Copy` reads. These adaptations eliminate mechanical `.ref` and `.*` boilerplate while preserving complete soundness:
 
-~~~text
-take_reference -> expr.ref
-dereference -> expr.*
-as_expr -> expr.as(expr)
-projection -> expr.id
-application -> expr(argument*)
+- Adaptation **never** waives object liveness, aliasing, effect rows, or `Once` / `Copy` resource rules.
+- Every adaptation step maps to an explicit, inspectable sequence of operations.
+- Callers can always override or specify exact views and interfaces explicitly via `.as(...)`.
+
+## Syntax
+
+```text
+take_reference               -> expr.ref
+dereference                  -> expr.*
+as_expr                      -> expr.as(expr)
+projection                   -> expr.id
+application                  -> expr(argument*)
 normal_form_head_application -> expr<argument*>
-~~~
+```
 
-类型视角可出现在已有类型标注中。它与 `.as(Trait)` 的显式接口资格共用表达式形式，但选择的对象不同。
+Notice that `.as(...)` serves two distinct roles that share surface syntax while selecting different semantic entities:
 
-## 正式定义
+1. **Type view annotations** (e.g., `u32.as(DecimalCode).as(ProtocolCode)`): attach ordered cast candidates to a value binding's type while keeping the underlying binding type intact.
+2. **Explicit interface views** (e.g., `status.as(WireCode)`): restrict trait member lookup to a single specified trait instance.
 
-### 类型视角
+## Formal Definition
 
-对于 `A.as(B).as(C).as(D)`，绑定值本身的类型仍是 A。D、C、B 是相对于 A 的 cast candidates，分别需要与 A 具有双向 cast 关系；按 D、C、B、A 的顺序考虑。
+### 1. Type Views (`A.as(B).as(C).as(D)`)
 
-这不是 A→B→C→D 的相邻转换链。选中 D 时直接使用 A 与 D 的合法适配。newtype 的表示关系本身不继承底层成员，访问仍需要对应 cast 关系。
+When a binding has a chained view type such as `A.as(B).as(C).as(D)`:
 
-显式接口视角则先限定 trait 来源。指定完整 trait 实例以后，不再让其他同名接口参与竞争。
+- **Underlying type remains `A`:** The stored value itself still has type `A`.
+- **Direct cast candidates, not a transitive chain:** `D`, `C`, and `B` are independent **cast candidates relative to `A`**. Each candidate `X` must have a valid **bidirectional cast relation directly with `A`**—Flurry does **not** treat this as an adjacent conversion chain `A -> B -> C -> D`.
+- **Outer-to-inner search order:** Views are consulted in the order **`D`, `C`, `B`, `A`**. When `D` wins, the compiler applies the direct adaptation between `A` and `D` without stepping through `B` or `C`.
+- **Newtype isolation:** A `newtype`'s representation identity with its underlying type does **not** automatically inherit the underlying type's methods or fields; accessing members through a view still requires the corresponding cast relationship.
+- **Explicit interface views:** Writing `expr.as(Trait)` or `expr.as(Trait<args>)` narrows trait lookup immediately to that exact trait instance; competing traits with the same member name are excluded before method search begins.
 
-### 方法接收者
+### 2. Method Receiver Search Within a View
 
-在一个类型视角内，从原接收者形态开始，再依次考虑内建指针解引用和唯一确定的 Deref 路径。每个位置内部按[成员来源](member-projection.md)与[实现选择](../traits/implementation-resolution.md)检查。
+Within a single active type view, method lookup searches receiver forms in a fixed sequence:
 
-选定方法需要指针接收者时，进行一次必要的内建取址或 Reference 适配。Reference 由已知目标需求触发，不反向生成无穷的新查找主体；自定义转换存在同优先级歧义时要求显式消歧。
+1. Start from the current receiver form as-is.
+2. Step outward through **built-in pointer dereferences** (`.*`) and **uniquely determined `Deref` trait paths**.
+3. At each receiver form along the path, resolve candidate members according to [Member Projection](member-projection.md) and [Implementation Resolution](../traits/implementation-resolution.md).
 
-已有指针能直接满足方法需求时，不先复制所指对象再取副本地址。方法按值消耗接收者时仍需合法移动或复制，自动查找不制造资源权限。
+Once a method is selected:
 
-### 三层顺序
+- **Terminal address-taking / `Reference` adaptation:** If the selected method expects a pointer receiver (`*self`), the compiler inserts a single terminal built-in address-take (`.ref`) or `Reference` adaptation as required. `Reference` adaptation is strictly **demand-driven** by the selected method's known receiver requirement—it never runs speculatively to spawn infinite new search subjects. If multiple custom conversions tie at the same priority, the compiler rejects the call and requires explicit disambiguation.
+- **No spurious copying of existing pointers:** When the caller already holds a pointer that directly satisfies `*self`, the compiler uses that pointer directly rather than copying the pointee into a temporary and taking the temporary's address.
+- **Resource authority preserved:** If a selected method consumes `self` by value, the caller must still possess legal move or `Copy` permission on the target object; automatic receiver search never manufactures ownership or bypasses `Once` move rules.
 
-1. 先按显式视角顺序选当前视角。
-2. 在该视角内，按解引用深度从浅到深考虑接收者形态。
-3. 同一形态中的同一接口查询，再按 implementation 结构精度选择。
+### 3. The Three-Tier Precedence Hierarchy
 
-不同 trait 的同名方法不能以“少取一次地址”消歧。更优先来源尚未排除时，不能提交较低优先来源。选定来源后发生参数、环境或资源错误，应报告该调用，不退到另一个来源掩盖错误。
+All method lookup decisions follow a strict three-tier hierarchy:
 
-定义端固定成员来源和适配路径的符号契约。实例化负责兑现，不因具体类型后来显露另一同名成员而重新竞争。
+| Tier | Ordering Dimension | Normative Rule |
+|---|---|---|
+| **Tier 1** | **Explicit view order** | Search views from outermost to innermost (`D`, then `C`, then `B`, then `A`). |
+| **Tier 2** | **Dereference depth within a view** | Within the active view, inspect receiver forms from shallowest (0 derefs) to deepest. |
+| **Tier 3** | **Implementation structural specificity** | For the same receiver form and the same trait query, select the most specific implementation per trait resolution rules. |
 
-### 字段指针与目标引导读取
+Critical anti-fallback invariants:
 
-指针访问结构字段时，原始结果仍是字段指针。结构匹配中的对应字段关系也仍按指针规则处理。
+- **No cross-trait depth tie-breaking:** Two competing traits defining the same method name can **never** be disambiguated merely because one requires one fewer `.ref` or `.*`.
+- **No premature commit past pending higher-priority sources:** While a higher-priority source remains unresolved (`Unknown`), the checker must **not** commit to a lower-priority source.
+- **No silent fallback on downstream errors:** Once a unique member origin is selected, any subsequent argument type mismatch, missing runtime environment, or resource error is reported directly against that call—lookup never backtracks to another origin to hide the error.
+- **Definition-site lock:** The definition site fixes the symbolic contract for both the member origin and its adaptation path. Instantiation fulfills that contract without re-opening competition if a concrete type happens to expose another same-named method.
 
-初始化、实参和返回值位置已有明确目标类型时，可以插入有限次内建指针读取，使表达式满足目标；每步读取须合法，最终读出的值须具备 Copy 能力。不能以该规则自动搬出非 Copy 对象，也不搜索任意用户 cast 来满足目标。
+### 4. Field Pointers and Target-Guided `Copy` Reads
 
-无目标上下文时保留原投影结果。`let field = pointer.value;` 得到字段指针；目标为 `u32` 的绑定可以读取其内容。目标本身尚是未知元变量时，不凭便利性把它先固定为某个更深 pointee。
+Projecting a struct field through a pointer (`pointer.field`) produces a **field pointer** (`*FieldType`), not an immediate copy of the field. Pattern matching through struct pointers likewise treats field projections according to pointer rules.
 
-### `AsCell` 目标引导适配
+When an expression sits in a position with an **explicit known target type**—specifically variable initialization (`let x: T = ...`), function call arguments, or function return expressions—Flurry permits a **target-guided built-in pointer read**:
 
-在规格上下文（如 `outcomes` 中的 `read`/`write`/`kill`、`&e T` 可达性限定及参数类型为 `builtin.MemoryView` 的 `spec fn` 调用）中，当明确目标类型为 `builtin.MemoryView` 时，触发一条独立的目标引导适配规则：
+| Context | Expression (`pointer: *Counter`, `value: u32`) | Resulting Type | Behavior |
+|---|---|---|---|
+| **No target context** (`let f = pointer.value;`) | `pointer.value` | `*u32` | Preserves raw field pointer; no read inserted |
+| **Unknown meta-variable target** (unconstrained inference) | `pointer.value` | `*u32` | Never prematurely fixes an unknown type variable to a deeper pointee for convenience |
+| **Explicit target `u32`** (`let n: u32 = pointer.value;`) | `pointer.value` | `u32` | Inserts a finite sequence of valid built-in pointer reads (`.*`), requiring the final read type to satisfy `Copy` |
 
-1. **最浅层优先，不先执行内建指针自动读取**：若表达式类型本身已是 `builtin.MemoryView`，直接通过；否则按当前显式视角顺序在**最浅层类型**上查找 `AsCell` 实现，并插入单步 `.as_cell()` 适配。
-2. **不自动解引用也不回退 `'cell`**：不得为了寻找内层类型的 `AsCell` 而先行插入 `*T` 自动解引用；若当前类型未实现 `AsCell`，直接报类型错误并引导用户显式使用 `'cell` 或具名 `spec fn` 视图，不隐式回退为 `'cell`。
-3. **仅在明确目标为 `builtin.MemoryView` 时触发**：目标仍为未知类型元变量时不触发该适配。
-4. **与方法接收者查找正交**：在规格表达式内部调用方法（如 `*Vec<T>` 上调用 `self.length()` 或 `self.buffer()`）仍沿普通方法接收者规则自动解引用；仅当表达式本身直接交付给期望 `builtin.MemoryView` 的位置（如 `modify(self)`）时，才停在最浅层走 `AsCell`（从而 `*Slice<T>` 命中 `*T` 指代切片描述符本身，显式写 `self.*` 才命中 `Slice<T>` 指代元素区间；`**i32` 仅解一层指向指针槽位本身）。
-5. **纯规格层执行**：`AsCell.as_cell` 为 `spec fn`，该适配仅参与规格与验证层求值，不产生 runtime 动作，也不触发仿射移动或消耗。
+Strict boundaries on target-guided reads:
 
-### 执行与其他适配
+- Every inserted built-in read step must be memory- and resource-valid.
+- The final value read out **must implement `Copy`**. Target-guided reads can **never** silently move a non-`Copy` (`Once`-only) object out from behind a pointer.
+- Target-guided reads **never** search arbitrary user-defined casts to satisfy the target type.
 
-接收者表达式只求值一次。只执行选中路径上的转换和解引用，顺序与显式展开一致；候选搜索不执行 runtime 动作。产生的效果、依赖和临时对象清理均须保留。
+### 5. `AsCell` Target-Guided Adaptation for `builtin.MemoryView`
 
-Symbol 到明确 enum 目标、optional/error 成功注入及错误行嵌入按各自限定规则处理，不由本篇合成为任意隐式转换。Cast 的合法性也不单独证明结果保留原存储身份。
+Inside specification contexts—such as `read` / `write` / `kill` entries in `outcomes` clauses, `&e T` reachability qualifiers, and calls to `spec fn` parameters of type `builtin.MemoryView`—when the explicit expected target type is **`builtin.MemoryView`**, Flurry applies an independent target-guided adaptation rule:
 
-## 常见示例
+1. **Shallowest layer first, before any built-in pointer read:**
+   If the expression already has type `builtin.MemoryView`, it passes immediately. Otherwise, the checker looks up an `AsCell` implementation on the **shallowest type** (following the current explicit view order) and inserts a single `.as_cell()` adaptation step.
+2. **No automatic dereferencing and no silent `'cell` fallback:**
+   The checker must **never** insert an automatic `*T` dereference in order to hunt for an `AsCell` implementation on an inner pointee type. If the shallowest type does not implement `AsCell`, report a type error guiding the author to write an explicit `'cell` view or a named `spec fn` view—never fall back implicitly to `'cell`.
+3. **Explicit `builtin.MemoryView` target required:**
+   This adaptation triggers **only** when the expected target type is concretely `builtin.MemoryView`. It does not trigger when the target is an unresolved type meta-variable.
+4. **Orthogonal to ordinary method receiver lookup:**
+   Calling a method *inside* a specification expression (such as `self.length()` or `self.buffer()` on `*Vec<T>`) still uses ordinary method receiver adaptation and automatic dereferencing. Only when the expression *itself* is delivered directly to a `builtin.MemoryView` slot (such as `modify(self)`) does lookup stop at the shallowest layer and apply `AsCell`. Consequently:
+   - `*Slice<T>` matches `AsCell` for `*T` (referring to the slice descriptor cell itself); writing `self.*` explicitly targets `Slice<T>` (the element span).
+   - `**i32` unwraps only a single pointer layer via `*T` (referring to the inner pointer slot itself).
+5. **Pure specification-layer execution:**
+   `AsCell.as_cell` is a `spec fn`. This adaptation executes solely within the specification and verification layer: it generates zero runtime instructions and never triggers affine moves or resource consumption.
 
-### 多层指针与目标类型
+### 6. Single Evaluation and Separation from Other Coercions
 
-~~~flurry
+- **Evaluate receiver exactly once:** The receiver expression is evaluated a single time. Only the casts and dereferences along the **winning** path execute, in the exact order of their explicit expansion; rejected search candidates never run any runtime code. All effects, dependencies, and temporary cleanups along the winning path are preserved.
+- **No conflation with unrelated coercions:** Converting a `Symbol` literal into an explicit `enum` target, optional/error success injection, and error-row embedding each follow their own dedicated rules and are never folded into arbitrary receiver casts. Moreover, a valid cast never by itself proves that the resulting value preserves the original object's storage identity.
+
+## Common Examples
+
+### Multi-Level Pointers and Target-Guided Field Reads
+
+```flurry
 struct Counter {
     value: u32,
 
@@ -85,7 +125,7 @@ struct Counter {
 }
 
 test {
-    let counter = Counter { value: 7 }
+    let counter = Counter { value: 7 };
     let pointer = counter.ref;
     let outer = pointer.ref;
 
@@ -93,13 +133,39 @@ test {
     let snapshot: u32 = pointer.value;
     println("{} {} {}", field.*, snapshot, outer.read());
 }
-~~~
+```
 
-输出 `7 7 7`。field 保留 `*u32`；snapshot 的明确目标触发 Copy 读取。read 的返回目标同样允许读取字段指针。outer 是多层指针，调用沿内建解引用到达 Counter 方法需要的接收者，没有复制整个 Counter。
+Output: `7 7 7`.
 
-### 显式视角先决定偏好
+Notice each adaptation step:
 
-~~~flurry
+- `let field = pointer.value;` has no target annotation, so `field` keeps type `*u32` (a pointer to the `value` field).
+- `let snapshot: u32 = pointer.value;` has explicit target `u32`, which satisfies `Copy`, so the compiler inserts a built-in pointer read.
+- Inside `fn read(*self) -> u32`, returning `self.value` (of type `*u32`) against return target `u32` triggers the same target-guided `Copy` read.
+- `outer` has type `**Counter`. Calling `outer.read()` steps through one built-in dereference to obtain `*Counter` and invokes `Counter.read` without copying `Counter`.
+
+### Rejected Example: Target-Guided Read on a Non-`Copy` Field
+
+```flurry
+struct UniqueToken {
+    id: u64,
+}
+-- Suppose `UniqueToken` is affine (`Once`) and does NOT implement `Copy`.
+
+struct Holder {
+    token: UniqueToken,
+}
+
+fn bad_read(holder: *Holder) -> UniqueToken {
+    -- Compile error: `holder.token` has type `*UniqueToken`; target-guided pointer read
+    -- requires `UniqueToken :- Copy` and cannot move an affine value out of a pointer.
+    holder.token
+}
+```
+
+### Explicit Type Views Select Priority Order Directly Against the Base Type
+
+```flurry
 newtype DecimalCode = u32;
 newtype ProtocolCode = u32;
 
@@ -120,13 +186,15 @@ test {
     let protocol: u32.as(DecimalCode).as(ProtocolCode) = 7;
     println("{} {}", decimal.category(), protocol.category());
 }
-~~~
+```
 
-输出 `10 16`。第二个绑定优先考虑 ProtocolCode；其适配相对于原始 u32 成立，不要求先转 DecimalCode。转换包含实际行为时，调用必须执行这些行为。
+Output: `10 16`.
 
-### 来源固定后不重新消歧
+For `protocol`, the outer view `ProtocolCode` is consulted before `DecimalCode` and `u32`. Its cast adapts directly from the underlying `u32` to `ProtocolCode` without converting through `DecimalCode`. Whenever a cast carries runtime behavior, executing the call executes that behavior faithfully.
 
-~~~flurry
+### Definition-Site Origin Lock Prevents Instantiation-Time Ambiguity
+
+```flurry
 trait WireCode {
     fn code(*self) -> u32;
 }
@@ -156,42 +224,174 @@ where T :- WireCode
 }
 
 test {
-    let status = Status {}
+    let status = Status {};
     println("{}", protocol_code(status.ref));
     println("{}", status.as(DisplayCode).code());
 }
-~~~
+```
 
-输出 `7`、`107`。protocol_code 不因 Status 还有 DisplayCode 就变得歧义或改变来源。没有上述约束或显式资格的同名竞争，应按成员规则消歧。
+Output: `7`, then `107`. Even though `Status` implements both `WireCode` and `DisplayCode`, `protocol_code` locked its member origin to `WireCode` at definition time, so instantiating `T = Status` never becomes ambiguous or switches origins.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Shallowest-Layer `AsCell` Adaptation in Specification Contexts
 
-Rust 的方法调用也构造自动解引用和引用候选，但具体搜索次序和借用规则不等于 Flurry 的视角、路径、实现精度三层次序。[Rust method calls](https://doc.rust-lang.org/reference/expressions/method-call-expr.html)
+```flurry
+-- Inside an `outcomes` clause where `modify` expects `builtin.MemoryView`:
+-- For `self: *Slice<u32>`:
+--   modify(self)    -> adapts at `*Slice<u32>` via `*T`'s `AsCell` (the slice descriptor cell)
+--   modify(self.*)  -> adapts at `Slice<u32>` via `Slice<T>`'s `AsCell` (the element range)
+```
 
-C/C++ 的成员访问和左值读取可作字段访问的对照；Flurry 的指针字段投影先产生字段指针，明确目标再引导 Copy 读取。Zig 有自己的指针访问规则，不能据此推导本篇重载路径。[C11 §6.5.2.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[C++ lvalue conversion](https://eel.is/c++draft/conv.lval)、[Zig pointers](https://ziglang.org/documentation/master/#Pointers)
+Because `AsCell` lookup stops at the shallowest layer without auto-dereferencing, callers never accidentally confuse mutating a pointer/descriptor cell with mutating the pointee elements.
 
-## 运行时实现设计引导
+| Expression in `builtin.MemoryView` Position | Shallowest Type | Adaptation Applied | Target Memory Region |
+|---|---|---|---|
+| `view` (already `builtin.MemoryView`) | `builtin.MemoryView` | None (direct pass) | The view itself |
+| `self` where `self: *Slice<u32>` | `*Slice<u32>` | `*T`'s `AsCell.as_cell()` | The slice descriptor cell |
+| `self.*` where `self: *Slice<u32>` | `Slice<u32>` | `Slice<T>`'s `AsCell.as_cell()` | The slice's element span |
+| `pp` where `pp: **i32` | `**i32` | Single `*T` `AsCell.as_cell()` | The inner `*i32` pointer slot |
+| `plain` where `plain: PlainStruct` (no `AsCell`) | `PlainStruct` | **Compile error** (no auto-deref, no implicit `'cell` fallback) | Author writes `plain'cell` or a named `spec fn` view |
 
-1. 对接收者建立一次稳定求值。
-2. 执行选中视角的转换，再按路径执行实际解引用。
-3. 必要时取得最终接收者的地址，不移动到无关临时副本。
-4. 调用方法，沿所有退出路径清理适配产生的临时值。
-5. 将隐式读取的访问前提和效果与显式读取同样处理。
+### Rejected Example: Cross-Trait Depth Never Breaks Ties
 
-指针字段投影与读值是两步不同操作，优化只能在保留其契约时合并。
+Two competing traits providing the same method name cannot be disambiguated by receiver depth (for example, one expecting `self` and another expecting `*self`):
 
-## 编译器实现引导
+```flurry
+trait ByValue {
+    fn inspect(self) -> u32;
+}
 
-候选状态至少包括原主体、视角、当前形态、动作路径、来源及义务：
+trait ByPointer {
+    fn inspect(*self) -> u32;
+}
 
-1. 在当前视角、当前形态收集合法成员，不执行候选动作。
-2. 检查实现适用性；未决保存依赖，确定没有来源才推进路径。
-3. 唯一 Deref 结果确定后继续，未知关联结果不能凭空生成下一主体。
-4. 选定方法后检查末端 Reference 或内建取址。
-5. 合并选定候选的推断结果，保留其他候选的排除依据。
-6. 对明确目标位置单独执行内建 Copy 读取适配。
-7. 检查动作的阶段、效果和资源状态，再降码。
+struct Item {
+    tag: u32,
+}
 
-重复出现相同查询状态应诊断循环。不断产生不同包装类型的路径也可能不终止，必须有展开预算；预算耗尽不是“无成员”，不能据此回退。
+impl ByValue for Item {
+    fn inspect(self) -> u32 { self.tag }
+}
 
-缓存记录来源、视角顺序、实现世界和符号类型依赖。程序状态中的对象有效性需在使用点检查，不能从旧的类型匹配缓存中取得许可。
+impl ByPointer for Item {
+    fn inspect(*self) -> u32 { self.tag.* }
+}
+
+fn bad_call(item: Item) -> u32 {
+    -- Compile error: `ByValue.inspect` and `ByPointer.inspect` belong to distinct traits.
+    -- Having zero `.ref` steps on `ByValue` does NOT defeat `ByPointer`; write
+    -- `item.as(ByValue).inspect()` or `item.as(ByPointer).inspect()`.
+    item.inspect()
+}
+```
+
+### Rejected Example: No Fallback After Selecting an Origin with Bad Arguments
+
+Once the three-tier hierarchy selects a unique member origin (for instance, an outer type view `ProtocolCode` exposing `fn parse(self, mode: u8) -> u32`), passing an argument of the wrong type (`protocol.parse(true)`) reports a type error against `ProtocolCode.parse`. Lookup **never** silently abandons `ProtocolCode` to search an inner view `DecimalCode` or base type `u32` that happened to accept `bool`.
+
+### Complete Three-Tier Search Trace
+
+Consider `x.f()` where `x` has type `(*Outer).as(ViewB)` and `Outer` implements `Deref` with `Target = Inner`:
+
+| Step | Tier 1 (Active View) | Tier 2 (Receiver Form & Depth) | Tier 3 (In-Form Lookup) | Action if Nothing Found |
+|---|---|---|---|---|
+| 1 | `ViewB` (outermost view) | `ViewB` (depth 0) | Inherent + active traits (specificity order) | Try deref inside `ViewB` if applicable |
+| 2 | `ViewB` | Dereferenced `ViewB` forms (depth 1, 2, ...) | Inherent + active traits | Only after confirming no pending (`Unknown`) match in `ViewB`, advance to base view |
+| 3 | Base (`*Outer`) | `*Outer` (depth 0) | Inherent + active traits on `*Outer` | Step through built-in pointer deref `.*` |
+| 4 | Base (`*Outer`) | `Outer` (depth 1) | Inherent + active traits on `Outer` | Step through uniquely determined `Deref` (`Outer -> Inner`) |
+| 5 | Base (`*Outer`) | `Inner` (depth 2) | Inherent + active traits on `Inner`; terminal `.ref` if method takes `*self` | Report "member `f` not found" (or budget/cycle diagnostic if cyclic) |
+
+### Single-Evaluation Guarantee for Receiver Expressions
+
+Even when adaptation chains a view cast, one or more dereferences, and a terminal `.ref`, the receiver expression itself evaluates **strictly once**:
+
+```flurry
+struct BoxedCounter {
+    inner: Counter,
+}
+
+fn next_counter(box_ptr: *BoxedCounter) -> *Counter {
+    println("computing receiver");
+    box_ptr.inner
+}
+
+test {
+    let boxed = BoxedCounter { inner: Counter { value: 9 } };
+    -- `next_counter(boxed.ref)` runs ONCE; its resulting `*Counter` directly
+    -- satisfies `Counter.read(*self)` without copying `Counter` or re-calling `next_counter`.
+    let n = next_counter(boxed.ref).read();
+    println("read: {}", n);
+}
+```
+
+Output: `computing receiver` once, followed by `read: 9`.
+
+### Distinguishing Receiver Adaptation from Orthogonal Coercions
+
+| Conversion / Coercion | Governed By | Synthesized by Receiver Search? |
+|---|---|---|
+| Type view cast (`A.as(B)`) & built-in / `Deref` / `Reference` | Receiver adaptation (this chapter) | **Yes** (within strict 3-tier order) |
+| Target-guided `Copy` pointer read (`*u32` $\to$ `u32`) | Explicit target-type checking (this chapter) | Only at explicit target positions; never moves non-`Copy` |
+| `AsCell` adaptation (`builtin.MemoryView` target) | Specification-layer shallowest adaptation (this chapter) | Only on explicit `builtin.MemoryView` target; no auto-deref |
+| `Symbol` literal $\to$ `enum` variant | Enum literal coercion rules | **No** (separate rule) |
+| `T` $\to$ `?T` / `T` $\to$ `!E T` / `!E1 T` $\to$ `!E2 T` | Qualified-type injection & row embedding | **No** (separate rules) |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust:** Rust method calls construct a candidate list via auto-deref (`Deref`) and auto-ref (`&self` / `&mut self`). Flurry organizes lookup into the explicit three-tier hierarchy (type views $\to$ deref depth $\to$ implementation specificity), keeps field projection through pointers as field pointers unless a `Copy` target triggers a read, and isolates specification-layer `AsCell` adaptation. See [Rust Reference: Method-Call Expressions](https://doc.rust-lang.org/reference/expressions/method-call-expr.html).
+- **C and C++:** C and C++ implicitly perform lvalue-to-rvalue conversion when reading struct fields through `->`. Flurry separates field-pointer projection (`pointer.field` yielding `*Field`) from target-guided `Copy` reads so pointer arithmetic, address-taking, and affine move safety remain explicit. See [C11 Draft §6.5.2.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) and [C++ Draft: Lvalue-to-rvalue Conversion](https://eel.is/c++draft/conv.lval).
+- **Zig:** Zig automatically dereferences single-item pointers on field access (`ptr.field`), without Flurry's multi-tier type views, trait `Deref` paths, or `Copy`-gated pointer reads. See [Zig Documentation: Pointers](https://ziglang.org/documentation/master/#Pointers).
+
+## Runtime Implementation Guide
+
+Lower every adapted method call or field read in five strict steps:
+
+1. **Single stable evaluation:** Evaluate the receiver expression once into a stable place or temporary.
+2. **Execute winning view and dereference path:** Run the selected view's cast (if any), followed by the concrete sequence of built-in pointer dereferences and `Deref` calls.
+3. **Terminal address acquisition:** If the method takes `*self`, take the address of the final receiver place directly—never copy the object into an unrelated temporary just to take its address.
+4. **Invoke and clean up:** Call the resolved method and run destructors for any temporaries created during adaptation along **all** exit paths (normal return, error propagation, and effect unwinding).
+5. **Preserve read contracts:** Enforce identical memory validity, aliasing, and effect obligations for target-guided implicit reads as for explicit `.*` dereferences.
+
+Because field-pointer projection (`pointer.field`) and value reading (`.*`) are distinct semantic steps, codegen optimizations may fuse them into a single load instruction **only** when every validity, aliasing, and effect contract of both steps is preserved.
+
+## Compiler Implementation Guide
+
+Represent each search candidate with a complete state record: `(original_subject, active_view, current_form, action_path, member_origin, obligations)`.
+
+Execute candidate search in seven stages:
+
+1. **Collect without executing:** At the current `(active_view, current_form)`, gather all valid members without evaluating any runtime conversion or deref actions.
+2. **Check implementation applicability:** If an implementation check returns `Unknown`, preserve its dependencies and pause; advance to a deeper deref form **only** after confirming no member exists at the shallower depth.
+3. **Follow unique `Deref` transitions:** Advance through `Deref` only when `Deref.Target` resolves uniquely; an unresolved associated type never fabricates a speculative next receiver form.
+4. **Apply terminal `Reference` / `.ref`:** After a method is uniquely selected, verify whether a terminal built-in address-take or `Reference` adaptation satisfies its receiver parameter.
+5. **Commit inference and record exclusions:** Merge type inference bindings from the winning candidate while retaining refutation records for excluded higher-priority candidates.
+6. **Run target-guided `Copy` / `AsCell` separately:** Handle target-guided built-in `Copy` reads (and `builtin.MemoryView` `AsCell` adaptation in spec contexts) as dedicated passes after projection typing.
+7. **Final verification before lowering:** Check stage validity, error/effect rows, and affine/pointer resource states on every action in `action_path` before lowering to IR.
+
+**Termination and caching safeguards:**
+
+- **Cycle detection:** Revisiting an identical `(active_view, current_form)` state must be diagnosed immediately as a dereference/adaptation cycle.
+- **Expansion budget:** Chains that construct endlessly growing wrapper types (such as `Wrap<Wrap<...>>`) must be bounded by an explicit search budget. Exhausting the budget is a **budget-exceeded diagnostic**, never a "no member found" result, and must **never** trigger fallback to a lower-priority view or trait.
+- **Separate program-state checks from type caches:** Lookup caches may key on `(origin, view_order, impl_world, symbolic_type_deps)`, but runtime object validity, liveness, and affine move state must always be verified freshly at each use site—never granted from a cached type-match hit.
+
+### Diagnostic Distinctions for Adaptation Failures
+
+| Failure Condition | Required Diagnostic Behavior | Prohibited Behavior |
+|---|---|---|
+| **Higher-priority candidate is `Unknown`** | Pause or report unresolved constraint on higher-priority tier | Committing prematurely to a lower-priority view or deeper deref |
+| **Selected method has argument/resource error** | Report the error directly on the selected method | Backtracking to another view/trait to hide the error |
+| **Infinite `Deref` or wrapper expansion** | Report dereference cycle or expansion-budget exhaustion | Treating budget exhaustion as "member not found" |
+| **Missing `AsCell` in `MemoryView` slot** | Report missing `AsCell` and suggest `'cell` or named `spec fn` view | Auto-dereferencing `*T` or silently falling back to `'cell` |
+| **Target-guided read on non-`Copy` field** | Report missing `Copy` bound on `*Field -> Field` read | Silently moving an affine (`Once`) field out through a pointer |
+
+### Cast Legality Does Not Prove Storage Identity Preservation
+
+Even when a type view cast (`A.as(B)`) or custom `Reference` adaptation is statically legal, validity of the cast itself never proves that the adapted result aliases the exact original storage address of `A`. Aliasing, mutability, and lifetime obligations are always checked against the concrete adaptation steps recorded in `action_path`:
+
+- Built-in pointer dereferencing (`.*`) and `.ref` preserve exact place relationships tracked by memory views.
+- Custom user-defined casts or `Deref` implementations introduce their own call effects, memory views, and temporary lifetimes, all of which remain enforced along every normal and unwinding exit path.
+
+### Summary of Field Projection vs. Target-Guided Read Rules
+
+- **Untargeted projection (`let p = ptr.field;`):** Always keeps `*Field` so callers can take addresses, mutate through pointers, or avoid copying large structs.
+- **Targeted `Copy` projection (`let v: u32 = ptr.field;`):** Inserts finite valid built-in reads only when the target is concrete and satisfies `Copy`.
+- **Unresolved meta-variable target:** Never speculatively inserts reads to pick a deeper pointee type.

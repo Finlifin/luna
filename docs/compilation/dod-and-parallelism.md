@@ -1,113 +1,235 @@
-# DOD 数据布局、同构持久化与并行化架构
+# DOD Data Layout, Isomorphic Persistence, and Parallelism
+
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/dod-and-parallelism.md)
 
 > [!NOTE]
-> 本文承接[增量编译加速架构与语言局部性约束](incremental-architecture.md)，给出面向 CPU 缓存行、零拷贝 `mmap` 持久化与多核无锁并行的底层数据布局规范、Rust 安全落地约束及渐进式迁移路线。
+> This specification builds on [Incremental Compilation Architecture and Language Locality Constraints](incremental-architecture.md) to define the CPU cache-line-oriented memory layouts, zero-copy `mmap` persistence invariants, Rust safety rules, and multi-core lock-free parallel scheduling architecture.
 >
-> 面向最终终态、彻底淘汰 `nir::Package` 的实现级规格（`SemanticPool` / `Fcu` / `PerThread` / `UnitElab` / `BodyIr` / `ComptimeVm` / `FnVerify` / `IirUnit` / `.flimg`）见 [**FCU 架构总览与实施路线**](fcu-architecture/00-overview-and-roadmap.md)。
+> For the complete end-state implementation-level specification that eliminates `nir::Package` (`SemanticPool`, `Fcu`, `PerThread`, `UnitElab`, `BodyIr`, `ComptimeVm`, `FnVerify`, `IirUnit`, and `.flimg`), see [**FCU Architecture Overview and Roadmap**](fcu-architecture/00-overview-and-roadmap.md).
 
 ---
 
-## Intro
+## Overview
 
-对 Flurry 当前编译器的指令级 profiling（见 `ai_dev_logs/elaboration_perf_report_2026-12-05.md`）显示，递归堆树（`Term`、`Expr`、`BTreeMap`）带来的内存分配、深拷贝与销毁开销在热路径中占比超过 20%–25%，且手动维护数千行二进制序列化 codec 难以覆盖完整前端与 elaboration 中间状态。
+Instruction-level profiling of the earlier Flurry compiler (from the historical 2026-12-05 elaboration profiling baseline) revealed two compounding architectural bottlenecks:
 
-核心解决策略是 **内存数据结构与磁盘持久化格式同构**：将核心编译表示从指针树改造为密集 `u32` 索引数组、SoA（Structure of Arrays）冷热分离布局与页对齐相对偏移块，使运行时紧密贴合 64B CPU 缓存行，使冷启动持久化退化为不可变镜像的零拷贝 `mmap` 按页映射，同时为全包模块级与函数级无锁并行扫清共享可变状态障碍。
+1. **Heap-tree churn on hot paths**: Recursive heap-allocated trees (`Term`, `Expr`, `BTreeMap`) consumed over **20%–25%** of hot-path execution time purely in allocation, deep cloning, and recursive destruction (`drop_glue`), while scattering pointers across disjoint cache lines.
+2. **Manual binary serialization debt**: Maintaining thousands of lines of hand-written binary serialization codecs proved fragile, added deserialization latency on every cold start, and failed to capture complete front-end and elaboration intermediate state cleanly.
 
----
-
-## 一、运行时数据布局（面向 64B 缓存行与无锁并行）
-
-### 1. 位置无关密集句柄：`1-bit Local/Import + 31-bit` 索引
-
-放弃 64 位裸指针与易溢出的固定 `高 12 位模块 ID + 低 20 位局部索引` 切分（高 12 位仅容 4,096 个模块，且把磁盘镜像绑定死在进程模块编号顺序上），改用**位置无关双轨 32 位句柄**：
-
-- **高位 `0` + 低 31 位**：指向**本模块/本段内部**的密集局部索引（上限 21 亿，绝不触顶），模块落盘镜像 100% 位置无关（Position-Independent），跨工程拓扑复用无需重编号。
-- **高位 `1` + 低 31 位**：指向模块头部**外部导入表（`ImportTable`）**的局部条目下标；导入表条目保存目标模块的 128 位内容哈希与目标声明的稳定指纹，加载时仅需校验并绑定体积很小的导入表，即可让模块内成千上万条内部索引直接生效。
-- **前 `0..N` 号全局保留索引**：固定分配给高频内建常量与原子类型（如 `void`、`bool`、`i32`、`u64`、`usize`、`str`、`Type`），语义分析无需查表即可 O(1) 识别基础类型。
-- **彻底解除全局顺序计数器耦合**：函数体内生成的临时绑定、展开来源等均使用**声明/函数内局部索引**，不再依赖跨函数全局递增计数器（避免上游单函数缓存 miss 引发后续函数连环失效，并为函数级并行消除写竞争）。
-
-### 2. SoA 冷热分离与消除结构体填充
-
-按访问频率拆分平行数组，避免热路径把冷数据拖进 64B 缓存行：
-
-- **2-bit 紧凑依赖状态位图**：将 Push-Pull 依赖节点的 `Clean / Maybe-Dirty / Computing / Verified` 四种状态压缩为 2 bit，单条 64B 缓存行容纳 256 个节点状态，Push 阶段脏标记传播几乎全部命中 L1 缓存。
-- **Tag 与 Data 分离（MultiArrayList 模式）**：
-  - AST 节点、HIR 节点、`BodyIr` 节点与 `SemanticPool` 类型定义将 1 字节 `RawTag(u8)` 存入独立数组，将定长 `Data`（如两个 `u32` 操作数，共 8 字节）存入平行数组；
-  - 变长负载（参数列表、字段列表、调用实参、分支臂）统一平铺到共享的 `ExtraData: [u32]`，主数组仅保存起始下标与长度；
-  - 消除结构体对齐填充，单节点体积缩减 30%–50%。
-- **旁路表（Side Table）剥离冷数据**：源码位置（`SpanMap`，项内采用相对偏移以守住 Stage 4 AST Hash 稳定性）、文档注释、诊断 provenance 与调试符号全部移出核心热数组，仅在报错、IDE 查询或生成调试信息时按索引访问。
-
-### 3. CSR + 单边高位内联反向依赖图
-
-Push 阶段所需的反向依赖边不在每个槽位上各持一个 `Vec<NodeId>`（避免数万次小堆分配头开销）：
-- 静态化/阶段结束时打包为 **CSR（Compressed Sparse Row）**：连续 `offsets: [u32]` + 连续 `edges: [u32]`；
-- **单边高位内联**：对于仅有一条反向依赖边的节点（实际编译图中占比极高），在 `offsets` 槽位最高位打标并将唯一目标 `NodeId` 直接内联存放在低 31 位，省去一次间接访存。
-
-### 4. `Term` 两层 Interning 与线程局部 Bump Arena
-
-为同时获得 **O(1) 结构相等（`TermId(u32) == TermId(u32)`）、4 字节 `Copy` 克隆** 与 **多线程无锁并行**，区分两层存储生命周期：
-
-1. **一次性线程局部 Bump Arena（不落盘）**：
-   - 单个函数体内部的双向 elaboration、活动推断变量、waiter、候选事务、临时局部 `Term`、控制流分析与寄存器分配全部运行在当前工作线程的 Bump Arena 中；
-   - 该函数冻结产出不可变的函数级 `BodyIr` / `FnVerificationSummary` 验证证书后，**直接重置 Arena 游标归零**，零碎片、零引用计数、零 `drop_glue` 树遍历。
-2. **跨边界冻结池（64 路分片并发 Interner）**：
-   - 仅跨越函数或模块边界的冻结规范类型 `FrozenTerm` 进入按 `hash & 63` 分片的并发 Interner，进程内保证结构唯一且极低锁竞争；
-   - 持久化落盘时，单模块仅将本模块引用的冻结 `Term` 压缩为模块局部 `TermSection`（外部声明走 `ImportTable`），避免携带全工程无关类型。
+The core architectural remedy is **isomorphic memory and disk persistence**: replacing pointer-chasing heap trees with dense `u32` index arrays, hot/cold Structure-of-Arrays (SoA) separation, and 4KB page-aligned relative-offset blocks. This aligns hot traversal loops directly with 64-byte CPU cache lines, reduces cold-start cache loading to zero-copy OS demand-paged `mmap` of immutable images, and removes shared mutable state barriers to unlock module-level and function-level lock-free parallelism.
 
 ---
 
-## 二、同构持久化与零拷贝 `mmap` 规范
+## 1. Runtime Data Layout (64B Cache-Line Alignment and Lock-Free Parallelism)
 
-### 1. 页对齐不可变镜像与 Rust 安全铁律
+### 1. Position-Independent Dense Handles: `1-bit Local/Import + 31-bit` Index
 
-- **4KB 页对齐分区（Section）**：每个包或模块的持久化镜像由 Header、`ImportTable`、静态索引分区、SoA `Tag`/`Data`/`ExtraData` 分区、字符串池与冷 `SpanMap` 侧表组成，各分区按 4KB 对齐并仅使用 `u32` 局部索引或相对偏移。
-- **永不原地覆写（防 `SIGBUS` UB）**：在 Rust 内存模型中，被 `mmap` 为只读切片的磁盘文件若遭并发进程截断或覆写会触发 `SIGBUS`（UB）。所有持久化镜像一律采用**内容寻址文件名（`<hash>.flimg`）+ 同目录临时文件写入后原子 `rename`**，确保任何被映射的 inode 永久不可变。
-- **零无效判别值 UB**：绝不将 `mmap` 字节直接强转为 `&[RustEnum]`。所有落盘数组元素为 `#[repr(C)]` 无填充 Pod 类型，标签列统一存为 `#[repr(transparent)] struct RawTag(u8)`（全部 256 个位模式在 Rust 中皆合法），读取时再显式解码匹配。
-- **分片校验保住按需调页（Demand Paging）**：绝不在冷启动 `mmap` 时对整份多 MB 镜像做全文件软件 SHA-256（否则会强迫 OS 把所有冷页读入物理内存并吃掉大量 CPU）。Header 仅保存轻量元信息与 **按 Section / 64KB 页块分片的快速校验表（如 `blake3`/`xxh3`）**，仅在首次触及某冷分区时按需核验。
+The compiler rejects both 64-bit raw pointers (non-serializable, doubles memory bandwidth) and fixed `12-bit module ID + 20-bit local index` bit-splits (which cap workspaces at 4,096 modules and hard-couple disk images to process-local module numbering). Instead, core semantic handles use a **position-independent dual-track 32-bit index**:
 
-### 2. 静态落盘开放寻址表（SwissTable）的确定性契约
+```text
+31  30                                                         0
++---+----------------------------------------------------------+
+| 0 | Local dense index within current module / section (2.1B) |  -> 100% Position-Independent
++---+----------------------------------------------------------+
+| 1 | Local slot index into module header ImportTable          |  -> Bound once on load via 128-bit hash
++---+----------------------------------------------------------+
+```
 
-`ExportSlot(Module, Name)` 与 `ImplSlot(TraitID, TypeHeadID)` 可将控制字节数组与紧凑槽位数组按 SwissTable 布局原样落盘，冷启动后直接在 `mmap` 只读页上执行 SIMD 控制字节探测，实现零启动表重建：
-- **固定种子确定性哈希**：严禁使用进程随机 `RandomState`，统一采用固定种子的确定性快速哈希（如固定 seed 的 `xxh3` / `rapidhash` / `FxHash`）。
-- **进程无关物理键**：严禁拿进程内动态分配的 `Symbol(u32)` 或临时 `DefId` 作持久化表键：
-  - `ExportSlot` 静态表以**符号名 UTF-8 字节串的确定性 64-bit 哈希**探测，命中后比对字符串池切片；
-  - `ImplSlot` 静态表以 **`(StableDefHash128(Trait), StableDefHash128(TypeHead))`** 作键。
+| Bit Layout | Meaning | Capacity & Relocation Property |
+|---|---|---|
+| `0` (MSB) + 31-bit index | Dense local index inside the **current module or section** | Up to `2³¹` (~2.14 billion) local entries; 100% position-independent across workspaces with zero renumbering |
+| `1` (MSB) + 31-bit index | Local slot index into the module header's **`ImportTable`** | Each `ImportTable` entry stores the target module's 128-bit content hash and the target declaration's stable fingerprint; on load, validating and binding only the compact `ImportTable` immediately activates tens of thousands of internal references |
+| Reserved indices `0..N` | Global built-in atoms and primitive types (`void`, `bool`, `i32`, `u64`, `usize`, `str`, `Type`, etc.) | `O(1)` identity recognition during semantic analysis with zero table lookups |
 
-### 3. 持久化粒度：分期演进，初期不引入 LSM Delta Journal
+Crucially, this design **eliminates global monotonic counters**: temporary bindings, expansion origins, and synthetic nodes created inside a function body use **declaration-local or function-local indices**. Consequently, a cache miss in one upstream function never shifts IDs or triggers cascading invalidation in subsequent functions, and concurrent worker threads never contend on global atomic counters.
 
-实测整个 sysroot（6 个内置包 163 个文件）当前的完整 `ElaboratedBase` 仅约 2.67 MB（单模块均值 ~16 KB），用户日常编辑的单个模块通常在数 KB 到数十 KB 之间，整块写入并原子 `rename` 耗时不足 0.1 ms。
+### 2. SoA Hot/Cold Separation and Padding Elimination
 
-- **阶段一（默认采用，低复杂度高可靠性）**：**上游闭包只读聚合 `mmap` 基线（如 sysroot `.flimg` 镜像，零写放大） + 当前编辑包按模块独立不可变镜像文件（原子替换）**；不引入 Overlay Map、Delta Journal 与后台 Compaction，保持查询路径单一简洁、并发无竞态。
-- **阶段二（按需引入）**：仅当未来出现百 MB 级超大全局反向依赖图且实测写放大成为瓶颈时，再针对全局 CSR 依赖图局部叠加增量追加日志与后台合并。
+Parallel arrays group fields strictly by access frequency so hot loops never pull cold metadata into 64-byte L1 cache lines:
 
----
+- **2-bit compact dependency state bitmap**: Compresses the four Push-Pull dependency states (`Clean`, `Maybe-Dirty`, `Computing`, `Verified`) into 2 bits per node. A single 64-byte cache line holds **256 node states**, keeping Push-phase dirty propagation almost entirely L1-resident with linear sequential scans.
+- **Tag/Data separation (MultiArrayList layout)**:
+  - AST nodes, HIR nodes, `BodyIr` nodes, and `SemanticPool` type definitions store 1-byte `RawTag(u8)` tags in one contiguous array and fixed-width 8-byte `Data` payloads (typically two `u32` operands) in a parallel array.
+  - Variable-length payloads (parameter lists, struct fields, call arguments, match arms) flatten into a shared `ExtraData: [u32]` slab; primary arrays store only `(start_index, len)`.
+  - Eliminating Rust enum discriminant and struct alignment padding shrinks per-node memory footprint by **30%–50%**.
+- **Cold side tables**: Source spans (`SpanMap`, storing offsets relative to each top-level item to guarantee Stage 4 AST Hash stability), doc comments, diagnostic provenance chains, and debug symbol records live in separate cold side tables indexed by node ID, touched only on diagnostics, IDE queries, or debug-info emission.
 
-## 三、运行时与持久化布局映射总表
+```text
+Hot Path Arrays (Dense, Cache-Line Friendly):
+  tags:       [RawTag(u8); N]         -> 64 tags per 64B cache line
+  data:       [(u32, u32); N]         -> 8 nodes per 64B cache line (zero padding)
+  extra_data: [u32; M]                -> flattened variable-length operands
 
-| 数据类别 | 运行时内存布局 | 磁盘持久化布局 | 核心收益 |
+Cold Side Tables (Touched Only on Error / IDE / DebugInfo):
+  span_map:   [RelSpan; N]            -> offsets relative to enclosing top-level item
+  provenance: [OriginRec; N]          -> macro / instantiation / doc-comment metadata
+```
+
+#### Concrete Memory Footprint Comparison (Per Semantic Node)
+
+| Representation Strategy | Typical Node Size | Cache-Line Density (64B) | Cold Metadata Impact |
 |---|---|---|---|
-| **依赖状态位** | 2-bit 紧凑位图（按 `NodeId` 寻址） | 随快照整块落盘或按指纹快速重建 | 单 64B 缓存行装 256 节点，Push 顺序扫描无跳转 |
-| **AST / HIR / 签名 / 函数级 `BodyIr`** | SoA（1B `RawTag` + 8B `Data` + `ExtraData`）+ `1+31` 位置无关句柄 | 4KB 页对齐不可变内容寻址镜像（`.flimg`），零拷贝 `mmap` | 消除对齐填充与递归堆树深拷贝，冷启动零解码、按页载入 |
-| **槽位索引（`ExportSlot` / `ImplSlot`）** | 固定种子、控制字节分离的紧凑哈希表 | 静态 SwissTable 原样落盘（UTF-8 / 128-bit 稳定键） | 启动零重建耗时，直接在映射页 SIMD 探测 |
-| **反向依赖边** | CSR 紧凑行存储 + 单边高位内联 | CSR 连续块直接落盘，跨模块边经由 `ImportTable` | 消除零散 `Vec` 堆头，高顺序吞吐 |
-| **冷元数据（`SpanMap` / 注释 / Provenance）** | 平行侧表（项内相对偏移） | 独立冷 Section，仅报错/IDE 查询时触页 | 守住 Stage 4 AST Hash 稳定性，热路径零污染 |
-| **函数体局部推导状态** | 线程局部 Bump Arena | **不落盘**（函数完成即游标归零） | 切断常驻内存膨胀源头，天然支持无锁并行 |
+| Legacy Rust `enum` tree (`Box<Expr>` + `Span` + `Vec`) | 48–72 B + separate heap allocations | ~1 node per cache line (with pointer chases) | `Span` and provenance pulled into every hot traversal |
+| DOD SoA (`1B RawTag` + `8B Data` + cold `SpanMap`) | **9 B** on hot arrays + dense `ExtraData` slice | **64 tags** or **8 payloads** per cache line | Zero cold metadata loaded unless an error or IDE query triggers |
+
+#### Worked `ImportTable` Relocation Trace Across Workspaces
+
+Consider a reusable library image `math_core.flimg` loaded in two completely different workspaces where its module ordinal is `3` in Workspace A and `47` in Workspace B:
+
+1. Every internal type, expression, and `BodyIr` reference inside `math_core.flimg` has MSB `0`, indexing solely into `math_core.flimg`'s own local arrays—zero bytes need patching regardless of whether the module ordinal is `3` or `47`.
+2. Any reference to an upstream declaration (for example, `builtin.types.u64` or a trait from `std`) has MSB `1` and points to slot `k` in `math_core.flimg`'s small `ImportTable`.
+3. On load, the compiler validates each `ImportTable[k]` entry against the loaded upstream module's 128-bit content hash and binds a tiny in-memory side vector `resolved_imports[k]`—activating tens of thousands of cross-module handles in microseconds without touching a single byte of the read-only `mmap` pages.
+
+### 3. CSR Reverse Dependency Graph with Single-Edge High-Bit Inlining
+
+Reverse dependency edges used during the Push phase avoid storing a separate heap-allocated `Vec<NodeId>` per node (eliminating tens of thousands of tiny allocation headers and pointer chases):
+
+- At static compaction or phase boundaries, edges pack into **Compressed Sparse Row (CSR)** format: one contiguous `offsets: [u32]` array and one contiguous `edges: [u32]` array.
+- **Single-edge high-bit inlining**: Because a large fraction of nodes in real dependency graphs have exactly one reverse dependent, setting the MSB of an `offsets` slot signals that the low 31 bits store the **sole target `NodeId` directly inline**, eliminating an entire indirection and cache miss into `edges`.
+
+```text
+offsets[node]:
+  MSB == 1  ->  sole reverse dependent is (offsets[node] & 0x7FFF_FFFF)   [0 extra loads]
+  MSB == 0  ->  slice edges[offsets[node] .. next_offset]                 [sequential CSR scan]
+```
+
+### 4. Two-Tier `Term` Interning and Thread-Local Bump Arenas
+
+To deliver **`O(1)` structural equality (`TermId(u32) == TermId(u32)`), 4-byte `Copy` handles, and zero-contention multi-threaded elaboration** simultaneously, `Term` storage splits across two lifetimes:
+
+1. **Ephemeral thread-local Bump Arena (never persisted)**:
+   - All per-function bidirectional elaboration state—active inference variables, wait queues, candidate transactions, temporary local `Term`s, CFG analysis, and register allocation—allocates linearly inside the worker thread's private Bump Arena.
+   - Once the function freezes its read-only `BodyIr` and `FnVerificationSummary` verification certificate, the thread resets its arena cursor to zero in **`O(1)`**—zero heap fragmentation, zero reference counting, and zero recursive `drop_glue` tree walks.
+2. **Cross-boundary frozen pool (64-way sharded concurrent interner)**:
+   - Only canonical `FrozenTerm` values that cross function or module boundaries enter the process-wide concurrent interner, sharded by `hash & 63` to guarantee structural uniqueness with minimal lock contention.
+   - When writing a module image to disk, only the frozen `Term`s actually referenced by that module compact into a module-local `TermSection` (external references route through `ImportTable`), avoiding any serialization of unrelated workspace types.
 
 ---
 
-## 四、模块级与函数级无锁并行调度
+## 2. Isomorphic Persistence and Zero-Copy `mmap` Specification
 
-基于上述单向包依赖隔离、位置无关 `1+31` 句柄、只读 `mmap` 上游镜像与线程局部 Bump Arena，并行化沿三个层次展开：
+### 1. 4KB Page-Aligned Immutable Images and Rust Memory-Safety Invariants
 
-1. **包波次并行（已有）**：Tarjan SCC 缩点后的同波次独立包并发编译。
-2. **模块级并行前端**：同一包内各变更 `.fl` 文件并行执行 Stage 3–4（词法/局部宏展开/局部重 parse/相对 Span 与双 AST Hash）及 `ExportSlot` / `ImplSlot` 头部构造；随后并行执行各模块 HIR lowering（Stage 5）。
-3. **函数级无锁并行 Elaboration 与验证**：
-   - 当模块公开接口头部（`HeaderHirHash`、公开签名、结构体布局与 `ImplSlot`）就绪并冻结为只读视图后，**全包所有函数体的 `UnitElab` 均可分发至工作线程池完全无锁并行执行**（各自在独立的线程局部 Bump Arena 内运行，输出自包含的只读函数 `BodyIr` 段后重置游标）；
-   - 依托公开接口详写内存效果与可达性契约，**`fcu_verify`（`flow` / `purity` / `cleanup`）同步下沉至每个函数体的并行工作单元内就地完成**，避免整包拼装后的单线程扫描与整包深拷贝；
-   - 所有诊断与输出收集严格按声明规范顺序重排，保证并行度变化不影响输出确定性。
+Every package or module `.flimg` persistence image is partitioned on 4KB OS page boundaries so hot and cold sections never share physical pages:
+
+```text
++-----------------------------------------------------------------------+  0x0000 (4KB aligned)
+| Header + Per-Section / 64KB Chunk Fast Checksum Table (blake3 / xxh3) |
++-----------------------------------------------------------------------+  4KB aligned
+| ImportTable (128-bit Target Module Hash + Stable Decl Fingerprints)   |
++-----------------------------------------------------------------------+  4KB aligned
+| Static SwissTable Indices (ExportSlot / ImplSlot Control + Slots)     |
++-----------------------------------------------------------------------+  4KB aligned
+| Hot SoA Sections: RawTag[] | Data[] | ExtraData[] | TermSection       |
++-----------------------------------------------------------------------+  4KB aligned
+| String Pool (UTF-8 Slices)                                            |
++-----------------------------------------------------------------------+  4KB aligned
+| Cold Side Tables: Rel SpanMap | Doc Comments | Provenance | Debug     |  <- Demand-paged only
++-----------------------------------------------------------------------+     on error/IDE/debug
+```
+
+Four strict Rust safety and OS-performance invariants govern `mmap` access:
+
+| Safety / Performance Invariant | Failure Mode Prevented | Mandatory Mechanism |
+|---|---|---|
+| **Never overwrite a mapped file in place** | Concurrent truncation or overwrite of a read-only `mmap` slice triggers `SIGBUS` (Undefined Behavior in Rust) | Content-addressed filenames (`<hash>.flimg`) written to a same-directory temporary file and published via atomic `rename`, ensuring every mapped inode is permanently immutable |
+| **Zero invalid enum discriminant UB** | Casting raw `mmap` bytes directly to `&[RustEnum]` causes immediate UB on corrupted or unknown bit patterns | Every persisted array element is a padding-free `#[repr(C)]` Pod type; tags are stored strictly as `#[repr(transparent)] struct RawTag(u8)` (all 256 bit patterns valid in Rust) and decoded explicitly on read |
+| **Preserve OS demand paging via chunked checksums** | Running full-file software SHA-256 on startup forces the OS to page in every cold section and burns CPU | Header stores lightweight metadata plus a **per-Section / per-64KB-chunk fast checksum table (`blake3` / `xxh3`)**, verifying cold pages lazily only upon first touch |
+| **Zero raw pointers or process-local IDs** | Address-space layout randomization (ASLR) or module load-order shifts corrupt cross-session loads | Exclusively `1+31` local/import handles, relative byte offsets, and 128-bit content hashes |
+
+```rust
+// Safe zero-copy decoding pattern over mapped &[RawTag] bytes (never transmute to Rust enum):
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct RawTag(pub u8);
+
+pub fn decode_node_kind(raw: RawTag) -> Result<NodeKind, CorruptImageErr> {
+    NodeKind::try_from(raw.0).map_err(|_| CorruptImageErr::UnknownTag(raw.0))
+}
+```
+
+### 2. Deterministic Contract for On-Disk Static SwissTables
+
+Hot lookup indices—`ExportSlot(Module, Name)` and `ImplSlot(TraitID, TypeHeadID)`—persist their control-byte arrays and dense slot arrays directly in SwissTable layout. On cold start, lookups execute SIMD control-byte probing directly over read-only `mmap` pages with **zero startup hash-table reconstruction**:
+
+- **Fixed-seed deterministic hashing**: Process-randomized hashers (`RandomState`) are strictly forbidden in persisted tables. All persisted tables use a fixed-seed deterministic fast hash (such as fixed-seed `xxh3`, `rapidhash`, or `FxHash`).
+- **Process-independent physical keys**: Dynamic process-allocated `Symbol(u32)` or session-local `DefId` integers must never serve as persisted table keys:
+  - Static `ExportSlot` tables probe using the deterministic 64-bit hash of the **UTF-8 symbol byte slice**, confirming matches against the persisted string-pool slice.
+  - Static `ImplSlot` tables key directly on **`(StableDefHash128(Trait), StableDefHash128(TypeHead))`**.
+
+#### Worked Zero-Copy SIMD Probe Trace on a Mapped `.flimg`
+
+When a downstream module resolves `std.collections.Vec` against a mapped read-only `std.flimg` image:
+
+1. Compute the deterministic 64-bit hash `h = fixed_hash("Vec")` and split into group index `h1 = h >> 7` and 7-bit control tag `h2 = (h & 0x7F) as u8`.
+2. Load a 16-byte SIMD vector directly from the `mmap`-resident control-byte array at `ctrl[group_offset]`—no heap allocation and no deserialization loop occur.
+3. Compare all 16 control bytes in parallel against `h2`; for each matching lane `k`, verify the slot's string-pool offset slice equals `"Vec"`.
+4. Read the `1+31` handle directly from the matched slot and return the `ExportSlot` target in `O(1)`—touching only the hot index page while leaving all unrelated module bodies unpaged on disk.
+5. On a negative lookup (matching an `EMPTY` control byte `0x80`), record the negative dependency on `ExportSlot(module, name)` without touching any declaration payload pages.
+
+### 3. Persistence Granularity: Phased Evolution Without Premature LSM Complexity
+
+Empirical measurements show that the entire Flurry sysroot (all 6 builtin packages spanning 163 source files) occupies only **~2.67 MB** as a complete `ElaboratedBase` (averaging **~16 KB per module**), while a typical user-edited module ranges from a few KB to tens of KB—taking under **0.1 ms** to write cleanly and publish via atomic `rename`.
+
+- **Phase 1 (default architecture — minimal complexity, maximum reliability)**:
+  - Combine a **read-only aggregated `mmap` baseline for closed upstream packages** (such as the sysroot `.flimg` image, incurring zero write amplification) with **per-module immutable `.flimg` files** atomically replaced for the actively edited package.
+  - Omit Overlay Maps, Delta Journals, and background Compaction threads so every lookup path stays single-step, race-free, and easy to audit.
+- **Phase 2 (strictly demand-driven future extension)**:
+  - Introduce an append-only delta log and background compaction **only** if future 100 MB+ global CSR reverse dependency graphs demonstrably bottleneck on write amplification in real profiling.
 
 ---
 
-## 五、已落地纯 FCU 架构与演进总结
+## 3. Runtime vs. Persistence Layout Mapping Summary
 
-旧 `nir::Package` 与手写 `nir::codec` 管线已彻底退役，上述 DOD 数据布局、线程局部 Bump Arena、`SemanticPool` 两层 Interning、扁平 SoA `BodyIr`、按需 `FnVerify` 与 4KB 页对齐零拷贝 `.flimg` 镜像已在纯 FCU 工作区（`semantic_pool` / `body_ir` / `fcu` / `comptime_vm` / `fcu_ptc` / `fcu_tyres` / `fcu_elab` / `fcu_verify` / `fcu_iir`）中统一落地；完整实现级契约见 [FCU 架构总览与实施路线](fcu-architecture/00-overview-and-roadmap.md)。
+| Data Category | In-Memory Runtime Layout | On-Disk Persistence Layout | Primary Engineering Benefit |
+|---|---|---|---|
+| **Dependency state bits** | 2-bit compact bitmap indexed by `NodeId` | Persisted as a contiguous block or rebuilt rapidly from fingerprints | 256 nodes per 64B cache line; branch-free sequential Push scans |
+| **AST / HIR / signatures / function `BodyIr`** | SoA (`1B RawTag` + `8B Data` + `ExtraData`) + `1+31` position-independent handles | 4KB page-aligned immutable content-addressed `.flimg` via zero-copy `mmap` | Eliminates padding and recursive heap deep copies; zero decode cost and OS demand paging on cold start |
+| **Slot indices (`ExportSlot` / `ImplSlot`)** | Fixed-seed control-byte-separated compact hash tables | Static SwissTable persisted verbatim (UTF-8 / 128-bit stable keys) | Zero startup rebuild latency; direct SIMD probing over read-only mapped pages |
+| **Reverse dependency edges** | CSR contiguous arrays + single-edge MSB inlining | Contiguous CSR blocks persisted directly; cross-module edges via `ImportTable` | Eliminates scattered per-node `Vec` heap headers; high sequential memory throughput |
+| **Cold metadata (`SpanMap` / comments / provenance)** | Parallel side tables (item-relative offsets) | Separate cold Section paged in only on diagnostics or IDE queries | Preserves Stage 4 AST Hash stability; zero hot-path cache pollution |
+| **Intra-body inference & solver state** | Thread-local linear Bump Arena | **Not persisted** (cursor reset to 0 on function completion) | Eliminates resident heap bloat; naturally enables lock-free per-function parallelism |
+
+---
+
+## 4. Module-Level and Function-Level Lock-Free Parallel Scheduling
+
+Unidirectional package isolation, position-independent `1+31` handles, read-only `mmap` upstream images, and thread-local bump arenas unlock three nested tiers of lock-free parallelism:
+
+```mermaid
+flowchart TD
+    A["Tier 1: Package Wave Parallelism (Tarjan SCC DAG)"] --> B["Tier 2: Parallel Module Frontend (Stages 3-5, ExportSlot/ImplSlot)"]
+    B --> C["Freeze Read-Only Public Headers & Slot Views"]
+    C --> D1["Worker 1 [Bump Arena]<br/>UnitElab + fcu_verify -> Reset O(1)"]
+    C --> D2["Worker 2 [Bump Arena]<br/>UnitElab + fcu_verify -> Reset O(1)"]
+    C --> D3["Worker N [Bump Arena]<br/>UnitElab + fcu_verify -> Reset O(1)"]
+    D1 --> E["Deterministic Canonical-Order Diagnostic & Artifact Merge"]
+    D2 --> E
+    D3 --> E
+```
+
+1. **Package-wave parallelism**: Tarjan SCC condensation collapses mutually visible packages into an acyclic DAG, compiling all independent packages within the same topological wave concurrently.
+2. **Module-level parallel front end**: Within a single package, all modified `.fl` files execute Stages 3–4 (lexing, local macro expansion, local re-parsing, relative `SpanMap` construction, and dual `HeaderAstHash`/`BodyAstHash`) plus `ExportSlot`/`ImplSlot` header construction in parallel, followed by parallel per-module HIR lowering (Stage 5).
+3. **Function-level lock-free elaboration and verification**:
+   - Once a module's public interface headers (`HeaderHirHash`, public signatures, struct layouts, and `ImplSlot` tables) are frozen into a read-only view, **every function body's `UnitElab` across the entire package dispatches to the worker thread pool with zero cross-body write contention**. Each worker runs inside its own thread-local Bump Arena, emits a self-contained immutable function `BodyIr` segment, and resets its cursor to zero.
+   - Because public interfaces explicitly declare memory-effect and reachability contracts, **`fcu_verify` (`flow` / `purity` / `cleanup`) sinks directly into each function's parallel work unit**, emitting `FnVerificationSummary` in place and eliminating single-threaded whole-package scans and deep clones.
+   - All collected diagnostics and emitted artifacts are re-sorted strictly by canonical declaration order before output, guaranteeing 100% deterministic builds regardless of worker thread count (`-j`).
+
+---
+
+## 5. Deployed Pure-FCU Architecture Summary
+
+The legacy `nir::Package` representation and hand-written `nir::codec` serialization pipeline have been fully retired. The DOD layouts, thread-local bump arenas, two-tier `SemanticPool` interning, flat SoA `BodyIr`, on-demand `FnVerify`, and 4KB page-aligned zero-copy `.flimg` persistence specified in this document are unified across the pure-FCU workspace crates (`semantic_pool`, `body_ir`, `fcu`, `comptime_vm`, `fcu_ptc`, `fcu_tyres`, `fcu_elab`, `fcu_verify`, `fcu_iir`).
+
+### Mandatory Verification Checklist for `.flimg` Loaders and Parallel Passes
+
+Before any new section, index table, or parallel pass ships on top of this layout, it must satisfy six concrete verification gates:
+
+1. **Alignment & Pod audit**: Every persisted slice element derives/implements `#[repr(C)]` with zero implicit padding bytes and zero unvalidated Rust enum discriminants (`RawTag(u8)` only).
+2. **Atomic publish audit**: Every `.flimg` write goes to a sibling temporary file in the same directory, flushes, and publishes via atomic `rename`; zero paths open an existing `.flimg` with write flags.
+3. **Chunked integrity audit**: Loading an image verifies header magic/version and validates per-section / 64KB chunk checksums lazily upon first touch without forcing full-file page faults on untouched cold sections.
+4. **Deterministic hash audit**: Every persisted SwissTable uses fixed-seed deterministic hashing and process-independent physical keys (UTF-8 slices or 128-bit stable hashes), verified across distinct process invocations and differing module load orders.
+5. **Arena isolation audit**: Every parallel `UnitElab` and `fcu_verify` task resets its thread-local Bump Arena cursor to zero upon completion with zero surviving arena pointers in frozen `BodyIr` or `FnVerificationSummary`.
+6. **Thread-count determinism audit**: Compiling the same workspace with `-j 1`, `-j 4`, and `-j 16` produces byte-identical diagnostic ordering and semantically identical `.flimg` and object outputs.
+
+For complete crate-level contracts, handle tables, and migration records, see [FCU Architecture Overview and Roadmap](fcu-architecture/00-overview-and-roadmap.md).

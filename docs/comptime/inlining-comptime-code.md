@@ -1,45 +1,97 @@
-# Comptime 块与 inline 控制流
+# Comptime Blocks and Inline Control Flow
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/inlining-comptime-code.md)
 
-有些程序在编译时就能决定采用哪种结构，但要等运行时才能处理其中的数据。inline 控制流把这两件事分开：编译器确定分支或展开结构，生成的代码处理运行时值。
+## Overview
 
-comptime 块则直接执行块内的编译时计算。块放在 runtime 函数中，也不需要读取尚不存在的 runtime 数据。
+Many systems programs know their *structural control flow* at compile time—which algorithm variant to emit, how many fields a tuple contains, or which bit-width specialized loop to unroll—while the *values* flowing through that structure arrive only at runtime. Flurry separates those two concerns with **`comptime` blocks** and **`inline` control flow**:
 
-## 语法
+- **`comptime { ... }` blocks** execute arbitrary compile-time computations directly inside an enclosing scope (including inside a runtime function) without ever accessing unavailable runtime values.
+- **`inline` branches (`inline if`, `inline when`, `inline if ... is ...`) and `inline for` loops** resolve branch selection and loop unrolling at compile time, emitting only the chosen residual runtime operations into the compiled program.
 
-`expr`、`pattern`、`label`、`block`、`case_arm` 复用[全局语法](../grammar/syntax)。本节只列相关控制流形式。
+Unlike purely textual conditional compilation, Flurry's `inline` control flow integrates tightly with `ordinary` definition-site checking, propositional type constraints (PTC), resource cleanup analysis, and runtime purity verification.
+
+---
+
+## Syntax
+
+Non-terminals `expr`, `pattern`, `label`, `block`, and `case_arm` reuse the [Global Grammar](../grammar/syntax). The local forms introduced by this chapter are:
 
 ```text
-comptime_block -> comptime { (definition | statement)* }
-inline_if -> inline if expr block (else block)?
-inline_when -> inline when { condition_arm* else_arm? }
-inline_if_is -> inline if expr is pattern do block (else block)?
+comptime_block  -> comptime { (definition | statement)* }
+inline_if       -> inline if expr block (else block)?
+inline_when     -> inline when { condition_arm* else_arm? }
+inline_if_is    -> inline if expr is pattern do block (else block)?
 inline_if_match -> inline if expr is do { case_arm* }
-inline_for -> inline for label? pattern in expr block
-condition_arm -> expr => (block | statement)
-else_arm -> else => (block | statement)
+inline_for      -> inline for label? pattern in expr block
+condition_arm   -> expr => (block | statement)
+else_arm        -> else => (block | statement)
 ```
 
-一般列表项用逗号，语句用分号；以 `}` 结束的语句省略其后分号。普通控制流见[基本控制流](../control-flow/basic.md)。
+List items are separated by commas and ordinary statements terminate with semicolons; statements ending in `}` omit a trailing semicolon (see [Grammar Style](../grammar/index.md)). For runtime control flow, see [Basic Control Flow](../control-flow/basic.md).
 
-## 正式定义
+---
 
-### Comptime 块
+## Normative Semantics
 
-块内计算属于 comptime，采用 loose 检查强度。块可以出现在 runtime 定义中；该 runtime 定义仍按 ordinary 检查。块内若再定义 runtime 函数，该函数也按 ordinary 检查。
+### `comptime` Blocks
 
-块的结果可以用于后续编译时计算；实际进入 runtime 数据流时按跨阶段规则处理。块内的 `comptime` 不授予读取 runtime 参数实际值的能力。
+1. **Stage and checking regime:** A `comptime { ... }` block executes in the `comptime` stage under the `loose` checking regime.
+2. **Enclosing and nested scopes:** A `comptime` block may appear inside a `runtime` definition; the enclosing runtime definition remains under `ordinary` checking. If a `runtime` function is defined *inside* a `comptime` block, that nested runtime function also reverts to `ordinary` checking.
+3. **Result flow:** The block's value may feed subsequent compile-time expressions directly. When its result enters runtime data flow, it follows the target type's cross-stage protocol ([Cross-Stage Value Passing](./quoting-and-splicing.md)).
+4. **Strict stage barrier:** Writing `comptime { ... }` inside a runtime function never grants permission to read the runtime function's runtime parameters or runtime locals.
 
-### Inline 分支
+### `inline` Branching (`inline if`, `inline when`, and `inline` Pattern Matching)
 
-`inline if`、`inline when` 以及相应模式分支在编译时确定所选分支。所选分支中仍属于 runtime 的操作进入生成代码。
+`inline if`, `inline when`, `inline if ... is pattern do ...`, and `inline if ... is do { ... }` choose their active branch at compile time. Operations inside the selected branch that belong to the runtime stage survive into the generated instance; unselected branches do not emit runtime code.
 
-ordinary normalization 要检查相应分支中的操作，而不只是等待一次具体实例化选中某支后才开始检查。路径条件能提供的命题参与分支检查。
+#### Definition-Site Checking and Proposition Extraction
 
-inline 条件可以是任意 comptime bool 表达式。编译器尝试提取良定义命题；不能提取时，按未知 bool 检查相应分支，不因此增加路径事实。条件未知不等于条件为 false，也不等于可以提前执行两侧副作用。
+1. **Checking unselected branches in `ordinary` context:** Under `ordinary` normalization, the compiler validates operations across branches at definition time rather than postponing all type checking until a concrete instantiation selects a branch.
+2. **Condition flexibility:** An `inline` condition may be any `comptime bool` expression. The compiler attempts to extract a well-formed PTC proposition from the condition:
+   - When extraction succeeds, the positive proposition enters the `then` branch's fact environment and its negation enters the `else` branch's fact environment.
+   - When extraction cannot produce a well-formed proposition, each branch is checked with the condition treated as an unknown `bool`, adding no synthetic path facts.
+3. **Unknown condition invariants:** An unknown condition is **never** treated as `false`, and checking both branches never triggers evaluation side effects of either branch.
 
-在闭合类型的 comptime 函数体内，普通参数与可变局部变量也由本次 comptime invocation 供应。`inline if`、`inline when` 和 inline 模式分支可以保留为编译期 VM 的受检控制流；选择发生在调用期间，不要求在检查函数定义时就取得实参，也不把普通参数改成另一种 ABI 参数。例如：
+#### `inline when` Evaluation Order
+
+- Conditions in `inline when` are evaluated strictly in source order.
+- Once an arm's condition evaluates to `true`, its body is selected and **no subsequent arm conditions are evaluated**.
+- A trailing `else => ...` acts as the fallback when no earlier arm matches.
+- If no arm matches and no `else` arm is present, the expression produces `void`.
+- Nested `inline` branches inside an unselected outer arm are still checked for typing and stage legality, without evaluating their conditions.
+
+```flurry
+pure comptime fn check_step(n: Integer) -> bool {
+    n == 1
+}
+
+fn dispatch_level(comptime level: Integer, payload: i32) -> i32 {
+    inline when {
+        level == 0 => payload,
+        check_step(level) => payload * 2,
+        else => inline if level == 2 {
+            payload * 4
+        } else {
+            payload * 8
+        },
+    }
+}
+```
+
+When instantiated with `level = 0`, `dispatch_level` hits the first arm immediately: `check_step(0)` is never evaluated, and the nested `inline if level == 2` inside `else` is checked during normalization for type/stage legality without executing its condition.
+
+#### `inline` Condition Proposition Extraction Matrix
+
+| Condition Shape in `inline if` / `inline when` | Proposition Extracted for `then` / `else`? | Behavior During `ordinary` Normalization |
+|---|---|---|
+| Well-formed PTC predicate (e.g., `T == bool`, `Type.predicates.is_tuple(T)`) | Yes (`P` on `then`, `not P` on `else`) | Enables type-refined operations in each respective branch. |
+| Arbitrary `comptime bool` expression (e.g., user `comptime fn` without extractable PTC form) | No (treated as unknown `bool`) | Both branches checked conservatively without synthetic path facts; unknown is never treated as `false`. |
+| Runtime `bool` expression (depends on runtime parameter/local) | **Rejected** | Stage error: dynamic runtime values must use ordinary `if` / `when`. |
+
+#### Closed-Type `comptime` Functions and Dynamic VM Control Flow
+
+Inside a closed-type `comptime fn`, ordinary parameters and mutable local variables are supplied per invocation. Consequently, `inline if`, `inline when`, and `inline` pattern matches may remain checked control flow inside `ComptimeVm`: selection runs during each invocation without requiring call-site arguments during definition checking or altering the parameter's ABI:
 
 ```flurry
 comptime fn choose(flag: bool) -> bool {
@@ -54,49 +106,17 @@ comptime fn check_choices() -> bool {
 }
 ```
 
-两次调用分别观察当时的值；条件只按实际控制流求值，未选分支不执行。所有分支仍检查类型与阶段，不能在未选分支中调用仅供 runtime 使用的函数。quoted runtime 代码与需要生成 runtime 残余的开放实例继续使用相应的 inline 特化路径。
+Each invocation observes the current value of `flag`; conditions evaluate strictly along taken control flow, and unselected branches never execute. All branches remain type-checked and stage-checked—for example, an unselected branch still cannot call a runtime-only function. Quoted runtime code and open definitions producing residual runtime instances continue to use specialized inline lowering.
 
-### Inline 循环
+#### `inline` Pattern Matching, Type-Tuple Patterns, and Normal-Form Head Patterns
 
-`inline for` 在编译时确定展开结构。遍历元组的结构时，元素的位置和类型可以在编译时用于选择代码，元素值仍可以属于 runtime。
+`inline if scrutinee is do { ... }` and `inline if scrutinee is pat do ...` follow deterministic compile-time matching rules:
 
-展开循环不免除循环体操作的 requirement。例如，取得一个元素的类型不等于该元素一定实现某个 trait；使用对应操作仍须有约束支持。
-
-普通 `for` 的边界即使是编译时常量，也不等同于 `inline for`。前者没有强制展开的语义承诺。
-
-在闭合类型的 comptime 函数中，有界 Integer 范围也可以由普通参数供应。整个循环由 comptime VM 执行，不需要在检查定义时按范围复制主体：
-
-```flurry
-comptime fn sum_before(end: Integer) -> Integer {
-    var sum: Integer = 0;
-    inline for index in 0..end {
-        sum = sum + index;
-    }
-    sum
-}
-```
-
-起止边界按源码顺序各求值一次。每轮绑定不可变的索引，再执行模式观察、guard 和主体；guard 失败或 `continue` 进入下一轮，带标签的控制转移仍指向相应循环。`..=` 包含末端，空范围不执行模式观察、guard 或主体，但主体仍参加类型与阶段检查。边界和游标使用精确 Integer 算术，执行工作量受 comptime VM 预算限制；这不改变生成 runtime 残余时 inline 循环的展开要求。
-
-### 失败
-
-必须在编译时确定的分支条件或展开结构，在所需输入已经绑定后仍无法合法求值时，为编译错误。普通 runtime 条件应使用对应的 runtime 控制流。
-
-未选分支不进入该实例的 runtime 代码；这不取消它在 ordinary normalization 中承担的检查。
-
-当前实现已保留 HIR 中的 inline 控制要求，并接通条件可完成求值的 `inline if` 和 `inline when`。普通 runtime 函数的 `comptime bool` 参数可通过现有函数实例化入口选择分支，分支中的 runtime 参数仍保留到运行时。`inline when` 按源码顺序求值条件，命中后不再调用后续条件，最后的 `else` 作为 fallback；没有匹配且没有 fallback 时产生 Void。嵌套未选 inline 分支会检查操作，但不调用其条件。带子句参数和方法等路径仍受当前实例化入口的限制。签名各输入及结果类型已经建立的 pure open definition 会额外构造覆盖普通分支的行为 IR，交给 P4 分析器验证；此证据不进入可执行产物。 对已知签名的 pure 开放函数之间的调用，行为证据保留指向普通定义的调用边和原阶段标记，不递归要求实例化定义；P4 因而可以分析自递归与互递归，带类型子句的调用也保留相应绑定。实际调用仍通过正常实例化生成 runtime 程序，纯递归不因此获得 P3 有限完成保证。已完成阶段检查的普通布尔选择器在行为证据中使用抽象输入，避免把 comptime 调用当作 runtime 行为；提供类型事实的条件保留原检查路径。`inline match` 的 subject 也可作为保留其类型的抽象输入进入行为证据，支持 comptime 调用产生的 subject 和模式绑定；定义端的 subject／模式程序按 comptime 阶段检查，分支主体仍按 runtime 阶段检查。模式中的 guard 与 `and ... is ...` 变换计算先保留原程序完成阶段检查、分支类型事实和覆盖检查，再在纯度证据中替换为保留类型的抽象输入；此处理递归覆盖嵌套模式与 or-pattern 的绑定重映射，不调用这些计算，也不凭某次计算结果跳过分支主体的纯度检查。未选分支和空 inline 循环的主体同样参加纯度验证；循环索引作为行为证据的抽象输入保留，不能用某次实际迭代值替代。循环边界已经在 staged ordinary 检查中确认，构造 runtime 行为证据时不再重建或调用边界中的 comptime 计算。含暂缓类型签名的 pure open definition 仍保留明确诊断；其它尚不能建立行为证据的组合也不能仅凭所选实例通过就接受。
-
-inline 选择结果也可继续解引用或取得 `tag_name`：如 `do { inline if flag { left(p) } else { right(q) } }.*`。定义端按已建立的操作数类型检查操作；具体实例保留所选指针或枚举值，不调用未选分支，不以类型检查替代实际内存访问。
-
-复合赋值也支持包含 inline 选择的右值，沿用普通目标准备、运算协议和范围验证；无算术协议时向分支提供目标类型，已绑定协议时保留协议对右操作数类型的决定权。
-
-指针及其字段写入的右侧可以包含 inline 选择，例如 `p.* = do { inline if flag { yes() } else { no() } };`。定义端只形成目标地址以取得存储类型，不为写入额外读取旧值；实际实例仍按顺序计算目标和所选值，各一次，并保留普通写入的资源、内存及纯度检查。
-
-解构绑定的初始化式可以包含 inline 选择，例如 `let (a, b) = do { inline if flag { left() } else { right() } };`。定义端先检查所有分支并建立结果类型，再检查解构模式；具体实例只执行选中的初始化式一次。模式的可反驳性、let 不可重新赋值以及 let-else 的退出检查仍保留。普通 match 的主语也可通过 `do { inline if ... }` 组合，定义端复用主语类型检查模式、覆盖性和所有分支；具体执行只求值所选主语一次。外层为 inline match 时，抽象主语保留已验证的 comptime 阶段，分支主体仍属于 runtime，不能借嵌套选择把 runtime 参数提升为 comptime。
-
-inline 模式分支已接通受支持的不可变模式证据、绑定及嵌套 guard：scrutinee 求值一次，按源码顺序选择 arm，成功绑定作为常量交付 runtime 主体；guard 失败后继续下一候选，选中后不再调用后续 guard。所有 arm 仍检查类型与覆盖性。嵌套 guard 与 `and … is …` 的模式转换通过 required invocation 按匹配顺序执行；失败的候选回退绑定，未到达的计算不调用。无法冻结为受支持不可变值的结果保留明确诊断，不跳过该候选。
-
-inline 类型元组模式读取已绑定 Tuple 协议的元素视图，支持嵌套与数量检查；内部结构元组表示遵循相同规则。模式导出的 Type 和类型列表作为编译期常量交付所选主体，不创建 runtime 存储。例如：
+1. **Scrutinee and arm order:** The scrutinee is evaluated once. Arms are tested in source order.
+2. **Guards and sequential pattern computations (`and ... is ...`):** Nested guards and `and ... is ...` transformations execute in matching order via required invocation. If a guard fails, candidate bindings roll back and matching continues with the next arm. Once an arm succeeds, no subsequent arm guards or computations execute.
+3. **Constant delivery:** Bound values from the winning arm are delivered to the residual runtime body as compile-time constants. Exact `Integer` and `Float` bindings remain compile-time constants usable in nested `inline` decisions without allocating runtime storage—even if unused—while preserving the stage rule that exact `Integer`/`Float` values cannot be returned as ordinary runtime function results.
+4. **Exhaustiveness and freezing:** Every arm is checked for types and exhaustiveness. If a bound result cannot be frozen into a supported immutable constant, the compiler reports a diagnostic rather than silently skipping the arm.
+5. **Type-tuple patterns:** Matching a `Type` against a tuple pattern reads the bound `Tuple` protocol's element view (and behaves identically for internal structural tuples), checking nesting and arity. Bound `Type` and `meta.List<Type>` bindings are delivered as compile-time constants with zero runtime storage:
 
 ```flurry
 typealias Pair = Tuple<bool, Tuple<bool, bool>>;
@@ -109,34 +129,141 @@ fn has_expected_elements() -> bool {
 }
 ```
 
-这里类型比较属于编译期模式 guard，runtime 主体只留下布尔结果。确定的非元组类型可以进入 fallback；对于缺少元组视图的未知 normal-form 头，编译器保留诊断，不能展开函数体或把 Unknown 当作匹配失败而继续候选。
+   Here the type equality comparisons execute in the compile-time guard, leaving only the boolean literal in the residual runtime body. Definite non-tuple types fall through cleanly to fallback arms. By contrast, an **unknown normal-form head** lacking a tuple view emits a diagnostic—the compiler neither unfolds its body nor treats `Unknown` as a negative match to fall through silently.
+6. **Normal-form head patterns:** A normal-form head pattern compares strictly against preserved declaration identity:
+   - Definite primitives, pointers, function types, structural tuples, ordinary nominal types, or distinct known normal-form heads are definite mismatches; matching skips that arm and its guard.
+   - Unresolved `Type` parameters, type holes, and unevaluated associated-type queries do **not** constitute negative match evidence.
+   - Matching the same head with malformed arity is a compile error, never an ordinary mismatch that falls through to later arms.
 
-normal-form 头模式自身只比较保留的声明身份。因此它遇到明确的 primitive、指针、函数、结构元组或普通名义类型时，可以判定不匹配，跳过该候选及其 guard；不同的已知 normal-form 头也如此。尚未确定的 Type 参数、洞或关联类型查询不能作为这种否定证据；同头但参数数量损坏也不能当作普通不匹配来选择后续候选。
+#### Normal-Form and Type-Tuple Pattern Matching Decision Matrix
 
-同样，inline 模式绑定取得的精确 Integer／Float 字面量保持为编译期常量，可以供主体中嵌套的 inline 判断继续计算；即便绑定未被使用，也不要求为它分配 runtime 存储。此规则不改变精确数值的阶段属性：直接把 Integer 或 Float 作为普通 runtime 函数的结果仍被拒绝，聚合值与指针的重建和资源检查也仍保留。
-
-`inline for` 已接通有界 `Integer` 范围（开区间末端 `..`、闭区间末端 `..=`），支持经现有覆盖分析证明不可反驳的模式，包括简单绑定、通配、`_ as index` 和绑定一致的 `or` 模式；边界可来自函数的 comptime 参数。每次展开仅保留 runtime 主体，索引作为编译期常量替换，支持普通条件、状态更新、嵌套循环、带标签的 break/continue 和 return。展开后的迭代包装作用域与源码主体分别保留清理边界；实际取得的局部资源在正常退出、continue、break 和 return 时按作用域次序清理，过滤掉的迭代不构造或析构资源。空范围仍检查主体，但不调用其中嵌套 inline 控制的条件或边界；未选分支中的范围同样不调用边界。展开受编译预算限制。这些不可反驳模式可附带 guard（`inline for i if keep(i) in 0..count { ... }`）：每个索引绑定后在 comptime 判断 guard，仅保留成功迭代的 runtime 主体。空范围不调用 guard；过滤掉的主体仍检查普通操作，但不调用嵌套 inline 条件。pure 定义端检查保留抽象主体，恒假 guard 不能隐藏副作用。开放函数也支持上述不可反驳模式及 `and ... is ...` 的索引计算：定义端检查模式类型、覆盖与计算阶段，不调用计算；每次实际展开才绑定索引并求值，空范围不调用模式中的计算。
-
-`tuple_enumerate` 已在 AST lowering 中形成专用 HIR 节点，保留操作数并输出 `(take-tuple-enumerate (value ...))`（各 view kind 完整说明见 [docs/others/view-taking.md](../others/view-taking.md)）。若需在展开同时按编译期从零递增的 `Integer` 常量下标计算字段关联的 `comptime` 参数或分支，使用 `'tuple_indexed`（HIR 节点 `(take-tuple-indexed (value ...))`）：迭代模式使用 `(index_pat, element_pat)` 或 `_`，其中 `index_pat` 作为 `comptime` `Integer` 绑定、`element_pat` 保留各自字段的原静态类型与所有权。操作数需要结构上已知的元组类型，或由 PTC 证明 `Type.predicates.is_tuple(T)`（例如来自声明了 `where ensures Type.predicates.is_tuple(R)` 的类型生产者、`requires`、`refines` 或 `assumes`）；不会通过窥探类型生产函数体来推测返回头，非 tuple 值给出明确诊断。已接通具体及抽象已证明元组的遍历（含空元组 `()`），`'tuple_enumerate` 迭代模式直接绑定当前元素 `element`（不包装为 `(index, element)`）：
+| Scrutinee `Type` | Pattern | Outcome | Diagnostic / Control Flow |
+|---|---|---|---|
+| `Tuple<bool, u8>` | `(A, B)` | **Match** | Binds `A = bool`, `B = u8` as comptime constants with zero runtime storage. |
+| `i32` (definite non-tuple) | `(A, B)` | **Definite mismatch** | Skips arm & guard cleanly; proceeds to next arm (e.g., `_ => ...`). |
+| Unknown NF head `Opaque<i32>` lacking `Tuple` view | `(A, B)` | **Diagnostic (error)** | Never unfolds `Opaque`'s body and never treats `Unknown` as a mismatch. |
+| `Boxed<u32>` (known NF head) | `OtherHead<T>` | **Definite mismatch** | Distinct declared heads; skips arm & guard cleanly. |
+| `Boxed<u32>` (known NF head) | `Boxed<A, B>` (wrong arity) | **Compile error** | Malformed arity on the matching head is diagnosed, never treated as a fallthrough mismatch. |
+| Unresolved generic `T` or `T.as(Tr).Assoc` | `Boxed<A>` | **Pending / No negative evidence** | Cannot conclude mismatch before `T` or the associated type resolves. |
 
 ```flurry
-fn last(values: Tuple<bool, bool>) -> bool {
-    var result = false;
-    inline for value in values'tuple_enumerate {
-        result = value;
+pure comptime fn Boxed<T: Type> -> Type {
+    T
+}
+
+fn describe_boxed(comptime Target: Type) -> i32 {
+    inline if Target is do {
+        Boxed<bool> => 1,
+        Boxed<u32> => 2,
+        _ => 0,
     }
-    result
 }
 ```
 
-每次展开按各字段自己的静态类型检查并留在 runtime；异构元素不合并为一个统一类型。主语只求值一次，原 Tuple normal-form 头保持不变。开放定义按每个已知元素类型（或空元组 / 已证明元组参数分配的严谨抽象元素类型）检查模式、守卫与主体，未调用定义中的阶段错误也会被拒绝。守卫为 false 的主体仍检查类型和纯度，但不执行其 runtime 操作或嵌套 inline 计算。空元组执行零次迭代，仍按抽象元素类型完成一次主体检查。
+When instantiated with `Target = i32`, `i32` is a definite primitive (not `Boxed`), so both `Boxed<...>` arms mismatch cleanly and `describe_boxed` emits the fallback `0`. When instantiated with `Target = Boxed<bool>`, the first arm matches strictly by `Boxed`'s head identity and argument `bool`.
 
-结构已知不要求字段类型已经是具体机器类型。`Tuple<A, B>` 可以逐字段展开，元素调用分别使用 A、B 的类型参数和 trait 约束；调用者实例化后各自选择实现。例如：
+### `inline for` Loops
+
+`inline for` resolves loop iteration structure at compile time and emits one instantiated body per retained iteration.
+
+#### Semantic Distinction from Runtime `for`
+
+An ordinary `for` loop whose bounds happen to be compile-time constants is **not** an `inline for`: ordinary `for` carries no mandatory unrolling contract and does not expose iteration indices or tuple element types as compile-time constants.
+
+#### Bounded `Integer` Ranges (`..` and `..=`)
+
+1. **Supported patterns and guards:** `inline for` over bounded `Integer` ranges (`..` exclusive upper bound, `..=` inclusive upper bound) supports patterns proved irrefutable by exhaustiveness analysis—including simple bindings, wildcards, `_ as index`, consistent `or` patterns, sequential computed patterns (`index and f(index) is next`), and optional guards (`inline for i if keep(i) in 0..count { ... }`).
+2. **Per-iteration unrolling and cleanup:**
+   - Each unrolled iteration replaces the index binding with its concrete compile-time constant while retaining only the residual runtime body.
+   - Ordinary runtime conditionals, state mutations, nested loops, labeled `break`/`continue`, and `return` work naturally inside unrolled bodies.
+   - Each unrolled iteration wrapper scope and source body preserves its own resource cleanup boundary: resources acquired during an iteration clean up in proper scope order on normal completion, `continue`, `break`, or `return`. Filtered-out iterations neither construct nor drop resources.
+3. **Sequential computed range patterns:**
 
 ```flurry
-trait Ready { fn ready(self) -> bool; }
+pure comptime fn increment(value: Integer) -> Integer {
+    value + 1
+}
 
-fn last_ready(values: Tuple<A, B>) -> bool where A:-Ready, B:-Ready {
+fn visit() {}
+
+fn run() {
+    inline for (index and increment(index) is next) if next != 2 in 0..4 {
+        inline if next == index + 1 {
+            visit();
+        }
+    }
+}
+```
+
+   On each iteration, `index` binds first, `increment(index)` executes at compile time to bind `next`, and the guard filters out `index == 1` (`next == 2`), leaving three runtime `visit()` calls. Pattern computations never leak into runtime execution.
+4. **Empty ranges and open definitions:**
+   - In open definitions, pattern types, exhaustiveness, and stages are checked at definition time without invoking pattern computations or guards; actual evaluation happens during instantiation.
+   - An empty range invokes neither pattern computations, guards, nor nested `inline` conditions/bounds inside the body, yet the body is still checked for typing, stages, and purity. Empty ranges can never conceal illegal runtime-to-comptime stage crossings.
+5. **Closed-type `comptime` functions:** Inside a closed-type `comptime fn`, a bounded `Integer` range supplied by an ordinary parameter executes directly in `ComptimeVm` without duplicating the body at definition time:
+
+```flurry
+comptime fn sum_before(end: Integer) -> Integer {
+    var sum: Integer = 0;
+    inline for index in 0..end {
+        sum = sum + index;
+    }
+    sum
+}
+```
+
+   Start and end bounds evaluate once each in source order using exact `Integer` arithmetic, bounded by the `ComptimeVm` execution budget. Each iteration binds an immutable `index`, evaluates pattern observations and guards, and runs the body; guard failure or `continue` advances to the next iteration, and labeled jumps preserve their targets.
+
+#### Tuple Iteration (`'tuple_enumerate` and `'tuple_indexed`)
+
+Flurry provides two dedicated tuple-view forms for compile-time structural iteration over tuples (for the complete taxonomy of view-taking forms, see [View Taking](../others/view-taking.md)):
+
+| View Form | HIR Representation | Iteration Pattern Binding | Typical Use |
+|---|---|---|---|
+| `values'tuple_enumerate` | `(take-tuple-enumerate (value ...))` | Directly binds each element `element` (not wrapped in a pair) | Iterating heterogeneous tuple elements with their own static types and ownership |
+| `values'tuple_indexed` | `(take-tuple-indexed (value ...))` | `(index_pat, element_pat)` or `_`, where `index_pat` is a `comptime` `Integer` (`0, 1, ...`) and `element_pat` preserves static type and ownership | Combining zero-based compile-time field index with element operations |
+
+Example using `'tuple_indexed` to pair a compile-time field index with each heterogeneous element:
+
+```flurry
+fn pick_second_flag(values: Tuple<u32, bool, i64>) -> bool {
+    var found = false;
+    inline for (idx, elem) in values'tuple_indexed {
+        inline if idx == 1 {
+            -- Inside this unrolled arm, `idx == 1` selects the `bool` element
+            -- while preserving its exact static type `bool`.
+            found = elem;
+        }
+    }
+    found
+}
+```
+
+In `pick_second_flag`, `idx` is a compile-time `Integer` (`0`, `1`, `2`), while `elem` has type `u32` on iteration `0`, `bool` on iteration `1`, and `i64` on iteration `2`—never unified into a single common type.
+
+#### Ownership Cleanup Matrix for `inline for` Over Tuples
+
+| Exit Path During Iteration $k$ | Unmoved Resource of Iteration $k$ | Remaining Unvisited Elements ($k+1 \dots n-1$) |
+|---|---|---|
+| Normal completion of iteration body | Dropped at end of iteration $k$ | Proceed to iteration $k+1$ |
+| Guard evaluates to `false` (filtered) | Dropped at end of iteration $k$ (body resources never created) | Proceed to iteration $k+1$ |
+| `continue` targeting the loop | Dropped before advancing | Proceed to iteration $k+1$ |
+| `break` targeting the loop | Dropped on exit | **Dropped** on loop exit in cleanup order |
+| `return` / cross-layer exit | Dropped on unwind/exit | **Dropped** before leaving function scope |
+| Inner loop's own `break` | Remains live in outer iteration $k$ | Unaffected; outer iteration $k$ continues |
+
+Normative rules for tuple iteration:
+
+1. **Required tuple evidence:** The operand must either have a structurally known tuple type or have `Type.predicates.is_tuple(T)` proved in PTC (for example via `ensures Type.predicates.is_tuple(R)`, `requires`, `refines`, or `assumes`). The compiler **never** peeks into a type-producing function's body to guess whether it returns a tuple; non-tuple operands emit an explicit diagnostic.
+2. **Heterogeneous per-element typing:** Each unrolled iteration checks the body against that element's own static type and leaves element operations in runtime. Heterogeneous elements are **never** unified into a common supertype.
+3. **Single scrutinee evaluation and opaque head preservation:** The tuple expression evaluates exactly once, and the original `Tuple` normal-form head identity is preserved.
+4. **Generic and abstract tuples:** Structural knowledge does not require concrete machine types. A generic `Tuple<A, B>` unrolls per field using each type parameter's own trait bounds:
+
+```flurry
+trait Ready {
+    fn ready(self) -> bool;
+}
+
+fn last_ready(values: Tuple<A, B>) -> bool where A :- Ready, B :- Ready {
     var answer = false;
     inline for element in values'tuple_enumerate {
         answer = element.ready();
@@ -145,7 +272,12 @@ fn last_ready(values: Tuple<A, B>) -> bool where A:-Ready, B:-Ready {
 }
 ```
 
-通过 `requires T == Tuple<A, B>` 或 `requires Type.predicates.is_tuple(T)` 建立的结构／类型证据也可用于遍历 `T`。泛型实例中的资源交付仍按各实际字段类型检查：提前 break 时，已经交付给被调函数的元素由接收者清理，未访问字段由原迭代作用域清理。
+   Equivalences such as `requires T == Tuple<A, B>` or `requires Type.predicates.is_tuple(T)` also qualify `T` for tuple iteration. Empty tuples `()` execute zero iterations while still checking the loop body once against a strict abstract element type.
+5. **Per-element ownership and cleanup:**
+   Each element extracted from the tuple retains independent ownership:
+   - Normal completion of an iteration, guard filtering, and `continue` drop any unmoved resources belonging to that iteration at the end of the iteration.
+   - `break`, `return`, or cross-layer exits drop both unmoved resources of the current iteration **and** all remaining unvisited tuple elements.
+   - Bindings are scoped strictly to their iteration and never shadow or overwrite across unrolled iterations.
 
 ```flurry
 fn choose(value: bool) -> bool {
@@ -159,9 +291,133 @@ fn visit(values: Tuple<bool, bool>) {
 }
 ```
 
-主语取得后的每个元素分别保留所有权。正常迭代、过滤和 `continue` 在本轮结束时清理本轮尚未交付的资源；`break`、`return` 或跨层退出同时清理剩余未访问元素。元素的作用域仅覆盖本轮，展开不会让不同轮的绑定相互覆盖。
+6. **Unrolling does not waive trait requirements:** Extracting an element's static type inside `inline for` does not prove that the element implements any trait; every operation on the element must still be justified by concrete types or active constraints.
 
-开放定义中的非空、无过滤且已具体建立字段数的 tuple 迭代会保留主体的完成性：若各元素的主体均不正常完成，且没有可能到达的本轮 break／continue，整个迭代也不正常完成。空元组与仅通过 `Type.predicates.is_tuple` 证明的元素数目未知元组可能执行零次迭代，仍要求循环之后路径覆盖返回。例如下面无需在循环后另加一个 bool：
+---
+
+## Integration with Compound Expressions, Spread Packs, Purity, and Divergence
+
+### Compound Expression Positions Supporting `inline` Control Flow
+
+`inline` selection is permitted inside compound runtime expressions while preserving strict evaluation order, single evaluation, and resource safety:
+
+- **Dereference and `tag_name`:** e.g., `do { inline if flag { left(p) } else { right(q) } }.*`. Definition checking uses the established operand type; concrete instances evaluate only the selected branch without substituting type checks for memory accesses.
+- **Compound assignment RHS:** Preserves normal target preparation, arithmetic protocol dispatch, and range checking. Without a bound arithmetic protocol, the target type guides the branches; with a bound protocol, the protocol determines the RHS type.
+- **Pointer and field write RHS:** e.g., `p.* = do { inline if flag { yes() } else { no() } };`. Definition checking forms the target address only to determine storage type without reading the old value; concrete execution evaluates target and selected RHS once each in order while enforcing full resource, memory, and purity checks.
+- **Destructuring initializers:** e.g., `let (a, b) = do { inline if flag { left() } else { right() } };`. Definition checking checks all branches, establishes the aggregate type, and validates the destructuring pattern (including refutability, `let` non-rebindability, and `let-else` divergence); instantiation executes only the chosen branch once.
+- **Ordinary `match` and nested `inline` `match` scrutinees:** An ordinary `match` may take `do { inline if ... }` as scrutinee, checking patterns, exhaustiveness, and all arms once at definition time and evaluating the chosen scrutinee once at runtime. Inside an outer `inline` `match`, an abstract scrutinee preserves its verified `comptime` stage while arm bodies stay `runtime`; nesting never lifts a runtime parameter into `comptime`.
+- **Other supported compound positions:** RHS of local/field assignments, `'bitvec` view and explicit conversion inputs, index/slice/field projection receivers, call arguments, tuple elements, unary `not`/negation operands, `BitVec` concatenation, arithmetic/comparison operands, and `and`/`or` operands (where ordinary boolean short-circuiting remains runtime).
+
+#### Worked Examples of Compound `inline` Selection
+
+```flurry
+fn write_selected(comptime use_first: bool, target: *i32, a: i32, b: i32) {
+    -- Pointer write RHS: forms `target` address once without reading old value,
+    -- then evaluates only the selected branch at runtime.
+    target.* = do {
+        inline if use_first { a } else { b }
+    };
+}
+
+fn destructure_selected(comptime swap: bool, x: i32, y: i32) -> i32 {
+    -- Destructuring initializer: checks all branches and pattern refutability
+    -- at definition time; executes only the chosen branch once at runtime.
+    let (first, second) = do {
+        inline if swap { (y, x) } else { (x, y) }
+    };
+    first - second
+}
+
+fn deref_selected(comptime pick_left: bool, p: *i32, q: *i32) -> i32 {
+    -- Dereference of an inline-selected pointer: only the selected pointer is read.
+    do {
+        inline if pick_left { p } else { q }
+    }.*
+}
+```
+
+#### Literal Tuple Spread Mixing `comptime` and `runtime` Arguments
+
+```flurry
+fn scaled_add(comptime double_it: bool, base: i32) -> i32 {
+    inline if double_it { base * 2 } else { base }
+}
+
+fn forward_mixed(comptime flag: bool, value: i32) -> i32 {
+    -- Literal tuple spread preserves each slot's stage and type context:
+    -- slot 0 forwards `comptime flag`, slot 1 passes runtime `value`.
+    scaled_add(...(flag, value))
+}
+```
+
+Because the literal tuple pack `(flag, value)` is routed per slot rather than materialized as a runtime `Tuple`, `flag` retains its `comptime` stage while `value` stays `runtime`.
+
+### Tuple Spread Arguments (`...pack`) in Open Functions
+
+Open functions calling signed ordinary functions—including generic targets, default parameters, and explicit named overrides—support tuple spread arguments whenever a definite tuple structure is available:
+
+```flurry
+fn second(first: bool, second: bool) -> bool {
+    second
+}
+
+pure fn choose(comptime enabled: bool, values: Tuple<bool, bool>) -> bool {
+    inline if enabled {}
+    second(...values)
+}
+```
+
+Key spread-pack rules:
+
+1. **Unified call routing:** The pack evaluates once; default arguments are prepared after explicit inputs; explicit named overrides skip their corresponding default computations; owned fields move once; `pure` definitions verify the full call behavior. `Any` supplies no pack structure, and mismatched shapes, widths, or field types are rejected.
+2. **Literal tuple packs for open targets:** When spreading a literal tuple pack into an open target, the compiler preserves each element's source expression and checks it under its target slot's stage and type context. A single literal pack can therefore forward `comptime` arguments alongside `runtime` values without first packing them into a runtime tuple. Multiple literal packs, empty packs, and positional arguments compose freely, and `comptime` forwarding through local aliases and multi-layer calls propagates instantiation requirements.
+3. **Computed packs and `inline` selection inside spread packs:** Computed packs may call open targets whose staged inputs can already resolve (including formable deferred parameter/result types); still-unknown `comptime` inputs cannot be invoked prematurely. A spread pack may itself be produced by an `inline` branch, and because inline inputs check after ordinary argument routing establishes target contexts, unannotated closures inside branches infer their parameter types from the callee signature:
+
+```flurry
+typealias Callback = fn(bool) -> bool;
+
+fn apply(f: Callback, value: bool) -> bool {
+    f(value)
+}
+
+fn choose_callback(comptime flag: bool) -> bool {
+    apply(...do {
+        inline if flag {
+            (|x| x, true)
+        } else {
+            (|x| not x, true)
+        }
+    })
+}
+```
+
+   When every branch of an `inline` spread expression shares the same tuple arity, layout analysis propagates per-slot contexts into each branch without executing the branch condition or substituting one branch's width for dissimilar branches. Named arguments containing `inline` selection receive their parameter context identically.
+
+### Purity Evidence (`P4`) for Open `pure` Definitions
+
+When a `pure` open definition already has resolved input and result signatures, the compiler constructs a dedicated **behavior IR** covering its ordinary branches for the `P4` purity analyzer (this evidence IR is used solely for verification and never emitted into executable artifacts):
+
+- **Direct recursion and mutual recursion:** Calls between known-signature `pure` open functions retain call edges to the ordinary definitions with original stage tags rather than forcing recursive instantiation. `P4` can therefore analyze self-recursive and mutually recursive `pure` open definitions (preserving type-clause bindings), while actual code generation still instantiates normally. Note that `P4` purity does not grant `P3` finite-termination guarantees to general recursion.
+- **Abstracting stage-checked `comptime` selectors:** Stage-checked ordinary boolean selectors appear as abstract inputs in purity evidence so compile-time calls are never misclassified as runtime effects (while conditions supplying type facts keep their normal checking path). Similarly, `inline` `match` scrutinees, guards, and `and ... is ...` computations first complete stage checking, path-fact extraction, and exhaustiveness checks before being abstracted (recursively across nested and `or` patterns) in purity evidence.
+- **No hiding impurity behind unselected paths:** Unselected branches, empty `inline for` loops, and constant-false guards still submit their bodies to purity verification. Loop indices appear as abstract inputs, and loop bounds verified during staged `ordinary` checking are not re-invoked when building runtime purity evidence.
+- **Strict rejection of unverifiable combinations:** `pure` open definitions with deferred signatures retain explicit diagnostics; any combination for which sound behavior evidence cannot be constructed is never accepted merely because one selected instantiation happens to pass.
+
+#### Summary of `P4` Purity Evidence Abstraction Rules
+
+| Construct in `pure` Open Definition | How It Appears in `P4` Behavior Evidence IR | Executable Artifact Impact |
+|---|---|---|
+| Ordinary `comptime bool` selector (`inline if flag`) | Abstract boolean input (no `comptime` call treated as runtime effect) | Evidence IR never emitted; real specialization chooses branch. |
+| Type-fact condition (`T == bool`) | Retains original type-refined checking path | Real specialization eliminates unselected branch. |
+| `inline match` scrutinee, guards, `and ... is ...` | Checked first for stage/types/exhaustiveness, then abstracted recursively across nested & `or` patterns | Real specialization evaluates scrutinee/guards at `comptime`. |
+| Unselected branches, empty `inline for`, constant-false guards | Bodies **retained** in purity evidence (cannot hide runtime side effects) | Omitted from final specialized runtime code. |
+| Known-signature recursive / mutually recursive `pure` open calls | Retained as call edge + original stage (no forced infinite instantiation; does not grant `P3` termination) | Instantiated normally when called with concrete inputs. |
+| `inline for` loop index & bounds | Index represented as abstract input; verified bounds not re-invoked | Unrolled normally at instantiation. |
+
+### Conservative Completion (`NoReturn` / Divergence) Analysis
+
+Open-definition checking and concrete FCU/`BodyIr` checking share one conservative completion analysis:
+
+1. **Non-empty, unfiltered, known-arity tuple loops:** If every element's body diverges and contains no reachable `break` targeting the loop, the entire `inline for` diverges, eliminating redundant trailing returns:
 
 ```flurry
 fn first(comptime checked: bool, values: Tuple<bool, bool>) -> bool {
@@ -171,52 +427,67 @@ fn first(comptime checked: bool, values: Tuple<bool, bool>) -> bool {
 }
 ```
 
-普通定义检查与具体 FCU/`BodyIr` 对字面量 bool、not、and／or 使用一致的保守完成性判断。例如 `if not false { return value; }` 和 `(not true) or do { return value; }` 不会正常继续。该分析不调用函数，也不读取某次实例的 comptime 参数。所有分支仍检查类型；只在计算能否继续及循环退出目标时排除确定不会执行的分支。when 按条件顺序保留这一规则，未知条件仍保留后续可能路径。
+   By contrast, empty tuples, `Type.predicates.is_tuple(T)` loops of unknown arity, or filtered loops with guards may execute zero iterations and therefore still require a returning continuation after the loop. An inner loop's own `break` does not exit the outer tuple loop, whereas a labeled `break` targeting the tuple loop does.
+2. **Literal boolean and `when` short-circuiting:** Constant boolean expressions (`if not false { return value; }`, `(not true) or do { return value; }`) and `when` arms apply conservative completion without calling functions or peeking at concrete `comptime` parameter values. All branches remain type-checked.
+3. **Ordinary `match` and `while` loops:** Known-literal `match` scrutinees without observation code (for `bool` and structural tuples) retain the chosen arm's `NoReturn` after checking exhaustiveness and all arms. Ordinary `while` loops distinguish `break` from `continue` by exact loop identity: only a reachable `break` targeting that specific loop lets an unconditional loop complete normally; unreachable `break`s after `return` or inside nested loops never create an outer exit, and a diverging `while` condition removes the need for a post-loop value.
+4. **Source-order evaluation in calls, operators, and aggregates:**
+   - Call arguments propagate `NoReturn` strictly in **source order** (never reordered by parameter declaration order or generic inference retry order); once an argument diverges, later arguments still type-check without contributing reachable loop exits, already-prepared resources clean up once, and the callee does not run.
+   - Non-short-circuit binary operators stop collecting RHS exits after a diverging LHS.
+   - Aggregate constructions (tuples, structs, anonymous records, enum payloads, type lists) stop collecting transfers after the first diverging field while cleaning up already-initialized fields according to partial-construction rules.
+   - `let`/`var` initializers and `if` conditions propagate `NoReturn` directly rather than erasing `return` into `void`.
 
-对已知字面量主语及不执行观察代码的模式，普通 match 也能按顺序判定所选候选，保留该候选的 Never 并排除其它候选的循环退出。当前支持与普通 FCU 控制流相同的惰性判别范围，包括 bool 和结构 tuple。未知主语、guard 与顺序计算模式不据此猜测候选；覆盖性和所有候选的类型检查仍先完成。已检查片段中的 break／continue 复用同一控制流分析，保留短路、求值顺序及闭包创建环境的边界。
+#### Completion Analysis Quick Reference
 
-普通 while 在开放定义中也保留完成性。退出证据按循环身份区分 break 与 continue：只有到达本循环的 break 能使无条件重复循环正常结束，continue 不提供出口。常量条件的不可达 break、return 后的 break 和内层循环自己的 break 都不会制造外层出口；未知条件仍保留结束循环的可能。while 条件本身返回函数时，也不再要求循环之后额外交付值。这只是普通控制流类型检查，不把 while 改成 inline 展开。
-
-开放函数调用已经形成签名的普通函数时，也支持有明确 tuple 结构的展开实参，包括泛型目标、默认参数和显式命名覆盖。例如：
+| Control-Flow Form | Considered Diverging (`NoReturn`) When... | Never Assumed Diverging When... |
+|---|---|---|
+| `inline for x in values'tuple_enumerate` | Known non-empty arity, no filter guard, every element body diverges with no reachable `break` to this loop | Empty tuple `()`, unknown-arity `is_tuple(T)`, or has a filter guard |
+| `if cond { a } else { b }` | `cond` diverges, OR `cond` is literal `true`/`not false` and `a` diverges, OR both `a` and `b` diverge | `cond` is an unknown variable or calls a function |
+| `while cond { body }` | `cond` diverges, OR `cond` is literal `true` with no reachable `break` targeting this exact loop | Reachable `break` targets this loop, or `cond` is non-constant |
+| `f(arg1, arg2)` | Any `arg_k` diverges (evaluated strictly in source order, even for named arguments) | Diverging code appears only inside an uninvoked closure |
+| `(e1, e2)` / `Struct { a: e1, b: e2 }` | Any field initializer diverges in evaluation order (prior fields clean up; later fields still type-check) | All field initializers can complete normally |
 
 ```flurry
-fn second(first: bool, second: bool) -> bool { second }
-
-pure fn choose(comptime enabled: bool, values: Tuple<bool, bool>) -> bool {
-    inline if enabled {}
-    second(...values)
+-- Valid: `while true` has no reachable `break` targeting it (`continue` does not exit).
+fn spin_until_return(flag: bool) -> i32 {
+    while true {
+        if flag {
+            return 1;
+        } else {
+            continue;
+        }
+    }
 }
+
+-- Rejected: an empty tuple executes zero iterations, so a trailing return value is still required.
+-- fn bad_empty_tuple(values: Tuple<>) -> bool {
+--     inline for item in values'tuple_enumerate {
+--         return true;
+--     }
+-- }
+
+-- Rejected: `Type.predicates.is_tuple(T)` proves `T` is a tuple, NOT that `T` is non-empty;
+-- because `T` could be instantiated with `Tuple<>`, a fallback return after the loop is required.
+-- fn bad_unknown_arity(values: T) -> bool where T, requires Type.predicates.is_tuple(T) {
+--     inline for _ in values'tuple_enumerate {
+--         return true;
+--     }
+-- }
 ```
 
-这里复用普通调用的参数包路由、元素上下文和准备计划：参数包求值一次，缺省值在显式输入之后准备，显式覆盖跳过对应默认计算。拥有型字段各交付一次，pure 定义仍验证完整调用行为。Any 不提供包结构，错误形状、宽度和字段类型继续拒绝；开放目标现在可以接收字面 tuple 参数包：编译器按元素保留源码表达式，分别使用目标槽位的阶段和类型上下文。因此同一包内可转发 comptime 参数并供应 runtime 值，不需要先把整个包存成 runtime tuple。多个字面包、空包及普通位置实参可以组合；经过局部别名和多层函数的 comptime 转发也会传播实例化需求。计算所得参数包也可调用 staged 输入已经能完成的开放目标，复用其普通实例化、泛型推断和参数准备路径，包括已经能够形成的延迟参数／结果类型。仍未知的 comptime 输入不能被这一途径提前调用；这类调用所需的纯描述路由尚未全部接通。 展开包内部可以使用依赖 comptime 参数的 inline 选择：定义检查验证所有分支及选择条件的阶段，实例化时才选择分支。inline 输入在普通实参检查取得上下文后进行定义检查，因此包内未标注的闭包可以从目标参数取得类型；泛型调用也可利用其他元素和结果上下文。例如：
+By contrast, when `requires T == Tuple<A, B>` fixes a non-empty arity of `2` and there is no guard or reachable loop `break`, the loop body is guaranteed to execute at least once and its `NoReturn` propagates out of the `inline for`.
 
-```flurry
-typealias Callback = fn(bool) -> bool;
-fn apply(f: Callback, value: bool) -> bool { f(value) }
+---
 
-fn choose_callback(comptime flag: bool) -> bool {
-    apply(...do {
-        inline if flag { (|x| x, true) }
-        else { (|x| not x, true) }
-    })
-}
-```
+## Failure Boundaries
 
-多个展开包的 inline 分支若共有相同宽度，布局分析可以利用这一宽度向各包传递上下文；布局分析不执行选择条件，也不以某个分支的宽度代替所有分支。命名输入中的 inline 选择同样使用其参数上下文。
+1. **Unresolvable compile-time decision:** If an `inline` branch condition or `inline for` structure cannot legally evaluate once its required inputs are bound, compilation fails with an error. Dynamic runtime conditions must use ordinary runtime control flow (`if`, `when`, `match`, `for`).
+2. **Definition checking survives branch elimination:** An unselected branch is omitted from the concrete runtime instance, yet any type or stage violation inside it is still reported during `ordinary` normalization.
 
-调用的实参也按源码顺序提供完成性：先前实参为 Never 时，后面的实参仍检查类型，但不能添加实际上不会发生的循环退出；调用本身保留 Never。命名实参不能按参数声明顺序重排这项证据。泛型推断需要重试输入时，各次成功输入的退出证据独立保存，最后按路由的源码顺序合并；推断的先后不是执行的先后。已经准备的资源在提前返回路径中仍清理一次，被调函数没有执行。非短路二元运算同样在左操作数不完成后停止收集右操作数的退出，普通运算类型检查保留。
+---
 
-聚合构造按实际字段求值顺序传递完成性。tuple 的前序元素不正常完成时，后续元素仍做类型检查，但不再提供运行时退出证据；共享 FCU 控制流分析对结构体、匿名记录、枚举载荷及类型列表同样在第一个 Never 字段之后停止收集转移。已经取得的字段资源仍按普通部分构造规则清理，不能因为构造未完成而遗漏，也不执行未取得字段的清理。
+## Common Examples
 
-普通 let／var 的初始化式和 if 条件也保留 Never：其中的 return 不会被外层绑定或条件语法抹成 Void。这同样适用于循环体中的组合表达式。后续不可达操作仍检查类型，不以提前返回隐藏非法调用。
-
-内层循环自己的 break 不算退出这个 tuple 迭代；指向本轮的标签退出则参与检查。存在过滤 guard 时仍可能没有主体执行，不能仅凭主体中的 return 省略后续返回值。完成性检查保守覆盖普通分支，不以某次 comptime 参数值替代定义端证据。
-
-函数定义中的局部变量及其字段赋值右侧、`bitvec` 视图与显式转换输入、索引／切片及字段投影接收者、调用输入、元组元素、`not`/负号的一元操作数、BitVec 拼接、算术与比较操作数及 `and`/`or` 操作数可以包含 inline 控制。定义检查递归检查这些位置，实例化时再选择 inline 分支；普通布尔短路仍在 runtime 执行。其它复合表达式的位置尚未全部接通。上述实现限制不改变语言契约。
-
-## 常见示例
-
-### 只在编译时选择结构
+### Compile-Time Branch Selection on a Runtime Operand
 
 ```flurry
 fn signed_value(comptime negate: bool, value: i32) -> i32 {
@@ -228,9 +499,9 @@ fn signed_value(comptime negate: bool, value: i32) -> i32 {
 }
 ```
 
-`negate` 决定实例中的分支，`value` 在运行时才传入。负号是否出现在实例中由编译时输入决定。
+`negate` chooses whether the negation instruction exists in the specialized function; `value` is passed at runtime.
 
-### 多路选择
+### Multi-Way Compile-Time Dispatch (`inline when`)
 
 ```flurry
 fn mark(comptime kind: Integer, value: i32) {
@@ -242,9 +513,9 @@ fn mark(comptime kind: Integer, value: i32) {
 }
 ```
 
-选择打印形式发生在编译时，实际打印发生在运行时。
+Format selection completes at compile time; only the chosen `println` call executes at runtime.
 
-### 块内求值
+### Computing a Constant with a `comptime` Block
 
 ```flurry
 fn print_area() {
@@ -255,70 +526,130 @@ fn print_area() {
 }
 ```
 
-块尾的值用于初始化常量；以 `}` 结束的绑定后面不再写分号。
+The trailing value initializes `AREA` at compile time. Because the initializer ends with `}`, no semicolon is written after the binding.
 
-### 展开固定结构
+### Unrolling a Fixed Range (`inline for`)
 
 ```flurry
 fn print_indices() {
-    inline for i in 0 .. 3 {
+    inline for i in 0..3 {
         println("{}", i);
     }
 }
 ```
 
-展开后包含三个打印操作。这些打印不因为位于 inline 循环体中就提前在编译时执行。
+Unrolling produces three sequential runtime `println` calls with constants `0`, `1`, and `2`; the runtime calls do not move to compile time merely because they appear inside `inline for`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
-
-| 对照语言 | 对应机制与差异 |
-|---|---|
-| Rust | const 块用于常量求值；没有等同于这里的逐项 inline 展开语句，代码重复可用宏表达。[Rust 常量上下文](https://doc.rust-lang.org/reference/const_eval.html#const-context)、[宏重复](https://doc.rust-lang.org/reference/macros-by-example.html#repetitions) |
-| Zig | `inline for` 同样展开循环；编译时已知条件会跳过未选分支分析。Flurry ordinary 还承担定义端的分支检查。[Zig 参考](https://ziglang.org/documentation/master/#Compile-Time-Parameters) |
-| C11 | `#if` 在预处理阶段选择文本，不根据函数的类型契约传播命题。[C11 草案 §6.10.1](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | `if constexpr` 的 discarded statement 有模板实例化规则；Flurry 的 inline 分支按 ordinary/loose 契约检查。[C++ constexpr if](https://eel.is/c++draft/stmt.if) |
-
-## 运行时实现设计引导
-
-1. 对已选择的 inline 分支，只生成该分支的 runtime 操作。
-2. 对有 n 个展开项的 inline 循环，生成 n 份相应 runtime 主体；每份使用其对应的编译时结构信息。
-3. 对主体中的普通 runtime 条件、循环与调用，保留它们的控制和数据依赖。
-4. 对已执行完的 comptime 块，不生成重复求值；其结果跨界时仍执行必要的转换。
-
-若主体大小为 B，直接展开的代码规模可达 O(nB)。实现可进行保持语义的优化，但不能把未执行的 runtime 副作用移到编译期。资源不足以完成必要展开时应报告编译失败。
-
-## 编译器实现引导
-
-### 分支检查与选择
-
-1. 在 normalization 建立分支前的事实环境。
-2. 分析条件的阶段与依赖；能提取命题时，分别构造对应分支的适用事实。
-3. 在 ordinary 下检查分支操作。条件不能提取命题时，保守检查而不制造额外事实。
-4. 在条件输入已具备且控制依赖允许时执行条件，选出该实例的分支。
-5. 将所选分支继续实例化；保留其中的 runtime 操作。
-
-不变量：检查某支不等于执行某支。未选择分支的计算不得仅因遍历 IR 就产生求值副作用。
-
-### 循环展开
-
-1. 检查被遍历对象满足该遍历操作的 requirement。
-2. 取得展开所需的结构；对结构已知、元素值未知的对象，仅提取阶段允许的结构信息。
-3. 为每个展开项绑定对应编译时信息，检查并实例化主体。
-4. 合并主体的 runtime 控制流，保持原有次序及控制转移目标。
-
-元组的结构遍历不能降为先读取 runtime 元素来猜测类型。普通循环也不能仅因边界已知就按强制展开处理。
-
-范围迭代的不可反驳模式还可以顺序计算新的编译期绑定：
+### Iterating a Concrete Tuple with `'tuple_enumerate`
 
 ```flurry
-pure comptime fn increment(value: Integer) -> Integer { value + 1 }
-fn visit() {}
-
-fn run() {
-    inline for (index and increment(index) is next) if next != 2 in 0..4 {
-        inline if next == index + 1 { visit(); }
+fn last(values: Tuple<bool, bool>) -> bool {
+    var result = false;
+    inline for value in values'tuple_enumerate {
+        result = value;
     }
+    result
 }
 ```
 
-每轮先匹配 `index`，再计算 `increment(index)` 并绑定 `next`，随后判断 guard；上例仅留下三次 runtime `visit()`。模式计算不会留到 runtime 重做。空范围以及未选中的外层 inline 分支不调用这些计算，但模式和主体仍检查类型与阶段；不能用空展开掩盖 runtime 参数进入 comptime 的行为。
+### Inclusive Ranges (`..=`), Guards, and Labeled Exits in `inline for`
+
+Unrolled `inline for` loops preserve standard labeled `break` and `continue` semantics across nested loops while keeping per-iteration cleanup scopes intact:
+
+```flurry
+fn first_match(limit: i32) -> i32 {
+    var found: i32 = -1;
+    inline for :outer i in 0..=3 {
+        inline for j if j != 1 in 0..3 {
+            let candidate: i32 = (i * 10 + j).as(i32);
+            if candidate > limit {
+                found = candidate;
+                break outer;
+            }
+        }
+    }
+    found
+}
+```
+
+Here `0..=3` includes `3`, the inner guard `if j != 1` filters out `j == 1` at compile time before emitting runtime code, and `break outer` exits directly to the end of the outer unrolled loop while cleaning up any resources acquired inside the active inner and outer iteration scopes.
+
+### Ordinary `match` With an `inline`-Selected Scrutinee vs. Rejected Stage Lifting
+
+```flurry
+-- Valid: ordinary runtime `match` whose scrutinee is chosen at compile time.
+-- Definition checking validates patterns, exhaustiveness, and all arms once;
+-- instantiation evaluates only the chosen scrutinee once at runtime.
+fn match_selected(comptime pick_a: bool, a: bool, b: bool) -> i32 {
+    let scrutinee = do {
+        inline if pick_a { a } else { b }
+    };
+    scrutinee match {
+        true => 1,
+        false => 0,
+    }
+}
+
+-- Rejected: nesting `do { inline if ... }` inside an `inline` pattern match
+-- cannot lift a runtime parameter (`runtime_flag`) into the `comptime` stage.
+-- fn bad_nested_inline_match(comptime pick_a: bool, runtime_flag: bool) -> i32 {
+--     inline if do { inline if pick_a { runtime_flag } else { true } } is do {
+--         true => 1,
+--         false => 0,
+--     }
+-- }
+```
+
+### Compiler Boundary Matrix: Unselected Branches and Empty Loops
+
+| Scenario | Type & Stage Checked? | Purity (`P4`) Checked? | Comptime Side Effects / Guards Executed? | Emitted to Runtime? |
+|---|---|---|---|---|
+| Selected `inline if` / `inline when` arm | Yes | Yes | Yes | Yes (residual runtime ops) |
+| Unselected `inline if` / `inline when` arm | Yes (`ordinary`) | Yes (`P4` evidence) | **No** (nested conditions not called) | **No** |
+| Empty `inline for` (`0..0` or `()`) | Yes | Yes (`P4` evidence) | **No** (guards/pattern calls not invoked) | **No** |
+| Guard-filtered `inline for` iteration | Yes | Yes (`P4` evidence) | Guard runs; body nested inline skipped | **No** |
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
+|---|---|
+| Rust | `const { ... }` blocks evaluate constants; fixed-structure unrolling typically uses declarative macros rather than typed `inline for` loops with definition-site checking. ([Rust Const Context](https://doc.rust-lang.org/reference/const_eval.html#const-context), [Macro Repetitions](https://doc.rust-lang.org/reference/macros-by-example.html#repetitions)) |
+| Zig | `inline for` similarly unrolls loops and skips semantic analysis of untaken compile-time branches; Flurry's `ordinary` regime additionally validates branches at definition time using PTC contracts. ([Zig Reference](https://ziglang.org/documentation/master/#Compile-Time-Parameters)) |
+| C11 | `#if` selects source text during preprocessing without type-checking unselected regions or propagating type propositions. ([C11 Draft §6.10.1](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | `if constexpr` discards untaken template statements under template instantiation rules; Flurry's `inline` branches follow uniform `ordinary`/`loose` contract checking and PTC propagation. ([C++ `if constexpr`](https://eel.is/c++draft/stmt.if)) |
+
+---
+
+## Runtime Implementation Guidelines
+
+1. **Emit only selected branches:** For a resolved `inline` branch, emit runtime code solely for the chosen branch.
+2. **Emit per-iteration bodies:** For an `inline for` with $n$ retained iterations, emit $n$ instantiated runtime bodies, each wired to its compile-time index or field metadata.
+3. **Preserve residual runtime semantics:** Keep all remaining runtime branches, loops, calls, and data/resource dependencies intact.
+4. **No re-execution of `comptime` blocks:** Never re-evaluate completed `comptime` blocks at runtime; apply only required cross-stage conversions (`Splice`) where results enter runtime data flow.
+
+If each unrolled body has size $B$, direct unrolling may expand code size to $O(nB)$. Backends may apply semantics-preserving optimizations afterward, but may never hoist untaken runtime side effects to compile time. Exceeding unrolling or compilation budgets must fail compilation cleanly.
+
+---
+
+## Compiler Implementation Guidelines
+
+### Branch Checking and Selection Pipeline
+
+1. Construct the pre-branch fact environment during `normalization`.
+2. Analyze the condition's stage and dependencies; when a well-formed PTC proposition can be extracted, derive separate positive and negative branch environments.
+3. Check all branches under `ordinary` rules (or conservatively without synthetic facts when proposition extraction does not apply).
+4. Once condition inputs are bound and control dependencies allow, evaluate the condition and select the winning branch.
+5. Continue instantiating the chosen branch while preserving its residual runtime operations.
+
+**Invariant:** Checking a branch never equals executing that branch. Traversing IR for type, purity, or completion analysis must never trigger compile-time evaluation side effects inside an unselected branch.
+
+### Loop Unrolling Pipeline
+
+1. Verify that the iterated expression satisfies the traversal operation's precondition (`Integer` range or structurally/PTC-known tuple).
+2. Extract only stage-permitted structural metadata (range bounds or tuple element types/arity) without reading runtime element values.
+3. For each iteration item, bind compile-time variables, check guards and sequential pattern computations, and instantiate the body.
+4. Stitch residual runtime control flow in original source order while preserving labeled `break`, `continue`, `return`, and per-iteration resource cleanup scopes.
+
+Tuple structural iteration must never degrade into reading runtime values to infer types, and ordinary `for` loops must never be silently promoted to mandatory `inline for` unrolling merely because their bounds are constant.

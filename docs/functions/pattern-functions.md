@@ -1,61 +1,139 @@
-# 函数级模式与分散定义
+# Function-Level Patterns and Distributed Definitions
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/pattern-functions.md)
 
-一个操作面对不同输入形态时，可以把主体写在对应的参数模式旁。调用者仍调用同一个接口；模式成功后，主体直接使用这次匹配取得的绑定。
+## Introduction
 
-代码生成还需要复用这样的“模式加主体”。一条可接入的规则必须保留两者之间的绑定关系，才能把分散定义的处理分支安全地组装到目标位置。
+When an operation handles distinct structural shapes of its input, Flurry lets authors attach each implementation body directly beside the parameter pattern that matches that shape. Callers continue to invoke a single uniform function interface; once a branch's parameter pattern matches, its body directly accesses the bindings extracted by that match.
 
-## 语法
+Code generation requires an analogous capability at the staged level: reusing reusable "pattern plus body" rules (`arm` code) across distributed definitions. A spliceable rule MUST preserve the binding link between the bindings produced by its pattern and the references inside its body so that independently written branches can be assembled safely into a single target matching structure.
 
-~~~text
+This specification defines both runtime function-level pattern dispatch (including package-closed distributed definitions, often referred to as `open fn`) and staged `quote fn` arms.
+
+## Syntax
+
+```text
 function -> pure? comptime? inline? (unsafe | spec | verified | atomic)? fn id(parameter*) (-> result)? clauses? (block | (= expr))?
 quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr))?
 case_param -> case pattern
 template_quote_signature -> template quote fn id(parameter*) (-> result)? clauses?
-~~~
+```
 
-pattern 复用[全局语法](../grammar/syntax)。open fn 指包内封闭的函数级定义集合；这里使用已有 fn 签名及 case 参数，不另引入一个函数修饰词。
+- `pattern` reuses the complete pattern grammar from [Global Syntax](../grammar/syntax).
+- An **`open fn`** denotes a package-closed collection of function-level pattern definitions attached to one common interface. Flurry expresses this directly using an ordinary bodyless `fn` signature declaration together with `case` parameters on branch definitions—it does **not** introduce a separate `open` keyword modifier.
+- A bodyless public interface declaration terminates with a semicolon (`;`), while each branch definition supplies a body block or `= expr`.
 
-## 正式定义
+### Role of `case` Parameters
 
-### 公共接口与分支定义
-
-公共签名规定输入、结果及调用契约。带 case 的参数在对应锚定位置上描述模式。case 不增加一个 runtime 参数，也不把该位置变成可选输入。
-
-调用时先按普通调用规则取得实参，再进行相应匹配。模式成功产生的绑定只在对应主体中可用；该主体须兑现公共结果及契约。失败匹配没有交付成功绑定，不能把成功路径中的值带到其他分支。
-
-多参数分支匹配的是一组输入的组合。一个参数位置上的模式覆盖了其整个类型，不意味着整组组合已经覆盖所有调用。
-
-### 定义集合的边界
-
-open fn 的定义集合在所属 package 内封闭。分散到不同源码位置不使外部依赖包获得任意添加分支的能力。名称解析、可见性及来源身份按[代码组织](../code-organization/index.md)处理。
-
-文件扫描次序不提供程序可以依赖的模式优先级。下面的例子使用互斥且完整的输入分区，不依赖重叠分支的选择。模式条件和效果仍须满足相应匹配规则，不能把“尝试一个分支”解释成已经执行其成功主体。
-
-### Quoted arm 的绑定方向
-
-quoted code 有 expr、pattern 和 arm 三类。它们的关键区别如下：
-
-| 代码类别 | 对绑定的使用 | 接入后要检查的部分 |
+| Declaration Element | Purpose | Effect on Call Signature |
 |---|---|---|
-| expr | 使用 contextual 接口提供的绑定 | 表达式结果、效果及资源交付 |
-| pattern | 匹配成功后提供绑定 | 输入匹配、成功绑定、失败路径 |
-| arm | 关联一个模式与使用其成功绑定的主体 | 模式、成功路径、结果及外部上下文 |
+| `fn f(x: T, y: U) -> R;` | Public interface declaration | Fixes parameter types, arity, return type, and contracts |
+| `fn f(case p1, case p2) -> R { ... }` | Branch definition | Matches `p1` against `x` and `p2` against `y`; adds NO extra parameter |
+| `quote fn q(x: T) -> R;` + `case` branches | Staged arm collection | Produces spliceable `arm` rules binding pattern outputs to each body |
+| `template quote fn t(...) -> R;` | Template interface for open code | Defines shared signature and contextual contract for distributed rules |
 
-arm 通过 quote fn 加函数级模式表达，不增加独立的 quote arm 表面语法。具体的模式输出上下文、定向检查与接合算法见 [CMTT 模式与 arm](../cmtt/patterns-and-arms.md)。两个分支即使都写名为 value 的绑定，仍分别属于各自匹配；变量拼写相同不能使它们共享对象身份。
+## Formal Definition
 
-### 模板与 open code
+### Public Interface and Branch Definitions
 
-模板提供规则的共同接口，分散定义提供具体规则，目标位置接收组合后的代码。这适用于有大量子入口的编译器 pass 或路由集合。只共享一个计算或一份函数签名时，使用普通函数或[简单模板](templates.md#签名抽象)即可。
+Every function-level pattern collection is anchored by a single public signature that governs all callers and all branches:
 
-组合必须保留每条规则的输入模式、外部 runtime 依赖、成功绑定和主体。目标仍检查类型、控制流、覆盖及资源要求；代码生成并不免除这些义务。quoted code 本身是 comptime 值，目标操作发生在生成后的 runtime 程序中。
+1. **Fixed call contract**: The public signature defines the parameter list, return type, error/effect rows, and pre/postconditions. Every branch body MUST fulfill the public return type and interface contracts.
+2. **Anchored position matching**: A `case pattern` parameter matches against the value delivered at that exact anchored parameter position. `case` neither adds a new runtime parameter nor makes that parameter optional.
+3. **Call-then-match evaluation**: At a call site, arguments are evaluated **once** according to standard call-by-value rules before any pattern matching occurs. Branch discrimination inspects the prepared arguments rather than re-evaluating argument expressions per branch.
+4. **Branch-local success bindings**: Bindings introduced by a pattern are in scope **only** inside that branch's own body.
+5. **No leakage from failed matches**: A failed pattern match delivers zero success bindings. Values extracted along one branch's success path cannot be observed by or carried into any other branch.
+6. **Multi-parameter product coverage**: When a function has multiple parameters, each branch matches a tuple (Cartesian combination) of input shapes. Covering every value of a single parameter position in isolation does NOT imply that the combined multi-parameter input space is exhaustively covered.
 
-## 常见示例
+#### Step-by-Step Call Execution Model
 
-### 按命令形态分派
+For a call `f(e1, e2)` targeting a function-level pattern definition:
 
-~~~flurry
+1. Evaluate `e1`, then `e2` in source order (standard call preparation).
+2. Inspect the prepared values against the compiled decision structure for `f`'s branch set.
+3. Once a branch's pattern (and any pattern guard) succeeds, bind its extracted pattern variables into a fresh branch-local scope.
+4. Execute that single matching branch body and deliver its result into the common return slot.
+5. Clean up any remaining responsibilities from the branch locals and prepared parameters along the executed path.
+
+#### Validation Rules for Branch Signatures
+
+Every branch definition attached to a public interface is validated against six alignment rules before pattern coverage runs:
+
+| Rule | Checked Against | Failure Condition |
+|---|---|---|
+| Interface resolution | Canonical public declaration in the same package | Branch references an undeclared, ambiguous, or foreign-package interface |
+| Parameter arity & position | Anchored parameter list of the public interface | Branch supplies more or fewer parameters than the public interface |
+| Pattern scrutinee type | Corresponding parameter type at that anchored index | Pattern cannot match the declared parameter type |
+| Return type & rows | Public return type, error row, and effect row | Branch body returns an incompatible type or introduces undeclared errors/effects |
+| Contract obligations | Public `requires`, `ensures`, and `outcomes` clauses | Branch body fails to establish a promised postcondition under its pattern-refined facts |
+| Function category | `fn` vs. `quote fn` declaration kind | Mixing ordinary `fn` branches with a `quote fn` interface or vice versa |
+
+### Boundary of the Definition Set
+
+Distributed function-level definitions obey strict modularity and determinism boundaries:
+
+1. **Package-closed extensibility**: The complete set of branches belonging to an `open fn` is **closed within its owning package**. Splitting branches across multiple source files inside that package allows modular organization (for example, grouping AST-node handlers by compiler pass or module), without granting external dependent packages the ability to inject arbitrary new branches after compilation.
+2. **Name resolution and visibility**: Resolution of the public interface, visibility modifiers, and module provenance follow [Code Organization](../code-organization/index.md).
+3. **No file-scan priority**: Source-file enumeration order NEVER defines pattern priority that programs are allowed to depend on. Distributed branch sets MUST partition inputs unambiguously (mutually exclusive and exhaustive patterns) rather than relying on one file being compiled before another to win overlapping matches.
+4. **Guards and matching effects**: Pattern conditions and guards must still satisfy Flurry's pattern-matching rules. Attempting and rejecting a branch during dispatch MUST NOT be treated as having executed that branch's success body, and MUST NOT prematurely consume non-`Copy` resources needed by subsequent candidate branches.
+
+#### Package-Closed vs. External-Open Comparison
+
+| Property | Flurry `open fn` (Package-Closed) | Unbounded External Open Dispatch |
+|---|---|---|
+| Where branches may live | Any authorized module within the owning package | External downstream packages |
+| Exhaustiveness checking | Complete and static at owning-package compilation | Deferred to link time or runtime failure |
+| Priority order across files | Must not depend on file scan order | Fragile under link/load order |
+| Interaction with verification | All branches visible to `fcu_verify` for contract & coverage checking | Requires conservative dynamic assumptions |
+
+### Binding Direction of Quoted Arms
+
+Flurry's CMTT code model distinguishes three categories of quoted code based on how they relate to contextual bindings:
+
+| Code Category | Relationship to Bindings | What Splicing Must Verify |
+|---|---|---|
+| `expr` | **Consumes** runtime bindings supplied by its contextual interface | Expression result type, effects, and resource delivery |
+| `pattern` | **Produces** fresh runtime bindings upon a successful match | Input scrutinee matching, exported success bindings, and failure paths |
+| `arm` | **Pairs** a pattern with a body that consumes that pattern's exported success bindings | Pattern legality, success-path binding flow, result contract, and outer context |
+
+Normative rules for quoted arms:
+
+1. **Surface representation**: Flurry expresses `arm` code directly through `quote fn` combined with function-level `case` patterns, without inventing a separate `quote arm` surface keyword.
+2. **Directional checking and joining**: Formal rules for pattern output contexts, directional checking, and arm splicing are specified in [CMTT Patterns and Arms](../cmtt/patterns-and-arms.md).
+3. **Distinct binding identities across arms**: Even when two branches both introduce a pattern variable spelled `value` (or `slot`), each binding belongs strictly to its own branch match. Identical identifier spelling NEVER causes two arms to share an object identity or storage slot.
+
+### Templates and Open Code
+
+When combined with function templates, distributed `quote fn` arms form Flurry's **open code** mechanism:
+
+- A **template** establishes the shared signature, contextual runtime bindings, and output contract.
+- **Distributed definitions** supply individual concrete pattern-plus-body rules across the owning package.
+- A **target site** splices and assembles the collected rules into a concrete matching construct.
+
+This mechanism is specifically designed for large multi-entry dispatch tables such as compiler IR passes, opcode decoders, or message routers. When a module only needs to share a single computation or unify a signature across a few functions, use an ordinary function or [Signature Abstraction](templates.md#signature-abstraction) instead.
+
+Assembly of open code MUST preserve four components for every rule:
+1. Its input pattern.
+2. Its outer runtime contextual dependencies.
+3. Its pattern-exported success bindings.
+4. Its body expression/block.
+
+At the target site, the compiler still performs complete type checking, control-flow analysis, exhaustiveness checking, and resource/cleanup verification over the assembled match. Code generation NEVER waives any soundness obligation. Quoted code itself lives at comptime, whereas the assembled target dispatch executes in the generated runtime program.
+
+#### End-to-End Assembly Lifecycle for Open Code
+
+| Stage | Artifact | Responsibility |
+|---|---|---|
+| 1. Template interface | `template quote fn ...;` | Declares shared scrutinee types, outer runtime context, and result contract |
+| 2. Distributed rules | `quote fn ... (case ...) { ... }` across package modules | Each rule binds its own pattern outputs to its own body as a single `arm` |
+| 3. Package-closed grouping | Collected rule set keyed by `(template_id, package)` | Rejects foreign-package injections and verifies per-rule signature alignment |
+| 4. Target splicing | Assembled `match` / decision structure at target site | Verifies outer context satisfaction, exhaustiveness, effects, and unified exit cleanup |
+
+## Common Examples
+
+### Dispatching by Command Shape
+
+```flurry
 enum Command {
     idle,
     read { slot: u32 },
@@ -86,15 +164,17 @@ test {
         slot? => println("target {}", slot),
     }
 }
-~~~
+```
 
-输出 `write 2 = 7`、`target 2`。调用仍只交付一个 Command；write 分支从它取得 slot 和 value，再计算公共接口要求的 ?u32。read 与 idle 的主体没有执行。
+**Output:** `write 2 = 7`, then `target 2`.
 
-### 对照普通 match 的绑定关系
+The call delivers a single `Command` value. The `.write` branch extracts `slot` and `value` from that value and computes the `?u32` required by the public signature. Neither `.idle` nor `.read` executes.
 
-接续 Command，下面将相同的处理写在一个主体中：
+### Comparing Binding Relationships Against Local `match`
 
-~~~flurry
+Continuing with `Command`, the equivalent monolithic function writes all arms inside one `match`:
+
+```flurry
 fn describe_local(command: Command) -> ?u32 {
     command match {
         .idle => {
@@ -111,13 +191,13 @@ fn describe_local(command: Command) -> ?u32 {
         },
     }
 }
-~~~
+```
 
-两个版本都只在成功分支中提供相应字段。函数级写法把这些主体分开组织，没有给调用者增加另一套传参方法。
+Both `describe` and `describe_local` expose extracted fields exclusively inside their matching arms. Function-level patterns decouple the source placement of those bodies without altering the caller's calling convention.
 
-### 多参数模式覆盖整个组合
+### Multi-Parameter Patterns Covering the Full Product Space
 
-~~~flurry
+```flurry
 fn smaller_present(first: ?u32, second: ?u32) -> u32;
 
 fn smaller_present(case null, case null) -> u32 {
@@ -146,15 +226,29 @@ test {
     println("{}", smaller_present(null, 9));
     println("{}", smaller_present(7, 9));
 }
-~~~
+```
 
-输出 `0`、`7`、`9`、`7`。四个组合分别覆盖缺失／存在的两维输入；最后一个主体同时获得两个 u32。删去最后一个分支会留下“两者都存在”的未覆盖输入。
+**Output:** `0`, `7`, `9`, `7`.
 
-### 绑定只在自己的分支内存在
+The four branches exhaustively cover the 2 × 2 product of absent/present inputs, and the fourth branch receives both `u32` values simultaneously.
 
-接续 Command，以下是独立拒绝例：
+Omitting the fourth branch is rejected even though `first` and `second` each match both `null` and `x?` in other branches:
 
-~~~flurry
+```flurry
+-- Rejected: the combination (first?, second?) is not covered.
+fn incomplete_pair(first: ?u32, second: ?u32) -> u32;
+
+fn incomplete_pair(case null, case null) -> u32 { 0 }
+fn incomplete_pair(case first?, case null) -> u32 { first }
+fn incomplete_pair(case null, case second?) -> u32 { second }
+```
+
+### Bindings Exist Only Within Their Own Branch
+
+Continuing with `Command`, the following is a standalone rejected example:
+
+```flurry
+-- Rejected: .idle does not bind `slot`.
 fn invalid(command: Command) -> u32;
 
 fn invalid(case .idle) -> u32 {
@@ -168,13 +262,108 @@ fn invalid(case .read { slot }) -> u32 {
 fn invalid(case .write { slot, value: _ }) -> u32 {
     slot
 }
-~~~
+```
 
-idle 分支没有产生 slot。另两个分支声明同名绑定，不为 idle 提供输入；不能从其他规则的局部名字推导这里有一个可读值。
+The `.idle` pattern produces no `slot` binding. The fact that `.read` and `.write` both introduce bindings named `slot` does not place `slot` in scope for `.idle`, and the compiler never synthesizes a binding from sibling rules.
 
-### Quote fn 保留模式与成功主体
+### `case` Arity and Position Must Match the Public Signature
 
-~~~flurry
+```flurry
+-- Rejected: public interface takes one Command, not two parameters.
+fn bad_arity(command: Command) -> u32;
+
+fn bad_arity(case .idle, case 0u32) -> u32 {
+    0
+}
+```
+
+Because `case` patterns match existing anchored parameters rather than introducing new ones, every branch definition must align one-to-one with the public interface's parameter positions.
+
+### Every Branch Must Fulfill the Public Contract
+
+```flurry
+fn bounded_value(command: Command) -> result: u32
+where ensures result <= 100;
+
+fn bounded_value(case .idle) -> u32 {
+    0
+}
+
+fn bounded_value(case .read { slot }) -> u32 {
+    if slot > 100 { 100 } else { slot }
+}
+
+-- Rejected: returning `value` unchecked can violate `ensures result <= 100`.
+fn bounded_value(case .write { slot: _, value }) -> u32 {
+    value
+}
+```
+
+Pattern-refining the input shape does not relax the public interface's `ensures` clause; each branch must independently prove the contract under the facts established by its own pattern.
+
+### Guarded Branches Must Partition Without Relying on File Order
+
+```flurry
+fn classify(value: u32) -> u32;
+
+fn classify(case n if n < 10) -> u32 {
+    1
+}
+
+fn classify(case n if n >= 10) -> u32 {
+    2
+}
+
+test {
+    println("{} {}", classify(4), classify(15));
+}
+```
+
+**Output:** `1 2`.
+
+Because `n < 10` and `n >= 10` form a mutually exclusive, exhaustive partition, the meaning of `classify` is completely independent of file or declaration scan order. Testing `n < 10` when `value == 15` evaluates to `false` without executing the first branch's body.
+
+### Ownership and Cleanup Across Function-Level Branches
+
+```flurry
+struct Payload {
+    tag: u32,
+}
+
+impl Drop for Payload {
+    fn drop(*self) {
+        println("drop payload {}", self.tag.*);
+    }
+}
+
+enum Packet {
+    empty,
+    data { payload: Payload },
+}
+
+fn consume_packet(packet: Packet) -> u32;
+
+fn consume_packet(case .empty) -> u32 {
+    0
+}
+
+fn consume_packet(case .data { payload }) -> u32 {
+    payload.tag
+}
+
+test {
+    let tag = consume_packet(Packet.data { payload: Payload { tag: 5 } });
+    println("tag {}", tag);
+}
+```
+
+**Output:** `drop payload 5`, then `tag 5`.
+
+In the `.data` branch, `payload` is extracted into the branch-local scope and dropped when that branch exits after reading `payload.tag`. On the `.empty` path, no `Payload` exists and no payload destructor runs.
+
+### `quote fn` Preserving Pattern and Success Body
+
+```flurry
 quote fn value_or_zero(value: ?u32) -> u32;
 
 quote fn value_or_zero(case null) -> u32 {
@@ -193,32 +382,95 @@ fn input() -> ?u32 {
 test {
     println("{}", value_or_zero(input()));
 }
-~~~
+```
 
-输出 `input`、`7`。代码接入必须完成，输入仍按普通实参规则求值一次。存在分支中的 value 是这次成功匹配交付的绑定；接入时需要同时保存模式和主体对它的引用。不能先把主体当作一段无上下文表达式拿走，再期待同名变量补齐它。
+**Output:** `input`, then `7`.
 
-该例将完整分支集合用于一个 quote fn 接口。用于目标匹配结构的分散规则，还须由模板接口交付所需的外部上下文，并在目标处完成相应覆盖和结果检查。
+Key properties demonstrated here:
+1. Code splicing MUST complete at the call site—no runtime call to `value_or_zero` remains.
+2. `input()` is evaluated exactly once according to ordinary call-by-value preparation.
+3. In the `case value?` arm, `value` is the fresh success binding produced by the pattern; splicing retains both the pattern and the body's reference to that binding together as one `arm`. One CANNOT detach the body as a contextless expression and hope a same-named variable in the caller fills it in.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+This example applies the full branch set directly through a `quote fn` interface. When distributed rules are instead spliced into a larger target matching structure, a template interface delivers any shared outer runtime context, and the target site performs full coverage and result verification.
 
-Rust 可在函数体中使用 match，C、C++ 和 Zig 可在函数体中分派输入，再调用对应辅助函数。Flurry 的函数级模式直接将输入模式与各个主体关联；它也不同于仅依据静态参数类型选择函数的重载。[Rust match](https://doc.rust-lang.org/reference/expressions/match-expr.html)、[Zig switch](https://ziglang.org/documentation/master/#switch)。模板层的对照见[函数模板](templates.md#与-rust--zig--c--c-的关键差异)。
+### Distinct Pattern Bindings Across Distributed `quote fn` Arms
 
-## 运行时实现设计引导
+```flurry
+enum Token {
+    number { value: u32 },
+    flag { value: bool },
+}
 
-普通函数级分支可降为一个匹配决策结构。先取得整次调用的实参，再观察所需标签与载荷；仅执行成功主体。可以共享判别步骤，但不能重复计算源实参或把成功路径的移动提前到仍可能失败的位置。
+quote fn score(token: Token) -> u32;
 
-分支主体的结果进入公共结果位置。各路径分别清理剩余责任，匹配绑定的作用域随路径保持。quote fn 的接入可消去独立调用边界，仍须在生成程序中保留这份控制流与责任关系。
+quote fn score(case .number { value }) -> u32 {
+    value + 1
+}
 
-## 编译器实现引导
+quote fn score(case .flag { value }) -> u32 {
+    if value { 10 } else { 0 }
+}
 
-1. 确定公共接口身份及所属 package，收集归属于它的分支定义。
-2. 以公共签名为每个 case 参数提供输入类型，并检查对应位置。
-3. 对每条分支建立独立的成功绑定环境，再检查主体和公共结果契约。
-4. 将参数模式组合送入相应匹配检查，记录覆盖、失败路径和分支入口事实。
-5. 对 quoted arm 同时保存模式、外部上下文、成功绑定、主体和来源；接入时对它们做一致替换。
-6. 在组合后的目标上重新核对结果、效果、资源状态和退出清理。
-7. 生成决策结构与调用／接入实现，保持原始实参求值次数。
+test {
+    let a = score(Token.number { value: 4 });
+    let b = score(Token.flag { value: true });
+    println("{} {}", a, b);
+}
+```
 
-分支登记的基础成本可按声明数线性增长；模式覆盖、条件证明与代码接入成本另计。不能以文件枚举顺序代替未交付的分派依据，也不能因两个分支环境字段数相同就复用成功绑定。
+**Output:** `5 10`.
 
-诊断应分别指出：分支所属接口无法确定、case 与锚定位置不符、成功绑定缺失、结果不满足公共要求、输入组合未覆盖，或规则上下文无法接入目标。错误定位同时保留分支源码与实际聚合位置。
+Notice that both arms introduce a pattern binding spelled `value`, yet in `.number` its type is `u32` and in `.flag` its type is `bool`. Because each quoted `arm` owns its own isolated pattern-to-body binding scope, identical identifier spellings never collide or share storage across arms during splicing.
+
+### Rejected: Overlapping Distributed Branches Depending on File Order
+
+```flurry
+-- Rejected: both branches match arbitrary `u32` inputs; file/declaration scan order
+-- cannot be used as an implicit priority rule for distributed open fn definitions.
+fn ambiguous_dispatch(x: u32) -> u32;
+
+fn ambiguous_dispatch(case n) -> u32 {
+    n + 1
+}
+
+fn ambiguous_dispatch(case n) -> u32 {
+    n + 2
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust expresses input-shape dispatch via `match` expressions inside a single function body ([Rust match](https://doc.rust-lang.org/reference/expressions/match-expr.html)). Flurry allows attaching each arm's body directly to function-level `case` parameter patterns—even across files inside the owning package—and extends the same surface syntax to spliceable `quote fn` arms.
+- **Zig, C, and C++**: Zig (`switch`, [Zig switch](https://ziglang.org/documentation/master/#switch)), C, and C++ dispatch inside a function body and forward to helper functions. Function-level patterns in Flurry also differ fundamentally from C++ function overloading: C++ overloading selects a function solely by static parameter types at compile time, whereas Flurry's `case` branches dispatch on runtime (or staged) value structure against one shared signature.
+- For how Flurry's template layer compares with C++ templates, C macros, Rust macros, and Zig `comptime`, see [Function Templates](templates.md#key-differences-from-rust-zig-c-and-c).
+
+## Runtime Implementation Guide
+
+1. **Unified decision structure**: Lower a package-closed set of ordinary function-level branches into a single matching decision tree or automaton (see also [Matching Automata](../program-synthesis/matching-automata.md)).
+2. **Single argument acquisition**: Prepare all call arguments once before entering the decision structure.
+3. **Shared discriminant tests without premature moves**: The decision structure may factor and share tag/discriminant inspections across branches, provided it NEVER re-evaluates source arguments and NEVER performs a destructive move on a payload while a branch or guard could still fail.
+4. **Common result delivery and path-local cleanup**: Every branch writes its return value into the shared result location and executes cleanup exclusively for the bindings and residual responsibilities alive on that specific path.
+5. **Spliced `quote fn` lowering**: Splicing a `quote fn` arm collection eliminates the standalone call frame while preserving the exact same single-argument preparation, branch-local scopes, control flow, and cleanup edges inside the caller.
+
+## Compiler Implementation Guide
+
+1. **Resolve interface and collect branches**: Identify the canonical public interface and its owning package, then gather every branch definition belonging to that interface across the package. Reject any branch declared outside the owning package.
+2. **Align `case` parameters**: Supply each `case` parameter with its expected scrutinee type from the matching anchored position of the public signature, rejecting arity or positional mismatches.
+3. **Check each branch independently**: Construct an isolated success-binding environment for each branch pattern, then type-check and contract-check the branch body against the public return type, effect row, error row, and postconditions.
+4. **Analyze multi-parameter coverage**: Submit the combined parameter-pattern matrix to the pattern-matching checker to verify exhaustiveness, detect unreachable or order-dependent overlapping branches, record failure paths, and establish per-branch entry facts.
+5. **Preserve quoted arm cohesion**: For every `quote fn` arm, store its pattern, outer contextual interface, exported success bindings, body, and source provenance together as one unit, performing consistent hygienic substitution across pattern and body during splicing.
+6. **Re-verify assembled targets**: After splicing distributed rules into a target match, re-run result, effect, resource-state, and exit-cleanup verification over the complete assembled control flow.
+7. **Lower decision structure**: Emit the unified decision automaton and call/splice lowering while guaranteeing each call argument is evaluated exactly once.
+
+### Complexity, Soundness, and Diagnostics
+
+- **Registration cost**: Collecting and indexing branch declarations scales linearly in the number of declarations; pattern exhaustiveness checking, guard verification, and code splicing are accounted separately.
+- **Forbidden shortcuts**: The compiler MUST NEVER use source-file scan order as an implicit dispatch priority, and MUST NEVER merge or reuse success-binding environments between two branches merely because they happen to have the same number or types of bindings.
+- **Required diagnostic precision**: Diagnostics must distinguish clearly among:
+  1. Unresolved or ambiguous public interface for a branch.
+  2. `case` parameter misaligned with anchored parameter positions.
+  3. Reference to a binding not exported by the current branch's pattern.
+  4. Branch body violating the public return type or contract.
+  5. Uncovered input combination in the multi-parameter product space (with concrete counterexample).
+  6. Quoted arm whose outer context cannot be satisfied at the target splice site.
+  Every error report MUST retain source spans for both the offending branch definition and the public interface or aggregation site.

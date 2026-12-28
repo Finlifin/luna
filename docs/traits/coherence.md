@@ -1,74 +1,144 @@
-# 包归属与实现一致性
+# Package Ownership and Implementation Coherence
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/traits/coherence.md)
 
-在开放的包生态中，任何包都可以为任何类型添加接口实现，这会导致不同包提供互相冲突的实现。一致性检查（coherence）通过限制实现的归属权和检测重叠来防止这一问题，从而保证程序在任何合法的依赖组合下都能得到唯一确定的实现。
+## Overview
 
-一个包可以给自己的接口或类型补充实现。第三方扩展也需要明确的归属依据，否则两个独立库可能各自合法，却在使用者处提供互相冲突的实现。
+In an open package ecosystem, allowing arbitrary packages to declare trait implementations for arbitrary foreign types would let two independent libraries each compile cleanly in isolation while introducing mutually conflicting implementations whenever a downstream application depends on both. **Coherence** prevents this failure mode by combining two distinct mechanisms:
 
-包归属决定能否声明实现；一致性检查决定这些实现能否共同存在。满足前者并不免除后者。
+- **Package ownership (orphan rules)** determines *which package is permitted to declare* an implementation.
+- **Overlap and conflict checking** determines *which implementations may coexist* within the same implementation world.
 
-## 语法
+Satisfying package ownership does not waive coherence checking: even inside a single package, overlapping implementations that fail disjointness rules are rejected. Together, these two rules ensure that any legal dependency graph yields a single, deterministic implementation choice.
 
-~~~text
+## Syntax
+
+```text
 impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
 impl_use_def -> impl use use_path ';'?
 newtype_def -> newtype id(<parameter*>)? = pub? expr
 typealias_def -> typealias id(<parameter*>)? = expr
-~~~
+```
 
-普通 `use` 仅控制词法名称访问，不改变规范实现世界；`impl use path;` 用于在同包内将包私有的具名实现（`impl:name` / `derive:name`）显式挂载到类型或 trait 的定义作用域，使其升级为规范实现。
+Ordinary `use` statements control only lexical name visibility and never alter the canonical implementation world. By contrast, `impl use path;` explicitly mounts a package-private named implementation (`impl:name` or `derive:name`) into a legal canonical scope (a module or a `struct`/`enum` body) within the same package, promoting it to a canonical implementation.
 
-## 正式定义
+## Formal Definition
 
-### 定义归属
+### Definition Ownership
 
-名义类型和 trait 声明具有定义包。alias 保留原身份，不因重命名变成本地定义；newtype 建立新的本地身份。数值、字符串、Symbol 等可由多个包构造的普通值，本身不能授予实现归属权。
+Every nominal type declaration (`struct`, `enum`, `union`, `newtype`) and every `trait` declaration has a single **defining package**:
 
-Inherent implementation 属于主体名义类型的定义包。Trait implementation 若实现本地 trait，可以在该包定义；否则按下述有序本地身份规则检查。
+- **`typealias` preserves identity**: Aliasing a foreign type does not make it a local definition and confers no implementation ownership.
+- **`newtype` creates identity**: Defining a `newtype` establishes a brand-new local nominal identity owned by the current package.
+- **Plain values confer no ownership**: Ordinary values constructible by any package—such as integers, strings, or `Symbol` literals—never grant implementation ownership on their own.
 
-### 有序本地身份规则
+Ownership of declarations splits into two cases:
 
-对外部 trait，检查 normalized 主体，然后检查 trait 的显式实参，后者按声明参数顺序排列。每项按已暴露结构从外到内、从左到右观察：
+1. **Inherent implementations** (`impl Subject { ... }`) are always owned by the defining package of the subject's nominal type.
+2. **Trait implementations** (`impl Trait for Subject { ... }`) are permitted in the defining package of `Trait` directly; if `Trait` is foreign (defined in another package), the implementation must satisfy the **ordered local identity rule** below.
 
-1. 必须遇到一个归当前包所有的名义定义身份。
-2. 到达这个本地身份以前，不得遇到仍可自由替换的量化参数或未确定的结构。
-3. 到达本地名义头后，该头内部的参数不受“本地身份之前”的限制；后续位置也可以量化。
-4. 外部包装可以包含本地身份，但不会因此成为本地定义；继续观察其参数时仍执行同一顺序检查。
+### Ordered Local Identity Rule
 
-只考虑实际归一结果中具有语义身份的项。调用一个本地工厂却得到外部类型，不会仅因源码出现本地函数名就满足规则。要求中的等式不能把本来不合归属规则的开放头追认成本地；声明应把决定归属的形态写进可观察的头。
+When implementing a **foreign trait**, the compiler inspects the **normalized subject** first, followed by the trait's **explicit semantic arguments** in their declared parameter order. Each term is traversed along its exposed normalized structure from outside to inside and from left to right:
 
-例如外部 `Pair` 中，`Pair<Local, T>` 在 Local 的包可通过；`Pair<T, Local>` 在到达 Local 前遇到自由 T，不能通过。`Local<T>` 则先遇到本地头，可以量化其内部 T。
+1. The traversal **must encounter** at least one nominal definition identity owned by the current package.
+2. Before reaching that first local nominal identity, the traversal **must not encounter** any freely substitutable quantified parameter (such as an unbound type variable `T`) or any undetermined structure.
+3. Once a local nominal head has been reached, parameters nested inside that local head are exempt from the "no open parameter before local identity" restriction, and any subsequent positions after it may also contain quantified parameters.
+4. A foreign type constructor or wrapper may contain a local identity among its arguments, but doing so does not turn the wrapper itself into a local definition; inspecting its arguments continues under the exact same left-to-right rule.
 
-这保持“冲突有可追踪的定义责任”，而不承诺任何两次库版本升级都能兼容。下游仍必须检查依赖合流后的一致性。
+#### Normalization and Non-Bypassability
 
-### 可见世界与冲突
+Only semantic identities present in the **actual normalized form** count toward ownership:
 
-合法依赖图和静态作用域共同决定实现世界。普通 use 控制名称访问，不隐藏世界中已存在的冲突；选择方法时不能靠导入顺序改变 implementation 优先级。
+- Calling a local compile-time type factory that evaluates to a foreign type does not satisfy the rule merely because a local function name appeared in the source syntax.
+- Type equalities placed in `requires` clauses (such as `requires T == LocalType`) cannot retroactively validate an open head; the structure that establishes local ownership must appear directly in the observable normalized head.
 
-同一主体和完整接口实例的同精度实现，必须证明共同适用范围为空。无法证明互斥时，不能以“尚未找到反例”接受最终实现世界。不同精度按[实现选择](implementation-resolution.md)处理。两个 phase 参与共同的一致性关系，具体规则见[两相](../comptime/the-comptime-phases-of-traits.md)。
+#### Concrete Ownership Examples
 
-显式负实现（`impl not C for T where ...`，DR-0013 A1）遵守与正向 `impl` 完全相同的定义归属与有序本地身份规则，且参与一致性重叠检查：同一主体与接口实例上，负实现与任何正向实现（不限于同精度）均不得存在共同适用实例。借此，标准库对 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation`、`Slice<T>` 等类型声明的 `impl not Send` / `impl not Sync`（DR-0014）能够静态封锁下游包通过本地类型参数为外部非线程安全包装（如 `Rc<Local>`、`*Local`、`MutexGuard<Local>`）注入正向 `Send` / `Sync` 实现。当且仅当当前包同时拥有 `T` 与 `C` 的定义归属权（本地闭合对）时，局部不存在正向实现才可作为开放世界稳定的否定依据；其余跨包开放对必须依赖显式负实现或内建排除规则。
+Assume `Label`, `Convert` (taking one type parameter `Target`), and `Pair` are defined in a foreign package `base`, while `Local` is defined in the current package:
 
-派生产物执行同样的归属和冲突检查。默认方法属于同一份实现，不作为第二份实现参与竞争。
+| Implementation Head | Traversal Sequence (Subject First, Then Trait Args) | Result | Reason |
+|---|---|---|---|
+| `impl Label for Local<T> where T` | Subject: `Local` (local!) | **Accepted** | Reaches local nominal head immediately; `T` inside `Local` is allowed. |
+| `impl Label for Pair<Local, T> where T` | Subject: `Pair` (foreign) -> `Local` (local!) -> `T` | **Accepted** | Reaches `Local` before any open parameter; trailing `T` is allowed. |
+| `impl Label for Pair<T, Local> where T` | Subject: `Pair` (foreign) -> `T` (open!) | **Rejected** | Encounters freely substitutable `T` before reaching `Local`. |
+| `impl Label for T where T, requires T == Local` | Subject: `T` (open!) | **Rejected** | Equality in `requires` cannot repair an open head. |
+| `impl Convert<Local> for u32` | Subject: `u32` (foreign, concrete) -> Arg 1: `Local` (local!) | **Accepted** | Subject has no open parameters; traversal continues into trait args and hits `Local`. |
+| `impl Convert<Local> for T where T` | Subject: `T` (open!) | **Rejected** | Subject is traversed *before* trait args, so open `T` precedes `Local`. |
+| `impl Convert<Pair<T, Local>> for u32 where T` | Subject: `u32` -> Arg 1: `Pair` -> `T` (open!) | **Rejected** | Inside trait args, open `T` appears before `Local`. |
 
-静态定义和 loose 中生成的定义仍遵守各自可见性与最终检查边界。已经交付的实现证据不能通过另一次名称导入被换成其他实现。
+Notice why inspecting the subject before trait arguments matters: if `impl Convert<Local> for T where T` were permitted in package `a`, while package `b` defined `struct LocalB {}` and `impl Convert<U> for LocalB where U`, then `Convert<Local> for LocalB` would be implemented twice at the same specificity with no way for either package to know about the other. Strict subject-then-arguments ordering eliminates that blind spot statically.
 
-### 具名实现的显式挂载（`impl use`）
+This rule guarantees **traceable responsibility for conflicts** across independent packages. It does not guarantee that every future upstream version upgrade stays conflict-free (for example, if an upstream library adds a new blanket implementation); downstream packages must still run coherence verification after dependency graphs converge.
 
-同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持普通词法路径、前导 `.` 父级相对路径及分组 `impl use m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
+### Coherence Rules Across Declaration Kinds
 
-1. **只挂载不绑定名称**：`impl use` 不在挂载作用域引入任何词法名称，不支持通配符 `*`、别名 `as`、可见性修饰（`pub` / `private`）或 `comptime` 前缀，且不得出现在函数体或 `trait`/`impl` 体内。
-2. **不再单独导出**：被挂载的目标必须来自同一包且不可声明为 `pub`，防止同一份实现既随类型/trait 规范导出又以具名视图单独对外导出；挂载后的实现不可再通过 `.as(name)` 显式选中。
-3. **升级为规范实现并执行完整局部性与一致性检查**：每个具名实现至多被挂载一次。挂载后它从具名实现表中移出，并进入全局 `ImplSlot` / `InherentIndex` 参与完整的一阶/特化/两相合并与重叠检查；模块子树孤儿规则以挂载点所在模块为准，写在 `struct` / `enum` 体内时还要求目标实现作用于该外层类型。
-4. **随类型/trait 自动导出与增量早停**：上游包通过 `impl use` 挂载的实现作为规范实现直接随类型或 trait 导出给下游包；仅修改被挂载 `impl:name` 的方法体不会扰动挂载模块或类型的 Stage 5 头部哈希。
+Different implementation forms participate in ownership and overlap checking according to the following summary matrix:
 
-## 常见示例
+| Declaration Form | Ownership Check | Overlap Check | Enters Canonical World? |
+|---|---|---|---|
+| Inherent `impl Subject` | Defining package of `Subject` | Duplicate inherent method signatures on overlapping heads | Yes (`InherentIndex`) |
+| Positive `impl Tr for S` | Local `Tr`, or ordered local identity on `(S, args)` | Must be disjoint from same-specificity positive `impl` and **all** `impl not` | Yes (`ImplSlot`) |
+| Negative `impl not Tr for S` | Identical to positive `impl` | Must be disjoint from **every** positive `impl` regardless of specificity | Yes (negative evidence) |
+| `derive Tr for S` | Applied to generated `impl` (plus default-strategy registration rules) | Identical to hand-written `impl` | Yes (after full check) |
+| Unmounted `impl:name` / `derive:name` | Defining package constraints on named impls | Checked at named-impl scope; does not collide with unrelated canonical impls | No (explicit `.as(name)` only) |
+| Mounted `impl use path;` | Module-subtree orphan check at mount site (plus enclosing type match in `struct`/`enum`) | Full canonical first-order, specialization, two-phase, and overlap check | Yes (promoted, removed from named table) |
+| Two-phase `comptime impl Tr for S` | Identical to runtime `impl` | Shares one unified coherence relation with runtime `impl` of `Tr` | Yes (comptime phase slot) |
 
-本地适配类型提供接口，调用方使用明确视角：
+### Visible World, Overlap, and Conflicts
 
-~~~flurry
+The active **implementation world** is determined jointly by the legal dependency graph and static scope:
+
+- Ordinary `use` imports control lexical name access only. Importing or not importing a module never hides a conflict that exists in the implementation world, and import ordering never changes implementation priority.
+- Two independent implementations at the **same structural specificity** for the same subject and complete interface instance must prove that their common applicability domain is empty. If disjointness cannot be proved, the compiler rejects the implementation world rather than accepting it because "no counterexample has been found yet."
+- Implementations at **different structural specificities** follow the ranking and overridability rules in [Implementation Resolution and Structural Indexing](implementation-resolution.md).
+- Both phases of a two-phase trait (`runtime` and `comptime`) participate in a single shared coherence relation; see [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
+
+#### Explicit Negative Implementations and Open-World Stability (DR-0013 A1 & DR-0014)
+
+Explicit negative implementations (`impl not C for T where ...`) obey the **exact same** definition ownership and ordered local identity rules as positive implementations, and participate directly in coherence overlap checks:
+
+- For a given subject and complete interface instance, a negative implementation **must not** share any common applicable instance with *any* positive implementation—regardless of whether their structural specificities match or differ.
+- This cross-specificity exclusion lets the standard library declare `impl not Send` and `impl not Sync` on non-thread-safe types such as `*T`, `Rc<T>`, `MutexGuard<T>`, `Continuation`, and `Slice<T>` (DR-0014). Those negative implementations statically block downstream packages from injecting positive `Send` or `Sync` implementations for foreign wrappers parameterized by local types (such as `Rc<Local>`, `*Local`, or `MutexGuard<Local>`).
+- **Closed local orphan pairs**: Only when the current package owns the defining package of *both* `T` and `C` may the local absence of a positive implementation serve as open-world-stable negative evidence. For every cross-package open pair, negative evidence must come from an explicit `impl not` declaration or a built-in exclusion rule.
+
+#### Derived Products, Default Methods, and Loose Definitions
+
+- Implementations produced by `derive` undergo the exact same ownership and overlap checks as hand-written `impl` blocks.
+- Default methods belong to the same implementation declaration and never compete as a second implementation.
+- Static definitions and definitions generated inside `loose` blocks obey their respective visibility rules and final coherence boundaries. Implementation evidence that has already been verified and delivered can never be swapped out by a subsequent lexical `use` import.
+
+### Explicit Mounting of Named Implementations (`impl use`)
+
+To allow modular organization of implementations within a package without polluting lexical namespaces or duplicating exports, Flurry allows package-private named implementations (`impl:name`, `comptime impl:name`, `derive:name`) without `pub` to be explicitly mounted into a canonical implementation position via `impl use path;`.
+
+Supported path forms include ordinary lexical paths (`impl use helpers.gauge_reading;`), leading-dot parent-relative paths (`impl use .internal.gauge_reading;`), and grouped paths (`impl use codecs.{json_impl, text_impl};`). Legal mounting sites are module scopes and the direct body of a `struct` or `enum` definition.
+
+Four strict rules govern `impl use`:
+
+1. **Mounts without binding lexical names**:
+   - `impl use` introduces no lexical identifier into the mounting scope.
+   - Wildcards (`*`), aliases (`as`), visibility modifiers (`pub` / `private`), and `comptime` prefixes are forbidden on `impl use`.
+   - `impl use` is forbidden inside function bodies, `trait` bodies, and `impl` bodies.
+2. **No dual export and no post-mount named selection**:
+   - The target named implementation must reside in the **same package** and **must not** be declared `pub`. This prevents a single implementation from being exported both canonically with its type/trait and separately as a public named view.
+   - Once mounted, the implementation can no longer be selected explicitly via `.as(name)`.
+3. **Promotion to canonical implementation with full checks**:
+   - Each named implementation may be mounted **at most once**.
+   - Mounting removes it from the named-implementation table and inserts it into the global `ImplSlot` / `InherentIndex`, where it participates in full first-order resolution, structural specialization, two-phase merging, and overlap checking.
+   - Module-subtree orphan rules are evaluated at the **mount site's module**. When `impl use` appears directly inside a `struct` or `enum` body, the mounted implementation must additionally target that enclosing type.
+4. **Automatic downstream export and incremental early cutoff**:
+   - An implementation mounted via `impl use` in an upstream package is exported automatically to downstream packages as a canonical implementation attached to its type or trait.
+   - Modifying only the method bodies of the mounted `impl:name` does not perturb the Stage 5 header hash of the mounting module or type, preserving incremental compilation early cutoff.
+
+## Common Examples
+
+### Local Adapter Type via `newtype` and Explicit View
+
+When a package wants to implement a foreign trait for a foreign type (such as `u32`), it introduces a local `newtype` and exposes an explicit view:
+
+```flurry
 trait Code {
     fn code(*self) -> u32;
 }
@@ -88,13 +158,16 @@ fn show_word(word: u32.as(LocalWord)) {
 test {
     show_word(7);
 }
-~~~
+```
 
-输出 `code: 16`。若 Code 来自依赖包，LocalWord 的定义包仍可提供这份实现。调用中的视角只为该值提供适配路径，不会向所有 u32 注入 Code 实现。
+This outputs `code: 16`. Even when `Code` comes from a dependency package, `LocalWord`'s defining package owns `LocalWord` and is permitted to provide `impl Code for LocalWord`. The view `u32.as(LocalWord)` adapts only that specific parameter without globally injecting `Code` onto every `u32` across the program.
 
-下面用独立包片段展示顺序检查。base 定义：
+### Cross-Package Ordered Local Identity Check
 
-~~~flurry
+Consider a base package `base` that exports a trait and a generic pair:
+
+```flurry
+-- In package `base`
 pub trait Label {
     fn label(*self) -> str;
 }
@@ -105,11 +178,12 @@ where A, B
     first: A,
     second: B,
 }
-~~~
+```
 
-在只依赖 base 的包 a 中，假定已导入 Pair、Label：
+In package `a` (which depends only on `base` and imports `Pair` and `Label`), placing the local type `LocalA` before the quantified parameter `T` satisfies the ordered local identity rule:
 
-~~~flurry
+```flurry
+-- In package `a`
 struct LocalA {}
 
 impl Label for Pair<LocalA, T>
@@ -119,14 +193,15 @@ where T
         "a"
     }
 }
-~~~
+```
 
-另一个只依赖 base 的包 b 不能声明下列实现：
+In a sibling package `b` (which also depends only on `base`), placing the quantified parameter `U` *before* `LocalB` is **rejected**:
 
-~~~flurry
+```flurry
+-- In package `b`
 struct LocalB {}
 
--- 拒绝：到达 LocalB 前已经遇到自由 U。
+-- Rejected: encounters open parameter `U` before reaching local identity `LocalB`.
 impl Label for Pair<U, LocalB>
 where U
 {
@@ -134,32 +209,143 @@ where U
         "b"
     }
 }
-~~~
+```
 
-否则两包合流后，`Pair<LocalA, LocalB>` 会同时匹配两份同精度实现。拒绝的是包 b 的归属，不需要等到下游构造该实例才发现问题。片段中的包身份由各文件所属包决定，不能把三个片段放入同一包验证这一拒绝理由。
+If package `b`'s implementation were allowed, any downstream package depending on both `a` and `b` would face an unresolvable same-specificity conflict on `Pair<LocalA, LocalB>`. Rejecting package `b` at its own compilation boundary prevents that conflict before any downstream package constructs the colliding type. Note that this rejection depends on the declarations residing in distinct packages; placing `base`, `a`, and `b` in the same package changes ownership because `Label` becomes local.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Mounting a Package-Private Named Implementation with `impl use`
 
-Rust 也有孤儿与重叠检查，但其 covered parameter、fundamental type 等具体规则不等于本篇有序遍历规则；Flurry 按归一后的已暴露结构确定本地依据。[Rust implementations](https://doc.rust-lang.org/reference/items/implementations.html)
+```flurry
+mod detail {
+    use .Gauge;
+    use .Reading;
 
-C 没有相应 trait 注册体系；函数指针表由使用者显式组合。Zig 的 comptime 代码也不提供这套名义实现归属规则。C++ 的模板与约束选择有自己的声明和实例化限制，不采用本篇包级准入算法。[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[C++ constraints](https://eel.is/c++draft/temp.constr)
+    impl:gauge_reading Reading for Gauge {
+        fn read(*self) -> u32 {
+            self.value.*
+        }
+    }
+}
 
-## 运行时实现设计引导
+pub trait Reading {
+    fn read(*self) -> u32;
+}
 
-包归属和冲突在编译时检查；运行时不通过加载顺序裁决它们。分派表与静态调用都必须引用已验证的实现身份。
+pub struct Gauge {
+    value: u32,
+    impl use detail.gauge_reading;
+}
+```
 
-若构建过程改变了实现世界，相关实例与动态入口表需要重新验证，不能仅因函数签名未变而复用旧选择。
+Here `detail.gauge_reading` is kept private to the package and mounted directly inside `Gauge`'s body. It becomes a canonical implementation of `Reading for Gauge`, is exported automatically with `Gauge`, and cannot be mounted a second time or invoked via `.as(gauge_reading)`.
 
-## 编译器实现引导
+### Rejected Examples: Invalid `impl use` Mounts
 
-1. 给名义声明保留定义包和稳定声明身份；展开 alias，保留 newtype 身份。
-2. 归一实现头到允许观察的形态，生成有序归属遍历。
-3. 本地 trait 直接通过归属检查；外部 trait 检查首个本地依据及其之前的开放项。
-4. 在共同实现世界中，用结构索引找出可能相交的同精度声明对。
-5. 对声明参数分别改名，建立头相等、接口相等和双方要求的合取，查询可满足性。
-6. 不可满足则允许共存；可满足则报告共同实例；未决按定义检查边界保留，最终仍未决则拒绝。
-7. 对派生产物、开放定义完成后的世界执行同一检查。
+```flurry
+mod bad_mounts {
+    use .Gauge;
+    use .Reading;
 
-不同接口实例不会仅因方法同名进入 overlap 检查；同名消歧是成员规则。实现内部开放环境参数也不能当作区分同一主体两份实现的额外身份。
+    pub impl:public_reading Reading for Gauge {
+        fn read(*self) -> u32 { self.value.* }
+    }
 
-固定头的归属遍历为 O(n)。同桶有 k 份实现时，朴素冲突检查可能需要 O(k²) 对查询；可用兼容结构进一步过滤，但不能用索引不相同替代已定义的互斥证明。
+    impl:private_reading Reading for Gauge {
+        fn read(*self) -> u32 { self.value.* }
+    }
+}
+
+-- Rejected: cannot mount a `pub` named implementation (prevents dual export).
+-- impl use bad_mounts.public_reading;
+
+-- Rejected: cannot mount the same named implementation more than once.
+-- impl use bad_mounts.private_reading;
+-- impl use bad_mounts.private_reading;
+
+-- Rejected: `impl use` forbids visibility modifiers, aliases, and wildcards.
+-- pub impl use bad_mounts.private_reading;
+-- impl use bad_mounts.private_reading as r;
+-- impl use bad_mounts.*;
+
+struct OtherDevice {
+    id: u32,
+    -- Rejected: mounting inside `OtherDevice` requires the target impl's subject to be `OtherDevice`, not `Gauge`.
+    -- impl use bad_mounts.private_reading;
+}
+```
+
+### Closed Local Orphan Pair vs. Open Cross-Package Pair
+
+```flurry
+-- Within the same package owning both `InternalToken` and `Restricted`:
+trait Restricted {}
+struct InternalToken {}
+
+fn accept_unrestricted(value: T) -> T
+where T, requires not (T :- Restricted)
+{
+    value
+}
+
+test {
+    -- Valid: current package owns both `InternalToken` and `Restricted`
+    -- (closed local orphan pair), and defines no `impl Restricted for InternalToken`.
+    -- Downstream packages cannot add that implementation under orphan rules.
+    let token = accept_unrestricted(InternalToken {});
+}
+```
+
+By contrast, if `Restricted` were imported from a foreign package while `InternalToken` was local (or vice versa), the absence of a visible `impl Restricted for InternalToken` would **not** suffice to satisfy `requires not (T :- Restricted)` unless an explicit `impl not Restricted for InternalToken {}` were declared in the owning package.
+
+### Blocking Downstream Forgery via Explicit Negative Implementation
+
+```flurry
+-- In package `sync_base`
+pub unsafe trait Send {}
+pub struct LocalCell where T {
+    inner: T,
+}
+
+impl not Send for LocalCell<T>
+where T
+{}
+
+-- In a downstream package depending on `sync_base`:
+-- struct MyData {}
+-- Rejected: overlaps with `impl not Send for LocalCell<T>` on `LocalCell<MyData>`,
+-- even though `LocalCell<MyData>` has higher structural specificity than `LocalCell<T>`.
+-- unsafe impl Send for LocalCell<MyData> {}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+Rust also enforces orphan rules and overlap checks, but its specific criteria—such as covered parameters and `#[fundamental]` types—differ from Flurry's ordered traversal over normalized exposed structure. See [Rust implementations](https://doc.rust-lang.org/reference/items/implementations.html).
+
+C has no trait registration or coherence mechanism; function pointer tables are assembled explicitly by callers. Zig's `comptime` metaprogramming does not define a package-level nominal implementation ownership rule. C++ governs template specialization and concept constraints through its own declaration and instantiation rules rather than a package-level orphan admission algorithm. See [C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf), [Zig comptime](https://ziglang.org/documentation/master/#comptime), and [C++ constraints](https://eel.is/c++draft/temp.constr).
+
+## Runtime Implementation Design Guidance
+
+Package ownership and implementation conflicts are resolved strictly at compile time; the runtime never arbitrates conflicting implementations by dynamic load order or link order. Every static call target and dynamic dispatch table must reference a verified implementation identity.
+
+Whenever a build change modifies the active implementation world—such as adding a more specific implementation or changing a mounted `impl use`—all affected instantiations and dynamic dispatch tables must be revalidated. Build caches must never reuse an older implementation selection solely because the function's surface signature did not change.
+
+## Compiler Implementation Guidance
+
+Coherence checking follows a seven-step verification sequence:
+
+1. **Preserve nominal provenance**: Record each nominal declaration's defining package and stable declaration identity; expand `typealias` completely while preserving `newtype` boundaries.
+2. **Normalize heads for traversal**: Normalize implementation subjects and trait arguments to their observable form and run the outside-in, left-to-right ordered ownership traversal.
+3. **Check package admission**: Admit local-trait implementations directly; for foreign traits, verify that a local nominal identity is reached before any freely substitutable parameter or undetermined structure.
+4. **Candidate-pair discovery**: Within the combined implementation world, use the structural index to retrieve pairs of declarations that could potentially intersect (same-specificity positive/positive pairs, plus cross-specificity positive/negative pairs).
+5. **Formulate overlap queries**: Alpha-rename each declaration's quantified parameters to avoid collisions, conjoin subject equality, complete interface instance equality, and both declarations' `requires` clauses, and query satisfiability.
+6. **Classify overlap results**:
+   - **Unsatisfiable**: The pair is provably disjoint and allowed to coexist.
+   - **Satisfiable**: Report a coherence conflict exhibiting a concrete or symbolic common instance.
+   - **Unknown / Pending**: Retain up to the definition-checking boundary; if still unresolved at final verification, reject.
+7. **Re-run after expansion**: Execute the exact same ownership and overlap checks over derived implementations, `impl use` mounts, and the finalized world after `loose` definitions complete.
+
+### Additional Invariants and Complexity
+
+- **No cross-trait overlap**: Implementations of distinct complete interface instances never enter overlap checking merely because they declare identically named methods; same-named methods across traits are handled by member-source disambiguation.
+- **No environment-based splitting**: Open internal environment parameters of an implementation do not constitute a separate nominal identity and cannot distinguish two otherwise overlapping implementations on the same subject.
+- **Complexity**: Ordered ownership traversal on a fixed head runs in `O(n)` in head size. Naive pairwise overlap checking within a bucket of `k` implementations requires up to `O(k^2)` satisfiability queries; compatible-structure pre-filtering may prune impossible pairs, but differing index hashes must never substitute for a formal disjointness proof.

@@ -1,63 +1,100 @@
-# 成员投影与来源
+# Member Projection and Origin Stability
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/member-projection.md)
 
-点号告诉程序去取一个成员。对参数化代码而言，关键问题不只是“有没有这个名字”，还包括“这个名字由哪份接口提供”。
+## Overview
 
-Flurry 在定义检查时保留选定的成员来源。实例化可以兑现该来源的具体实现，不能让同一段已检查代码悄悄改调用另一个同名成员。这种来源稳定性保证了参数化代码在实例化前后具有一致的语义。
+In Flurry, dot notation (`expr.id`) projects a member from a value, a type, or a module path. In non-generic code, member lookup often feels like a simple question: "Does this type have a member named `id`?" In parameterized and trait-bounded code, however, the decisive question is deeper: **"Which exact interface or declaration provides `id`?"**
 
-## 语法
+Flurry enforces **definition-site origin stability**: once type checking selects the origin of a member at a generic definition site (such as a specific trait bound `T :- WireCode` or an inherent `impl`), that origin is permanently fixed for that expression. Concrete instantiation later resolves *which implementation* fulfills that fixed origin and substitutes any associated items, but it can **never** silently hijack the call and redirect it to a different same-named method or trait discovered on the concrete type.
 
-~~~text
-projection -> expr.id
-as_expr -> expr.as(expr)
+This guarantee prevents subtle behavioral drift when concrete types accumulate additional trait implementations or inherent methods in downstream modules, ensuring that parameterized code retains identical semantics before and after monomorphization.
+
+## Syntax
+
+```text
+projection  -> expr.id
+as_expr     -> expr.as(expr)
 application -> expr(argument*)
-~~~
+```
 
-路径沿用投影语法。Self 等名字见[反身代词](self-reference.md)，自动接收者处理见[适配](receiver-adaptation.md)。
+Qualified paths reuse projection syntax (`module.Type.item`). Reflexive receiver and type pronouns (`Self`, `Itself`, `itself`) are defined in [`Self`, `Itself`, and `itself`](self-reference.md), and automatic dereferencing, address-taking, and view-based receiver adaptation are defined in [Receiver Adaptation and Implicit Conversions](receiver-adaptation.md).
 
-## 正式定义
+## Formal Definition
 
-类型侧查找使用该类型自身的成员容器及静态再导出，再按相应 implementation 来源查找。值侧先使用当前命题上下文提供的 trait 能力，再考虑结构和类型成员。
+### Lookup Order: Type-Side vs. Value-Side
 
-这里的类型成员容器不表示把类型名和值名分成不同的词法命名空间。名称遮蔽与路径遵循[统一查找规则](../code-organization/scope-and-paths.md)，公开入口遵循[再导出规则](../code-organization/imports-and-reexports.md)。
+Member lookup separates **type-side projection** (e.g., `Status.default()`, `MyPtr.as(Deref).Target`) from **value-side projection** (e.g., `status.code()`, `point.x`):
 
-已选定的成员来源在实例化中保持。具体输入可以确定该来源对应的实现与关联项，不等于重新运行一次允许不同来源获胜的名称选择。
+| Lookup Side | Primary Search Order | Notes |
+|---|---|---|
+| **Type-side** (`T.member`) | 1. Own member container of `T` and static re-exports<br>2. Applicable `impl` / trait sources for `T` | Does **not** split type names and value names into separate lexical namespaces. Shadowing and path lookup follow [Scope and Paths](../code-organization/scope-and-paths.md); public exposure follows [Imports and Re-exports](../code-organization/imports-and-reexports.md). |
+| **Value-side** (`val.member`) | 1. Trait capabilities established in the active propositional context (PTC / `where` bounds)<br>2. Structural members (fields) and inherent type members | Interacts with explicit `.as(...)` views and dereference chains as specified in [Receiver Adaptation](receiver-adaptation.md). |
 
-字段存在、字段可见、方法来源唯一和调用合法是不同条件。PTC 的存在性事实不能代替完整成员选择。
+### Four Orthogonal Conditions for Valid Member Access
 
-当候选能力指向不同来源，先应用当前阶段的来源规则：未限定的 comptime 查找优先考虑 `pure comptime trait` 的合法实现来源；同一优先层仍不唯一时，必须通过显式实现视角或精化要求消歧。实现视角参数是表达式，允许选择完整的参数化 trait 实例。
+Satisfying one prerequisite for a member never implies the others:
 
-### comptime-only 接口的来源选择
+1. **Existence:** The member is declared on the struct, inherent `impl`, or applicable trait.
+2. **Visibility:** The caller's module has permission (`pub` / `private`) to access that member.
+3. **Unique origin:** Exactly one authorized source wins under the applicable lookup and disambiguation rules.
+4. **Call legality:** Arguments, receiver adaptation, stage constraints (`comptime` vs. `runtime`), error/effect rows, and resource states (`Once`, pointer liveness) all check out.
 
-`pure comptime trait` 只含 comptime phase 成员，`pure` 表示 only，不表示函数
-无副作用。对两阶段均存在的类型，runtime 与 comptime 的同名方法可以分别放在
-普通 trait 与 pure comptime trait 的实现中。
+A bare propositional existence fact in PTC (such as "this type has a field named `x`") **never** replaces full member resolution, visibility enforcement, or call legality checking.
 
-在原有成员查找允许的 trait 来源范围内，未限定的 comptime 查找先考虑
-pure comptime trait 来源。普通 trait 中仅靠成员属性标记的 comptime 方法不
-取得该声明级优先级；两个 pure comptime trait 仍可产生同级歧义。
-优先层存在未决竞争者时等待，不能把失败的求解或调用当作回退信号。
-完整规则见 [Trait 两相](../comptime/the-comptime-phases-of-traits.md#同名方法的-comptime-来源优先级)。
+### Origin Stability Across Instantiation
 
-显式 `.as(Trait)`、已固定的成员来源及绑定到特定接口的语法协议不参加重新
-选择。这个规则不改变字段、固有成员或词法名称的既有查找层次，也不允许实例化
-改选另一接口。检查所在表达式的实际阶段，而不是仅依据外围定义是否含
-`comptime` 关键字。
+Once the checker binds `expr.id` to a specific origin (for example, `WireCode.code` from `where T :- WireCode`):
 
-### 参数化接口成员
+- Instantiating `T = Status` queries `impl WireCode for Status` to obtain the concrete method body and associated items.
+- Even if `Status` also defines an inherent `fn code(*self) -> u32` or implements `DisplayCode.code`, instantiation **never** re-runs open name competition to let a different origin win.
+- Conversely, if multiple in-scope capabilities provide `code` at the definition site without a unique winner, the compiler rejects the call at the definition site rather than postponing disambiguation to instantiation.
 
-成员来源为参数化 trait 时，可以先投影成员，再以范式应用补齐接口参数，最后调用方法。例如 `student.serialize<.json>()` 的参数属于 Serialize 的 format，普通 serialize 方法仍执行普通调用。
+### Disambiguating Competing Origins
 
-此形式由已有投影、范式应用和调用组成。参数必须能唯一归属于已确定的开放来源；多个接口都有同名成员时，不通过试填参数随意选择来源，可以写 `student.as(Serialize<.json>).serialize()`。
+When candidate capabilities point to distinct origins, Flurry resolves competition in two steps:
 
-开放 implementation 自身的依赖则在实现视角上绑定，例如 `value.as(Trait)<.space = space>.method()`；见[替换与依赖交付](substitution-inference.md)。这与接口实参、方法自己的实参分别检查。
+1. **Stage-based origin tier:** For unqualified lookup inside a `comptime` evaluation stage, valid implementations of `pure comptime trait` take priority over ordinary traits (detailed below).
+2. **Explicit disambiguation within the same tier:** If multiple candidates remain in the same priority tier, the compiler reports an ambiguity error. The caller must disambiguate explicitly using an **implementation view** (`expr.as(TraitExpr)`) or a tighter refinement requirement. Because the argument to `.as(...)` is a general expression, it directly accepts fully parameterized trait instances such as `expr.as(Encode<.json>)`.
 
-## 常见示例
+### Comptime-Only Interface Origin Selection (`pure comptime trait`)
 
-让两个接口都提供名为 `code` 的方法。它们服务不同用途：一种是设备协议编号，另一种是界面显示编号：
+A `pure comptime trait` contains exclusively `comptime`-phase members (`pure` here means *comptime-only*, not "side-effect-free"). For types that exist in both runtime and compile-time stages (such as `str`, primitives, optional types, and error-qualified types), dual-stage libraries often provide same-named methods—such as `Eq`, `Hash`, or `OptionalOps`—via an ordinary trait for runtime and a `pure comptime trait` for compile-time contexts.
 
-~~~flurry
+| Rule | Normative Specification |
+|---|---|
+| **Priority tier in unqualified `comptime` lookup** | Within the set of trait origins permitted by standard member lookup, unqualified lookup evaluated in a `comptime` expression prioritizes valid `pure comptime trait` origins. |
+| **Attributed `comptime` methods on ordinary traits** | Marking a member of an ordinary trait with a `comptime`-phase attribute (e.g., `^attrs.comptime_phase`) does **not** promote that trait into the declaration-level `pure comptime trait` priority tier. |
+| **Same-tier ambiguity** | Two distinct `pure comptime trait` origins providing the same member name still produce a same-tier ambiguity error requiring explicit `.as(...)` disambiguation. |
+| **Pending competitors wait** | If a higher-priority `pure comptime trait` candidate is still `Unknown` (pending symbolic resolution), lookup **waits** rather than falling back to a lower-tier ordinary trait; a failed proof or failed call is never treated as a fallback signal. |
+| **Unaffected lookups** | Explicit `.as(Trait)` views, already-fixed member origins, and syntax protocols bound to a specific trait never re-enter unqualified origin competition. Fields, inherent members, and ordinary lexical name lookup tiers are unchanged, and instantiation never switches traits. |
+| **Actual expression stage** | Priority is determined by the **actual evaluation stage of the expression** performing the lookup—not merely whether an enclosing declaration contains the `comptime` keyword (for instance, a runtime `fn` nested inside a `comptime` block is still in the runtime stage). |
+
+For the complete specification of two-phase traits and stage priority, see [Comptime Phases of Traits](../comptime/the-comptime-phases-of-traits.md).
+
+### Parameterized Interface Members
+
+When a member originates from a parameterized trait, callers may project the member first, supply the trait's parameters via normal-form application `<...>`, and then invoke the method:
+
+```flurry
+student.serialize<.json>()
+```
+
+Here, `<.json>` supplies the `format` parameter of `Serialize`, while `()` performs the ordinary method call on `serialize`.
+
+This form is composed purely from standard projection, normal-form application, and call syntax, subject to strict attribution rules:
+
+- The `<...>` arguments must belong unambiguously to an already-determined open trait origin.
+- If multiple traits in scope expose a method named `serialize`, the compiler **never** speculatively trial-fills `<.json>` across competing traits to pick a winner. Instead, the caller writes the explicit interface view first: `student.as(Serialize<.json>).serialize()`.
+- **Separating trait parameters, implementation dependencies, and method arguments:** Open `impl`-level runtime dependencies are bound directly on the implementation view—for example, `value.as(Trait)<.space = space>.method()` (see [Substitution and Dependency Delivery](substitution-inference.md)). Trait parameters, open `impl` dependencies, and the method's own parameters are checked as three distinct parameter lists.
+
+## Common Examples
+
+### Disambiguating Same-Named Trait Methods and Preserving Generic Origin
+
+In the example below, `Status` implements two unrelated traits—`WireCode` (protocol wire numbering) and `DisplayCode` (UI display numbering)—both declaring `fn code(*self) -> u32`:
+
+```flurry
 trait WireCode {
     fn code(*self) -> u32;
 }
@@ -89,39 +126,149 @@ where T :- WireCode
 }
 
 test {
-    let status = Status { value: 7 }
+    let status = Status { value: 7 };
 
     println("wire: {}", status.as(WireCode).code());
     println("display: {}", status.as(DisplayCode).code());
     println("generic wire: {}", protocol_code(status.ref));
 }
-~~~
+```
 
-输出为 `wire: 7`、`display: 107`、`generic wire: 7`。前两次调用通过实现视角明确指定来源。`protocol_code` 在定义处根据 `WireCode` 要求检查，因此实例化为 `Status` 后仍使用协议接口。
+Output: `wire: 7`, `display: 107`, `generic wire: 7`.
 
-这与“具体类型上最后找到哪个同名方法就调用哪个”不同。若把两个能力都带入上下文而未指定来源，应按成员选择规则解决歧义，不能仅凭返回类型相同选一个。
+Trace why each call resolves deterministically:
 
-同样的来源要求也适用于关联类型。例如在已知 `MyPtr` 满足 `Deref` 的环境中，`MyPtr.as(Deref).Target` 指向该实例的关联项；同名的其他关联项不会自动与它合并。
+1. `status.as(WireCode).code()` explicitly fixes the origin to `WireCode`.
+2. `status.as(DisplayCode).code()` explicitly fixes the origin to `DisplayCode`.
+3. Inside `protocol_code`, only `WireCode` is established in the generic context, so `status.code()` permanently binds to `WireCode.code`. When `protocol_code` is instantiated with `Status`, it does **not** become ambiguous even though `Status` also implements `DisplayCode`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Example: Unresolved Ambiguity When Both Bounds Are Active
 
-Rust 提供限定路径来消除 trait 成员歧义，C++ 具有限定名与模板名称查找规则；C 使用显式函数或函数指针，Zig 可显式选择命名空间。Flurry 的 .as(...) 实现视角和来源稳定性按本篇定义。[Rust 限定路径](https://doc.rust-lang.org/reference/paths.html#qualified-paths)、[Rust 方法查找](https://doc.rust-lang.org/reference/expressions/method-call-expr.html)
+Bringing both traits into the same generic context without disambiguating via `.as(...)` is a compile-time error, even though both methods share identical signatures and return types:
 
-## 运行时实现设计引导
+```flurry
+fn ambiguous_code(status: *T) -> u32
+where T :- WireCode + DisplayCode
+{
+    -- Compile error: ambiguous member `code`; candidates are `WireCode.code` and `DisplayCode.code`.
+    -- Fix: write `status.as(WireCode).code()` or `status.as(DisplayCode).code()`.
+    status.code()
+}
+```
 
-静态实现调用可以直接使用选定入口；若调用机制需要运行时证据，则交付对应来源的证据。不能仅用方法名生成一个全局动态查找。
+### Associated Type Origin Qualification
 
-关联类型本身静态消去，但它决定的参数与返回表示必须与实际入口一致。
+The exact same origin-disambiguation rule governs associated types. When `MyPtr` implements `Deref`, `MyPtr.as(Deref).Target` unambiguously projects `Deref`'s associated `Target` type:
 
-## 编译器实现引导
+```flurry
+trait Deref {
+    assoc Target: Type;
+    fn deref(*self) -> *Self.Target;
+}
 
-成员解析结果应含：主体、来源种类、声明身份、完整实例参数、签名、必要要求、关联项替换及接收者动作。涉及 runtime dependency 时还须保留实现证据和环境取得计划。
+trait RenderTarget {
+    assoc Target: Type;
+}
 
-1. 收集当前规则允许的来源。
-2. 依据词法环境与 PTC 证据检查可用性。
-3. 对未限定的 comptime trait 查找应用 pure comptime 来源优先层；保留未决竞争者，确定唯一来源或报告同层歧义。其余来源沿用原规则。
-4. 固定来源，生成后续调用要求。
-5. 实例化只兑现该来源所需的具体实现。
-6. 验证关联项与调用 ABI 使用同一份证据。
+fn target_size() -> usize
+where P :- Deref + RenderTarget
+{
+    -- Explicitly selects `Deref`'s associated `Target`, never conflating with `RenderTarget.Target`.
+    Type.size_of(P.as(Deref).Target)
+}
+```
 
-不得以 HasSlot 或 Implements 的一个 bool 替换这些信息。诊断应展示冲突的来源，帮助作者选择显式视角。
+Two associated items that happen to share the name `Target` on different traits are never automatically merged or equated.
+
+### Parameterized Trait Method Invocation
+
+```flurry
+trait Encode where format: Symbol {
+    fn encode(*self) -> str;
+}
+
+struct Record {
+    id: u32,
+}
+
+impl Encode<.json> for Record {
+    fn encode(*self) -> str { "{\"id\": 1}" }
+}
+
+fn serialize_record(r: *Record) -> str {
+    -- Explicit trait instance view before method projection:
+    r.as(Encode<.json>).encode()
+}
+```
+
+When `Encode` is the unique open trait source in scope providing `encode`, callers may also supply the trait parameter directly on the projected member: `r.encode<.json>()`. If a second trait `Compress` also declared `encode`, `r.encode<.json>()` is rejected as ambiguous—the compiler never trial-fills `<.json>` across competing traits—and the caller must write `r.as(Encode<.json>).encode()`.
+
+### Separating Trait Parameters, Open `impl` Dependencies, and Method Arguments
+
+The three parameter lists attached to a call remain syntactically and semantically distinct:
+
+```flurry
+-- 1. Trait parameter on the trait instance:        Encode<.json>
+-- 2. Open runtime dependency on the selected impl: <.buffer = buf.ref>
+-- 3. Ordinary method arguments:                    (header)
+record.as(Encode<.json>)<.buffer = buf.ref>.encode(header)
+```
+
+Each layer is validated against its own declaration: `.json` checks against `Encode`'s parameter clause, `.buffer = buf.ref` checks against the selected `impl`'s `quote` dependency clause, and `header` checks against `encode`'s method parameter list.
+
+### Stage-Sensitive Priority for `pure comptime trait`
+
+When a dual-stage type implements both an ordinary runtime trait and a `pure comptime trait` exposing a method of the same name:
+
+```flurry
+trait RuntimeEq {
+    fn equals(*self, other: *Self) -> bool;
+}
+
+pure comptime trait ComptimeEq {
+    fn equals(self, other: Self) -> bool;
+}
+```
+
+- Inside a `runtime` expression (`fn f(...)`), unqualified `a.equals(b)` selects `RuntimeEq.equals` (since `pure comptime trait` members cannot execute at runtime).
+- Inside a `comptime` expression (`comptime { ... }` or `comptime fn`), unqualified `a.equals(b)` prioritizes `ComptimeEq.equals` over `RuntimeEq.equals`.
+- Inside an explicit view `a.as(RuntimeEq).equals(b)`, priority tiering does not apply—lookup goes strictly to `RuntimeEq`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust:** Rust uses fully qualified paths (`<Status as WireCode>::code(&status)`) to disambiguate trait methods and follows a fixed inherent-then-trait method lookup order. Flurry uses postfix expression views (`status.as(WireCode).code()`) and integrates `pure comptime trait` stage tiering and definition-site origin locking. See [Rust Reference: Qualified Paths](https://doc.rust-lang.org/reference/paths.html#qualified-paths) and [Rust Reference: Method-Call Expressions](https://doc.rust-lang.org/reference/expressions/method-call-expr.html).
+- **C++:** C++ combines qualified names (`Base::f`), two-phase template name lookup, and ADL. Flurry replaces ADL and instantiation-time overload re-resolution with definition-site origin stability so instantiation never alters which interface a generic call targets.
+- **C and Zig:** C dispatches explicitly through named functions or struct function-pointer fields; Zig selects declarations through explicit namespaces and struct scopes. Flurry builds nominal trait views and origin tracking directly into member projection.
+
+## Runtime Implementation Guide
+
+- **Static dispatch:** When a member's origin and concrete implementation are statically resolved, code generation lowers the call directly to the selected implementation's function entry point.
+- **Runtime evidence delivery:** When the invocation mechanism requires runtime evidence (such as a `dyn Trait` vtable or a `quote` runtime-dependent environment), the backend delivers the exact evidence tied to the resolved origin. Implementations must **never** synthesize a global runtime name-lookup table keyed solely by method name.
+- **Associated type erasure:** Associated types are erased completely before runtime, yet the concrete ABI representations they induce for parameters and return values must remain strictly consistent with the resolved entry point's calling convention.
+
+## Compiler Implementation Guide
+
+Every resolved member projection must produce a rich resolution record rather than a bare symbol ID or boolean flag. At minimum, record:
+
+| Record Field | Contents |
+|---|---|
+| `subject` | The receiver value or target type expression |
+| `origin_kind` | Struct field, inherent `impl`, trait `impl`, `pure comptime trait`, or module re-export |
+| `decl_id` | Nominal declaration identity of the member and its owning container/trait |
+| `instance_args` | Complete semantic arguments of the owning type/trait instance |
+| `signature` | Instantiated parameter/return signature and required stage |
+| `obligations` | Remaining PTC, trait, visibility, or stage obligations |
+| `assoc_subst` | Associated-item substitution evidence |
+| `receiver_plan` | Exact deref/ref/cast adaptation steps |
+| `env_plan` | Implementation evidence and runtime environment acquisition plan (when `quote` dependencies exist) |
+
+Execute member resolution in six deterministic stages:
+
+1. **Collect candidate origins:** Gather all origins permitted by the syntactic form (type-side vs. value-side, explicit `.as(...)` view vs. open lookup).
+2. **Filter by lexical scope and PTC evidence:** Verify visibility, active trait bounds, and propositional facts.
+3. **Apply stage priority tiering:** For unqualified `comptime` trait lookups, partition candidates with `pure comptime trait` in the priority tier; pause if a higher-tier candidate is pending (`Unknown`), commit only on a unique winner, and report same-tier ambiguity. Other origins follow standard lookup order.
+4. **Lock origin and emit call obligations:** Permanently fix the winning origin on the HIR/typed IR node and emit argument/effect/resource checks.
+5. **Fulfill without re-competing at instantiation:** Instantiation resolves the concrete `impl` for the locked origin only; never re-run open name selection.
+6. **Verify unified ABI evidence:** Confirm that associated-type substitutions and lowered call targets consume the exact same implementation evidence.
+
+Never replace this structured resolution record with a single `HasSlot` or `Implements` boolean. On ambiguity errors, diagnostics must list every conflicting origin (trait name, declaration location, and active bound) so the developer can write the exact `.as(...)` view needed.

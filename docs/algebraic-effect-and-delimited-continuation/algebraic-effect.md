@@ -1,14 +1,16 @@
-# 操作声明与直接处理
+# Operation Declarations and Direct Handling
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md)
 
-效应操作给计算留出一个由外部回答的问题。函数可以请求一个数值、提交一条消息，或要求外部完成一次操作，而把具体处理方式交给安装在调用环境中的 handler。
+## Overview
 
-直接处理的分支交回操作结果，主体便从请求之后继续。分支可以请求外层效应，所以嵌套处理也能逐层组合行为。
+An algebraic effect operation leaves a typed question inside a computation to be answered by the enclosing calling environment. A function can request a configuration value, emit a log message, or ask for an external action without hardcoding how that request is satisfied. Whoever installs the handler chooses the concrete behavior for that dynamic scope.
 
-## 语法
+Direct handling is the simplest and most common handling discipline: the handler arm computes and returns the operation's result `Y`, and the handled computation immediately resumes right after the request site. Because handler arms execute inside the *outer* effect environment surrounding the installation site, handlers compose naturally in layers—an inner handler can intercept, transform, filter, or forward requests to outer handlers without accidentally invoking itself recursively.
 
-~~~text
+## Syntax
+
+```text
 algebraic_effect -> async? inline? effect id(parameter*) (-> result)? clauses?
 effect_enum -> effect enum id clauses? { effect_variant* }
 effect_variant -> attribute* async? inline? id(parameter*) (-> result)?
@@ -17,39 +19,111 @@ perform_effect -> expr#
 effect_handle -> expr# { case_arm* }
 case_arm -> pattern => (block | statement)
 resume_statement -> resume expr? (while expr)?
-~~~
+```
 
-声明没有函数主体，以分号结束；省略结果时为 void。effect enum 的项采用操作签名，并非普通 enum 的载荷声明。
+Standalone effect declarations have no function body and terminate with a semicolon (`;`). When the return type (`-> result`) is omitted, the operation returns `void`. Entries inside an `effect enum` are separated by commas and declare individual operation signatures (optionally carrying attributes, `async`, or `inline`), rather than tagged data variants of a regular `enum`. Generic parameters and constraints on standalone effects or `effect enum` declarations use standard `where` clauses (for example, `effect read() -> T where T;`).
 
-## 正式定义
+## Formal Specification
 
-### 操作、组与允许行
+### Operations, Operation Groups, and Permitted Rows
 
-每个独立操作实例形成标签。effect enum 组织一组操作，E.v 表示一个操作，E 表示整组需求；编译器仍分别检查每个操作的实参与结果。
+1. **Full operation identity**: Each instantiated operation declaration forms a distinct effect tag. For parameterized effects (whether parameterized via `where` clauses on a standalone `effect` or on an `effect enum`), two tags are identical if and only if their declaration identities and instantiated type/value arguments match under Flurry's type identity rules—never by comparing unqualified source names alone.
+2. **Operation groups (`effect enum`)**: An `effect enum E` organizes a cohesive family of related operations under a single namespace. Each variant `E.v` is a full operation with its own parameter list and result type; there is no requirement that variants share a uniform payload or return type. In an effect row, `#E.v` permits only variant `v`, whereas `#E` permits the entire group of variants. The compiler still type-checks every request's arguments and result against the specific variant's signature.
+3. **Permitted rows and multiplicity**: An effect row on a computation's type (`#[op1, op2] T` or `#Group T`) states which operations the body is allowed to request. A body may invoke a permitted operation zero times, once, or arbitrarily many times. Sequential composition checks all sub-expressions under their shared permitted environment; repeating the same request never duplicates its tag in the effect row.
 
-参数化操作按完整实例区分。相同声明在不同参数下的标签是否相同，依其类型与参数关系判定，不能只比较源码名字。
+### Parameterized Operations and Generic Handlers
 
-允许行说明主体可能请求哪些入口。主体可以不请求，也可以多次请求；顺序组合在共同允许环境下检查，不按执行次数复制行中的标签。
+Effects and `effect enum` groups may declare generic parameters through standard `where` clauses. Each distinct instantiation forms a separate operation identity in the effect row:
 
-### 直接分支的返回
+```flurry
+effect emit(value: T) where T;
 
-设操作接收 X 并返回 Y。直接分支必须按 Y 交付结果；分支不取得 continuation。分支的普通结果返回请求点，resume 则提前交付操作结果并结束该分支。
+fn emit_both() -> #[emit<u32>, emit<bool>] void {
+    emit(42u32)#;
+    emit(true)#;
+}
 
-分支使用其安装位置的外层效应环境，避免同名请求重新进入自己。主体恢复执行后仍处在原处理器内。因此第一次请求结束不会移除后续请求需要的入口。
+test parameterized_effect_identities {
+    let _ = (emit_both()# {
+        emit<u32>(n) => println("u32: {}", n),
+    })# {
+        emit<bool>(flag) => println("bool: {}", flag),
+    };
+}
+```
 
-显式的 return、break 和 continue 保留各自合法的词法目标。若目标要求退出正在被处理的主体，需要执行控制后端的退出与清理协议，不能把这些动作重写为一次普通操作返回。
+Because `emit<u32>` and `emit<bool>` have distinct instantiated identities, the inner handler eliminates only `emit<u32>` and leaves `emit<bool>` in the residual effect row for the outer handler. Comparing only the source name `emit` would conflate unrelated instantiations and is never done.
 
-当前资源检查支持直接分支借用安装者的已知指针来源。指针槽的稳定性要求限于处理器生效期间，安装之前或完成之后的直接改绑不因此非法：
+### Direct Handler Arms and Control Semantics
+
+Suppose an operation takes arguments `X` and returns `Y`. In a direct handler (an arm that does not bind a `catch` continuation parameter):
+
+- **Result delivery**: The arm must produce a value of type `Y`. Finishing the arm normally returns that `Y` to the request site so the handled body continues executing.
+- **Early arm exit with `resume`**: Executing `resume expr;` (or `resume;` when `Y` is `void`) inside a direct arm delivers `Y` to the request site immediately and terminates *only the current arm invocation*. The handled body continues inside the same installed handler, so subsequent requests in the body are still serviced by that handler.
+- **Outer environment for handler arms**: Every handler arm is type-checked and executed in the effect environment *outside* the handler installation. Consequently, if an arm for `read_number` itself performs `read_number()#`, that request routes to the next outer `read_number` handler—never recursively back into the same arm.
+- **Persistent installation across requests**: Completing one request does not uninstall the handler. After `Y` is delivered to the call site, execution resumes inside the same handler boundary until the handled body exits normally or via non-local control flow.
+- **Lexical `return`, `break`, and `continue`**: Explicit `return`, `break`, and `continue` statements inside a handler arm retain their standard lexical targets in the enclosing function or enclosing loop around the installation site. Whenever such a statement exits the actively handled body, the runtime executes the control backend's exit and cleanup protocol for the abandoned body—the compiler must never rewrite a lexical `return`/`break`/`continue` into an ordinary operation return `Y`.
+
+### Non-Local Lexical Exits (`return`, `break`, `continue`) Inside Direct Arms
+
+When a direct handler arm executes `return`, `break`, or `continue`, the statement targets the enclosing function or enclosing loop around the handler installation—not the handled callee:
+
+```flurry
+effect check(value: u32) -> bool;
+
+struct ScopeGuard {
+    label: str,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(*self) {
+        println("drop: {}", self.label.*);
+    }
+}
+
+fn inspect_pair() -> #[check] u32 {
+    let guard = ScopeGuard { label: "callee" };
+    let _ = guard;
+    let first_ok = check(10u32)#;
+    let second_ok = check(20u32)#;
+    if first_ok and second_ok { 2u32 } else { 1u32 }
+}
+
+fn exit_from_loop_handler() -> u32 {
+    var total = 0u32;
+    for :scan round in 0u32..3u32 {
+        let count = inspect_pair()# {
+            check(value) => {
+                if round == 1u32 and value == 10u32 {
+                    break scan;
+                }
+                true
+            },
+        };
+        total += count;
+    }
+    total
+}
+```
+
+On `round == 0`, `inspect_pair()` runs to completion, drops `callee`, and adds `2u32` to `total`. On `round == 1`, when `check(10u32)#` hits `break scan;`, the runtime executes the exit-and-cleanup protocol for `inspect_pair()`—running `ScopeGuard.drop` for `callee` cleanly—and breaks out of the `scan` loop, skipping `check(20u32)#` and returning `2u32`.
+
+### Resource Borrowing and Pointer-Slot Stability in Direct Handlers
+
+Flurry's resource checker allows direct handler arms to borrow known pointer sources owned by or visible to the installer, with stability checked precisely over the active installation window rather than conservatively over the installer's entire function body:
 
 ```flurry
 effect touch() -> bool;
 
-fn example() -> bool {
+fn pointer_slot_example() -> bool {
     var left = false;
     var right = false;
     var target = left.ref;
     let result = touch()# {
-        touch() => do { target.* = true; target.* },
+        touch() => do {
+            target.* = true;
+            target.*
+        },
     };
     target = right.ref;
     target.* = true;
@@ -57,39 +131,74 @@ fn example() -> bool {
 }
 ```
 
-安装期间替换指针槽或包含它的聚合，仍需要尚未完善的 handler 环境写回契约；更新不含指针和代码的数据字段不替换相邻指针来源。取得捕获槽自身的地址可能留下跨安装边界的别名，因此当前实现继续检查外围作用域的地址暴露。来源追踪与目标存活检查分别进行，缩短稳定性检查范围不会允许局部地址逃逸。
+Key soundness boundaries for direct handler borrowing:
 
-闭包内部也可以安装处理器，访问捕获值或实参指向的 Copy 标量存储，包括聚合输入中的指针字段。闭包体按条件输入检查，调用者每次调用时再核验实际目标和完整内存访问；形成闭包并不证明目标永远存活。处理器不取得这些目标的所有权，也不会清理它们。两次调用之间改绑捕获指针时，下一次安装使用更新后的来源；这种调用间更新不等于允许同一次安装期间改绑。
+| Pattern | Status | Rule and rationale |
+|---|---|---|
+| Mutating through a captured pointer (`target.* = true`) during handler execution | Allowed | Direct arm borrows the known target `left` from `target` |
+| Rebinding `var target = right.ref;` *before* installing or *after* the handler completes | Allowed | Pointer-slot stability is required only while the handler is active |
+| Replacing the captured pointer slot itself (or replacing an aggregate containing that pointer slot) *while* the handler is active | Rejected (pending write-back contract) | Requires handler-environment write-back semantics that are not part of direct borrowing |
+| Updating a sibling data field that contains no pointers and no code values | Allowed | Does not invalidate or replace adjacent tracked pointer sources |
+| Taking the address of the captured pointer slot itself (`target.ref`) across the installation | Checked against enclosing scope | May create aliasing across the installation boundary; address-exposure checking still runs on the surrounding scope |
+| Escaping a local stack address out of its owning scope | Rejected | Origin tracking and target-liveness checking are independent passes; narrowing slot-stability checks never permits dangling local references |
 
-跨闭包调用边界的效应要求由闭包自己的向外效应行决定。外层函数拥有额外的允许效应，不会自动提高一个封闭闭包对捕获和指针实参的借用要求；在闭包内部已经处理完的效应也不向外传播。目标存活检查仍然执行，真正向外请求效应的闭包仍须满足对应的 handler 借用契约。
+### Handlers Installed Inside Closures
+
+A closure may also install a direct handler that accesses `Copy` scalar storage pointed to by captured values or closure parameters—including pointer fields stored inside aggregate inputs:
+
+- **Conditional body checking + call-site verification**: The closure body is checked parametrically against its conditional inputs, and every call site that invokes the closure verifies the actual concrete targets and full memory-access footprints. Constructing the closure alone does not prove that pointed-to targets remain alive forever.
+- **No ownership transfer to the handler**: Installing a handler inside a closure neither takes ownership of pointed-to targets nor drops them when the handler exits.
+- **Rebinding between calls vs. during one installation**: If a captured pointer variable is rebound *between* two separate calls to the closure, the next invocation installs its handler using the updated source. This inter-call update does not permit rebinding that pointer slot mid-installation during a single call.
+- **Closure outgoing effect row isolation**: Crossing a closure call boundary is governed strictly by the closure's own outgoing effect row:
+  - Extra effects permitted in the enclosing outer function do not automatically tighten the handler-borrowing constraints of a closed (effect-free) closure.
+  - Effects that are completely handled *inside* the closure body do not escape into the closure's outgoing effect row.
+  - Target-liveness checks always run, and any closure whose outgoing row actually requests outer effects must still satisfy the full handler-borrowing contract at its call sites.
 
 ```flurry
-fn closure_example() -> bool {
+fn closure_handler_example() -> bool {
     var flag = false;
     let target = flag.ref;
     let callback = || {
-        touch()# { touch() => do { target.* = true; target.* }, }
+        touch()# {
+            touch() => do {
+                target.* = true;
+                target.*
+            },
+        }
     };
     let result = callback();
     result and flag
 }
 ```
 
-### 错误值属于操作结果契约
+Here `callback` handles `touch` internally and has an empty outgoing effect row. Calling `callback()` verifies that `flag` (reached via `target`) is live and writable, executes the direct handler, and returns `true` while setting `flag` to `true`.
 
-操作可以把 !E T 作为 Y。此时 handler 交付的错误是一次正常的操作结果；主体是否传播或消去错误，由自己的 ! 或 match 决定。
+### Error Values Belong to the Operation Result Contract
 
-若 Y 是 u32，分支不能把 error E 作为 u32 返回。效应处理器的安装不会让一个错误值绕过结果类型检查，也不会将错误标签加入效应行。
+An effect operation may declare an error-qualified return type `!E T` as its result `Y`. When it does:
 
-### 部分处理与转发
+- Delivering `error e` from the handler arm is an *ordinary successful delivery of the operation result `Y`*.
+- Whether the handled body propagates that error (`!`), eliminates it (`! { ... }`), or matches on it (`match`) is decided entirely inside the body under standard error-handling rules.
+- Conversely, if the operation declares a non-error result type such as `u32`, a handler arm cannot return `error InputErr.Missing` as `u32`. Installing an effect handler neither weakens return-type checking nor inserts error types into the effect row.
 
-分支没有覆盖某个请求，或 guard 失败时，需要存在合法外层入口。转发仍携带主体恢复后重新进入当前 handler 的关系。没有外层供应就拒绝未覆盖请求，不能把“没有匹配分支”当成隐式成功。
+### Partial Handling and Forwarding
 
-### Inline
+A handler does not have to handle every possible request value or every operation in the row:
 
-inline effect 表达内联意向。编译器可以联合展开调用方、被调用计算和 handler，使请求变为局部计算；无法完成时采用兼容的普通 evidence 路径。inline 不改变捕获许可、async 子工作归属或 direct passing 的安装时求值行为。
+- **Uncovered arms or failed guards**: When a request fails to match any arm pattern—or matches a pattern whose `if` guard evaluates to `false`—control forwards the request to the next enclosing handler for that operation.
+- **Mandatory outer supply**: Partial handling is legal only if a valid outer handler exists in the enclosing environment. If no outer supply is present for an uncovered request, the compiler rejects the program—a missing arm is never treated as an implicit default or silent no-op.
+- **Re-entry preservation across forwarding**: Forwarding a request never uninstalls the inner handler. Once the outer handler returns `Y` to the request site, the body resumes *still inside the inner handler*, so subsequent requests enter the inner handler first.
 
-例如，内层只处理 `true`，其余请求交给外层。一次转发不会卸载内层；第三次 `ask(true)#` 仍由它回答。
+### `inline effect` and Handler Fusion
+
+The `inline` modifier on an effect declaration (`inline effect ...` or an `inline` variant in an `effect enum`) expresses an inlining intent: the compiler may jointly inline the caller, the handled computation, and the handler arms so that effect requests lower directly into local control flow with zero dynamic dispatch.
+
+Semantic invariants of `inline effect`:
+
+1. **Fallback equivalence**: Whenever fusion cannot complete (for example, across an uninlined callee, recursion bound, or unsupported handler category), the compiler falls back seamlessly to the standard compatible evidence path.
+2. **No behavioral drift**: `inline` never alters continuation-capture permissions, `async` child-task ownership, or the eager install-time evaluation contract of `^attrs.effects.direct_passing`.
+
+Consider a partial inner handler that intercepts only `ask(true)` and forwards `ask(false)` to an outer handler:
 
 ```flurry
 inline effect ask(value: bool) -> bool;
@@ -102,100 +211,253 @@ inline fn produce() -> #ask bool {
 }
 
 inline fn filtered() -> #ask bool {
-    produce()# { ask(true) => false, }
+    produce()# {
+        ask(true) => false,
+    }
 }
 
 fn entry() -> bool {
-    filtered()# { ask(value) => not value, }
+    filtered()# {
+        ask(value) => not value,
+    }
 }
 ```
 
-结果为 `true`。当前可选展开器将这类部分 direct handler 降为有序匹配和最后的外层转发分支。候选失败先撤销绑定，转发交付原载荷；不会重新运行请求实参，也不会把拥有型载荷自动变为 Copy。对安装者循环的 `break` / `continue` 仍按原词法目标清理被退出的生产者和中间处理层。
+Evaluating `entry()` returns `true`: `a` receives `false` (inner arm), `b` forwards to the outer arm and receives `true`, and `c` still hits the inner arm (because forwarding `b` did not uninstall `filtered`'s handler) and receives `false`.
 
+The optional fusion pass lowers such partial direct handlers into an ordered local pattern match followed by an explicit outer-forwarding fallback branch:
 
-当前可选优化入口已支持封闭的 direct inline effect：先展开普通 inline callee，再将请求替换为卫生重命名的局部 pattern match。每次请求保留一次参数求值，分支可读写安装位置的外层绑定；显式 resume 通过请求私有的结果边界提前交付，只结束当前分支，后续请求仍可继续；return、break 和 continue 另行保持原函数或词法循环目标，不被 resume 的结果边界捕获；handler 自身的循环与其中已经展开的 inline/quote 调用同样保留局部退出和清理边界；不含效应的闭包保留独立调用边界及捕获责任；转换后重新检查资源并发布析构计划。命令行通过 `--interpret entry --inline-functions --copy-protocol Copy --drop-protocol Drop` 显式启用，协议名按实际源定义填写。
+- When a candidate pattern or guard fails, its speculative bindings are rolled back and the original payload is forwarded intact.
+- Request argument expressions are never re-evaluated during candidate retries or forwarding.
+- Owned (non-`Copy`) payloads are never silently promoted to `Copy`.
+- Non-local `break` or `continue` targeting a loop in the installer cleans up all exited producers and intermediate handler layers in exact lexical reverse order.
 
-对于带 comptime 参数的 quote 调用，早期 elaboration（`BodyIr`）尚未完成主体展开。物化阶段在 staged 输入、quote 主体和具体类型完成后，会再次尝试封闭 direct inline handler 的消除；这一步不要求提前运行普通函数内联入口。请求和 handler 一起替换为局部控制流，生成的返回存储进入实例图，再进行资源检查与清理规划。不能完整展开的安装保留原有执行路径。嵌套 staged quote 中的部分 handler 可以继续转发到外层安装；完成展开后，提前 return 仍按 Sink、载荷、Producer、转发层、调用者的顺序离开资源作用域。若计算仍调用一个未展开的普通效应函数，物化阶段保留完整安装及该函数调用。失败候选新增的返回存储、源码标记和身份分配均回滚，生成图不会夹带这些候选产物。验收同时检查物化 IR 中不再存在安装／请求节点，以及优化前后的析构事件顺序；只检查执行结果不足以证明调度已消除。
+#### Current Optimization Pass and Materialization Scope
 
-带 comptime 参数的普通 `inline fn` 也会在输入绑定后重试展开，随后由同一物化过程消除封闭的 inline handler。例如：
+Understanding the exact division between early elaboration (`BodyIr`), optional function inlining, and post-staging materialization explains how `inline effect` fusion behaves in practice:
+
+1. **Closed direct `inline effect` in the optional optimizer**:
+   - Enabled explicitly via `--interpret entry --inline-functions --copy-protocol Copy --drop-protocol Drop` (using the actual `Copy`/`Drop` protocol names from the source).
+   - First inlines ordinary `inline` callees, then rewrites each effect request into a hygienically renamed local pattern match.
+   - Preserves single evaluation of request arguments; allows arms to read and write outer bindings at the installation site; lowers explicit `resume` through a request-private result boundary that exits only the current arm so subsequent requests continue; preserves lexical `return`, `break`, and `continue` targets without letting the `resume` boundary capture them; preserves local exit and cleanup boundaries for loops and already-inlined `inline`/`quote` calls inside handler arms; preserves independent call boundaries and capture obligations for effect-free closures; and reruns resource checking and drop-plan publication on the transformed IR.
+2. **Staged `quote` calls during materialization**:
+   - When a `quote` function takes `comptime` parameters, early elaboration (`BodyIr`) has not yet expanded its body.
+   - Once staged inputs, `quote` bodies, and concrete types are resolved, the materialization phase re-attempts closed direct `inline` handler elimination automatically—without requiring the general `--inline-functions` pass to have run earlier.
+   - Requests and handlers are fused into local control flow, newly created return slots enter the instance graph, and resource verification and cleanup planning run on the resulting graph.
+   - Partial handlers inside nested staged `quote` chains may still forward to outer installations. After fusion, an early `return` still leaves resource scopes in exact deterministic order: **Sink -> Payload -> Producer -> Forwarding Layer -> Caller**.
+   - If the body still invokes an unexpanded ordinary effectful function, materialization keeps the full installation and that function call intact.
+   - Any failed fusion attempt rolls back every speculative return slot, source span marker, and identity allocation so the materialized graph remains clean.
+   - Acceptance verification inspects both the materialized IR (confirming that installation/perform nodes are absent) and the exact pre/post-fusion destructor event order—matching final return values alone is never sufficient proof that dispatch was eliminated.
+3. **Staged ordinary `inline fn` calls**:
+   - Ordinary `inline fn` declarations with `comptime` parameters retry expansion once their staged inputs are bound, and the same materialization step then eliminates closed `inline` handlers:
 
 ```flurry
 inline effect deliver(value: bool) -> bool;
 
 inline fn produce(comptime enabled: bool, value: bool) -> #deliver bool {
-    if enabled { return deliver(value)#; }
+    if enabled {
+        return deliver(value)#;
+    }
     false
 }
 
-fn entry() -> bool {
+fn staged_entry() -> bool {
     produce(true, true)# {
-        deliver(value) => do { resume value; },
+        deliver(value) => do {
+            resume value;
+        },
     }
 }
 ```
 
-这里先完成 `enabled` 的绑定，再把 `produce` 的主体接入调用位置，最后展开 `deliver` 的请求和处理分支。普通 runtime 实参仍按调用规则求值一次，并先于前置条件检查；展开后仍保留前后置条件、trait 接口契约及拥有型参数的清理责任。嵌套的 staged inline 调用，以及其主体中的普通 inline 直接调用、泛型调用和具体 trait 方法调用，都可继续展开。方法展开仍合并接口与实现的程序契约，并保持接收者及载荷的清理次序。这一物化补全限定于 staged inline 展开链；其它普通调用仍由前述可选优化入口处理。普通 `inline fn` 保持普通函数身份：直接递归、相互递归或达到展开深度界限时，保留已完成输入绑定的 runtime 调用；这与 quote 函数要求展开的语义不同。上述递归调用若仍包含效应，也会使相应 handler 保留合法执行路径。
+   - First `enabled` is bound to `true`, then `produce`'s body is spliced at the call site, and finally `deliver` and its handler arm fuse away.
+   - Ordinary runtime arguments are still evaluated once before precondition checks; preconditions, postconditions, trait interface contracts, and owned-parameter drop obligations remain fully intact after expansion.
+   - Nested staged `inline` calls, along with ordinary `inline` direct calls, generic calls, and concrete trait method calls inside their bodies, continue expanding. Method expansion merges interface and implementation contracts and preserves receiver and payload cleanup ordering.
+   - This materialization completion applies specifically along staged `inline` expansion chains; non-staged ordinary calls continue to use the optional optimization pass.
+   - Unlike `quote` functions (which *require* expansion), an ordinary `inline fn` keeps ordinary function identity: direct recursion, mutual recursion, or hitting the expansion depth budget gracefully leaves a valid runtime call with staged inputs already bound. If that residual recursive call is effectful, its enclosing handler stays alive on a legal runtime path.
 
-在 staged inline 主体中，普通 inline 目标也可以由 runtime `if`、`when`、`match` 或代码块选择。选择条件仍在 runtime 执行；物化阶段只展开各个已知候选，然后尝试消除外层 handler。例如，沿用前面的 `deliver`：
+4. **Runtime-selected `inline` candidates in staged bodies**:
+   - Inside a staged `inline` body, the target `inline` callee may be chosen dynamically by a runtime `if`, `when`, `match`, or block expression. The selection condition still runs at runtime; materialization expands each known candidate branch and then attempts to eliminate the enclosing handler:
 
 ```flurry
-inline fn positive(value: bool) -> #deliver bool { deliver(value)# }
-inline fn negative(value: bool) -> #deliver bool { deliver(not value)# }
+inline fn positive(value: bool) -> #deliver bool {
+    deliver(value)#
+}
+
+inline fn negative(value: bool) -> #deliver bool {
+    deliver(not value)#
+}
 
 inline fn choose(comptime enabled: bool, flag: bool, value: bool) -> #deliver bool {
-    if not enabled { return false; }
+    if not enabled {
+        return false;
+    }
     let action = if flag { positive } else { negative };
     action(value)
 }
 
 fn run(flag: bool) -> bool {
     choose(true, flag, true)# {
-        deliver(value) => do { resume value; },
+        deliver(value) => do {
+            resume value;
+        },
     }
 }
 ```
 
-`run(true)` 返回 true，`run(false)` 返回 false。两个候选都可展开时，生成图可以同时消除函数调用和 handler 调度；只执行 runtime 选中的分支。选择作用域的资源先于实参求值清理，实参仅求值一次；handler 的 resume 与提前 return 保留各自退出目标和析构顺序。若某个候选仍是普通非 inline 效应函数，则保留完整 handler 和必要的调用，不能只根据某次运行选中了可展开候选，就删掉另一条路径需要的处理能力。
+   - `run(true)` returns `true` and `run(false)` returns `false`. When *all* candidate arms are expandable, both the indirect call and handler dispatch can be eliminated while executing only the runtime-selected branch. Resources created inside the selection scope are dropped before argument evaluation, arguments are evaluated once, and `resume` and early `return` preserve their exact exit targets and destructor ordering.
+   - If even *one* candidate branch remains a non-`inline` effectful function, the full handler and required call are preserved—the compiler must never drop a handler merely because one branch is expandable.
 
-可独立封闭的嵌套安装先展开内部，再处理外部。例如内部安装虽然允许使用词法环境中的 `poll`，实际只请求自己处理的 `read`，两层都可展开：
+5. **Nested independently closed installations**:
+   - When an inner handler installation is independently closed (for example, its lexical context permits an outer `poll`, yet the inner body requests only its own `read`), the pass fuses the inner installation first and then fuses the outer installation:
 
 ```flurry
 inline effect read() -> bool;
 inline effect poll() -> bool;
 
 inline fn nested() -> #poll bool {
-    let inside = read()# { read() => true, };
+    let inside = read()# {
+        read() => true,
+    };
     inside and (poll()#)
 }
 
-fn entry() -> bool {
-    nested()# { poll() => true, }
+fn nested_entry() -> bool {
+    nested()# {
+        poll() => true,
+    }
 }
 ```
 
-内部的完整效应行、槽位及操作身份仍要核对。若它实际请求外层操作，或需要未展开 callee 的动态效应路由，当前优化保留相应安装。已独立成功的内层展开可以保留；外层失败只回滚本次外层尝试产生的代码与元数据，不撤销有效的内层结果。
+   - Full inner effect rows, slot indices, and operation identities are still verified. If the inner body actually invokes an outer effect or requires dynamic routing through an unexpanded callee, the relevant installation is preserved. A successfully fused inner installation may stay fused even if the outer fusion attempt rolls back its own speculative code and metadata.
 
-callee 也可只使用调用方行中的一部分操作，或以不同顺序声明它们：
+6. **Row subset and reordered `EffectRun` slot mapping**:
+   - A callee may request only a subset of the caller's effect row or declare operations in a different order:
 
 ```flurry
-inline fn only_poll() -> #poll bool { poll()# }
-inline fn wider() -> #[read, poll] bool { only_poll() }
+inline fn only_poll() -> #poll bool {
+    poll()#
+}
+
+inline fn wider() -> #[read, poll] bool {
+    only_poll()
+}
 
 fn mapped_entry() -> bool {
-    wider()# { read() => false, poll() => true, }
+    wider()# {
+        read() => false,
+        poll() => true,
+    }
 }
 ```
 
-这里 callee 的槽 0 对应调用方的 `poll` 槽，而不是 `read`。展开逐层组合 EffectRun 槽映射，并核对操作声明及类型实参，之后才选择 handler 模板；子集映射、顺序调整及 `resume` 不改变普通实参的求值次数和清理次序。错误槽位或不匹配的操作身份使该安装尝试回滚，不发布部分代码。
+   - Inside `only_poll`, effect slot 0 corresponds to the caller's `poll` slot rather than `read`. Fusion composes `EffectRun` slot mappings layer by layer and verifies both operation declaration identity and instantiated type arguments before selecting a handler template. Subset mapping, slot reordering, and `resume` never change ordinary argument evaluation counts or cleanup order. Any mismatched slot or operation identity rolls back the attempt cleanly without publishing partial code.
 
-当前转换不处理外层效应行、部分转发、direct passing/capturing/async、带效应的闭包／嵌套效应，也不跨未展开的 effectful callee。遇到这些情况或候选预算不足，整段安装保留普通路径；已经尝试生成的局部身份与来源记录回滚。这是实现范围，不改变上述语言语义。
+7. **Current implementation boundary**:
+   - Outside the staged partial-forwarding cases noted above, the current optional fusion pass does not fuse handlers involving outer effect rows, general partial forwarding, `direct_passing`/`capturing`/`async` categories, effectful closures/nested effects, or unexpanded effectful callees. Whenever any unsupported shape or budget limit is encountered, the entire installation cleanly retains its standard runtime path and rolls back all speculative identities and origin records. This is strictly an implementation scope boundary and does not restrict the language semantics defined above.
 
+### Guard Evaluation and Partial Forwarding Example
 
-## 常见示例
+Handler arms may include pattern guards (`pattern if cond => ...`) and destructuring patterns. When a guard evaluates to `false`, the request falls through to subsequent arms in the same handler, and if none match, forwards to the outer handler without uninstalling the inner handler:
 
-### 用同一主体连接两种处理方式
+```flurry
+effect filter_num(value: u32) -> u32;
 
-~~~flurry
+fn request_sequence() -> #[filter_num] u32 {
+    let a = filter_num(2u32)#;
+    let b = filter_num(9u32)#;
+    let c = filter_num(4u32)#;
+    a + b + c
+}
+
+fn handle_small_only() -> #[filter_num] u32 {
+    request_sequence()# {
+        filter_num(v) if v < 5u32 => v * 10u32,
+    }
+}
+
+test guarded_partial_forwarding {
+    let total = handle_small_only()# {
+        filter_num(v) => v + 1u32,
+    };
+    println("{}", total);
+}
+```
+
+This prints `70`:
+1. `filter_num(2u32)#` satisfies `v < 5u32` and returns `20u32` from the inner handler.
+2. `filter_num(9u32)#` fails the guard `v < 5u32`, forwards to the outer handler, and returns `10u32`.
+3. `filter_num(4u32)#` still enters the inner handler (forwarding never uninstalls it), satisfies `v < 5u32`, and returns `40u32`.
+The sum is `20 + 10 + 40 = 70`.
+
+### Summary of `inline effect` Fusion Eligibility
+
+| Case | Handled by fusion pass? | Notes and rollback guarantee |
+|---|---|---|
+| Closed direct `inline effect` (via `--inline-functions`) | **Yes** | Inlines ordinary `inline` callees, rewrites requests to hygienically renamed local matches, re-runs resource & drop checks |
+| Staged `quote` chain with closed direct `inline` handler | **Yes** (materialization) | Fuses automatically once staged inputs and concrete types settle; preserves Sink -> Payload -> Producer -> Forwarding Layer -> Caller drop order |
+| Staged `inline fn` with `comptime` parameters | **Yes** (materialization) | Retries expansion after staged binding; recursion/depth limits gracefully keep runtime call and handler |
+| Runtime-selected `inline` candidates (`if`/`when`/`match`/block) | **Yes** (when all candidates expandable) | Expands each known candidate; preserves full handler if *any* branch remains non-`inline` effectful |
+| Nested independently closed installations | **Yes** (inner-first) | Inner fusion can persist even if outer fusion rolls back its own speculative code/metadata |
+| Callee using subset or reordered `EffectRun` slots | **Yes** | Composes slot mappings layer by layer and verifies declaration identity + type args before selecting arm template |
+| Partial forwarding inside staged `quote` / supported direct `inline` chains | **Yes** | Lowers to ordered match + outer forward fallback without re-evaluating request args or promoting owned payloads to `Copy` |
+| Outer effect rows (general), `direct_passing`, `capturing`, `async`, effectful closures, unexpanded effectful callees, budget exhaustion | **Preserves runtime path** | Entire speculative attempt rolls back all return slots, spans, and identities with zero partial leakage |
+
+### `inline effect` Fusion Pipeline Diagram
+
+```mermaid
+flowchart TD
+    Start["Inline Handler Installation"] --> Stage["Resolve staged comptime / quote / inline fn inputs"]
+    Stage --> Inner["Fuse independently closed inner installations first"]
+    Inner --> Map["Compose EffectRun slot mappings & verify op identities + type args"]
+    Map --> Check{"All reachable callees expandable & supported?"}
+    Check -->|"Yes"| Fuse["Rewrite requests to hygienic local match + resume boundary"]
+    Fuse --> Verify["Re-verify resources, failure paths, & drop event order"]
+    Verify -->|"Pass"| Commit["Publish fused IR (no install/perform nodes remain)"]
+    Verify -->|"Fail"| Rollback["Roll back speculative slots, spans, & identities"]
+    Check -->|"No"| Rollback
+    Rollback --> Fallback["Preserve compatible standard evidence runtime path"]
+```
+
+## Common Examples
+
+### Effect Groups with Mixed `inline` and Ordinary Variants
+
+Inside an `effect enum`, attributes and modifiers such as `inline` apply per variant rather than forcing every variant in the group into the same optimization or ABI tier:
+
+```flurry
+effect enum Telemetry {
+    inline tick() -> u32,
+    record(label: str, count: u32),
+}
+
+inline fn emit_metric(label: str) -> #Telemetry u32 {
+    let seq = Telemetry.tick()#;
+    Telemetry.record(label, seq)#;
+    seq
+}
+
+test mixed_group_modifiers {
+    var counter = 0u32;
+    let slot = counter.ref;
+    let seq = emit_metric("batch")# {
+        Telemetry.tick() => {
+            slot.* += 1u32;
+            slot.*
+        },
+        Telemetry.record(label, count) => {
+            println("{}: {}", label, count);
+        },
+    };
+    println("seq={}", seq);
+}
+```
+
+This prints `batch: 1` followed by `seq=1`. Each variant retains its own independent operation identity, parameter list, result type (`u32` vs. `void`), and `inline` hint while sharing one logical `Telemetry` group row.
+
+### Reusing One Computation with Two Different Handlers
+
+```flurry
 effect read_number() -> u32;
 
 fn twice_input() -> #[read_number] u32 {
@@ -203,18 +465,22 @@ fn twice_input() -> #[read_number] u32 {
     number * 2u32
 }
 
-test {
-    let first = twice_input()# { read_number() => 7u32, }
-    let second = twice_input()# { read_number() => 11u32, }
+test two_handlers {
+    let first = twice_input()# {
+        read_number() => 7u32,
+    };
+    let second = twice_input()# {
+        read_number() => 11u32,
+    };
     println("{} {}", first, second);
 }
-~~~
+```
 
-输出 14 22。主体无需知道数值由常量、设备或测试驱动提供。
+This prints `14 22`. `twice_input` is completely decoupled from whether the input comes from a literal, a mock, a file, or interactive I/O.
 
-### 分组的操作各有签名
+### Grouped Operations with Independent Signatures (`effect enum`)
 
-~~~flurry
+```flurry
 effect enum Report {
     count() -> u32,
     message(text: str),
@@ -227,20 +493,20 @@ fn report_twice() -> #Report u32 {
     count * 2u32
 }
 
-test {
+test grouped_report {
     let result = report_twice()# {
         Report.count() => 4u32,
         Report.message(text) => println("{}", text),
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-依次输出 begin、end、8。message 返回 void，count 返回 u32；整个组没有统一的载荷或结果类型。
+This prints `begin`, `end`, and `8` in order. `Report.message` returns `void` and `Report.count` returns `u32`; grouping operations in an `effect enum` imposes no common payload or return type across variants.
 
-### 同名请求向外传递
+### Shadowing and Forwarding Same-Name Requests Outward
 
-~~~flurry
+```flurry
 fn with_halved_input() -> #[read_number] u32 {
     twice_input()# {
         read_number() => {
@@ -250,17 +516,19 @@ fn with_halved_input() -> #[read_number] u32 {
     }
 }
 
-test {
-    let result = with_halved_input()# { read_number() => 12u32, }
+test shadowed_outer_request {
+    let result = with_halved_input()# {
+        read_number() => 12u32,
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 12。内层分支从外层得到 12，再向主体交付 6；它不会递归调用自身。
+This prints `12`. Inside `with_halved_input`, the inner arm intercepts `read_number`, queries the *outer* `read_number` handler to get `12u32`, halves it to `6u32`, and delivers `6u32` to `twice_input` (which doubles it back to `12u32`). The inner arm never recurses into itself.
 
-### 提前交付操作结果
+### Early Result Delivery with `resume` in a Direct Arm
 
-~~~flurry
+```flurry
 effect scale(value: u32) -> u32;
 
 fn use_scale() -> #[scale] u32 {
@@ -269,64 +537,153 @@ fn use_scale() -> #[scale] u32 {
     first + second
 }
 
-test {
+test early_resume_direct {
     let result = use_scale()# {
         scale(value) => {
-            if value == 0u32 { resume 1u32; }
+            if value == 0u32 {
+                resume 1u32;
+            }
             value * 2u32
         },
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 9。resume 只结束处理当前请求的分支，主体随后仍会发出第二次请求。
+This prints `9`: the first request hits `resume 1u32;` and returns `1u32` early from that arm invocation; the handler stays installed, so the second request executes `value * 2u32` to return `8u32`.
 
-### 操作返回一个错误限定值
+### Effect Operation Returning an Error-Qualified Value
 
-~~~flurry
-enum InputErr { Missing, }
+```flurry
+enum InputErr {
+    Missing,
+}
+
 effect try_read() -> !InputErr u32;
 
 fn read_or_zero() -> #[try_read] u32 {
     let input = try_read()#;
-    input! { .Missing => 0u32, }
+    input! {
+        .Missing => 0u32,
+    }
 }
 
-test {
+test effect_with_error_return {
     let result = read_or_zero()# {
         try_read() => error InputErr.Missing,
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 0。效应已成功交付一个 !InputErr u32；随后由主体处理其中的错误。若将 try_read 的结果改为 u32，原 handler 的错误分支便不满足接口，程序被拒绝。
+This prints `0`. The `try_read` handler successfully delivers a `!InputErr u32` value, and `read_or_zero` subsequently eliminates `.Missing` with `! { ... }`. If `try_read`'s return type were changed to plain `u32`, the arm `try_read() => error InputErr.Missing` would be statically rejected.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Direct Handler Borrowing and Mutating Caller State Safely
 
-无对等的通用操作行与 handler 安装。C 可显式传递函数指针和环境，Rust、C++ 可传闭包，Zig 可传函数或编译时接口；这些方式都能实现请求／响应，但不会自动提供 scoped occurrence 的路由关系。具体闭包环境也不能直接替代效应行。[Rust 闭包](https://doc.rust-lang.org/reference/types/closure.html)
+```flurry
+effect accumulate(delta: u32) -> u32;
 
-## 运行时实现设计引导
+fn drive_steps() -> #[accumulate] u32 {
+    let a = accumulate(3u32)#;
+    let b = accumulate(4u32)#;
+    a + b
+}
 
-直接入口可以表示为处理函数及其环境。调用时先取得普通实参，再调用选定入口；分支完成后把 Y 放入请求结果位置。
+test direct_borrow_state {
+    var running = 10u32;
+    let slot = running.ref;
+    let sum = drive_steps()# {
+        accumulate(delta) => {
+            slot.* += delta;
+            slot.*
+        },
+    };
+    println("{} {}", sum, running);
+}
+```
 
-进入分支时切换逻辑处理上下文，返回主体时恢复原上下文；逻辑边界不要求每次都切换物理栈。分支请求外层可捕获操作时，整个调用链仍需遵守可挂起调用的契约。
+This prints `30 17`: the first request updates `running` to `13u32` and returns `13u32`; the second updates `running` to `17u32` and returns `17u32`, yielding `sum = 30u32`. Notice that `let slot = running.ref;` is completely legal for mutating through `slot.*`, because `let` prevents rebinding `slot`, not mutating the pointee through `.ref`.
 
-部分处理先判断模式与 guard；不覆盖时转交外层入口。失败匹配不能消费后续入口仍需要的参数，也不能丢失重新安装内部 handler 的关系。
+### Rejected Cases
 
-handler 的 guard 和参数中的顺序计算模式遵循普通候选观察规则，可以调用具名标量函数，也可通过工厂、局部计算模式或 match 取得已知 Copy 代码再调用。它们的读取足迹进入安装函数的内存摘要，局部赋值、临时资源及调用清理边界属于当前 handler 的运行环境。guard 失败后，候选计算已经完成的清理不重放；请求转发到外层，恢复主体后仍使用原内层 handler。清理发布器单独遍历这些模式计算，不把它们当作函数前置条件。
+```flurry
+effect ask_u32(value: u32) -> u32;
 
-对封闭的 direct inline effect，联合展开把这些候选变成每个请求自己的局部 match。参数中的计算模式及 guard 内部绑定都需卫生重命名；生产函数和回调的求值次数、候选顺序、临时资源与请求参数的清理顺序保持一致。普通分支结果与 `resume` 都遵守这一要求。展开本身不提供不拒绝依据：工厂或它返回的目标可能拒绝时，展开后仍须通过同样的失败路径资源检查。
+-- Rejected 1: partial handler with no outer handler to receive forwarded requests.
+fn uncovered_without_outer() -> u32 {
+    ask_u32(2u32)# {
+        ask_u32(0u32) => 10u32,
+    }
+}
 
-## 编译器实现引导
+-- Rejected 2: missing effect in function signature.
+fn undeclared_effect() -> u32 {
+    ask_u32(1u32)#
+}
+-- Rejected 3: mutating/rebinding a captured pointer slot mid-installation.
+fn rebind_slot_during_handler() -> bool {
+    var left = false;
+    var right = false;
+    var target = left.ref;
+    let _ = touch()# {
+        touch() => do {
+            target = right.ref;
+            target.*
+        },
+    };
+    left and right
+}
 
-1. 将操作组展开为独立操作身份，保留组投影用于查找与诊断。
-2. 按普通参数规则检查请求实参，并取得操作结果 Y。
-3. 在共同允许环境中检查多次请求，保持同名 occurrence 的次序。
-4. 检查分支的模式、结果及外层行为；错误结果只按错误类型规则接合。
-5. 为未覆盖路径建立转发证据，为控制退出建立清理后继。
-6. 根据 inline 意向尝试联合展开；无法展开时维持原 ABI 和行为。
-7. 检查目标中不留缺失入口、错误 occurrence 或未满足的结果交付。
+-- Rejected 4: returning an error value when the operation returns plain u32.
+enum BadErr {
+    Failed,
+}
 
-复杂度应分别记录路由、参数处理、分支匹配和实际处理工作。evidence 免去动态搜索，并不意味着任意分支都没有执行成本。
+fn error_as_u32_rejected() -> u32 {
+    ask_u32(1u32)# {
+        ask_u32(_) => error BadErr.Failed,
+    }
+}
+```
+
+Summary of the four rejections:
+1. `uncovered_without_outer`: `ask_u32(2u32)` is not covered by `ask_u32(0u32)`, and the enclosing function has an empty effect row so no outer `ask_u32` handler exists.
+2. `undeclared_effect`: performs `ask_u32` without declaring `#[ask_u32]` (or `#ask_u32`) in its return type.
+3. `rebind_slot_during_handler`: attempts to replace the captured pointer slot `target` *while* the handler is active (rebinding before installation or after completion is valid, but mid-installation replacement requires write-back semantics not granted to direct handlers).
+4. `error_as_u32_rejected`: attempts to deliver `error BadErr.Failed` for an operation whose declared result type is `u32`, not `!BadErr u32`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **No built-in scoped effect rows**: Rust, Zig, C, and C++ do not provide typed effect rows with occurrence-ordered handler installation.
+- **Explicit callback and closure encodings**: C passes function pointers paired with `void*` environments; Rust and C++ pass closures or trait/template callbacks; Zig passes functions or comptime interfaces. While all of these express request/response patterns, none automatically tracks scoped occurrence routing, outer-environment re-binding on shadowed names, or partial-handler forwarding. A concrete closure environment is therefore not a drop-in replacement for an algebraic effect row. See [Rust Closures](https://doc.rust-lang.org/reference/types/closure.html).
+
+## Runtime Implementation Design Guide
+
+### Direct Entry Invocation and Context Switching
+
+1. **Entry representation**: A direct handler entry consists of a handler function pointer paired with its environment pointer (or captured state).
+2. **Invocation sequence**: Evaluate ordinary request arguments once in left-to-right order, invoke the resolved direct entry, and store the returned `Y` into the request's result slot.
+3. **Logical vs. physical context switch**: Entering a direct arm switches the *logical* active handler context to the installation's outer context, and returning to the body restores the inner context. This logical transition does **not** require switching physical stacks. However, if a direct arm itself invokes an outer *capturing* operation, the entire call chain must still obey the suspendable-call ABI contract.
+4. **Partial handling and forwarding**: Evaluate arm patterns and guards in source order. On miss, forward the original unconsumed arguments to the outer entry while preserving the relationship that resumes the body inside the current inner handler. A failed candidate match must never consume owned arguments still needed by the outer handler.
+
+### Guards and Sequential Computation Patterns in Handler Arms
+
+Handler guards (`pattern if guard`) and sequential computation patterns inside handler arm parameters follow Flurry's general candidate-observation rules:
+
+- They may call named scalar functions as well as known `Copy` function values obtained from factories, local computation patterns, or `match` expressions.
+- Their memory-read footprints merge into the installing function's memory summary, while their local assignments, temporary resources, and call cleanup boundaries belong to the active handler's execution environment.
+- When a guard fails, cleanups already executed during candidate evaluation are **not** replayed; the request forwards to the outer handler, and resuming the body restores the original inner handler.
+- The cleanup publisher traverses these pattern computations independently and never conflates them with function preconditions.
+- Under closed direct `inline effect` fusion, these candidates become each request's own local `match`. Computation patterns in parameters and guard-local bindings are hygienically renamed so that factory/callback evaluation counts, candidate order, temporary resource drops, and request-argument drop order remain identical across both normal arm return and `resume`. Fusion never grants immunity from failure checks: if a factory or returned callable can reject or fail, the fused code must still satisfy the exact same failure-path resource verification.
+
+## Compiler Implementation Guide
+
+1. **Expand operation groups**: Lower `effect enum` declarations into distinct individual operation identities while retaining group projections for name lookup, row expansion, and diagnostics.
+2. **Type-check requests**: Check request arguments against ordinary parameter rules and assign the operation's result type `Y` to `op(...)#`.
+3. **Track shared environments and occurrences**: Check multiple requests within a shared permitted row while maintaining exact occurrence order for shadowed handlers.
+4. **Check handler arms in outer context**: Verify arm patterns, guards, result delivery `Y`, and outer effects/errors; keep error-qualified results strictly on the error-type rules.
+5. **Construct forwarding and exit edges**: Build forwarding evidence for uncovered/partial arms and dedicated cleanup successors for lexical `return`, `break`, and `continue` exits.
+6. **Attempt `inline` fusion safely**: Perform joint inlining and handler elimination when `inline` intent and closure criteria hold; fall back cleanly with full rollback when they do not.
+7. **Verify completeness**: Confirm that no lowered target retains missing entries, mismatched occurrence layers, or unsatisfied result deliveries.
+
+Performance accounting and complexity analyses should separately track evidence routing, argument evaluation, pattern/guard matching, and arm body execution. Eliminating dynamic chain search through static evidence passing removes lookup overhead, but does not make arbitrary handler arm logic free.

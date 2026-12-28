@@ -1,16 +1,31 @@
-# Proposal 0009 — Flurry 符号修饰与反解
+# Proposal 0009 — Flurry Symbol Mangling and Demangling
 
-2026-12-13 · 分阶段实现 · FL3 已接入 Luna，不承诺跨编译器版本的稳定 ABI。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0009-symbol-mangling.md)
 
-**当前范围**　`luna demangle [-v] [名称…]` 支持逐行标准输入。原生函数、方法、静态地址、Drop、提升的闭包、效应处理器及其清理入口使用 FL3，跨 CGU 引用复用定义名。泛型的 C 调用约定回调仍按实例命名。固定导出、启动和运行库名称保留。代码生成缓存与包镜像版本已更新，旧产物需重建。
+2026-12-13 · Staged Implementation · FL3 is wired into Luna; no cross-compiler-version ABI stability is promised.
 
-提升的辅助函数按父入口、角色和同类 IIR 节点的序号区分。清理入口包含所服务的实际入口身份。
+### Current Implementation Scope
 
-目前用具体的类型实参和环境交付形状保守区分实例，发射前检查同名函数的完整摘要及内容指纹。下文关于全程序擦除证明、完整来源和配置、合成项的完整来源、跨产物记录以及逐字段冲突诊断的要求仍是设计目标。复杂类型暂依赖 FCU 结构编码，不能据此保证任意包图重排下的稳定性。
+- **`luna demangle [-v] [names…]`** is available and supports line-by-line standard input as well as command-line arguments.
+- **FL3 coverage:** Native functions, methods, static addresses, Drop glue, lifted closures, effect handlers, and effect cleanup entries use FL3. Cross-CGU references reuse the canonical definition symbol name. Generic C-ABI callbacks remain named per monomorphized instance. Fixed exports, startup entries, and runtime library names are preserved verbatim.
+- **Lifted helpers and cleanup:** Lifted helper functions are disambiguated by their parent entry, helper role, and ordinal among same-kind IIR nodes. Cleanup entries incorporate the identity of the concrete physical entry they serve.
+- **Cache invalidation:** Code generation cache keys and package image (`.flimg`) format versions have been bumped; older build artifacts require a clean rebuild.
+- **Conservative instantiation vs. full design goals:** The current implementation conservatively distinguishes instances by concrete type arguments and environment delivery shape, checking the full digest and content fingerprint of same-named functions before emission. Several stronger capabilities described below remain architectural targets rather than completed features: whole-program erasure proofs, complete origin and semantic configuration metadata, complete origin tracking for synthesized items, cross-artifact symbol records, and per-field collision diagnostics. Complex types currently rely on FCU structural encodings, so symbol stability under arbitrary package-graph reorderings is not yet guaranteed.
 
-**链接器按物理入口找代码，调试器按源码实例解释这段代码。** 一个入口可以服务多个实例。链接名给出可独立反解的路径、常见实参和一个检查完整契约的摘要。删掉调试信息后，仍可从保留的普通符号读出定义路径。被擦除的信息只在有依据时由调试信息补回。
+### Core Principle: Physical Link Identity vs. Logical Source Identity
 
-例如包 `demo` 的 `src/math.fl` 中有一个函数。
+**The linker locates machine code by physical entry; the debugger interprets that machine code by source instance.** A single physical entry may lawfully serve multiple distinct logical source instances when their machine-level ABI, layout, and runtime behavior are provably identical.
+
+An FL3 link name therefore provides three things in one compact, deterministic identifier:
+1. A human-readable, independently demangleable declaration path,
+2. A bounded summary of common specialization arguments, and
+3. A cryptographic digest that commits to the complete semantic and ABI contract.
+
+Even when debug information is completely stripped from a binary, ordinary preserved symbols still reveal the defining source path. Erased details (such as which of two shared logical instances called an entry) are recovered only by debug information—and only when verifiable evidence supports that attribution.
+
+#### Illustrative Example (`demo.math.bump`)
+
+Consider a function defined in `src/math.fl` of package `demo`:
 
 ```flurry
 pub fn bump(x: u32) -> u32 {
@@ -19,75 +34,137 @@ pub fn bump(x: u32) -> u32 {
 }
 ```
 
-| 观察位置 | 在下文测试向量中的值 |
+| Observation Point | Value in the Section 3 Test Vector |
 |---|---|
-| 源码名、调试器函数名 | `demo.math.bump` |
-| LLVM 名、ELF 链接名 | `_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb` |
-| 反解后的详细显示 | `demo.math.bump [fn, u2lg3vc4ejhe5isyhjcos5aap6ocasxb]` |
-| 机器接口 | `fastcc i32 (i32)`，无隐藏参数 |
+| Source name & debugger function name | `demo.math.bump` |
+| LLVM IR name & ELF link name | `_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb` |
+| Verbose demangled display | `demo.math.bump [fn, u2lg3vc4ejhe5isyhjcos5aap6ocasxb]` |
+| Machine interface | `fastcc i32 (i32)`, zero hidden parameters |
 
-`F` 表示函数，`P`、`M`、`N` 分别引入包、模块、末名，`G0_` 表示没有特化实参。函数的一个普通运行时参数记在契约内。末尾的 `H` 引入摘要，同一条可读路径可以有多个入口。仅凭它无法还原函数签名。
+Reading the components of `_FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb`:
+- `_FL3` identifies the FL3 mangling scheme.
+- `F` denotes an ordinary function.
+- `P4_demo`, `M4_math`, and `N4_bump` introduce the package, module, and leaf identifier using explicit byte lengths.
+- `G0_` records zero specialization arguments; ordinary runtime parameters such as `x: u32` live inside the hashed contract rather than the readable view.
+- `H` introduces the 32-character base32 digest. A single readable path may correspond to multiple distinct physical entries (for instance, differing in hidden calling context or target ABI), and the digest alone is one-way—it cannot reconstruct the full function signature.
 
-## 1. 先确定谁有权命名
+---
 
-原先 `fcu_iir/src/mono.rs` 的 V2 将点替换成双下划线，例如 `a.b` 与 `a__b` 的可读部分重合。摘要还依赖包编号、模块相对序号，以及含文件路径和 item 顺序的 `stable_hash`。`fcu_elab/src/ingest.rs` 有只拼包名与末名的路径。`fcu_iir/src/cgu.rs` 可按相同字符串直接合并定义，`luna/src/host/llvm_capi_builder.rs` 的外部引用回退又能用空环境与两个零摘要猜名字。换一个哈希函数无法解决这些歧义。
+## 1. Establish Naming Authority First
 
-建议在 [IIR 验证](../compilation/iir-and-codegen.md)后、划分 CGU 前，由 `fcu_iir` 统一冻结以下关系。下面是数据流，字段名属于设计。
+Changing a hash function cannot fix structural naming ambiguity. In the legacy V2 mangler (`fcu_iir/src/mono.rs`), dots were replaced by double underscores, causing readable paths like `a.b` and `a__b` to collide. Its digest also depended on unstable compiler internals: package numbering, relative module ordinals, and a `stable_hash` sensitive to filesystem paths and item declaration order. Elsewhere in the pipeline, `fcu_elab/src/ingest.rs` constructed truncated paths from only package name and leaf name, `fcu_iir/src/cgu.rs` merged definitions solely by matching strings, and `luna/src/host/llvm_capi_builder.rs` contained an external-reference fallback that guessed symbol names using an empty environment and two zero digests.
+
+To eliminate every source of ad-hoc naming, `fcu_iir` must freeze a single authoritative naming pipeline **after** [IIR validation](../compilation/iir-and-codegen.md) and **before** CGU partitioning. The data flow below specifies the architectural contract (record names denote design roles):
 
 ```text
-包图 + 源码 owner ──→ Origin
-Origin + 已检验的替换、运行时依赖、证据 ──→ LogicalInstance
-LogicalInstance + 目标 ABI 与共享证明 ──→ PhysicalKey
-PhysicalKey + 链接策略 ──→ SymbolRecord
-LogicalInstance ──多对一──→ SymbolRecord ──→ 定义、引用、缓存、调试器
+Package Graph + Source Owner                     ──►  Origin
+Origin + Verified Substitution, Runtime Deps,
+         and Evidence                            ──►  LogicalInstance
+LogicalInstance + Target ABI & Sharing Proof     ──►  PhysicalKey
+PhysicalKey + Linkage Policy                     ──►  SymbolRecord
+LogicalInstance ──(many-to-one)──► SymbolRecord  ──►  Definitions, References,
+                                                      Caches, and Debugger
 ```
 
-- `Origin` 记录声明来自哪里。`LogicalInstance` 保留完整语义，包括调用处实际的 runtime 绑定。[带洞结构相同](../compilation/runtime-dependent-types.md)不能推出实例相同。
-- `PhysicalKey` 记录目标上可共享的契约。先固定投影规则，再逐个实例计算。即使只见到一个实例，也必须得到和全程序构建相同的键。不能由第一个到达的 `MonoKey`、同批有几个调用者或某次优化结果选名。
-- `SymbolRecord` 保存完整键的引用、256 位摘要、链接策略、精确链接名、物理签名、可见性、强弱和定义归属。逻辑实例到记录的映射另存，保留每个来源。内容指纹、行为证书和调试指纹分别供缓存使用。
-- 编译期求值、纯类型、已完全消去的表达式无须单独发射原生符号。生成了可取址的存储、入口或表时才注册相应记录。
+Each stage enforces a strict invariant:
 
-### 1.1 声明来源
+- **`Origin`** identifies where a declaration comes from without relying on consumer aliases or filesystem roots.
+- **`LogicalInstance`** retains full language semantics, including exact call-site runtime bindings. Identical [holed core structures](../compilation/runtime-dependent-types.md) do **not** imply identical logical instances when their runtime-dependent substitutions differ.
+- **`PhysicalKey`** captures the target-level shareable contract. The projection from `LogicalInstance` to `PhysicalKey` is deterministic and per-instance: compiling a single call site in isolation must produce the exact same `PhysicalKey` as a whole-program build. Naming must never depend on which `MonoKey` arrived first, how many callers exist in the current batch, or downstream optimization decisions.
+- **`SymbolRecord`** holds a reference to the canonical full key, its 256-bit digest, linkage policy, exact link name, physical signature, visibility, symbol strength, and defining owner. The many-to-one map from `LogicalInstance` to `SymbolRecord` is stored separately so every logical source remains traceable. Content fingerprints, behavioral certificates, and debug fingerprints are tracked independently for caching.
+- **No unnecessary native symbols:** Compile-time evaluations, pure type expressions, and completely eliminated expressions never emit native symbols. A `SymbolRecord` is registered only when codegen actually materializes addressable storage, an executable entry point, or a runtime table.
 
-从[包的定义归属](../code-organization/packages-and-umbrella.md)和解析得到的父子关系构建带种类的路径。不能把供诊断显示的字符串按点切开。
+### 1.1 Declaration Origin
 
-| 层次 | 规范输入 |
+Structured, kind-tagged paths are constructed directly from [package ownership](../code-organization/packages-and-umbrella.md) and resolved parent-child AST/FCU relationships. The mangler must never split a diagnostic display string on `.` characters.
+
+| Hierarchy Level | Canonical Origin Inputs |
 |---|---|
-| `package` | 声明包名、实际解析版本或显式 `unversioned`、来源、可并存的语义配置。来源区分单一工程根、sysroot、锁定的发布源或仓库、工程内相对成员。路径按工程逻辑根归一，不写机器绝对目录 |
-| 模块与容器 | 从包根到定义点的模块、静态容器和具名 owner 链。根文件不追加 `lib` 或 `main`。导入别名、prelude、再导出和消费者路径均不参与 |
-| 方法与实现 | 定义归属、固有或 trait、具名实现身份或规范实现头、接收者、trait 实参、phase、成员。实现头含区分合法候选所需的约束与绑定，选中的显式证据不可丢弃 |
-| 生成定义 | 外层 owner、生成角色、生成者身份、稳定展开位置、同一位置的产物序号。局部函数与闭包使用词法 owner 内的结构路径，忽略空白与注释。相同匿名节点按同一父节点中的语法次序消歧 |
-| 专用产物 | Drop 取被清理类型及其环境，vtable 取接口实例、主体和槽计划，转接入口取目标与适配方向，效应辅助项取操作实例和角色。没有天然声明时，以负责该产物的规范 owner 为锚 |
+| `package` | Declared package name, resolved version (or explicit `unversioned`), provenance source, and coexisting semantic configuration. Provenance distinguishes single project root, sysroot, locked registry/repository source, and workspace-relative member. Paths are normalized relative to the logical project root—never host-machine absolute directories |
+| Modules and containers | Chain of modules, static containers, and named owners from the package root to the defining item. Root files do not append synthetic `lib` or `main` segments. Import aliases, prelude injections, re-exports, and consumer access paths never participate |
+| Methods and `impl` blocks | Defining package ownership, inherent vs. trait impl, named impl identity or canonical impl head, receiver type, trait arguments, execution phase (runtime vs. comptime), and member name. The impl head preserves every constraint and binding required to disambiguate valid candidates; selected explicit evidence must never be discarded |
+| Generated definitions | Enclosing owner, generation role, generator identity, stable expansion site, and output ordinal within that site. Local functions and closures use structural paths inside their lexical owner, ignoring whitespace and comments; identical anonymous nodes under the same parent are disambiguated by syntactic order |
+| Specialized artifacts | `Drop` glue keys on the dropped type and its environment; vtables key on interface instance, concrete subject, and slot layout plan; thunks/adapters key on target entry and adaptation direction; effect helpers key on effect operation instance and helper role. When no natural source declaration exists, the artifact is anchored to its canonical owning item |
 
-依赖图的扫描顺序、别名、临时目录和整包源码摘要均不充当包身份。驱动应在按名称合并包**之前**保留来源。若两个可并存的包仍无法区分，报告两条来源并要求包解析层提供稳定区分量。相同输入重编译、挪动 checkout 或在具名函数前插入无关声明保持其名字。修改匿名定义所在结构可能改变局部名。
+#### Origin Stability Rules
 
-### 1.2 从逻辑实例投影到物理入口
+- Dependency-graph traversal order, import aliases, temporary build directories, and whole-package source hashes must **never** enter package identity.
+- The driver must preserve package provenance **before** merging packages by name. If two coexisting packages remain indistinguishable after canonical origin construction, the compiler must report both provenances and require package resolution to supply a stable differentiator.
+- Recompiling identical inputs, relocating a repository checkout to a different directory, or inserting unrelated declarations before a named function preserves that function's symbol name. Modifying the syntactic structure enclosing an anonymous closure or local function may legitimately change its local path.
 
-沿用 [FCU 单态共享](../compilation/fcu-architecture/04-downstream-no-package.md)的方向。每个形参先按签名绑定，填完默认值、收集变参，再按声明次序投影。下面四组输入进入 `PhysicalKey`。
+### 1.2 Projecting Logical Instances to Physical Entries
 
-1. **目标与角色**。规范目标 triple、端序、指针宽度、Flurry 调用 ABI 代号及实际影响传参或布局的目标特征。记录函数、数据、表或辅助入口的角色及其 `Origin`。
-2. **特化实参**。使用[类型身份](../type/type-identity.md)规则。透明别名消解，newtype 保持声明，普通工厂取执行结果，范式保留头和完整实参。普通 comptime 值按所属语义域编码，包含类型、值种类和规范内容。列表有次序，记录按其语义字段，符号取原文。名义引用保留归属，不为 `Tuple` 或类型列表增加参数种类。
-3. **交付契约**。调用约定、可变参数、每个形参和返回的传递方式、目标表示与布局、环境槽、别名关系、派生路径、隐藏参数的次序与角色。布局记录实际宽度、对齐、偏移、判别与载荷方案。数据项用存储契约替代调用契约，含可变性、地址空间、TLS 和表槽次序。不能只比较 LLVM 的 `ptr`。
-4. **特化选择**。保存实参决定的静态分派、Drop、布局观测、值特化和环境常量等差异。引用其他函数用稳定声明及特化选择，禁止把被调者完整符号或函数体递归嵌进自己的键。普通函数体内一次无关调用的变化由内容与依赖指纹处理。
+Following the [FCU monomorphization sharing architecture](../compilation/fcu-architecture/04-downstream-no-package.md), each formal parameter is first bound according to the declaration's signature—filling omitted optional defaults, collecting variadic lists, and ordering parameters canonically by declaration order. Four input groups then enter `PhysicalKey`:
 
-[错误与效应行](../type/rows.md)分别编码。错误标签按完整身份去重、规范排序，另存实际 tag 到载荷的映射。效应只交换已证明不同的标签，保留重复 occurrence 的顺序，另存 evidence 槽、direct passing 或 continuation 协议与实际执行上下文。以固定次序选择允许交换的最小项，禁止把两种行都变成集合。未决的必要义务在验证阶段拒绝。[不稳定的 type_id](../type/type_id.md) 不替代语义键，也不预设错误标签已经是 128 位。
+1. **Target and role.** Canonical target triple, endianness, pointer width, Flurry calling-ABI identifier, and target CPU features that genuinely affect parameter passing or memory layout, together with the artifact role (function, static data, table, helper entry) and its `Origin`.
+2. **Specialization arguments.** Encoded strictly via Flurry's [type identity rules](../type/type-identity.md):
+   - Transparent `typealias` definitions resolve to their underlying target.
+   - Newtypes preserve their nominal declaration identity.
+   - Ordinary type factories evaluate to their resulting type.
+   - Normal-form heads (`pure comptime fn Name<...> -> Type`) preserve their head and complete argument list.
+   - Ordinary `comptime` values encode under their semantic domain (type, value kind, and canonical payload): lists preserve element order, records encode by semantic field name, and symbols encode verbatim text. Nominal references carry full ownership. **Neither `Tuple` nor `meta.List<Type>` receives a special parameter kind.**
+3. **Delivery contract.** Calling convention, variadic flag, per-parameter and return-value passing mode, target representation and layout, environment slots, aliasing constraints, derived paths, and the order and roles of all hidden parameters. Layouts record exact bit/byte width, alignment, field offsets, discriminant representation, and payload placement. Data symbols substitute a storage contract covering mutability, address space, TLS model, and table slot ordering. Comparing raw LLVM `ptr` types alone is never sufficient.
+4. **Specialization choices.** Captures every argument-driven behavioral divergence: static dispatch targets, `Drop` glue choices, layout observations (`size_of` / `align_of`), value specializations, and materialized environment constants. References to other functions encode only their stable declaration and specialization choices—the mangler must **never** recursively embed a callee's full symbol or body into the caller's key. Unrelated changes inside a callee's body are tracked by content and dependency fingerprints instead.
 
-**共享必须有依据。** 为声明建立参数使用摘要，记录哪些输入只经统一载体传递，哪些影响布局、操作选择、指针步长、反射或常量分支。对递归调用组做保守不动点分析。只在所有相关使用都允许时用统一载体替换该参数。保留依赖重复与相异关系，用绑定深度和槽序表示局部 binder，静态直取写全局来源。缺少擦除证明就保留差异。需要持久化却不能封闭的局部环境须先显式参数化，否则拒绝生成跨单元引用。
+#### Encoding Error Rows and Effect Rows
 
-| 情况 | 逻辑实例 | 链接名 |
+[Error rows and effect rows](../type/rows.md) have distinct algebraic laws and must be encoded separately—never collapsed into identical unordered sets:
+
+- **Error rows:** Deduplicate error tags by full nominal identity, sort them in canonical order, and separately encode the concrete tag-to-payload layout mapping.
+- **Effect rows:** Commute **only** tags proved distinct; strictly preserve the relative order of repeated occurrences of the same effect tag; and separately encode evidence slots, direct-passing vs. delimited-continuation protocol choices, and actual execution context. When commutation is allowed, select the lexicographically minimal permitted ordering deterministically.
+- **Unresolved obligations and `type_id`:** Unresolved required obligations are rejected during verification before symbol projection. The [unstable `type_id`](../type/type_id.md) must never substitute for a canonical semantic key, nor may symbol projection assume error tags are fixed at 128 bits.
+
+#### Proof-Carrying Sharing and Erasure
+
+Physical sharing is lawful only when backed by a compiler proof. For each declaration, the compiler computes a parameter usage summary tracking which parameters flow exclusively through a uniform erased carrier versus which parameters influence memory layout, operation dispatch, pointer stride arithmetic, reflection, or compile-time constant branching (`inline when`). Recursive call groups are analyzed with a conservative fixed-point pass. A parameter is replaced by a uniform carrier **only** when every relevant use permits erasure.
+
+Local binders are represented by de Bruijn binding depth and slot index so dependency aliasing vs. distinctness is preserved; statically addressable globals record their global origin. Whenever an erasure proof is absent, the specialization difference is retained conservatively. A persistent entity whose captured local environment cannot be closed must be explicitly parameterized first; otherwise the compiler refuses to emit a cross-unit reference.
+
+| Scenario | Logical Instances | Resulting Link Names |
 |---|---|---|
-| 省略默认参数与显式给出同一个默认值 | 相同 | 相同 |
-| 两个自定义 allocator，按相同环境槽交付，错误行、分派与清理均相同 | 不同 | 共享，调用时各自交付 |
-| 默认 allocator 消去 `AllocErr` 与保留它的自定义 allocator | 不同 | 分开，环境和返回协议均有差异 |
-| `*A` 与 `*B` 仅透传，已证明可擦除 | 不同 | 同一不透明指针入口 |
-| 上例改为按 pointee 步长寻址或选择不同的 Drop | 不同 | 保留有影响的特化差异 |
-| 两个同布局类型只在 `inline when` 的分支选择上有差异 | 不同 | 分开，即使机器签名相同 |
+| Omitting a default parameter vs. explicitly passing the same default value | Identical | Identical |
+| Two distinct custom allocators delivered via the same environment slot with identical error rows, dispatch, and `Drop` behavior | Distinct | **Shared** physical entry; each call site delivers its own allocator handle |
+| Default global allocator (eliminating `AllocErr`) vs. custom allocator (retaining `AllocErr`) | Distinct | **Separate** entries; both environment delivery and return protocol differ |
+| `*A` and `*B` passed strictly through without dereferencing, stride, or type observation (erasure proved) | Distinct | **Shared** opaque-pointer physical entry (`px`) |
+| Same pointers `*A` and `*B`, except body performs pointee-stride indexing or calls distinct `Drop` glue | Distinct | **Separate** entries; impactful specialization difference preserved |
+| Two types with identical target memory layout that take different branches in `inline when` | Distinct | **Separate** entries, even though machine signatures are identical |
 
-对拟合并的定义再比较投影后的 IIR，包括常量、清理、调用目标、可观察地址关系与行为约束。若同键出现不同语义主体，报出缺失的区分量，禁止择一发射。调试位置、局部显示名或工作线程不参与比较。
+```flurry
+-- Example 1: identical machine signature, different compile-time branch.
+-- Even if `A` and `B` are both 4-byte scalars, `tag_of` produces distinct
+-- `Specialization Choices` in `PhysicalKey` and MUST NOT share a link name.
+pub fn tag_of(x: T) -> u32 where T {
+    inline when {
+        T == u32 => 1u32,
+        else => 2u32,
+    }
+}
 
-## 2. 链接名格式 FL3
+-- Example 2: allocator-parametric entry illustrating two sharing boundaries.
+-- Two custom allocators of the same type `Arena` delivered through the same
+-- environment slot share one physical entry; `DefaultAllocator` eliminates
+-- `AllocErr` from the error row and therefore produces a distinct physical entry.
+pub fn alloc_header(
+    layout: std.mem.Layout,
+) -> !std.mem.DecideAllocErr(allocator) std.mem.RawBlock
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    std.mem.deliver_alloc<allocator>(allocator.allocate(layout))
+}
+```
 
-`_FL3` 是版本前缀，紧跟一个大写角色码。普通符号只用 ASCII 字母、数字和下划线。以下文法中的重复次数由前置数字决定，不需要按下划线猜边界。
+Before finalizing any physical merge of two definitions, the compiler cross-checks their projected IIR—comparing constants, cleanup sequences, call targets, observable address relationships, and behavioral invariants (ignoring debug source locations, local display names, and worker thread IDs). If two definitions map to the same `PhysicalKey` yet exhibit different semantic bodies, compilation fails with a diagnostic naming the missing differentiator; picking one arbitrarily is forbidden.
+
+---
+
+## 2. Link-Name Format FL3
+
+Every FL3 symbol begins with the version prefix `_FL3`, immediately followed by a single uppercase role code. All emitted characters belong strictly to `[A-Za-z0-9_]`. Because every segment and argument list is length-prefixed with an explicit decimal count, the demangler never guesses token boundaries by scanning for underscores.
+
+### Formal Grammar
 
 ```text
 symbol = "_FL3" kind view "H" digest
@@ -103,21 +180,96 @@ count  = "0" | positive
 digest = base32[32]
 ```
 
-- 角色码依次为普通函数、方法、静态数据、Drop glue、vtable、转接入口、闭包入口、效应辅助项、测试或启动辅助项。外部固定名另见第 4 节。
-- 路径依次写包、零个或多个模块／类型／实现／词法 owner、末名。具名 owner 取定义名，匿名实现取接收者头的可读名，缺失时用 `impl`。匿名词法项取角色加同父序号，例如 `lambda2`。无独立末名的辅助项把锚点作为 owner，末名用约定角色词 `drop`、`vtable`、`thunk`、`closure`、`effect` 或 `wrapper`。完整键始终包含来源和角色。
-- 数字使用无前导零的十进制，`positive` 大于零。`id` 按 UTF-8 字节数计。完全匹配 `[A-Za-z0-9_]+` 时使用原文，其余用 `x` 加原始字节数和小写十六进制。例如 `a__b` 是 `4_a__b`，工具生成的 `a.b` 单段是 `x3_612e62`。拒绝空段、NUL、非法 UTF-8 和可用原文的冗余转义。编码能力不扩展[源码词法](../basics/lexical.md)。
-- `t` 后为类型。前三个码是无符号整数、有符号整数、浮点数的位宽，后五个分别是 bool、void、usize、isize、str。`p` 表示指针，`q` 表示可选，`d` 表示具名头及实参，`x` 表示无法在该子文法中展示的类型。统一不透明指针写 `px`，不能冒称 `*void`。其余静态值写 `k`，运行时依赖槽写 `e`。二者的真实区别留在完整键里，不把字符串内容、指针地址或局部变量名塞进符号。
-- 例如 `G3_tu32_tpqbk` 显示为 `<u32, *?bool, ‹value›>`。即使一个槽中有一整份列表，也只计一个参数。显示器使用 `‹…›` 标明省略，禁止将其当成可复制的 Flurry 语法。
+### Role Codes (`kind`)
 
-**长度有固定上限。** 按文法中的顺序尝试四种 view，选择第一个使整个名字不超过 240 字节的形式。先省略实参，再只留末名，最后只留角色和摘要。`X` 表示实参信息缺失，区别于 `G0_`。`Z` 表示路径有省略。上限是本协议的预算，包含前缀和后缀，不计平台装饰。编码器按预算短路，永不截断单个字段。缩写与线程、调试级别和碰撞顺序无关。
+| Code | Artifact Role | Typical Leaf Name Convention |
+|---|---|---|
+| `F` | Ordinary native function | Source function name |
+| `M` | Inherent or trait method | Source method name |
+| `S` | Static data item | Source static name |
+| `D` | Drop glue | `drop` (anchored to owning type) |
+| `V` | Virtual dispatch table (`vtable`) | `vtable` (anchored to interface/subject) |
+| `T` | Thunk / ABI adapter entry | `thunk` (anchored to target entry) |
+| `C` | Lifted closure entry | `closure` (or lexical owner path) |
+| `E` | Effect operation / handler / cleanup helper | `effect` |
+| `W` | Test, startup, or runtime wrapper helper | `wrapper` |
 
-已提供 `luna demangle`（详细模式用 `-v` 或 `--verbose`），可读单名或逐行读取，详细模式保留角色、摘要和省略标记。只凭名称能验证结构，不能验证摘要与源码对应。精确模式要求完整消费，第三方名字、未知版本、溢出、截断或多余后缀原样保留并给出分类。解析计数先检查剩余空间，不按未经校验的数字分配。对象读取器按目标剥离已知装饰，保留原始拼写。LLVM 克隆后缀只在有来源的对象模式独立显示。
+External fixed names bypass FL3 and are governed by Section 4.
 
-## 3. 完整键与可复算向量
+### Path Segments, Identifiers, and Type Views
 
-先按第 1 节的投影生成有类型的树。以下 S-expression 以裸词表示节点标签，带引号项表示字节串。标签使用小写 ASCII 单词或连字符，字段次序由节点模式固定。空列表也有标签。整数用最短十进制、负数用前置负号，零为 `0`。定宽浮点在其语义域要求区分位模式时取大端位串。涉及值等式的归一由语义层完成。无序集合按规范结构字典序排列，比较节点种类、标签、子项或原始字节，短前缀在先。递归布局按规范子项次序，回到当前祖先时写 `(back "0")` 表示直接父节点，逐层递增。非环共享不编码 interner 拓扑。
+- **Path hierarchy (`path`):** Begins with package `P`, followed by zero or more intermediate owners tagged `M` (module), `T` (type), `I` (impl), or `L` (lexical scope), and ends with leaf name `N`. Named owners use their declaration name; anonymous `impl` blocks use the readable name of their receiver head (falling back to `impl` if absent); anonymous lexical items use role plus sibling ordinal (such as `lambda2`). Auxiliary entries lacking an independent source leaf anchor on their owner and use the conventional leaf words `drop`, `vtable`, `thunk`, `closure`, `effect`, or `wrapper`. The full hashed key always records exact origin and role regardless of readable abbreviations.
+- **Identifier encoding (`id`):** Decimal integers (`positive` > 0) prohibit leading zeros and count **UTF-8 bytes**. An identifier matching `[A-Za-z0-9_]+` is written verbatim as `<len>_<ascii>`. Any other identifier is hex-escaped as `x<byte_len>_<lowercase_hex>`.
+  - `a__b` encodes as `4_a__b`.
+  - A tool-generated single segment containing a literal dot, `a.b`, encodes as `x3_612e62`.
+  - The demangler strictly rejects empty segments, embedded NUL bytes, invalid UTF-8 byte sequences, and redundant hex escapes for strings that could have been written verbatim. Hex-escape support in FL3 does **not** extend [Flurry's source lexical syntax](../basics/lexical.md).
+- **Specialization argument view (`args`, `arg`, `ty`):**
 
-设 `U` 为最短无符号 LEB128，`||` 为字节拼接，`S` 为 SHA-256，长度按字节计。每个孩子交付 32 个原始字节，缓存子树摘要时须带齐 binder 和回边上下文。
+| Tag | Meaning | Display Form |
+|---|---|---|
+| `tu<bits>_`, `ti<bits>_`, `tf<bits>_` | Unsigned int, signed int, float of bit width `<bits>` | `u32`, `i64`, `f64`, ... |
+| `tb`, `tv`, `tw`, `tj`, `ts` | `bool`, `void`, `usize`, `isize`, `str` | `bool`, `void`, `usize`, `isize`, `str` |
+| `tp<ty>`, `tq<ty>` | Pointer (`*T`), native optional (`?T`) | `*T`, `?T` |
+| `td<path><args>` | Named type head with specialization args | `pkg.Mod.Name<...>` |
+| `tx` | Type not representable in the compact view grammar | `‹type›` |
+| `tpx` | Erased uniform opaque pointer (never mislabeled `*void`) | `*‹opaque›` |
+| `k` | Compile-time constant/value argument | `‹value›` |
+| `e` | Runtime-dependent environment slot | `‹env›` |
+
+For example, `G3_tu32_tpqbk` demangles to `<u32, *?bool, ‹value›>`. Even when a single parameter slot holds an entire `meta.List<Type>`, it counts as one argument in `count`. The demangler prints `‹…›` placeholders to make elision explicit; these markers are diagnostic notation, never valid copy-pasteable Flurry syntax.
+
+### Fixed 240-Byte Length Budget and Progressive Fallback
+
+To remain portable across object formats, linkers, and debuggers without ad-hoc truncation, every FL3 symbol enforces a strict **240-byte ceiling** (counting `_FL3`, `kind`, `view`, `H`, and the 32-byte digest, excluding platform-imposed leading underscores or calling-convention decorations). The encoder tries the four `view` forms in exact grammar order and selects the first whose total symbol length is `<= 240` bytes:
+
+| Priority | View Grammar Form | Retained Information | Meaning of Omission Markers |
+|---:|---|---|---|
+| 1 | `path args` | Full path + argument summary | Complete view (`G0_` means zero specialization args) |
+| 2 | `path "X"` | Full path only | `X` denotes omitted arguments (distinct from `G0_`) |
+| 3 | `"Z" "N" id "X"` | Leaf identifier only | `Z` denotes omitted path prefix; `X` denotes omitted args |
+| 4 | `"ZX"` | Role code + digest only | Both path and args exceeded budget |
+
+The encoder short-circuits against the budget and **never** truncates mid-identifier or mid-type. Consequently, symbol abbreviation is purely a function of the canonical symbol inputs—completely independent of worker threads, debug info level, or collision order.
+
+### Demangler Contract (`luna demangle`)
+
+`luna demangle` (with `-v` / `--verbose`) accepts either command-line symbol arguments or line-by-line standard input. Verbose mode preserves the role tag, 32-character digest, and omission markers. Structural demangling validates grammar conformance only; it cannot verify that a digest matches a given source declaration without the full key.
+
+- **Exact parsing & safety:** Exact mode requires consuming the entire input string. Non-FL3 third-party names, unknown version prefixes, integer overflows, truncated inputs, or trailing garbage are preserved verbatim and classified clearly. Before allocating buffers from any parsed length or argument count, the demangler checks remaining input byte bounds so malformed symbols cannot trigger oversized allocations.
+- **Object-reader integration:** Binary/object readers strip known target platform decorations before decoding while preserving original spelling. LLVM optimization clone suffixes (such as `.cold` or `.constprop.0`) are separated and displayed only in object-aware mode where provenance is known.
+
+#### Concrete Valid and Rejected FL3 Demangling Cases
+
+| Input String | Verdict | Demangler Interpretation / Rejection Reason |
+|---|---|---|
+| `_FL3FP4_demoM4_mathN4_bumpG0_H<32-b32>` | Valid (Form 1) | `demo.math.bump` (`G0_` confirms zero specialization arguments) |
+| `_FL3FP4_demoM4_mathN4_bumpXH<32-b32>` | Valid (Form 2) | `demo.math.bump<…>` (`X` marks elided arguments, distinct from `G0_`) |
+| `_FL3FZN4_bumpXH<32-b32>` | Valid (Form 3) | `…bump<…>` (`Z` marks elided path prefix, leaf preserved) |
+| `_FL3FZXH<32-b32>` | Valid (Form 4) | `[fn, <digest>]` (both path and args exceeded 240-byte budget) |
+| `_FL3FP4_demoN4_a__bG0_H<32-b32>` | Valid | Verbatim `[A-Za-z0-9_]+` segment `a__b` |
+| `_FL3FP4_demoNx3_612e62G0_H<32-b32>` | Valid | Hex-escaped single segment `a.b` (distinct from `M1_aN1_b`) |
+| `_FL3FP4_demoNx1_61G0_H<32-b32>` | **Rejected** | Redundant hex escape: `"a"` matches `[A-Za-z0-9_]+` and must be `1_a` |
+| `_FL3FP0_N4_bumpG0_H<32-b32>` | **Rejected** | Empty segment (`positive` count must be `> 0`) |
+| `_FL3FP4_demoNx1_00G0_H<32-b32>` | **Rejected** | Embedded NUL byte is prohibited |
+| `_FL3FP4_demoN4_bumpG99999999_H<32-b32>` | **Rejected** | Count exceeds remaining input bytes; rejected before allocation |
+| `_FL3FP4_demoN4_bumpG0_Hshort` | **Rejected** | Truncated digest (must be exactly 32 lowercase base32 chars) |
+
+---
+
+## 3. Canonical Full Key and Reproducible Test Vectors
+
+The 32-character digest commits to a canonical, typed S-expression tree generated directly from Section 1's `PhysicalKey` projection.
+
+### Canonical Tree Serialization Rules
+
+1. **Nodes and leaves:** Bare lowercase ASCII words (with optional hyphens) denote node tags; quoted items denote raw byte strings. Child order is fixed by each node's schema. Empty lists still carry their explicit tag (e.g., `(args)`).
+2. **Scalars:** Integers use shortest canonical decimal without leading zeros (`0` for zero, leading `-` for negatives). Fixed-width floats whose semantic domain distinguishes bit patterns (such as `-0.0` vs. `+0.0` or NaN payloads) serialize as big-endian bit strings. Value-equality normalizations happen in the semantic layer prior to serialization.
+3. **Unordered collections:** Any semantically unordered set is sorted lexicographically by canonical tree structure—comparing node kind (bytes vs. tagged node), tag bytes, child sequences, or raw byte payload, with shorter prefixes ordering first.
+4. **Cyclic / recursive layouts:** Traversed in canonical child order. When traversal encounters an active ancestor on the current path, it emits `(back "0")` for the immediate parent, `(back "1")` for the grandparent, and so on. Acyclic DAG sharing is expanded canonically rather than leaking internal interner pointer or index topology.
+
+### Cryptographic Digest Definition
+
+Let `U(n)` be the shortest unsigned LEB128 encoding of non-negative integer `n`, `||` denote byte concatenation, `S(b)` denote SHA-256 over byte slice `b`, and all lengths be measured in bytes. Each child node delivers 32 raw SHA-256 digest bytes to its parent (any subtree digest cache must include active binder depth and back-edge context):
 
 ```text
 D(bytes)      = S(0x00 || U(len(bytes)) || bytes)
@@ -126,7 +278,16 @@ full          = S(ASCII("flurry.link.v3") || 0x00 || D(root))
 digest        = base32_lower(full[0..20])
 ```
 
-`full[0..20]` 取前 20 字节，按最高位在先每 5 位映射到 `abcdefghijklmnopqrstuvwxyz234567`，得到 32 字符，无填充。文档排版和引号都不参与。下面固定一个最小完整输入，`flurry-1` 仅为向量选取的 ABI 代号。
+`base32_lower(full[0..20])` encodes the first 20 bytes (160 bits) MSB-first in 5-bit groups using the lowercase alphabet `abcdefghijklmnopqrstuvwxyz234567`, yielding exactly 32 characters with no padding. Whitespace, indentation, and formatting quotes in human-readable S-expressions are never hashed.
+
+Because leaves use domain prefix `0x00` and tagged nodes use domain prefix `0x01`, every syntactic form maps to a unique preimage:
+- The raw byte leaf `"fn"` hashes `0x00 || 0x02 || "fn"`.
+- The zero-child tagged node `(fn)` hashes `0x01 || 0x02 || "fn" || 0x00`.
+- Every length and child count is explicitly LEB128-prefixed, eliminating boundary ambiguity between tag bytes and child digests.
+
+### Canonical Test Vectors
+
+The following minimal full key corresponds to `demo.math.bump` (`flurry-1` is the ABI token chosen for this vector):
 
 ```text
 (link
@@ -140,33 +301,62 @@ digest        = base32_lower(full[0..20])
   (choices))
 ```
 
+Computed digests and link name:
+
 ```text
 full    a6966dd45c224e4ea2583a44e974007f9c204ae18a50c54dc6b2f6697d9782ee
 symbol  _FL3FP4_demoM4_mathN4_bumpG0_Hu2lg3vc4ejhe5isyhjcos5aap6ocasxb
 ```
 
-仅将 `(hidden)` 换成 `(hidden (ctx))`，摘要段变为 `qrozzhfygnz4lq2naiv56z2x655t42kz`。这两个入口不能互相满足引用。测试向量检查编码与 ABI 差异，不主张该示例的源码需要上下文。
+**ABI-sensitivity vector:** Changing only `(hidden)` to `(hidden (ctx))` changes the digest segment to `qrozzhfygnz4lq2naiv56z2x655t42kz`, yielding `_FL3FP4_demoM4_mathN4_bumpG0_Hqrozzhfygnz4lq2naiv56z2x655t42kz`. A caller expecting the hidden context parameter cannot link against the zero-hidden-parameter definition. (This vector specifically tests encoding and ABI separation; it does not imply that `bump` itself requires a hidden context.)
 
-## 4. 链接策略、冲突与迁移
+---
 
-| 入口 | 规则 |
+## 4. Linking Policy, Collision Detection, and Migration
+
+### Symbol Naming Policy by Entry Kind
+
+| Entry Category | Naming and Linkage Rule |
 |---|---|
-| 原生 Flurry 定义与引用 | 从同一个记录取 FL3。跨 CGU 可见性、动态导出和源码 `pub` 分开决定 |
-| 已检查的外部导入或固定导出 | 优先消费明确的外部链接名，否则按该外部契约取声明末名。调用约定独立校验。保留已支持的 [C 入口](../algebraic-effect-and-delimited-continuation/effect-abi.md)及其空效应行等限制，不改写外部名称 |
-| 启动、测试、运行库、设备入口 | 按目标约定保留 `main`、`_start` 等固定名。包装器引用实际 FL3 主体。固定运行库入口按运行库契约解析，编译器合成的特化辅助项纳入 FL3 |
-| LLVM 私有常量和优化克隆 | 仅模块内使用且无跨单元身份需求时由后端局部命名。克隆保留原入口关联，不回流成另一个声明 |
+| Native Flurry definitions and references | Both definition and all references draw their FL3 symbol from the same canonical `SymbolRecord`. Cross-CGU linkage visibility, dynamic export visibility, and source-level `pub` access control are decided independently |
+| Checked external imports and fixed exports | Prefer an explicit verified external link name when specified; otherwise take the leaf declaration name per the external ABI contract. Calling conventions are validated separately. Preserve existing [C boundary restrictions](../algebraic-effect-and-delimited-continuation/effect-abi.md) (such as empty effect rows) and never rewrite external names |
+| Startup, test, runtime library, and device entries | Preserve target-mandated fixed names (`main`, `_start`, etc.). Fixed-name wrappers delegate to the actual FL3 implementation body. Fixed runtime library entries resolve per runtime contract; compiler-synthesized specialized helpers use FL3 |
+| LLVM private constants and optimization clones | Items strictly internal to a single module with no cross-unit identity may receive backend-local names. Optimization clones retain association with their original physical entry and never leak back as independent Flurry declarations |
 
-只接受 elaboration 验证过的属性与 FFI 描述符，不能靠源码子串判断导出，也不在本提案新增属性。固定名必须对应单一具体、可交付的边界。泛型族或携带隐式环境的主体需要合法的具体适配入口。目标前缀和调用约定装饰只由目标层施加一次。若固定名与生成名在目标命名空间冲突，列出两处声明，禁止单方改名。
+Only attributes and FFI descriptors validated by elaboration control fixed export/import names—never source substring matching—and this proposal introduces no new attributes. Every fixed name must map to a single concrete, deliverable machine boundary: generic families or bodies carrying implicit runtime environments require an explicit concrete adapter entry. Platform symbol prefixes and calling-convention decorations are applied exactly once in the target backend layer. If a fixed name collides with a generated name in the target symbol namespace, the compiler reports both declarations and forbids unilateral renaming.
 
-**符号表是校验点。** 在 `plan_cgus` 和单模块输出之前，统一处理普通调用、间接取址、静态数据、表项、Drop、闭包、效应及合成调用。按摘要索引，命中后比较完整结构。一个定义可有多个同契约引用。两个独立强定义冲突，只有同一来源的受证共享实例可以合并。弱引用按目标规则处理，不能用弱链接隐藏 ABI 冲突。若同名异键，报告双方路径、角色、首个差异和完整摘要，不追加序号。被合并的每个逻辑实例都映射到唯一的定义和物理签名。
+### Symbol Table as Verification Checkpoint
 
-跨产物的原生 Flurry 导入以提供方发布的版本化记录为准。随对象或归档保留可比较的规范键、摘要、精确名和签名，驱动在链接前核对实际参与的定义与引用。缓存缺失先重建，可用源码不足时报告不兼容，禁止把未知契约填零。只交给系统链接器的裸对象只能按名称匹配，不能声称它能检测截短摘要碰撞。外部 C 库也无法凭名字证明签名正确。
+Before `plan_cgus` and single-module codegen emit any LLVM symbols, a single unified symbol table registers every ordinary call, indirect function pointer address, static global, vtable entry, Drop glue, closure, effect helper, and synthetic call:
 
-### 实施与验收顺序
+- Entries are indexed by digest and verified by full structural `PhysicalKey` comparison on hit.
+- One definition may satisfy arbitrarily many references sharing the identical contract.
+- Two independent strong definitions conflict; only provably shareable instances sharing the same canonical physical contract may merge.
+- Weak linkage follows target rules and must **never** mask an ABI mismatch.
+- On a same-name, different-key collision, the compiler reports both declaration paths, roles, the first differing `PhysicalKey` field, and both full 256-bit digests—never silently appending a disambiguating suffix.
+- Every merged `LogicalInstance` maps cleanly to its single physical definition and machine signature.
 
-1. **来源与持久化**。在驱动、FCU 和 `.flimg` 传递结构化来源，补齐各类节点的标签、字段次序与向量，缺失种类必须明确报错。核对源码摄取与热加载、换 checkout、改变包顺序、并行度、同名不同模块、具名实现与匿名生成项。
-2. **单一解析入口**。统一 `PhysicalCodegenKey` 投影、工作队列的等值复核、CGU 去重、`CguSymbolResolver` 与 LLVM 发射。删除缺失数据时的 `decl_N`、裸下标和零摘要回退。强制制造摘要碰撞、同名不同签名、重复定义、缺失表项和错版导入，逐一断言诊断。逐行对照第 1 节的共享矩阵，包括真实 sysroot 的默认／自定义 allocator 调用与清理。
-3. **切换与缓存**。整体切换写入端，提升 `.flimg` schema 与 codegen ABI，隔离旧 `.flobj`、`.flbc`、ThinLTO 和链接缓存。外部依赖用解析后的符号与 ABI／行为契约。仅改正文且不改投影时重编定义，保留链接名。改调试选项只影响相关产物。旧原生包要求重建，不生成兼容别名。
-4. **检查真实产物**。用 `luna dump`、对象符号表和独立链接交叉检查，覆盖静态库、跨 CGU、单模块、ThinLTO、测试入口和 C 导入导出。旧测试对 `_FL_` 的断言改成对入口角色、物理签名和被引用定义的一致性检查。反解器覆盖四种长度形式、畸形输入和平台装饰。
+### Cross-Artifact Imports and Trust Boundaries
 
-设计阶段的独立验证如下。独立脚本为上面向量算出 62 字节的名字，检查了四种长度形式的 10,000 组编码与反解和 10 个拒绝样例。用 LLVM 21 分别生成声明方和定义方 ELF 对象，同名调用传入 41 得到 42，仅替换调用方为上述 `ctx` 摘要后链接失败。这些实验未经过 Luna 的类型投影、缓存或符号解析。完整节点表和跨包记录格式仍需在冻结 FL3 前逐类验证。
+Cross-artifact native Flurry imports rely on versioned symbol records published by the providing package alongside its objects or archives, carrying the comparable canonical key, full digest, exact FL3 name, and physical signature. Before linking, the driver verifies every participating definition against every participating reference:
+- Missing cache records trigger a rebuild when source is available;
+- Insufficient source reports an explicit incompatibility diagnostic;
+- Filling unknown contracts with zero digests is strictly forbidden.
+
+Bare object files handed directly to a system linker match solely by link-name string—the system linker cannot detect a truncated 160-bit digest collision on its own, nor can external C library headers prove signature matching by symbol name alone.
+
+### Implementation and Acceptance Sequence
+
+1. **Origin and persistence.** Thread structured `Origin` records through the driver, FCU, and `.flimg` serialization; complete the canonical node tag table, field ordering, and test vectors, rejecting missing node kinds explicitly. Verify stability across source ingestion, hot reload, relocated checkouts, reordered packages, varying build parallelism, identically named items in distinct modules, named impls, and anonymous generated items.
+2. **Single resolution entry point.** Unify `PhysicalCodegenKey` projection, work-queue equivalence checks, CGU deduplication, `CguSymbolResolver`, and LLVM emission. Delete all legacy fallbacks (`decl_N`, bare indices, and zero-digest guessing). Inject forced digest collisions, same-name different-signature mismatches, duplicate definitions, missing table entries, and wrong-version imports to assert exact diagnostics. Verify every row of Section 1.2's sharing matrix against the real sysroot, including default and custom allocator calls and `Drop` glue.
+3. **Cutover and cache isolation.** Flip all writers together, bump the `.flimg` schema and codegen ABI version, and isolate old `.flobj`, `.flbc`, ThinLTO, and link caches. Bind external dependencies by resolved symbol plus ABI/behavioral contract. Confirm that editing a function body without changing its `PhysicalKey` projection recompiles the definition while preserving its link name, and that toggling debug flags affects only debug-sensitive artifacts. Require rebuilding older native packages rather than generating legacy compatibility aliases.
+4. **End-to-end artifact verification.** Cross-check `luna dump`, object symbol tables, and standalone linking across static libraries, multi-CGU builds, single-module builds, ThinLTO, test harnesses, and C imports/exports. Migrate old tests asserting `_FL_` prefixes to assert entry role, physical signature, and definition/reference consistency. Exercise the demangler across all four view length forms, malformed inputs, and platform decorations.
+
+### Independent Design-Stage Verification Summary
+
+Prior to integrating FL3 into Luna, standalone verification scripts validated the format end-to-end:
+- Computed the exact 62-byte link name for the `demo.math.bump` vector above;
+- Tested 10,000 randomized encode/decode round-trips across all four view length forms alongside 10 explicit malformed rejection cases;
+- Compiled separate caller and callee ELF objects with LLVM 21: linking with matching FL3 names returned `42` for input `41`, whereas replacing only the caller's reference with the `(hidden (ctx))` digest failed cleanly at link time.
+
+Those standalone experiments did not exercise Luna's type projection, caching, or symbol resolution pipeline. Completing the full canonical node table and cross-package record schema remains a prerequisite before freezing FL3 permanently.

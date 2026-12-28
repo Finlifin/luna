@@ -1,90 +1,191 @@
-# 01 — `SemanticPool` 与两层类型表示规范
+# 01 — `SemanticPool` and Two-Layer Type Representation Specification
 
-> **架构定位**：本规范定义 Flurry FCU（Flurry Compilation Unit）体系的底层语义驻留内核 `SemanticPool`、统一 32-bit 句柄编码、全量 62 种 `Term` 变体的无特判 SoA 布局、运行时依赖类型两层表示（`TypeRef { core, env }`）、临时推导边界（`InferenceArena` → `TermId`）以及 `ptc` / `layout` / `type_id` 的无 `nir::Package` 只读接口。
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/compilation/fcu-architecture/01-semantic-pool.md)
+
+> **Architectural Role**: This specification defines `SemanticPool`—the low-level semantic interning kernel of the Flurry Compilation Unit (FCU) architecture—together with its unified 32-bit handle encoding, zero-special-case Structure-of-Arrays (SoA) layout for all 62 `Term` variants, two-layer runtime-dependent type representation (`TypeRef { core, env }`), ephemeral inference boundary (`InferenceArena` → `TermId`), and `nir::Package`-free read-only interfaces for `ptc`, `layout`, and `type_id`.
 >
-> **目标指标**：支撑 `luna check`（`complex/flurry`）从 `22.51s / 8.06 GB RSS` 降至 **`<= 1.1s / <= 500 MB`（冷编译）** 与 **`<= 150 ms`（单叶文件脏增量）**，并彻底删除 `nir::program::Package`。
+> **Target Metrics**: Drive `luna check` on `complex/flurry` from `22.51s / 8.06 GB RSS` down to **`<= 1.1s / <= 500 MB` (cold build)** and **`<= 150 ms` (single-leaf dirty incremental build)**, while completely eliminating `nir::program::Package`.
 >
-> **权威语义边界**：严格遵守 `AGENTS.md` 第 5 节、`docs/compilation/dod-and-parallelism.md` 与 `docs/compilation/runtime-dependent-types.md`。
+> **Authoritative Semantic Boundaries**: Strictly adheres to [`AGENTS.md` §5](../../../AGENTS.md), [`docs/compilation/dod-and-parallelism.md`](../dod-and-parallelism.md), and [`docs/compilation/runtime-dependent-types.md`](../runtime-dependent-types.md).
 >
-> **配套文档**：[`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md)（`Fcu`、`PerThread`、`UnitElab`、`AnalUnit`、`DeclId`）、[`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md)（`BodyIr` 与直连 Comptime VM）、[`04-downstream-no-package.md`](04-downstream-no-package.md)（`FnVerify`、`Iir`、CGU 与 `.flimg`）。
+> **Companion Specifications**: [`00-overview-and-roadmap.md`](00-overview-and-roadmap.md) (FCU architecture overview & migration milestones), [`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md) (`Fcu`, `PerThread`, `UnitElab`, `AnalUnit`, `DeclId`), [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md) (`BodyIr` and direct-execution Comptime VM), and [`04-downstream-no-package.md`](04-downstream-no-package.md) (`FnVerify`, `Iir`, CGU, and `.flimg`).
 
 ---
 
-## 1. 现状诊断：为何旧 `nir::Term` 是 CPU 与内存的根源瓶颈
+## 1. Current-State Diagnosis: Why Legacy `nir::Term` Is the Root Bottleneck of CPU and Memory
 
-对现行 `compiler/nir/src/types.rs`、`compiler/type_resolution/`、`compiler/ptc/` 与 `compiler/elaboration/src/program/{generated_functions.rs,open_functions.rs}` 的完整审计揭示了五个结构性根因：
+A full white-box audit of legacy `compiler/nir/src/types.rs`, `compiler/type_resolution/`, `compiler/ptc/`, and `compiler/elaboration/src/program/{generated_functions.rs,open_functions.rs}`—corroborated by the historical 2026-12-05 elaboration profiling baseline—identifies five coupled structural root causes behind the compiler's memory footprint and wall-clock latency.
 
-1. **未驻留递归堆树（`nir::Term`）**：`std::mem::size_of::<nir::Term>()` 在 64 位目标上高达 **48–56 字节**，且复合节点额外携带 `Box<Term>`（64B malloc chunk）与 `Vec<Term>`（每元素 48–56B + 16B 堆头）。单个 `Vec<u8, DefaultAllocator, DefaultAllocator.default>` 占用 **~280 字节**，并在 `Expr.ty`、`Local`、`Function.signature`、`InstanceKey`、`InferenceContext`、`ptc::Terms` 与 19 次整包 `nir::Package::clone()` 间被深拷贝数百万次（实测 `malloc`/`free`/`memcpy` 占热路径周期 `>20%`，`Term::eq` + `memcmp` 占冷路径 LLC 未命中 `>10%`，`Drop` glue 占 L1i 未命中 `>8%`）。
-2. **`OpenInstance` 键混入调用点 `RuntimeId`（缓存命中率仅 ~2%）**：现行 `generated_functions::InstanceKey`（`compiler/elaboration/src/program/generated_functions.rs:6-11`）直接把调用点的 `Term::Runtime(RuntimeId { instance, local })` 和调用方局部 `Rigid` 放入 `declaration_inputs` 与 `signature`。凡是使用 `quote .allocator` 的容器方法（`Vec.push`、`String.push_str`、`JsonDoc.parse`），每个调用点都因不同的局部 `RuntimeId` 造成哈希 miss，迫使编译器重复 elaborate 同一方法数十至数百次。
-3. **`InferenceContext` 的全局原子与 `BTreeMap` 写时复制**：`type_resolution::InferenceContext` 使用全局 `AtomicU64` 分配 `MetaId` 并以 `Arc<BTreeMap<MetaId, Variable>>` 做候选试探（`trial()` 首次写入触发整棵 `BTreeMap` 克隆），且 `InferenceTerm::Stable(Term)` 反复克隆完整 `Term` 树。
-4. **`ptc`、`layout` 与 `type_id` 绑定在 `&nir::Package`**：
-   - `ptc::Terms` 每次查询重建 `HashMap<Term, usize>` 并深拷贝全部子项；`DeclarationTheory::from_package_metered` 线性遍历并复制整包声明。
-   - `PackageLayoutWorld` 与 `PackageTypeIdWorld` 在 `package.structs`、`package.normal_forms`、`package.implementations` 上做 `O(N)` 线性扫描，且没有基于规范 `TermId` 的共享布局/摘要缓存。
-5. **序列化与内存格式割裂**：旧手写 `nir::codec` 必须递归编解码 `Term` 树，冷启动无法零拷贝 `mmap` 挂载上游包（`builtin`/`meta`/`build`/`attrs`/`std`/`json_kit`）。
+### 1.1 Root Cause 1: Uninterned Recursive Heap Trees (`nir::Term`)
 
-`SemanticPool` 通过 **“统一 32-bit 句柄 + 分片无锁读 SoA 分块存储 + 两层运行时依赖表示（`TypeRef { core, env }`）+ 零拷贝 `.flimg` 映射”** 一次性根除上述五类瓶颈。
+In the legacy representation, `nir::Term` is a recursive Rust enum owning its children directly on the heap via `Box<Term>` and `Vec<Term>`. On 64-bit targets:
+
+- `std::mem::size_of::<nir::Term>()` reaches **48–56 bytes** per node even for trivial primitives such as `u8`, `bool`, or `void`, because enum size is governed by its largest inline variant.
+- Every unary wrapper (`Optional`, `Pointer`, `Lift`, `ComptimeFunction`, `PureFunction`, `UnsafeFunction`) allocates an independent `Box<Term>` (**64-byte allocator chunk** after alignment and metadata rounding).
+- Every variadic or composite node (`Nominal`, `NormalForm`, `Function`, `Tuple`, `Record`, `ErrorResult`, `Computation`) allocates a `Vec<Term>` carrying **48–56 bytes per element plus a 16-byte heap chunk header**.
+- A single occurrence of a ubiquitous standard-library type such as `Vec<u8, DefaultAllocator, DefaultAllocator.default>` occupies **~280 bytes** across multiple scattered heap allocations.
+
+Because `nir::Term` is neither globally interned nor handle-addressed, every semantic subsystem holds owned clones of complete subtrees: `Expr.ty`, `Local`, `Function.signature`, `InstanceKey`, `InferenceContext`, `ptc::Terms`, and **19 whole-package `nir::Package::clone()` passes**. Under compilation of `complex/flurry`, this produces millions of redundant deep copies:
+
+- `malloc` / `free` / `memcpy` consume **>20% of hot-path CPU cycles** and inflate kernel page-fault overhead (`sys` time).
+- Structural equality (`Term::eq`) and `memcmp` across pointer-chased heap nodes account for **>10% of cold-path last-level cache (LLC) misses**.
+- Recursive `Drop` glue (`drop_in_place::<nir::Term>`) fragments instruction caches, accounting for **>8% of L1i misses**.
+
+```text
+Legacy nir::Term heap topology (per reference, ~280 B across 4+ heap chunks):
+  Expr.ty [56 B] --ptr--> Vec<Term> header [16 B]
+                            ├── [0] Primitive(U8) [56 B]
+                            ├── [1] Nominal(DefaultAllocator, []) [56 B]
+                            └── [2] Runtime(Global) [56 B]
+  (Duplicated at every Expr, Local, Signature, InstanceKey, PTC node, and Package clone)
+
+SemanticPool topology (49 B interned once globally + 8 B Copy handle per reference):
+  Expr.ty = TypeRef { core: TermId(0x0000_12A4), env: RuntimeEnvId(0) }  [8 B, Copy, no Drop]
+                                    │
+                                    ▼ (read-only SoA chunk, shared across all threads & units)
+  tags[idx] = Nominal (1 B) | data[idx] = extra_off (4 B) -> [Decl(Vec), 3, U8, DefaultAlloc, DefaultAllocDefault]
+```
+
+### 1.2 Root Cause 2: Call-Site `RuntimeId` Contaminating `OpenInstance` Keys (~2% Cache Hit Rate)
+
+Legacy `generated_functions::InstanceKey` (`compiler/elaboration/src/program/generated_functions.rs:6-11`) embeds call-site `Term::Runtime(RuntimeId { instance, local })` and caller-local `Rigid` parameters directly inside `declaration_inputs` and `signature`.
+
+Consider an idiomatic Flurry program that uses allocator-parametric containers with `quote .allocator`:
+
+```flurry
+-- Two distinct call sites invoking the same open method with local allocators
+fn parse_header(buf: *std.collections.Vec<u8, .A = Arena, .allocator = a1>) -> !std.mem.AllocErr void
+where
+    quote a1: lift *Arena,
+{
+    buf.push(0x0A)!;
+}
+
+fn parse_body(buf: *std.collections.Vec<u8, .A = Arena, .allocator = a2>) -> !std.mem.AllocErr void
+where
+    quote a2: lift *Arena,
+{
+    buf.push(0x0D)!;
+}
+```
+
+Every call to a container method carrying `quote .allocator` (`Vec.push`, `String.push_str`, `JsonDoc.parse`) carries a distinct caller-specific `RuntimeId { instance, local }`. Even when the callee's elaborated semantics depend only on the allocator *type* (`Arena`) and the fact that a single non-global runtime dependency is passed, the distinct `RuntimeId` values cause a hash miss in `InstanceKey` at almost every call site. Measured hit rates collapse to **~2%**, forcing the compiler to re-elaborate, re-typecheck, and re-verify the exact same container methods dozens to hundreds of times within a single package.
+
+### 1.3 Root Cause 3: Global Atomic Allocation and Copy-on-Write `BTreeMap` in `InferenceContext`
+
+Legacy `type_resolution::InferenceContext` allocates fresh metavariable IDs (`MetaId`) through a process-wide `AtomicU64` (introducing cross-core cache-line bouncing under parallel elaboration) and stores unification state in `Arc<BTreeMap<MetaId, Variable>>`. Whenever overload resolution, trait-impl matching, or coercion probing enters a speculative branch via `trial()`, the first write triggers `Arc::make_mut`, cloning the entire `BTreeMap` in O(V) time and heap-allocating new tree nodes. Furthermore, `InferenceTerm::Stable(Term)` embeds owned `nir::Term` trees, compounding tree-cloning costs on every substitution step.
+
+### 1.4 Root Cause 4: Tight Coupling of `ptc`, `layout`, and `type_id` to `&nir::Package`
+
+Three core semantic engines are structurally bound to the monolithic `&nir::Package` container:
+
+- **Type proposition solver (`ptc`)**: `ptc::Terms` rebuilds a `HashMap<Term, usize>` from scratch on every query and deep-copies every subterm into its E-graph; `DeclarationTheory::from_package_metered` linearly traverses and copies declaration contracts across the entire package.
+- **Layout computation (`layout`)**: `PackageLayoutWorld` performs `O(N)` linear scans across `package.structs`, `package.normal_forms`, and `package.implementations` with no shared cache indexed by canonical `TermId`.
+- **ABI digest computation (`type_id`)**: `PackageTypeIdWorld` similarly scans `package` slices linearly and recomputes Merkle SHA-256 hashes over identical composite types across compilation units.
+
+This coupling blocks parallel per-function elaboration, forces artificial synchronization barriers to materialize monolithic `nir::Package` snapshots, and makes fine-grained incremental invalidation impossible.
+
+### 1.5 Root Cause 5: Disconnected Serialization and In-Memory Representation
+
+Legacy hand-written `nir::codec` recursively serializes and deserializes `nir::Term` trees to and from disk. On every cold compilation, the compiler must decode and heap-reconstruct every term from upstream sysroot and library packages (`builtin`, `meta`, `build`, `attrs`, `std`, `json_kit`) before analyzing a single line of user code. Because on-disk records do not share the in-memory SoA layout, zero-copy `mmap` mounting and OS demand paging are impossible.
+
+### 1.6 Summary of Architectural Remedies
+
+`SemanticPool` eliminates all five root causes simultaneously through four mutually reinforcing mechanisms:
+
+| Legacy Root Cause | Measured Bottleneck | `SemanticPool` Architectural Remedy | Specification Section |
+|---|---|---|---|
+| Uninterned recursive `nir::Term` heap trees | >20% alloc/copy cycles, >10% LLC misses, >8% L1i `Drop` misses, ~280 B per `Vec` type | Unified 32-bit `Copy` handles (`TermId`, `TypeRef`), global pre-interning (`0..64`), lock-free sharded SoA chunked storage | §2, §3, §4 |
+| Call-site `RuntimeId` in `InstanceKey` | ~2% open-function cache hit rate, 10x–20x redundant elaboration | Two-layer `TypeRef { core, env }` + alpha-canonical `OpenInstanceKey` preserving `RuntimeGlobal` and alias equivalence | §5 |
+| `AtomicU64` + CoW `Arc<BTreeMap>` in inference | Cross-core contention + O(V) `trial()` tree clones | Per-`UnitElab` `InferenceArena<'bump>` with 8-byte `undo_log` rollback and single-pass `freeze` barrier | §6 |
+| `ptc` / `layout` / `type_id` coupled to `&nir::Package` | O(N) package scans, full theory clones, `Context` L1i thrashing | Narrow read-only `PtcWorld` / `LayoutWorld` / `TypeIdWorld` traits over `TermId` + sharded `Fcu` caches | §7 |
+| Recursive `nir::codec` deserialization | High cold-start latency, impossible dirty-leaf <=150 ms | `1+31` position-independent disk handles + two-partition `.flimg` zero-copy `mmap` + static SwissTable probing | §2.4, §3.3 |
+
+Because every higher layer of the FCU architecture stores handles rather than heap trees, `SemanticPool` forms the single foundational layer beneath the other three specifications:
+
+```text
++------------------------------------------------------------------------------+
+| 04-downstream-no-package.md: FnVerify, Iir, CGU codegen, .flimg persistence  |
++------------------------------------------------------------------------------+
+| 03-body-ir-and-comptime.md:  BodyIr (flat handle IR), direct Comptime VM     |
++------------------------------------------------------------------------------+
+| 02-fcu-and-concurrency.md:   Fcu, PerThread, UnitElab, DepGraph, AnalUnit    |
++------------------------------------------------------------------------------+
+| 01-semantic-pool.md (THIS):  SemanticPool, TypeRef, OpenInstanceKey,         |
+|                              InferenceArena, PtcWorld/LayoutWorld/TypeIdWorld|
++------------------------------------------------------------------------------+
+```
 
 ---
 
-## 2. 统一 32-bit 句柄体系与位编码
+## 2. Unified 32-Bit Handle System and Bit Encoding
 
-### 2.1 跨四份规格共享的公开句柄类型
+### 2.1 Public Handle Types Shared Across All Four Specifications
 
-所有核心句柄均为 `#[repr(transparent)]` 32-bit Pod 整数（`Copy + Eq + Hash + Ord`，无堆分配、无 `Drop`），`ExtraSlice` 与 `TypeRef` 为无填充 `#[repr(C)]` 64-bit Pod 结构体：
+Every core semantic handle is a `#[repr(transparent)]` 32-bit Plain Old Data (Pod) integer (`Copy + Eq + Hash + Ord`, zero heap allocation, trivial no-op `Drop`). Composite handles `ExtraSlice` and `TypeRef` are padding-free `#[repr(C)]` 64-bit Pod structs that pass directly in a single general-purpose 64-bit register on x86-64 and AArch64:
 
 ```rust
-/// 驻留于 SemanticPool 的不可变规范类型/值核心句柄（绝不含调用点局部 RuntimeId 或 MetaId）。
+/// Immutable canonical type/value core handle interned in `SemanticPool`.
+/// Never contains call-site local `RuntimeId` or ephemeral `MetaId`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermId(pub u32);
 
-/// 可选 TermId（NONE = u32::MAX）。
+/// Optional `TermId` (`NONE = u32::MAX`, zero extra bytes over `TermId`).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OptTermId(pub u32);
 
-/// 驻留于 SemanticPool 字符串池的不可变 UTF-8 符号/字面量句柄（EMPTY = 0）。
+/// Immutable UTF-8 symbol/literal handle interned in the `SemanticPool` string pool (`EMPTY = 0`).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymId(pub u32);
 
+/// Optional `SymId` (`NONE = u32::MAX`).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OptSymId(pub u32);
 
-/// 驻留于 SemanticPool 运行时环境池的替换向量句柄（EMPTY = 0，覆盖 95%+ 无局部洞类型）。
+/// Runtime environment substitution vector handle interned in `SemanticPool`.
+/// `EMPTY = 0` covers 95%+ of types that have no local runtime holes.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuntimeEnvId(pub u32);
 
-/// Fcu 内全程序密集声明句柄（替代旧 16B `DeclarationId { package: u64, local: u32 }`）。
-/// 确定性分配规则详见 `02-fcu-and-concurrency.md`。
+/// Dense whole-program declaration handle within an `Fcu`
+/// (replaces legacy 16-byte `DeclarationId { package: u64, local: u32 }`).
+/// Deterministic allocation rules are specified in `02-fcu-and-concurrency.md`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeclId(pub u32);
 
+/// Optional `DeclId` (`NONE = u32::MAX`).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OptDeclId(pub u32);
 
-/// 规范全局运行时单例身份（如 `std.mem.DefaultAllocator.default`、模块级 `static`）。
-/// 跨调用点、跨线程唯一且确定，允许直接进入不可变 core `TermId`。
+/// Canonical global runtime singleton identity (e.g., `std.mem.DefaultAllocator.default`,
+/// module-level `static` items). Unique and deterministic across all call sites and threads,
+/// so it is admitted directly inside immutable core `TermId` nodes.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalRuntimeId(pub u32);
 
-/// 指向所在 16K 分块（或只读 mmap 镜像）中连续 `[u32]` 变长负载的句柄（8 bytes, Copy）。
+/// Handle to a contiguous variable-length `[u32]` payload within its owning 16K chunk
+/// or read-only `mmap` image (8 bytes, `Copy`, zero padding).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtraSlice {
-    /// 块内或镜像内相对 `u32` 偏移；当 `len == 0` 时固定为 `0`。
+    /// Relative `u32` offset within the chunk or image; fixed to `0` whenever `len == 0`.
     pub start: u32,
-    /// `u32` 元素个数。
+    /// Number of `u32` words in the payload.
     pub len: u32,
 }
 
-/// 完整语义类型引用：不可变带洞 core + 引用端运行时替换（8 bytes, Copy）。
-/// `PartialEq`/`Eq`/`Hash` 同时比较 `core` 与 `env`：共享 `core` 绝不意味着完整类型相等！
+/// Complete semantic type reference: immutable holed core + reference-side runtime substitution
+/// (8 bytes, `Copy`, zero padding).
+/// `PartialEq`/`Eq`/`Hash` compare BOTH `core` and `env`: sharing `core` never implies full
+/// type equality!
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeRef {
@@ -92,12 +193,13 @@ pub struct TypeRef {
     pub env: RuntimeEnvId,
 }
 
-/// 零拷贝 mmap 合法标签列元素（全部 256 个位模式在 Rust 中皆合法，零无效判别值 UB）。
+/// Valid tag-column element for zero-copy `mmap` images.
+/// All 256 bit patterns are valid in Rust, eliminating invalid-discriminant UB on untrusted/raw bytes.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RawTag(pub u8);
 
-/// 语义域标签（非源码类型），与旧 `nir::Sort` 语义完全一致。
+/// Semantic domain sort (distinct from surface Flurry types), semantically identical to legacy `nir::Sort`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Sort {
@@ -107,37 +209,109 @@ pub enum Sort {
 }
 ```
 
-### 2.2 运行时 32-bit 位编码：`1+31` 分页虚拟地址空间
+#### Key Design Invariants of the Handle Layer
 
-`TermId` 在保持 **4 字节零开销 `?TermId` niche（`Type.size_of(TermId) == 4`、`Type.size_of(?TermId) == 4`、`Type.size_of(TypeRef) == 8`）** 的前提下，采用 **1+31 分页虚拟地址空间**（彻底消除旧 8+24 布局下 16.77M 单通道上限、127 上游镜像上限与全局 4 GiB `extra` 溢出风险）：
+1. **Zero-overhead `Opt*` niches**: Every `Opt*Id` (`OptTermId`, `OptSymId`, `OptDeclId`) reserves `u32::MAX` (`0xFFFF_FFFF`) as its `NONE` sentinel, keeping size at exactly 4 bytes (`size_of::<OptTermId>() == 4`). In Flurry's own ABI/type-system vocabulary, this guarantees `Type.size_of(TermId) == 4`, `Type.size_of(?TermId) == 4`, and `Type.size_of(TypeRef) == 8`.
+2. **Total validity of `RawTag(u8)` for zero-copy `mmap`**: Unlike a Rust `#[repr(u8)] enum`—where loading an unvalidated byte outside the declared discriminant set from a memory-mapped file would immediately trigger Undefined Behavior—`RawTag(pub u8)` makes all 256 byte values valid Rust values. Semantic validation of mounted `.flimg` sections checks tag bounds cleanly without risking UB even on corrupted disk images.
+3. **Strict `TypeRef` equality contract**: Deriving `PartialEq`, `Eq`, and `Hash` over both fields enforces at the Rust type level that two `TypeRef` values sharing a `core: TermId` but differing in `env: RuntimeEnvId` never compare structurally equal. A `TermId` alone represents a *template core* (suitable for layout caching or closed types when `env == RuntimeEnvId::EMPTY`), whereas a `TypeRef` represents a *complete semantic type at a specific use site*.
+4. **Canonical `ExtraSlice` empty representation**: Whenever `len == 0`, `start` MUST be set to `0`. This ensures bitwise-identical hashes and equality checks for empty slices without special-casing `len == 0` in every caller.
+
+#### Handle ABI & Sentinel Quick Reference
+
+| Handle Type | Size / Align | Representation | Sentinel / Reserved Value | On-Disk `.flimg` Counterpart |
+|---|---|---|---|---|
+| `TermId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | `0..64` pre-interned; `0xFFFF_FFFF` unused | `DiskTermId` (`1+31`) |
+| `OptTermId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | `NONE = 0xFFFF_FFFF` | `DiskOptTermId` |
+| `SymId` / `OptSymId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | `EMPTY = 0`, `NONE = 0xFFFF_FFFF` | `DiskSymId` (`1+31`) |
+| `RuntimeEnvId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | `EMPTY = 0` | `DiskRuntimeEnvId` (`1+31`) |
+| `DeclId` / `OptDeclId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | `NONE = 0xFFFF_FFFF` | `DiskDeclId` (`1+31`) |
+| `GlobalRuntimeId` | 4 B / 4 B | `#[repr(transparent)]` `u32` | Deterministic singleton index | Relocated via global-origin table |
+| `ExtraSlice` | 8 B / 4 B | `#[repr(C)] { start: u32, len: u32 }` | `len == 0 => start == 0` | Relative slice within image `ExtraSection` |
+| `TypeRef` | 8 B / 4 B | `#[repr(C)] { core: TermId, env: RuntimeEnvId }` | `env == 0` for closed types | `(DiskTermId, DiskRuntimeEnvId)` |
+| `RawTag` | 1 B / 1 B | `#[repr(transparent)]` `u8` | Active `0..=71` (tags `10`, `29` reserved; `72..=255` reserved) | Stored directly in `TermSection.tags` |
+| `Sort` | 1 B / 1 B | `#[repr(u8)]` enum | `0=Type`, `1=ComptimeValue`, `2=Runtime` | Packed 2-bit slots in `Function`/`TypeCore` |
+
+### 2.2 Runtime 32-Bit Bit Encoding: `1+31` Paged Virtual Address Space
+
+While preserving the 4-byte zero-overhead `?TermId` niche (`Type.size_of(TermId) == 4`, `Type.size_of(?TermId) == 4`, `Type.size_of(TypeRef) == 8`), `TermId` adopts a **`1+31` paged virtual address space**. This layout supersedes the earlier `8+24` `[lane:8 | idx:24]` partitioning and permanently eliminates three hard scalability ceilings of `8+24`:
+
+- the 16.77M-term per-lane ceiling (`2^24`),
+- the 127-upstream-image ceiling (`lane 128..254`), and
+- the global 4 GiB `extra` offset overflow hazard.
 
 ```text
 31  30                                                0
 +---+-------------------------------------------------+
-| 0 | 0..64 预驻留常量 | 64..2^31 本地可写 16K 分块 Slab |
+| 0 | 0..64 Pre-interned | 64..2^31 Local writable    |
+|   | constants/prims    | 16K-chunked Slab           |
 +---+-------------------------------------------------+
-| 1 | 2^31..2^32-2 只读 mmap .flimg 连续虚拟挂载空间   |
+| 1 | 2^31..2^32-2 Read-only mmap .flimg contiguous   |
+|   | virtual mount space                             |
 +---+-------------------------------------------------+
-  0xFFFF_FFFF = 未编码空值 niche（?TermId 零开销 null）
+  0xFFFF_FFFF = Unencoded null niche (zero-cost ?TermId null)
 ```
 
-| 虚拟地址区间 | 空间归属 | 容量 | 说明 |
+| Virtual Address Range | Space Ownership | Capacity | Operational Details |
 |---|---|---|---|
-| `0x0000_0000..0x0000_0040` (`0..64`) | **全局预驻留常量/基础类型** | 64 项 | `raw < 64` 单指令零访存 O(1) 判定（详见 §2.3） |
-| `0x0000_0040..0x8000_0000` (`64..2³¹`) | **本地可写 16K 分块 Slab** | 21.4 亿项（131,072 块） | 固定 `CHUNK_SHIFT = 14`（16,384 项/块），2 层无锁目录（128 × 1,024），每块独立 `extra` 缓冲；工作线程 `PoolLocal` 经 `AtomicU32` 每 16K 项领取一个独占块，与 31 位 `DiskHandle` 同宽 |
-| `0x8000_0000..0xFFFF_FFFF` (`2³¹..2³²-1`) | **只读 `mmap` `.flimg` 挂载空间** | 21.4 亿项（无限上游镜像） | `raw >= 0x8000_0000` 单指令判定；每个挂载镜像领取连续虚拟区间 `[term_base, term_end)`（`len = count - 64`），64K 粗粒度目录 O(1) 定位 |
-| `0xFFFF_FFFF` | **空值 Niche** | — | 未编码，供 `?TermId`、`?TypeId` 等零额外字节复用 |
+| `0x0000_0000..0x0000_0040` (`0..64`) | **Global pre-interned constants / primitives** | 64 entries | Single-instruction zero-memory-access `raw < 64` O(1) classification (see §2.3). |
+| `0x0000_0040..0x8000_0000` (`64..2³¹`) | **Local writable 16K-chunked Slab** | 2.14 billion entries (131,072 chunks) | Fixed `CHUNK_SHIFT = 14` (16,384 terms/chunk), 2-level lock-free directory (`128 × 1,024`), independent per-chunk `extra` buffer; worker `PoolLocal` claims one exclusive chunk per 16K terms via `AtomicU32`; exact same 31-bit payload width as `DiskHandle`. |
+| `0x8000_0000..0xFFFF_FFFF` (`2³¹..2³²-1`) | **Read-only `mmap` `.flimg` mount space** | 2.14 billion entries (unlimited upstream images) | Single-instruction `raw >= 0x8000_0000` classification; each mounted image claims a contiguous virtual interval `[term_base, term_end)` (`len = count - 64`), resolved in O(1) via a 64K coarse-grained directory. |
+| `0xFFFF_FFFF` | **Null Niche** | — | Never allocated to any valid term; reused with zero extra bytes by `?TermId`, `?TypeId`, and `OptTermId::NONE`. |
 
-> **跨镜像 O(1) / O(log M) 去重与 `.flimg` v5**：
-> - **结构前缀（`64..structural_end`）**：挂载时一次性规范化并将新增规范项注册进统一 64 分片表，后续 `intern` 与兄弟镜像挂载均以 **O(1)** 命中。
-> - **锚定项（`structural_end..count`）**：利用镜像单调递增且互不相交的 `[decl_base, decl_end)` 区间，按最大引用 `DeclId` 与最大已挂载子 `TermId` 直接定位唯一候选镜像（**O(log M)**），仅探测该单个镜像的只读 SIMD Swiss Table，彻底消除 O(M) 多镜像线性扫描。
-> - **`.flimg` v5**：单镜像项上限提升至 `2³¹`（`0x8000_0000`），且 `DeclTable` 记录（84 字节/条）将 ABI/内建符号索引从 `flags` 高 26 位迁出至独立 31 位字段 `abi_or_builtin_sym: u32`（`u32.MAX` 表示缺失）。
+#### Step-by-Step Address Decoding in `1+31` Space
 
-### 2.3 全局预驻留表（`TermId(0..64)` 与 `SymId(0)`、`RuntimeEnvId(0)`）
+Given any valid `id: TermId` (`raw = id.0`), resolving its backing storage takes at most two predictable branches and zero locks:
 
-索引 `0..64` 在 `SemanticPool::new()` 初始化时写入 `PoolLocal[0]` 的前 64 个槽位并写入对应 `Shard` 表，确保所有线程与所有 `.flimg` 镜像共享完全一致的固定 ID：
+1. **Null niche check (only when decoding `OptTermId`)**: `raw == 0xFFFF_FFFF` → `None`.
+2. **Bit-31 branch (`(raw & 0x8000_0000) == 0`)**:
+   - **Pre-interned fast check**: `raw < 64` → directly indexed from the static pre-interned chunk (slot `0..64`), often answered without touching memory at all for tag/sort/primitive queries.
+   - **Local writable slab (`64..2^31`)**:
+     - `chunk_idx = raw >> 14` (range `0..131,072`, with chunk `0` holding pre-interned slots `0..64` followed by normal local slots `64..16,384`),
+     - `in_chunk = raw & 0x3FFF` (`0..16,383`),
+     - Two-level lock-free directory lookup: `l1 = chunk_idx >> 10` (`0..127`), `l2 = chunk_idx & 0x3FF` (`0..1,023`). Loading `dir_l1[l1]` (Acquire) then `dir_l2[l2]` (Acquire) yields the immutable `*const TermChunk` and its companion per-chunk `extra` slice.
+     - Because each 16K chunk owns its own independent `extra` buffer, `ExtraSlice.start` is strictly chunk-local, completely preventing 32-bit global `extra` offset exhaustion even across billions of terms.
+3. **Mounted read-only `.flimg` branch (`raw >= 0x8000_0000`)**:
+   - Compute `mount_off = raw - 0x8000_0000`.
+   - Index the 64K coarse-grained mount directory at `page = mount_off >> 16`.
+   - In the common case where one mounted image spans the entire 64K page, the directory entry directly yields `img_idx` in **O(1)**; if multiple small images share a 64K page boundary, a 1–3 entry bounded scan over the page's short image span identifies the unique image satisfying `img.term_base <= raw < img.term_end`.
+   - The on-disk term index is `disk_idx = (raw - img.term_base) + 64`, which indexes directly into the `mmap`-backed `TermSection` arrays.
 
-| `TermId` | 常量名 | 对应旧 `nir::Term` | `RawTag` | `data` |
+#### Concrete Hex-Level Decoding Walkthrough (`1+31` Address Space)
+
+The table below traces four concrete 32-bit handle values through the exact runtime decode path, illustrating zero-branch-miss classification and two-level directory indexing:
+
+| Raw `TermId` / `OptTermId` (hex) | Bit 31 | Branch Taken | Derived Coordinates | Resolved Backing Storage |
+|---|---|---|---|---|
+| `0x0000_0013` (`19`) | `0` | Pre-interned (`raw < 64`) | `slot = 19` | `TermId::U8` — answered directly without heap/directory traversal |
+| `0x0000_402A` (`16,426`) | `0` | Local writable slab (`64..2³¹`) | `chunk_idx = 16,426 >> 14 = 1`, `in_chunk = 42`, `l1 = 0`, `l2 = 1` | `dir_l1[0][1]` → `TermChunk[1]`, slot `42` + chunk `1`'s local `extra` |
+| `0x8000_0150` (`2³¹ + 336`) | `1` | Mounted `.flimg` space (`>= 2³¹`) | `mount_off = 336`, `page = 336 >> 16 = 0` → `img` (`term_base = 0x8000_0000`) | `disk_idx = (336 - 0) + 64 = 400` in `img`'s `mmap` `TermSection` |
+| `0xFFFF_FFFF` (`u32::MAX`) | `1` | Null niche (checked on `OptTermId`) | — | `None` — zero extra bytes over `TermId` |
+
+#### Cross-Image O(1) / O(log M) Deduplication and `.flimg` v5
+
+- **Structural prefix (`64..structural_end`)**: At mount time, this small prefix is canonicalized once and any newly introduced canonical terms are registered into the unified 64-shard table. Every subsequent `intern` call and sibling image mount hits in **O(1)**.
+- **Anchored terms (`structural_end..count`)**: Leveraging the strictly monotonic, mutually disjoint `[decl_base, decl_end)` ranges assigned to mounted images, the interner computes the maximum referenced `DeclId` and maximum mounted child `TermId` of a candidate `TermKey` to pinpoint the **single unique candidate image** in **O(log M)** (binary search over mounted image bounds, or O(1) from the 64K mount directory for child `TermId`s). Only that single image's read-only SIMD SwissTable is probed—completely eliminating O(M) linear scans across mounted images.
+- **`.flimg` v5 format upgrades**: Raises the per-image term capacity to `2³¹` (`0x8000_0000`), matching the 31-bit local address space, and widens each `DeclTable` record to **84 bytes/entry**, moving the ABI/builtin symbol index out of the upper 26 bits of `flags` into a dedicated 31-bit field `abi_or_builtin_sym: u32` (`u32::MAX` denotes absence).
+
+```text
+Multi-package DAG mounting trace (builtin → std → json_kit → app):
+  1. Mount `builtin.flimg`:  decl_range=[0..620),    term_base=0x8000_0000, structural_end=142
+       -> 78 structural terms canonicalized (<0.02 ms); 3,400 anchored terms zero-copy mapped (3,478 = 0x0D96 total).
+  2. Mount `std.flimg`:      decl_range=[620..3900), term_base=0x8000_0D96, structural_end=410
+       -> 346 structural terms canonicalized (<0.05 ms); duplicate `*u8` / `fn(usize) -> void`
+          collapse into existing `builtin` / shard TermIds in `std.structural_remap`.
+       -> 28,500 anchored terms (`Vec`, `String`, `DefaultAllocator`, ...) zero-copy mapped (28,846 = 0x70AE total).
+  3. Mount `json_kit.flimg`: decl_range=[3900..4750), term_base=0x8000_7E44, structural_end=290
+       -> 226 structural terms canonicalized; 9,100 anchored terms (`JsonDoc`, `JsonValue`,
+          `Vec<JsonValue, ...>`) zero-copy mapped.
+  4. Local `app` slab writes start cleanly at `TermId(64)` (`0x0000_0040`) with zero collisions.
+```
+
+### 2.3 Global Pre-Interned Table (`TermId(0..64)`, `SymId(0)`, and `RuntimeEnvId(0)`)
+
+Indices `0..64` are populated deterministically during `SemanticPool::new()` into the first 64 slots of `PoolLocal[0]` (chunk 0) and registered into their corresponding `Shard` tables. Every worker thread and every `.flimg` image shares these exact fixed `TermId` values, enabling zero-memory-access equality checks, zero-hash interning fast paths, and invariant disk encoding:
+
+| `TermId` | Constant Name | Legacy `nir::Term` | `RawTag` | `data` |
 |---:|---|---|---|---|
 | `0` | `TermId::TYPE` | `Primitive(Type)` | `Primitive` | `0` |
 | `1` | `TermId::OBJECT` | `Primitive(Object)` | `Primitive` | `1` |
@@ -157,7 +331,7 @@ pub enum Sort {
 | `19..=23` | `U8`, `U16`, `U32`, `U64`, `U128` | `Primitive(U8..U128)` | `Primitive` | `19..=23` |
 | `24..=25` | `ISIZE`, `USIZE` | `Primitive(Isize / Usize)` | `Primitive` | `24..=25` |
 | `26..=29` | `F16`, `BF16`, `F32`, `F64` | `Primitive(F16..F64)` | `Primitive` | `26..=29` |
-| `30..=34` | `CLOSURE_CONTEXT_TYPE`, `EFFECT_ROW_TYPE`, `ERROR_ROW_TYPE`, `REACHABILITY_TYPE`, `ANY_TYPE` | 5 个域标记类型 | `DomainMarker` | `0..=4` |
+| `30..=34` | `CLOSURE_CONTEXT_TYPE`, `EFFECT_ROW_TYPE`, `ERROR_ROW_TYPE`, `REACHABILITY_TYPE`, `ANY_TYPE` | 5 domain marker types | `DomainMarker` | `0..=4` |
 | `35..=39` | `BV1`, `BV8`, `BV16`, `BV32`, `BV64` | `Primitive(BitVec(1/8/16/32/64))` | `PrimitiveBitVec` | `1/8/16/32/64` |
 | `40` | `TermId::VAL_UNIT` | `Term::Unit` | `ValUnit` | `0` |
 | `41..=42` | `VAL_FALSE`, `VAL_TRUE` | `Term::Bool(false / true)` | `ValBool` | `0 / 1` |
@@ -168,31 +342,52 @@ pub enum Sort {
 | `49` | `TermId::TY_EMPTY_TUPLE` | `Term::Tuple([])` | `Tuple` | `0` (`len=0`) |
 | `50..=51` | `TY_PTR_U8`, `TY_PTR_VOID` | `Pointer(U8 / Void)` | `Pointer` | `19 / 9` |
 | `52..=54` | `TY_OPT_USIZE`, `TY_OPT_BOOL`, `TY_OPT_U8` | `Optional(Usize / Bool / U8)` | `Optional` | `25 / 2 / 19` |
-| `55..=63` | 保留槽位（未来高频基元） | — | — | — |
+| `55..=63` | Reserved slots (future high-frequency primitives) | — | — | — |
 
-同样，`SymId::EMPTY = SymId(0)`（空串 `""`）、`RuntimeEnvId::EMPTY = RuntimeEnvId(0)`（零洞替换）、`TypeRef::from_closed(core) = TypeRef { core, env: RuntimeEnvId::EMPTY }`。
+Companion global zero sentinels:
 
-### 2.4 持久化 `1+31` 位置无关句柄与零拷贝 `mmap` 规范化协议
+- `SymId::EMPTY = SymId(0)` — the canonical empty UTF-8 string `""`.
+- `RuntimeEnvId::EMPTY = RuntimeEnvId(0)` — the canonical zero-hole runtime substitution vector.
+- `TypeRef::from_closed(core) = TypeRef { core, env: RuntimeEnvId::EMPTY }` — zero-cost constructor for closed types (including all primitives and global-singleton allocator instantiations).
 
-遵循 `docs/compilation/dod-and-parallelism.md`（§一.1 与 §二），落盘 `.flimg` 文件中**绝不出现**进程内线程号 `lane` 或临时 `DeclId`，而是使用 **`1+31` 位置无关句柄**（`DiskTermId`、`DiskDeclId`、`DiskSymId`、`DiskRuntimeEnvId`）：
+**Reserved slots `55..=63` contract**: Unassigned slots in `55..=63` are reserved for future high-frequency primitives. No runtime interning path may allocate general dynamic terms into `0..64`; dynamic allocation always starts at `PREINTERNED_COUNT = 64`. Any future assignment of slots `55..=63` bumps the `.flimg` format minor/major version so cached images never misinterpret pre-interned IDs.
+
+### 2.4 Persistent `1+31` Position-Independent Handles and Zero-Copy `mmap` Canonicalization Protocol
+
+Following [`docs/compilation/dod-and-parallelism.md`](../dod-and-parallelism.md) (§1.1 and §2), persisted `.flimg` files **never** encode process-local thread IDs, chunk numbers, memory addresses, or transient `DeclId`s. Instead, every serialized reference uses a **`1+31` position-independent disk handle** (`DiskTermId`, `DiskDeclId`, `DiskSymId`, `DiskRuntimeEnvId`):
 
 ```text
 31  30                                                0
 +---+-------------------------------------------------+
-| 0 | 本镜像内部密集索引（0..64 为全局预驻留，64..N 本包）  |
+| 0 | Dense local index within this image             |
+|   | (0..64 global pre-interned, 64..N this package) |
 +---+-------------------------------------------------+
-| 1 | 本镜像头部 ImportTable 下标（绑定至上游 128-bit 哈希） |
+| 1 | Index into this image header's ImportTable      |
+|   | (bound to upstream 128-bit content hash)        |
 +---+-------------------------------------------------+
 ```
 
-**跨多 `.flimg` 镜像的全局唯一性保证（零重复 `TermId`、零拷贝热数据）**：
+#### Global Uniqueness Across Multiple `.flimg` Images (Zero Duplicate `TermId`s, Zero-Copy Hot Data)
 
-利用 Flurry 包依赖图的严格 **DAG 单向性**（`builtin → meta → build → attrs → std → json_kit → app`），写入 `.flimg` 时将本包 `TermSection` 拓扑排序为两个连续区间：
+Flurry's package dependency graph is a strict **directed acyclic graph (DAG)**:
 
-1. **`[64 .. structural_end)` — 纯结构 / 无本包声明锚定项**（如 `*u8`、`?usize`、`fn(usize) -> void`，所有传递叶节点均属于基元或上游包）：每包通常仅 **200–1,000 条**。挂载 `.flimg` 时仅对该极小前缀做一次规范化驻留（耗时 `< 0.1 ms`），填充只读侧表 `structural_remap: Box<[TermId]>`。
-2. **`[structural_end .. total_terms)` — 本包声明锚定项**（传递引用至少一个本包声明 `DeclId`，如 `JsonDoc`、`JsonValue`、`Vec<JsonValue, ...>`、本包函数签名，占整包 `TermSection` 的 **90%–95%**）：数学上**不可能**与任何上游包或兄弟包冲突！直接挂载为只读 `mmap` 镜像并分配连续虚拟区间 `[term_base, term_end)`（`live_raw = term_base + (disk - 64)`），**零字节拷贝、零解码、零修改映射页**！
+```text
+builtin ─▶ meta ─▶ build ─▶ attrs ─▶ std ─▶ json_kit ─▶ app
+```
 
-读取 `mmap` 镜像中任何子节点 `DiskTermId` 的内联解析函数仅 4 条指令级分支：
+When emitting a `.flimg` artifact, the serializer topologically orders the package's `TermSection` into two contiguous partitions:
+
+1. **`[64 .. structural_end)` — Purely Structural / Unanchored Terms**:
+   - Every term whose transitive leaf closure consists exclusively of pre-interned primitives or declarations imported from upstream packages (e.g., `*u8`, `?usize`, `fn(usize) -> void`, `*std.mem.Layout`).
+   - Because two sibling packages `A` and `B` (neither depending on the other) can independently synthesize the same structural term (such as `fn(*u8, usize) -> bool`), these terms could collide if mounted directly without canonicalization.
+   - In practice, this prefix is tiny: typically **200–1,000 entries per package**. At mount time, the loader canonicalizes only this prefix once through `SemanticPool::intern_term` (latency **`< 0.1 ms`**) and records the live `TermId` mapping in a compact read-only side table `structural_remap: Box<[TermId]>`.
+2. **`[structural_end .. total_terms)` — Package-Anchored Terms**:
+   - Every term that transitively references **at least one declaration `DeclId` defined by this package** (e.g., `JsonDoc`, `JsonValue`, `Vec<JsonValue, ...>`, this package's function signatures, nominal fields, and comptime call residuals).
+   - This partition represents **90%–95%** of a package's entire `TermSection`.
+   - **Mathematical Non-Collision Theorem**: Because the package graph is a DAG, no upstream package can name any declaration belonging to this package (that would create a cycle), and no sibling package can independently define a declaration with this package's identity. Therefore, no term in `[structural_end .. total_terms)` can ever be structurally equal to any term in any upstream or sibling `.flimg` image!
+   - The loader mounts this entire partition directly as a read-only `mmap` slice, assigns it a contiguous virtual interval `[term_base, term_end)` in the `2³¹..2³²-2` mount space (`live_raw = term_base + (disk - 64)`), and performs **zero byte copies, zero deserialization, and zero mutations to mapped pages**.
+
+Resolving any child `DiskTermId` stored inside an `mmap`-mounted image compiles down to a four-branch inline function with no heap access and no locks:
 
 ```rust
 #[inline(always)]
@@ -211,45 +406,90 @@ pub fn resolve_disk_term(&self, img: &MountedImage, raw: DiskTermId) -> TermId {
 }
 ```
 
-当工作线程动态 `intern(key)` 遇到一个引用上游包 `P`（已挂载为 `mmap` 镜像）的项、且在动态 `Shard` 表未命中时：
-- 根据 `key` 中引用声明/子项的最大单调区间宿主 `owner_img`（经 `[decl_base, decl_end)` 二分与 64K 目录 O(1) 定位），在 `owner_img` 的**只读静态 `mmap` SwissTable** 上用确定性 `stable_hash64` 做一次 SIMD 控制字节探测；
-- 若命中，直接返回该 `mmap` 的 `TermId(owner_img.term_base + (idx - 64))`，无需将 `owner_img` 全部条目预热到内存哈希表中！
+#### Read-Only `MountedImage` Descriptor Contract
 
-由此同时达成：① **冷启动零解码、按页调入（Demand Paging）**；② **全局任意 `TermId` 严格规范唯一（`a == b` O(1) 结构相等）**；③ **只读 `PROT_READ` 映射、内容寻址 `<hash>.flimg` 原子 `rename` 永不原地覆写，杜绝 `SIGBUS` UB**。
+Each mounted `.flimg` dependency exposes a compact immutable descriptor populated once during workspace initialization:
+
+```rust
+/// Read-only runtime view over a single `PROT_READ`-mapped upstream `.flimg` v5 artifact.
+pub struct MountedImage {
+    /// Contiguous virtual range `[term_base, term_end)` in `0x8000_0000..0xFFFF_FFFF`.
+    pub term_base: u32,
+    pub term_end: u32,
+    /// Disjoint monotonic declaration range `[decl_base, decl_end)` assigned to this package.
+    pub decl_base: u32,
+    pub decl_end: u32,
+    /// Upper bound of the purely structural prefix `[64..structural_end)`.
+    pub structural_end: u32,
+    /// Live `TermId`s resolved for `ImportTable` entries (`bit31 == 1`).
+    pub term_imports: Box<[TermId]>,
+    /// Live canonical `TermId`s for the small structural prefix `[64..structural_end)`.
+    pub structural_remap: Box<[TermId]>,
+    /// Zero-copy slices pointing directly into the read-only `mmap` backing buffer:
+    /// `tags: &[RawTag]`, `data: &[u32]`, `hashes: &[u64]`, `extra: &[u32]`, and static SwissTable.
+    pub mmap_view: FlimgTermView,
+}
+```
+
+#### On-Demand Resolution Against Mounted Upstream Images
+
+Suppose a worker thread compiling `app` dynamically calls `pool.intern_term(tid, key)` where `key` constructs a type anchored in an upstream package `P` (for instance, `Vec<JsonValue, DefaultAllocator, DefaultAllocator.default>`, anchored in `json_kit`), and the dynamic `Shard` table misses:
+
+1. **Owner-image localization**: Inspect the referenced `DeclId`s and child `TermId`s in `key`. Identify the highest package rank (via binary search over the monotonic `[decl_base, decl_end)` ranges and O(1) 64K directory lookup for mounted child `TermId`s). If the maximum rank belongs to a mounted image `owner_img` (not the current local package), then any pre-existing canonical instance of `key` can reside **only** in `owner_img` (never in any other mounted image).
+2. **Static `mmap` SwissTable probe**: Using the deterministic `full_hash = stable_hash64(key)`, probe `owner_img`'s read-only SIMD SwissTable directly in mapped memory via control-byte matching (`h2 = (full_hash & 0x7F) as u8`).
+3. **Hit vs. miss**:
+   - **Hit**: Return `TermId(owner_img.term_base + (idx - 64))` directly—without ever warming `owner_img`'s tens of thousands of entries into the in-memory dynamic `Shard` tables! Optionally cache hot hits in the shard if profiling warrants, while preserving the exact same canonical `TermId`.
+   - **Miss**: Proceed to the normal sharded local write path (§3.3 step 5) to allocate a new local `TermId` in the current package's writable slab.
+
+#### End-to-End Safety and Correctness Properties
+
+This protocol achieves three simultaneous guarantees:
+
+1. **Zero-decode cold startup & OS demand paging**: Only pages actually touched by active queries in the current compilation are faulted in by the OS kernel.
+2. **Global canonical uniqueness**: For every pair of live handles `a, b: TermId` anywhere in the compiler—whether pre-interned, dynamically interned on any thread, or mapped from any `.flimg` image—structural equality is strictly equivalent to integer equality (`a == b` in 1 CPU cycle).
+3. **Immunity to `SIGBUS` UB**: Mounted `.flimg` files are mapped read-only (`PROT_READ`), named by content address (`<hash>.flimg`), and published exclusively via atomic `rename(2)`—never overwritten or truncated in place while any reader holds a mapping.
 
 ---
 
-## 3. 分片并发 SoA 存储架构（`PoolLocal` + `Shard`）
+## 3. Sharded Concurrent SoA Storage Architecture (`PoolLocal` + `Shard`)
 
-### 3.1 总体内存结构
+### 3.1 Overall Memory Structure
 
-借鉴 Zig `InternPool.zig` 的“每线程私有写缓冲 + 2 的幂分片并发哈希表”架构，并在 Rust 下用**定长只追加分块（Fixed-Size Append-Only Chunks）**替换 Zig 的 Arena 倍增重分配，彻底消除扩容时的 `2x–3x` 泄漏内存与全局 `malloc` 锁竞争：
+Inspired by the per-thread write-buffer + power-of-two sharded concurrent hash-table design of Zig's `InternPool.zig`, `SemanticPool` adapts the architecture to Rust's aliasing and memory-safety model using **fixed-size append-only chunks** instead of doubling arena reallocations. Fixed-size chunks completely eliminate the `2x–3x` wasted dead capacity caused by geometric buffer growth, keep every published pointer stable for the lifetime of the pool without relocation, and remove global `malloc` lock contention from the hot path:
 
 ```rust
-/// 进程级并发语义驻留池，由 Fcu 持有（只读查询 `&SemanticPool` 全程无锁）。
+/// Process-level concurrent semantic interning pool owned by `Fcu`.
+/// All read-only queries through `&SemanticPool` are 100% lock-free.
 pub struct SemanticPool {
-    /// 按线程 ID 索引的私有写缓冲（最多 128 槽，按需延迟初始化）。
-    /// 写入严格归属单线程 `tid`；读取面向所有线程 100% 无锁。
+    /// Per-thread private write buffers indexed by thread ID (up to 128 slots, lazily initialized).
+    /// Writes strictly belong to single owner thread `tid`; reads are 100% lock-free across all threads.
     locals: Box<[PoolLocal]>,
 
-    /// 2 的幂分片表（默认 64 分片，覆盖 16–32 核并行写冲突率 < 2%）。
+    /// Power-of-two sharded tables (default 64 shards: <2% write contention across 16-32 cores).
     term_shards: Box<[Shard<TermId>]>,
     sym_shards: Box<[Shard<SymId>]>,
     env_shards: Box<[Shard<RuntimeEnvId>]>,
-    /// 纯 comptime 函数调用跨线程共享记忆化表（与 `03-body-ir-and-comptime.md` 对接）。
+    /// Cross-thread shared memoization table for pure comptime calls
+    /// (interfaces with `03-body-ir-and-comptime.md`).
     memo_shards: Box<[MemoShard]>,
 
-    /// 只读零拷贝挂载的上游 `.flimg` 镜像表（lane 128..254，启动挂载后只读）。
+    /// Read-only zero-copy mounted upstream `.flimg` image table (immutable after startup mounting).
     mounted_images: Box<[MountedImage]>,
 
-    /// 规范全局运行时单例注册表（如 `DefaultAllocator.default`、各 `static`）。
+    /// Registry of canonical global runtime singletons (e.g., `DefaultAllocator.default`, `static` items).
     global_runtimes: GlobalRuntimeRegistry,
 }
 ```
 
-### 3.2 每线程只追加分块 SoA（`PoolLocal`）
+#### Concurrency & Sharding Rationale
 
-每个 `PoolLocal` 按 64B 缓存行对齐，彻底杜绝跨核伪共享：
+- **Read-mostly workload profile**: During parallel elaboration of `complex/flurry`, >90% of `intern_*` calls hit already-interned terms, and 100% of type inspections (`tag`, `data`, `extra_slice`, `sort`, `stable_hash`, `sym_str`, `runtime_env`) are pure reads. Making the entire read surface lock-free (`&SemanticPool`) guarantees linear multi-core read scaling with zero atomic writes on read hits.
+- **64-shard write dispersion**: On a 16-core or 32-core machine, distributing write misses across 64 independent shards by `full_hash & 63` keeps per-shard lock collision probability below **2%** even during cold-start bursts, while keeping per-shard metadata compact.
+- **Immutability of `mounted_images`**: All upstream `.flimg` dependencies are mounted before parallel `UnitElab` workers begin, allowing `mounted_images` to be stored as a plain immutable `Box<[MountedImage]>` requiring zero synchronization during compilation.
+
+### 3.2 Per-Thread Append-Only Chunked SoA (`PoolLocal`)
+
+Each `PoolLocal` is aligned to a 64-byte cache line (`#[repr(C, align(64))]`) and segregates its cross-thread read directory from its thread-private write cursor onto distinct cache lines, eliminating false sharing between workers reading previously published terms and the owner thread appending new terms:
 
 ```rust
 pub const TERM_CHUNK_SHIFT: u32 = 12;
@@ -263,39 +503,41 @@ pub const MAX_EXTRA_CHUNKS: usize = 1 << (24 - EXTRA_CHUNK_SHIFT); // 1,024 chun
 pub const STR_CHUNK_SHIFT: u32 = 16;
 pub const STR_CHUNK_LEN: usize = 1 << STR_CHUNK_SHIFT;     // 65,536 bytes = 64 KiB / chunk
 
-/// 单个 Term 分块：冷热严格分离的 SoA 布局（总计 52 KiB）。
+/// Single Term chunk: strictly hot/cold separated SoA layout (52 KiB total).
 #[repr(C, align(64))]
 pub struct TermChunk {
-    /// 热列 1：1B 标签（4 KiB，单 64B 缓存行装 64 个标签）。
+    /// Hot column 1: 1-byte tags (4 KiB; 64 tags fit in a single 64-byte cache line).
     pub tags: [UnsafeCell<RawTag>; TERM_CHUNK_LEN],
-    /// 热列 2：4B 内联负载或本线程 extra 偏移（16 KiB，单 64B 缓存行装 16 个负载）。
+    /// Hot column 2: 4-byte inline payload or thread-local extra offset (16 KiB; 16 payloads/cache line).
     pub data: [UnsafeCell<u32>; TERM_CHUNK_LEN],
-    /// 冷列：8B 确定性 64-bit 结构哈希（32 KiB，独立页/缓存行，仅 intern/指纹查询触碰）。
+    /// Cold column: 8-byte deterministic 64-bit structural hash (32 KiB, separate pages/cache lines;
+    /// touched only during interning and fingerprint queries).
     pub hashes: [UnsafeCell<u64>; TERM_CHUNK_LEN],
 }
 
-/// 单个 Extra 分块：连续 `[u32]` 变长负载页（64 KiB）。
+/// Single Extra chunk: contiguous `[u32]` variable-length payload page (64 KiB).
 #[repr(C, align(64))]
 pub struct ExtraChunk {
     pub words: [UnsafeCell<u32>; EXTRA_CHUNK_LEN],
 }
 
-/// 每线程私有存储：读侧目录与写侧游标分置不同缓存行。
+/// Per-thread private storage: reader directory and writer cursor reside on separate cache lines.
 #[repr(C, align(64))]
 pub struct PoolLocal {
-    // --- 跨线程只读区（仅通过 Acquire 加载块指针，永不释放旧块直至 SemanticPool::drop）---
+    // --- Cross-thread read-only region (chunk pointers loaded via Acquire; never freed until SemanticPool::drop) ---
     term_chunks: Box<[AtomicPtr<TermChunk>; MAX_TERM_CHUNKS]>,
     extra_chunks: Box<[AtomicPtr<ExtraChunk>; MAX_EXTRA_CHUNKS]>,
-    /// 超过 64 KiB（> 16,384 u32）的超大不可变负载专用表（极少数大常量数组/长字符串）。
+    /// Dedicated table for oversized immutable payloads exceeding 64 KiB (> 16,384 u32s;
+    /// rare large constant arrays or long strings).
     large_extras: ChunkedImmutableVec<Box<[u32]>>,
-    /// SymId 元数据分块（每个 SymId 存储 `byte_start` + `byte_len`）与 64 KiB UTF-8 字节块。
+    /// `SymId` metadata chunks (each `SymId` stores `byte_start` + `byte_len`) and 64 KiB UTF-8 byte chunks.
     sym_meta_chunks: Box<[AtomicPtr<SymMetaChunk>; MAX_TERM_CHUNKS]>,
     sym_byte_chunks: Box<[AtomicPtr<ByteChunk>; MAX_EXTRA_CHUNKS]>,
     large_strings: ChunkedImmutableVec<Box<str>>,
-    /// RuntimeEnvId 分块（每条记录 `extra_offset: u32` + `len: u16` + `flags: u16` + 冷 `hash: u64`）。
+    /// `RuntimeEnvId` chunks (each entry stores `extra_offset: u32` + `len: u16` + `flags: u16` + cold `hash: u64`).
     env_chunks: Box<[AtomicPtr<EnvChunk>; MAX_TERM_CHUNKS]>,
 
-    // --- 单线程独占写游标区（独立 64B 缓存行，仅归属线程 tid 访问，无原子开销）---
+    // --- Single-thread exclusive write cursor region (isolated 64B cache line, owner tid only, zero atomics) ---
     write: CachePadded<UnsafeCell<PoolLocalCursor>>,
 }
 
@@ -308,75 +550,148 @@ struct PoolLocalCursor {
 }
 ```
 
-**连续切片与零 UAF 安全证明（Rust 内存模型 / Miri-Sound）**：
+#### Cache-Hierarchy Analysis of `TermChunk` (Hot/Cold SoA Split)
 
-1. **切片连续性保证**：写入 `len <= EXTRA_CHUNK_LEN` 的变长负载时，若当前 `ExtraChunk` 剩余空间 `< len`，直接将 `extra_len` 对齐到下一个块起始偏移 `(chunk_idx + 1) << EXTRA_CHUNK_SHIFT`（浪费均摊 `< 0.1%`），从而保证 `extra_slice(slice) -> &[u32]` 始终返回**单个块内的连续 Rust 切片**；若 `len > EXTRA_CHUNK_LEN`，写入 `large_extras` 并将 `ExtraSlice.start` 高位/长度路径导向该 `Box<[u32]>`。字符串 `SymId` 采用相同规则，确保 `pool.sym_str(sym) -> &str` 零拷贝返回不可变 `&str`。
-2. **Happens-Before 同步链**：
-   - 仅归属线程 `tid` 向 `PoolLocal[tid]` 追加写入（由 `PerThread<'fcu>` 独占 `&mut` 语义保证）。
-   - 分配新块时，写线程先完成块零初始化，再通过 `chunk_slot.store(ptr, Ordering::Release)` 发布指针。
-   - 写线程将 `tags`/`data`/`hashes`/`extra` 写完后，通过 `Shard` 槽位 `entry.value.store(id, Ordering::Release)`（或新表 `table.store(new_ptr, Ordering::Release)`）对外可见。
-   - 任意读线程拿到有效 `TermId` 后，按 `Acquire` 路径加载块指针并只读解引用对应下标；已发布槽位在 `SemanticPool` 整个生命周期内**永不修改、永不重分配、永不搬移**。
-   - 仅当整个 `SemanticPool` 拥有独占 `&mut self`（`Drop` 或静默 GC 点）时才统一释放所有块。
-   - **结论**：零数据竞争、零悬空指针、零读写锁、零全局 `malloc` 竞争。
+In an Array-of-Structures (AoS) layout `{ tag: u8, _pad: [u8; 3], data: u32, hash: u64 }` (16 bytes/entry), every type inspection (`pool.tag(id)`, `pool.sort(id)`, `pool.nominal_decl(id)`) drags 8 bytes of cold structural hash and 3 bytes of padding into L1d—wasting **68.75% of cache-line bandwidth** on bytes that type-checking and layout computation never touch.
 
-### 3.3 分片开放寻址表（`Shard<Id>`）并发协议
+By splitting `TermChunk` into three contiguous SoA arrays (`tags`: 4 KiB, `data`: 16 KiB, `hashes`: 32 KiB):
+
+- **64 tags** share a single 64-byte L1 cache line (`tags` occupies exactly one 4 KiB OS page per 4,096 terms).
+- **16 payloads** share a single 64-byte L1 cache line (`data` occupies four 4 KiB pages).
+- **Cold `hashes`** sit on completely disjoint 4 KiB pages (eight pages per chunk), touched exclusively during `intern_term`, hash-table rehashes, and fingerprint emission.
+
+#### Mapping `PoolLocal` Chunks onto the `1+31` Virtual Address Space
+
+Under the `1+31` virtual address space (§2.2), the same append-only chunked SoA mechanics scale seamlessly from per-lane `TERM_CHUNK_SHIFT = 12` to global chunk claiming at `CHUNK_SHIFT = 14` (16,384 terms/chunk, 131,072 chunks total in a 2-level `128 × 1,024` directory):
+
+- Each `PoolLocal` maintains an active local chunk pointer and bump cursor (`in_chunk_len: u32`).
+- Appending a term requires **zero global atomics** until the active chunk fills; only once every 16,384 terms does `PoolLocal` issue a single `fetch_add(1, Ordering::Relaxed)` on the global `next_chunk: AtomicU32` counter to claim the next exclusive chunk ID, allocate its `TermChunk` + paired `ExtraChunk` storage, and publish the chunk pointer into the 2-level lock-free directory with `Ordering::Release`.
+- Because `PoolLocal` exclusively owns every chunk it claims while writing, write cursors remain strictly thread-local with zero atomic overhead, while every published `TermId` lives in the unified `64..2^31` address space with no thread-ID bit field and no per-thread 16.77M ceiling.
+
+#### Contiguous Slice Guarantee and Zero-UAF Proof (Rust Memory Model / Miri-Sound)
+
+`SemanticPool` relies on interior mutability (`UnsafeCell` + `AtomicPtr` + `AtomicU32`) to avoid reader-writer locks. Soundness under Rust's memory model (including Stacked Borrows / Tree Borrows and Miri verification) is established by two strict invariants:
+
+1. **Contiguous Slice Invariant**:
+   - When writing a variable-length payload of length `len <= EXTRA_CHUNK_LEN`: if the active `ExtraChunk` has fewer than `len` remaining `u32` words, the writer advances `extra_len` directly to the start of the next chunk `(chunk_idx + 1) << EXTRA_CHUNK_SHIFT` (amortized slack waste **`< 0.1%`**). Consequently, `pool.extra_slice(slice) -> &[u32]` **always** returns a single contiguous Rust slice within one `ExtraChunk`, with no boundary-straddling copies.
+   - When `len > EXTRA_CHUNK_LEN` (> 64 KiB, e.g., huge comptime byte arrays or mega-tuples), the payload is allocated in `large_extras: ChunkedImmutableVec<Box<[u32]>>`, and `ExtraSlice.start` / length dispatch routes directly to that immutable `Box<[u32]>`.
+   - `SymId` strings obey the identical chunk-alignment and `large_strings: ChunkedImmutableVec<Box<str>>` fallback rule, guaranteeing that `pool.sym_str(sym) -> &str` returns a zero-copy immutable `&str` for every string of any length.
+
+2. **Formal Happens-Before Synchronization Chain**:
+
+```text
+Writer Thread (exclusive owner of PoolLocal[tid])          Reader Thread (any thread with &SemanticPool)
+=================================================          =============================================
+1. Allocate & zero-init new TermChunk / ExtraChunk
+2. chunk_slot.store(ptr, Release) ───────────┐
+3. Write tags[i], data[i], hashes[i], extra  │ (transitively ordered before step 4)
+4. Write *entry.hash_hi.get() = hash_hi      │
+5. entry.value.store(id, Release) ───────────┼─────────────▶ 6. raw = entry.value.load(Acquire)
+   (or shard.table.store(new_ptr, Release))  │               7. Read *entry.hash_hi.get()  [safe: HB 4→5→6]
+                                             └─────────────▶ 8. ptr = chunk_slot.load(Acquire)
+                                                             9. Read tags[i], data[i], extra [safe: HB 3→5→6 & 2→8]
+```
+
+- **Single-writer exclusivity**: Only owner thread `tid` ever writes to `PoolLocal[tid]`'s active cursor and unwritten slots, statically enforced by `PerThread<'fcu>` owning `&mut` access to its assigned `tid`.
+- **Write-once immutability**: Once slot `i` has been populated and published via step 5 (`Release`), its bytes in `tags`, `data`, `hashes`, `extra`, `sym_meta`, `sym_bytes`, and `env` are **never mutated, never reallocated, and never moved** for the entire lifetime of `SemanticPool`.
+- **Deferred deallocation**: All chunks and retired hash tables are freed **exclusively** when `SemanticPool` is dropped (`&mut self`) or at an explicit quiescent GC safepoint where no reader references exist.
+- **Conclusion**: Zero data races, zero dangling pointers, zero reader-writer locks, and zero global `malloc` contention—provably sound under Miri.
+
+### 3.3 Sharded Open-Addressing Table (`Shard<Id>`) Concurrency Protocol
+
+Each shard pairs a lock-free readable open-addressing table pointer with a mutex-protected writer state on an isolated cache line:
 
 ```rust
 #[repr(C)]
 pub struct ShardEntry {
-    /// 64-bit 确定性结构哈希的高 32 位（写入先于 `value` 的 Release，读取晚于 `value` 的 Acquire）。
+    /// High 32 bits of the 64-bit deterministic structural hash
+    /// (written strictly before `value`'s Release store; read strictly after `value`'s Acquire load).
     pub hash_hi: UnsafeCell<u32>,
-    /// 原子存储驻留 ID；`u32::MAX` 表示空槽。
+    /// Atomically stored interned ID; `u32::MAX` denotes an empty slot.
     pub value: AtomicU32,
 }
 
 #[repr(C)]
 pub struct ShardTable {
-    pub mask: u32, // capacity - 1（capacity 必为 2 的幂，初始 256）
+    pub mask: u32, // capacity - 1 (capacity is always a power of two, initial = 256)
     pub capacity: u32,
-    pub entries: [ShardEntry], // DST，单次对齐堆分配
+    pub entries: [ShardEntry], // Dynamically Sized Type (DST), single aligned heap allocation
 }
 
 #[repr(C, align(64))]
 pub struct Shard<Id> {
-    /// 读路径仅触碰此缓存行：单次 Acquire 指针加载，全程无锁。
+    /// Read path touches ONLY this cache line: single Acquire pointer load, 100% lock-free.
     table: CachePadded<AtomicPtr<ShardTable>>,
-    /// 写路径分片锁（仅未命中插入时竞争，按 `hash & (num_shards - 1)` 均匀分散至 64 路）。
+    /// Write-path shard mutex (contended only on insert misses; uniformly spread across 64 shards by `hash & 63`).
     mutate: CachePadded<parking_lot::Mutex<ShardWriteState>>,
     _marker: PhantomData<Id>,
 }
 
 struct ShardWriteState {
     len: u32,
-    /// 扩容退役的旧表，保持存活直至 `SemanticPool::drop` 或静默检查点，杜绝读侧 UAF。
-    /// 几何级数总和严格 `< 1.0x` 当前活跃表大小（全程序总计 `<= 4 MiB`）。
+    /// Retired tables from previous 2x resizes, kept alive until `SemanticPool::drop` or quiescent
+    /// safepoint to prevent reader UAF. Geometric series sum is strictly < 1.0x current live table size
+    /// (<= 4 MiB total across the whole program).
     retired: Vec<*mut ShardTable>,
 }
 ```
 
-**`SemanticPool::intern_term(tid: ThreadId, key: &TermKey) -> TermId` 执行流**：
+#### Complete 5-Step Execution Flow of `SemanticPool::intern_term(tid: ThreadId, key: &TermKey) -> TermId`
 
-1. **预驻留 O(1) 快路径**：对 30 种基元、`DomainMarker`、`ValUnit`、`ValBool`、`ValIntI32(0/1/-1)`、`ValString(EMPTY)` 等直接返回固定常量 `TermId(0..64)`，零哈希、零访存。
-2. **O(arity) 确定性哈希**：用固定种子 `xxh3_64` 对 `(RawTag, 立即字段, pool.stable_hash(child_i)...)` 计算 `full_hash: u64`。`shard_idx = (full_hash as usize) & (num_shards - 1)`，`hash_hi = (full_hash >> 32) as u32`。
-3. **无锁读探测（热路径，>90% 命中）**：
-   - `table = shard.table.load(Ordering::Acquire)`；
-   - 从 `slot = (hash_hi as usize) & table.mask` 线性探测：
-     - `raw = entry.value.load(Ordering::Acquire)`；
-     - 若 `raw == u32::MAX`：跳出探测（未命中）；
-     - 若 `*entry.hash_hi.get() != hash_hi`：继续下一槽（99.99999998% 过滤冲突）；
-     - 若 `self.term_matches_key(TermId(raw), key)`：**直接返回 `TermId(raw)`**！
-4. **按需 `mmap` 静态 SwissTable 探测**：若 `key` 归属某个已挂载上游 `.flimg` 镜像 `img`（由声明/子项最大包秩 O(1) 判定），直接用 `full_hash` 探测 `img.term_swiss_table`；若命中则记录/返回该 `mmap` `TermId`。
-5. **分片写慢路径**：
-   - 获取 `shard.mutate.lock()`；
-   - 重载 `table` 并二次探测（处理并发竞争写入）；若命中直接解锁返回；
-   - 在当前线程私有 `PoolLocal[tid]` 无锁追加 `extra` 与 `(tag, data, full_hash)`，得到 `new_id`；
-   - 若 `(len + 1) * 8 > capacity * 5`（负载因子 `> 62.5%`）：分配 2× 新 `ShardTable`、重散列旧项、填入 `new_id`、将旧表压入 `retired` 并 `shard.table.store(new_ptr, Ordering::Release)`；
-   - 否则原地写 `*entry.hash_hi.get() = hash_hi` 后执行 `entry.value.store(new_id.0, Ordering::Release)`；
-   - `len += 1`，释放分片锁并返回 `new_id`。
+1. **Pre-interned O(1) fast path**:
+   - Match the 30 primitives, 5 `DomainMarker`s, common `PrimitiveBitVec` widths (`1, 8, 16, 32, 64`), `ValUnit`, `ValBool`, `ValIntI32(0/1/-1)`, `ValString(SymId::EMPTY)`, `ValTuple([])`, `ClosureContextValue([])`, `Tuple([])`, `Pointer(U8/Void)`, and `Optional(Usize/Bool/U8)` directly to their fixed constants `TermId(0..64)`.
+   - Cost: **0 hashes, 0 shard lookups, 0 memory reads**.
+2. **O(arity) deterministic hashing**:
+   - Compute `full_hash: u64` using fixed-seed `xxh3_64` over `(RawTag, immediate fields, pool.stable_hash(child_i)...)`. Because every child `TermId` already caches its 64-bit structural hash in its cold column, hashing any composite term is strictly **O(arity)**—never recursive!
+   - Extract `shard_idx = (full_hash as usize) & (num_shards - 1)` and `hash_hi = (full_hash >> 32) as u32`.
+3. **Lock-free read probe (hot path, >90% hit rate)**:
+   - Load `table = shard.table.load(Ordering::Acquire)`.
+   - Linearly probe starting at `slot = (hash_hi as usize) & (table.mask as usize)`:
+     - Load `raw = entry.value.load(Ordering::Acquire)`.
+     - If `raw == u32::MAX`: slot is empty; break out of probe (cache miss).
+     - If `*entry.hash_hi.get() != hash_hi`: advance to `(slot + 1) & mask`. This 32-bit tag filter rejects **99.99999998%** (`1 - 2^-32`) of hash collisions without touching `TermChunk` or `ExtraChunk`!
+     - If `self.term_matches_key(TermId(raw), key)`: **immediately return `TermId(raw)`**.
+4. **On-demand `mmap` static SwissTable probe**:
+   - If `key` belongs to a mounted upstream `.flimg` image `img` (determined in O(1)/O(log M) by the maximum package rank of referenced declarations/children; see §2.4), probe `img.term_swiss_table` with `full_hash`.
+   - On hit, return the canonical `mmap` `TermId` directly without allocating local storage.
+5. **Sharded write slow path**:
+   - Acquire `let mut guard = shard.mutate.lock();`.
+   - **Double-checked re-probe**: Reload `table = shard.table.load(Ordering::Relaxed)` (synchronized by the mutex) and re-probe to detect whether another thread inserted the exact same `key` between step 3 and acquiring the lock. If found, unlock and return the winner's `TermId` immediately—guaranteeing zero duplicate interned terms.
+   - **Append to thread-private storage**: Write variable-length words to `PoolLocal[tid]`'s `extra` buffer and `(tag, data, full_hash)` to `PoolLocal[tid]`'s `TermChunk`, obtaining `new_id: TermId`.
+   - **Load-factor check & lock-free resize**:
+     - If `(guard.len + 1) * 8 > table.capacity * 5` (load factor `> 62.5%`):
+       1. Allocate a new `ShardTable` at `2 * table.capacity` (all `value` slots initialized to `u32::MAX`).
+       2. Rehash every occupied entry from the old table into the new table, plus insert `(hash_hi, new_id)`.
+       3. Push the old table pointer onto `guard.retired`.
+       4. Publish `shard.table.store(new_ptr, Ordering::Release)`.
+     - Otherwise (in-place insertion into the empty slot found during re-probe):
+       1. Write `*entry.hash_hi.get() = hash_hi`.
+       2. Publish `entry.value.store(new_id.0, Ordering::Release)`.
+   - Increment `guard.len += 1`, release `shard.mutate`, and return `new_id`.
 
-### 3.4 确定性 S-Expression `Display` 适配器（符合 `AGENTS.md` §5）
+#### Concurrent Resize Safety Analysis
 
-所有句柄仅携带上下文适配器格式化，输出为标准 Lisp 风格 S-expression，**绝不输出 `tid`/`lane`、哈希值或内存地址**，保证单线程与多线程输出逐字节一致：
+Consider Reader R loading `old_table` via `Acquire` immediately before Writer W doubles the shard table and stores `new_table` via `Release`:
+
+- `old_table` is never mutated after W begins cloning it into `new_table`, and `old_table` remains live inside `guard.retired` until `SemanticPool::drop`.
+- Therefore, R continues probing `old_table` safely with zero risk of UAF or torn reads.
+- If R misses an entry that W concurrently inserted only into `new_table`, R falls through to step 5, acquires `shard.mutate`, reloads `new_table`, and immediately hits W's entry during the double-checked re-probe—never creating a duplicate `TermId`.
+
+#### Deterministic `stable_hash64` Composition and Multi-Threaded Edge-Case Matrix
+
+Why must `SemanticPool` hash every child by `pool.stable_hash(child_i)` rather than by raw integer `child_i.0`? Because raw `TermId` numbers depend on worker scheduling order and image mount offsets (`term_base`), whereas `stable_hash64` is a pure structural Merkle hash over `(RawTag, canonical immediate fields, child stable_hashes..., canonical DeclId/SymId content)`. This structural invariance guarantees that a dynamically constructed `TermKey` on worker thread 7 produces the **exact same 64-bit hash** stored inside an upstream `.flimg` image's prebuilt read-only SIMD SwissTable—enabling zero-warming cross-image O(1) probes!
+
+| Concurrent Edge Case | Synchronizing Mechanism | Safety & Uniqueness Outcome |
+|---|---|---|
+| Two workers concurrently intern the exact same unseen `TermKey` | Both map to the same `shard_idx = full_hash & 63` and serialize on `shard.mutate.lock()` | Winner allocates in its `PoolLocal` and publishes via `Release`; loser finds winner's `TermId` on double-checked re-probe and returns it without allocating |
+| Reader probes shard while writer executes 2× rehash | `shard.table.load(Acquire)` vs. `shard.table.store(new_ptr, Release)`; old table pushed to `guard.retired` | Reader finishes probing immutable `old_table` with zero UAF; on miss, re-probes `new_table` under `mutate` lock |
+| Worker exhausts active 16K term chunk (`in_chunk_len == 16,384`) | Single `next_chunk.fetch_add(1, Relaxed)` + zero-init + 2-level directory `Release` store | Other threads never observe the new chunk until a `TermId` referencing it is published through a `Shard` `Release` store |
+| Oversized payload (`len > EXTRA_CHUNK_LEN`, > 64 KiB) | Routed to append-only `large_extras: ChunkedImmutableVec<Box<[u32]>>` (same for `large_strings`) | `pool.extra_slice(slice)` / `pool.sym_str(sym)` still return single contiguous slices without chunk splitting |
+| Unbounded hash collision (`hash_hi` matches distinct key) | Full structural comparison `self.term_matches_key(TermId(raw), key)` after `hash_hi` filter | Exact equality verified before returning `TermId(raw)`; linear probing advances to next slot on rare 32-bit `hash_hi` collision |
+
+### 3.4 Deterministic S-Expression `Display` Adapters (Compliant with `AGENTS.md` §5)
+
+Handles alone carry opaque integer indices that depend on thread scheduling order. To guarantee byte-for-byte deterministic diagnostics, IR dumps, and golden test snapshots regardless of worker count or scheduling order, all public formatting goes through pool-contextual S-expression adapters that **never print `tid`/`lane`, raw `TermId` numbers, hash values, or memory addresses**:
 
 ```rust
 pub struct TermDisplay<'a>(pub &'a SemanticPool, pub TermId);
@@ -384,222 +699,588 @@ pub struct TypeRefDisplay<'a>(pub &'a SemanticPool, pub TypeRef);
 pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 ```
 
-例如：
+Example formatted output (canonical Lisp-style S-expression):
+
 ```lisp
 (type-ref
   (core (nominal (head (decl 412)) (arguments (primitive u8) (nominal (head (decl 88)) (arguments ())) (hole (index 0) (sort runtime)))))
   (env (slot 0 (local (owner 19) (binding 3)))))
 ```
 
+#### Canonical S-Expression Grammar Contract
+
+| Adapter / Construct | Canonical S-Expression Form | Forbidden Fields |
+|---|---|---|
+| `TypeRefDisplay` (closed, `env == EMPTY`) | `(type-ref (core <term>) (env ()))` | Raw `TermId` / `RuntimeEnvId` integers |
+| `TypeRefDisplay` (with holes) | `(type-ref (core <term>) (env (slot 0 <atom>) ...))` | Thread IDs, chunk indices, pointers |
+| `RuntimeAtom::Global` | `(global <canonical-path-or-id>)` | Process-local addresses |
+| `RuntimeAtom::Rigid` / `Bound` | `(rigid (decl <id>))` / `(bound (depth <d>) (index <i>))` | Transient `MetaId` |
+| `RuntimeAtom::Local` / `Field` | `(local (owner <unit>) (binding <slot>))` / `(field (base <idx>) (index <f>))` | Unnormalized caller `RuntimeId` |
+| `TermDisplay` (`Nominal` / `NormalForm*`) | `(nominal (head (decl <id>)) (arguments ...))` / `(normal-form (sort <s>) (head (decl <id>)) (arguments ...))` | `stable_hash64` or shard slot numbers |
+
+Every `DeclId` emitted in canonical dumps is deterministically assigned by the package/module topological order defined in [`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md), ensuring that single-threaded and 32-threaded compilations produce identical S-expressions byte for byte.
+
 ---
 
-## 4. 全部 62 种 `nir::Term` 变体的完整 SoA 编码表
+## 4. Complete SoA Encoding Table for All 62 `nir::Term` Variants
 
-> **严格遵守 `AGENTS.md` §5 语义禁令**：
-> 1. **零特判原则**：`Tuple` 与 `meta.List<Type>` **绝不**拥有专用 `RawTag`、专用参数槽或特殊展开规则！`Tuple<...Es: meta.List<Type>>` 与所有用户定义的 normal-form 类型一样，统一编码为 `RawTag::NormalFormType { head: TupleDeclId, args: [ValNominal { ty: NormalFormType(ListDeclId, [TYPE]), variant: NONE, fields: [...] }] }`，normal-form 头永不展开。
-> 2. **禁止调用点 `RuntimeId` 入池**：旧 `Term::Runtime(RuntimeId)` 被拆分为规范全局单例 `RawTag::RuntimeGlobal(GlobalRuntimeId)` 与抽象模板洞 `RawTag::Hole(index, Runtime)`（具体局部绑定移至 `TypeRef.env: RuntimeEnvId`）。
-> 3. **安全零拷贝**：`RawTag(u8)` 仅使用 `0..=71`（72 个标签，184 个编码保留），所有 `extra` 字段均为无填充 little-endian `u32`。
+> **Strict Compliance with [`AGENTS.md` §5](../../../AGENTS.md) Semantic Prohibitions**:
+> 1. **Zero Special-Casing Principle**: `Tuple` and `meta.List<Type>` **must never** receive dedicated `RawTag`s, special NF parameter slots, or special expansion rules! `Tuple<...Es: meta.List<Type>>` is encoded identically to every user-defined normal-form type as `RawTag::NormalFormType { head: TupleDeclId, args: [ValNominal { ty: NormalFormType(ListDeclId, [TYPE]), variant: NONE, fields: [...] }] }`, and normal-form heads never expand.
+> 2. **Ban on Call-Site `RuntimeId` in the Pool**: Legacy `Term::Runtime(RuntimeId)` is split into canonical global singletons (`RawTag::RuntimeGlobal(GlobalRuntimeId)`) and abstract template holes (`RawTag::Hole(index, Runtime)`), while concrete local bindings live exclusively in `TypeRef.env: RuntimeEnvId`.
+> 3. **Safe Zero-Copy Encoding**: `RawTag(u8)` uses values `0..=71` (72 tag codes, with 184 values reserved; note that legacy tags `10` and `29` are intentionally unassigned/reserved so tag numbers remain ABI-stable). Every `extra` field is unpadded little-endian `u32`.
 
-### 4.1 完整映射表（覆盖 `compiler/nir/src/types.rs:492-717` 全部 62 变体）
+### 4.1 Complete Mapping Table (Covering All 62 Variants in `compiler/nir/src/types.rs:492-717`)
 
-| # | 旧 `nir::Term` 变体 | `RawTag(u8)` 编码 | `data: u32` 含义 | `extra: [u32]` 布局（`0` 表示零 extra 负载） | 备注 / 规范化不变量 |
+| # | Legacy `nir::Term` Variant | `RawTag(u8)` Code | `data: u32` Meaning | `extra: [u32]` Layout (`0` = zero extra payload) | Notes / Canonicalization Invariants |
 |---:|---|---|---|---|---|
-| 1a | `Primitive(Type..F64)` (30 种) | `0` `Primitive` | `prim_id: u32 (0..29)` | `0` | 全部预驻留于 `TermId(0..30)` |
-| 1b | `Primitive(BitVec(w))` | `1` `PrimitiveBitVec` | `width: u32` | `0` | `w ∈ {1,8,16,32,64}` 预驻留于 `35..39` |
-| 17-21 | `ClosureContextType` / `EffectRowType` / `ErrorRowType` / `ReachabilityType` / `AnyType` | `2` `DomainMarker` | `kind: u32 (0..4)` | `0` | 预驻留于 `TermId(30..35)` |
-| 33 | `Optional(Box<Term>)` | `3` `Optional` | `inner: TermId` | `0` | 单层可观测，绝不扁平化 |
-| 34 | `Pointer(Box<Term>)` | `4` `Pointer` | `inner: TermId` | `0` | `Pointer(U8/Void)` 预驻留 |
-| 35 | `Lift(Box<Term>)` | `5` `Lift` | `inner: TermId` | `0` | 运行时依赖域包装 |
-| 36 | `ComptimeFunction(Box<Term>)` | `6` `ComptimeFunction` | `inner: TermId` | `0` | `inner` 必为 `Function` |
-| 38 | `UnsafeFunction(Box<Term>)` | `7` `UnsafeFunction` | `inner: TermId` | `0` | 不可与 `PureFunction` 嵌套 |
-| 39 | `PureFunction(Box<Term>)` | `8` `PureFunction` | `inner: TermId` | `0` | 不可与 `UnsafeFunction` 嵌套 |
-| 37 | `NormalFormFunction(inner)` | `9` `NfFn` | `inner: TermId` | `0` | 由内部函数签名描述收集参数，旧标签 `10` 保留不用 |
-| 14a | `Nominal { decl, args: [] }` | `11` `NominalNullary` | `decl: DeclId` | `0` | **高频零 extra 快路径**（`Layout`/`AllocErr` 等） |
-| 14b | `Nominal { decl, args }` (`len>0`) | `12` `Nominal` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | 结构体/枚举/Newtype 通用实例化 |
-| 15a | `TraitObject { iface, args: [] }` | `13` `TraitObjNullary` | `interface: DeclId` | `0` | `dyn Trait` 零参数快路径 |
-| 15b | `TraitObject { iface, args }` | `14` `TraitObj` | `extra_idx` | `[interface: DeclId, len: u32, args: TermId[len]]` | 永不展开，固定 2-word 表示 |
-| 16a | `NormalForm { head, Type, args }` | `15` `NormalFormType` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | **通用 NF 头（含 `Tuple`/`List`/`Array` 及用户 NF）** |
-| 16b | `NormalForm { head, ComptimeValue, args }` | `16` `NormalFormValue` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
-| 16c | `NormalForm { head, Runtime, args }` | `17` `NormalFormRuntime` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
-| 40 | `Function { parameters, result }` | `18` `Function` | `extra_idx` | `[result: TermId, param_len: u32, param_tys: TermId[param_len], packed_sorts: u32[ceil(param_len/16)], (abi: SymId, (collector_bits: u32[]?, flags: u32)?)?]` | 每参数 2-bit `Sort`，引入 1 层 de Bruijn 帧 |
-| 2 | `ErrorResult { errors, result }` | `19` `ErrorResult` | `extra_idx` | `[result: TermId, err_len: u32, errors: TermId[err_len]]` | 构造期扁平化嵌套、去重、按规范序排序；空行退化为 `result` |
-| 3 | `DeferredErrorResult { errors, result }` | `20` `DeferredErrorResult` | `extra_idx` | `[errors_list: TermId, result: TermId]` | 已知错误层外提至外层 `ErrorResult` |
-| 7 | `Computation { effects, result }` | `21` `Computation` | `extra_idx` | `[result: TermId, op_count: u32, (op_decl: DeclId, arg_len: u32, args: TermId[arg_len])*]` | 保留 handler 层次顺序，不无证据去重 |
-| 23 | `ContextualClosure { context, sig }` | `22` `ContextualClosure` | `extra_idx` | `[context: TermId, signature: TermId]` | 空上下文归约至 `signature` |
-| 24 | `Closure { environment, signature }` | `23` `Closure` | `extra_idx` | `[signature: TermId, env_len: u32, env: TermId[env_len]]` | 保持捕获类型顺序 |
-| 22 | `ClosureContextValue(Vec<Term>)` | `24` `ClosureContextValue` | `extra_idx` | `[len: u32, tys: TermId[len]]` | `len == 0` 预驻留于 `TermId(48)` |
-| 25 | `Tuple(Vec<Term>)` | `25` `Tuple` | `extra_idx` | `[len: u32, items: TermId[len]]` | 仅内部积视图/遗留前端；不替代 `NormalFormType(Tuple)` |
-| 26 | `Record(Vec<(String, Term)>)` | `26` `Record` | `extra_idx` | `[len: u32, (name: SymId, ty: TermId)[len]]` | 保留声明字段顺序 |
-| 4 | `FieldType { subject, field }` | `27` `FieldType` | `extra_idx` | `[subject: TermId, field: TermId]` | 闭合 `Record` + `ValSymbol` 立即归约 |
-| 5 | `VariantFieldType { subj, var, fld }` | `28` `VariantFieldType` | `extra_idx` | `[subject: TermId, variant: TermId, field: TermId]` | 符号枚举变体字段投影 |
-| 8 | `AssociatedType { origin, args, subj }` | `30` `AssociatedType` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, args: TermId[arg_len]]` | 记录查询，不记录选中实现 |
+| 1a | `Primitive(Type..F64)` (30 kinds) | `0` `Primitive` | `prim_id: u32 (0..29)` | `0` | All pre-interned at `TermId(0..30)` |
+| 1b | `Primitive(BitVec(w))` | `1` `PrimitiveBitVec` | `width: u32` | `0` | `w ∈ {1,8,16,32,64}` pre-interned at `35..39` |
+| 17-21 | `ClosureContextType` / `EffectRowType` / `ErrorRowType` / `ReachabilityType` / `AnyType` | `2` `DomainMarker` | `kind: u32 (0..4)` | `0` | Pre-interned at `TermId(30..35)` |
+| 33 | `Optional(Box<Term>)` | `3` `Optional` | `inner: TermId` | `0` | Single-layer observable; never flattened (`??T != ?T`) |
+| 34 | `Pointer(Box<Term>)` | `4` `Pointer` | `inner: TermId` | `0` | `Pointer(U8/Void)` pre-interned at `50..51` |
+| 35 | `Lift(Box<Term>)` | `5` `Lift` | `inner: TermId` | `0` | Runtime-dependent domain wrapper (`lift T`) |
+| 36 | `ComptimeFunction(Box<Term>)` | `6` `ComptimeFunction` | `inner: TermId` | `0` | `inner` must be `Function` |
+| 38 | `UnsafeFunction(Box<Term>)` | `7` `UnsafeFunction` | `inner: TermId` | `0` | Must not nest with `PureFunction` |
+| 39 | `PureFunction(Box<Term>)` | `8` `PureFunction` | `inner: TermId` | `0` | Must not nest with `UnsafeFunction` |
+| 37 | `NormalFormFunction(inner)` | `9` `NfFn` | `inner: TermId` | `0` | Collector parameters described by inner `Function` signature; legacy tag `10` reserved/unused |
+| 14a | `Nominal { decl, args: [] }` | `11` `NominalNullary` | `decl: DeclId` | `0` | **High-frequency zero-extra fast path** (`Layout`, `AllocErr`, `SystemAllocator`, etc.) |
+| 14b | `Nominal { decl, args }` (`len>0`) | `12` `Nominal` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | General struct / enum / newtype instantiation |
+| 15a | `TraitObject { iface, args: [] }` | `13` `TraitObjNullary` | `interface: DeclId` | `0` | Zero-argument `dyn Trait` fast path |
+| 15b | `TraitObject { iface, args }` | `14` `TraitObj` | `extra_idx` | `[interface: DeclId, len: u32, args: TermId[len]]` | Never expanded; fixed 2-word representation |
+| 16a | `NormalForm { head, Type, args }` | `15` `NormalFormType` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | **Universal NF head (covers `Tuple`, `List`, `Array`, and all user NFs)** |
+| 16b | `NormalForm { head, ComptimeValue, args }` | `16` `NormalFormValue` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | Head never expands |
+| 16c | `NormalForm { head, Runtime, args }` | `17` `NormalFormRuntime` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | Head never expands |
+| 40 | `Function { parameters, result }` | `18` `Function` | `extra_idx` | `[result: TermId, param_len: u32, param_tys: TermId[param_len], packed_sorts: u32[ceil(param_len/16)], (abi: SymId, (collector_bits: u32[]?, flags: u32)?)?]` | 2-bit `Sort` per parameter; introduces 1 de Bruijn binder frame (FLIM v8 tail below) |
+| 2 | `ErrorResult { errors, result }` | `19` `ErrorResult` | `extra_idx` | `[result: TermId, err_len: u32, errors: TermId[err_len]]` | Flattens nesting, deduplicates, and canonically sorts on construction; empty row collapses to `result` |
+| 3 | `DeferredErrorResult { errors, result }` | `20` `DeferredErrorResult` | `extra_idx` | `[errors_list: TermId, result: TermId]` | Known error layers hoisted into enclosing `ErrorResult` |
+| 7 | `Computation { effects, result }` | `21` `Computation` | `extra_idx` | `[result: TermId, op_count: u32, (op_decl: DeclId, arg_len: u32, args: TermId[arg_len])*]` | Preserves handler layer ordering; never deduplicates without proof |
+| 23 | `ContextualClosure { context, sig }` | `22` `ContextualClosure` | `extra_idx` | `[context: TermId, signature: TermId]` | Empty context reduces to `signature` |
+| 24 | `Closure { environment, signature }` | `23` `Closure` | `extra_idx` | `[signature: TermId, env_len: u32, env: TermId[env_len]]` | Preserves capture type ordering |
+| 22 | `ClosureContextValue(Vec<Term>)` | `24` `ClosureContextValue` | `extra_idx` | `[len: u32, tys: TermId[len]]` | `len == 0` pre-interned at `TermId(48)` |
+| 25 | `Tuple(Vec<Term>)` | `25` `Tuple` | `extra_idx` | `[len: u32, items: TermId[len]]` | Internal product view / legacy frontend only; never replaces `NormalFormType(Tuple)` |
+| 26 | `Record(Vec<(String, Term)>)` | `26` `Record` | `extra_idx` | `[len: u32, (name: SymId, ty: TermId)[len]]` | Preserves declared field order |
+| 4 | `FieldType { subject, field }` | `27` `FieldType` | `extra_idx` | `[subject: TermId, field: TermId]` | Reduces immediately on closed `Record` + `ValSymbol` |
+| 5 | `VariantFieldType { subj, var, fld }` | `28` `VariantFieldType` | `extra_idx` | `[subject: TermId, variant: TermId, field: TermId]` | Symbolic enum variant field projection |
+| 8 | `AssociatedType { origin, args, subj }` | `30` `AssociatedType` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, args: TermId[arg_len]]` | Records trait query identity, never the selected `impl` |
 | 9 | `AssociatedValue(Box<...>)` | `31` `AssociatedValue` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, args: TermId[arg_len]]` | `Sort::ComptimeValue` |
-| 10 | `AssociatedTypeCall(Box<...>)` | `32` `AssociatedTypeCall` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, call_arg_len: u32, args: TermId[..], call_args: TermId[..]]` | 类型返回关联可调用应用 |
+| 10 | `AssociatedTypeCall(Box<...>)` | `32` `AssociatedTypeCall` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, arg_len: u32, call_arg_len: u32, args: TermId[..], call_args: TermId[..]]` | Application of a type-returning associated callable |
 | 11 | `ComptimeCall(Box<...>)` | `33` `ComptimeCall` | `extra_idx` | `[decl: DeclId, ty: TermId, ty_arg_len: u32, arg_len: u32, ty_args: TermId[..], args: TermId[..]]` | `sort = Sort::of_comptime_domain(ty)` |
-| 12 | `CodeExpr(Box<CodeExprType>)` | `34` `CodeExpr` | `extra_idx` | `[result: TermId, ctx_len: u32, (name: SymId, ty: TermId)[ctx_len]]` | CMTT `< x: T |- R >` |
-| 13 | `CodePattern(Box<CodePatternType>)` | `35` `CodePattern` | `extra_idx` | `[subject: TermId, ctx_len: u32, (name: SymId, ty: TermId)[ctx_len]]` | CMTT `< T |- x: U >` |
-| 41 | `Hole { index, sort }` | `36` `Hole` | `(sort << 16) \| (index as u16)` | `0` | **零 extra**！核内显式槽位，通过 `TypeRef.env` 解释 |
-| 42a | `Bound { depth, index, sort }` | `37` `Bound` | `(sort << 30) \| ((depth as u16) << 14) \| (index & 0x3FFF)` | `0` | **零 extra**！覆盖深度 ≤65535、参数 ≤16383 |
-| 42b | `Bound` (超大深度/索引兜底) | `38` `BoundLarge` | `extra_idx` | `[depth: u32, index: u32, sort: u32]` | 极端生成代码兜底 |
-| 43a | `Rigid { decl, Sort::Type }` | `39` `RigidType` | `decl: DeclId` | `0` | **零 extra**！定义侧刚性类型参数 |
-| 43b | `Rigid { decl, Sort::ComptimeValue }` | `40` `RigidValue` | `decl: DeclId` | `0` | **零 extra**！定义侧刚性值参数 |
-| 43c | `Rigid { decl, Sort::Runtime }` | `41` `RigidRuntime` | `decl: DeclId` | `0` | **零 extra**！定义侧刚性 `quote` 运行时依赖参数 |
-| 44 | `Runtime(RuntimeId)` (全局单例) | `42` `RuntimeGlobal` | `origin: GlobalRuntimeId` | `0` | **仅限规范全局单例**；调用点局部 `RuntimeId` 禁止入池 |
-| 45 | `RuntimeField { base, index }` | `43` `RuntimeField` | `extra_idx` | `[base: TermId, field_index: u32]` | `base` 必为 `Sort::Runtime`（`Hole`/`Bound`/`RigidRuntime`/`RuntimeGlobal`/`RuntimeField`） |
-| — | `TypeCore { holes, body }` | `44` `TypeCore` | `extra_idx` | `[body: TermId, hole_len: u32, hole_tys: TermId[hole_len], packed_sorts: u32[ceil(hole_len/16)]]` | 完整依赖洞望远镜（telescope）签名包装 |
-| 46 | `Unit` | `45` `ValUnit` | `0` | `0` | 预驻留于 `TermId(40)` |
-| 47 | `Bool(bool)` | `46` `ValBool` | `0 \| 1` | `0` | 预驻留于 `TermId(41/42)` |
-| 48 | `Char(char)` | `47` `ValChar` | `ch as u32` | `0` | 零 extra |
-| 50 | `Float16(u16)` | `48` `ValFloat16` | `bits as u32` | `0` | 保留 IEEE 位模式 |
-| 51 | `BFloat16(u16)` | `49` `ValBFloat16` | `bits as u32` | `0` | 保留 IEEE 位模式 |
-| 52 | `Float32(u32)` | `50` `ValFloat32` | `bits: u32` | `0` | 保留 IEEE 位模式 |
-| 53 | `Float64(u64)` | `51` `ValFloat64` | `extra_idx` | `[lo: u32, hi: u32]` | 保留 IEEE 位模式 |
-| 60a | `Integer` (适合 `i32`) | `52` `ValIntI32` | `val as i32 as u32` | `0` | **零 extra 快路径**（覆盖 99% 常量整数）；`0/1/-1` 预驻留 |
-| 60b | `Integer` (任意精度) | `53` `ValIntBig` | `extra_idx` | `[sign_len: u32 (bit31=neg, low31=limb_len), limbs: u32[limb_len]]` | 小端基 $2^{32}$，无高位零 limb，零恒正 |
-| 61 | `Float(DecimalValue)` | `54` `ValDecimal` | `extra_idx` | `[digits: SymId, flags_exp_len: u32 (b31=neg_val, b30=neg_exp, low30=exp_limbs), exp_limbs: u32[..]]` | 保留 `-0.0` 符号与精确十进制指数 |
-| 49 | `BitVec(BitVec)` | `55` `ValBitVec` | `extra_idx` | `[width: u32, words: u32[ceil(width/32)]]` | 高位填充位强制清零 |
-| 54 | `String(Arc<str>)` | `56` `ValString` | `sym: SymId` | `0` | 零 extra，UTF-8 按值去重 |
-| 55 | `Symbol(Arc<str>)` | `57` `ValSymbol` | `sym: SymId` | `0` | 零 extra，UTF-8 按值去重 |
-| 27 | `TupleValue(Vec<Term>)` | `58` `ValTuple` | `extra_idx` | `[len: u32, items: TermId[len]]` | 不可变 comptime 元组值 |
-| 29 | `RecordValue(Vec<(String, Term)>)` | `59` `ValRecord` | `extra_idx` | `[len: u32, (name: SymId, val: TermId)[len]]` | 保持字段名与顺序 |
-| 30 | `NominalValue { ty, variant, fields }` | `60` `ValNominal` | `extra_idx` | `[ty: TermId, variant_or_none: u32 (u32::MAX=None), len: u32, fields: TermId[len]]` | 统一承载 nominal 值、`Object` 条目包及 `meta.List<T>` 值 |
-| 28 | `ListConcat { ty, parts }` | `61` `ValListConcat` | `extra_idx` | `[ty: TermId, len: u32, parts: TermId[len]]` | 列表拼接残余，闭合后归一化为 `ValNominal` |
-| 31a | `OptionalValue { ty, value: None }` | `62` `ValOptNone` | `ty: TermId` | `0` | 零 extra |
-| 31b | `OptionalValue { ty, value: Some(v) }` | `63` `ValOptSome` | `extra_idx` | `[ty: TermId, value: TermId]` | 精确外层 `Some` |
-| 32a | `ErrorValue { ty, label: None, val }` | `64` `ValErrSuccess` | `extra_idx` | `[ty: TermId, value: TermId]` | 成功分支或 pending-inner |
-| 32b | `ErrorValue { ty, label: Some(l), val }` | `65` `ValErrLabel` | `extra_idx` | `[ty: TermId, label: TermId, value: TermId]` | 显式错误标签身份 |
-| 57a | `FunctionValue { decl, args: [] }` | `66` `ValFnNullary` | `decl: DeclId` | `0` | 零 extra |
-| 57b | `FunctionValue { decl, args }` | `67` `ValFn` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | 函数值身份（不授予调用权限） |
-| 56 | `MethodValue(Box<TraitMethodIdentity>)` | `68` `ValMethod` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, iface_len: u32, method_len: u32, iface_args: TermId[..], method_args: TermId[..]]` | 保留接口方法身份，非选中实现体 |
-| 58 | `ClosureSnapshot { factory, args }` | `69` `ValClosureSnap` | `extra_idx` | `[factory: DeclId, len: u32, args: TermId[len]]` | 不可变捕获常量图工厂 |
-| 59 | `ClosureValue { ty, body, captures }` | `70` `ValClosure` | `extra_idx` | `[ty: TermId, body_sexpr: SymId, cap_len: u32, captures: TermId[cap_len]]` | alpha 归一化 staged 闭包值 |
-| 62 | `Value { store: u64, index: u64 }` | `71` `ValStoreHandle` | `extra_idx` | `[store_lo: u32, store_hi: u32, idx_lo: u32, idx_hi: u32]` | 仅限进程内不透明值句柄；`.flimg` 写盘明确拒绝 |
+| 12 | `CodeExpr(Box<CodeExprType>)` | `34` `CodeExpr` | `extra_idx` | `[result: TermId, ctx_len: u32, (name: SymId, ty: TermId)[ctx_len]]` | CMTT `< x: T \|- R >` |
+| 13 | `CodePattern(Box<CodePatternType>)` | `35` `CodePattern` | `extra_idx` | `[subject: TermId, ctx_len: u32, (name: SymId, ty: TermId)[ctx_len]]` | CMTT `< T \|- x: U >` |
+| 41 | `Hole { index, sort }` | `36` `Hole` | `(sort << 16) \| (index as u16)` | `0` | **Zero extra**! Explicit core slot interpreted via `TypeRef.env` |
+| 42a | `Bound { depth, index, sort }` | `37` `Bound` | `(sort << 30) \| ((depth as u16) << 14) \| (index & 0x3FFF)` | `0` | **Zero extra**! Covers `depth <= 65535`, `index <= 16383` |
+| 42b | `Bound` (oversized depth/index fallback) | `38` `BoundLarge` | `extra_idx` | `[depth: u32, index: u32, sort: u32]` | Fallback for extreme machine-generated signatures |
+| 43a | `Rigid { decl, Sort::Type }` | `39` `RigidType` | `decl: DeclId` | `0` | **Zero extra**! Definition-site rigid type parameter |
+| 43b | `Rigid { decl, Sort::ComptimeValue }` | `40` `RigidValue` | `decl: DeclId` | `0` | **Zero extra**! Definition-site rigid value parameter |
+| 43c | `Rigid { decl, Sort::Runtime }` | `41` `RigidRuntime` | `decl: DeclId` | `0` | **Zero extra**! Definition-site rigid `quote` runtime-dependent parameter |
+| 44 | `Runtime(RuntimeId)` (global singleton) | `42` `RuntimeGlobal` | `origin: GlobalRuntimeId` | `0` | **Canonical global singletons only**; call-site local `RuntimeId` banned from pool |
+| 45 | `RuntimeField { base, index }` | `43` `RuntimeField` | `extra_idx` | `[base: TermId, field_index: u32]` | `base` must have `Sort::Runtime` (`Hole`/`Bound`/`RigidRuntime`/`RuntimeGlobal`/`RuntimeField`) |
+| — | `TypeCore { holes, body }` | `44` `TypeCore` | `extra_idx` | `[body: TermId, hole_len: u32, hole_tys: TermId[hole_len], packed_sorts: u32[ceil(hole_len/16)]]` | Complete dependent-hole telescope signature wrapper |
+| 46 | `Unit` | `45` `ValUnit` | `0` | `0` | Pre-interned at `TermId(40)` |
+| 47 | `Bool(bool)` | `46` `ValBool` | `0 \| 1` | `0` | Pre-interned at `TermId(41/42)` |
+| 48 | `Char(char)` | `47` `ValChar` | `ch as u32` | `0` | Zero extra (Unicode scalar value) |
+| 50 | `Float16(u16)` | `48` `ValFloat16` | `bits as u32` | `0` | Preserves exact IEEE 754 bit pattern |
+| 51 | `BFloat16(u16)` | `49` `ValBFloat16` | `bits as u32` | `0` | Preserves exact BFloat16 bit pattern |
+| 52 | `Float32(u32)` | `50` `ValFloat32` | `bits: u32` | `0` | Preserves exact IEEE 754 bit pattern |
+| 53 | `Float64(u64)` | `51` `ValFloat64` | `extra_idx` | `[lo: u32, hi: u32]` | Preserves exact IEEE 754 bit pattern |
+| 60a | `Integer` (fits in `i32`) | `52` `ValIntI32` | `val as i32 as u32` | `0` | **Zero-extra fast path** (covers 99% of constant integers); `0/1/-1` pre-interned |
+| 60b | `Integer` (arbitrary precision) | `53` `ValIntBig` | `extra_idx` | `[sign_len: u32 (bit31=neg, low31=limb_len), limbs: u32[limb_len]]` | Little-endian base 2^32, no trailing zero limbs, zero is always positive (and routed to `ValIntI32(0)`) |
+| 61 | `Float(DecimalValue)` | `54` `ValDecimal` | `extra_idx` | `[digits: SymId, flags_exp_len: u32 (b31=neg_val, b30=neg_exp, low30=exp_limbs), exp_limbs: u32[..]]` | Preserves `-0.0` sign bit and exact decimal exponent |
+| 49 | `BitVec(BitVec)` | `55` `ValBitVec` | `extra_idx` | `[width: u32, words: u32[ceil(width/32)]]` | High padding bits strictly zeroed |
+| 54 | `String(Arc<str>)` | `56` `ValString` | `sym: SymId` | `0` | Zero extra; UTF-8 deduplicated by value |
+| 55 | `Symbol(Arc<str>)` | `57` `ValSymbol` | `sym: SymId` | `0` | Zero extra; UTF-8 deduplicated by value |
+| 27 | `TupleValue(Vec<Term>)` | `58` `ValTuple` | `extra_idx` | `[len: u32, items: TermId[len]]` | Immutable comptime tuple value |
+| 29 | `RecordValue(Vec<(String, Term)>)` | `59` `ValRecord` | `extra_idx` | `[len: u32, (name: SymId, val: TermId)[len]]` | Preserves field names and order |
+| 30 | `NominalValue { ty, variant, fields }` | `60` `ValNominal` | `extra_idx` | `[ty: TermId, variant_or_none: u32 (u32::MAX=None), len: u32, fields: TermId[len]]` | Uniformly carries nominal values, `Object` entry packs, and `meta.List<T>` values |
+| 28 | `ListConcat { ty, parts }` | `61` `ValListConcat` | `extra_idx` | `[ty: TermId, len: u32, parts: TermId[len]]` | List-concatenation residual; normalizes to `ValNominal` once closed |
+| 31a | `OptionalValue { ty, value: None }` | `62` `ValOptNone` | `ty: TermId` | `0` | Zero extra |
+| 31b | `OptionalValue { ty, value: Some(v) }` | `63` `ValOptSome` | `extra_idx` | `[ty: TermId, value: TermId]` | Exact outer `Some` layer |
+| 32a | `ErrorValue { ty, label: None, val }` | `64` `ValErrSuccess` | `extra_idx` | `[ty: TermId, value: TermId]` | Success branch or pending-inner value |
+| 32b | `ErrorValue { ty, label: Some(l), val }` | `65` `ValErrLabel` | `extra_idx` | `[ty: TermId, label: TermId, value: TermId]` | Explicit error-label identity |
+| 57a | `FunctionValue { decl, args: [] }` | `66` `ValFnNullary` | `decl: DeclId` | `0` | Zero extra |
+| 57b | `FunctionValue { decl, args }` | `67` `ValFn` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | Function-value identity (does not grant invocation authority) |
+| 56 | `MethodValue(Box<TraitMethodIdentity>)` | `68` `ValMethod` | `extra_idx` | `[iface: DeclId, member: DeclId, subject: TermId, iface_len: u32, method_len: u32, iface_args: TermId[..], method_args: TermId[..]]` | Preserves trait-method identity, not the selected `impl` body |
+| 58 | `ClosureSnapshot { factory, args }` | `69` `ValClosureSnap` | `extra_idx` | `[factory: DeclId, len: u32, args: TermId[len]]` | Immutable captured constant-graph factory |
+| 59 | `ClosureValue { ty, body, captures }` | `70` `ValClosure` | `extra_idx` | `[ty: TermId, body_sexpr: SymId, cap_len: u32, captures: TermId[cap_len]]` | Alpha-normalized staged closure value |
+| 62 | `Value { store: u64, index: u64 }` | `71` `ValStoreHandle` | `extra_idx` | `[store_lo: u32, store_hi: u32, idx_lo: u32, idx_hi: u32]` | In-process opaque store handle only; explicitly rejected during `.flimg` serialization |
 
-FLIM v8 在普通函数签名中保存每个形参的收集标志。没有显式 ABI 且没有收集入口时省略尾部。只有收集入口时，ABI 符号使用 `SymId.empty`。重定位仅处理 ABI 符号。尾部包含位图或 C 省略号时，最后一字的第 0 位表示 C 省略号，第 1 位表示存在位图，两者互相独立。位图占 `ceil(param_len / 32)` 个标量字，第 `i` 个形参对应第 `i / 32` 个字中的第 `i % 32` 位。禁止空位图和索引超出形参数量的置位，构造与挂载使用相同的形状检查。旧版镜像需要重新构建。
+### 4.1.1 FLIM v8 Function Signature Tail and Collector Bitmap Protocol
 
-Flurry 收集形参保留完整的域和排序槽，C 省略号不占固定形参。类型实例化保留所有收集位。调用以实例化后的域选择位置或属性入口，签名不预先规定属性入口的顺序。对普通函数，尖括号应用只绑定子句，圆括号调用再处理位置输入。对 NF 头，尖括号应用直接提供位置形参。由常量绑定提供的 NF 头也保留声明签名，挂载时按该签名识别收集入口。
+In **FLIM v8**, ordinary `RawTag::Function` (`18`) signatures persist per-parameter collector flags directly inside their optional trailing words. Let `base_len = 2 + param_len + ceil(param_len / 16)` be the word count of the mandatory prefix `[result, param_len, param_tys..., packed_sorts...]`. The optional tail obeys four exact structural forms:
 
-### 4.2 `Sort` 查询与 O(1) 分类
+| Case | Explicit ABI? | Collector Entry / C Ellipsis? | Tail Word Layout (appended after `packed_sorts`) | Total Extra Words |
+|---|---|---|---|---|
+| 1 | No | Neither | *(omitted)* | `base_len` |
+| 2 | Yes (`abi != SymId::EMPTY`) | Neither | `[abi: SymId]` | `base_len + 1` |
+| 3 | Optional (`abi` or `SymId::EMPTY`) | C ellipsis only (`flags = 0b01`) | `[abi_or_empty: SymId, flags: u32]` | `base_len + 2` |
+| 4 | Optional (`abi` or `SymId::EMPTY`) | Collector bitmap (`flags = 0b10` or `0b11`) | `[abi_or_empty: SymId, collector_bits: u32[ceil(param_len / 32)], flags: u32]` | `base_len + 2 + ceil(param_len / 32)` |
 
-`pool.sort(id: TermId) -> Sort` 通过对 `RawTag` 的单次跳转表完成（仅 `ComptimeCall` 读取 `extra[1]` 即其结果域 `ty`），全程无需递归遍历：
-- `NormalFormType` / `RigidType` / 全部类型构造器 → `Sort::Type`
-- `NormalFormValue` / `RigidValue` / `AssociatedValue` / `ClosureContextValue` / `Val*` → `Sort::ComptimeValue`
-- `NormalFormRuntime` / `RigidRuntime` / `RuntimeGlobal` / `RuntimeField` → `Sort::Runtime`
-- `Hole` / `Bound` / `BoundLarge` → 直接解包内联 2-bit `Sort`
+Normative rules governing the FLIM v8 tail:
 
-### 4.3 `Tuple` 与 `meta.List<Type>` 无特判校验
+1. **Omission and sentinel ABI**: When a function signature has neither an explicit ABI nor any collector/variadic entry, the entire tail is omitted (Case 1). When a signature has a collector entry or C ellipsis without an explicit ABI, the `abi` word stores `SymId::EMPTY` (`0`). Image relocation passes rewrite **only** the `abi` symbol word and never touch `collector_bits` or `flags`.
+2. **Independent flag bits**: Whenever the tail carries a collector bitmap or C ellipsis, the final word is `flags: u32`:
+   - **Bit 0 (`flags & 0b01`)**: C variadic ellipsis (`...` in `^attrs.abi(.c)` signatures) is present.
+   - **Bit 1 (`flags & 0b10`)**: `collector_bits` bitmap is present immediately before `flags`.
+   - Bits `0` and `1` are mutually independent (a signature may set `0b01`, `0b10`, or `0b11`). All higher bits (`flags >> 2`) must be zero.
+3. **Bitmap indexing and shape validation**:
+   - When bit 1 is set, `collector_bits` occupies exactly `W = ceil(param_len / 32)` scalar `u32` words.
+   - Parameter `i` (`0 <= i < param_len`) maps to bit `(i % 32)` of word `collector_bits[i / 32]`.
+   - **Strict rejection rules** (enforced identically at construction time and `.flimg` mount time):
+     - An all-zero bitmap (`collector_bits.iter().all(|&w| w == 0)`) when bit 1 is set is **forbidden** (rejected as malformed).
+     - Any set bit at an index `>= param_len` in the final word (`collector_bits[W - 1]` having bits set above `(param_len - 1) % 32`) is **forbidden**.
+     - Pre-v8 `.flimg` images lacking this tail encoding are incompatible and **must be rebuilt**.
+4. **Flurry collector vs. C ellipsis semantics**:
+   - Flurry collector parameters (`...xs: CollectorType`) retain their full parameter domain type and 2-bit `Sort` slot in `param_tys` and `packed_sorts`.
+   - C variadic ellipsis (`...`) does **not** occupy a fixed parameter slot in `param_len`, `param_tys`, or `packed_sorts`.
+   - Type instantiation preserves all collector bits across substitution.
+   - At a call site, the instantiated parameter domain determines whether the collector accepts positional arguments or attribute/named entries; the signature itself does not pre-fix an ordering over attribute entries.
+   - **Angle-bracket vs. parenthesis application**:
+     - For **ordinary functions**, angle-bracket application `f<...>` binds `where` clause parameters only, and subsequent parenthesis invocation `(...)` supplies positional inputs.
+     - For **normal-form heads** (`NfFn`), angle-bracket application `Head<...>` supplies positional parameters directly.
+     - Normal-form heads introduced through `const` bindings (such as `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`) preserve their full declaration signature, and `.flimg` mounting identifies collector entries directly from that persisted signature.
 
-在 `SemanticPool` 中：
-- `meta.List<Type>` = `NormalFormType { head: DeclId(meta.List), args: [TermId::TYPE] }`；
-- 列表值 `[i32, bool]` = `ValNominal { ty: TermId(meta.List<Type>), variant: u32::MAX, fields: [TermId::I32, TermId::BOOL] }`；
-- `Tuple<i32, bool>` = `NormalFormType { head: DeclId(builtin.Tuple), args: [TermId([i32, bool])] }`。
-- `SemanticPool` **完全不知道** `Tuple` 或 `List` 的名称或角色；任何用户自定义的 `pure comptime fn Foo<...Xs: MyCollector<T>> -> Type` 享有完全等价的存储、驻留、比较与缓存路径。布局角色（`normal_forms::Role`）仅作为声明元数据存放于 `Fcu` 的 `DenseDeclTable` 中，由 `layout` / `ptc` 在需要布局权威时查询。
+#### Concrete Word-Level Examples of FLIM v8 `Function` Encodings and Rejections
+
+The following concrete encodings illustrate how `RawTag::Function` (`18`) packs parameter sorts, ABI symbols, collector bitmaps, and C variadic flags into `extra: [u32]`:
+
+```text
+Example 1 (Case 1 — ordinary Flurry fn, no ABI, no collectors):
+  Signature: fn(u8, usize) -> bool
+  extra = [
+      TermId::BOOL (2),    -- result
+      2,                   -- param_len = 2
+      TermId::U8 (19),     -- param_tys[0]
+      TermId::USIZE (25),  -- param_tys[1]
+      0x0000_0000,         -- packed_sorts[0]: (Type=0) | (Type=0 << 2)
+  ]  (total = 5 words; tail omitted completely)
+
+Example 2 (Case 3 — C ABI variadic function):
+  Signature: ^attrs.abi(.c) fn(fmt: *u8, ...) -> i32
+  extra = [
+      TermId::I32 (16),        -- result
+      1,                       -- param_len = 1 (C ellipsis occupies NO fixed param slot!)
+      TermId::TY_PTR_U8 (50),  -- param_tys[0]
+      0x0000_0000,             -- packed_sorts[0]
+      SymId("C"),              -- explicit ABI symbol (relocated on .flimg mount)
+      0x0000_0001,             -- flags = 0b01 (bit 0 = C ellipsis, bit 1 = 0 no bitmap)
+  ]  (total = 6 words)
+
+Example 3 (Case 4 — Flurry collector NF head, no explicit ABI):
+  Signature: pure comptime fn<...Es: meta.List<Type>> -> Type   (e.g., Tuple)
+  extra = [
+      TermId::TYPE (0),                 -- result
+      1,                                -- param_len = 1 (collector keeps full domain & sort!)
+      TermId(meta.List<Type>),          -- param_tys[0]
+      0x0000_0001,                      -- packed_sorts[0]: Sort::ComptimeValue (1)
+      SymId::EMPTY (0),                 -- sentinel ABI (no explicit ABI, untouched if empty)
+      0x0000_0001,                      -- collector_bits[0]: bit 0 set (param 0 is a collector)
+      0x0000_0002,                      -- flags = 0b10 (bit 1 = bitmap present, bit 0 = 0)
+  ]  (total = 7 words)
+
+Rejected Malformed Tails (rejected identically by `intern_term` AND `.flimg` mount validator):
+  - Malformed A: flags = 0b10, param_len = 2, collector_bits = [0x0000_0000]
+      -> REJECTED: all-zero collector bitmap is forbidden when bit 1 is set.
+  - Malformed B: flags = 0b10, param_len = 2, collector_bits = [0x0000_0004]
+      -> REJECTED: bit 2 set when param_len == 2 (out-of-range parameter index).
+  - Malformed C: flags = 0b100 (bit 2 set)
+      -> REJECTED: unknown reserved flag bits must be zero.
+```
+
+The surface-level distinction between ordinary function clause application and normal-form head positional application is shown directly in idiomatic Flurry:
+
+```flurry
+-- Ordinary generic function: `<...>` binds `where` clauses, `(...)` supplies positional inputs
+fn pair_with(x: T, y: U) -> Tuple<T, U>
+where
+    T,
+    U,
+{
+    (x, y)
+}
+
+-- Normal-form head: `<...>` supplies positional parameters directly into the collector
+pure comptime fn TaggedList<...Ts: meta.List<Type>> -> Type {
+    Tuple<.Es = Ts>
+}
+
+fn call_site_distinction() -> void {
+    let p = pair_with<u8, bool>(7, true);     -- `<u8, bool>` binds where clauses; `(7, true)` calls fn
+    let ty = comptime TaggedList<u8, bool>;   -- `<u8, bool>` directly feeds positional collector `...Ts`
+}
+```
+
+#### Bit-Packing Worked Reference for Zero-Extra and Canonical Value Tags
+
+- **`Hole` (`36`)**: `data = ((sort as u32) << 16) | (index as u32)`. Example: `Hole { index: 2, sort: Sort::Runtime (2) }` → `data = 0x0002_0002` (0 extra words).
+- **`Bound` (`37`) vs. `BoundLarge` (`38`)**: `data = ((sort as u32) << 30) | ((depth as u32) << 14) | (index & 0x3FFF)`. Example: `Bound { depth: 1, index: 3, sort: Sort::Type (0) }` → `data = (0 << 30) | (1 << 14) | 3 = 0x0000_4003`. Whenever `depth > 0xFFFF` or `index > 0x3FFF`, the constructor transparently routes to `BoundLarge` (`38`) with `[depth, index, sort as u32]`.
+- **`ValIntBig` (`53`)**: `-0x1_0000_0000` (`-2^32`, outside `i32` range) → `extra = [0x8000_0002, 0x0000_0000, 0x0000_0001]` (`bit31 = 1` negative, `limb_len = 2`, little-endian limbs `[0, 1]`). By contrast, `-1` fits in `i32` and MUST be encoded as pre-interned `TermId::VAL_INT_NEG1` (`ValIntI32`, `data = 0xFFFF_FFFF`).
+- **`ValBitVec` (`55`)**: A 5-bit vector with value `0b10110` (`22`) → `extra = [5, 0x0000_0016]`; bits `5..31` are masked with `& 0x0000_001F` before hashing so two mathematically identical 5-bit vectors never diverge on dirty high bits.
+
+### 4.1.2 Normalization & Rejection Invariants Across Semantic Families
+
+To guarantee canonical `TermId` identity (`a == b` iff structurally equal), every constructor enforces strict normalization **before** hashing or probing `Shard`:
+
+- **`ErrorResult` (`19`)**:
+  - Nested `ErrorResult { errors: E1, result: ErrorResult { errors: E2, result: R } }` is flattened to `ErrorResult { errors: sort_dedup(E1 ∪ E2), result: R }`.
+  - If the resulting `errors` list is empty (`len == 0`), construction collapses directly to `result` (`![] T == T`), directly powering the default-allocator zero-`AllocErr` paradigm (`!DecideAllocErr(DefaultAllocator.default) T == T`).
+- **`DeferredErrorResult` (`20`)**: Known concrete error layers are hoisted into an enclosing `ErrorResult`, leaving only the genuinely deferred error-row expression in `errors_list`.
+- **`Computation` (`21`)**: Effect rows preserve explicit handler layer ordering and **never** deduplicate effect operations without semantic proof (since two nested handlers for the same effect operation are observationally distinct).
+- **`Optional` (`3`)**: Never flattens `??T` into `?T`; each `Optional` layer is semantically and ABI-observable.
+- **Function purity / unsafety (`7`, `8`)**: `UnsafeFunction` and `PureFunction` are mutually exclusive; attempting to wrap one inside the other is rejected at construction.
+- **`ValIntI32` (`52`) vs. `ValIntBig` (`53`)**: Every integer representable in `i32::MIN..=i32::MAX` MUST use `ValIntI32` (never `ValIntBig`). Consequently, `ValIntBig` always has `limb_len >= 1`, no trailing zero limb (`limbs[limb_len - 1] != 0`), and never encodes `0` (so zero has a single canonical representation: `TermId::VAL_INT_0`).
+- **`ValDecimal` (`54`)**: Retains the value sign bit (`b31`, distinguishing `-0.0` from `+0.0`), exponent sign bit (`b30`), and exact base-2^32 exponent magnitude without rounding to binary IEEE floats.
+- **`ValBitVec` (`55`)**: For bit-widths not divisible by 32, all unused high bits in the final word `words[ceil(width/32) - 1]` are masked to `0` prior to hashing and storage.
+- **`ValListConcat` (`61`)**: Whenever all parts in `parts` become closed `ValNominal` list values, construction eagerly concatenates and normalizes to a single canonical `ValNominal` (`60`).
+- **`ValStoreHandle` (`71`)**: Represents an in-process opaque handle to a live compiler store (`(store: u64, index: u64)`). It is strictly forbidden from escaping into persisted `.flimg` files; the serializer explicitly rejects any reachable `ValStoreHandle` with a hard serialization error rather than emitting dangling process-local handles.
+
+### 4.2 `Sort` Query and O(1) Classification
+
+`pool.sort(id: TermId) -> Sort` executes via a single constant-time jump table indexed by `RawTag` (with zero recursive traversal; only `ComptimeCall` reads a single word `extra[1]`—its declared result domain `ty`—and maps it via `Sort::of_comptime_domain(ty)`):
+
+| `RawTag` Group | Resulting `Sort` | Memory Accesses |
+|---|---|---|
+| `Primitive`, `PrimitiveBitVec`, `DomainMarker`, `Optional`, `Pointer`, `Lift`, `ComptimeFunction`, `UnsafeFunction`, `PureFunction`, `NfFn`, `NominalNullary`, `Nominal`, `TraitObjNullary`, `TraitObj`, `NormalFormType`, `Function`, `ErrorResult`, `DeferredErrorResult`, `Computation`, `ContextualClosure`, `Closure`, `Tuple`, `Record`, `FieldType`, `VariantFieldType`, `AssociatedType`, `AssociatedTypeCall`, `CodeExpr`, `CodePattern`, `RigidType`, `TypeCore` | `Sort::Type` | 1 (`tags[idx]`, or 0 for `id < 64`) |
+| `NormalFormValue`, `RigidValue`, `AssociatedValue`, `ClosureContextValue`, `ValUnit`, `ValBool`, `ValChar`, `ValFloat16`, `ValBFloat16`, `ValFloat32`, `ValFloat64`, `ValIntI32`, `ValIntBig`, `ValDecimal`, `ValBitVec`, `ValString`, `ValSymbol`, `ValTuple`, `ValRecord`, `ValNominal`, `ValListConcat`, `ValOptNone`, `ValOptSome`, `ValErrSuccess`, `ValErrLabel`, `ValFnNullary`, `ValFn`, `ValMethod`, `ValClosureSnap`, `ValClosure`, `ValStoreHandle` | `Sort::ComptimeValue` | 1 (`tags[idx]`, or 0 for `id < 64`) |
+| `NormalFormRuntime`, `RigidRuntime`, `RuntimeGlobal`, `RuntimeField` | `Sort::Runtime` | 1 (`tags[idx]`) |
+| `Hole` (`36`), `Bound` (`37`) | Unpack inline 2-bit `Sort` from `data` (`(data >> 16) & 3` for `Hole`, `data >> 30` for `Bound`) | 2 (`tags[idx]`, `data[idx]`) |
+| `BoundLarge` (`38`) | Unpack `extra[2]` | 3 (`tags`, `data`, `extra[2]`) |
+| `ComptimeCall` (`33`) | `Sort::of_comptime_domain(extra[1])` | 3 (`tags`, `data`, `extra[1]`) |
+
+### 4.3 Zero-Special-Case Verification for `Tuple` and `meta.List<Type>`
+
+Within `SemanticPool`, built-in `Tuple` and `meta.List<Type>` share the exact same representation and code paths as every user-defined normal-form head:
+
+- **`meta.List<Type>`**:
+  ```text
+  NormalFormType { head: DeclId(meta.List), args: [TermId::TYPE] }
+  ```
+- **List value `[i32, bool]`**:
+  ```text
+  ValNominal {
+      ty: TermId(meta.List<Type>),
+      variant: u32::MAX,
+      fields: [TermId::I32, TermId::BOOL],
+  }
+  ```
+- **`Tuple<i32, bool>`**:
+  ```text
+  NormalFormType {
+      head: DeclId(builtin.Tuple),
+      args: [TermId(ValNominal([i32, bool]))],
+  }
+  ```
+
+Consider a user-defined normal-form head with a custom collector in Flurry:
+
+```flurry
+-- Built-in Tuple declaration (in builtin package centralized binding layer)
+-- pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;
+
+-- User-defined normal-form head using an ordinary comptime collector
+struct TypePack where T {
+    items: meta.List<T>,
+}
+
+pure comptime fn TaggedRow<...Fields: meta.List<Type>> -> Type {
+    -- Normal-form head: identity is preserved as NormalFormType(TaggedRow, [Fields])
+    -- and never eagerly expanded to another type.
+    Tuple<.Es = Fields>
+}
+```
+
+In `SemanticPool`:
+
+1. `TaggedRow<i32, bool>` is stored as `NormalFormType { head: DeclId(TaggedRow), args: [TermId(ValNominal([i32, bool]))] }`—structurally identical in layout, hashing, interning, equality, and caching to `Tuple<i32, bool>`.
+2. `SemanticPool` has **zero knowledge** of the names `Tuple`, `List`, or `Array` and performs zero name-based branching.
+3. Layout roles (`normal_forms::Role`, e.g., product layout for `Tuple`, fixed-size contiguous array layout for `Array`) are stored strictly as declaration metadata inside `Fcu`'s `DenseDeclTable` and queried exclusively by `layout` and `ptc` when layout authority is required.
+4. Notice also that `Tuple<.Es = Fields>` supplies an already-collected list by named parameter binding rather than re-spreading `Tuple<...Fields>`—producing the exact same `NormalFormType { head: DeclId(builtin.Tuple), args: [Fields] }` term directly.
 
 ---
 
-## 5. 运行时依赖类型两层表示（`TypeRef`）与 `OpenInstanceKey` 规范化
+## 5. Two-Layer Runtime-Dependent Type Representation (`TypeRef`) and `OpenInstanceKey` Canonicalization
 
-### 5.1 两层分离：`core: TermId` + `env: RuntimeEnvId`
+### 5.1 Two-Layer Separation: `core: TermId` + `env: RuntimeEnvId`
 
-严格兑现 `docs/compilation/runtime-dependent-types.md` 与 `AGENTS.md` §5（**“运行时依赖类型使用可 intern 的带洞结构与引用端 substitution；共享 core 不等于完整类型相等，环境取得另行保持”**）：
+This section implements the semantic contract of [`docs/compilation/runtime-dependent-types.md`](../runtime-dependent-types.md) and [`AGENTS.md` §5](../../../AGENTS.md): **runtime-dependent types use an internable holed structural core paired with a reference-side substitution; sharing a core never implies full type equality, and environment delivery / accessibility is tracked independently**.
 
 ```rust
-/// 单个运行时替换条目（8 bytes, #[repr(C)]，存入 `PoolLocal.extra` 每条 2 个 u32）。
-/// 与调用点访问路径（EnvironmentPlan）严格分离：仅表达对象身份，不表达内容或内存地址。
+/// Single runtime substitution entry (compactly encoded in `PoolLocal.extra` as 2 `u32` words
+/// in wire form; 3 `u32` words unpacked in `#[repr(C)]` register form).
+/// Strictly separated from call-site access paths (`EnvironmentPlan`): expresses ONLY object
+/// identity, never object contents or runtime memory addresses.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RuntimeAtom {
-    /// 标签（u8）+ 辅助位：
-    /// - 0: Global   -> `a = GlobalRuntimeId`, `b = 0`（如 `std.mem.DefaultAllocator.default`）
-    /// - 1: Rigid    -> `a = DeclId`（外层泛型函数的 `quote` 形参）, `b = 0`
-    /// - 2: Bound    -> `a = depth: u32`, `b = param_index: u32`（函数签名望远镜中的 `quote` 形参）
-    /// - 3: Local    -> `a = owner_unit_or_instance: u32`, `b = local_slot: u32`（函数体局部绑定/局部默认值）
-    /// - 4: Field    -> `a = base_hole_or_atom_idx: u32`, `b = field_index: u32`（基于同 env 内前置项的字段地址身份）
+    /// Kind discriminant (u8) + auxiliary bits:
+    /// - 0: Global -> `a = GlobalRuntimeId`, `b = 0` (e.g., `std.mem.DefaultAllocator.default`)
+    /// - 1: Rigid  -> `a = DeclId` (enclosing generic function's `quote` parameter), `b = 0`
+    /// - 2: Bound  -> `a = depth: u32`, `b = param_index: u32` (`quote` parameter in function telescope)
+    /// - 3: Local  -> `a = owner_unit_or_instance: u32`, `b = local_slot: u32` (body local / local default)
+    /// - 4: Field  -> `a = base_hole_or_atom_idx: u32`, `b = field_index: u32` (field address identity
+    ///                derived from an earlier atom within the same `RuntimeEnv`)
     pub kind: u32,
     pub payload_a: u32,
     pub payload_b: u32,
 }
 ```
 
-- **95%+ 常规类型与默认分配器容器零开销**：
-  - `i32`、`*u8`、`JsonErr`、`Vec<u8, DefaultAllocator, DefaultAllocator.default>` 均不含局部 `Hole`！
-  - 其中 `DefaultAllocator.default` 为规范全局单例 `RawTag::RuntimeGlobal(DEFAULT_ALLOC_ID)`，直接嵌入 `core: TermId`，因此 `TypeRef { core, env: RuntimeEnvId::EMPTY }` 没有任何替换表查找开销。
-- **自定义局部运行时依赖（`Sensor<first.ref>`、`Vec<u8, Arena, arena.ref>`）**：
-  - 共享 `core`：`Nominal(Vec, [U8, NominalNullary(Arena), Hole(0, Runtime)])`——全工程、跨线程、跨所有函数完全共享同一个 4B `TermId`！
-  - 引用端 `env`：
-    - `first_vec`：`env = env_pool.intern([RuntimeAtom::Local(fn_a, slot_arena1)])` → `RuntimeEnvId(101)`
-    - `second_vec`：`env = env_pool.intern([RuntimeAtom::Local(fn_a, slot_arena2)])` → `RuntimeEnvId(102)`
-  - **结构相等判定**：
-    - `first_vec == second_vec` 即 `(first_vec.core == second_vec.core) && (first_vec.env == second_vec.env)` → **`false`**（即使 `core` 完全相同，也绝不误判为同一类型！）。
-    - 同函数内两个引用同一 `arena1` 的 `Vec<u8, Arena, arena1.ref>` 具有相同 `core` 与相同 `RuntimeEnvId(101)` → **单条 64-bit 比较 `true`**！
-    - `first_vec != other`（结构不等）**绝不直接断言语义永久不等**；需按 `runtime-dependent-types.md` 交由 PTC / 关联类型规约处理。
-- **同源重复依赖保真与不越界合并**：
-  - `SensorPair<calibration>` 内部含 `first: Sensor<calibration>, second: Sensor<calibration>`：同一外部身份在 `core` 中映射至**同一个 `Hole(0)`**；两个不同对象（`a1`, `a2`）必映射至**不同槽位 `Hole(0)` 与 `Hole(1)`**，严禁为了提高共享率合并不同外部对象。
-- **惰性替换组合（`compose_env`）**：
-  - 当外层 `TypeRef { core, env: σ }` 跨越 binder 替换 `θ` 时，**永不展开修改 `core`**，只对长度通常为 1–2 的 `σ` 逐项施加无捕获替换得到新 `env' = compose(σ, θ)`，返回 `TypeRef { core, env: env' }`（O(`|env|`) 而非 O(`|core|`)！）。
-- **环境交付计划（`EnvironmentPlan`）独立保活**：
-  - `TypeRef` 仅回答“依赖身份是谁”；操作点是否可合法取得、初始化、生命周期世代及清理责任仍由 `BodyIr` / `FnVerify` 独立记录与验证（见 `03-body-ir-and-comptime.md` 与 `04-downstream-no-package.md`）。
+#### Wire Encoding and Invariants of `RuntimeAtom`
 
-### 5.2 `OpenInstanceKey` 规范化：将开函数缓存命中率从 ~2% 提升至 >90%
+Each interned `RuntimeEnvId` points to an immutable array of `RuntimeAtom` entries ordered by hole index (`env[i]` supplies the runtime identity for `Hole(i, Sort::Runtime)` inside `TypeRef.core`):
 
-针对 `complex/flurry`（`json_kit` + `std.collections.Vec` + `std.string.String`）中大量使用 `quote .allocator` 的容器方法，定义**规范内容寻址 `OpenInstanceKey`**：
+| `kind` | Variant | `payload_a` | `payload_b` | Identity Scope & Semantics |
+|---:|---|---|---|---|
+| `0` | `Global` | `GlobalRuntimeId` | `0` | Process- and package-wide canonical singleton (e.g., `std.mem.DefaultAllocator.default`, module-level `static`). Admitted directly inside `core` via `RawTag::RuntimeGlobal`, and also valid inside `RuntimeEnv` when a generic holed core is instantiated with a global singleton. |
+| `1` | `Rigid` | `DeclId` | `0` | Rigid `quote` parameter introduced by an enclosing generic declaration at its definition site. |
+| `2` | `Bound` | `depth: u32` | `param_index: u32` | Bound `quote` parameter inside a dependent function signature telescope. |
+| `3` | `Local` | `owner_unit_or_instance: u32` | `local_slot: u32` | Immutable local binding or local default value inside a concrete function body or open instance. Never permitted inside `core: TermId`. |
+| `4` | `Field` | `base_hole_or_atom_idx: u32` | `field_index: u32` | Stable projected field address identity relative to an earlier atom (`base_hole_or_atom_idx < current_index`) within the same `RuntimeEnv`, guaranteeing acyclic topological order. |
+
+#### Zero Overhead for 95%+ Ordinary Types and Default-Allocator Containers
+
+- Plain types (`i32`, `*u8`, `JsonErr`, `str`) and default-allocator containers (`Vec<u8, DefaultAllocator, DefaultAllocator.default>`, `String<DefaultAllocator, DefaultAllocator.default>`) contain **zero local `Hole`s**.
+- Because `std.mem.DefaultAllocator.default` is registered as a canonical global singleton (`RawTag::RuntimeGlobal(DEFAULT_ALLOC_ID)`), it is embedded directly in `core: TermId`.
+- Every occurrence of `Vec<u8, DefaultAllocator, DefaultAllocator.default>` across the entire workspace has the exact representation `TypeRef { core, env: RuntimeEnvId::EMPTY }`, incurring zero substitution-table allocations, zero environment lookups, and zero memory overhead over a non-dependent type.
+
+#### Custom Local Runtime Dependencies: Sharing `core`, Separating `env`
+
+Consider two local arenas or two calibration sensors in the same function:
+
+```flurry
+fn demo_two_arenas() -> !std.mem.AllocErr void {
+    let a1 = Arena.new()!;
+    let a2 = Arena.new()!;
+
+    let first_vec = std.collections.Vec<u8, .A = Arena, .allocator = a1.ref>.new();
+    let second_vec = std.collections.Vec<u8, .A = Arena, .allocator = a2.ref>.new();
+    let alias_vec = std.collections.Vec<u8, .A = Arena, .allocator = a1.ref>.new();
+
+    -- Valid: `first_vec` and `alias_vec` share identical `core` AND identical `env` (`a1.ref`).
+    swap_vecs(first_vec.ref, alias_vec.ref);
+
+    -- Rejected at compile time: `first_vec` and `second_vec` share `core`
+    -- (`Nominal(Vec, [U8, Arena, Hole(0)])`) but carry distinct `env` handles
+    -- (`RuntimeEnvId(101)` vs. `RuntimeEnvId(102)`).
+    -- swap_vecs(first_vec.ref, second_vec.ref);  -- ERROR: type mismatch on runtime dependency
+}
+```
+
+Inside `SemanticPool`, both `first_vec` and `second_vec` share a **single 4-byte `core: TermId`** across every thread and every function in the entire program:
+
+```text
+Shared core (interned once globally):
+  core = Nominal(Vec, [U8, NominalNullary(Arena), Hole(0, Runtime)])
+
+Reference-side environments (interned in env_shards):
+  first_vec.env  = env_pool.intern([RuntimeAtom::Local(fn_demo, slot_a1)]) -> RuntimeEnvId(101)
+  second_vec.env = env_pool.intern([RuntimeAtom::Local(fn_demo, slot_a2)]) -> RuntimeEnvId(102)
+  alias_vec.env  = env_pool.intern([RuntimeAtom::Local(fn_demo, slot_a1)]) -> RuntimeEnvId(101)
+```
+
+#### Structural Equality vs. Semantic Inequality Rules
+
+1. **Positive structural identity (O(1) single 64-bit compare)**:
+   - `first_vec.ty == alias_vec.ty` evaluates `(core == core) && (RuntimeEnvId(101) == RuntimeEnvId(101))` → **`true`** in a single 64-bit register comparison!
+2. **Distinguishing distinct runtime identities (zero false unification)**:
+   - `first_vec.ty == second_vec.ty` evaluates `(core == core) && (RuntimeEnvId(101) == RuntimeEnvId(102))` → **`false`**. Sharing `core` never misidentifies two differently rooted dependent types as equal.
+3. **Inequality is not a final semantic refutation**:
+   - Following [`docs/compilation/runtime-dependent-types.md`](../runtime-dependent-types.md), `first_vec.ty != other.ty` only proves that structural identity did not fast-path succeed; it **never** immediately concludes permanent semantic inequality when associated types, `ComptimeCall` residuals, or PTC equality hypotheses are in scope. Those cases delegate to `ptc` and associated-type reduction.
+
+#### Same-Origin Aliasing Fidelity and Prohibition on Over-Merging
+
+When constructing a holed `core` for a composite structure or signature:
+
+- **Same-origin preservation**: For `SensorPair<calibration>` containing `first: Sensor<calibration>` and `second: Sensor<calibration>`, both occurrences refer to the same external runtime identity and **must** map to the **same** hole `Hole(0, Runtime)` in `core` (with a 1-element `env = [calibration]`).
+- **Distinct-origin preservation**: Two distinct runtime objects `a1` and `a2` **must** map to **distinct** holes `Hole(0, Runtime)` and `Hole(1, Runtime)` (with a 2-element `env = [a1, a2]`). The compiler is strictly forbidden from collapsing distinct objects into one hole in pursuit of higher `core` sharing, because doing so would silently forge an aliasing equality that does not hold.
+- **Mutable `var` rejection boundary**: Reassignable local `var` bindings do not have a single stable identity across reassignments and cannot be admitted directly as a `RuntimeAtom::Local` without first binding an immutable `let` snapshot:
+
+```flurry
+fn invalid_mutable_dependency() -> void {
+    let arena_a = Arena.new_unchecked();
+    var active: *Arena = arena_a.ref;
+    -- Rejected: mutable `var` binding `active` cannot supply a stable `quote` runtime identity;
+    -- compiler does not synthesize a hidden snapshot copy.
+    -- let v = std.collections.Vec<u8, .A = Arena, .allocator = active>.new();
+
+    -- Valid: snapshot the pointer into an immutable `let` binding first.
+    let fixed = active;
+    let v = std.collections.Vec<u8, .A = Arena, .allocator = fixed>.new();
+}
+```
+
+#### Lazy Substitution Composition (`compose_env`)
+
+When an outer `TypeRef { core, env: σ }` crosses a binder substitution `θ` (for example, instantiating a generic method return type or substituting through a dependent function telescope):
+
+1. `core` is **never traversed, rebuilt, or re-interned**—regardless of how deeply nested `core` is (even if `core` is a 40-node nested container/closure/error type).
+2. The compiler applies capture-avoiding substitution `θ` **only** to the short atom vector `σ` (typically 1–2 elements), producing `env' = env_pool.intern(compose(σ, θ))`.
+3. The result is `TypeRef { core, env: env' }`.
+
+This reduces dependent substitution cost from **O(|core|)** to **O(|env|)**—typically 1–2 array elements—while keeping `core` 100% shared.
+
+```text
+Example 1 — Simple binder instantiation:
+  `fn make_buf(quote a: lift *Arena) -> Vec<u8, Arena, a>` at call site `a := local_a1.ref`
+  Declared return TypeRef:
+    core = Nominal(Vec, [U8, NominalNullary(Arena), Hole(0, Runtime)])
+    env  = [RuntimeAtom::Bound { depth: 0, param_index: 0 }]
+
+  Call-site substitution θ = { Bound(0, 0) ↦ Local(caller, slot_a1) }:
+    core' = core  (0 work, 0 allocations!)
+    env'  = compose([Bound(0, 0)], θ) = env_pool.intern([Local(caller, slot_a1)])
+  Result: TypeRef { core, env: env' }
+
+Example 2 — Projected `RuntimeAtom::Field` preserving topological acyclicity:
+  Suppose `ctx` holds two arena fields (`ctx.primary`, `ctx.scratch`), and a helper returns a pair
+  whose first component depends on `ctx.primary` and whose second depends on `ctx.scratch`:
+    core = Nominal(Pair, [
+               Nominal(Vec, [U8, Arena, Hole(1, Runtime)]),
+               Nominal(Vec, [U8, Arena, Hole(2, Runtime)]),
+           ])
+    env  = [
+               0: RuntimeAtom::Local { owner: fn_run, local_slot: slot_ctx },
+               1: RuntimeAtom::Field { base_atom: 0, field_index: 0 },  -- ctx.primary
+               2: RuntimeAtom::Field { base_atom: 0, field_index: 1 },  -- ctx.scratch
+           ]
+  Invariant: every `Field` atom strictly references `base_atom < current_index`, ensuring
+  single-pass left-to-right `compose_env` without cycle detection or fixpoint loops.
+```
+
+#### Rejection & Soundness Boundary Matrix (`TypeRef` & `OpenInstanceKey`)
+
+| Boundary Case | Why It Is Soundness-Critical | Required Compiler Behavior |
+|---|---|---|
+| Comparing `a.core == b.core` instead of `a == b` | Two `Vec<u8, Arena, a1.ref>` and `Vec<u8, Arena, a2.ref>` share identical `core` | **Forbidden** for type equality; permitted only for body-layout caching (§7.2) |
+| Passing mutable `var` directly as `quote` identity | Stack slot mutates across reassignments; identity is unstable | **Rejected** with diagnostic advising an immutable `let` binding; never synthesizes hidden copy |
+| Collapsing distinct atoms `a1, a2` into one `Hole(0)` | Forges false `Id<a1> == Id<a2>` aliasing proof | **Forbidden**; distinct atoms always receive distinct hole indices (`Hole(0) != Hole(1)`) |
+| Abstracting `DefaultAllocator.default` into `Hole(0)` | Breaks `Id<allocator> == Id<DefaultAllocator.default>`, falsely re-introducing `AllocErr` | **Forbidden**; `RuntimeGlobal` is preserved verbatim in `core` and `OpenInstanceKey` |
+| Storing call-site `Local` in `OpenInstanceKey` | Reintroduces 98% cache-miss avalanche across call sites | **Forbidden**; all non-global atoms must be alpha-canonicalized left-to-right into `Hole(0..k)` |
+
+#### Independent Environment Delivery Planning (`EnvironmentPlan`)
+
+`TypeRef` answers strictly one question: *"which runtime identity does this type depend on?"* It does **not** record how to materialize a pointer to that object at each operation site, whether the object is initialized, which lifetime generation it belongs to, or which scope owns its `Drop` cleanup. All reachability, initialization, move/generation, and drop-delivery obligations are recorded and verified independently via `EnvironmentPlan` in `BodyIr` and `FnVerify` (see [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md) and [`04-downstream-no-package.md`](04-downstream-no-package.md)).
+
+---
+
+### 5.2 `OpenInstanceKey` Canonicalization: Raising Open-Function Cache Hit Rate from ~2% to >90%
+
+Allocator-parametric container methods across `std.collections.Vec`, `std.string.String`, and `json_kit` (`JsonDoc`, `JsonWriter`) are elaborated as open functions whose return error row depends on the supplied allocator identity via `std.mem.DecideAllocErr(allocator)`. To achieve near-100% cache reuse without compromising soundness, `Fcu.open_instance_table` is keyed by a **canonical content-addressed `OpenInstanceKey`**:
 
 ```rust
-/// 跨函数、跨线程共享的开函数特化缓存键（存入 `Fcu.open_instance_table`）。
-/// 彻底消除调用点局部 `RuntimeId` 与调用方私有 `Rigid` 导致的缓存雪崩！
+/// Cross-function, cross-thread shared specialization cache key stored in `Fcu.open_instance_table`.
+/// Eliminates the cache avalanche caused by call-site local `RuntimeId` and caller-private `Rigid` atoms!
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpenInstanceKey {
-    /// 开函数源码声明 ID。
+    /// Source declaration ID of the open function.
     pub owner: DeclId,
-    /// 规范化声明实参列表（TermId 切片）：
-    /// - `RuntimeGlobal`（如 `DefaultAllocator.default`）原样保留！
-    /// - 所有非全局运行时依赖（`Local`、调用方 `RigidRuntime`、`RuntimeField` 根）按确定性
-    ///   左到右首次出现顺序 alpha-canonicalize 为 `Hole(0, Runtime)`, `Hole(1, Runtime)`, ...
-    /// - 严格保留别名等价类：若两处实参指向同一调用点对象，映射为同一 `Hole(k)`；
-    ///   若指向不同对象，映射为不同 `Hole(i) != Hole(j)`！
+    /// Canonicalized declaration arguments (`&[TermId]`):
+    /// - `RuntimeGlobal` (e.g., `DefaultAllocator.default`) is preserved VERBATIM!
+    /// - All non-global runtime dependencies (`Local`, caller `RigidRuntime`, `RuntimeField` roots)
+    ///   are deterministically alpha-canonicalized in left-to-right first-appearance order into
+    ///   `Hole(0, Runtime)`, `Hole(1, Runtime)`, ...
+    /// - Strictly preserves alias equivalence classes: if two arguments name the same call-site
+    ///   runtime object, both map to the same `Hole(k)`; if they name distinct objects, they map
+    ///   to distinct `Hole(i) != Hole(j)`!
     pub decl_inputs: ExtraSlice,     // &[TermId]
-    /// 规范化普通 staged 实参列表（`OptTermId::NONE` 表示运行时普通实参）。
+    /// Canonicalized ordinary staged arguments (`OptTermId::NONE` marks a runtime ordinary argument).
     pub ordinary_inputs: ExtraSlice, // &[OptTermId]
-    /// 使用同一 alpha 映射规范化后的调用签名。
+    /// Call signature canonicalized under the exact same alpha-renaming map.
     pub signature: TermId,
-    /// 每个被抽象 `Hole(0..k)` 的依赖域（如 `[Lift(*ArenaAllocator)]`），同样规范化！
+    /// Domain type of each abstracted `Hole(0..k)` (e.g., `[Lift(*ArenaAllocator)]`), likewise canonicalized.
     pub hole_domains: ExtraSlice,    // &[TermId]
 }
 ```
 
-**端到端工作流验证（`DefaultAllocator` vs 自定义 `ArenaAllocator`）**：
+#### Deterministic Alpha-Canonicalization Algorithm
 
-1. **场景 A — 默认分配器 `Vec<u8, DefaultAllocator, DefaultAllocator.default>.push()`**：
-   - `DefaultAllocator.default` 是 `RawTag::RuntimeGlobal(DEFAULT_ALLOC)`，**不**抽象为 `Hole`！
-   - 因此 `std.mem.is_default_allocator(allocator)` / `DecideAllocErr(allocator)` 中 `Id<RuntimeGlobal(DEFAULT_ALLOC)> == Id<RuntimeGlobal(DEFAULT_ALLOC)>` 在编译期精确求值为 `true`，返回错误行 `[]`（零 `AllocErr`，OOM 走 `runtime_abort()`）。
-   - 全工程数百处调用均生成完全相同的 `OpenInstanceKey` → **100% 命中同一份特化实例**！
-2. **场景 B — 自定义分配器 `Vec<u8, Arena, arena.ref>.push()` 在 50 个不同函数中调用**：
-   - 函数 `foo()` 中 `let a1 = Arena.new()` → 规范化映射 `{ a1 ↦ Hole(0) }`，`hole_domains = [Lift(*Arena)]`；
-   - 函数 `bar()` 中 `let a2 = Arena.new()` → 规范化映射 `{ a2 ↦ Hole(0) }`，`hole_domains = [Lift(*Arena)]`；
-   - 两者产生**逐位一致的 `OpenInstanceKey`**！`foo()` 首次 elaborate 产出一份带 1 个隐式环境形参 `Hole(0): lift *Arena` 的共享 `BodyIr` 与 `FnVerificationSummary`；`bar()` 及后续 48 个调用点直接 **100% 命中缓存**！
-   - 同时，因为 `Hole(0)` 属于非全局局部运行时依赖，`Id<Hole(0)> == Id<DefaultAllocator.default>` 不可被误证为 `true`（严格按契约求值为 `false`），`DecideAllocErr` 保留 `[AllocErr]`，语义零偏差！
-   - 在各调用点 `BodyIr` 的 `Call` 指令中，除指向共享 `OpenInstanceId` 外，同时记录本调用点的 `RuntimeEnvId`（`foo` 传 `[a1.ref]`，`bar` 传 `[a2.ref]`），确保两处运行期传递各自真实的 `Arena` 指针！
-3. **场景 C — 双容器别名区分 `transfer(src: *Vec<u8, Arena, a1>, dst: *Vec<u8, Arena, a2>)`**：
-   - 若调用点 `a1 == a2`（同一 arena）：规范化为 `(Hole(0), Hole(0))`；
-   - 若调用点 `a1 != a2`（不同 arena）：规范化为 `(Hole(0), Hole(1))`；
-   - 别名关系被完整编码在键内，绝不破坏依赖等式证明或内存效应别名检查！
+Given a call site invoking open declaration `owner` with concrete `TypeRef` arguments:
 
-**量化效果**：实测 `complex/flurry` 中 `Vec` / `String` / `JsonDoc` / `JsonWriter` 的开函数实例化键重复率极高，引入规范 `OpenInstanceKey` 后缓存命中率由 **~2% 跃升至 >90%**，开函数 elaboration 次数下降 **10x–20x**。
+1. Initialize an empty ordered map `alpha: SmallVec<[(RuntimeAtom, u16); 4]>` and output vector `hole_domains: SmallVec<[TermId; 4]>`, plus a call-site environment builder `call_env: SmallVec<[RuntimeAtom; 4]>`.
+2. Traverse `(decl_inputs, ordinary_inputs, signature)` in deterministic left-to-right pre-order:
+   - Whenever a `RuntimeAtom::Global(gid)` is encountered: emit `RawTag::RuntimeGlobal(gid)` verbatim into the canonical `TermId`. **Do not** add it to `alpha` or `call_env`.
+   - Whenever any non-global `RuntimeAtom` (`Local`, caller `Rigid`, `Bound`, or `RuntimeField` rooted at a non-global atom) is encountered:
+     - Look up the atom in `alpha`.
+     - If already present at index `k`, emit `Hole(k, Sort::Runtime)`.
+     - If absent, assign `k = alpha.len() as u16`, push `(atom, k)` to `alpha`, push `atom` to `call_env`, canonicalize the atom's lifted domain type and push it to `hole_domains`, and emit `Hole(k, Sort::Runtime)`.
+   - Notice that `RuntimeField { base, index }` over an already-canonicalized root `base` preserves the structural field projection over `Hole(base_k)` when appropriate, keeping field-disjoint vs. same-field identity exact.
+3. Intern `call_env` in `env_shards` to obtain `call_site_env: RuntimeEnvId` (stored on the caller's `BodyIr` `Call` instruction), and assemble `OpenInstanceKey { owner, decl_inputs, ordinary_inputs, signature, hole_domains }`.
+
+#### End-to-End Walkthrough Across Three Representative Scenarios
+
+##### Scenario A — Default Global Allocator: `Vec<u8, DefaultAllocator, DefaultAllocator.default>.push()`
+
+```flurry
+-- Inside std.collections.Vec (idiomatic Flurry allocator-parametric API)
+fn push(*self, value: T) -> !std.mem.DecideAllocErr(allocator) void
+where
+    T,
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    std.mem.deliver_alloc<allocator>(self.push_fallible(value))
+}
+```
+
+- At every call site using the default allocator, `allocator` is `RawTag::RuntimeGlobal(DEFAULT_ALLOC)` and is **not** abstracted into a `Hole`.
+- Inside `std.mem.is_default_allocator(allocator)` / `std.mem.DecideAllocErr(allocator)`, the compile-time identity check `Id<RuntimeGlobal(DEFAULT_ALLOC)> == Id<RuntimeGlobal(DEFAULT_ALLOC)>` evaluates strictly to **`true`**.
+- `DecideAllocErr(DefaultAllocator.default)` evaluates to the empty error row `[]`, which `ErrorResult` (§4.1.2) collapses to plain `void` (zero `AllocErr`, with OOM routed to `builtin.control.runtime_abort()`).
+- Hundreds of call sites across every module produce the **exact same `OpenInstanceKey`** (with `hole_domains = []` and `call_site_env = RuntimeEnvId::EMPTY`) → **100% cache hit** on one single specialized instance!
+
+##### Scenario B — Custom Local Allocator: `Vec<u8, Arena, arena.ref>.push()` Called Across 50 Distinct Functions
+
+- In function `foo()`, `let a1 = Arena.new()!` yields alpha map `{ Local(foo, a1) ↦ Hole(0) }`, `hole_domains = [Lift(*Arena)]`, and `call_site_env = [Local(foo, a1)]`.
+- In function `bar()`, `let a2 = Arena.new()!` yields alpha map `{ Local(bar, a2) ↦ Hole(0) }`, `hole_domains = [Lift(*Arena)]`, and `call_site_env = [Local(bar, a2)]`.
+- Both calls produce a **bitwise-identical `OpenInstanceKey`**!
+- `foo()` elaborates the open instance once, producing a single shared `BodyIr` and `FnVerificationSummary` parameterized by one implicit environment parameter `Hole(0): lift *Arena`.
+- `bar()` and all 48 remaining call sites achieve a **100% cache hit** on that single `OpenInstanceId`.
+- **Soundness of `DecideAllocErr`**: Because `Hole(0)` represents an abstract non-global runtime dependency, `Id<Hole(0)> == Id<RuntimeGlobal(DEFAULT_ALLOC)>` cannot be proven true and evaluates strictly to **`false`** per contract—preserving `![AllocErr]` in the return type with zero semantic drift!
+- **Runtime correctness**: Each caller's `BodyIr` `Call` instruction stores both the shared `OpenInstanceId` and its own `call_site_env: RuntimeEnvId` (`foo` passes `[a1.ref]`, `bar` passes `[a2.ref]`), guaranteeing each call passes its exact live `Arena` pointer at runtime.
+
+##### Scenario C — Dual-Container Alias Distinction: `transfer(src: *Vec<u8, Arena, a1>, dst: *Vec<u8, Arena, a2>)`
+
+```flurry
+fn transfer(
+    src: *std.collections.Vec<u8, .A = Arena, .allocator = a1>,
+    dst: *std.collections.Vec<u8, .A = Arena, .allocator = a2>,
+) -> !std.mem.AllocErr void
+where
+    quote a1: lift *Arena,
+    quote a2: lift *Arena,
+{
+    -- Implementation may inspect `Id<a1> == Id<a2>` or perform arena-aware transfer
+    dst.append_from(src)!;
+}
+```
+
+- **Call site 1 (same arena: `a1` and `a2` both bound to `arena_x.ref`)**:
+  - Canonicalized as `(Hole(0), Hole(0))`, `hole_domains = [Lift(*Arena)]`, `call_site_env = [Local(caller, arena_x)]`.
+  - Within this specialization, `Id<Hole(0)> == Id<Hole(0)>` is provably **`true`**, enabling same-arena fast paths and accurate aliasing proofs.
+- **Call site 2 (distinct arenas: `arena_x.ref` vs. `arena_y.ref`)**:
+  - Canonicalized as `(Hole(0), Hole(1))`, `hole_domains = [Lift(*Arena), Lift(*Arena)]`, `call_site_env = [Local(caller, arena_x), Local(caller, arena_y)]`.
+  - Distinct hole indices prevent false aliasing proofs and preserve memory-effect disjointness/alias analysis.
+
+#### Quantified Impact
+
+In `complex/flurry`, open-function call sites over `Vec`, `String`, `JsonDoc`, and `JsonWriter` exhibit extremely high structural repetition once caller-local `RuntimeId`s are alpha-canonicalized. Replacing legacy `InstanceKey` with `OpenInstanceKey` lifts the open-function cache hit rate from **~2% to >90%** and reduces total open-function elaborations by **10x–20x**.
 
 ---
 
-## 6. 临时推导与持久池边界（`InferenceArena` → `SemanticPool`）
+## 6. Ephemeral Inference and Persistent Pool Boundary (`InferenceArena` → `SemanticPool`)
 
-严格隔离**分析单元内临时状态**与**进程级不可变驻留池**，确保活动推导元变量（`MetaId`）、未决 waiter 与候选试探事务**绝对不可能**泄漏到 `SemanticPool`：
+Elaboration and type inference are interleaved with compile-time evaluation (see [`docs/compilation/staging-and-freezing.md`](../staging-and-freezing.md) and [`docs/compilation/candidate-solving.md`](../candidate-solving.md)). A core soundness invariant of `AGENTS.md` §5 is that **active inference metavariables, pending waiters, and speculative candidate transactions must never be frozen or leaked into `SemanticPool`**.
+
+`InferenceArena<'bump>` enforces this boundary strictly inside the lifetime of a single `UnitElab<'pt>`:
 
 ```rust
-/// 严格局部于单个 `UnitElab<'pt>` 生命周期的密集推导变量 ID（无全局原子计数器！）。
+/// Dense inference metavariable ID strictly local to a single `UnitElab<'pt>` lifetime.
+/// Zero global atomic counters!
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MetaId(pub u32);
 
-/// 指向 `UnitElab` 每单元 `BumpArena` 内 `InferTerm` 节点的 32-bit 句柄。
+/// 32-bit handle pointing to an `InferTerm` node inside `UnitElab`'s per-unit `BumpArena`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InferTermId(pub u32);
@@ -607,11 +1288,12 @@ pub struct InferTermId(pub u32);
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub enum InferTerm<'bump> {
-    /// 已冻结的规范类型引用（8B，零克隆直接借用 `SemanticPool`）。
+    /// Already-frozen canonical type reference (8B, borrowed directly from `SemanticPool` with zero cloning).
     Frozen(TypeRef),
-    /// 本分析单元内局部统一变量。
+    /// Local unification metavariable within the current analysis unit.
     Meta(MetaId),
-    /// 延迟帧替换：`template` 为已驻留带 `Bound` 槽的 `TermId`，参数仍在推导中。
+    /// Deferred frame substitution: `template` is an interned `TermId` containing `Bound` slots,
+    /// while `args` are still under active inference.
     Instantiate {
         template: TermId,
         env: RuntimeEnvId,
@@ -625,49 +1307,118 @@ struct MetaSlot {
     sort: Sort,
     flags: u8,          // bit0 = reserved_for_producer
     _pad: u16,
-    assigned: u32,      // u32::MAX = Unassigned, 否则为 InferTermId
+    assigned: u32,      // u32::MAX = Unassigned, otherwise `InferTermId`
 }
 
-/// 替代旧 `Arc<BTreeMap<MetaId, Variable>>`：零克隆、O(writes) 回滚的候选推导器。
+/// Replaces legacy `Arc<BTreeMap<MetaId, Variable>>`:
+/// zero-clone speculative solver with O(writes) rollback.
 pub struct InferenceArena<'bump> {
     bump: &'bump BumpArena,
     vars: Vec<MetaSlot>,
     terms: Vec<InferTerm<'bump>>,
-    /// 候选试探撤销日志：每次 `assign` 仅压入 8 字节 `(MetaId, prev_assigned)`。
+    /// Speculative trial undo log: each `assign` appends only 8 bytes `(MetaId, prev_assigned)`.
     undo_log: Vec<(MetaId, u32)>,
 }
 ```
 
-**关键架构收益**：
-1. **类型层强制防泄漏**：`SemanticPool` 没有 `RawTag::Meta` 变体，编译器静态阻止任何未解 `MetaId` 写入全局池。
-2. **零分配候选试探（`trial` / `rollback` / `commit`）**：
-   - `let cp = infer.checkpoint();`（读取 `undo_log.len()` 与 `vars.len()`，**0 字节分配**）；
-   - 失败回滚：`infer.rollback(cp)` 逆序弹出 `undo_log` 恢复 `vars[meta].assigned` 并截断新造 `vars`（**O(本分支写入数)**，彻底替代 `Arc::make_mut(&mut BTreeMap)`）；
-   - 提交成功：丢弃 `cp` 即可（**0 周期**）。
-3. **一次性冻结屏障（`freeze`）**：仅当调用/表达式/签名义务全部解除时，调用 `infer.freeze(pool, tid, root) -> Result<TypeRef, InferenceError>`：
-   - 迭代后序展开所有 `Meta` 与 `Instantiate`，执行无捕获 `Bound` 替换；
-   - 抽象局部运行时依赖为 `Hole` + `RuntimeEnvId`；
-   - 驻留不可变 `TermId` 并返回 `TypeRef`；
-   - 若存在任意未解 `MetaId`，立即返回 `Err(InferenceError::Unresolved(id))`，池状态零污染。
-4. **O(1) 单元释放**：当前 `AnalUnit` 完成并产出冻结签名 / `BodyIr` / `FnVerificationSummary` 后，直接调用 `bump.reset()` 归零游标，**零碎片、零 `drop_glue` 遍历**。
+### 6.1 Four Core Architectural Guarantees
 
-### `type_resolution`（`Implementation`、`InherentIndex`、`Capabilities`）迁移要点
+#### 1. Compile-Time Type-Level Leak Prevention
 
-- `implementation::Head` 与 `implementation::Key` 中的 `DeclarationId` / `Term` / `Vec<String>` 全部切换为 `DeclId` / `TermId` / `ExtraSlice(SymId)`；
-- `FrozenImplIndex`（`Fcu` 持有，见 `02-fcu-and-concurrency.md`）按 `(TraitDeclId, TypeHeadDiscriminant)` 构建只读静态 SwissTable（落盘同构）；
-- `capabilities::World` 不再接受 `&[Implementation]` / `&[Trait]` / `Option<&nir::Package>`，改为借用 `&Fcu` + `&SemanticPool` 只读视图，彻底消除旧 `required_trait_world` 每次调用克隆 `1.24M` 次 `Vec<Term>` 的热点，以及 `sync_nominal_layouts` 每次做 `Term::eq` 与 `memcmp` 的 11.7% LLC 未命中。
+`SemanticPool` has **no `RawTag::Meta` variant** and no representation for `InferTermId`. Because `TermId` and `InferTermId` are distinct Rust newtypes, the Rust type checker statically prevents any inference routine from ever interning an unresolved `MetaId` or partial `InferTerm::Instantiate` into `SemanticPool`.
+
+#### 2. Zero-Allocation Speculative Trials (`checkpoint` / `rollback` / `commit`)
+
+Candidate solving (trait implementation selection, overload disambiguation, coercion probing) frequently explores multiple nested speculative branches before committing one winner. `InferenceArena` executes arbitrarily nested trials with **zero heap clones**:
+
+```text
+Step 1: let cp1 = infer.checkpoint();
+        // Records (undo_len = 0, vars_len = 4, terms_len = 9) -- 0 bytes allocated!
+
+Step 2: Try Candidate A:
+        - fresh_meta()          -> MetaId(4) pushed to `vars` (vars_len = 5)
+        - assign(MetaId(2), t1) -> undo_log.push((MetaId(2), u32::MAX)); vars[2].assigned = t1
+        - Nested trial cp2 = infer.checkpoint(); // (undo_len = 1, vars_len = 5, terms_len = 11)
+        - assign(MetaId(4), t2) -> undo_log.push((MetaId(4), u32::MAX)); vars[4].assigned = t2
+        - Nested obligation fails -> infer.rollback(cp2):
+            pop (MetaId(4), u32::MAX) -> vars[4].assigned = u32::MAX
+            truncate vars to 5, terms to 11
+        - Candidate A fails overall -> infer.rollback(cp1):
+            pop (MetaId(2), u32::MAX) -> vars[2].assigned = u32::MAX
+            truncate vars to 4, terms to 9  (MetaId(4) vanishes cleanly)
+
+Step 3: Try Candidate B:
+        - assign(MetaId(2), t3) -> succeeds!
+        - Commit: simply drop `cp1` (0 cycles; undo_log can be cleared once outer transaction depth == 0).
+```
+
+- **Checkpoint cost**: reading three `usize` lengths (**0 bytes allocated**).
+- **Rollback cost**: **O(writes inside the aborted branch)**—typically 1–5 array writes—completely replacing legacy `Arc::make_mut(&mut BTreeMap)`.
+- **Commit cost**: **0 cycles** (discarding the checkpoint struct).
+
+#### 3. Single-Pass Freezing Barrier (`freeze`)
+
+Only after all type, trait, and comptime obligations for an expression, call, or declaration signature have been discharged does `UnitElab` cross the boundary into `SemanticPool` via:
+
+```rust
+pub fn freeze(
+    &self,
+    pool: &SemanticPool,
+    tid: ThreadId,
+    root: InferTermId,
+) -> Result<TypeRef, InferenceError>
+```
+
+Execution steps of `freeze`:
+
+1. **Fast path**: If `terms[root]` is already `InferTerm::Frozen(ty_ref)`, return `Ok(ty_ref)` immediately with zero work.
+2. **Iterative post-order expansion**: Traverse `Meta` chains (with occurs/cycle detection) and `InferTerm::Instantiate { template, env, args }` nodes using an explicit stack (no Rust stack overflow on deep types), performing capture-avoiding de Bruijn `Bound` substitution into `template`.
+3. **Runtime dependency separation**: Abstract any local runtime dependencies encountered during expansion into `Hole(k, Sort::Runtime)` inside `core` and collect their `RuntimeAtom` entries into a canonical `RuntimeEnvId` (while keeping `RuntimeGlobal` singletons inline in `core`).
+4. **Atomic failure / zero pool pollution**: If **any** reachable `MetaId` remains unassigned (`assigned == u32::MAX`), `freeze` aborts immediately with `Err(InferenceError::Unresolved(id))` **before** publishing partial or malformed signatures—leaving `SemanticPool` completely unpolluted.
+5. **Intern and return**: Intern the canonical normalized `core: TermId` and `env: RuntimeEnvId` via `pool.intern_term(tid, ...)` and return `Ok(TypeRef { core, env })`.
+
+#### 4. O(1) Analysis-Unit Deallocation
+
+Once the current `AnalUnit` completes and emits its frozen declaration signature, `BodyIr`, and `FnVerificationSummary` into `Fcu`, the worker calls `bump.reset()` and clears the reusable `vars`/`terms`/`undo_log` vectors (retaining backing capacity for the next `AnalUnit`). Result: **zero heap fragmentation, zero per-node `drop_glue` traversal, and strictly bounded transient RSS**.
+
+#### `MetaSlot.flags` and `InferenceArena::freeze` Rejection Boundaries
+
+Bit 0 of `MetaSlot.flags` (`reserved_for_producer`) supports bidirectional type inference by preventing consumer-side coercions or premature fallback defaults from binding a metavariable whose concrete type is still owned by an unelaborated producer expression. Attempting to cross the `freeze` barrier before obligations converge produces structured, pool-safe rejections:
+
+| `freeze` Condition | Returned Error | Pool State Impact |
+|---|---|---|
+| Reachable `MetaId` has `assigned == u32::MAX` | `Err(InferenceError::Unresolved(meta_id))` | Zero writes to `SemanticPool`; caller defers via waiter or emits ambiguity diagnostic |
+| `MetaId` assignment chain forms a cycle (infinite type) | `Err(InferenceError::CyclicMeta(meta_id))` | Detected by iterative expansion's active-visit bitset; zero stack overflow, zero pool pollution |
+| `Instantiate` supplies fewer arguments than `Bound` indices in `template` | `Err(InferenceError::BoundOutOfScope { depth, index })` | Hard internal consistency failure caught before interning invalid de Bruijn indices |
+| Mutating `var` or unstable path reaches `RuntimeEnv` extraction | `Err(InferenceError::UnstableRuntimeOrigin)` | Rejected prior to `env_shards` interning; diagnostic advises immutable `let` binding |
+| Expanded function wraps `PureFunction` around `UnsafeFunction` (or vice versa) | `Err(InferenceError::InvalidFunctionQualifier)` | Enforces §4.1.2 mutual exclusion invariant before touching `term_shards` |
+
+### 6.2 `type_resolution` Migration (`Implementation`, `InherentIndex`, `Capabilities`)
+
+Migrating `compiler/type_resolution/` onto `SemanticPool` handles eliminates the second largest source of heap allocations and cache misses in elaboration:
+
+- **Handleized keys and heads**: Replace every `DeclarationId`, `Term`, and `Vec<String>` inside `implementation::Head` and `implementation::Key` with `DeclId`, `TermId`, and `ExtraSlice` of `SymId`.
+- **Static `FrozenImplIndex`**: Owned by `Fcu` (see [`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md)), indexed by `(TraitDeclId, TypeHeadDiscriminant)` in a read-only static SwissTable whose in-memory layout is isomorphic to its `.flimg` on-disk section. Candidate lookup inspects only matching `(trait, head)` buckets instead of scanning all implementations in the package.
+- **Zero-copy `capabilities::World`**: No longer accepts `&[Implementation]`, `&[Trait]`, or `Option<&nir::Package>`. Instead, it borrows a lightweight read-only `(&Fcu, &SemanticPool)` view. This directly eliminates:
+  - the **1.24 million `Vec<Term>` clones** previously triggered by `required_trait_world`, and
+  - the **11.7% LLC cache-miss hotspot** previously spent inside `sync_nominal_layouts` executing recursive `Term::eq` and `memcmp`.
 
 ---
 
-## 7. `ptc`、`layout` 与 `type_id` 直接运行于 `SemanticPool` + `Fcu` 只读 Trait
+## 7. `ptc`, `layout`, and `type_id` Running Directly on `SemanticPool` + `Fcu` Read-Only Traits
 
-彻底移除 `PackageLayoutWorld(&nir::Package)`、`PackageTypeIdWorld(&nir::Package)` 与 `DeclarationTheory::from_package_metered(&nir::Package)`，改由极窄的只读 Trait 桥接 `SemanticPool` 与 `Fcu`（同时自动接入 `PerThread` 按需查询与 `DepGraph` 依赖记录）。
+All three downstream semantic engines (`ptc`, `layout`, `type_id`) are completely decoupled from `nir::program::Package`. Legacy `PackageLayoutWorld(&nir::Package)`, `PackageTypeIdWorld(&nir::Package)`, and `DeclarationTheory::from_package_metered(&nir::Package)` are deleted and replaced by narrow read-only traits implemented directly by `&mut PerThread<'fcu>` (and lightweight standalone test stubs).
 
-### 7.1 `ptc`（类型命题求解器）直接消费 `TermId`
+Because `&mut PerThread<'fcu>` implements all three traits, every metadata query automatically:
+1. triggers on-demand single-flight header elaboration (e.g., `ensure_nominal_header`), and
+2. records fine-grained read edges into the incremental `DepGraph` (see [`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md)) with zero boilerplate in `ptc`, `layout`, or `type_id`.
+
+### 7.1 `ptc` (Type Proposition Solver) Directly Consuming `TermId`
 
 ```rust
-/// 替代旧 `DeclarationTheory::from_package_metered(&nir::Package)`。
-/// 由 `&mut PerThread<'fcu>`（及只读测试桩）实现，按需触发 `ensure_nominal_header` 并记录依赖。
+/// Replaces legacy `DeclarationTheory::from_package_metered(&nir::Package)`.
+/// Implemented by `&mut PerThread<'fcu>` (and read-only test stubs); triggers
+/// `ensure_nominal_header` on demand and records fine-grained `DepGraph` edges.
 pub trait PtcWorld {
     fn pool(&self) -> &SemanticPool;
     fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind>;
@@ -681,21 +1432,29 @@ pub trait PtcWorld {
 }
 ```
 
-- **全量 `Atom` / `Formula` / `TypePredicate` 句柄化**：
-  - `Equality(pub TermId, pub TermId)`（8B `Copy`）
-  - `IntegerTerm { variable: OptDeclId, offset: i128 }`
-  - `SlotSelector`: `Field(SymId) | Index(u32) | Variant(SymId)`（8B `Copy`，无 `Arc<str>`）
-  - `MatchPattern`: `Wild | Exact(TermId) | Head(DeclId) | Tuple(ExtraSlice) | Or(ExtraSlice)`
-  - `RowLabel`: `Error(TermId) | Effect { decl: DeclId, args: ExtraSlice }`
-- **E-Graph `ptc::Terms` 零克隆**：
-  - 旧 `HashMap<Term, usize>`（深拷贝 + 递归哈希）替换为 `FxHashMap<TermId, u32>`（4B 整数键 O(1) 哈希）+ `nodes: Vec<TermId>`；
-  - `Context` 变为轻量不可变句柄栈（`scope`、`assumptions` 驻留于 `UnitElab` 局部 `LocalPtcStack` 并复用 `Classes` 缓冲），消除旧 `Context::clone` / `Drop` 导致的 **8.1% L1i 指令缓存未命中**！
-- **证明与反例契约（`Proof` / `Witness`）**：记录本次查询实际依赖的 `(DeclId, DeclFingerprint)` 列表（或 `Fcu` 版本戳），不再复制全包 `ConstructorContracts` 的 7 张 `BTreeMap`/`BTreeSet`；独立重放契约完整保留。
+#### Handleized `ptc` Core Data Structures
 
-### 7.2 `layout` 直接消费 `TermId` + 按 `core: TermId` 共享缓存
+Every proposition AST node in `ptc` (including `Formula`, `TypePredicate`, and all constraint atoms) shrinks to flat `Copy` handles with zero heap-allocated strings or `Term` subtrees:
+
+| `ptc` Construct | New Handleized Representation | Footprint & Benefit |
+|---|---|---|
+| `Formula` / `TypePredicate` | Compact handleized trees referencing `TermId` / `DeclId` / `Atom` slots | Zero heap `Term` clones across proposition construction and solving |
+| `Atom::Equality` | `Equality(pub TermId, pub TermId)` | 8 bytes, `Copy`; O(1) structural identity check before E-graph union |
+| `IntegerTerm` | `IntegerTerm { variable: OptDeclId, offset: i128 }` | 20–24 bytes, `Copy`; zero `String`/`DeclarationId` allocations |
+| `SlotSelector` | `Field(SymId) \| Index(u32) \| Variant(SymId)` | 8 bytes, `Copy`; replaces heap-allocated `Arc<str>` |
+| `MatchPattern` | `Wild \| Exact(TermId) \| Head(DeclId) \| Tuple(ExtraSlice) \| Or(ExtraSlice)` | Compact Pod enum; sub-patterns stored in unit arena/extra slices |
+| `RowLabel` | `Error(TermId) \| Effect { decl: DeclId, args: ExtraSlice }` | Zero `Vec<Term>` per row element |
+
+#### Zero-Clone E-Graph and Reusable `LocalPtcStack`
+
+- **`ptc::Terms` E-graph table**: Legacy `HashMap<Term, usize>` (which deep-copied and recursively hashed every subterm on lookup) is replaced by `FxHashMap<TermId, u32>` (single-instruction 4-byte integer hashing) paired with a dense `nodes: Vec<TermId>`.
+- **Eliminating the 8.1% L1i instruction-cache miss hotspot**: Legacy `ptc::Context::clone` and `Drop` traversed deep nested collections on every branch scope. In the new design, `Context` is a lightweight stack of immutable handle frames (`scope` and `assumptions`) housed in `UnitElab`'s reusable `LocalPtcStack`, reusing pre-allocated `Classes` equivalence-class buffers across queries within the same `AnalUnit`.
+- **Replayable `Proof` and `Witness` contracts**: Instead of cloning all seven `BTreeMap` / `BTreeSet` tables of `ConstructorContracts` for the entire package on every query, each `Proof` / `Witness` records only the minimal list of `(DeclId, DeclFingerprint)` pairs (or `Fcu` version stamp) actually consulted during solving. Independent proof replay and verification semantics remain 100% intact.
+
+### 7.2 `layout` Directly Consuming `TermId` + Shared Cache Keyed by `core: TermId`
 
 ```rust
-/// 替代旧 `nir::layout::LayoutWorld`（全接口切换为 TermId / DeclId / SymId，零 `&nir::Package`）。
+/// Replaces legacy `nir::layout::LayoutWorld` (all methods use `TermId` / `DeclId` / `SymId`, zero `&nir::Package`).
 pub trait LayoutWorld {
     fn pool(&self) -> &SemanticPool;
     fn target(&self) -> Option<TargetData>;
@@ -712,12 +1471,18 @@ pub trait LayoutWorld {
 }
 ```
 
-- **本体布局与运行环境解耦（`runtime-dependent-types.md`）**：
-  - `compute_layout_and_niche(world, core: TermId, fuel)` 仅消费 `TypeRef.core`（除非某个字段显式依赖值相关大小）；
-  - `Fcu` 维护并发缓存 `layout_cache: ShardedMap<(TermId, TargetId), LayoutWithNiche>`：所有 `Vec<u8, Arena, a1.ref>` 与 `Vec<u8, Arena, a2.ref>` 共享同一个 `TermId` 键，**O(1) 单次计算、全程序复用**！
-  - 旧 `PackageLayoutWorld` 的 6 处 `O(N)` 线性扫描（`structs.iter().find`、`normal_forms.iter().any`、`implementations.iter()`）全部降为 `Fcu.decls[decl_id]` 与 `FrozenImplIndex` 的 **O(1)** 查表。
+#### Layout Decoupling, Caching, and Complexity Reduction
 
-### 7.3 `type_id`（128-bit Merkle ABI 摘要）直接消费 `TypeRef`
+1. **Body layout decoupled from runtime environment ([`runtime-dependent-types.md`](../runtime-dependent-types.md))**:
+   - `compute_layout_and_niche(world, core: TermId, fuel)` consumes **only `TypeRef.core`** (unless a specific field explicitly depends on a value-dependent size).
+   - Because `Vec<u8, Arena, a1.ref>` and `Vec<u8, Arena, a2.ref>` share the exact same `core: TermId` (`Nominal(Vec, [U8, Arena, Hole(0)])`), they automatically share a single layout entry—confirming the Flurry design invariant that runtime-dependent allocator parameters never add hidden storage overhead to the container body.
+2. **Whole-program sharded layout cache**:
+   - `Fcu` maintains `layout_cache: ShardedMap<(TermId, TargetId), LayoutWithNiche>`.
+   - Each canonical `(core, target)` pair is computed **once** across all threads and reused in **O(1)** by every subsequent elaboration unit, `FnVerify` pass, and codegen unit (CGU).
+3. **Eliminating all 6 O(N) package scans**:
+   - Every linear scan in legacy `PackageLayoutWorld` (`structs.iter().find`, `normal_forms.iter().any`, `implementations.iter()`, etc.) collapses to **O(1)** dense array indexing (`Fcu.decls[decl_id]`) or O(1) `FrozenImplIndex` lookup.
+
+### 7.3 `type_id` (128-Bit Merkle ABI Digest) Directly Consuming `TypeRef`
 
 ```rust
 pub trait TypeIdWorld: LayoutWorld {
@@ -730,63 +1495,170 @@ pub trait TypeIdWorld: LayoutWorld {
 }
 ```
 
-- **非全局运行时依赖严格拒绝**：`compute_type_id(world, ty_ref: TypeRef, fuel)` 首先检查 `ty_ref.env == RuntimeEnvId::EMPTY`；若存在任意非全局 `RuntimeAtom::Local` / `Rigid` / `Bound`，立即返回 `Err(TypeIdError::NonGlobalRuntimeOrigin)`，保持现有 ABI 语义契约不变。
-- **全局单例稳定指纹**：`RawTag::RuntimeGlobal(origin)` 直接通过 `global_runtime_origin_digest(origin)` 混入 Merkle SHA-256 流，使 `Vec<u8, DefaultAllocator, DefaultAllocator.default>` 具备跨编译单元稳定的 128-bit `type_id`。
-- **结果记忆化**：计算结果缓存在 `Fcu.type_id_cache: ShardedMap<(TermId, TargetId), NonZeroU128>`，避免对同一复合类型重复运行 SHA-256 与递归图遍历。
+#### ABI Identity Contract for Runtime-Dependent Types
+
+`compute_type_id(world, ty_ref: TypeRef, fuel) -> Result<NonZeroU128, TypeIdError>` enforces two strict rules preserving Flurry's cross-compilation-unit ABI guarantees:
+
+1. **Strict rejection of non-global runtime dependencies**:
+   - The very first check in `compute_type_id` inspects `ty_ref.env == RuntimeEnvId::EMPTY`.
+   - If `ty_ref.env` is non-empty (meaning the type carries any `RuntimeAtom::Local`, `Rigid`, `Bound`, or locally-rooted `Field` dependency), `compute_type_id` immediately returns **`Err(TypeIdError::NonGlobalRuntimeOrigin)`**. A type parameterized by a stack-local arena pointer has no globally meaningful ABI identity across compilation units or dynamic boundaries.
+2. **Stable Merkle digest for global singletons**:
+   - When `ty_ref.env == RuntimeEnvId::EMPTY`, any `RawTag::RuntimeGlobal(origin)` inside `ty_ref.core` mixes `world.global_runtime_origin_digest(origin)` (32-byte canonical SHA-256 of the singleton's package + canonical path + stable identity) directly into the Merkle SHA-256 stream.
+   - Consequently, `std.collections.Vec<u8, DefaultAllocator, DefaultAllocator.default>` yields a deterministic, globally stable 128-bit `type_id` across packages and builds.
+3. **Memoized cache**:
+   - Once computed, the resulting `NonZeroU128` is stored in `Fcu.type_id_cache: ShardedMap<(TermId, TargetId), NonZeroU128>` (keyed by `core: TermId` since `env == EMPTY` is already verified), eliminating redundant SHA-256 hashing and recursive graph traversals over identical composite types.
+
+#### Acceptance vs. Rejection Boundary Illustration
+
+```flurry
+fn query_abi_identities() -> !std.mem.AllocErr void {
+    -- Accepted: `DefaultAllocator.default` is a `RuntimeGlobal` singleton;
+    -- `TypeRef.env` is empty (`RuntimeEnvId.EMPTY`), yielding a stable 128-bit `type_id`.
+    let stable_id = comptime meta.type_id(
+        std.collections.Vec<u8, .A = std.mem.DefaultAllocator, .allocator = std.mem.DefaultAllocator.default>
+    );
+
+    let local_arena = Arena.new()!;
+    -- Rejected with non-global runtime origin error:
+    -- `TypeRef.env` contains a local runtime atom for `(query_abi_identities, slot_local_arena)`,
+    -- which has no cross-unit global ABI identity.
+    -- let invalid_id = comptime meta.type_id(
+    --     std.collections.Vec<u8, .A = Arena, .allocator = local_arena.ref>
+    -- );
+}
+```
+
+### 7.4 End-to-End Lifecycle Walkthrough: From `InferenceArena` to `PtcWorld`, `LayoutWorld`, and `TypeIdWorld`
+
+To illustrate how all layers of `SemanticPool` cooperate without ever constructing `nir::program::Package`, trace a single expression `v.push(42)!` inside `UnitElab<'pt>` where `v: std.collections.Vec<u8, .A = Arena, .allocator = a1.ref>`:
+
+```text
+Phase 1 — Ephemeral Inference (`UnitElab` + `InferenceArena<'bump>`, 0 global locks):
+  1. Allocate fresh `MetaId(0)` for element type `T`, `MetaId(1)` for allocator type `A`,
+     and `MetaId(2)` for `quote .allocator`.
+  2. Receiver unification binds:
+       MetaId(0) := Frozen(TypeRef::from_closed(TermId::U8))
+       MetaId(1) := Frozen(TypeRef::from_closed(NominalNullary(Arena)))
+       MetaId(2) := Frozen(TypeRef { core: Hole(0, Runtime), env: [Local(fn_cur, slot_a1)] })
+  3. Candidate solving probes `impl std.mem.Allocator for Arena` via `Fcu.frozen_impl_index`
+     (O(1) static SwissTable lookup) inside `infer.checkpoint()` / commit (0 bytes cloned).
+
+Phase 2 — Single-Pass Freezing Barrier (`infer.freeze` → `SemanticPool`):
+  4. `infer.freeze(pool, tid, return_ty_infer)` expands `Instantiate { template: VecPushRet, ... }`:
+       - Comptime-evaluates `DecideAllocErr(Hole(0))` → `[AllocErr]` (since `Hole(0) != RuntimeGlobal(DEFAULT_ALLOC)`).
+       - Interns `ErrorResult { errors: [NominalNullary(AllocErr)], result: TermId::VOID }`.
+       - Returns frozen `TypeRef { core: TermId(Err(AllocErr, Void)), env: RuntimeEnvId::EMPTY }`.
+  5. Alpha-canonicalizes `OpenInstanceKey` for `Vec.push` with `(U8, Arena, Hole(0))`,
+     hitting `Fcu.open_instance_table` in O(1) (>90% hit rate across all Arena callers).
+
+Phase 3 — Read-Only Downstream Queries (`&mut PerThread<'fcu>` implementing Worlds):
+  6. `PtcWorld`: checks any dependent refinement/type-equality obligation via `FxHashMap<TermId, u32>`
+     on `LocalPtcStack`, recording `(DeclId(Vec), fingerprint)` in `DepGraph`.
+  7. `LayoutWorld`: `compute_layout_and_niche(world, v.ty.core, fuel)` hits `Fcu.layout_cache`
+     on `(TermId(Nominal(Vec, [U8, Arena, Hole(0)])), target)` in O(1)—shared across all arenas!
+  8. `TypeIdWorld`: if user code asks for `meta.type_id(v.ty)`, rejects immediately on
+     `v.ty.env != RuntimeEnvId::EMPTY` with `Err(TypeIdError::NonGlobalRuntimeOrigin)`.
+
+Phase 4 — O(1) Cleanup:
+  9. `UnitElab` finishes the function, publishes frozen `BodyIr` + `FnVerificationSummary`,
+     and calls `bump.reset()` — releasing 100% of inference temporaries with zero `Drop` traversal.
+```
 
 ---
 
-## 8. 精确内存与 CPU 预算分析（`complex/flurry` 基准）
+## 8. Exact Memory and CPU Budget Analysis (`complex/flurry` Benchmark)
 
-### 8.1 单个 `Term` 占用对比（x86-64 Linux）
+All byte counts below target **x86-64 Linux** and include allocator metadata, shard load-factor slack (`62.5%`), and cold hash columns—no hidden overhead is omitted.
 
-| 类型 / 场景 | 旧 `nir::Term`（每次出现均独立持有） | 新 `SemanticPool`（全局驻留一次 + 引用端句柄） | 压缩比 |
+### 8.1 Per-`Term` Footprint Comparison (x86-64 Linux)
+
+| Type / Scenario | Legacy `nir::Term` (owned independently at every occurrence) | New `SemanticPool` (interned once globally + per-reference handle) | Compression Ratio |
 |---|---|---|---|
-| 基础类型（`u8`, `i32`, `usize`, `bool`, `str`） | 48–56 B / 引用 | **0 B 驻留（预驻留 `0..64`）+ 4 B `TermId` / 8 B `TypeRef`** | **7x – 14x** |
-| 单目包装（`*u8`, `?usize`, `lift *A`） | 112–120 B / 引用（含 `Box` chunk） | **29 B 全局一次**（13B SoA + 0B extra + 16B shard）+ 4/8 B 引用 | **15x – 30x** |
-| 空参名义类型（`Layout`, `AllocErr`, `SystemAllocator`） | 48–56 B / 引用 | **29 B 全局一次**（`NominalNullary` 零 extra）+ 4/8 B 引用 | **7x – 14x** |
-| `Vec<u8, DefaultAllocator, DefaultAllocator.default>` | **~280 B / 引用**（外层 + `Vec` buf + 3 子节点） | **49 B 全局一次**（13B SoA + 20B extra + 16B shard）+ 8 B `TypeRef` | **~35x** |
-| `Vec<u8, Arena, arena.ref>`（跨 50 处调用） | `50 × ~280 B = 14,000 B`（且 50 次开函数重编） | **49 B core 一次** + `50 × 28 B` env + `50 × 8 B` `TypeRef` = **1,849 B**（且仅 1 次开函数编译！） | **~7.6x 内存 + >10x CPU** |
-| 全部唯一 `TermId` 加权均值（35% 零 extra / 45% 小复合 / 20% 大复合） | ~140 B / 节点（未去重、全树复制） | **~44 B / 唯一 `TermId`**（含冷 8B 哈希与 62.5% 负载分片表） | **~30x – 60x（计入去重）** |
+| Primitive types (`u8`, `i32`, `usize`, `bool`, `str`) | 48–56 B / reference | **0 B interned (pre-interned `0..64`) + 4 B `TermId` / 8 B `TypeRef`** | **7x – 14x** |
+| Unary wrappers (`*u8`, `?usize`, `lift *A`) | 112–120 B / reference (includes 64B `Box` chunk) | **29 B once globally** (13B SoA + 0B extra + 16B shard) + 4/8 B reference | **15x – 30x** |
+| Nullary nominals (`Layout`, `AllocErr`, `SystemAllocator`) | 48–56 B / reference | **29 B once globally** (`NominalNullary`, zero extra) + 4/8 B reference | **7x – 14x** |
+| `Vec<u8, DefaultAllocator, DefaultAllocator.default>` | **~280 B / reference** (outer node + `Vec` buf + 3 children) | **49 B once globally** (13B SoA + 20B extra + 16B shard) + 8 B `TypeRef` | **~35x** |
+| `Vec<u8, Arena, arena.ref>` (across 50 call sites) | `50 × ~280 B = 14,000 B` (plus 50 open-fn re-elaborations) | **49 B core once** + `50 × 28 B` env + `50 × 8 B` `TypeRef` = **1,849 B** (plus only **1** open-fn elaboration!) | **~7.6x memory + >10x CPU** |
+| Weighted mean across all unique `TermId`s (35% zero-extra / 45% small composite / 20% large composite) | ~140 B / node (undeduplicated, full-tree cloned) | **~44 B / unique `TermId`** (includes cold 8B hash + 62.5%-load shard table) | **~30x – 60x (including deduplication)** |
 
-### 8.2 `complex/flurry` 全量编译 RSS 预算（含 6 个内置 sysroot 包 + `json_kit` + `complex/flurry`）
+#### Byte-by-Byte Derivation of Pool Constants
 
-| 内存分量 | 估算规模 | 预算 RSS | 说明 |
+- **SoA columns per `TermId` = 13 B**: `1 B` (`RawTag` in `tags`) + `4 B` (`u32` in `data`) + `8 B` (cold `u64` in `hashes`).
+- **Shard slot overhead per `TermId` ≈ 16 B**: Each `ShardEntry` is `8 B` (`hash_hi: u32` + `value: AtomicU32`). At typical steady-state load factor `~50%–62.5%`, live table footprint is `~12.8–16 B` per unique `TermId`.
+- **Zero-extra term total = 29 B**: `13 B (SoA) + 0 B (extra) + 16 B (shard)`.
+- **`Vec<u8, DefaultAllocator, DefaultAllocator.default>` = 49 B**: `13 B (SoA) + 20 B (extra: 5 × u32 = [Decl(Vec), 3, U8, DefaultAllocator, DefaultAllocator.default]) + 16 B (shard)`.
+- **Weighted average = ~44 B / unique `TermId`**:
+  - 35% zero-extra terms × `29 B` = `10.15 B`
+  - 45% small composites (average 3 extra words = 12 B) × `41 B` = `18.45 B`
+  - 20% large composites (average 12 extra words = 48 B) × `77 B` = `15.40 B`
+  - Sum = **`44.0 B` / unique `TermId`**.
+
+### 8.2 Full Compilation RSS Budget for `complex/flurry` (6 Built-in Sysroot Packages + `json_kit` + `complex/flurry`)
+
+| Memory Component | Estimated Cardinality | Budgeted RSS | Notes |
 |---|---:|---:|---|
-| `SemanticPool` Term SoA + Extra + Shards（含活跃表 + 退役表） | 200,000 唯一 `TermId`（上限 250K） | **12.8 MB**（上限 16 MB） | `200K × 44B ≈ 8.8 MB` + 退役分片表 `<= 4 MB` |
-| `SymPool`（标识符、字段名、字符串/符号字面量） | 50,000 唯一字符串 | **2.5 MB** | 64 KiB 分块 + 64 路分片表 |
-| `RuntimeEnvPool`（非空运行时依赖替换） | 15,000 唯一非空 env | **0.5 MB** | 95%+ 类型使用 `RuntimeEnvId::EMPTY (0)` |
-| `ComptimeMemoPool`（跨线程纯 comptime 记忆化） | 30,000 条调用记录 | **1.0 MB** | 替代 50,293 次 `prepare_required_root` |
-| `PoolLocal` 块目录与 `MountedImage` 映射表 | 16 线程 × 64 KiB + 7 包导入表 | **1.2 MB** | 零拷贝上游 `.flimg` 仅占 OS 文件页缓存 |
-| 并发 `UnitElab` 临时 `BumpArena` + `InferenceArena` + `LocalPtcStack` | 16 并发工作线程 × ~1.5 MB 峰值 | **24.0 MB**（瞬态，单元结束即归零） | 不随包规模增长，彻底封顶 |
-| **`SemanticPool` + 推导层总峰值 RSS** | — | **~42 MB** | 占总目标 `<= 500 MB` 的 **8.4%**（旧体系 `Term`/复制占 `>3 GB`） |
+| `SemanticPool` Term SoA + Extra + Shards (live + retired tables) | 200,000 unique `TermId`s (cap 250K) | **12.8 MB** (cap 16 MB) | `200K × 44 B ≈ 8.8 MB` + retired shard tables `<= 4 MB` |
+| `SymPool` (identifiers, field names, string/symbol literals) | 50,000 unique strings | **2.5 MB** | 64 KiB byte chunks + 64-way shard table |
+| `RuntimeEnvPool` (non-empty runtime dependency substitutions) | 15,000 unique non-empty envs | **0.5 MB** | 95%+ of types use `RuntimeEnvId::EMPTY (0)` |
+| `ComptimeMemoPool` (cross-thread pure comptime memoization) | 30,000 call entries | **1.0 MB** | Replaces 50,293 legacy `prepare_required_root` evaluations |
+| `PoolLocal` chunk directories & `MountedImage` remap tables | 16 threads × 64 KiB + 7 package import tables | **1.2 MB** | Zero-copy upstream `.flimg` files reside in OS page cache |
+| Concurrent `UnitElab` transient `BumpArena` + `InferenceArena` + `LocalPtcStack` | 16 worker threads × ~1.5 MB peak | **24.0 MB** (transient, reset per unit) | Strictly capped by worker count; does **not** grow with package size |
+| **Total `SemanticPool` + Inference Layer Peak RSS** | — | **~42 MB** | **8.4%** of the `<= 500 MB` whole-compiler target (down from `>3 GB` in legacy `Term`/cloning) |
 
-### 8.3 CPU 收益量化（对照 `ai_dev_logs/elaboration_perf_report_2026-12-05.md` 实测热点）
+Notice the scaling profile: persistent semantic storage grows linearly only with **unique** semantic types (~18 MB for the entire sysroot + `json_kit` + `complex/flurry`), while the largest allocation (~24 MB) is strictly bounded by `num_workers × ~1.5 MB` and immediately reused via `BumpArena::reset()` after every `AnalUnit`.
 
-1. **消除 `Term::clone` / `drop_glue::<Term>` / `malloc` 分配税（~20% 总周期）**：`TermId`（4B）与 `TypeRef`（8B）全为 `Copy`，`UnitElab` 结束即 `BumpArena::reset()`，零逐节点 `Drop`、零全局 glibc arena 锁争用（`sys` 缺页税从 `516 ms` 降至 `< 30 ms`）。
-2. **消除 `Term::eq` / `memcmp`（~10.4% 冷路径 LLC 未命中）**：`TermId == TermId` 与 `TypeRef == TypeRef` 退化为单条 32-bit / 64-bit 寄存器比较，完全免递归遍历。
-3. **消除 `ptc::Context` 克隆与 `Drop` 抖动（~8.1% L1i 未命中）**：`ptc::Terms` 改为 `FxHashMap<TermId, u32>`，无 `Term` 拷贝。
-4. **消除开函数 98% 缓存未命中**：规范 `OpenInstanceKey` 将 `Vec` / `String` / `JsonDoc` 的开函数缓存命中率从 **~2% 提升至 >90%**，配合单飞并行查询引擎（`02-fcu-and-concurrency.md`）直接砍掉 `complex/flurry` 最重的重复 elaboration 时间。
-5. **消除上游热解码税**：`.flimg` 零拷贝 `mmap` 挂载 + 按需静态 SwissTable 探测，使单叶文件修改（dirty-leaf）完全跳过上游 `Term` 重建，支撑 `<= 150 ms` 增量目标。
+#### Workspace Scaling Projection Across Three Codebase Sizes (16 Worker Threads)
+
+| Workspace Scale | Unique `TermId`s | Persistent Pool RSS (`Term` + `Sym` + `Env` + `Memo` + Directories) | Transient `UnitElab` RSS (16 Workers) | Combined `SemanticPool` + Inference RSS |
+|---|---:|---:|---:|---:|
+| Small library (sysroot mounted + 25K local terms) | 25,000 | ~3.6 MB | ~24.0 MB | **~27.6 MB** |
+| `complex/flurry` benchmark (6 sysroot + `json_kit` + app) | 200,000 | ~18.0 MB | ~24.0 MB | **~42.0 MB** |
+| Large monorepo (10x `complex/flurry`, 2M unique terms) | 2,000,000 | ~138.0 MB | ~24.0 MB | **~162.0 MB** |
+
+Even at **10x** the scale of `complex/flurry` (2 million distinct interned semantic terms), the entire persistent + transient semantic kernel remains under **165 MB**—less than one-fiftieth of the legacy compiler's `8.06 GB` footprint on `complex/flurry` alone—while remaining 100x below the `2³¹` (`2.14 billion`) capacity of the `1+31` virtual address space.
+
+### 8.3 Quantified CPU Savings (Against Measured Hotspots in the 2026-12-05 Elaboration Profiling Baseline)
+
+1. **Elimination of `Term::clone` / `drop_glue::<Term>` / `malloc` tax (~20% of total CPU cycles)**:
+   - `TermId` (4 B) and `TypeRef` (8 B) are `Copy` with trivial no-op `Drop`.
+   - `UnitElab` frees all inference and temporary state in O(1) via `BumpArena::reset()`, removing per-node `Drop` traversals and global glibc arena lock contention—cutting kernel `sys` page-fault overhead from **`516 ms` down to `< 30 ms`**.
+2. **Elimination of recursive `Term::eq` / `memcmp` (~10.4% of cold-path LLC misses)**:
+   - `TermId == TermId` and `TypeRef == TypeRef` collapse to single 32-bit and 64-bit integer register comparisons, completely removing pointer-chasing structural traversals from hot maps and equality checks.
+3. **Elimination of `ptc::Context` cloning and `Drop` thrashing (~8.1% of L1i instruction-cache misses)**:
+   - Replacing `HashMap<Term, usize>` with `FxHashMap<TermId, u32>` and reusing `LocalPtcStack` / `Classes` eliminates repeated tree copies and recursive destructor instantiations.
+4. **Elimination of the 98% open-function cache miss rate**:
+   - Canonical `OpenInstanceKey` lifts cache hit rate for `Vec` / `String` / `JsonDoc` methods from **~2% to >90%**. Combined with the single-flight parallel query engine ([`02-fcu-and-concurrency.md`](02-fcu-and-concurrency.md)), this removes the heaviest repeated elaboration bottleneck in `complex/flurry`.
+5. **Elimination of upstream hot deserialization tax**:
+   - Zero-copy `.flimg` `mmap` mounting plus on-demand static SwissTable probing allows single-leaf dirty incremental builds to bypass upstream `Term` reconstruction entirely, directly enabling the **`<= 150 ms`** incremental latency target.
 
 ---
 
-## 9. 跨文档接口对齐清单（供 `02` / `03` / `04` 直接引用）
+## 9. Cross-Document Interface Alignment Checklist (For Direct Reference by `02` / `03` / `04`)
 
-为保证四份 FCU 架构规格零偏差对齐，本规范对外冻结以下公共类型与不变量：
+To guarantee zero interface drift across all four FCU architecture specifications, this specification freezes the following public types, memory layouts, and invariants for downstream consumers:
 
-| 公开类型 / 接口 | 布局 / 签名 | 主要消费方 |
+| Public Type / Interface | Frozen Layout / Signature | Primary Consumers |
 |---|---|---|
-| `TermId(u32)`, `OptTermId(u32)` | `#[repr(transparent)]`, `[lane:8 \| idx:24]`, `0..64` 预驻留, `NONE = u32::MAX` | `02` (`Fcu`/`DeclSig`), `03` (`BodyIr`/VM), `04` (`FnVerify`/`Iir`/`.flimg`) |
-| `SymId(u32)`, `OptSymId(u32)` | `#[repr(transparent)]`, `EMPTY = 0`, `NONE = u32::MAX` | 全部四份规格 |
-| `RuntimeEnvId(u32)` | `#[repr(transparent)]`, `EMPTY = 0` | `02` (`OpenInstance`), `03` (`BodyIr` calls/exprs), `04` (`Iir` env delivery) |
-| `DeclId(u32)`, `OptDeclId(u32)` | `#[repr(transparent)]`, 密集运行期 ID / 磁盘 `1+31` 位置无关 | `02` (`DenseDeclTable`), `03` (`BodyIr`/VM), `04` (`FnVerify`/CGU/`.flimg`) |
-| `GlobalRuntimeId(u32)` | `#[repr(transparent)]`, 规范全局运行时单例（如 `DefaultAllocator.default`） | `02` (`Fcu`), `03` (VM/`BodyIr`), `04` (`type_id`/`Iir`) |
-| `ExtraSlice` | `#[repr(C)] { start: u32, len: u32 }`（8B `Copy`） | `02`, `03`, `04` |
-| `TypeRef` | `#[repr(C)] { core: TermId, env: RuntimeEnvId }`（8B `Copy`） | `02` (`UnitElab`), `03` (`BodyIr.tys`), `04` (`FnVerify`/`Iir`/`type_id`) |
-| `RawTag(u8)` | `#[repr(transparent)]`, 值域 `0..=71`（256 位模式全合法） | `01`, `04` (`.flimg` `TermSection`) |
-| `OpenInstanceKey` | `#[repr(C)] { owner, decl_inputs, ordinary_inputs, signature, hole_domains }` | `02` (`OpenInstanceTable` / `AnalUnit::OpenInstance`) |
-| `InferenceArena<'bump>`, `MetaId(u32)`, `InferTermId(u32)` | 每 `UnitElab` 局部 Bump Arena + `LocalUndoLog`，绝不入 `SemanticPool` | `02` (`UnitElab<'pt>`) |
-| `SemanticPool::get_memoized_call` / `put_memoized_call` | `(DeclId, ExtraSlice) -> Option<TermId>` | `03` (`ComptimeVm`) |
-| `PtcWorld`, `LayoutWorld`, `TypeIdWorld` | 无 `&nir::Package` 的只读 Trait（基于 `TermId`/`TypeRef`/`DeclId`/`SymId`） | `02` (`PerThread`), `03` (VM), `04` (`FnVerify`/`Iir`) |
-| `DiskTermId` / `DiskDeclId` / `DiskSymId` / `DiskRuntimeEnvId` | `1+31` 位置无关磁盘句柄 + `[64..structural_end)` 规范化分区 + 静态 SwissTable | `04` (`.flimg` 格式与加载器) |
+| `TermId(u32)`, `OptTermId(u32)` | `#[repr(transparent)]`, `1+31` paged virtual address space (`0..64` pre-interned, `64..2^31` local 16K slab, `2^31..2^32-2` mmap mount; supersedes legacy `[lane:8 \| idx:24]`), `NONE = u32::MAX` | [`02`](02-fcu-and-concurrency.md) (`Fcu`/`DeclSig`), [`03`](03-body-ir-and-comptime.md) (`BodyIr`/VM), [`04`](04-downstream-no-package.md) (`FnVerify`/`Iir`/`.flimg`) |
+| `SymId(u32)`, `OptSymId(u32)` | `#[repr(transparent)]`, `EMPTY = 0`, `NONE = u32::MAX` | All four specifications (`01`, `02`, `03`, `04`) |
+| `RuntimeEnvId(u32)` | `#[repr(transparent)]`, `EMPTY = 0` | [`02`](02-fcu-and-concurrency.md) (`OpenInstance`), [`03`](03-body-ir-and-comptime.md) (`BodyIr` calls/exprs), [`04`](04-downstream-no-package.md) (`Iir` env delivery) |
+| `DeclId(u32)`, `OptDeclId(u32)` | `#[repr(transparent)]`, dense runtime ID / on-disk `1+31` position-independent handle, `NONE = u32::MAX` | [`02`](02-fcu-and-concurrency.md) (`DenseDeclTable`), [`03`](03-body-ir-and-comptime.md) (`BodyIr`/VM), [`04`](04-downstream-no-package.md) (`FnVerify`/CGU/`.flimg`) |
+| `GlobalRuntimeId(u32)` | `#[repr(transparent)]`, canonical global runtime singleton (e.g., `DefaultAllocator.default`) | [`02`](02-fcu-and-concurrency.md) (`Fcu`), [`03`](03-body-ir-and-comptime.md) (VM/`BodyIr`), [`04`](04-downstream-no-package.md) (`type_id`/`Iir`) |
+| `ExtraSlice` | `#[repr(C)] { start: u32, len: u32 }` (8 B `Copy`; `start == 0` when `len == 0`) | [`02`](02-fcu-and-concurrency.md), [`03`](03-body-ir-and-comptime.md), [`04`](04-downstream-no-package.md) |
+| `TypeRef` | `#[repr(C)] { core: TermId, env: RuntimeEnvId }` (8 B `Copy`; equality compares both fields) | [`02`](02-fcu-and-concurrency.md) (`UnitElab`), [`03`](03-body-ir-and-comptime.md) (`BodyIr.tys`), [`04`](04-downstream-no-package.md) (`FnVerify`/`Iir`/`type_id`) |
+| `RawTag(u8)` | `#[repr(transparent)]`, active range `0..=71` (all 256 bit patterns valid in Rust; tags `10` and `29` reserved) | `01`, [`04`](04-downstream-no-package.md) (`.flimg` `TermSection`) |
+| `OpenInstanceKey` | `#[repr(C)] { owner, decl_inputs, ordinary_inputs, signature, hole_domains }` | [`02`](02-fcu-and-concurrency.md) (`OpenInstanceTable` / `AnalUnit::OpenInstance`) |
+| `InferenceArena<'bump>`, `MetaId(u32)`, `InferTermId(u32)` | Per-`UnitElab` local Bump Arena + 8-byte `undo_log` (`LocalUndoLog`), statically barred from entering `SemanticPool` | [`02`](02-fcu-and-concurrency.md) (`UnitElab<'pt>`) |
+| `SemanticPool::get_memoized_call` / `put_memoized_call` | `(DeclId, ExtraSlice) -> Option<TermId>` | [`03`](03-body-ir-and-comptime.md) (`ComptimeVm`) |
+| `PtcWorld`, `LayoutWorld`, `TypeIdWorld` | `&nir::Package`-free read-only traits over `TermId` / `TypeRef` / `DeclId` / `SymId` | [`02`](02-fcu-and-concurrency.md) (`PerThread`), [`03`](03-body-ir-and-comptime.md) (VM), [`04`](04-downstream-no-package.md) (`FnVerify`/`Iir`) |
+| `DiskTermId` / `DiskDeclId` / `DiskSymId` / `DiskRuntimeEnvId` | `1+31` position-independent disk handles + `[64..structural_end)` canonicalized prefix + static `mmap` SwissTable | [`04`](04-downstream-no-package.md) (`.flimg` format and zero-copy loader) |
+
+### Downstream Integration Verification Checklist
+
+Before integrating any consumer in `02`, `03`, or `04` against `SemanticPool`, verify the following non-negotiable invariants:
+
+1. **Zero raw `TermId` equality for runtime-dependent checks**: Never compare `a.core == b.core` as a substitute for full type equality (`a == b` on `TypeRef`); `core` comparison alone is valid only for layout/code-sharing caches where `env` is handled separately.
+2. **Zero leakage of ephemeral handles**: Never store `MetaId`, `InferTermId`, or call-site local `RuntimeId` inside `SemanticPool`, `Fcu` tables, `BodyIr`, `Iir`, or `.flimg`.
+3. **Zero special-casing of `Tuple` / `meta.List`**: Never branch on declaration names or introduce special `RawTag`s for built-in normal forms; query `normal_form_role(decl)` through `PtcWorld` / `LayoutWorld` exclusively when layout authority is required.
+4. **Identical FLIM v8 validation on construct and mount**: Both `SemanticPool::intern_term` and `.flimg` mounting must run the exact same `Function` tail-flag and `collector_bits` validator, rejecting empty bitmaps and out-of-range bit indices.
+5. **Deterministic S-expression output**: Diagnostics, snapshots, and golden tests must format handles exclusively via `TermDisplay`, `TypeRefDisplay`, and `RuntimeEnvDisplay`, never printing raw integer IDs, thread indices, or hash values.

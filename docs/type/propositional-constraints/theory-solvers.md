@@ -1,26 +1,41 @@
-# PTC 理论求解器
+# PTC Theory Solvers
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/propositional-constraints/theory-solvers.md)
 
-不同事实需要不同算法。例如，整数边界适合图算法，类型相等需要身份与同余，而行还需要处理开放尾部和标签层次。
+## Introduction
 
-各求解器只解释自己负责的语义。它们共同工作，但不能因为共享了一个等式表，就宣称所有组合问题都可判定。这种模块化分工遵循 Nelson-Oppen 组合理论的思路：每个 theory 独立维护自身的不变量，通过受控的等式共享进行协作。
+Different semantic domains require fundamentally different reasoning algorithms. Integer bounds naturally map to weighted shortest-path graphs; type equality relies on nominal identity and congruence closure; rows require tracking open tails and scoped occurrence order; fixed-width bit patterns operate on masks and finite Boolean circuits.
 
-## 语法
+In PTC, each theory solver interprets **only** the semantic domain assigned to it. The modules collaborate under the [combination protocol](solver-protocol.md) following the Nelson-Oppen paradigm of modular theory combination: each solver maintains its own soundness invariants and exchanges facts only through disciplined, sort-preserving equalities and explicit semantic bridges. Sharing an equality table never implies that arbitrary cross-theory combinations are decidable.
 
-本篇算法使用内部数学记号，不新增 Flurry 产生式。公开入口沿用[PTC](index.md)中的谓词、要求与布尔表达式。
+## Syntax
 
-## 正式定义
+This chapter uses internal mathematical notation to specify solver algorithms and introduces no new Flurry grammar productions. Surface-level constraints use the predicates, `requires`/`ensures` clauses, `assumes`, and Boolean expressions defined in the [PTC Overview](index.md).
 
-求解能力分为完整基础片段与可靠但可未决的片段。基础包括布尔组合、准入同余、已定义封闭结构和数学整数差分逻辑；更复杂运算必须说明自己的前提及覆盖。
+## Formal Specification
 
-任何一个模块都不能把“没发现冲突”当作完整源语义模型；也不能把“资源耗尽”当作假。跨域事实仅通过有前提的语义关系交换。
+### Complete Baseline Fragments vs. Sound Incomplete Fragments
 
-## 常见示例
+PTC divides theory capabilities into two clearly documented classes:
 
-让数组形态、元素类型和长度约束共同决定一个编译时查询：
+- **Complete baseline fragments**: Propositional Boolean combinations, audited congruence closure (`EUF`), closed structural laws (`TYPE`), and mathematical integer difference logic (`INT`). Within these fragments, the solver guarantees a definitive `Entailed` or `NotEntailed` answer (within budget).
+- **Sound, residual-preserving fragments**: General linear/nonlinear integer arithmetic, symbolic sequence equations, open rows, guarded bit patterns, recursive executable predicates, and quantified formulas. Every extended operation must explicitly state its preconditions, covered fragment, and residual conditions.
 
-~~~flurry
+### Universal Module Soundness Rules
+
+Three invariants bind every theory module without exception:
+
+1. **No silence-as-model**: Failing to detect a local conflict never constitutes a complete source-language counterexample model.
+2. **No exhaustion-as-falsity**: Hitting a resource budget returns `Unknown` (residual), never `false` or `NotEntailed`.
+3. **Explicit cross-domain bridges**: Facts cross between distinct semantic domains only through preconditioned, language-defined bridge rules—never through ad-hoc coercion of internal representations.
+
+## Examples
+
+### Combining Structural Head Matching, Element Equality, and Length (`MATCH` + `TYPE` + `EUF` + `INT`)
+
+The following compile-time query inspects an `Array` type's preserved head, compares its element type, and checks its length:
+
+```flurry
 pure comptime fn has_four_words(T: Type) -> bool {
     inline if T is do {
         Array<'u32, length> => length == 4,
@@ -33,13 +48,21 @@ comptime {
     assumes not has_four_words(Array<u32, 8>);
     assumes not has_four_words(Array<f32, 4>);
 }
-~~~
+```
 
-第一步观察 Array 的保留头，第二步比较元素类型，第三步比较长度。三次调用分别在全部条件成立、长度不符、元素类型不符的位置结束。实现不能用一个无条件的“数组就是四个字”分类结论代替这些关系。
+Checking progresses across three coordinated steps:
 
-整数推理可以单独观察：
+1. `MATCH` / `TYPE` observes the preserved `Array` normal-form head and extracts its two arguments.
+2. `EUF` compares the element type against `u32` (rejecting `Array<f32, 4>`).
+3. `INT` / `EUF` compares the bound `length` against `4` (accepting `Array<u32, 4>` and rejecting `Array<u32, 8>`).
 
-~~~flurry
+An implementation must never collapse these steps into a single ad-hoc classification rule such as "an array is four words."
+
+### Mathematical Integer Difference Reasoning (`INT`)
+
+Integer bounds are checked independently in the mathematical integer domain:
+
+```flurry
 pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
 where requires 0 <= index and index < length
 {
@@ -56,13 +79,17 @@ test {
     const NEXT: usize = advance(2, 5).as(usize);
     println("next: {}", NEXT);
 }
-~~~
+```
 
-输出 `next: 3`。INT 模块把上界换成适用的整数差分约束，再证明调用中的下界与上界。这里所有待证项属于数学整数；把它们直接套在可能溢出的机器加法上，需要另外的桥接依据。
+Output: `next: 3`.
 
-最后用一个真实位模式把 BV 的输入写出来：
+Inside `advance`, `INT` encodes the strict inequality `index + 1 < length` as the mathematical integer difference edge `(index + 1) - length <= -1` (i.e., `index - length <= -2`), then proves both `0 <= index + 1` and `index + 1 < length`. All terms here are unbounded mathematical `Integer` values; applying the same arithmetic deductions to fixed-width machine integers (`u32`, `usize`) that may wrap or trap requires an explicit overflow/bridge contract.
 
-~~~flurry
+### Fixed-Width Bit Patterns (`BV` + `MATCH`)
+
+Fixed-width bitvector patterns feed directly into the `BV` solver:
+
+```flurry
 fn is_control_byte(value: u8) -> bool {
     value'bitvec match {
         0b1110 (_: u4) => true,
@@ -74,172 +101,406 @@ test {
     println("control: {}", is_control_byte(0xe3));
     println("control: {}", is_control_byte(0xd3));
 }
-~~~
+```
 
-输出 `control: true`、`control: false`。固定高四位决定接纳集合，低四位不参与判别。枚举表示的互斥与覆盖查询可以复用这种固定位约束，但运行时执行的这个判断本身仍需读取参数。
+Output:
 
-| 代码所需信息 | 主要协作 |
+```text
+control: true
+control: false
+```
+
+The fixed upper four bits (`0b1110`, mask `0xF0`, value `0xE0`) determine the accepted bit set; the lower four wildcard bits do not participate in discrimination. Enum mutual-exclusion and exhaustiveness checks reuse the same fixed-bit mask algebra at compile time, while this runtime function still inspects its runtime parameter `value`.
+
+### Summary of Cross-Module Collaborations
+
+| Program Information Needed | Primary Collaborating Modules |
 |---|---|
-| Array 头、参数绑定、元素类型相等 | MATCH、TYPE、EUF |
-| 长度和下标边界 | INT；实际序列观察另由 SEQ 验证前提 |
-| 类型表示及指针大小 | LAYOUT、TYPE |
-| 固定位模式的接纳、相交与覆盖 | BV、MATCH、布尔层 |
-| 传播错误与选择效应入口 | ROW，加上携带路由的实际操作 |
+| `Array` head shape, parameter bindings, element type equality | `MATCH`, `TYPE`, `EUF` |
+| Array/list lengths and index bounds | `INT`; concrete sequence observations validated by `SEQ` |
+| Type representation, size, alignment, and pointer width | `LAYOUT`, `TYPE` |
+| Acceptance, mutual exclusion, and coverage of fixed bit patterns | `BV`, `MATCH`, Boolean layer |
+| Error propagation and effect handler entry routing | `ROW` plus operational routing evidence |
 
-后三类还有完整的[布局示例](../reflection-and-layout.md#常见示例)、[指令解码](../user-defined-types/fixed-width-enum-example.md#常见示例)和[行类型示例](../rows.md#常见示例)。下文按模块给出其内部算法。
+Complete domain-specific examples for layout, instruction encoding, and rows appear in [Type Reflection and Layout](../reflection-and-layout.md), [Fixed-Width Enum Example](../user-defined-types/fixed-width-enum-example.md#examples), and [Error Rows and Effect Rows](../rows.md).
 
-## 与 Rust / Zig / C / C++ 的关键差异
+## Design Comparison with Other Systems Languages
 
-C/C++ 的静态断言、Rust 的泛型检查和 Zig 的编译时执行各自提供检查手段；本篇讨论的是 Flurry 命题引擎的内部算法，没有逐一对应的语言构造。与源级约束的对照见[PTC 总览](index.md#与-rust--zig--c--c-的关键差异)。
+C and C++ provide `_Static_assert`/`static_assert` and `constexpr` evaluation; Rust provides trait solving and const evaluation; Zig provides compile-time execution. This chapter specifies the internal modular theory-solver architecture inside Flurry's PTC engine, which has no one-to-one surface equivalent in those languages. For surface-level constraint comparisons, see the [PTC Overview](index.md#design-comparison-with-other-systems-languages).
 
-## 运行时实现设计引导
+## Runtime Implementation Guidance
 
-求解器生成的静态证明可以消去。其产生的布局方案、关联项选择与效应路由必须交给相应降码环节。任何运行时辅助检查都必须来自源操作契约；求解模块不能自行插入一个改变程序许可范围的检查。
+- **Proof erasure vs. lowering deliverables**: Static proofs produced by theory solvers are erased before code generation. By contrast, concrete artifacts computed alongside proofs—layout plans, resolved associated items, trait method origins, and effect handler routes—must be forwarded intact to lowering and code generation.
+- **No unauthorized runtime checks**: Any runtime validation check emitted into generated code must originate from the source operation's own contract. A theory solver must never synthesize an extra runtime check that narrows or alters the source program's permitted behavior.
 
-## 编译器实现引导
+## Compiler Implementation Guidance
 
-### 1. EUF：等式与准入同余
+The ten core theory modules and the quantifier layer are specified below.
 
-输入为 A01 正负文字与登记过的同余项。使用可回退并查集、项签名索引与解释森林。
+### 1. `EUF`: Equality and Audited Congruence
 
-1. a=b 合并等价类，记录原始理由。
-2. 重算受影响父项的规范参数类；相同头、相同参数类且满足同余契约的项合并。
-3. 检查已有不等式两端是否落入同类；若是，回溯解释边构造冲突。
-4. 向其他模块通知有意义的共享等式。
-5. 回退恢复合并、签名表和解释状态。
+- **Inputs**: Positive and negative `A01` (`Eq`) literals and registered congruence-eligible terms.
+- **Core data structures**: Backtrackable union-find (disjoint-set forest), term signature table, and proof/explanation forest.
+- **Algorithm**:
+  1. On `a = b`, merge the equivalence classes of `a` and `b` and record the justifying literal in the explanation forest.
+  2. Recompute canonical argument signatures for all affected parent terms; merge parent terms that share the same head, equivalent canonical argument classes, and an audited congruence contract.
+  3. Check active disequalities (`x != y`): if both endpoints now share a class, traverse the explanation forest to build a minimal equality-chain conflict clause.
+  4. Notify sibling theory modules of newly derived shared equalities within the same sort.
+  5. On backtracking, restore all class merges, signature table entries, and explanation edges atomically.
+- **Soundness boundaries**:
+  - Only **audited logical equalities** enter `EUF`. Compatibility with `Any`, arbitrary user-overloaded `==` methods, and IEEE-754 floating-point equality (`NaN != NaN`, `-0.0 == +0.0`) must **never** be installed as `EUF` equivalence rules.
+  - `f(a) = f(b)` does **not** imply `a = b` unless `f` is explicitly certified as an injective constructor in the applicable domain.
+  - **Normal-form heads do not unfold**: A normal-form application participates via its preserved head and arguments, never by unfolding its function body to manufacture equalities. Even if `Identity<T>` returns `T`, normalized IR never supplies `Identity<T> == T`; purity annotations, concrete arguments, and `typealias` definitions never authorize merging `Identity<T>` with `T`.
+- **Complexity & backtracking note**: Union-find yields near-constant amortized lookup; full step cost also includes parent-list revisits and explanation traversal. Never use non-backtrackable path compression—use union-by-rank/size without destructive compression, or log every compressed parent pointer on the undo trail.
+- **Concrete non-unfolding boundary**:
 
-只有受审计的逻辑等式进入 EUF。Any 相容、任意用户重载相等及浮点比较不能直接成为等价类规则。f(a)=f(b) 不反推 a=b，除非 f 被定义为适用且单射的构造子。
+```flurry
+pure comptime fn Identity<T: Type> -> Type {
+    T
+}
 
-范式应用以保留的头与实参参与检查，不展开头的函数体来生成等式。Identity<T> 的函数体即使返回 T，normalized IR 也不因此提供 Identity<T> 与 T 之间的关系；纯性标记、具体实参和 typealias 均不能成为合并这两项的理由。
+-- Rejected: Identity<u32> preserves its normal-form head; EUF never unfolds
+-- Identity's body to equate Identity<u32> with u32.
+comptime {
+    assumes Identity<u32> == u32;
+}
+```
 
-并查集可提供近常数摊还查找；完整成本还包括父项重访与解释。避免用不可回退的路径压缩破坏回溯，可使用按秩合并或记录全部压缩写入。
+By contrast, `Identity<Word> == Identity<u32>` (where `typealias Word = u32`) **is** entailed by congruence closure: `Word == u32` in `EUF`, both terms share the preserved head `Identity`, and `Identity` obeys congruence over equal arguments.
 
-### 2. TYPE：分类、限定与结构观察
+- **Worked `EUF` congruence conflict trace**:
+  Suppose `Γ` asserts `Eq(Type, A, B)` and `Eq(Type, Array<A, 4>, Array<B, 4>)` is negated as `not Eq(Type, Array<A, 4>, Array<B, 4>)`:
+  1. `EUF` merges `A` and `B` with justification edge `e1: A = B`.
+  2. Re-indexing parent signatures maps `Array<A, 4>` and `Array<B, 4>` to the same canonical signature `(Array, rep(A), 4)`.
+  3. `EUF` merges `Array<A, 4>` and `Array<B, 4>` with congruence edge `e2: cong(Array, [e1, refl(4)])`.
+  4. Checking active disequalities detects `Array<A, 4>` and `Array<B, 4>` in the same equivalence class and emits the minimal conflict clause `not (A = B) or (Array<A, 4> = Array<B, 4>)`.
+  5. Conversely, asserting `Eq(Type, f(a), f(b))` for an arbitrary user `comptime fn f` never merges `a` and `b`, because `f` is not certified injective.
 
-输入为 A02–A05 及相关等式。结构描述可以完整，也可以只暴露契约许可的片段。
+- **Audited equality admissibility matrix**:
 
-1. 检查观察适用性：字段、变体、tuple 位置和函数参数是不同选择器。
-2. 由规范描述提供正分类及实际槽信息。
-3. 只由完整封闭描述给出确定缺失；未知或开放描述保留残余。
-4. 只应用已定义的类别包含与互斥，不把分类表做成单一枚举。
-5. 限定按照各自规则归一，载荷交给对应模块；Closure 不能交给 ROW 当集合处理。
+| Relation | Admitted Into `EUF`? | Rationale |
+|---|---|---|
+| Transparent `typealias` (`Word == u32`) | Yes | Identical semantic type identity |
+| Nominal distinctness (`RegisterId != u32`) | Yes (as disequality) | Distinct nominal declarations |
+| `Any` compatibility (`T ≈ Any`) | **No** | Non-transitive; would unsoundly collapse arbitrary types |
+| IEEE-754 floating-point `==` | **No** | Non-reflexive (`NaN != NaN`) and collapses signed zeros (`-0.0 == +0.0`) |
+| User-defined `Eq` trait method | **No** | Arbitrary runtime/comptime implementation; not certified logical identity |
+| Unfolding normal-form head body | **No** | Normal-form heads preserve identity by language specification |
 
-结构存在不意味着可见、可访问或来源唯一；这些由实际成员操作检查。查询字段类型之前必须建立字段存在和观察合法性，不能令非法观察成为任意自由项。
+### 2. `TYPE`: Classification, Qualifiers, and Structural Observations
 
-对有限结构建立名称与位置索引后，单次查找可为对数或均摊常数；生成全部字段信息仍与字段数成正比。
+- **Inputs**: `A02` (`Kind`), `A03` (`InUniverse`), `A04` (`Qualified`), `A05` (`HasSlot`), and type equalities. Structural descriptions may be complete (closed nominal/composite types) or partial (constrained abstract parameters).
+- **Algorithm**:
+  1. Validate observation applicability: struct fields, enum variants, tuple positions, and function parameters are distinct selector kinds and cannot be conflated.
+  2. Derive positive classifications and concrete slot information from canonical type descriptors.
+  3. Derive definite absence (`not HasSlot`) **only** from complete, closed descriptions; open or unknown types stay residual.
+  4. Apply only formally defined category inclusions and mutual exclusions; never flatten multi-axial classifications into a single disjoint enum.
+  5. Normalize qualifiers (`?T`, `!E T`, `#E T`, `%c T`) according to their own laws and hand qualifier payloads to their respective theories (`ROW` for error/effect rows; closure contexts are **never** handed to `ROW` as unordered sets).
+- **Soundness boundaries**:
+  - Structural existence (`HasSlot`) does not imply visibility, accessibility, or unambiguous member resolution; actual member operations check visibility and resolution separately.
+  - Querying a field's type requires prior establishment of `HasSlot` and observation legality; an illegal observation must never become an unconstrained free term.
+- **Complexity**: Indexed by name and position on finite structures, single slot lookup is $O(\log n)$ or amortized $O(1)$; materializing complete field metadata is $O(n)$ in the number of fields.
+- **Selector discipline table**:
 
-### 3. MATCH/REL：模式与类型关系
+| Selector Kind | Applies To | Example Observation Term | Invalid Cross-Application (`IllFormed`) |
+|---|---|---|---|
+| Named struct field | `struct`, struct variant | `field_type(T, .x)` | Applying field selector to bare `Tuple<u32, u32>` |
+| Positional tuple index | `Tuple<...>` | `tuple_elem(T, 0)` | Applying tuple index to nominal `struct Point { x: i32, y: i32 }` |
+| Enum variant selector | `enum` | `variant_payload(T, .some)` | Applying variant selector to `union` or `struct` |
+| Function parameter slot | `fn(...) -> ...` | `param_type(F, 1)` | Applying parameter slot to a non-function type |
 
-A06 观察保留头对象，A07 检查模式并产生绑定；A08/A09 保持独立关系。
+### 3. `MATCH` / `REL`: Pattern Matching and Type Relations
 
-1. 对已知形态进行结构匹配。
-2. 参数位置产生局部绑定，引用表达式产生关系检查。
-3. 将长度、元素、位模式子问题分派给 SEQ、INT、BV。
-4. 成功返回绑定及理由；否定返回排除依据；未完成保留原始模式。
-5. 相容与子类型只使用已定义推导，不添加通用传递或协变规则。
+- **Inputs**: `A06` (`HasHeadShape`), `A07` (`Matches`), `A08` (`Compatible`), and `A09` (`Subtype`).
+- **Algorithm**:
+  1. Perform structural matching against known canonical shapes.
+  2. Produce scoped local bindings for pattern binder positions and emit relation checks for pinned/quoted expressions (e.g., `'u32`).
+  3. Dispatch length, element, and bit-pattern sub-obligations to `SEQ`, `INT`, and `BV`.
+  4. On success, return bindings together with proof justification; on failure, return exclusion evidence; on insufficient information, preserve the original pattern as residual.
+  5. Apply only language-defined rules for `Compatible` and `Subtype`—never add general transitivity to `Compatible` (so `A ≈ Any` and `Any ≈ B` never merge `A` and `B`) and never synthesize automatic variance/covariance rules for `Subtype`.
+- **Soundness boundary**: `HasHeadShape` observes a preserved normal-form object's syntactic/semantic origin head. Semantic type equality transfers type properties, but does not automatically transfer constructor origin; arbitrary pure type factories are not free injective constructors.
+- **Anti-transitivity check for `Compatible` (`A08`)**:
+  - `Compatible(Type, u32, Any)` holds and `Compatible(Type, Any, bool)` holds, yet `Compatible(Type, u32, bool)` is **false**. `REL` must never pass `Compatible` facts into `EUF` or compute their transitive closure.
+  - Likewise, `Subtype(A, B)` (`A09`) is strictly antisymmetric/directional and never generated from implicit value conversions (such as widening an integer or injecting `T` into `?T`).
 
-头形状属于带来源的保留项。类型语义相等可以共享类型性质，却不一定共享构造来源。任意纯工厂不作为自由单射构造子。
+### 4. `TRAIT`: Trait Implementation Evidence
 
-### 4. TRAIT：实现证据
+- **Inputs**: `A10` (`Implements(x, t, world)`). Identity includes the subject `x`, the complete trait application `t`, and the active implementation environment `world`.
+- **Positive facts**: Originate either from active `where` / `requires` premises in scope or from an applicable `impl` verified by [Implementation Resolution](../../traits/implementation-resolution.md). Associated-item observations carry the chosen `impl` origin and parameter substitution; two associated items are never equated merely by sharing a name.
+- **Negative facts**: Proving `not Implements(x, t, world)` requires a complete, valid proof excluding the entire candidate space. When type parameters are unknown, `world` is incomplete, or a candidate's preconditions remain unresolved, the absence of a currently succeeding candidate does **not** prove non-implementation.
+- **Architectural boundaries**:
+  - `TRAIT` consumes decisions from [Implementation Resolution](../../traits/implementation-resolution.md) and [Coherence](../../traits/coherence.md); it never invents its own overlap precedence or orphan rules.
+  - Encountering a recursive goal repeats requires proper cycle/coinduction control and must never automatically count as success.
+  - Every cached `TRAIT` result must key on both `world` and active premise assumptions.
+- **Candidate-space outcome table**:
 
-A10 的身份包含主体、完整 trait 应用与合法实现环境。
+| Resolution State in `world` | `TRAIT` Solver Verdict | Operational Evidence Returned |
+|---|---|---|
+| Matching `where` / `requires` premise in scope | `Implements` (`Entailed`) | Local bound dictionary/witness reference |
+| Unique applicable `impl` whose preconditions discharge | `Implements` (`Entailed`) | Resolved `impl` origin + concrete substitution map |
+| Complete candidate space exhausted, every candidate provably excluded | `not Implements` | Complete candidate-exclusion explanation |
+| Candidate precondition unresolved, `world` incomplete, or parameter symbolic | Residual (`Unknown`) | Missing premise or open candidate summary |
+| Ambiguous overlapping candidates | Compile-time resolution error | Conflicting `impl` spans from resolution |
 
-正事实来自当前要求或经实现选择规则验证的适用实现。关联项观察携带所选来源和替换；不能仅凭同名关联项合并。
+### 5. `LAYOUT`: Representation and Fixed-Size Predicates
 
-否定需要完整且适用的候选空间排除证据。参数未知、实现环境尚未完成、候选要求未决时，暂时没有成功候选不能证明不实现。
+- **Inputs**: `A11` (`NotSized(T, target)`), type representation descriptors, and preconditioned `size_of` / `align_of` / `offset_of` observation terms.
+- **Dependency graph and cycle detection**:
+  - Build the representation dependency graph: by-value fields depend on their field types' representations; pointer types (`*T`) depend only on target pointer representation, **not** on the pointee `T`'s full layout.
+  - Detect direct and indirect by-value recursion cycles. An illegal by-value cycle is `IllFormed`—never classified as `NotSized`.
+- **Three-way representation state table**:
 
-模块接收[实现选择](../../traits/implementation-resolution.md)与[包归属](../../traits/coherence.md)的结果，不自行制定重叠优先级或孤儿规则。递归目标重复出现只说明需要循环控制，不能一律视为成功。缓存同时保留实现环境和依赖假设。
-
-### 5. LAYOUT：表示与固定大小
-
-输入为 A11、类型表示描述和带前提的大小/对齐/偏移观察。
-
-建立表示依赖图：按值字段依赖其类型表示，指针本体只依赖指针表示，不依赖 pointee 的完整布局。检查直接或间接按值布局环；非法环是 IllFormed，不能归类成“非固定大小”。
-
-区分三种状态：
-
-| 状态 | 含义 |
+| Representation State | Semantic Interpretation |
 |---|---|
-| 固定表示，但参数值尚未知 | 保留符号大小；不推出 NotSized |
-| 大小需要值相关信息 | 在适用域内 NotSized 成立 |
-| 表示不适用或非法 | 报告前提/布局错误 |
+| Fixed representation, symbolic/unknown parameters | Retain symbolic layout terms; do **not** conclude `NotSized` |
+| Size depends on runtime value information | `NotSized(T, target)` holds within the applicable domain |
+| Representation inapplicable (e.g., comptime-only) or illegal (e.g., value cycle) | Report domain / layout precondition error (`IllFormed`) |
 
-固定依赖图遍历为 O(V+E)，具体算术与类型计算另计。对跨目标缓存纳入 target；依赖对象或属性变化不能复用失效布局。
+- **Complexity & caching**: Traversing a fixed dependency graph is $O(V + E)$ (excluding arithmetic or comptime type evaluation). Cross-target caches must key on `target`, and any change to dependent objects or layout attributes invalidates cached layout entries.
+- **Worked layout-cycle vs. pointer-indirection contrast**:
 
-### 6. INT：差分逻辑、线性整数与同余
+```flurry
+-- Valid: *Node depends only on target pointer layout, breaking any by-value cycle
+struct Node {
+    value: u32,
+    next: ?*Node,
+}
 
-数学整数不溢出；机器整数只在对应操作契约支持的桥接后进入此理论。
+-- Rejected (IllFormed, NOT NotSized): direct by-value self-recursion has no finite layout
+struct InfiniteNode {
+    value: u32,
+    next: InfiniteNode,
+}
+```
 
-**基础差分片段。** 把 a−b≤c 编为边 b→a，权重 c。单变量界通过零点表示。以可检查的最短路径算法传播界；负环给出不可满足解释。Bellman–Ford 的完整一轮基线为 O(VE)，整数权重可对应整数赋值。严格不等在整数域中正确调整一个单位。
+In `Node`, the dependency edge from `Node` to `*Node` terminates at the target pointer width (`usize`), so `Node` has a valid fixed-size layout. In `InfiniteNode`, the dependency graph contains a by-value cycle `InfiniteNode -> InfiniteNode`, which `LAYOUT` diagnoses immediately as `IllFormed`.
 
-**一般线性片段。** 规范化为整数系数和，乘法只有一侧常数时才线性化。使用精确有理数松弛；松弛不可行可证明整数不可行，松弛可行必须继续检查整数性。对分数值 r 可引入有效析取 x≤floor(r) 或 x≥ceil(r)，配合正确整数 cuts。预算耗尽返回 Unknown；朴素分支不承诺完整终止。
+### 6. `INT`: Difference Logic, Linear Integer Arithmetic, and Congruence
 
-**同余。** 正常数 m 下 a≡r mod m 可降为 a−r=m·k，k 是整数见证。否定必须覆盖所有可能余数，不可随意选一个 k。未知或非正模数不属于该原子定义域。
+- **Domain separation**: `INT` reasons over unbounded mathematical integers (`Integer`), which never overflow. Fixed-width machine integers enter `INT` only through explicit, contract-verified bridges.
+- **Baseline difference logic fragment**:
+  - Encode each difference constraint $a - b \le c$ as a directed edge $b \to a$ of weight $c$, using a dedicated zero vertex $z_0$ for single-variable bounds ($a \le c \iff a - z_0 \le c$, $b \ge c \iff z_0 - b \le -c$).
+  - Strict inequalities on integers adjust exactly by 1 ($a < b \iff a - b \le -1$).
+  - Propagate bounds with an explainable shortest-path algorithm; any negative-weight cycle produces a minimal unsatisfiability explanation. Full Bellman-Ford baseline runs in $O(VE)$, and integer edge weights guarantee integer solutions when feasible.
+- **General linear integer fragment**:
+  - Normalize expressions to sums of terms with integer coefficients; multiplication linearizes only when at least one factor is a known constant.
+  - Solve an exact rational LP relaxation first: rational infeasibility soundly proves integer infeasibility. If the rational relaxation is feasible, check integrality; for any fractional assignment $x = r$, introduce sound branch disjunctions ($x \le \lfloor r \rfloor \lor x \ge \lceil r \rceil$) combined with valid integer cutting planes.
+  - Exhausting budget returns `Unknown`; naive branch-and-bound does not guarantee termination.
+- **Modular congruence (`A13`)**:
+  - For a known positive constant modulus $m > 0$, $a \equiv r \pmod m$ lowers to $a - r = m \cdot k$ with fresh integer witness $k$.
+  - Negating a congruence must exclude *all* integer witnesses (i.e., $a \not\equiv r \pmod m$), never just a single arbitrarily chosen $k$.
+  - Unknown or non-positive moduli are outside `A13`'s domain (`IllFormed` or residual).
+- **Unsupported/bridged operations**: Division, remainder, bit shifts, and overflow semantics must follow the source operation's contract; backend totalization (such as defining `x / 0 = 0` internally) must never make an illegal source operation valid. Nonlinear integer arithmetic executes on concrete inputs or remains residual; floating-point arithmetic is **never** lowered directly to real arithmetic.
+- **Worked difference-graph & integrality examples**:
+  - *Negative cycle proof*: Given `0 <= i`, `i + 1 < n`, and negated goal `0 > i + 1` (i.e., `i <= -2`), the difference edges are `z0 -> i` (weight `0` for `-i <= 0`) and `i -> z0` (weight `-2` for `i <= -2`). The cycle `z0 -> i -> z0` has total weight `-2 < 0`, yielding an immediate minimal conflict explaining `0 <= i + 1`.
+  - *Rational vs. integer boundary*: Given `2 * x == 1` over `Integer`, the rational LP relaxation finds `x = 1/2`. `INT` detects that `1/2` is non-integral and splits on `x <= 0 or x >= 1`: both branches contradict `2 * x == 1`, proving unsatisfiability over `Integer` without ever leaking `1/2` as a counterexample.
+  - *Modular congruence example*: `a ≡ 0 (mod 4)` and `a ≡ 2 (mod 4)` lower to `a = 4 * k1` and `a - 2 = 4 * k2`, yielding `4 * (k1 - k2) = 2`, which has no integer solution (`2 * (k1 - k2) = 1`), producing a sound integer conflict.
+- **Arithmetic domain separation table**:
 
-除法、余数、移位及溢出必须接源操作契约。后端的总函数化或除零解释不能使源程序非法运算合法。非线性整数可具体执行或保留受约束项；浮点不能直接转成实数算术。
+| Numeric Type | Solver Module | Overflow Semantics | Bridge to `INT`? |
+|---|---|---|---|
+| `Integer` (comptime mathematical integer) | `INT` | Never overflows | Native domain |
+| `u8`..`u128`, `i8`..`i128`, `usize`, `isize` | `BV` (fixed width) | Defined by operation contract (trap/wrap/checked) | Only via explicit, contract-verified range bridge |
+| `f16`, `bf16`, `f32`, `f64` | Not `INT` | IEEE-754 rounding, `NaN`, `±Inf` | Never lowered directly to mathematical real arithmetic |
 
-### 7. SEQ：有限序列与形状
+### 7. `SEQ`: Finite Sequences and Tensor Shapes
 
-输入包括具体列表、长度、合法索引、头尾、已定义拼接以及它们的等式。
+- **Inputs**: Concrete lists/tuples, lengths, bounded indexing, head/tail projections, defined concatenations, and sequence equalities.
+- **Algorithm**:
+  1. Compare concrete sequences by length first, then elementwise.
+  2. Require proof of non-emptiness (for `head`/`tail`) or index bounds (for `get(i)`) *before* forming the observation term.
+  3. Register preconditioned length and element contracts; never use an operation's postcondition to prove its own precondition circularly.
+  4. When sequence length is known and within budget, expand equality elementwise; expand disequality into a disjunction stating at least one position differs.
+  5. Leave symbolic lengths, general concatenation equations (`xs ++ ys == zs`), and unrestricted extensionality as residuals.
+- **Complexity & shape predicates**: Concrete list comparison is $O(n)$. An unknown-length sequence is never assumed complete merely because finitely many elements have been inspected. Domain-specific shape predicates (such as `broadcastable`) enter via `PRED` and expand solely from their definitions or contracts—the function name itself grants no special built-in proof power.
+- **Sequence fragment summary**:
 
-1. 具体列表按长度和对应元素比较。
-2. 先证明非空或索引界，再形成头、尾或元素观察。
-3. 登记有前提的长度/元素契约，不用结果倒证操作前提。
-4. 已知长度且预算允许时逐元素展开相等；不等展开为至少一项不同。
-5. 符号长度、一般拼接方程与无限制外延等式保留残余。
+| Sequence Query Shape | Solver Handling | Result |
+|---|---|---|
+| Concrete lists `[u8, u16] == [u8, u16]` | Length check + elementwise `Eq` | Decided (`Entailed` / `NotEntailed`) |
+| Known length `len(xs) == 2` and `xs[0] == a` | Bounded elementwise expansion within budget | Decided within budget |
+| `head(xs)` without `0 < len(xs)` | Precondition failure | `IllFormed` (or unresolved precondition obligation) |
+| Symbolic concatenation `xs ++ ys == zs` with unknown lengths | Preserved as residual | `Unknown` unless discharged by auxiliary length/element premises |
 
-具体列表比较 O(n)。未知长度不能因当前见过有限个元素就当作完整。broadcastable 等形状谓词使用 PRED 入口，展开依据定义或契约，函数名本身没有特殊证明权。
+### 8. `ROW`: Unique Error Rows and Scoped Effect Rows
 
-### 8. ROW：两类行
+Complete algorithms for `A16`–`A18`, row equality, splitting, and embedding are specified in [Error Rows and Effect Rows](../rows.md). Key invariants enforced by `ROW`:
 
-A16–A18、行等式、split 与 embedding 的完整算法见[行类型](../rows.md)。核心不变量是：
+- **Error rows** have unique labels; strict extension carries explicit `lacks` evidence.
+- **Effect rows** preserve occurrence order for duplicate labels; two different labels commute *only* when proven unequal.
+- Unknown label identities are never hashed into permanently distinct keys.
+- Call-site inference metavariables are kept strictly separate from definition-site rigid parameters; the unifier must never assign a rigid parameter.
+- A Boolean `RowContains` or `RowSubset` fact never replaces operational occurrence-routing evidence for effects.
+- Occurs checks and shared-tail guards together ensure only finite rows are admitted.
 
-- error 标签唯一，严格扩展携带 lacks。
-- effect 保留同标签 occurrence 次序；不同标签只有在已证明不等时才能交换。
-- 未知标签身份不哈希成永久不同键。
-- 调用推断元变量与定义端刚性参数分开；后者不被统一器赋值。
-- 效应包含布尔事实不能替代 occurrence 路由证据。
-- 发生检查与公共尾部保护共同保证只接受有限行。
+#### Comparison of Error-Row vs. Scoped Effect-Row Invariants in `ROW`
 
-### 9. BV：定宽位向量与模式集合
+| Property | Error Rows (`!E T`) | Scoped Effect Rows (`#E T`) |
+|---|---|---|
+| Duplicate labels | Collapsed / unique (`lacks` enforced on strict extension) | Preserved in occurrence order (`#[a, a]` != `#[a]`) |
+| Commutativity of `a` and `b` | Commutes freely (set semantics) | Commutes **only** when `a != b` is provably entailed |
+| `A17` (`RowSubset`) | Valid inclusion relation | **Not** used for general effect embedding |
+| `A18` (`RowDisjoint`) | Valid disjointness relation | **Not** used to determine handler layering |
+| Operational artifact | Discriminant/payload remapping | Concrete occurrence-index handler route |
 
-A14/A15、同宽等式和定宽匹配由此解释。宽度必须为已知正值；合法值域和用户 guard 单独保留。
+#### Rigid Parameters vs. Inference Metavariables in `ROW`
 
-纯掩码模式用同宽 mask/value 表示，先清除 value 中未约束位。两个纯掩码互斥恰当条件为：
+Consider checking a polymorphic function signature `fn forward(x: !AuthErr !R u32) -> !NetErr !R u32 where R: Type.vars.ErrorRow` (with distinct concrete error types `AuthErr` and `NetErr`):
 
-~~~text
+- At the **definition site**, `R` is a **rigid parameter**—the `ROW` solver must never instantiate `R` to make `AuthErr` equal `NetErr` or to hide a missing `lacks` proof.
+- At a **call site**, an unannotated row tail `?r` is an **inference metavariable** that the unifier may solve against concrete argument rows, subject to occurs checks (preventing cyclic tails such as `?r = !Err !?r`) and shared-tail guards.
+
+### 9. `BV`: Fixed-Width Bitvectors and Pattern Sets
+
+- **Inputs**: `A14` (`BVUnsignedLe`), `A15` (`BVSignedLe`), equal-width bitvector equalities, and fixed-width bit pattern matching. Width $w$ must be a known positive integer; legal value domains (e.g., `base_type` inhabitants) and user `if` guards are tracked separately.
+- **Pure-mask fast path**:
+  - Represent each pure bit-mask pattern by a same-width `(mask, value)` pair with unconstrained bits cleared in `value` (`value = value AND mask`).
+  - Two pure masks `(m1, v1)` and `(m2, v2)` are mutually exclusive if and only if:
+
+```text
 ((v1 XOR v2) AND (m1 AND m2)) != 0
-~~~
+```
 
-这是数学位运算，不是 Flurry 运算符。存在额外 guard 时，掩码兼容不证明完整模式相交。
+  - *(Mathematical bit operations above are specification notation, not Flurry syntax.)*
+  - Whenever an arm carries an additional user guard, mask compatibility does **not** prove non-empty pattern intersection; mask disjointness still soundly proves full-pattern disjointness.
+- **Bit-blasting for general fixed-width queries**:
+  - Admissible fixed-width operations may be bit-blasted into Boolean circuits: **overlap** queries whether any bitstring in the legal domain satisfies two patterns simultaneously; **coverage** queries whether any legal bitstring matches none of the patterns.
+  - Every query must conjoin the legal encoding domain of the underlying `base_type` (for example, valid Unicode scalar values for `char`, or valid variants for a nested discrete enum).
+- **Complexity & boundaries**: Single mask comparison is $O(w)$; naive pairwise overlap checking across $p$ patterns is $O(p^2 w)$. Bit-blasted SAT costs are budgeted separately—fixed width does not guarantee cheap solving. Unknown widths, arbitrary predicate guards, and cross-element binary stream parsing lie outside the complete `BV` fragment. See [SMT-LIB FixedSizeBitVectors](https://smt-lib.org/theories-FixedSizeBitVectors.shtml).
+- **Worked pure-mask check**:
+  - Pattern 1 (`0b1110xxxx`): `m1 = 0xF0`, `v1 = 0xE0`.
+  - Pattern 2 (`0b1101xxxx`): `m2 = 0xF0`, `v2 = 0xD0`.
+  - `((0xE0 XOR 0xD0) AND (0xF0 AND 0xF0)) = 0x30 != 0` $\implies$ **mutually exclusive**.
+  - Pattern 3 (`0b11xx0001`): `m3 = 0xCF`, `v3 = 0xC1`.
+  - `((0xE0 XOR 0xC1) AND (0xF0 AND 0xCF)) = (0x21 AND 0xC0) = 0x00` $\implies$ **masks overlap** (e.g., `0b1110_0001` matches both Pattern 1 and Pattern 3).
+- **Guard interaction matrix for `BV` pattern queries**:
 
-准入定宽运算可 bit-blast 成布尔电路：相交询问合法域内是否有位串同时满足两个模式；覆盖询问是否有位串全不匹配。必须包含 base type 合法编码域。
+| Mask Comparison Result | Additional User Guard Present? | Mutual Exclusion Verdict | Intersection Verdict |
+|---|---|---|---|
+| Masks disjoint (`!= 0`) | No | `Entailed` (mutually exclusive) | Empty intersection |
+| Masks disjoint (`!= 0`) | Yes | `Entailed` (guards can only shrink matched set) | Empty intersection |
+| Masks compatible (`== 0`) | No | `NotEntailed` (concrete overlapping bitstring witness) | Non-empty intersection |
+| Masks compatible (`== 0`) | Yes | `Unknown` unless guard itself is analyzed | Cannot assert non-empty intersection from mask alone |
 
-掩码比较 O(w)，p 个模式朴素两两检查 O(p²w)。电路和 SAT 成本另外计算；定宽不意味着便宜。未知宽度、任意 predicate guard、跨元素一般解析不属于完整片段。[SMT-LIB 位向量定义](https://smt-lib.org/theories-FixedSizeBitVectors.shtml)
+### 10. `PRED`: Executable Propositions
 
-### 10. PRED：可执行命题
+- **Inputs**: `A19` (`PredicateCall(def, args, deps)`). Identity combines the predicate definition `def`, bound arguments `args`, and semantic dependencies `deps`. Identical semantic inputs denote the same proposition; arbitrary stateful runtime `bool` expressions never acquire this identity.
+- **Resolution pipeline**:
+  1. Match against active positive and negative facts in `Γ`.
+  2. When preconditions hold, unfold the predicate according to its admissible definition or contract into core PTC formulas.
+  3. Translate only supported operations within the predicate body; leave unsupported subexpressions uninterpreted.
+  4. When permitted by checking phase and all inputs are concrete, execute the source predicate.
+  5. Stop and preserve a residual whenever recursion, loops, or term creation exceed deterministic budgets.
+- **Soundness boundaries**:
+  - A `pure` annotation does **not** prove termination for the solver.
+  - Being executable at comptime does **not** imply automatic SMT translatability.
+  - Speculative SAT search branches must **never** execute impure source operations.
+  - Defining a user `comptime predicate` never registers unproved algebraic axioms.
+- **Unfolding vs. execution decision table**:
 
-A19 的身份包含定义、绑定实参和必要语义依赖。同一完整语义输入表示同一命题；一般状态相关 bool 不自动获得这个身份。
+| Input State | Supported Body Fragment | `PRED` Action |
+|---|---|---|
+| Exact call already in `Γ` | Any | Discharge immediately from active fact (`Entailed` / conflict) |
+| Symbolic arguments, unfolding budget available | Admissible PTC fragment | Unfold one step into core atoms (`INT`, `EUF`, `TYPE`, etc.) |
+| Concrete arguments in authorized comptime phase | Executable Flurry code | Evaluate source predicate concretely |
+| Recursive call depth or term count exceeds budget | Any | Stop unfolding and return structured residual (`Unknown`) |
 
-1. 使用已给正负事实。
-2. 前提成立时，按准入定义或契约展开到核心公式。
-3. 只翻译支持的体内操作。
-4. 在允许阶段、输入足够时执行源 predicate。
-5. 递归、循环或造项超预算时停止，保留残余。
+### 11. Quantifier Layer
 
-pure 的承诺不等于求解器证明终止；可执行也不等于可 SMT 化。SAT 试探不能执行不纯源操作。用户定义 predicate 不等于注册未经证明的逻辑定律。
+Quantifiers (`forall`, `exists`) live at the formula layer and introduce no new core atom schemas:
 
-### 11. 量词层
-
-量词属于公式，不新增原子。
-
-| 情形 | 规则 |
+| Quantifier Scenario | Normative Rule |
 |---|---|
-| 完整已知有限域 | forall 展合取，exists 展析取；空域分别真/假 |
-| 全称目标 | 用新鲜任意参数证明，禁止只选方便实例 |
-| 存在目标 | 提供并验证见证；找不到不是假 |
-| 全称前提 | 合法实例化，保留前提和作用域 |
-| 取反 | 正确交换量词与否定，保持见证依赖 |
-| 搜索超预算 | 保留未覆盖实例及原公式 |
+| **Completely known finite domain** | Expand `forall` to a finite conjunction and `exists` to a finite disjunction; over an empty domain, `forall` is `true` and `exists` is `false` |
+| **Universal goal (`forall x. P(x)`)** | Prove by introducing a fresh arbitrary (Skolem/eigen) parameter; never select only convenient concrete instances |
+| **Existential goal (`exists x. P(x)`)** | Supply and validate a concrete or legal symbolic witness; failing to locate a witness is `Unknown`, not `false` |
+| **Universal premise (`forall x. P(x)`)** | Instantiate legally while preserving preconditions and lexical scope guards |
+| **Negation** | Dualize quantifiers accurately (`not (forall x. P)` $\leftrightarrow$ `exists x. not P`, `not (exists x. P)` $\leftrightarrow$ `forall x. not P`) while maintaining witness dependencies |
+| **Budget exhaustion** | Preserve uncovered instantiations and the original quantified formula as residual |
 
-当前编译中出现过的几个类型不是 Type 全集。有限实例化不能证明其余全部输入。触发匹配可帮助搜索，但不能替代证明或让见证逃出作用域。
+#### Closed-World Fallacy Guard
+
+The finite set of types that happen to appear in the current compilation unit is **never** the universe `Type`. Finite instantiation over observed types can never prove a universal claim over all `Type` inhabitants. Trigger/E-matching heuristics may guide instantiation search, but they never substitute for a sound proof and must never allow Skolem witnesses to escape their defining scope.
+
+#### Worked Quantifier Reasoning Examples
+
+- **Valid finite-domain universal**: Over `enum Bit { zero, one }`, `forall b: Bit. P(b)` expands exhaustively to `P(.zero) and P(.one)`. Proving both conjuncts yields `Entailed`.
+- **Valid open-domain universal**: To prove `forall x: Integer. (0 <= x) => (0 <= x + 1)`, the quantifier layer introduces a fresh arbitrary constant `x_sk: Integer`, assumes `0 <= x_sk`, and proves `0 <= x_sk + 1` in `INT` without inspecting any concrete integer value.
+- **Valid existential witness**: To prove `exists k: Integer. 4 * k == 12`, the solver supplies witness `k = 3`, checks `4 * 3 == 12` in `INT`, and validates that `3` is a genuine `Integer` inhabitant (`Entailed`).
+- **Residual existential when witness search stalls**: For `exists x: Integer. x * x + x == n` with symbolic `n`, failing to synthesize a witness returns `Unknown`—never `NotEntailed` unless a proof shows no integer root exists (e.g., `x * x == 3`, proved unsatisfiable by ruling out `x <= 1` and `x >= 2`).
+- **Invalid closed-world shortcut**: Checking that `u8`, `u16`, and `u32` all satisfy `Type.size_of(T) <= 4` does **not** prove `forall T: Type. Type.size_of(T) <= 4`—both because larger runtime types (`u64`) exist and because comptime-only types (`Type`) violate `size_of`'s domain precondition.
+- **Quantifier negation duality check**: Negating `forall x: Integer. P(x)` produces `exists x: Integer. not P(x)`, which during refutation introduces a fresh witness constant `x_w` satisfying `not P(x_w)`. Any dependent inner universal inside `P` preserves its dependency on `x_w` so Skolemization never swaps quantifier alternation order (`forall x. exists y` vs. `exists y. forall x`).
+
+### Worked Multi-Theory Negative Example: Why Separate Theories Cannot Fake Soundness Alone
+
+Consider a type-checking query combining `TYPE`, `LAYOUT`, `INT`, and `BV` over a fixed-width pattern enum:
+
+```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+enum SmallOp {
+    zero: 0b0000_0000,
+    high: 0b1 (payload: u7),
+}
+
+pure comptime fn check_small_op() -> bool {
+    Type.size_of(SmallOp) == 1usize
+}
+
+comptime {
+    assumes check_small_op();
+}
+```
+
+Checking this declaration exercises four modules in strict sequence:
+
+1. **`TYPE`** verifies that `SmallOp` is a closed nominal `enum` with `base_type(u8)` and `discrete_tag`, classifying `zero` as a unit variant (singleton value set, no bindings) and `high` as a struct variant (`{ payload: u7 }`).
+2. **`BV`** validates that each pattern sums to exactly `8` bits and discharges pairwise mutual exclusion via mask check (`((0x00 XOR 0x80) AND (0xFF AND 0x80)) = 0x80 != 0`).
+3. **`LAYOUT`** confirms `SmallOp` has no by-value recursion cycle and derives `Type.size_of(SmallOp) == Type.size_of(u8) == 1usize` on the active target.
+4. **`INT` / `EUF`** discharges the equality `1 == 1` in `assumes check_small_op()`.
+
+If any single stage fails—for example, if `high` had width `9` bits or collided with `zero`—the offending theory reports the exact root cause (`IllFormed` width violation or `NotEntailed` overlap witness) before downstream layout queries ever execute.
+
+### Summary of Module Decidability and Complexity Profiles
+
+| Module | Baseline Decided Fragment | Typical Core Complexity | Primary Residual Triggers |
+|---|---|---|---|
+| `EUF` | Ground equalities & audited congruence | Near-$O(\alpha(n))$ lookup + parent revisit | Uninterpreted functions in candidate `SAT` models |
+| `TYPE` | Closed nominal/composite structures | $O(1)$–$O(\log n)$ per slot lookup | Open/abstract type parameters |
+| `MATCH`/`REL` | Ground/known-head patterns | Linear in pattern AST size | Unknown normal-form heads, general guards |
+| `TRAIT` | Concrete `world` & finite non-cyclic impls | Resolution search bounded by depth | Unknown type args, incomplete `world`, recursive cycles |
+| `LAYOUT` | Ground fixed-size types on known `target` | $O(V + E)$ dependency graph walk | Symbolic generic parameters |
+| `INT` | Mathematical integer difference logic | $O(VE)$ Bellman-Ford baseline | Nonlinear arithmetic, deep integer branch-and-bound |
+| `SEQ` | Concrete sequences & bounded known lengths | $O(n)$ concrete comparison | Symbolic lengths, general concatenation equations |
+| `ROW` | Closed rows & known label inequalities | Linear in row length | Symbolic label equality, open row tails |
+| `BV` | Pure fixed-width masks & small bit-blast | $O(w)$ per mask pair; $O(p^2 w)$ pairwise | Unknown widths, user guards, large SAT bit-blasts |
+| `PRED` | Non-recursive admissible definitions & concrete calls | Bounded by unfolding/execution budget | Recursive predicates, unsupported body ops |
+| Quantifiers | Completely known finite domains | Exponential in domain product if expanded | Infinite domains (`Type`, `Integer`), budget caps |
+
+### Cross-Module Integration Checklist
+
+When integrating all ten theory modules and the quantifier layer into the compiler's PTC engine, verify every boundary interaction below:
+
+1. **Backtracking uniformity**: Pushing and popping a Boolean decision level restores undo trails in `EUF`, `TYPE`, `MATCH`/`REL`, `TRAIT`, `LAYOUT`, `INT`, `SEQ`, `ROW`, `BV`, and `PRED` atomically; no module may retain stale side-table state across a backtrack.
+2. **Sort-disciplined equality exchange**: `EUF` broadcasts derived equalities strictly within the same logical sort (`Type`, `Integer`, `BV<w>`, `Row`, `Symbol`); cross-sort bridges (such as `size_of` producing an `Integer` from a `Type`) flow exclusively through preconditioned observation terms.
+3. **Precondition-first term construction**: `TYPE` (`field_type`), `LAYOUT` (`size_of`, `align_of`, `offset_of`), `SEQ` (`head`, `tail`, `get`), and `TRAIT` (associated type projections) check their domain preconditions *before* registering the observation term in `EUF`, ensuring `IllFormed` queries never enter the equivalence graph as unconstrained symbols.
+4. **Evidence co-delivery**: Whenever `MATCH`, `TRAIT`, `LAYOUT`, or `ROW` succeeds, the solver attaches its concrete operational artifact (pattern bindings, `impl` origin + substitution, layout offsets, or occurrence-routing map) so downstream IR lowering never re-runs ad-hoc resolution that could diverge from PTC.
+5. **Exact finite-domain lifting**: For `BV`, bounded discrete enums, and closed `ensures` disjunctions, finite-domain completeness constraints are exported to the Boolean layer before declaring a joint model valid—preventing spurious `NotEntailed` reports caused by incomplete local views.
+6. **Reproducible failure classification**: Every module tags residuals with the exact cause (unsupported fragment, missing premise, open symbol, or specific budget counter) so diagnostics stay deterministic and actionable.
+
+### Worked Cross-Theory Negative Case: Unbridged Machine Arithmetic
+
+To illustrate why `INT` and `BV` remain strictly separated without an explicit contract bridge:
+
+```flurry
+-- Rejected: u8 addition is fixed-width machine arithmetic (not unbounded Integer).
+-- INT's difference-logic proof for mathematical integers does not transfer automatically
+-- without a contract certifying no wrap/overflow on u8.
+pure comptime fn require_greater(a: Integer, b: Integer) -> Integer
+where requires a > b
+{
+    a
+}
+```
+
+If a caller tries to pass fixed-width `u8` arithmetic directly into a mathematical `Integer` bound without an explicit range bridge (proving `x < 255u8` so `x + 1u8` neither traps nor wraps), `INT` refuses to import the `BV` equation `y = x + 1` as an unbounded integer edge. Keeping domains explicit prevents modular wraparound (`255u8 + 1u8 == 0u8`) from turning a sound mathematical proof into a runtime soundness bug.

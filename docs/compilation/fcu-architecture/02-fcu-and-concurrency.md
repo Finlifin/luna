@@ -1,13 +1,21 @@
 # 02 — FCU, PerThread, UnitElab & Concurrent Query Engine
 
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/compilation/fcu-architecture/02-fcu-and-concurrency.md)
+
 > [!IMPORTANT]
 > This specification is part of the Flurry Compilation Unit (`Fcu`) ground-up redesign eliminating `nir::Package` completely and targeting a **20x speedup** on `luna check` (`22.51s / 8.06 GB` → `<= 1.1s / <= 500 MB` cold, `<= 150 ms` dirty-leaf).
 >
 > **Cross-Document Architecture Set**:
+> - [00-overview-and-roadmap.md](00-overview-and-roadmap.md): End-to-end FCU migration roadmap, performance targets, and architectural milestones
 > - [01-semantic-pool.md](01-semantic-pool.md): `SemanticPool`, `TermId(u32)`, `SymId(u32)`, `DeclId(u32)`, `RuntimeEnvId(u32)`, `TypeRef { core, env }`, `InferenceTerm`
 > - **02-fcu-and-concurrency.md** *(this document)*: `Fcu`, `PerThread<'fcu>`, `UnitElab<'pt>`, `LocalUndoLog`, `AnalUnit` single-flight engine, cross-thread cycle detection, work-stealing scheduler, pooled `DepGraph`, and complete 264-field `Checker` disposition
-> - [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md): flat SoA `BodyIr`, `ComptimeSlots`, direct `ComptimeVm` on `Fcu` + `PerThread`
+> - [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md): Flat SoA `BodyIr`, `ComptimeSlots`, direct `ComptimeVm` on `Fcu` + `PerThread`
 > - [04-downstream-no-package.md](04-downstream-no-package.md): `FnVerificationSummary`, per-unit `FnVerify`, direct `BodyIr -> Iir -> LLVM` CGUs, `.flimg` zero-copy `mmap` persistence, 100% deletion of `nir::Package`
+>
+> **Authoritative Sibling Specifications**:
+> - [elaboration.md](../elaboration.md), [candidate-solving.md](../candidate-solving.md), [staging-and-freezing.md](../staging-and-freezing.md), [runtime-dependent-types.md](../runtime-dependent-types.md)
+> - [incremental-architecture.md](../incremental-architecture.md), [dod-and-parallelism.md](../dod-and-parallelism.md), [phases.md](../phases.md)
+> - [AGENTS.md](../../../AGENTS.md) (normative language-semantic boundaries)
 
 ---
 
@@ -15,21 +23,27 @@
 
 ### 1.1 Why `Checker` + `parallel.rs` Cannot Reach the 20x Target
 
-Profiling `luna check` on `complex/flurry` (`22.51s`, `8.06 GB` RSS) and auditing `compiler/elaboration/src/program.rs` (`struct Checker`, lines 5495–5794) alongside `parallel.rs` (3,638 LOC), `world_cache.rs` (2,755 LOC), `incremental.rs` (3,504 LOC), and `checking_attempts.rs` (1,542 LOC) reveals four structural root causes:
+Profiling `luna check` on `complex/flurry` (`22.51s`, `8.06 GB` RSS) and auditing `compiler/elaboration/src/program.rs` (`struct Checker`, lines 5495–5794) alongside `parallel.rs` (3,638 LOC), `world_cache.rs` (2,755 LOC), `incremental.rs` (3,504 LOC), and `checking_attempts.rs` (1,542 LOC) reveals four structural root causes. None of these bottlenecks can be solved by micro-optimizing existing maps or adding more mutexes; they are direct consequences of combining global compilation state, thread execution state, and per-function elaboration state into a single mutable struct.
 
 1. **Monolithic 264-field mutable `Checker`**: Global declaration catalogs (40+ `BTreeMap<OwnerId, _>`), lazy caches, cycle-detection sets, thread-shared memos, per-function lexical bindings, active candidate-probing undo logs, and transient modal booleans are all packed into one `&mut Checker<'a, 'h>`.
+   - **Cache-line pollution**: Checking a single expression touches `locals`, `modal` booleans, `signatures`, `structs`, `implementation_index`, and `input_facts` scattered across kilobytes of struct fields and dozens of disjoint B-tree heap allocations. Every `BTreeMap` lookup chases 3–5 cache-line misses across unrelated declarations.
+   - **Borrow-checker serialization**: Because every helper takes `&mut Checker`, Rust's aliasing rules forbid sharing read-only declaration catalogs across worker threads without wrapping every individual map in `CowArc` or `Arc<OnceLock<...>>`, inflating both memory footprint and reference-counting traffic.
 2. **Fork / Delta / Remap / Merge Parallelism (`parallel.rs`)**: Because `Checker` cannot be shared directly across threads, parallel body checking must:
-   - pre-warm lazy `OnceLock` caches and materialize `hir::Package::lazy_bodies` (`unsafe impl Sync for SyncHirPackage`),
-   - fork a per-worker `Checker` copy via `CowArc` / `TrackedMap::fork_shared`,
-   - allocate conflicting worker-local IDs (`generated_functions.next`, `next_runtime_id`, `next_temporary_binding`, `definition_identities`, `expansion_sources`),
-   - capture a 30-field `WorkerDelta`, roll back all worker tables, and run a 1,100-line `IdRemapper` tree-rewriter to merge deltas sequentially on `main`,
-   - fall back to single-threaded re-elaboration whenever a body triggers `mutated_global_world` (`BuildStruct`, `PublishLocalDef`, late impls, etc.).
-3. **Whole-World HIR & NIR Merging**: Merging upstream sysroot and workspace packages into a single `hir::Package<'h>` (and later into a single `nir::Package`) forces $O(|\text{world}|)$ allocation, cloning, and pointer-chasing even when editing one leaf function.
-4. **Global Rollback Plumbing**: Speculative overload/coercion/candidate probes (`checking_attempts.rs`) mutate package-wide maps (`match_plans`, `*_pattern_infos`, `warned_*`, `generated_functions`, `safety_contracts`), requiring `UndoMatchPlans`, `UndoBTreeMap`, `UndoBTreeSet`, and `UndoHashSet` wrappers around global state.
+   - pre-warm lazy `OnceLock` caches and materialize `hir::Package::lazy_bodies` (`unsafe impl Sync for SyncHirPackage`), forcing eager work on declarations that no active body ever references;
+   - fork a per-worker `Checker` copy via `CowArc` / `TrackedMap::fork_shared`, duplicating control structures across all N worker threads;
+   - allocate conflicting worker-local IDs (`generated_functions.next`, `next_runtime_id`, `next_temporary_binding`, `definition_identities`, `expansion_sources`), because each worker increments its own unsynchronized counter;
+   - capture a 30-field `WorkerDelta`, roll back all worker tables, and run a 1,100-line `IdRemapper` tree-rewriter to merge deltas sequentially on `main`—turning parallel speedup into Amdahl's-law sequential merge latency;
+   - fall back to single-threaded re-elaboration whenever a body triggers `mutated_global_world` (`BuildStruct`, `PublishLocalDef`, late impls, etc.), discarding parallel work already performed.
+3. **Whole-World HIR & NIR Merging**: Merging upstream sysroot and workspace packages into a single `hir::Package<'h>` (and later into a single `nir::Package`) forces `O(|world|)` allocation, cloning, and pointer-chasing even when editing one leaf function. On `complex/flurry`, 163 sysroot files plus upstream library packages are copied into in-memory trees before the first workspace function is even touched, and downstream passes repeatedly clone `nir::Package` (`cleanup_scratch_package`, `prepare_required_root`).
+4. **Global Rollback Plumbing**: Speculative overload/coercion/candidate probes (`checking_attempts.rs`) mutate package-wide maps (`match_plans`, `*_pattern_infos`, `warned_*`, `generated_functions`, `safety_contracts`), requiring `UndoMatchPlans`, `UndoBTreeMap`, `UndoBTreeSet`, and `UndoHashSet` wrappers around global state. Every candidate trial takes a 7-layer global checkpoint, and rolling back a failed trial must undo mutations across maps whose entries belong to completely unrelated functions—while still failing to protect global monotonic caches without ad-hoc stashes (`open_instance_stash`, `open_instance_stash_epoch`).
+
+The compounding cost of these four flaws is multiplicative rather than additive: uninterned `Term` trees inflate `CowArc` maps, forked workers duplicate those maps N times, speculative probes clone or log changes into them, and `IdRemapper` walks every emitted `nir::Expr` tree a second time on the main thread to rewrite colliding sequential IDs. Reaching `<= 1.1s / <= 500 MB` cold and `<= 150 ms` dirty-leaf requires replacing all four mechanisms with a single coherent concurrency architecture.
+
+---
 
 ### 1.2 The Three-Layer `Fcu` Design (Zig `Zcu` / `PerThread` / `Sema` Adapted to Flurry)
 
-We replace `Checker` with three strictly separated ownership layers modeled after Zig's `Zcu.zig` / `Zcu/PerThread.zig` / stack-local `Sema.zig`, extended for Flurry's bidirectional elaboration, speculative candidate probing (`candidate-solving.md`), runtime-dependent types, open functions, and algebraic effects:
+We replace `Checker` with three strictly separated ownership layers modeled after Zig's `Zcu.zig` / `Zcu/PerThread.zig` / stack-local `Sema.zig`, extended for Flurry's bidirectional elaboration, speculative candidate probing ([candidate-solving.md](../candidate-solving.md)), runtime-dependent types ([runtime-dependent-types.md](../runtime-dependent-types.md)), open functions, and algebraic effects:
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -67,16 +81,115 @@ We replace `Checker` with three strictly separated ownership layers modeled afte
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+#### Layer Ownership & Lifetime Contract
+
+Each layer obeys an enforceable lifetime and mutation boundary:
+
+| Property | Layer 1: `Fcu` | Layer 2: `PerThread<'fcu>` | Layer 3: `UnitElab<'pt, 'fcu>` |
+|---|---|---|---|
+| **Cardinality** | 1 per compilation or resident daemon session | 1 per worker thread (`0..N-1`) | 1 stack frame per active `AnalUnit` invocation |
+| **Thread Safety** | `Send + Sync` (zero `unsafe impl Sync`) | `!Sync`, strictly thread-affine | `!Sync`, borrows `&'pt mut PerThread<'fcu>` |
+| **Mutation Model** | Monotonic write-once (`OnceSlot`), content-addressed interning, or atomic state transitions | Unsynchronized thread-local scratch & telemetry | Unsynchronized unit-local bump allocation & `LocalUndoLog` |
+| **Speculative Rollback** | **Never rolled back** (only finalized immutable facts published) | **Never rolled back** (stats/fuel never refunded) | **100% rolled back** in O(Δ) via `LocalUndoLog` |
+| **Memory Reclamation** | Long-lived (except `BodyIrStore` streaming drops & incremental epoch resets) | Reused across units via `ThreadScratch::bump_pool` | `BumpArena::reset()` on drop (cursor → 0, zero per-node `Drop`) |
+| **Contains `MetaId` / Unification Vars** | **Forbidden** (must freeze to `TermId` first) | **Forbidden** | **Allowed** (isolated inside `UnitElab::inf`) |
+
 **Core Invariants**:
-1. **Zero `nir::Package`**: `Fcu` + `DenseDeclTable` + per-unit `BodyIr` + `FnVerificationSummary` directly feed `ComptimeVm`, `FnVerify`, `materialization`, `iir`, and LLVM CGUs.
+1. **Zero `nir::Package`**: `Fcu` + `DenseDeclTable` + per-unit `BodyIr` + `FnVerificationSummary` directly feed `ComptimeVm`, `FnVerify`, `materialization`, `iir`, and LLVM CGUs. No whole-package AST/HIR/NIR snapshot is ever constructed or cloned.
 2. **Zero Global Speculative Mutation**: Every speculative trial (`Probe`, `RetainCode`, branch probe, candidate trial) mutates ONLY `UnitElab<'pt>` state and rolls back via `LocalUndoLog`. Global `Fcu` tables only accept monotonic, finalized, content-addressed or single-flight publications.
 3. **Zero Divergence (`threads=1` == `threads=N`)**: Single-threaded and multi-threaded runs execute the **exact same code path** — zero `if parallel`, zero `fork_for_worker`, zero `IdRemapper`, zero `merge_delta_into_main`.
 4. **Strict `AGENTS.md` Semantic Compliance**:
    - No `Option` / `Result` stdlib types; no comptime pointers (comptime `self` uses `ComptimeSlots` value-reference semantics).
-   - No special-casing for `Tuple` or `meta.List<Type>` (`NormalForm` stays generic and unexpanded).
+   - No special-casing for `Tuple` or `meta.List<Type>` (`NormalForm` stays generic and unexpanded; `Identity<T>` never collapses to `T` merely because its body returns `T`).
    - Shared `TermId` core never implies full type equality when `RuntimeEnvId` differs (`TypeRef { core, env }`).
    - Six builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) retain their builtin-type impl exemption via `Protocols::builtin_implementation_packages`.
-   - Non-root module-subtree locality for anonymous `impl`/`derive`/`open fn`, named `impl:name`/`derive:name` in `ExportSlot`, no `pub use .*`, and unidirectional upstream package isolation (`incremental-architecture.md`).
+   - Non-root module-subtree locality for anonymous `impl`/`derive`/`open fn`, named `impl:name`/`derive:name` in `ExportSlot`, no `pub use .*`, and unidirectional upstream package isolation ([incremental-architecture.md](../incremental-architecture.md)).
+
+---
+
+### 1.3 Flurry Language Semantics That Directly Shape FCU Concurrency
+
+Flurry's concurrency engine is not a generic query framework bolted onto an unrelated frontend; four distinctive Flurry language mechanisms directly dictate the data structures specified in Sections 2 through 5. Understanding these four language-to-architecture correspondences prevents accidental regressions when extending the compiler.
+
+#### 1. Runtime-Dependent Allocator Parameters → `TypeRef { core, env }` & Hole-Canonical `OpenInstanceTable`
+
+In Flurry, allocating containers carry their allocator identity as a runtime-dependent `quote` parameter with a default value of `std.mem.DefaultAllocator.default`, and conditionally eliminate `AllocErr` from their error row via `std.mem.DecideAllocErr(allocator)`. Consider two independent call sites using distinct local arena allocators:
+
+```flurry
+-- Idiomatic Flurry: runtime-dependent allocator with zero-AllocErr default rule
+use std.prelude.*;
+use std.mem;
+
+enum ParseErr {
+    Truncated,
+    InvalidByte,
+}
+
+fn push_byte(
+    buf: *std.collections.Vec<u8, .A = A, .allocator = allocator>,
+    byte: u8,
+) -> !mem.DecideAllocErr(allocator) void
+where
+    .A: Type = mem.DefaultAllocator,
+    requires A :- mem.Allocator,
+    quote .allocator: lift *A = mem.DefaultAllocator.default,
+{
+    buf.push(byte)
+}
+
+fn demo_two_arenas(
+    arena_a: *mem.ArenaAllocator,
+    arena_b: *mem.ArenaAllocator,
+) -> ![mem.AllocErr, ParseErr] usize {
+    var va = std.collections.Vec<u8, .A = mem.ArenaAllocator, .allocator = arena_a>.new();
+    var vb = std.collections.Vec<u8, .A = mem.ArenaAllocator, .allocator = arena_b>.new();
+    push_byte(va.ref, 0x41)!;
+    push_byte(vb.ref, 0x42)!;
+    va.len() + vb.len()
+}
+```
+
+At elaboration time:
+- `va` and `vb` have **distinct full types** because `arena_a` and `arena_b` have distinct `RuntimeId`s (`TypeRef { core: C, env: env_a } != TypeRef { core: C, env: env_b }`). Passing `va.ref` where a `Vec` bound to `arena_b` is expected MUST be rejected.
+- Yet the underlying open specialization of `Vec.push` for `arena_a` and `arena_b` has **identical elaboration structure** once call-site `RuntimeId`s are canonicalized to de Bruijn `Hole(0)`.
+- Therefore, `OpenInstanceTable` (§2.2.4) keys specializations by Hole-canonical `TermId` cores (achieving >90% cache hit rate across threads with zero `RuntimeId` leakage), while `UnitElab::locals` stores full `TypeRef { core, env }` so runtime-dependent type soundness is preserved unconditionally.
+
+#### 2. Non-Root Module-Subtree Orphan Locality & Named Perspectives → Sharded `FrozenImplIndex` + `ExportSlot`
+
+Flurry enforces strict orphan locality ([incremental-architecture.md](../incremental-architecture.md)) so that trait resolution never requires scanning the whole world:
+- Anonymous `impl Trait for Type` is legal only inside `Trait`'s or `Type`'s defining module or its non-root submodules.
+- Named `impl:name` does not enter global coherence or `FrozenImplIndex`; it lives in `ModuleTree::export_slot(module, name)` and is mounted lexically into `UnitElab::local_defs.mounted_named_impls`.
+
+```flurry
+-- Valid: named perspective lives in ExportSlot, never mutates FrozenImplIndex
+trait Summarize {
+    fn tag(*self) -> str;
+}
+
+struct Metric {
+    value: u64,
+}
+
+impl:compact Summarize for Metric {
+    fn tag(*self) -> str {
+        "m"
+    }
+}
+
+fn format_compact(m: *Metric) -> str {
+    m.as(compact).tag()
+}
+```
+
+Because anonymous impls are restricted to known module subtrees, `HirStore` can pre-index every syntactic `(TraitDefId, HeadKey)` bucket during Stage 5 HIR lowering. Any worker resolving `Summarize` for `Metric` only triggers single-flight `AnalUnit::ImplBucket` for that exact pair—never elaborating unrelated traits or impls in the package.
+
+#### 3. Interleaved Elaboration & Value-Reference Comptime → `ComptimeSlots` + Single-Flight `ComptimeMemoTable`
+
+Flurry's `comptime` methods mutate `self` through value-reference semantics without comptime pointers ([AGENTS.md](../../../AGENTS.md)), and elaboration freely invokes pure `comptime fn`s to compute types, layouts, and error rows (such as `mem.DecideAllocErr(allocator)`). Because `ComptimeVm` executes directly against `pt: &mut PerThread<'fcu>` and `UnitElab::comptime_slots` ([03-body-ir-and-comptime.md](03-body-ir-and-comptime.md)), comptime calls inside `DeclSig` or `FnBody` naturally drive `pt.ensure_fn_body(callee)` via `UnitTable` and record `Dependee` edges in `pt.dep_sink`—eliminating `prepare_required_root`'s miniature `nir::Package` reconstruction.
+
+#### 4. Speculative Bidirectional Candidate Probing → `LocalUndoLog` & Non-Replayable Effect Guard
+
+Flurry's bidirectional elaboration ([elaboration.md](../elaboration.md)) and candidate solving ([candidate-solving.md](../candidate-solving.md)) probe candidate overloads, implicit coercions, optional branches, and algebraic effect handlers (`expr# { ... }`). Because speculative trials touch only `UnitElab<'pt>` and are blocked from committing non-replayable comptime effects while `undo.in_speculative_probe()` is true, multiple worker threads can run arbitrarily deep candidate probes simultaneously with **zero global locks and zero global rollbacks**.
 
 ---
 
@@ -84,7 +197,7 @@ We replace `Checker` with three strictly separated ownership layers modeled afte
 
 ### 2.1 Core Handle Types & Cross-Document Alignment
 
-All handles across `01`–`04` are 32-bit or 64-bit `Copy` integers with zero heap indirection:
+All handles across `01`–`04` are 32-bit or 64-bit `Copy` integers with zero heap indirection, zero `Drop` glue, and deterministic cross-thread representation:
 
 ```rust
 /// Dense package index in topological build order (0..num_packages).
@@ -150,9 +263,29 @@ pub struct LocalIdx(pub u32);
 //   pub struct FnVerificationSummary { ... } // 80B Pod header + ExtraSlices in Fcu::summary_extra
 ```
 
+#### Handle Size, Capacity, and Determinism Contract
+
+| Handle | Size | Backing Capacity | Assignment Discipline | Safe to Serialize Directly in `.flimg`? |
+|---|---:|---|---|---|
+| `PackageId` | 2 B | 65,535 packages | Topological build order (`0..upstream_pkg_count` immutable prefix) | Yes (remapped via import table on load) |
+| `FileId` | 4 B | 2^32 - 1 files | Sorted `(PackageId, relative_path)` before parallel phase | Yes (package-relative on disk) |
+| `ModuleId` | 4 B | 2^32 - 1 modules | Pre-order DFS of deterministic module tree | Yes (package-relative on disk) |
+| `DeclId` | 4 B | 2^31 per image | Static decls pre-assigned; synth decls keyed by `(AnalUnit, site_seq)` | Yes (`1-bit Local/Import + 31-bit idx`) |
+| `OpenInstanceId` | 4 B | 2^32 - 1 instances | Content-addressed via `OpenInstanceKey` (Hole-canonical) | **No** — serialize canonical `OpenInstanceKey` |
+| `ThreadId` | 2 B | `0..127` (7 bits in `UnitSlot`) | Assigned sequentially to worker pool threads (`0` = main) | **No** — strictly runtime ephemeral |
+| `DiagId` | 4 B | 2^32 - 1 diagnostics | Allocated per-`AnalUnit`; sorted by source span at report time | **No** — emit canonical sorted diagnostics |
+| `LocalIdx` | 4 B | 2^32 - 1 locals/body | Unit-local `0..num_locals` (starts at 0 per `AnalUnit`) | Yes (scoped inside `BodyIr`) |
+| `TermId` | 4 B | 2^32 - 1 interned terms | Thread-sharded `(tid << shift) \| local_idx` in `SemanticPool` | **No** — re-indexed/structural hash in `.flimg` |
+| `AnalUnit` | 8 B | 65,535 kinds × 2^16 sub × 2^32 id | Deterministic structural identity (`kind`, `sub`, `id`) | Yes (canonical `(kind, sub, stable_id)`) |
+
+> [!NOTE]
+> **Bit-Budget Discipline**: `ThreadId` is stored as `u16` in Rust structs for alignment, while `UnitSlot::state` packs `owner_tid` into 7 bits (`0..=127`, enforcing `MAX_THREADS = 128`). If a host machine exposes more than 128 hardware threads, `WorkStealingPool` caps worker threads at `128` unless `UnitSlot::state` bit widths are revised uniformly alongside `WaitGraph`.
+
+---
+
 ### 2.2 Layer 1: `Fcu` (Flurry Compilation Unit)
 
-`Fcu` is the sole long-lived compilation database. It is strictly `Send + Sync` with **zero `unsafe impl Sync` hacks**.
+`Fcu` is the sole long-lived compilation database. It is strictly `Send + Sync` with **zero `unsafe impl Sync` hacks**. Every concurrent interior-mutability point inside `Fcu` uses a well-defined, audited synchronization primitive with minimal contention on the hot path.
 
 ```rust
 pub struct Fcu {
@@ -196,6 +329,25 @@ pub struct Fcu {
 }
 ```
 
+#### Synchronization Discipline Across `Fcu` Subsystems
+
+| `Fcu` Subsystem | Concurrency Primitive | Hot-Path Read Cost | Write Path & Frequency |
+|---|---|---|---|
+| `target`, `protocols`, `packages`, `declared_theory` | Pure immutable `&Fcu` | 0 atomics (plain load) | Frozen before parallel elaboration starts |
+| `modules`, `hir` | Immutable `Vec<Arc<FileHir>>` + append-only `ChunkedSlab` | 0 atomics (static files) / 1 `Acquire` (generated chunks) | Stage 3–5 parallel file lowering; rare comptime builder appends |
+| `pool`, `refinements` | 64-way sharded hash table + per-thread append chunks | 0 locks (direct index read by `TermId`) | Thread-local chunk append + shard lock on miss (`01-semantic-pool.md`) |
+| `decls` (`DenseDeclTable`) | `ChunkedOnceSlab<T>` (`AtomicPtr` chunks + `OnceSlot<T>`) | 0 locks after `pt.ensure_*` (`Acquire` on `UnitSlot`) | Single-flight write-once by owning `AnalUnit` thread |
+| `impl_index`, `inherent_index` | Static `.flimg` SwissTables + single-flight bucket publish | 0 locks (SIMD probe) once bucket `Done` | Single-flight `AnalUnit::ImplBucket` on first demand |
+| `open_instances`, `comptime_memo`, `runtime_origins` | 64-way sharded open-addressed concurrent tables | 1 shard read-lock or lock-free slab read by ID | Sharded interning on cache miss |
+| `units` (`UnitTable`) | 16B `UnitSlot { AtomicU64, AtomicPtr<WaitNode> }` | 1 `Acquire` load (95%+ hit `Done`) | Single CAS `AcqRel` claim + `Release` store on completion |
+| `wait_graph` | Single `Mutex<WaitGraph>` | **Never touched on fast path** | Touched only when hitting another thread's `InProgress` unit (~20 ns) |
+| `deps` (`DepGraph`) | `RwLock<DepGraphInner>` + `AtomicBitMap2` | **Never touched during unit body elab** | Batched flush once per completed `AnalUnit` (or bypassed under `--no-cache`) |
+| `diags` (`DiagnosticStore`) | Per-unit lock-free/sharded append buckets | Read once at final reporting | Written only when an error, warning, or cycle occurs |
+| `body_ir_store` | Sharded slot pool + atomic byte counter (`BodyIrBudget`) | Direct index lookup by `BodyIrRef` | Inserted by `FnBody`/`OpenInstance`; evicted post-`FnVerify` in `check` |
+| `thread_scratches` | Indexed by `PerThread::tid`, `#[repr(align(64))]` | 0 synchronization (exclusive thread ownership) | Exclusive to thread `tid` (zero false sharing) |
+
+---
+
 #### 2.2.1 `HirStore`: Eliminating Whole-World `hir::Package` Merge
 
 Currently, `compiler/hir/src/lib.rs::Package<'hir>` merges the entire sysroot + all upstream dependencies + current workspace into one `hir::Package<'h>` containing `lazy_bodies: Option<Rc<LazyHirBodies<'h>>>` (forcing `unsafe impl Sync for SyncHirPackage` and eager materialization of all bodies before parallel execution).
@@ -203,10 +355,25 @@ Currently, `compiler/hir/src/lib.rs::Package<'hir>` merges the entire sysroot + 
 In the `Fcu` architecture:
 - Each source file is lowered independently (in parallel across Stage 3–5) into a self-contained, immutable, `Send + Sync` **`FileHir`** (backed by a per-file `Bump` arena or zero-copy `.flimg` `mmap` slice for closed upstream packages).
 - `HirStore` holds `files: Vec<Arc<FileHir>>` indexed by `FileId(u32)`.
-- Every `DeclId(u32)` stores its `(FileId, FileLocalItemIdx)` in `DenseDeclTable::meta[decl_id]` (8 bytes).
+- Every `DeclId(u32)` stores its `(FileId, FileLocalItemIdx)` in `DenseDeclTable::meta[decl_id]` (8 bytes inside the 24-byte `DeclMeta`).
 - Reading a declaration's HIR header or body is an O(1), lock-free indexed lookup: `fcu.hir.item(decl_id)` / `fcu.hir.body(decl_id)`.
-- **Closed upstream packages** (`builtin`, `meta`, `build`, `attrs`, `std`, unchanged dependencies) NEVER allocate `FileHir` arenas at all during downstream `luna check`: their declarations are backed directly by `.flimg` `mmap` slices (`04-downstream-no-package.md`), and their HIR bodies are only demand-paged if a transparent `comptime fn`, `inline fn`, `open fn`, or generic monomorphization actually references them.
+- **Closed upstream packages** (`builtin`, `meta`, `build`, `attrs`, `std`, unchanged dependencies) NEVER allocate `FileHir` arenas at all during downstream `luna check`: their declarations are backed directly by `.flimg` `mmap` slices ([04-downstream-no-package.md](04-downstream-no-package.md)), and their HIR bodies are only demand-paged if a transparent `comptime fn`, `inline fn`, `open fn`, or generic monomorphization actually references them.
 - **Generated HIR items** (`derive`, `BuildStruct`/`BuildEnum`/`BuildNewtype`, `PublishLocalDef`) are appended as immutable chunks to `HirStore::generated_chunks: ChunkedSlab<GeneratedHirChunk>` (append-only fixed-size chunks with atomic length — lock-free reads, zero `fork_package`, zero `Package::clone`!).
+
+```text
+  Stage 3–5 (Parallel Per-File)                  Elaboration (Zero-Copy Access)
+  ─────────────────────────────                  ──────────────────────────────
+  src/a.fl ──► FileHir[FileId(0)] ─┐
+  src/b.fl ──► FileHir[FileId(1)] ─┼──► HirStore::files[file_id] ◄── O(1) lock-free read
+  std.flimg ──► mmap slice        ─┘                                 via DeclMeta.{file, hir_item}
+  comptime derive/BuildStruct ────────► HirStore::generated_chunks ◄── append-only pointer-stable
+```
+
+**Why eliminating whole-world HIR merge breaks incremental bottlenecks**:
+- Editing `src/a.fl` replaces ONLY `Arc<FileHir>` at `FileId(0)` while reusing every other `Arc<FileHir>` and every upstream `.flimg` `mmap` untouched.
+- No global `OwnerId` renumbering occurs when a file gains or loses private helper items: file-local `hir_item` indices stay local to `FileHir`, and only items whose `HeaderHirHash` or `BodyHirHash` actually changed trigger `DepGraph` invalidation (§5.3).
+
+---
 
 #### 2.2.2 `DenseDeclTable`: Replacing 40+ `BTreeMap<OwnerId, _>`
 
@@ -231,6 +398,16 @@ pub struct OnceSlot<T> {
 }
 ```
 
+##### Lock-Free Soundness Proof for `ChunkedOnceSlab<T>`
+
+`ChunkedOnceSlab<T>` guarantees pointer stability and zero data races without ever holding a read lock:
+
+1. **Chunk allocation (`ensure_chunk`)**: On first write to `chunk_idx = decl.0 >> 12`, the writer checks `chunks[chunk_idx].load(Ordering::Acquire)`. If null, it allocates a boxed `[OnceSlot<T>; 4096]` initialized to `state = 0` and performs `compare_exchange(null, ptr, Ordering::AcqRel, Ordering::Acquire)`. If another thread wins the race, the loser frees its unused box and uses the winning pointer. Chunks are never moved or reallocated for the lifetime of `Fcu`, so `&'fcu T` references handed out by `pt.ensure_*()` remain valid indefinitely.
+2. **Single-flight publication (`publish`)**: Because `UnitTable` guarantees that at most one thread owns `AnalUnit::DeclSig(decl)` (or the corresponding producer unit) at a time, only one writer ever writes `slot.value.get().write(val)`. Immediately afterward it executes `slot.state.store(1, Ordering::Release)` before marking `UnitSlot` as `Done` with `Ordering::Release`.
+3. **Lock-free read (`get_published`)**: Any caller that arrives via `pt.ensure_*(decl)` has already observed `UnitSlot::Tag::Done` via `Ordering::Acquire` (establishing a happens-before edge from the writer's `Release` store). Reading `chunks[chunk_idx]` with `Acquire` and dereferencing `&*slot.value.get().assume_init_ref()` is strictly race-free under the C++20/Rust memory model. In debug builds, `debug_assert_eq!(slot.state.load(Ordering::Acquire), 1)` catches any accidental bypass of `pt.ensure_*()`.
+
+##### Hot/Cold Slab Partitioning
+
 `DenseDeclTable` splits hot and cold metadata into separate parallel slabs so hot elaboration paths never pull cold reflection/diagnostic data into 64B cache lines:
 
 | Slab / Column | Key | Element Type | Populated By | Cold/Hot |
@@ -248,39 +425,100 @@ pub struct OnceSlot<T> {
 | `open_defs` | `DeclId` | `OpenDefData` (parameter annotations, result annotation, default types/deps, `CheckedRegions`, `requires_open_instance`) | `AnalUnit::OpenDef` | **Warm** |
 | `generators` | `DeclId` | `GeneratorData` (`CodeGenerator` / `PatternGenerator` / `DataConsumer` / `QuoteFnArm` templates) | `AnalUnit::{Code,Pattern}Generator` | **Warm** |
 | `bodies` | `DeclId` | `AtomicBodyRef` (points to `BodyIr` in `BodyIrStore`; atomically cleared after `FnVerify` in `luna check`; capped at `<= 64 MiB` via `BodyIrBudget` in `luna build`/`test`) | `AnalUnit::FnBody` | **Warm/Ephemeral** |
-| `comptime_bytecode` | `DeclId` | `OnceLock<Arc<ComptimeBytecode>>` (Tier 1 lazy bytecode compiled directly from `BodyIr` on hot `comptime fn`s, `03-body-ir-and-comptime.md`) | `ComptimeVm` Tier 1 | **Warm** |
-| `verify_summaries` | `DeclId` | `FnVerificationSummary` (80B Pod certificate + `ExtraSlice`s in `Fcu::summary_extra`, `04-downstream-no-package.md`) | `AnalUnit::FnVerify` | **Hot** |
+| `comptime_bytecode` | `DeclId` | `OnceLock<Arc<ComptimeBytecode>>` (Tier 1 lazy bytecode compiled directly from `BodyIr` on hot `comptime fn`s, [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md)) | `ComptimeVm` Tier 1 | **Warm** |
+| `verify_summaries` | `DeclId` | `FnVerificationSummary` (80B Pod certificate + `ExtraSlice`s in `Fcu::summary_extra`, [04-downstream-no-package.md](04-downstream-no-package.md)) | `AnalUnit::FnVerify` | **Hot** |
 | `contracts` | `DeclId` | `ContractData` (preconditions, postconditions, decreases, outcomes, safety level, `ContractBoundary`) | `AnalUnit::DeclSig` / `FnBody` | **Cold** |
 | `cold_diag` | `DeclId` | `ColdDeclDiag { canonical_path: SymId, span: SourceRange, reflection_span: SourceRange }` | Lazy / `.flimg` cold section | **Cold** |
 
-**Dynamic / Generated `DeclId` Allocation (Zero Races, 100% Deterministic)**:
-- Static source declarations across all packages receive contiguous `DeclId(0..static_decl_count)` in canonical topological order `(PackageId, FileId, item_index)` BEFORE any parallel elaboration starts.
-- Synthesized declarations produced at comptime (`BuildStruct`, `BuildEnum`, `BuildNewtype`, `PublishLocalDef`, `computed_scalar_packets`) are NOT allocated from a global sequential counter! Instead, they are interned by a **canonical structural/provenance key** `(parent_anal_unit: AnalUnit, site_seq: u32)` (or content hash of the descriptor for pure builders) into `DenseDeclTable::synth_map`, returning a deterministic `DeclId` mapped into the chunked slab. Because `parent_anal_unit` is executed by a single thread under single-flight semantics and `site_seq` is local to that unit, the identity is 100% invariant to thread count and scheduling order!
+Notice that `DeclMeta` is only **24 bytes** (2.6 entries per 64B cache line) and `FnVerificationSummary` is an **80-byte Pod certificate**. A hot call-site type check in `UnitElab` touches only `meta`, `sigs`, and `nominals`—never faulting in `contracts` or `cold_diag` unless a verification check or diagnostic message explicitly requests them.
+
+##### Dynamic / Generated `DeclId` Allocation (Zero Races, 100% Deterministic)
+
+- **Static declarations**: Static source declarations across all packages receive contiguous `DeclId(0..static_decl_count)` in canonical topological order `(PackageId, FileId, item_index)` BEFORE any parallel elaboration starts.
+- **Synthesized declarations**: Synthesized declarations produced at comptime (`BuildStruct`, `BuildEnum`, `BuildNewtype`, `PublishLocalDef`, `computed_scalar_packets`) are NOT allocated from a global sequential counter! Instead, they are interned by a **canonical structural/provenance key** `(parent_anal_unit: AnalUnit, site_seq: u32)` (or content hash of the descriptor for pure builders) into `DenseDeclTable::synth_map`, returning a deterministic `DeclId` mapped into the chunked slab. Because `parent_anal_unit` is executed by a single thread under single-flight semantics and `site_seq` is local to that unit, the identity is 100% invariant to thread count and scheduling order!
+- **Speculative probe isolation**: Synthesized declarations are never registered in `DenseDeclTable::synth_map` while `UnitElab::undo.in_speculative_probe()` is true; if a comptime builder is reached during speculative candidate probing, the guard in §2.4 returns `SpeculativeNonReplayable` until the winning candidate commits.
+
+---
 
 #### 2.2.3 `FrozenImplIndex` & `FrozenInherentIndex`
 
-Following `incremental-architecture.md` and `dod-and-parallelism.md`:
-- **Two-tier orphan locality**:
-  - Anonymous `impl Trait for Type` and anonymous `derive` are restricted to `Trait`'s or `Type`'s module and its **non-root submodules** (`!modules.is_pkg_root(target_mod)`). They are indexed into sharded head buckets:
+Following [incremental-architecture.md](../incremental-architecture.md) and [dod-and-parallelism.md](../dod-and-parallelism.md), trait and inherent lookup are designed around structural locality so that no query ever scans all `impl` blocks in the program.
+
+##### Two-Tier Orphan Locality
+
+- **Anonymous `impl Trait for Type` and anonymous `derive`**:
+  - Restricted to `Trait`'s or `Type`'s defining module and its **non-root submodules** (`!modules.is_pkg_root(target_mod)`).
+  - Indexed into sharded head buckets:
     - `ImplBucketKey { trait_id: DeclId, head: TypeHeadKey }` → SwissTable lookup (`mmap`-compatible static table for closed upstream packages + compact frozen table for current package).
-    - `BlanketList(trait_id: DeclId)` → compact slice of blanket `DeclId`s.
-    - Builtin-type impl exemption for the 6 builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) is indexed cleanly in Wave 0's immutable sysroot `.flimg` SwissTable.
-  - Named `impl:name` / `derive:name` NEVER enter `FrozenImplIndex`; they live in `ModuleTree::export_slot(module, name)` and are activated only via explicit perspective (`.as(name)` / `impl use`) tracked in `UnitElab::mounted_named_impls`.
-- **On-Demand Bucket Construction (Single-Flight)**:
-  - Rather than eagerly elaborating all `impl` blocks across the entire sysroot + workspace before checking a single function body, `HirStore` records a lightweight **syntactic head pre-index** `(TraitDefId, HeadKind/SymId) -> SmallVec<DeclId>` during Stage 5 HIR lowering (O(1) per `impl`, no type-checking!).
-  - When `UnitElab` queries `pt.resolve_trait_impl(trait_id, head_key)`:
-    1. Records `Dependee::ImplSet { trait_id, head: head_key }` (and `Dependee::BlanketImplSet(trait_id)`).
-    2. Calls `pt.ensure_impl_bucket(trait_id, head_key)` — which runs single-flight `AnalUnit::ImplHeader(impl_decl)` for ONLY the candidate `impl`s in that specific `(trait_id, head_key)` bucket (plus `BlanketList(trait_id)`), checks bucket coherence (`AnalUnit::ImplCoherence`), and publishes the immutable slice into `FrozenImplIndex`!
-    3. Closed upstream `.flimg` buckets are already pre-built and coherence-verified; querying them performs a direct zero-copy SIMD SwissTable probe with zero elaboration!
-- **Block-Local & Dynamically Generated `impl`s**:
-  - Local `impl`s published inside a function body or `loose` comptime block stay in `UnitElab::local_impl_overlay` (scoped strictly to that unit's visibility frontier, per `development/elaboration-state-and-publication.md` §2) and NEVER mutate `FrozenImplIndex`, eliminating the `mutated_global_world` fallback!
+    - `BlanketList(trait_id: DeclId)` → compact slice of blanket `DeclId`s (such as `impl Once for T where T {}` in `builtin.resources`).
+    - Builtin-type impl exemption for the 6 builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) is indexed cleanly in Wave 0's immutable sysroot `.flimg` SwissTable. User packages do not receive this exemption.
+- **Named `impl:name` / `derive:name`**:
+  - NEVER enter `FrozenImplIndex`.
+  - Live in `ModuleTree::export_slot(module, name)` and are activated only via explicit perspective (`.as(name)` / `impl use`) tracked in `UnitElab::local_defs.mounted_named_impls`.
+
+```flurry
+-- Valid: anonymous impl inside Type's non-root submodule
+mod geometry {
+    pub struct Point {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    mod formatting {
+        use .Point;
+        use std.fmt;
+
+        -- Legal: `formatting` is a non-root submodule of `geometry` (owner of `Point`)
+        impl fmt.Display for Point {
+            fn fmt(*self, w: *fmt.Formatter) -> !fmt.FormatErr void {
+                w.write_str("Point")
+            }
+        }
+    }
+}
+```
+
+```flurry
+-- REJECTED (orphan locality violation):
+-- An unrelated sibling module cannot declare an anonymous impl for foreign Trait + foreign Type.
+-- Must use a named perspective (`impl:my_display ...`) or move into a non-root submodule
+-- of either `fmt.Display` or `geometry.Point`.
+mod unrelated {
+    use .geometry.Point;
+    use std.fmt;
+
+    -- Compile error: orphan anonymous `impl` outside defining module subtrees
+    impl fmt.Display for Point {
+        fn fmt(*self, w: *fmt.Formatter) -> !fmt.FormatErr void {
+            w.write_str("invalid")
+        }
+    }
+}
+```
+
+##### On-Demand Bucket Construction (Single-Flight)
+
+Rather than eagerly elaborating all `impl` blocks across the entire sysroot + workspace before checking a single function body:
+1. `HirStore` records a lightweight **syntactic head pre-index** `(TraitDefId, HeadKind/SymId) -> SmallVec<DeclId>` during Stage 5 HIR lowering (O(1) per `impl`, no type-checking!).
+2. When `UnitElab` queries `pt.resolve_trait_impl(trait_id, head_key)`:
+   - Records `Dependee::ImplSet { trait_id, head: head_key }` (and `Dependee::BlanketImplSet(trait_id)`).
+   - Calls `pt.ensure_impl_bucket(trait_id, head_key)` — which runs single-flight `AnalUnit::ImplHeader(impl_decl)` for ONLY the candidate `impl`s in that specific `(trait_id, head_key)` bucket (plus `BlanketList(trait_id)`), runs bucket coherence verification (`AnalUnit::ImplCoherence`, realized as the coherence pass of `AnalUnit::ImplBucket` to verify no overlapping anonymous impls in the bucket), and publishes the immutable slice into `FrozenImplIndex`!
+   - Closed upstream `.flimg` buckets are already pre-built and coherence-verified; querying them performs a direct zero-copy SIMD SwissTable probe with zero elaboration!
+3. `FrozenInherentIndex` follows the identical pattern keyed by `(TypeHeadKey, method_name: SymId)`, recording `Dependee::InherentSet { head, name }`. Adding an unrelated method `baz` to `struct Point` dirties only `InherentSet { Point, "baz" }` and never invalidates callers of `Point.distance`.
+
+##### Block-Local & Dynamically Generated `impl`s
+
+- Local `impl`s published inside a function body or `loose` comptime block stay in `UnitElab::local_defs.local_impl_overlay` (scoped strictly to that unit's visibility frontier, per `development/elaboration-state-and-publication.md` §2) and NEVER mutate `FrozenImplIndex`.
+- This completely eliminates the legacy `mutated_global_world` single-threaded fallback in `parallel.rs`: a function that defines local types or local `impl`s elaborates in parallel alongside every other function with zero cross-thread interference.
+
+---
 
 #### 2.2.4 `OpenInstanceTable`: Content-Addressed, Hole-Normalized Open Specialization
 
 Currently, `generated_functions.rs` assigns sequential `DeclarationId { package: u64::MAX - 1, local: next }` integers, forcing `parallel.rs` to maintain `SharedOpenCache`, `open_instance_stash`, `open_instance_stash_epoch`, `bundle_is_self_contained`, `replay_shared_open_bundle`, and `IdRemapper` — and achieves only a **~2% cache hit rate** on `quote .allocator` containers (`Vec`, `String`, `JsonDoc`) because call-site `RuntimeId`s leak into `InstanceKey`.
 
 Under `Fcu`:
-1. **Canonical Hole-Normalized Key** (aligned with `01-semantic-pool.md`):
+1. **Canonical Hole-Normalized Key** (aligned with [01-semantic-pool.md](01-semantic-pool.md)):
    ```rust
    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
    #[repr(C)]
@@ -293,11 +531,100 @@ Under `Fcu`:
        pub capability_env: SliceId,    // Interned Slice<TermId> of required trait evidence
    }
    ```
-   Two call sites `vec1.push(x)` (with `allocator = &arena_a`) and `vec2.push(y)` (with `allocator = &arena_b`) share the **exact same `OpenInstanceKey`** (both canonicalize their distinct `RuntimeId`s to `Hole(0)`), raising cache hit rate from **~2% to >90%** while call-site `TypeRef { core, env }` preserves full runtime-dependent type distinction (`AGENTS.md`: "共享 core 不等于完整类型相等")!
+   Two call sites `vec1.push(x)` (with `allocator = &arena_a`) and `vec2.push(y)` (with `allocator = &arena_b`) share the **exact same `OpenInstanceKey`** (both canonicalize their distinct `RuntimeId`s to `Hole(0)`), raising cache hit rate from **~2% to >90%** while call-site `TypeRef { core, env }` preserves full runtime-dependent type distinction ([AGENTS.md](../../../AGENTS.md): shared `core` never implies full type equality when `env` differs)!
+
+##### Hole-Canonicalization Walkthrough
+
+Suppose two different functions on two different worker threads invoke `Vec.push`:
+- **Thread 2** (`fn build_request`) has local `arena_req: *ArenaAllocator` (`RuntimeId = local_17`), calling `req_buf.push(b)`:
+  - Raw inputs: `[Type(u8), Type(ArenaAllocator), Runtime(local_17)]`.
+  - Canonicalizer scans left-to-right, assigning the first encountered call-site `RuntimeId` (`local_17`) to `Hole(0)`.
+  - Produces `decl_inputs = [Type(u8), Type(ArenaAllocator), Hole(0)]`, call-site `env = RuntimeEnv([local_17])`.
+- **Thread 5** (`fn parse_header`) has local `arena_hdr: *ArenaAllocator` (`RuntimeId = local_4`), calling `hdr_buf.push(c)`:
+  - Raw inputs: `[Type(u8), Type(ArenaAllocator), Runtime(local_4)]`.
+  - Canonicalizer assigns `local_4` to `Hole(0)`.
+  - Produces the **exact same `decl_inputs = [Type(u8), Type(ArenaAllocator), Hole(0)]`** and **exact same `OpenInstanceKey`**, with distinct call-site `env = RuntimeEnv([local_4])`.
+- **Exception for global identity-sensitive constants (`DefaultAllocator.default`)**:
+  - When the allocator argument is the global constant `std.mem.DefaultAllocator.default`, `Id<allocator> == Id<DefaultAllocator.default>` evaluates to `true` at comptime (eliminating `AllocErr` from `DecideAllocErr(allocator)`!).
+  - Global constant runtime origins (`Fcu::runtime_origins`) are preserved as their canonical global `TermId` rather than erased to `Hole(0)` whenever the open signature inspects `Id<allocator>` or branches on `is_default_allocator(allocator)`. Thus `Vec<u8, DefaultAllocator, DefaultAllocator.default>.push` (returning `()`) and `Vec<u8, ArenaAllocator, Hole(0)>.push` (returning `!AllocErr ()`) canonicalize to two distinct, semantically exact `OpenInstanceKey`s—and all default-allocator call sites across the entire program share one single instance!
+
 2. **Sharded Concurrent Interning**:
    - `OpenInstanceTable::get_or_intern(key) -> OpenInstanceId` uses a 64-way sharded open-addressed table (identical concurrency pattern to `SemanticPool`).
    - `OpenInstanceId` is **content-addressed** — calling it from Thread 0 or Thread 7 returns the exact same `OpenInstanceId` slot, and elaborating its body runs under the standard single-flight `AnalUnit::OpenInstance(id)`!
    - **Zero `next` counter, zero `decl_remap`, zero `SharedOpenBundle` replay, zero `open_instance_stash`!**
+
+#### 2.2.5 `DiagnosticStore`: Per-`AnalUnit` Deterministic Multi-Thread Reporting
+
+In legacy `Checker` + `parallel.rs`, warnings accumulated into a global `Vec<Warning>` and worker-local deltas were merged sequentially at the end of a parallel batch—causing diagnostic order to fluctuate if any task order shifted, and making incremental warning preservation fragile when only one function re-ran.
+
+`Fcu::diags` (modeled on Zig `Compilation.zig:4017–4056`) stores every error and warning **strictly keyed by its owning `AnalUnit`**:
+
+```rust
+pub struct DiagnosticStore {
+    /// Sharded per-unit diagnostic vectors. Each AnalUnit's single-flight owner replaces
+    /// its own bucket atomically when that unit completes or fails; untouched units retain
+    /// their previous warnings/errors seamlessly across incremental epochs!
+    by_unit: ShardedMap<AnalUnit, SmallVec<[Diagnostic; 2]>>,
+    /// Deduplication table for cross-thread cycle diagnostics keyed by canonical `u_min`.
+    /// Guarantees that even when two threads detect the same cycle simultaneously,
+    /// exactly one diagnostic is emitted for the entire cycle!
+    recorded_cycles: Mutex<FxHashSet<(AnalUnit, u128)>>,
+    /// Monotonic diagnostic handle allocator (used solely as opaque `DiagId` in `UnitSlot::Failed`).
+    next_diag_id: AtomicU32,
+}
+```
+
+**Three Critical Properties of `DiagnosticStore`**:
+1. **Incremental Warning Retention**: When `FnBody(A)` emitted a warning in Epoch 1 and Epoch 2 edits only `FnBody(B)`, `FnBody(A)` is never re-analyzed—yet `DiagnosticStore::by_unit[FnBody(A)]` still holds `A`'s warning! When `FnBody(B)` re-runs, it replaces ONLY `by_unit[FnBody(B)]` (clearing any fixed errors/warnings from `B` while preserving every other unit's diagnostics).
+2. **Transitive Failure Suppression**: When `AnalUnit` U fails with a root error, it records its diagnostic(s) into `by_unit[U]` and publishes `Tag::Failed(first_diag_id)` to `UnitSlot`. Downstream callers observing `Failed` transition to `Tag::TransitiveFail` and write **zero** diagnostics to `by_unit[caller]`, eliminating cascading noise regardless of thread arrival order.
+3. **Schedule-Independent Canonical Sort Order**: At report time, the driver collects all entries from `by_unit` and sorts them deterministically by:
+   ```text
+   (FileId, byte_start, byte_end, severity_rank, AnalUnit, canonical_message_text)
+   ```
+   Because `FileId`, byte offsets, `AnalUnit` (`(kind, sub, id)`), and rendered messages are 100% independent of `ThreadId` and `TermId` raw bits, output order is bit-identical across `-j 1`, `-j 4`, and `-j 16`.
+
+#### 2.2.6 `ComptimeMemoTable`, `GlobalRuntimeOrigins` & `BuildConfigTracker`
+
+Three auxiliary shared concurrent tables inside `Fcu` replace six legacy `Checker` maps (`pre_world_pure_memo`, `completed_aliases`, `template_code_values`, `observed_associated_types`, `validated_bit_packed_instances`, `global_runtime_origin_ids`, `global_runtime_deliveries`, and `tracked_build_keys`):
+
+```rust
+/// Unified 64-way sharded memoization tables for pure comptime & type-level computations.
+/// Eliminates the legacy L1/L2 `PreWorldPureMemo` split and `RequiredWorldEpoch` thrashing!
+pub struct ComptimeMemoTable {
+    /// Pure comptime fn calls: `(callee: DeclId, args: SliceId) -> MemoOutcome { value: TermId, deps: SliceId }`.
+    /// Storing the transitive `deps` slice allows cache-hit callers to inherit every `Dependee`
+    /// observed by the memoized call, keeping incremental invalidation 100% sound!
+    pub pure_calls: ShardedMap<(DeclId, SliceId), PureMemoEntry>,
+    /// Completed type alias applications: `(alias: DeclId, args: SliceId) -> TermId`.
+    pub alias_apps: ShardedMap<(DeclId, SliceId), TermId>,
+    /// CMTT template expression code values: `(owner: DeclId, item_local: u32) -> Arc<ExpressionCode>`.
+    pub template_codes: ShardedMap<(DeclId, u32), Arc<ExpressionCode>>,
+    /// Observed associated type projections with conflict validation:
+    /// `(subject: TermId, assoc_decl: DeclId, args: SliceId) -> TermId`.
+    pub observed_assoc_types: ShardedMap<(TermId, DeclId, SliceId), TermId>,
+    /// Validated bit-packed nominal instantiations: `(nominal: DeclId, args: SliceId)`.
+    pub validated_bit_packed: ShardedSet<(DeclId, SliceId)>,
+}
+
+/// Content-addressed interner for global runtime identity origins (`&STATIC`, `&CONST`,
+/// and `std.mem.DefaultAllocator.default`). Replaces legacy `Checker::next_runtime_id`.
+pub struct GlobalRuntimeOrigins {
+    pub by_origin: ShardedMap<GlobalRuntimeOrigin, GlobalRuntimeId>,
+    pub deliveries: ChunkedOnceSlab<GlobalRuntimeDelivery>,
+}
+
+/// Concurrent tracker for `build.*` configuration keys read during compilation.
+/// Every read records `Dependee::BuildConfigKey { pkg, key }` into `pt.dep_sink`.
+pub struct BuildConfigTracker {
+    pub values: FxHashMap<(PackageId, SymId), BuildConfigVal>, // immutable snapshot for current epoch
+    pub observed: ShardedSet<(PackageId, SymId)>,              // concurrent telemetry for build cache invalidation
+}
+```
+
+**Why `PureMemoEntry` Records Transitive `deps: SliceId`**:
+- Suppose `AnalUnit::FnBody(A)` calls pure comptime function `f(4)` on Thread 0. `f(4)` misses `pure_calls`, evaluates `f`, observes `Dependee::SrcBodyHash(f)` and `Dependee::ConstVal(TABLE)`, and stores `PureMemoEntry { value, deps: [SrcBodyHash(f), ConstVal(TABLE)] }`.
+- Later, `AnalUnit::FnBody(B)` calls `f(4)` on Thread 3 and hits `pure_calls` immediately without re-executing `ComptimeVm`.
+- Upon hitting the cache, `PerThread` copies `entry.deps` into `B`'s `dep_sink` in `O(|deps|)`! If a subsequent incremental edit modifies `const TABLE`, BOTH `FnBody(A)` and `FnBody(B)` are invalidated accurately even though `B` never ran `f(4)` directly.
 
 ---
 
@@ -331,10 +658,25 @@ pub struct PerThread<'fcu> {
 // Total size: 8 + 2 + 2 + 4 + 8 + 8 + 8 + 24 = 64 bytes (exact 1 cache line!)
 ```
 
+#### Cache-Line Byte Map of `PerThread<'fcu>`
+
+| Byte Offset | Field | Size | Access Pattern |
+|---:|---|---:|---|
+| `0..8` | `fcu: &'fcu Fcu` | 8 B | Read on every `ensure_*` and pool intern |
+| `8..10` | `tid: ThreadId` | 2 B | Read on every `SemanticPool::intern` and `UnitSlot` CAS |
+| `10..12` | `steal_depth: u16` | 2 B | Checked/incremented on contention slow path |
+| `12..16` | `flags: u32` | 4 B | Debug/telemetry toggles (e.g. `TRACK_DEPS` cached copy) |
+| `16..24` | `active_unit: AnalUnit` | 8 B | Saved/restored on every nested `drive_unit` entry/exit |
+| `24..32` | `dep_sink: *mut LocalDepSink` | 8 B | Written on every `ensure_*` to record `Dependee` edge |
+| `32..40` | `scratch: &'fcu ThreadScratch` | 8 B | Borrowed on unit entry for bump arena lease & `active_stack` |
+| `40..64` | `stats: ThreadStats` | 24 B | `comptime_steps: u64`, `units_executed: u64`, `steals: u32`, `waits: u32` |
+
 `ThreadScratch` (one per worker thread, `#[repr(align(64))]` to eliminate false sharing) owns:
-- `bump_pool: UnsafeCell<Vec<BumpArena>>`: a stack of reusable bump arenas (typically depth 1–3 when nested `ensure_*` or cooperative stealing happens). When a `UnitElab<'pt>` finishes, its bump arena calls `arena.reset()` (resets cursor to 0, retains backing chunk memory up to a 4 MB high-water mark) and returns it to `bump_pool` — **zero `malloc`/`free` churn between functions!**
+- `bump_pool: UnsafeCell<Vec<BumpArena>>`: a stack of reusable bump arenas (typically depth 1–3 when nested `ensure_*` or cooperative stealing happens). When a `UnitElab<'pt>` finishes, its bump arena calls `arena.reset()` (resets cursor to 0, retains backing chunk memory up to a 4 MB high-water mark; chunks above 4 MB are released back to the OS allocator so one pathological giant function cannot pin memory permanently) and returns it to `bump_pool` — **zero `malloc`/`free` churn between functions!**
 - `steal_worker: UnsafeCell<Worker<AnalUnit>>`: Chase-Lev work-stealing deque handle for this thread.
 - `active_stack: UnsafeCell<SmallVec<[AnalUnit; 16]>>`: this thread's exact active `AnalUnit` call stack for O(1) intra-thread cycle detection before ever touching `Fcu::wait_graph`.
+- `active_comptime_frames: UnsafeCell<SmallVec<[(DeclId, ComptimeRootKind); 8]>>`: per-thread comptime re-entrancy guard (replacing `Checker::active_required`, field #98).
+- `implicit_call_site: Cell<Option<ImplicitCallSite>>`: transient source-location cursor for `ImplicitPassing` during an active call (replacing `Checker::active_implicit_call_site`, field #102).
 
 #### Uniform `pt.ensure_*()` Contract
 
@@ -367,9 +709,56 @@ impl<'fcu> PerThread<'fcu> {
 ```
 
 Every `ensure_*` method follows the **exact same 3-step protocol**:
-1. **Record Dependee**: Insert the corresponding `Dependee` into `self.dep_sink` (deduplicated locally in O(1) via `FxHashSet<Dependee>`).
+1. **Record Dependee**: Insert the corresponding `Dependee` into `self.dep_sink` (deduplicated locally in O(1) via `FxHashSet<Dependee>`). Note that the edge is recorded *before* checking whether the target is already `Done` or needs execution, so both cache hits and cache misses produce identical dependency graphs!
 2. **Drive Single-Flight `UnitTable`**: Run `self.drive_unit(unit)` (§4.2) — lock-free fast path if already `Done` (1 atomic `Acquire` load!), or execute/steal/wait if `Unstarted`/`InProgress`.
 3. **Return Immutable Reference**: Borrow directly from `DenseDeclTable`'s `OnceSlot` or `BodyIrStore` — zero clones!
+
+##### Nested `active_unit` & `dep_sink` Save/Restore Invariant
+
+When `UnitElab` for `FnBody(A)` calls `pt.ensure_decl_sig(B)` and `DeclSig(B)` happens to be `Unstarted`, the same thread claims and executes `DeclSig(B)` inline before returning to `FnBody(A)`:
+- `drive_unit(DeclSig(B))` saves `(prev_unit = FnBody(A), prev_sink = &mut A.dep_sink)` on the Rust call stack, sets `pt.active_unit = DeclSig(B)` and `pt.dep_sink = &mut B.dep_sink`, and pushes `DeclSig(B)` onto `scratch.active_stack`.
+- All queries made while elaborating `DeclSig(B)` (for instance, `ensure_nominal_header(Point)`) record edges on **`B.dep_sink`**, NEVER polluting `A.dep_sink`!
+- An RAII guard unconditionally restores `(pt.active_unit, pt.dep_sink)` and pops `scratch.active_stack` on both `Ok` and `Err`/unwind.
+- Thus `FnBody(A)` depends ONLY on `DeclSig(B)` (its direct semantic dependency), while `DeclSig(B)` depends on `NominalHeader(Point)`—preserving exact fine-grained Early-Cutoff boundaries (§5.3).
+
+#### 2.3.1 Interleaved Elaboration & Comptime Stack Trace
+
+Flurry interleaves elaboration and comptime execution ([AGENTS.md](../../../AGENTS.md), [staging-and-freezing.md](../staging-and-freezing.md)). Trace how a single worker thread (`tid = 2`) handles a nested chain where `FnBody(encode)` calls a generic function whose signature depends on `const HEADER_BYTES`, which in turn invokes a `pure comptime fn`:
+
+```flurry
+-- Idiomatic Flurry: interleaved elaboration + pure comptime evaluation
+pure comptime fn header_size(version: usize) -> usize {
+    version * 4 + 8
+}
+
+const HEADER_BYTES: usize = header_size(2);
+
+fn build_header() -> Array<u8, HEADER_BYTES> {
+    Array<u8, HEADER_BYTES>.from_repeat(0)
+}
+
+fn encode() -> usize {
+    let hdr = build_header();
+    hdr.len()
+}
+```
+
+Exact evolution of `PerThread(tid = 2)` during cold elaboration of `encode`:
+
+| Depth | `pt.active_unit` | `scratch.active_stack` | `pt.dep_sink` Target | `bump_pool` Leases Held | Triggering Action |
+|---:|---|---|---|---:|---|
+| 0 | `FnBody(encode)` | `[FnBody(encode)]` | `encode.dep_sink` | 1 (`arena_0`) | Calls `pt.ensure_decl_sig(build_header)` → records `DeclSig(build_header)` in `encode.dep_sink` |
+| 1 | `DeclSig(build_header)` | `[FnBody(encode), DeclSig(build_header)]` | `build_header_sig.dep_sink` | 2 (`arena_0`, `arena_1`) | Evaluates `[u8; HEADER_BYTES]` → calls `pt.ensure_const_val(HEADER_BYTES)` → records `ConstVal(HEADER_BYTES)` in `build_header_sig.dep_sink` |
+| 2 | `ConstVal(HEADER_BYTES)` | `[..., ConstVal(HEADER_BYTES)]` | `header_bytes.dep_sink` | 3 (`arena_0..2`) | Invokes `header_size(2)` in `ComptimeVm` → checks `Fcu::comptime_memo.pure_calls` (miss) → calls `pt.ensure_comptime_body(header_size)` |
+| 3 | `FnBody(header_size)` | `[..., FnBody(header_size)]` | `header_size.dep_sink` | 4 (`arena_0..3`) | Elaborates `header_size` body → emits `BodyIr` → flushes `SrcBodyHash(header_size)` → publishes `Done` → returns `arena_3` to `bump_pool` |
+| 2 | `ConstVal(HEADER_BYTES)` | `[..., ConstVal(HEADER_BYTES)]` | `header_bytes.dep_sink` | 3 (`arena_0..2`) | `ComptimeVm` executes `BodyIr(header_size)` directly on `pt` (zero miniature `nir::Package`!) → evaluates `16: usize` → stores `PureMemoEntry` + publishes `ConstValData { usize, 16 }` → returns `arena_2` |
+| 1 | `DeclSig(build_header)` | `[FnBody(encode), DeclSig(build_header)]` | `build_header_sig.dep_sink` | 2 (`arena_0`, `arena_1`) | Interns `[u8; 16]` in `SemanticPool(tid=2)` → publishes `DeclSigData` → returns `arena_1` |
+| 0 | `FnBody(encode)` | `[FnBody(encode)]` | `encode.dep_sink` | 1 (`arena_0`) | Type-checks `hdr.len()` as `usize` → emits `BodyIr(encode)` → publishes `Done` → resets & returns `arena_0` |
+
+Notice three critical consequences of this stack trace:
+1. **Exact Dependency Partitioning**: `FnBody(encode)` subscribes ONLY to `DeclSig(build_header)`; `DeclSig(build_header)` subscribes ONLY to `ConstVal(HEADER_BYTES)`; `ConstVal(HEADER_BYTES)` subscribes to `SrcBodyHash(header_size)`. Every intermediate boundary is an independent Early-Cutoff checkpoint!
+2. **Zero Heap Churn Across Nesting**: All four bump arenas (`arena_0..3`) remain in `ThreadScratch::bump_pool` (reset to cursor 0 on return) and are reused immediately by the next `FnBody` on Thread 2.
+3. **Zero Staging Freezes of Active Inference Variables**: Each depth creates its own `UnitElab<'pt>` with an isolated `InferenceArena`; `DeclSig(build_header)` freezes its own `InferenceTerm`s to `TermId` before returning to `FnBody(encode)`, so active `MetaId`s in `encode` are never mixed with or prematurely frozen by nested comptime queries!
 
 ---
 
@@ -424,9 +813,9 @@ pub struct UnitElab<'pt, 'fcu> {
 
 #### Dense `LocalSlot` (Replacing 9 Separate `BTreeMap<LocalId, _>` / `BTreeSet<LocalId>`)
 
-In `Checker`, every local variable was scattered across 9 separate maps/sets (`locals`, `immutable`, `local_write_versions`, `local_type_views`, `code_values`, `pattern_codes`, `any_result_code_locals`, `open_staged_locals`, `open_member_locals`, `quote_holes`, `callable_type_inputs`, `open_pending_callables`, `pending_spread_inputs`).
+In `Checker`, every local variable was scattered across 9+ separate maps/sets (`locals`, `immutable`, `local_write_versions`, `local_type_views`, `code_values`, `pattern_codes`, `any_result_code_locals`, `open_staged_locals`, `open_member_locals`, `quote_holes`, `callable_type_inputs`, `open_pending_callables`, `pending_spread_inputs`).
 
-In `UnitElab<'pt>`, all per-local metadata lives in a single dense `Vec<LocalSlot>` indexed by `LocalIdx(u32)` (~32 bytes/slot, 2 slots per cache line):
+In `UnitElab<'pt>`, all per-local metadata lives in a single dense `Vec<LocalSlot>` indexed by `LocalIdx(u32)` (~24–32 bytes/slot, 2 slots per cache line):
 
 ```rust
 #[repr(C)]
@@ -440,9 +829,14 @@ pub struct LocalSlot {
 }
 ```
 
+##### Why `write_version` and `cold_extra` Matter
+
+- **Fast occurrence-typing invalidation**: Whenever a mutable `var x` is reassigned (`x = expr`) or has its address taken (`x.ref`), `UnitElab` increments `locals[idx].write_version` in place (1 instruction, L1 hit) and logs a single `UndoOp::SetLocalSlot`. Any narrowed type view or `input_facts` entry tagged with an older `write_version` becomes stale automatically without scanning maps.
+- **Zero overhead for ordinary runtime locals**: Over 95% of local variables in ordinary Flurry functions never carry CMTT `code_values`, `pattern_codes`, `pending_spread_inputs`, or narrowed `local_type_views`. Keeping those fields in a sparse `UnitElab::local_extras` vector indexed by `cold_extra` keeps the hot `locals` array dense and cache-resident.
+
 #### `LocalUndoLog`: Zero-Global-Mutation Speculative Probing
 
-Flurry's bidirectional elaboration and candidate solving (`elaboration.md`, `candidate-solving.md`) frequently run speculative trials (`Probe`, `RetainCode`, `Commit`) for overload selection, numeric defaulting, optional-branch probing, and trait candidate disambiguation.
+Flurry's bidirectional elaboration and candidate solving ([elaboration.md](../elaboration.md), [candidate-solving.md](../candidate-solving.md)) frequently run speculative trials (`Probe`, `RetainCode`, `Commit`) for overload selection, numeric defaulting, optional-branch probing, and trait candidate disambiguation.
 
 Under `Fcu`, **`LocalUndoLog` is 100% private to `UnitElab<'pt>`**:
 
@@ -487,10 +881,73 @@ pub enum UndoOp {
 
 **Critical Guarantees of `LocalUndoLog`**:
 1. **O(1) `begin_attempt()`**: Pushing a checkpoint copies one 48-byte `UndoCheckpoint` struct — ZERO cloning of maps, sets, or `Arc::make_mut`!
-2. **O(delta) `rollback()`**: Replays `UndoOp` entries in reverse down to `log_pos` and truncates the `Vec`-backed local builders (`body_ops`, `match_plans`, `warnings`, `inf`, `ptc`).
+2. **O(delta) `rollback()`**: Replays `UndoOp` entries in reverse down to `log_pos` and truncates the `Vec`-backed local builders (`body_ops`, `match_plans`, `pattern_infos`, `warnings`, `inf`, `ptc`, `comptime_slots`).
 3. **Never touches `Fcu`**: Monotonic global publications triggered during a probe (e.g., querying `pt.ensure_decl_sig(callee)` or interning a pure `TermId` in `SemanticPool`) are pure, immutable facts that remain valid regardless of whether the probe commits or rolls back — so **global rollback is mathematically unnecessary**.
-4. **Non-Replayable Comptime Guard (`candidate-solving.md`)**: Any comptime execution with non-replayable effects (e.g., `meta.compilation.err`, host I/O, or committed builder publication) is **forbidden** while `self.undo.in_speculative_probe()` is true (returns `SpeculativeNonReplayable` blocker to candidate solver, deferring execution until the winning candidate commits).
-5. **Fuel is Never Refunded**: `UnitBudgets` counters are excluded from `UndoCheckpoint`, preserving the invariant that failed probes still charge their work against the unit's budget.
+4. **Non-Replayable Comptime Guard ([candidate-solving.md](../candidate-solving.md))**: Any comptime execution with non-replayable effects (e.g., `meta.compilation.err`, host I/O, or committed builder publication) is **forbidden** while `self.undo.in_speculative_probe()` is true (returns `SpeculativeNonReplayable` blocker to candidate solver, deferring execution until the winning candidate commits).
+5. **Fuel is Never Refunded**: `UnitBudgets` counters are excluded from `UndoCheckpoint`, preserving the invariant that failed probes still charge their work against the unit's budget (preventing exponential-time probe amplification).
+
+#### Step-by-Step Speculative Rollback Trace
+
+Consider an expression that probes two candidate branches during elaboration (for example, an optional-propagation target or trait-method candidate with a numeric literal `42` and a speculative comptime guard):
+
+```flurry
+-- Idiomatic Flurry: candidate probing with numeric defaulting and local bindings
+trait Scale {
+    fn scale(*self, factor: u32) -> u32;
+}
+
+struct Meter {
+    n: u32,
+}
+
+impl Scale for Meter {
+    fn scale(*self, factor: u32) -> u32 {
+        self.n.* * factor
+    }
+}
+
+fn compute(m: ?Meter) -> ?u32 {
+    if m is val? do {
+        -- Elaborator probes candidate resolution for `val.scale(42)`:
+        -- 1. Unifies literal `42` against candidate parameter types
+        -- 2. Emits tentative BodyIr ops & inference bindings
+        -- 3. Rolls back failed candidates via LocalUndoLog without touching Fcu
+        val.scale(42)
+    } else {
+        null
+    }
+}
+```
+
+Trace of `UnitElab` during candidate probing inside `FnBody(compute)`:
+
+| Step | Action on `UnitElab` | Effect on `Fcu` | Rollback Cost if Candidate Fails |
+|---:|---|---|---|
+| 1 | `begin_attempt(AttemptMode::Probe)`: pushes 48B `UndoCheckpoint` (`inf_mark = 12`, `body_ops_len = 9`, `warnings_len = 0`, `log_pos = 4`, `modal_snapshot = ...`) | None | — |
+| 2 | Calls `pt.ensure_impl_bucket(Scale, Head(Meter))` | Single-flight publishes immutable `ImplBucket` (monotonic fact!) | **Zero rollback needed** — bucket remains valid in `Fcu` |
+| 3 | Unifies literal `42`'s `MetaId` in `UnitElab::inf`; writes tentative `BodyIr` call op (`body_ops_len = 13`); pushes tentative warning (`warnings_len = 1`) | None | — |
+| 4 | Suppose candidate #1 fails a trait requirement: `rollback(cp)` executes | None | `inf.truncate(12)`, `body.ops.truncate(9)`, `warnings.truncate(0)`, replay `UndoOp` back to `log_pos = 4`, restore `modal_snapshot`. **`UnitBudgets` NOT restored!** |
+| 5 | Suppose candidate #2 encounters `meta.compilation.err(...)` while `in_speculative_probe()` is true | Blocked before emission! | Returns `SpeculativeNonReplayable`; solver resolves winner first, then commits |
+| 6 | Winning candidate runs under `AttemptMode::Commit`: commits `inf`, `body_ops`, `match_plans`, and drops checkpoint | On `FnBody(compute)` exit, finalized `BodyIr` is published once to `Fcu::body_ir_store` | — |
+
+Notice what happens to `DepGraph` edges recorded during a failed probe: querying `pt.ensure_impl_bucket(Scale, Head(Meter))` in Step 2 records `Dependee::ImplSet { Scale, Meter }` in `UnitElab::dep_sink`, and **that edge MUST be kept even when Candidate #1 fails**! Why? Because if a future edit *adds* an impl to that bucket that makes Candidate #1 succeed (changing overload resolution or creating an ambiguity error), `FnBody(compute)` MUST be re-analyzed. Keeping monotonic `DepGraph` edges across rolled-back probes is therefore essential for incremental soundness.
+
+#### 2.4.1 `UnitElab` Lifecycle & End-of-Unit Publication Protocol
+
+Every `AnalUnit` execution follows a deterministic 8-step lifecycle on the owning worker thread's stack, ensuring zero partial publications and zero leaked heap allocations:
+
+| Phase | Operations Performed | Failure / Unwind Behavior |
+|---:|---|---|
+| **1. Lease** | Pop reusable `BumpArena` from `pt.scratch.bump_pool` (or allocate fresh 64 KiB initial chunk); save `(prev_unit, prev_sink)` on stack and bind `pt.active_unit = unit`, `pt.dep_sink = &mut self.dep_sink` | RAII `BumpSlabLease` resets arena cursor to 0 and returns it to `bump_pool` |
+| **2. Seed** | Populate `UnitElab::locals` from signature parameters (for `FnBody` / `OpenInstance`), mount lexical `impl use` entries, layer `LocalPtcStack` over immutable `Fcu::declared_theory` | Zero global state touched |
+| **3. Elaborate** | Run bidirectional checking, speculative `LocalUndoLog` candidate probes, `ComptimeVm` calls, and `BodyIrBuilder` emission; cross-unit reads go exclusively through `pt.ensure_*()` | Any `Err` aborts unit; `LocalUndoLog` rolls back speculative probes cleanly |
+| **4. Discharge** | Discharge all unit-local deferred obligations BEFORE publication: `pending_uses.delivered_types`, `pending_uses.pending_refinements`, `pending_uses.type_uses`, `pending_uses.contract_projections`, `pending_uses.const_addresses`, and `stability` observations | Obligation failure emits root diagnostic in `UnitElab::warnings` / `DiagnosticStore[unit]` and prevents publishing invalid `Done` data |
+| **5. Freeze** | Freeze every `InferenceTerm` in `UnitElab::inf` to immutable `TermId` via `SemanticPool::intern(pt.tid, ...)`; reject any unresolved `MetaId` with a type-inference diagnostic | Unfrozen `MetaId` can never cross into `Fcu` |
+| **6. Publish** | Write immutable output once (`OnceSlot::publish` in `DenseDeclTable` or `BodyIrStore::insert`), store unit warnings in `DiagnosticStore[unit]`, and batch-flush `dep_sink` into `Fcu::deps` | If unit failed, write `DiagnosticStore[unit]` + flush `dep_sink` (so fixing the upstream error invalidates this failed unit!) |
+| **7. Release** | Swap `UnitSlot::state` to `Done(epoch, handle)` (or `Failed` / `TransitiveFail`) with `Ordering::AcqRel` and wake any parked `WaitNode`s; disarm `InFlightGuard` | Panic unwind transitions `UnitSlot` to `Poisoned` and wakes all parked waiters |
+| **8. Recycle** | Drop `UnitElab<'pt>`: `BumpArena::reset()` resets cursor to 0 (trimming backing chunks above the 4 MiB high-water mark), restores `(pt.active_unit, pt.dep_sink)`, pops `scratch.active_stack` | Guaranteed even on early return or panic |
+
+Notice Step 6's incremental detail on failure: **even a `Failed` or `TransitiveFail` unit MUST flush its `dep_sink` to `DepGraph`!** If `FnBody(foo)` failed because `DeclSig(bar)` had an unresolved type or missing field, flushing `FnBody(foo)`'s observed `Dependee`s ensures that when the user fixes `bar`, Push-Pull invalidation automatically re-runs `FnBody(foo)` and clears the error.
 
 ---
 
@@ -505,6 +962,15 @@ Every single one of the **264 fields** of `struct Checker<'a, 'h>` (`compiler/el
 | **`UnitElab`** | **126** | Stack-allocated per-`AnalUnit` elaborator (bump-backed, reset on unit exit) |
 | **`DELETED`** | **36** | Obsolete fork/remap/merge/epoch/worker-delta/single-thread-active-set/Phase-A-hydration plumbing |
 | **TOTAL** | **264** | **100% of `struct Checker` accounted for (0 omitted)** |
+
+### Classification Rules Applied During Audit
+
+Every field in legacy `struct Checker` was classified against four strict architectural criteria:
+
+1. **Cross-unit semantic visibility → `Fcu` (Bucket A)**: If a fact produced while elaborating declaration D₁ must be read by a different `AnalUnit` D₂ (potentially on another worker thread), it belongs in `Fcu`—packed into a dense `DeclId`-indexed `ChunkedOnceSlab`, an immutable `FileHir` / `PackageEntry` field, or a sharded content-addressed concurrent table. Never in a `BTreeMap<OwnerId, _>` or `CowArc`.
+2. **Cross-unit thread-execution context → `PerThread<'fcu>` (Bucket B)**: If a field tracks the execution state of the *worker thread itself* across nested `pt.ensure_*()` calls (active unit identity, comptime re-entrancy frames, cumulative work telemetry, active implicit call-site cursor), it belongs in `PerThread<'fcu>` / `ThreadScratch`.
+3. **Intra-unit lexical, modal, inference, or speculative state → `UnitElab<'pt>` (Bucket C)**: If a field exists only while elaborating a single `AnalUnit`—or if speculative probing (`AttemptMode::Probe` / `RetainCode`) must roll it back—it MUST live inside `UnitElab<'pt>`. Zero fields in Bucket C are visible to other threads until the unit publishes its finalized immutable output (`BodyIr`, `DeclSigData`, etc.).
+4. **Legacy concurrency/serialization workarounds → `DELETED` (Bucket D)**: Single-thread recursion guard sets (`active_*`), whole-world phase barrier booleans (`*_ready`), miniature `nir::Package` staging caches (`prepare_required_root`), global sequential ID counters (`next_runtime_id`, `definition_identities`), and worker-bundle replay stashes (`shared_open_cache`, `open_instance_stash`) have no counterpart in `Fcu` because the underlying mechanism replaces them structurally.
 
 > [!NOTE]
 > Every field name below matches `compiler/elaboration/src/program.rs:5495–5794` verbatim.
@@ -613,6 +1079,17 @@ Every single one of the **264 fields** of `struct Checker<'a, 'h>` (`compiler/el
 
 *(Exact count in Bucket A `Fcu` = **97 fields**.)*
 
+#### Architectural Consolidation Inside Bucket A
+
+Notice how Bucket A does not merely wrap 97 old maps in `RwLock`s—it collapses 97 disparate collections into five dense, cache-friendly paradigms:
+- **12+ separate `BTreeSet<OwnerId>` / `BTreeMap<OwnerId, OwnerId>`** (`#6`, `#9`, `#12`, `#18`, `#20`, `#27`–`#29`, `#35`, `#52`, `#76`, `#77`) collapse into a single 24-byte `DeclMeta` record (`parent` + `flags` bitfield), eliminating twelve separate B-tree traversals per declaration.
+- **15 separate `CowArc<BTreeMap<OwnerId, _>>` signature maps** (`#7`, `#16`, `#17`, `#30`, `#37`–`#39`, `#54`–`#57`, `#59`–`#61`, `#70`, `#71`) collapse into `DenseDeclTable::sigs[decl]`, populated atomically once by `AnalUnit::DeclSig(decl)`.
+- **4 HIR contract maps** (`#62`–`#65`: `program_requirements`, `program_postconditions`, `program_decreases`, `program_outcomes`) stop duplicating HIR pointers into `Fcu` altogether—they read directly from immutable `FileHir` via `fcu.hir.item_contracts(decl)`.
+- **5 `TrackedMap` / `TrackedImplementations` delta-tracked maps** (`#41`, `#82`–`#86`) become lock-free `ChunkedOnceSlab`s populated by single-flight header units (`ImplHeader`, `NominalHeader`, `StaticDecl`, `AliasDef`), removing every `fork_shared` and `merge_delta` cost.
+- **Cold diagnostic maps** (`#22`, `#91`–`#93`, `#95`) move into `Fcu::decls.cold_diag`, so normal error-free compilation never computes canonical string paths or allocates `short_name_counts`.
+
+---
+
 ### 3.2 Bucket B: Moved to `PerThread<'fcu>` (5 Fields)
 
 | # | Line | Original Field | Original Type | New `PerThread<'fcu>` Location | Notes |
@@ -624,6 +1101,10 @@ Every single one of the **264 fields** of `struct Checker<'a, 'h>` (`compiler/el
 | 102 | L5566 | `active_implicit_call_site` | `Option<ImplicitCallSite>` | `PerThread::scratch.implicit_call_site` | Transient source-location cursor for `ImplicitPassing` during active call |
 
 *(Exact count in Bucket B `PerThread<'fcu>` = **5 fields**.)*
+
+Keeping Bucket B to exactly 5 fields is intentional: `PerThread<'fcu>` must stay within a single 64-byte cache line (§2.3), and any state specific to a single declaration's elaboration belongs in `UnitElab<'pt>` (Bucket C) so nested `pt.ensure_*()` calls and cooperative work-stealing (§4.4) automatically isolate each unit's state on the Rust call stack without manual save/restore boilerplate.
+
+---
 
 ### 3.3 Bucket C: Moved to `UnitElab<'pt>` (126 Fields)
 
@@ -758,6 +1239,17 @@ Every field below is stack-allocated inside `UnitElab<'pt>`, backed by the unit'
 | 227 | L5772 | `active_env_parameters` | `BTreeMap<DeclarationId, (LocalId, Term)>` | `UnitElab::runtime_origins.active_env_params` | Active `quote` runtime-dependent env params for this unit |
 | 228 | L5779 | `local_type_views` | `LocalBindings<Vec<Term>>` | `UnitElab::local_extras` (via `LocalSlot::cold_extra`) | Occurrence-typing / narrowed type views per `LocalIdx` |
 
+*(Exact count in Bucket C `UnitElab<'pt>` = **126 fields**.)*
+
+#### Architectural Consolidation Inside Bucket C
+
+Moving these 126 fields onto a stack-allocated `UnitElab<'pt>` achieves three major structural wins simultaneously:
+- **20 modal booleans** (`#119`–`#123`, `#139`, `#141`, `#162`, `#163`, `#178`, `#184`, `#187`, `#189`–`#191`, `#206`, `#207`, `#210`, `#213`, `#217`) pack into a single 32-bit `UnitModalFlags` bitfield that `UndoCheckpoint` snapshots and restores with one integer copy—eliminating fragile manual boolean reset guards across speculative probe paths.
+- **7 global undo-wrapped collections** (`#132`–`#138`: `warned_bit_packed_instances`, `warned_unreachable_match_arms`, `match_plans`, `list_pattern_infos`, `range_pattern_infos`, `bitvec_pattern_infos`, `case_pattern_infos`) become append-only unit-local `Vec`s inside `UnitElab::body` / `UnitElab::warnings`. Speculative rollback reduces from replaying B-tree diffs to `Vec::truncate(saved_len)` in O(1) time.
+- **Per-unit obligation discharge** (`#103`, `#126`–`#130`, `#142`, `#160`, `#161`, `#221`–`#223`) guarantees that every stability, refinement, type-use, projection, and const-address obligation created inside an `AnalUnit` is verified before that `AnalUnit` transitions to `Done`. No worker ever accumulates cross-unit deferred obligation queues that require a global post-pass!
+
+---
+
 ### 3.4 Bucket D: DELETED (36 Fields — Obsolete Plumbing Eliminated by `Fcu`)
 
 | # | Line | Original Field | Original Type | Reason Deleted |
@@ -770,7 +1262,7 @@ Every field below is stack-allocated inside `UnitElab<'pt>`, backed by the unit'
 | 234 | L5556 | `bit_packed_validation_ready` | `bool` | Obsolete whole-world phase barrier; replaced by `AnalUnit::NominalLayout` |
 | 235 | L5581 | `active_pattern_functions` | `BTreeSet<OwnerId>` | Subsumed by single-flight `UnitTable` (`AnalUnit::FnBody`) + `WaitGraph` |
 | 236 | L5589 | `active_early_inherent` | `BTreeSet<String>` | Subsumed by single-flight `UnitTable` + `FrozenInherentIndex` |
-| 237 | L5594 | `base_required_traits` | `RwLock<Option<(Weak<CheckedTraits>, SharedVec<n::Trait>)>>` | Obsolete miniature `nir::Package` staging cache for `prepare_required_root` (deleted completely in `03-body-ir-and-comptime.md`) |
+| 237 | L5594 | `base_required_traits` | `RwLock<Option<(Weak<CheckedTraits>, SharedVec<n::Trait>)>>` | Obsolete miniature `nir::Package` staging cache for `prepare_required_root` (deleted completely in [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md)) |
 | 238 | L5600 | `cached_normal_forms` | `RwLock<Option<SharedVec<Head>>>` | Obsolete `nir::Package` snapshot cache; `ComptimeVm` reads `Fcu::decls` directly |
 | 239 | L5602 | `implementation_positions` | `CowArc<BTreeMap<DeclarationId, usize>>` | Eliminated: `DeclId` directly indexes `Fcu::decls.impls[decl]` in O(1) |
 | 240 | L5606 | `active_associated_values` | `BTreeSet<(DeclarationId, DeclarationId)>` | Subsumed by single-flight `UnitTable` (`AnalUnit::TraitAssoc`) + `WaitGraph` |
@@ -791,13 +1283,22 @@ Every field below is stack-allocated inside `UnitElab<'pt>`, backed by the unit'
 | 255 | L5758 | `enum_sources` | `CowArc<BTreeMap<DeclarationId, Vec<&'h Variant<'h>>>>` | Redundant copy of `FileHir`; read directly via `Fcu::hir.enum_variants(decl)` |
 | 256 | L5760 | `active_defaults` | `BTreeSet<(OwnerId, Option<usize>, usize)>` | Subsumed by single-flight `UnitTable` (`AnalUnit::FieldDefault`) + `WaitGraph` |
 | 257 | L5762 | `next_runtime_id` | `u32` | Global sequential runtime ID counter eliminated (replaced by content-addressed `Fcu::runtime_origins` + unit-local `UnitElab::runtime_origins`) |
-| 258 | L5783 | `cached_upstream_bodies` | `Option<Arc<CachedUpstreamBodies>>` | Entire `FLUB` v5 / `UpstreamDeclarationWorld` / Phase A hydration plumbing replaced by zero-copy `.flimg` `mmap` packages (`04-downstream-no-package.md`) |
+| 258 | L5783 | `cached_upstream_bodies` | `Option<Arc<CachedUpstreamBodies>>` | Entire `FLUB` v5 / `UpstreamDeclarationWorld` / Phase A hydration plumbing replaced by zero-copy `.flimg` `mmap` packages ([04-downstream-no-package.md](04-downstream-no-package.md)) |
 | 259 | L5785 | `flow_verified_required_functions` | `BTreeSet<DeclarationId>` | Replaced by uniform `pt.ensure_fn_verify(decl)` (`AnalUnit::FnVerify`) |
 | 260 | L5786 | `checked_required_functions` | `CowArc<HashMap<(OwnerId, bool, bool), CachedRequiredFunction>>` | Obsolete `prepare_required_root` cache; `ComptimeVm` executes `pt.ensure_fn_body(decl)` directly |
 | 261 | L5789 | `open_instance_stash` | `HashMap<Arc<InstanceKey>, StashedOpenBundle>` | Obsolete rollback-recovery stash for `GeneratedFunctions`; eliminated by content-addressed `OpenInstanceTable` |
 | 262 | L5791 | `open_instance_stash_epoch` | `required::RequiredWorldEpoch` | Obsolete epoch invalidation stamp for `open_instance_stash` |
 | 263 | L5792 | `shared_open_cache` | `Option<Arc<RwLock<parallel::SharedOpenCache>>>` | Obsolete worker-to-worker bundle replay cache; eliminated by unified `OpenInstanceTable` |
 | 264 | L5793 | `early_inherent_index` | `Arc<OnceLock<EarlyInherentIndex>>` | Replaced by `Fcu::hir`'s syntactic head pre-index + on-demand `FrozenInherentIndex` |
+
+#### Why All 36 Deleted Fields Vanish Together
+
+The 36 deleted fields fall into five tightly coupled legacy patterns that all collapse once `UnitTable`, `DenseDeclTable`, `OpenInstanceTable`, and `.flimg` replace monolithic `Checker`:
+1. **15 ad-hoc recursion/completion `BTreeSet`s** (`#231`, `#232`, `#235`, `#236`, `#240`–`#250`, `#254`, `#256`, `#259`): Single-flight `UnitSlot` + `ThreadScratch::active_stack` + `WaitGraph` replaces every per-kind `active_*` / `checked_*` set with one uniform 16-byte atomic state machine (§4.2–§4.3).
+2. **2 whole-world phase barriers** (`#233` `interfaces_ready`, `#234` `bit_packed_validation_ready`): Eliminated by demand-driven `TraitHeader`, `ImplBucket`, and `NominalLayout` units.
+3. **5 `prepare_required_root` miniature-package caches** (`#237`, `#238`, `#253`, `#260`, plus `#258` `FLUB` hydration): Eliminated because `ComptimeVm` executes directly on `Fcu` + `PerThread` ([03-body-ir-and-comptime.md](03-body-ir-and-comptime.md)).
+4. **6 sequential-ID / bundle-replay workarounds** (`#230`, `#257`, `#261`–`#263`): Eliminated by deterministic pre-assigned `DeclId`, provenance-keyed `synth_map`, content-addressed `GlobalRuntimeOrigins`, and Hole-canonical `OpenInstanceTable`.
+5. **8 redundant index/deferral maps** (`#229`, `#239`, `#251`, `#252`, `#255`, `#264`): Eliminated because `DeclId` directly indexes `DenseDeclTable` and `HirStore`, and defaults/contracts validate inside their owning `AnalUnit`.
 
 **Exact Verified Accounting**:
 - Bucket A (`Fcu`): **97 fields** (`#1..#97`)
@@ -807,7 +1308,6 @@ Every field below is stack-allocated inside `UnitElab<'pt>`, backed by the unit'
 - **Total**: `97 + 5 + 126 + 36 = 264 / 264` (**100% coverage; zero fields unaccounted for.**)
 
 ---
-
 ## 4. `AnalUnit` Taxonomy & Single-Flight Parallel Query Engine
 
 ### 4.1 Exact `AnalUnit` Taxonomy
@@ -861,8 +1361,20 @@ pub struct AnalUnit {
 // Exact size: 8 bytes (packs cleanly into u64 for atomic ops & fast FxHash).
 ```
 
+#### Stratification of the 24 `AnalUnitKind`s
+
+The 24 kinds form four natural dependency strata. Understanding which strata may depend on which is critical both for incremental Early Cutoff (§5.3) and for cooperative work-stealing soundness (§4.4):
+
+| Stratum | `AnalUnitKind` Variants | Allowed Upstream Dependencies | May Depend on Opaque `FnBody`? | Stealable While Waiting? |
+|---|---|---|---|---|
+| **Stratum 0: Header & Type World** | `PackageAttributes`, `ModuleExports`, `DeclSig`, `NominalHeader`, `NominalLayout`, `AliasDef`, `TraitHeader`, `TraitAssoc`, `ImplHeader`, `ImplBucket`, `ConstVal`, `StaticDecl`, `FnDefault`, `TypeDefault`, `FieldDefault`, `OpenDef` | Other Stratum 0 units; transparent `comptime fn` bodies (via `ensure_comptime_body`) | **Never** (only transparent `comptime` callees) | Never pushed as stealable roots |
+| **Stratum 1: Staged / CMTT** | `CodeGenerator`, `PatternGenerator`, `DataConsumer`, `ComptimeBlock` | Stratum 0 + Stratum 1 + transparent `comptime` bodies | **Never** | `ComptimeBlock` runs at root level; never stolen during header waits |
+| **Stratum 2: Body Elaboration** | `FnBody`, `OpenInstance` | Stratum 0 + Stratum 1 + `OpenInstance` (on open calls) + transparent `comptime` bodies | Only transparent `comptime`/`inline` callees (never ordinary runtime callee `FnBody`) | **Yes** (`FnBody` roots are stealable!) |
+| **Stratum 3: Streaming Verify & Codegen** | `FnVerify`, `CodegenUnit` | `FnBody` / `OpenInstance` of self + `FnVerify` (callee `FnVerificationSummary`) + Stratum 0 layouts/sigs | Only its own `FnBody` / `OpenInstance` | **Yes** (root `FnVerify` / `CodegenUnit` are stealable!) |
+
 **Why this granularity is optimal**:
 - Separating `DeclSig`, `NominalHeader`, `NominalLayout`, `ConstVal`, `ImplHeader`, `FnBody`, and `FnVerify` eliminates artificial whole-world phase barriers (`interfaces_ready`, `bit_packed_validation_ready`, `Phase A -> Phase B`): a function body calling `foo()` only triggers `AnalUnit::DeclSig(foo)` during elaboration and `AnalUnit::FnVerify(foo)` during verification — NEVER waiting on unrelated items in the same package!
+- Separating `NominalHeader` from `NominalLayout` breaks false cycles between mutually recursive pointer-linked structs (`struct A { b: *B }` and `struct B { a: *A }`) and keeps field-offset layout recomputation isolated from pure type-checking queries that only need field names and types.
 - Separating `FnBody` from `FnVerify` allows `luna check` to run `FnBody(f)` → `FnVerify(f)` → **immediately drop `BodyIr(f)`** on the same worker thread while `BodyIr` is still hot in L2/L3 cache!
 
 ---
@@ -900,6 +1412,27 @@ pub struct UnitSlot {
 }
 ```
 
+#### Bit-Level Encoding Layout
+
+```text
+63    61 60       54 53 52                                                        0
+┌───────┬───────────┬──┬───────────────────────────────────────────────────────────┐
+│  Tag  │ owner_tid │W │              monotonic generation (53 bits)               │  InProgress (0b001)
+└───────┴───────────┴──┴───────────────────────────────────────────────────────────┘
+
+63    61 60                                 32 31                                 0
+┌───────┬─────────────────────────────────────┬────────────────────────────────────┐
+│  Tag  │    incremental epoch (29 bits)      │      result payload handle (32b)   │  Done (0b010)
+└───────┴─────────────────────────────────────┴────────────────────────────────────┘
+
+63    61 60                                 32 31                                 0
+┌───────┬─────────────────────────────────────┬────────────────────────────────────┐
+│  Tag  │            reserved (29b)           │         first DiagId (32b)         │  Failed (0b011)
+└───────┴─────────────────────────────────────┴────────────────────────────────────┘
+```
+
+Because `UnitSlot` is 16 bytes with `align(16)`, four slots pack cleanly into a single 64-byte cache line with zero split-line atomic accesses. On `Unstarted -> Done` with no contention, `wait_head` is never written or read at all.
+
 #### Exact State Transitions & Memory Orderings
 
 ```text
@@ -918,27 +1451,159 @@ pub struct UnitSlot {
         └────────────────────────────────────────────────────┤  Done  │    │  Failed  │   │ TransitiveFail │
                                                              │(handle)│    │ (DiagId) │   │   / Poisoned   │
                                                              └────────┘    └──────────┘   └────────────────┘
-                                                              store(Release) + wake_all_waiters()
+                                                             swap(Release) + wake_all_waiters()
 ```
 
-1. **Lock-Free Fast Path (95%+ of calls)**:
+##### Step 1: Lock-Free Fast Path (95%+ of calls)
+
+```rust
+let s = slot.state.load(Ordering::Acquire);
+match decode_tag(s) {
+    Tag::Done           => return Ok(decode_handle(s)),
+    Tag::Failed |
+    Tag::TransitiveFail => return Err(ElabError::TransitiveFail),
+    Tag::Poisoned       => return Err(ElabError::Poisoned),
+    Tag::Unstarted      => { /* CAS claim below */ }
+    Tag::InProgress     => { /* cycle check + steal/wait below */ }
+}
+```
+
+Zero locks, zero hash allocations, 1 cache-line read! Notice the deliberate distinction between `Tag::Failed` and `Tag::TransitiveFail`:
+- When unit U itself fails with a semantic error (type mismatch, unresolved name, cycle), U records its root diagnostic in `DiagnosticStore[U]` and publishes `Tag::Failed(first_diag_id)`.
+- Any downstream unit V that queries U receives `Err(ElabError::TransitiveFail)` and transitions its own slot to `Tag::TransitiveFail` **without emitting a cascading duplicate diagnostic**. This keeps error output crisp and identical across thread schedules.
+
+##### Step 2: Claiming `Unstarted` & Happens-Before Proof
+
+1. Thread `T` executes:
    ```rust
-   let s = slot.state.load(Ordering::Acquire);
-   match decode_tag(s) {
-       Tag::Done           => return Ok(decode_handle(s)),
-       Tag::Failed |
-       Tag::TransitiveFail => return Err(ElabError::TransitiveFail),
-       Tag::Poisoned       => return Err(ElabError::Poisoned),
-       Tag::Unstarted      => { /* CAS claim below */ }
-       Tag::InProgress     => { /* cycle check + steal/wait below */ }
-   }
+   slot.state.compare_exchange(
+       UNSTARTED,
+       encode_in_progress(T.tid, false, gen),
+       Ordering::AcqRel,
+       Ordering::Acquire,
+   )
    ```
-   Zero locks, zero hash allocations, 1 cache-line read!
-2. **Claiming `Unstarted`**:
-   - Thread `T` executes `slot.state.compare_exchange(UNSTARTED, encode_in_progress(T.tid, false, gen), Ordering::AcqRel, Ordering::Acquire)`.
-   - On success, `T` pushes an RAII `InFlightGuard` (guaranteeing that even on Rust panic/unwind, `slot.state` transitions to `Poisoned` and all parked waiters are woken via `wake_all_waiters()`!).
-   - `T` runs the unit provider on a stack-local `UnitElab<'pt>`, writes the finalized immutable result into `DenseDeclTable` / `BodyIrStore`, flushes `dep_sink` to `DepGraph`, executes `slot.state.store(encode_done(epoch, handle), Ordering::Release)`, and if `has_waiters` was set (checked via `swap(Release)`), drains `wait_head` and wakes every parked thread!
-   - The `Release` store on `slot.state` pairs with readers' `Acquire` load, establishing a formal Rust happens-before edge so readers access `DenseDeclTable::OnceSlot` **completely lock-free**!
+   - Why `AcqRel` on success? `Release` ensures any prior incremental-reset writes are visible; `Acquire` pairs with any previous epoch's completion state.
+   - Why `Acquire` on failure? If another thread won the race and already finished (`Tag::Done`), `T` immediately observes the published `DenseDeclTable` / `BodyIrStore` payload without an extra load!
+2. On success, `T` pushes an RAII `InFlightGuard` on the stack:
+   - If the unit provider returns normally, `T` disarms the guard after publishing `Done` / `Failed` / `TransitiveFail`.
+   - If a Rust panic unwinds across the unit provider, `InFlightGuard::drop` executes `let prev = slot.state.swap(encode_poisoned(), Ordering::Release)` and, if `has_waiters(prev)` is set, drains `wait_head` and wakes every parked thread! Thus a panic in one worker thread **never** leaves peer worker threads permanently deadlocked on a futex.
+3. On normal completion:
+   - `T` writes the finalized immutable result into `DenseDeclTable::OnceSlot` (via `OnceSlot::publish` with `Ordering::Release`) or `BodyIrStore`.
+   - `T` flushes `UnitElab::dep_sink` to `DepGraph` (if `track_edges` is active) and `UnitElab::warnings` to `DiagnosticStore[unit]`.
+   - `T` atomically publishes the terminal state via `let prev = slot.state.swap(encode_done(epoch, handle), Ordering::Release)` (or `Failed` / `TransitiveFail`).
+   - If `has_waiters(prev)` is `true`, `T` calls `wake_all_waiters(slot)`.
+4. **Formal Happens-Before Chain**:
+   - Writer writes payload into `OnceSlot::value` → `slot.state.swap(Done, Ordering::Release)` → Reader executes `slot.state.load(Ordering::Acquire)` observing `Done` → Reader reads `OnceSlot::value`.
+   - By the C++20/Rust acquire-release synchronizes-with theorem, all payload writes strictly happen-before any reader dereference of `OnceSlot::value` or `BodyIrStore[handle]`—guaranteeing zero data races with **zero mutexes on the read path**.
+
+##### Step 3: Intrusive `WaitNode` Parking Protocol (Zero Lost Wakeups, Zero Heap Allocation)
+
+When a waiting thread `W` cannot steal ready work (or hits `MAX_STEAL_NESTING = 8`) and must park until `owner_tid` transitions `slot.state` out of `InProgress`, it allocates a `WaitNode` **on its own stack** (zero `malloc`):
+
+```rust
+#[repr(C)]
+pub struct WaitNode {
+    pub next: *mut WaitNode,
+    pub woken: AtomicU32, // 0 = parked, 1 = woken (futex word!)
+}
+```
+
+To guarantee zero lost wakeups between `W` enqueueing its `WaitNode` and `owner_tid` publishing `Done`:
+1. `W` initializes `node = WaitNode { next: null_mut(), woken: AtomicU32::new(0) }` on its stack.
+2. `W` reads `cur_state = slot.state.load(Ordering::Acquire)`. If `decode_tag(cur_state) != Tag::InProgress`, `W` returns immediately without pushing `node`.
+3. `W` pushes `&mut node` onto `slot.wait_head` via a lock-free Treiber stack CAS (`AcqRel` / `Acquire`).
+4. `W` sets the `has_waiters` bit (`Bit [53]`) on `slot.state` using a CAS loop that **succeeds ONLY while `decode_tag(s) == Tag::InProgress` AND `gen(s) == gen(cur_state)`**:
+   - **If `set_has_waiters` succeeds**: `owner_tid` is guaranteed to see `has_waiters == 1` when it later executes `slot.state.swap(terminal, Ordering::AcqRel)` (note: using `AcqRel` on the writer's terminal swap guarantees the writer's subsequent `wait_head.swap(null, Ordering::Acquire)` sees `W`'s pushed `WaitNode`!). `W` then calls `futex_wait(&node.woken, 0)` in a loop until `node.woken.load(Ordering::Acquire) == 1`.
+   - **If `set_has_waiters` fails because `slot.state` already left `InProgress`**: `owner_tid` may have already run or skipped `wake_all_waiters`! `W` MUST NOT destroy its stack `WaitNode` until it is unlinked and no longer reachable by any concurrent traverser: `W` calls `wake_all_waiters(slot)` itself (atomically swapping `wait_head` to `null` and waking every node on the list—which is safe and idempotent once `slot.state` is terminal!), and **MUST still spin/wait until `node.woken.load(Ordering::Acquire) == 1`** before returning and popping its stack-allocated `WaitNode` (guaranteeing that if `owner_tid` already claimed the list via `swap(null)` and is mid-traversal over `node`, `W` waits for `owner_tid` to finish storing `node.woken = 1` before unwinding its stack frame—eliminating stack UAF!).
+5. **ABA Proof**: The 53-bit monotonic generation counter increments on every incremental-epoch reset of a slot (`Unstarted -> InProgress` uses a strictly increasing generation). Even at 1 billion incremental re-analyses per second, 53 bits will not wrap for 285 years, making generation-level ABA impossible.
+6. **Quiescence Contract for Incremental Reset**: Transitions from `Done`/`Failed`/`TransitiveFail` back to `Unstarted` happen **exclusively** between compilation epochs on the quiescent coordinator barrier (when zero worker threads are running `drive_unit` and `wait_head` is guaranteed null). No live worker ever observes a `Done -> Unstarted` transition mid-epoch.
+
+#### 4.2.1 Complete Single-Flight `drive_unit` Reference Protocol & Interleaving Matrix
+
+The complete single-flight driver executed by every `pt.ensure_*()` call (identical for `threads = 1` and `threads = N`):
+
+```rust
+impl<'fcu> PerThread<'fcu> {
+    pub fn drive_unit(&mut self, unit: AnalUnit) -> ElabResult<u32> {
+        let slot = self.fcu.units.slot_for(unit);
+        loop {
+            let s = slot.state.load(Ordering::Acquire);
+            match decode_tag(s) {
+                Tag::Done => return Ok(decode_handle(s)),
+                Tag::Failed | Tag::TransitiveFail => return Err(ElabError::TransitiveFail),
+                Tag::Poisoned => return Err(ElabError::Poisoned),
+                Tag::Unstarted => {
+                    let next_gen = self.fcu.units.next_generation();
+                    let in_prog = encode_in_progress(self.tid, false, next_gen);
+                    if slot.state.compare_exchange(
+                        s,
+                        in_prog,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ).is_ok() {
+                        return self.execute_claimed_unit(unit, slot);
+                    }
+                    // Lost CAS race: loop immediately to inspect winning thread's state.
+                }
+                Tag::InProgress => {
+                    let owner_tid = decode_owner_tid(s);
+                    // 1. O(1) lock-free intra-thread cycle check:
+                    if owner_tid == self.tid {
+                        return Err(self.report_intra_thread_cycle(unit));
+                    }
+                    // 2. Slow-path WaitGraph validation + cooperative steal/park:
+                    self.wait_or_steal_on_in_progress(unit, slot, s, owner_tid)?;
+                }
+            }
+        }
+    }
+
+    fn execute_claimed_unit(&mut self, unit: AnalUnit, slot: &'fcu UnitSlot) -> ElabResult<u32> {
+        // RAII guard transitions slot to Tag::Poisoned and wakes all waiters on panic unwind.
+        let mut guard = InFlightGuard::new(slot);
+        let prev_unit = self.active_unit;
+        let prev_sink = self.dep_sink;
+        self.active_unit = unit;
+        self.scratch.push_active(unit);
+
+        let outcome = self.run_unit_provider(unit); // creates UnitElab<'pt>, runs, flushes dep_sink
+
+        self.scratch.pop_active();
+        self.active_unit = prev_unit;
+        self.dep_sink = prev_sink;
+
+        let terminal = match &outcome {
+            Ok(handle) => encode_done(self.fcu.units.current_epoch(), *handle),
+            Err(ElabError::RootFailed(diag_id)) => encode_failed(*diag_id),
+            // Canonical cycle anchor `u_min` publishes Tag::Failed (root diagnostic anchored);
+            // non-anchor cycle participants publish Tag::TransitiveFail so downstream callers
+            // observe failure without duplicate cycle diagnostics.
+            Err(ElabError::Cycle { is_anchor: true }) => encode_failed(DiagId::CYCLE_SENTINEL),
+            Err(ElabError::Cycle { is_anchor: false }) | Err(ElabError::TransitiveFail) => encode_transitive_fail(),
+            Err(ElabError::Poisoned) => encode_poisoned(),
+        };
+        // AcqRel pairs with waiters' Treiber-stack WaitNode push and readers' Acquire load!
+        let prev = slot.state.swap(terminal, Ordering::AcqRel);
+        guard.disarm();
+        if decode_has_waiters(prev) {
+            slot.wake_all_waiters();
+        }
+        outcome
+    }
+}
+```
+
+##### Exhaustive Race-Interleaving Audit for `UnitSlot`
+
+| # | Interleaving Scenario | Exact Outcome | Why No Lost Wakeup / UB / Deadlock Occurs |
+|---:|---|---|---|
+| 1 | Two threads CAS `Unstarted -> InProgress` simultaneously | Exactly one succeeds; loser retries loop and enters `InProgress` (or `Done` if winner already finished) | Single atomic CAS totally orders ownership |
+| 2 | Writer swaps `Done` right before waiter pushes `WaitNode` | Waiter's `set_has_waiters` CAS fails (tag != `InProgress`) → waiter runs idempotent `wake_all_waiters()` to detach its stack node and loops to `Done` | Stack `WaitNode` is guaranteed unlinked before function return |
+| 3 | Writer swaps `Done` right *after* waiter pushes `WaitNode` and sets `has_waiters = 1` | Writer's `AcqRel` swap observes `has_waiters == 1` → writer calls `wake_all_waiters()`, setting `node.woken = 1` (`Release`) + `futex_wake` | Even if waiter hasn't entered `futex_wait` yet, `futex_wait(&node.woken, 0)` sees `1 != 0` and returns `EAGAIN` immediately |
+| 4 | Writer panics mid-elaboration while 3 threads are parked on `wait_head` | `InFlightGuard::drop` swaps `Tag::Poisoned` (`AcqRel`) and calls `wake_all_waiters()` | All 3 waiters wake, observe `Tag::Poisoned`, and unwind cleanly without hanging |
+| 5 | Thread A starts `DeclSig(X)` which re-entrantly requests `DeclSig(X)` | `decode_owner_tid(s) == self.tid` triggers immediately without locking `wait_graph` | Zero-lock O(1) intra-thread cycle detection |
+| 6 | Incremental update resets dirty units while idle | Coordinator holds `&mut Fcu` (exclusive quiescent barrier) and increments monotonic 53-bit generation | Zero concurrent readers or parked `WaitNode`s exist during reset |
 
 ---
 
@@ -977,7 +1642,7 @@ pub struct WaitEdge {
 1. **Intra-thread O(1) check (zero locks)**:
    - If `owner_tid == T.tid`: `U_target` is already on `T`'s own `active_stack`! Immediate cycle detected (no mutex touched).
 2. **Cross-thread cycle check (under `Fcu::wait_graph.lock()`, ~20 ns)**:
-   - Re-verify `slot.state.load(Ordering::Acquire)` is still `InProgress { owner_tid }` (guards against races where `owner_tid` already finished).
+   - **Critical race re-check**: Re-verify `slot.state.load(Ordering::Acquire)` is still `InProgress { owner_tid }` with the same generation! This guards against the race where `owner_tid` finished `U_target` (or transitioned to another unit) between `T`'s initial unlocked load and acquiring `wait_graph`. If `slot.state` is no longer `InProgress { owner_tid }`, unlock `wait_graph` and retry the fast path!
    - Walk the `waiting_on` chain starting from `cur = owner_tid` (at most `N <= 128` steps, touching 1–2 cache lines!):
      ```rust
      let mut cur = owner_tid;
@@ -992,14 +1657,30 @@ pub struct WaitEdge {
          cur = edge.target_owner;
      }
      ```
-   - If **no cycle**: record `wg.waiting_on[T.tid] = Some(WaitEdge { target_owner: owner_tid, target_unit: u_target, requester_unit: u_req })`, release `wait_graph` mutex, and enter the cooperative steal/park loop (§4.4). Clear `wg.waiting_on[T.tid] = None` when `u_target` finishes!
+   - If **no cycle**: record `wg.waiting_on[T.tid] = Some(WaitEdge { target_owner: owner_tid, target_unit: u_target, requester_unit: u_req })`, release `wait_graph` mutex, and enter the cooperative steal/park loop (§4.4). Clear `wg.waiting_on[T.tid] = None` (under `wait_graph.lock()`) as soon as `u_target` finishes!
    - If **cycle found**:
      - Do **NOT** park (deadlock is provably impossible!).
      - **Deterministic Cycle Canonicalization**:
        - Extract the closed cycle set `C = [u_0, u_1, ..., u_{k-1}]` from `chain` + `T`'s local stack.
        - Rotate `C` so that `u_min = min(C)` (under `AnalUnit`'s deterministic `Ord` ordering) is first, yielding a **100% schedule-independent canonical cycle sequence**.
        - Emit the cycle diagnostic attached to `u_min` (deduplicated via `DiagnosticStore::record_cycle_once(u_min, canonical_cycle)` so even if both threads detect the cycle simultaneously, the exact same single diagnostic is emitted!).
-       - Return `Err(ElabError::Cycle)` to unwind cleanly.
+       - Return `Err(ElabError::Cycle { is_anchor: u_req == u_min })` to unwind cleanly (so canonical anchor `u_min` publishes `Tag::Failed(DiagId::CYCLE_SENTINEL)` while non-anchor cycle participants publish `Tag::TransitiveFail`).
+
+#### Interleaved Multi-Thread Cycle Detection Walkthrough
+
+Trace a 3-thread cycle (`ConstVal(A) -> ConstVal(B) -> ConstVal(C) -> ConstVal(A)`):
+
+| Time | Thread 0 (`ConstVal(A)`) | Thread 1 (`ConstVal(B)`) | Thread 2 (`ConstVal(C)`) | `WaitGraph::waiting_on` |
+|---:|---|---|---|---|
+| t₁ | Claims `ConstVal(A)` | Claims `ConstVal(B)` | Claims `ConstVal(C)` | `[None, None, None]` |
+| t₂ | Requests `ConstVal(B)` → sees `InProgress(tid=1)`. Locks `wait_graph`, walks `1 -> None` (no cycle), sets `waiting_on[0] = (1, B)`, unlocks, parks. | — | — | `[(1, B), None, None]` |
+| t₃ | Parked | Requests `ConstVal(C)` → sees `InProgress(tid=2)`. Locks `wait_graph`, walks `2 -> None` (no cycle), sets `waiting_on[1] = (2, C)`, unlocks, parks. | — | `[(1, B), (2, C), None]` |
+| t₄ | Parked | Parked | Requests `ConstVal(A)` → sees `InProgress(tid=0)`. Locks `wait_graph`, walks `0 -> 1 -> 2 == self.tid`! **Cycle `[A, B, C]` detected!** Does NOT park. | `[(1, B), (2, C), None]` |
+| t₅ | Parked | Parked | Rotates `[A, B, C]` to start at `min(A, B, C) = A`, calls `record_cycle_once(A, [A, B, C])`, publishes `ConstVal(C) = TransitiveFail` (non-anchor), wakes Thread 1! | `[(1, B), (2, C), None]` |
+| t₆ | Parked | Wakes up, observes `ConstVal(C) = TransitiveFail`, clears `waiting_on[1]`, publishes `ConstVal(B) = TransitiveFail` (non-anchor), wakes Thread 0! | Free to steal next unit | `[(1, B), None, None]` |
+| t₇ | Wakes up, observes `ConstVal(B) = TransitiveFail` and cycle anchor `A == u_min`, clears `waiting_on[0]`, publishes `ConstVal(A) = Failed(CYCLE_SENTINEL)`. | Free | Free | `[None, None, None]` |
+
+**Why deadlock is mathematically impossible**: The single `wait_graph` mutex totally orders every insertion of an edge into `waiting_on`. For a cycle of k threads to form, there is always a unique *last* thread `T_last` that attempts to insert the closing edge. When `T_last` holds `wait_graph.lock()`, all `k - 1` preceding edges are already present in `waiting_on`, so `T_last` is **guaranteed** to observe the cycle, refuse to park, fail its own unit, and cascade wakeups around the ring!
 
 #### Benign Recursion vs True Semantic Cycles
 
@@ -1009,7 +1690,67 @@ pub struct WaitEdge {
 | Mutually recursive structs `struct A { b: *B }`, `struct B { a: *A }` | **No** | Pointer field layout does not require `NominalLayout(B)`, only `NominalHeader(B)` |
 | Mutually recursive `const A = B + 1; const B = A + 1;` | **Yes** | `ConstVal(A) <-> ConstVal(B)` detected deterministically by `WaitGraph` |
 | Infinite by-value struct `struct A { b: B }; struct B { a: A }` | **Yes** | `NominalLayout(A) <-> NominalLayout(B)` detected deterministically by `WaitGraph` |
-| Mutually recursive `fn f()` ↔ `fn g()` during `FnVerify` (cleanup/memory-effect fixed-point) | **Benign SCC** | `AnalUnit::FnVerify` explicitly handles intra-SCC mutual recursion via local Tarjan SCC fixed-point (`04-downstream-no-package.md`), never treating mutual call-graph cycles as fatal errors |
+| Mutually recursive `fn f()` ↔ `fn g()` during `FnVerify` (cleanup/memory-effect fixed-point) | **Benign SCC** | `AnalUnit::FnVerify` explicitly handles intra-SCC mutual recursion via local Tarjan SCC fixed-point ([04-downstream-no-package.md](04-downstream-no-package.md)), never treating mutual call-graph cycles as fatal errors |
+
+#### Idiomatic Flurry Examples: Benign Recursion vs Rejected Cycles
+
+```flurry
+-- VALID (No Cycle): Recursive function & mutually recursive pointer structs
+--   FnBody(factorial) -> DeclSig(factorial)   [acyclic!]
+--   NominalLayout(NodeA) -> NominalHeader(NodeB) (pointer size is target-known) [acyclic!]
+
+fn factorial(n: u64) -> u64 {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
+
+struct NodeA {
+    value: u32,
+    next: ?*NodeB,
+}
+
+struct NodeB {
+    tag: u8,
+    back: ?*NodeA,
+}
+```
+
+```flurry
+-- VALID (Benign SCC in FnVerify, No Elaboration Cycle):
+--   FnBody(is_even) -> DeclSig(is_odd)
+--   FnBody(is_odd)  -> DeclSig(is_even)
+--   FnVerify({is_even, is_odd}) solved jointly via local Tarjan SCC fixed-point.
+
+fn is_even(n: u32) -> bool {
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fn is_odd(n: u32) -> bool {
+    if n == 0 { false } else { is_even(n - 1) }
+}
+```
+
+```flurry
+-- REJECTED (True Semantic Cycles — detected deterministically by WaitGraph):
+
+-- 1. Cyclic compile-time constants: ConstVal(A) <-> ConstVal(B)
+--    Canonical diagnostic anchored on min(ConstVal(A), ConstVal(B)).
+const A: u32 = B + 1;
+const B: u32 = A + 1;
+
+-- 2. Infinite-size by-value structs: NominalLayout(BadA) <-> NominalLayout(BadB)
+--    Canonical diagnostic anchored on min(NominalLayout(BadA), NominalLayout(BadB)).
+struct BadA {
+    b: BadB,
+}
+
+struct BadB {
+    a: BadA,
+}
+```
 
 ---
 
@@ -1023,7 +1764,8 @@ Blocking an OS worker thread on a `Condvar` whenever it hits another thread's `I
 
 1. **Root Enqueue in LPT Order**:
    - At the start of body checking (`luna check` / `luna build` / `luna test`), all root units (`FnBody`, `ComptimeBlock`, `FnVerify`) are scored with the bounded HIR expression weight estimator (`hir_body_weight`, capped at 2,048 visited nodes, proven in `parallel.rs:1210`) and pushed into the global injector sorted **descending by weight (Longest Processing Time first)**.
-   - Heavy functions (e.g., `json_kit/src/dom.fl` parser, `std` formatting/sorting generics) launch immediately at $t = 0$ on distinct cores, eliminating tail-latency stragglers!
+   - Heavy functions (e.g., `json_kit/src/dom.fl` parser, `std` formatting/sorting generics) launch immediately at `t = 0` on distinct cores, eliminating tail-latency stragglers!
+   - Why cap `hir_body_weight` at 2,048 nodes? Estimating weights must take microseconds total across the entire package; any function exceeding 2,048 HIR nodes is already guaranteed to be a top-tier heavy task that belongs at the front of the LPT queue.
 2. **Cooperative Stealing While Waiting**:
    When Thread `T` waits on `u_target` (`InProgress { owner_tid }`):
    ```rust
@@ -1049,12 +1791,55 @@ Blocking an OS worker thread on a `Condvar` whenever it hits another thread's `I
        slot.park_until_done(expected_state);
    }
    ```
-   **Why clearing `waiting_on` around stolen work is sound**: While `T` runs `stolen_unit`, `T` is NOT blocked on `u_target`; if `stolen_unit` itself depends on `u_target` (or on `T`'s paused outer unit), `T`'s `active_stack` still contains `T`'s outer unit AND `WaitGraph` checks re-establish exact dependency causality without false positives or missed deadlocks!
-   *(Specifically, `WaitGraph` stores `active_units: SmallVec<[AnalUnit; 8]>` per thread or checks `owner_tid` of any unit in `T`'s paused stack; to keep it dead-simple and 100% sound, `try_steal_ready_unit()` ONLY steals root `FnBody` / `FnVerify` / `CodegenUnit` work items that no header unit can ever depend on, guaranteeing that stolen work can NEVER form a cycle with a paused header/const unit!)*
+
+#### Soundness Proof of Root-Only Cooperative Stealing
+
+Why is clearing `waiting_on` around `stolen_unit` 100% sound (neither missing real deadlocks nor fabricating false cycles)?
+
+1. **No False Cycles**: While `T` runs `stolen_unit`, `T` is actively making forward progress rather than blocked on `u_target`. Clearing `waiting_on[T.tid]` prevents another thread waiting on a unit owned by `T` from falsely blaming `u_target` as part of a cycle.
+2. **No Missed Deadlocks**:
+   - `try_steal_ready_unit()` ONLY steals root `FnBody` / `FnVerify` / `CodegenUnit` work items (Stratum 2 / Stratum 3 in §4.1) that **no Stratum 0 header/const/impl unit can ever depend on**!
+   - Furthermore, `T`'s `active_stack` (and `WaitGraph::active_units`) retains `T`'s paused outer unit(s). If `stolen_unit` itself queries a unit currently paused on `T`'s own `active_stack`, `T` detects `owner_tid == T.tid` immediately on the intra-thread check; if `stolen_unit` queries `u_target` again, `reinstall_wait_edge_or_cycle` runs full `WaitGraph` validation before parking!
+   - Because `steal_depth` is strictly bounded by `MAX_STEAL_NESTING = 8`, stack consumption is strictly bounded even under extreme contention, and once `stolen_unit` finishes, `T` either finds `u_target` already `Done` (zero futex syscall!) or cleanly reinstalls its wait edge.
+3. **Zero `DepGraph` Cross-Contamination**: When `self.drive_unit(stolen_unit)` executes, it saves and replaces `(self.active_unit, self.dep_sink)` on the stack (§2.3). Edges observed while executing `stolen_unit` flush solely to `DepGraph[stolen_unit]`, never leaking into `T`'s paused outer unit.
+
+#### Timeline Comparison: Blocking vs. Cooperative Stealing
+
+```text
+Naive Blocking (Core Starvation):
+  Core 0: [ImplBucket(Fmt, Str) ██████████████] [FnBody(f1) ██] [FnBody(f2) ██]
+  Core 1: [FnBody(a) █] ──(blocked on ImplBucket)── [idle ░░░░░░░░░░] [FnBody(a) ██]
+  Core 2: [FnBody(b) █] ──(blocked on ImplBucket)── [idle ░░░░░░░░░░] [FnBody(b) ██]
+  Core 3: [FnBody(c) █] ──(blocked on ImplBucket)── [idle ░░░░░░░░░░] [FnBody(c) ██]
+
+FCU Cooperative Work-Stealing:
+  Core 0: [ImplBucket(Fmt, Str) ██████████████] [FnBody(f9) ██]
+  Core 1: [FnBody(a) █] [steal FnBody(f1) ████] [steal FnBody(f2) ████] [resume a ██]
+  Core 2: [FnBody(b) █] [steal FnBody(f3) ████] [steal FnBody(f4) ████] [resume b ██]
+  Core 3: [FnBody(c) █] [steal FnBody(f5) ████] [steal FnBody(f6) ████] [resume c ██]
+```
+
+On cold builds where many functions first hit a shared sysroot `ImplBucket` or `ConstVal`, cooperative stealing keeps all 8–16 cores at near-100% utilization with zero wasted futex round-trips.
+
+#### 4.4.1 `hir_body_weight` Scoring & Chase-Lev Queue Dynamics
+
+The LPT (Longest Processing Time first) root scheduler combines three lightweight policies to prevent tail latency without adding scheduling overhead:
+
+1. **Bounded `hir_body_weight` Estimation (Cap = 2,048 HIR Nodes)**:
+   - Before dispatching root `FnBody` units, a linear pre-order walk over each function's immutable `FileHir` body counts expression/statement/pattern nodes, adding small weight multipliers for `match` expressions (which invoke exhaustiveness/decision-tree planning), generic/open calls (which trigger trait/open resolution), and embedded `comptime` blocks.
+   - As soon as the counter reaches `2,048`, the walk short-circuits and returns `2,048`. Total scoring time across all functions in `complex/flurry` is `< 0.5 ms`.
+2. **Global LPT Injector + Per-Thread LIFO/FIFO Chase-Lev Deques**:
+   - Root units are sorted descending by weight and pushed into the global FIFO injector so the heaviest functions are claimed first by idle worker threads at `t = 0`.
+   - When a worker finishes `FnBody(f)`, it pushes `FnVerify(f)` onto the **bottom** of its own local Chase-Lev deque and immediately pops LIFO—running `FnVerify(f)` on the exact same core while `BodyIr(f)` sits warm in L2 cache!
+   - Meanwhile, idle or waiting workers steal from the **top** (FIFO end) of busy peers' deques or the global injector, grabbing older independent work items without disrupting the victim's hot L2 cache working set.
+3. **Backpressure Coupling with `BodyIrBudget`**:
+   - In `luna build` / `luna test`, if `BodyIrStore::live_bytes` exceeds 75% of the `64 MiB` ceiling, `try_steal_ready_unit()` prefers stealing ready `FnVerify` and `CodegenUnit` tasks (which *consume and release* `BodyIr` memory) ahead of new `FnBody` tasks (which *allocate* `BodyIr` memory).
 
 ---
 
 ### 4.5 Determinism Guarantees & Zero-Divergence `threads=1` vs `threads=N` Invariant
+
+A parallel compiler that produces different diagnostics, different symbol orders, or different IR across runs is a continuous source of flaky tests and unreproducible builds. Every potential source of schedule-dependent non-determinism is eliminated by construction:
 
 | Potential Non-Determinism Source | Old `Checker` + `parallel.rs` Workaround | New `Fcu` Structural Guarantee |
 |---|---|---|
@@ -1065,13 +1850,60 @@ Blocking an OS worker thread on a `Condvar` whenever it hits another thread's `I
 | Expansion provenance ranges | Global `Vec<ExpansionSource>` + `exp_shift` | Strictly unit-local `BodyIr::expansion_sources` |
 | Global runtime origins (`&STATIC`, `&CONST`) | Global `next_runtime_id: u32` + `rt_remap` | Content-addressed `Fcu::runtime_origins` keyed by `GlobalRuntimeOrigin` |
 | Diagnostic & warning order | Sequential merge order of `WorkerDelta::warnings` | Per-`AnalUnit` `DiagnosticStore` (modeled on Zig `Compilation.zig:4017-4056`); collected & sorted deterministically at report time by `(FileId, byte_start, byte_end, severity, AnalUnit, msg)` |
-| Interned `TermId` numeric values | Thread-dependent `(tid << shift) | local_idx` | `TermId` raw integer values are NEVER serialized directly, NEVER hashed into semantic fingerprints (`HirItemHash` / `.flimg` hashes use structural content hashes / `StableDefHash128`), and NEVER used as map sort keys for codegen/diagnostics! |
+| Interned `TermId` numeric values | Thread-dependent `(tid << shift) \| local_idx` | `TermId` raw integer values are NEVER serialized directly, NEVER hashed into semantic fingerprints (`HirItemHash` / `.flimg` hashes use structural content hashes / `StableDefHash128`), and NEVER used as map sort keys for codegen/diagnostics! |
 | `threads=1` vs `threads=N` branch divergence | `if worker_count > 1 { parallel_check... } else { sequential... }` | **ZERO `if parallel` branches!** `threads=1` runs the exact same `Fcu` + `PerThread(tid=0)` + `UnitElab` + `UnitTable` code path as `threads=N` |
 
-**Formal Equivalence Invariant**:
-> For any input source tree $S$ and any thread counts $N_1 = 1, N_2 \ge 2$:
+#### Strict `TermId` Non-Leakage Rules
+
+Because `SemanticPool` assigns thread-sharded numeric IDs `(tid << shift) | local_idx` for lock-free concurrent interning ([01-semantic-pool.md](01-semantic-pool.md)), the raw integer bits of `TermId` depend on which worker thread interned a type first. To guarantee 100% schedule invariance, the following four rules are enforced throughout `luna`:
+
+1. **Allowed uses of raw `TermId` bits**: O(1) equality comparison (`a == b`), in-memory `FxHashMap<TermId, _>` lookups whose iteration order is never observed by output, and direct indexing into `SemanticPool` slabs.
+2. **Forbidden uses of raw `TermId` bits**:
+   - **Never** feed `term_id.0` into `dependee_fingerprints` (Early-Cutoff hashes must hash the canonical structural content / `StableDefHash128` of the `Term`, not its numeric pool index!).
+   - **Never** sort diagnostics, LLVM symbols, CGU item lists, or `.flimg` tables by `TermId::cmp` (always sort by deterministic `DeclId`, `SymId` lexicographical string, or structural key).
+   - **Never** write raw `TermId` integers to `.flimg` without re-indexing into the package's deterministic local/import pool table ([04-downstream-no-package.md](04-downstream-no-package.md)).
+   - **Never** expose `TermId` numeric bits to Flurry comptime reflection (`meta.type_id` uses canonical structural hashes, never pool slot numbers).
+
+#### Formal Equivalence Invariant
+
+> For any input source tree S and any thread counts `N₁ = 1, N₂ ≥ 2`:
 > 1. The set of diagnostics and warnings emitted (including exact order, spans, and notes) is **bit-identical**.
 > 2. The set of elaborated `DeclId`s, `OpenInstanceKey`s, `FnVerificationSummary`s, and emitted LLVM IR / `.flimg` payloads is **semantically and structurally identical**.
+
+**Verification Requirement**: Continuous integration tests every major suite (including `complex/flurry` and negative diagnostic suites) with `luna check -j 1` vs `luna check -j 8` (and randomized LPT jitter in stress tests) asserting byte-for-byte identical diagnostic output and identical `.flimg` content hashes.
+
+---
+
+### 4.6 Complete 24-Variant `AnalUnit` Wiring & Invalidation Matrix
+
+Every one of the 24 `AnalUnitKind` variants has a single authoritative producer, a single `Fcu` destination slab, and an explicit mapping to `DepGraph` dependees:
+
+| # | `AnalUnitKind` | Payload Handle | Primary `Fcu` Destination | Produced `Dependee`(s) | Active In | Cycle Policy |
+|---:|---|---|---|---|---|---|
+| 0 | `PackageAttributes` | `PackageId` | `Fcu::packages[pkg]` / `decls.sigs` | `DeclSig` / package attrs | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 1 | `ModuleExports` | `ModuleId` | `Fcu::modules.exports[mod]` | `ModuleExport`, `ModuleExportedTraits` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 2 | `DeclSig` | `DeclId` | `Fcu::decls.sigs[decl]` | `DeclSig(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 3 | `NominalHeader` | `DeclId` | `Fcu::decls.nominals[decl]` | `NominalHeader(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 4 | `NominalLayout` | `DeclId` | `Fcu::decls.layouts[decl]` | `NominalLayout(decl)` | `check`, `build`, `test` | Fatal cycle (infinite by-value type) |
+| 5 | `AliasDef` | `DeclId` | `Fcu::decls.aliases[decl]` | `AliasDef(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 6 | `TraitHeader` | `DeclId` | `Fcu::decls.traits[decl]` | `TraitHeader(decl)` | `check`, `build`, `test` | Fatal cycle (cyclic supertrait) |
+| 7 | `TraitAssoc` | `DeclId` | `Fcu::decls.assoc_recipes[decl]` | `TraitAssoc(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 8 | `ImplHeader` | `DeclId` | `Fcu::decls.impls[decl]` | Via owning `ImplBucket` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 9 | `ImplBucket` | `BucketId` | `Fcu::impl_index` | `ImplSet`, `BlanketImplSet` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 10 | `ConstVal` | `DeclId` | `Fcu::decls.consts[decl]` | `ConstVal(decl)` | `check`, `build`, `test` | Fatal cycle (cyclic `const`) |
+| 11 | `StaticDecl` | `DeclId` | `Fcu::decls.statics[decl]` | `StaticDecl(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 12 | `FnDefault` | `DefaultSlotId` | `Fcu::decls.sigs[decl].defaults` | `DeclSig(decl)` | `check`, `build`, `test` | Fatal cycle (forward/cyclic default) |
+| 13 | `TypeDefault` | `DefaultSlotId` | `Fcu::decls.sigs[decl].defaults` | `DeclSig(decl)` / `NominalHeader` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 14 | `FieldDefault` | `DefaultSlotId` | `Fcu::decls.nominals[decl]` | `NominalHeader(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 15 | `OpenDef` | `DeclId` | `Fcu::decls.open_defs[decl]` | `OpenCandidates(decl)` | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 16 | `CodeGenerator` | `DeclId` | `Fcu::decls.generators[decl]` | `DeclSig` / generator template | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 17 | `PatternGenerator` | `DeclId` | `Fcu::decls.generators[decl]` | `DeclSig` / pattern template | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 18 | `DataConsumer` | `DeclId` | `Fcu::decls.generators[decl]` | `DeclSig` / consumer template | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 19 | `ComptimeBlock` | `DeclId` | `Fcu::diags` / side publications | Block-owned synth items | `check`, `build`, `test` | Fatal cycle (`WaitGraph`) |
+| 20 | `FnBody` | `DeclId` | `Fcu::body_ir_store` + `decls.bodies` | None for opaque; `SrcBodyHash` for transparent | `check`, `build`, `test` | Acyclic (calls depend on `DeclSig`) |
+| 21 | `OpenInstance` | `OpenInstanceId` | `Fcu::body_ir_store` + `open_instances` | Instance `BodyIr` / `FnSummary` | `check`, `build`, `test` | Depth-bounded (`open_instantiation_depth`) |
+| 22 | `FnVerify` | `VerifyKey` | `Fcu::decls.verify_summaries` | `FnSummary(decl)` | `check`, `build`, `test` | Benign mutual-recursion Tarjan SCC |
+| 23 | `CodegenUnit` | `CguId` | `.o` / `.flbc` / `.flimg` output | Artifact output (leaf) | `build`, `test` | Acyclic (leaf sink) |
 
 ---
 
@@ -1079,7 +1911,7 @@ Blocking an OS worker thread on a `Condvar` whenever it hits another thread's `I
 
 ### 5.1 Complete `Dependee` Taxonomy
 
-Combining Zig's `InternPool.Dependee` with Flurry's five-stage incremental funnel (`incremental-architecture.md`) and `compiler/query/src/push_pull.rs::SlotKey`:
+Combining Zig's `InternPool.Dependee` with Flurry's five-stage incremental funnel ([incremental-architecture.md](../incremental-architecture.md)) and `compiler/query/src/push_pull.rs::SlotKey`:
 
 ```rust
 /// Every fine-grained observable semantic fact an `AnalUnit` can depend on.
@@ -1139,6 +1971,91 @@ pub enum Dependee {
     MacroClosure(DeclId),
 }
 ```
+
+#### Producer, Consumer & Early-Cutoff Fingerprint Matrix (All 19 `Dependee` Variants)
+
+| # | `Dependee` Variant | Producer Stage / `AnalUnit` | Typical Subscribing `AnalUnit`s | Canonical Fingerprint Hashed (Zero Raw `TermId`s!) | Edits That Leave This `Dependee` Unchanged |
+|---:|---|---|---|---|---|
+| 1 | `SrcHeaderHash(d)` | Stage 4/5 `FileHir` lowering | `DeclSig(d)`, `NominalHeader(d)`, `TraitHeader(d)`, `ImplHeader(d)`, `AliasDef(d)`, `OpenDef(d)` | Span-free AST/HIR hash of item header | Whitespace, comments, line shifts, function body edits |
+| 2 | `SrcBodyHash(d)` | Stage 4/5 `FileHir` lowering | `FnBody(d)` itself; callers ONLY if `d` is transparent (`comptime`/`inline`/`quote`/generic/inferred) | Span-free AST/HIR hash of item body | Edits to other items in the same file; whitespace/comments |
+| 3 | `DeclSig(d)` | `AnalUnit::DeclSig(d)` | Every caller's `FnBody`, `DeclSig`, `ImplHeader`, `FnVerify` | Structural hash of `DeclSigData` (sig, clauses, capabilities, contracts, defaults) | Body edits of `d`; reformatting signature with identical resolved types |
+| 4 | `NominalHeader(d)` | `AnalUnit::NominalHeader(d)` | `DeclSig`, `NominalLayout(d)`, `FnBody` accessing fields/variants | Structural hash of telescope, field/variant names, types, repr attrs | Unrelated `impl` methods on `d`; edits inside functions using `d` |
+| 5 | `NominalLayout(d)` | `AnalUnit::NominalLayout(d)` | `ConstVal` (`size_of`/`align_of`), `CodegenUnit`, packed-field `FnBody` | Concrete/parametric size, align, field offsets, bit-packed status | Renaming private fields without changing types/order; changing comments |
+| 6 | `ConstVal(d)` | `AnalUnit::ConstVal(d)` | Dependent types, array sizes, `const` consumers, `FnBody` | Canonical structural hash of `{ ty, val }` | Refactoring `const` initializer expression to compute the same value! |
+| 7 | `StaticDecl(d)` | `AnalUnit::StaticDecl(d)` | `FnBody` taking `&STATIC`, `CodegenUnit` | Canonical structural hash of `{ ty, is_mut, volatile }` | Changing static initializer value when type/mutability/volatility unchanged (for type-checkers) |
+| 8 | `AliasDef(d)` | `AnalUnit::AliasDef(d)` | Any unit referencing alias `d` | Structural hash of `AliasContract`, `scope`, `type_views`, `is_abstract` | Rewriting RHS to a different syntax that elaborates to the same contract |
+| 9 | `TraitHeader(d)` | `AnalUnit::TraitHeader(d)` | `ImplHeader`, `DeclSig` with `:- d`, `ImplBucket` | Structural hash of self param, type params, member list, phases, supertraits | Editing default method *body* inside `trait d` |
+| 10 | `TraitAssoc(d)` | `AnalUnit::TraitAssoc(d)` | Associated projection `T.as(Trait).Assoc` consumers | Structural hash of associated type equation / const recipe | Editing sibling methods in the same `impl` |
+| 11 | `ImplSet { trait_id, head }` | `AnalUnit::ImplBucket` | Trait-resolution sites for `(trait_id, head)` | Sorted structural list of matching anonymous impl headers in bucket | Editing any impl method body; adding impls for a different `TypeHeadKey` |
+| 12 | `BlanketImplSet(trait_id)` | `AnalUnit::ImplBucket` | Trait-resolution sites for `trait_id` | Sorted structural list of blanket impl headers for `trait_id` | Adding non-blanket concrete impls; editing blanket method bodies |
+| 13 | `InherentSet { head, name }` | `FrozenInherentIndex` | Dot-method call `x.name(...)` on `head` | Structural list of inherent `DeclId` headers for `(head, name)` | Adding/editing a differently named method `x.other(...)` on the same `head`! |
+| 14 | `FnSummary(d)` | `AnalUnit::FnVerify(d)` | Caller's `AnalUnit::FnVerify(caller)` | BLAKE3/XXH3 hash of 80B `FnVerificationSummary` + `ExtraSlice`s | Any body edit to `d` preserving memory effects, outcomes, reachability, drops, and safety! |
+| 15 | `ModuleExport { module, name }` | `AnalUnit::ModuleExports(module)` | Name resolution sites importing or referencing `module.name` (including negative `None`!) | `Option<StableDeclId>` bound to `(module, name)` | Adding/removing/editing ANY other export `module.other_name`! |
+| 16 | `ModuleExportedTraits(module)` | `AnalUnit::ModuleExports(module)` | Dot-method lookup when `use module.*` is in scope | Sorted list of exported trait `DeclId`s in `module` | Adding/removing non-trait functions, structs, or constants in `module`! |
+| 17 | `BuildConfigKey { pkg, key }` | `Fcu::build_config` | `comptime` / `inline when` branches inspecting `build.<key>` | Serialized value of `build.<key>` for `pkg` | Changing any unread `build.<other_key>` |
+| 18 | `OpenCandidates(d)` | `AnalUnit::OpenDef(d)` | Open call dispatch sites targeting open family `d` | Sorted list of candidate open arms in `d`'s non-root subtree | Editing bodies of non-transparent arms; edits outside `d`'s subtree |
+| 19 | `MacroClosure(d)` | Stage 3–4 macro engine | Files invoking constructive macro `d` | Combined hash of macro `d` + transitive helper closure | Editing unrelated workspace modules not reachable from macro `d` |
+
+#### Idiomatic Flurry Examples of Fine-Grained `Dependee` Precision
+
+##### Example 1: Negative Dependency Isolation Under `use M.*`
+
+```flurry
+-- File: src/math_util.fl (Module `math_util`)
+pub fn clamp(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+-- File: src/caller.fl
+use .math_util.*;
+
+fn helper(v: i32) -> i32 {
+    v + 1
+}
+
+fn run(x: i32) -> i32 {
+    -- Name resolution for `helper` checks local scope AND `math_util` wildcard:
+    -- Records:
+    --   1. ModuleExport { module: math_util, name: "clamp" }  -> Some(DeclId(clamp))
+    --   2. ModuleExport { module: math_util, name: "helper" } -> None  (NEGATIVE dependency!)
+    clamp(helper(x), 0, 100)
+}
+```
+
+- **Edit 1 (No Invalidation)**: Developer adds `pub fn lerp(a: f64, b: f64, t: f64) -> f64` to `src/math_util.fl`.
+  - Stage 4/5 updates ONLY `ModuleExport { math_util, "lerp" }` (`None -> Some`).
+  - Neither `ModuleExport { math_util, "clamp" }` nor `ModuleExport { math_util, "helper" }` changed!
+  - `FnBody(run)` remains **`Clean (0b00)`** — zero re-elaboration!
+- **Edit 2 (Exact Invalidation)**: Developer adds `pub fn helper(v: i32) -> i32` to `src/math_util.fl`.
+  - `ModuleExport { math_util, "helper" }` flips from `None` to `Some(DeclId(math_util.helper))`.
+  - Because `FnBody(run)` recorded the negative dependency, `DepGraph` immediately invalidates `FnBody(run)` so shadowing/ambiguity diagnostics are recomputed soundly.
+
+##### Example 2: `ConstVal` Early Cutoff vs Transparent `comptime fn`
+
+```flurry
+-- File: src/limits.fl
+pure comptime fn compute_buckets(seed: usize) -> usize {
+    -- Transparent comptime body: callers subscribe to SrcBodyHash(compute_buckets)
+    (seed + 1) * 16
+}
+
+pub const BUCKET_COUNT: usize = compute_buckets(3); -- evaluates to 64
+
+-- File: src/table.fl
+use .limits.BUCKET_COUNT;
+
+pub struct BucketTable {
+    -- Subscribes to ConstVal(BUCKET_COUNT) dependee, NOT SrcBodyHash(compute_buckets)!
+    slots: Array<u64, BUCKET_COUNT>,
+}
+```
+
+If a developer refactors `compute_buckets(3)` into `1 << 6`:
+- `AnalUnit::ConstVal(BUCKET_COUNT)` re-evaluates and produces the **same** canonical constant `64: usize`.
+- `dependee_fingerprints[ConstVal(BUCKET_COUNT)]` is unchanged → **Early Cutoff fires!**
+- `NominalHeader(BucketTable)` and `NominalLayout(BucketTable)` flip directly back to `Clean (0b00)` without re-checking a single field or downstream consumer of `BucketTable`.
+
+---
 
 ### 5.2 Pooled Bidirectional `DepEntry` + `free_dep_entries`
 
@@ -1206,17 +2123,91 @@ struct DepGraphInner {
 }
 ```
 
-**Batch Flushing During Parallel Elaboration**:
-- While a thread elaborates an `AnalUnit`, it NEVER locks `DepGraph::inner` on every single `ensure_*` call!
-- Instead, `UnitElab::dep_sink` collects unique `Dependee`s into a thread-local `FxHashSet<Dependee>` (just like Zig's `Sema.dependencies`).
-- Only ONCE, when the `AnalUnit` finishes, does the thread acquire a short lock on `DepGraph::inner` to:
-  1. Unlink any prior `DepEntry` chain for `unit` into `free_entries` (O(old_deps) pointer unlinks, zero frees),
-  2. Allocate `new_deps.len()` entries from `free_entries` (or bump `entries.len()`) and splice them into each `Dependee`'s doubly-linked list.
-- In cold non-incremental CLI runs (`luna check --no-cache`), `DepGraph` edge recording can be bypassed with a single branch (`if fcu.deps.track_edges`), reducing cold-build overhead to zero!
+#### Orthogonal Linked-List Topology in `DepGraphInner::entries`
+
+Every `DepEntry` participates simultaneously in **two orthogonal linked lists** inside a single contiguous `Vec<DepEntry>` slab:
+- **Horizontal axis (doubly-linked, sentinel-headed)**: connects every `depender` watching the *same* `Dependee`. Used during Push invalidation and Early-Cutoff propagation to iterate all consumers of a changed fact.
+- **Vertical axis (singly-linked, head in `first_dependency[unit]`)**: connects every `Dependee` watched by the *same* `depender`. Used when `depender` is re-analyzed to unlink and recycle all of its previous edges in `O(out-degree)` with zero heap frees.
+
+```text
+dependee_heads[DeclSig(foo)] ──► [Sentinel H1] ◄──► [E10: FnBody(a)] ◄──► [E14: FnBody(b)] ──► NONE
+                                                           │
+                                                           │ next_dependee (vertical)
+                                                           ▼
+dependee_heads[ConstVal(K)]  ──► [Sentinel H2] ◄──► [E11: FnBody(a)] ──► NONE
+                                                           │
+                                                           ▼
+                                                          NONE
+
+first_dependency[FnBody(a)] ──► E10 ──► E11 ──► NONE
+```
+
+#### Exact O(deg) Unlink & Recycle Protocol (`flush_unit_deps`)
+
+When `AnalUnit` U finishes re-analysis with newly observed dependees `new_deps: &FxHashSet<Dependee>`:
+
+1. **Unlink old edges in `O(old_deg)` (branch-free doubly-linked unlink thanks to sentinel head!)**:
+   ```rust
+   let mut cur = inner.first_dependency[u.0 as usize];
+   inner.first_dependency[u.0 as usize] = DepEntryIdx::NONE;
+   while cur != DepEntryIdx::NONE {
+       let entry = inner.entries[cur.0 as usize];
+       // Because every Dependee list begins with a permanent sentinel head node
+       // (`depender == u32::MAX`), `entry.prev_depender` is ALWAYS valid (never NONE)!
+       inner.entries[entry.prev_depender.0 as usize].next_depender = entry.next_depender;
+       if entry.next_depender != DepEntryIdx::NONE {
+           inner.entries[entry.next_depender.0 as usize].prev_depender = entry.prev_depender;
+       }
+       inner.free_entries.push(cur);
+       cur = entry.next_dependee;
+   }
+   ```
+2. **Splice new edges in `O(new_deg)`**:
+   ```rust
+   let mut vertical_head = DepEntryIdx::NONE;
+   for &dependee in new_deps.iter() {
+       let sentinel_idx = inner.get_or_create_sentinel(dependee);
+       let idx = inner.alloc_entry(); // pop from `free_entries` or push to `entries`
+       let old_first = inner.entries[sentinel_idx.0 as usize].next_depender;
+       inner.entries[idx.0 as usize] = DepEntry {
+           depender: u,
+           next_depender: old_first,
+           prev_depender: sentinel_idx,
+           next_dependee: vertical_head,
+       };
+       inner.entries[sentinel_idx.0 as usize].next_depender = idx;
+       if old_first != DepEntryIdx::NONE {
+           inner.entries[old_first.0 as usize].prev_depender = idx;
+       }
+       vertical_head = idx;
+   }
+   inner.first_dependency[u.0 as usize] = vertical_head;
+   ```
+
+**Why this matters at scale**:
+- **Zero per-edge `malloc`/`free`**: Re-analyzing a function that touches 40 dependees recycles 40 slots straight through `free_entries` with zero OS allocator calls.
+- **Batch Flushing During Parallel Elaboration**: While a thread elaborates an `AnalUnit`, it NEVER locks `DepGraph::inner` on every single `ensure_*` call! Instead, `UnitElab::dep_sink` collects unique `Dependee`s into a thread-local `FxHashSet<Dependee>` (just like Zig's `Sema.dependencies`). Only ONCE, when the `AnalUnit` finishes, does the thread acquire a short write lock on `DepGraph::inner` (~200–400 ns) to flush the batch.
+- **Zero-Overhead Cold CLI Bypass**: In cold non-incremental CLI runs (`luna check --no-cache`), `DepGraph` edge recording can be bypassed with a single branch (`if fcu.deps.track_edges`), reducing cold-build overhead to zero!
+- **L1-Resident Status Sweeps**: `AtomicBitMap2` packs 4 units per byte (**256 `AnalUnit`s per 64-byte cache line**). A workspace with 32,768 `AnalUnit`s fits its entire status bitmap in **8 KiB** — fitting wholly inside a single core's 32 KiB L1d cache!
+
+---
 
 ### 5.3 Push-Pull + `potentially_outdated` Refcount Early-Cutoff Algorithm
 
-Adapted directly from Zig's `Zcu.zig:3050–3277` (`markDependeeOutdated`, `markPoDependeeUpToDate`, `markTransitiveDependersPotentiallyOutdated`, `findOutdatedToAnalyze`) combined with `dod-and-parallelism.md`'s 2-bit status bitmap:
+Adapted directly from Zig's `Zcu.zig:3050–3277` (`markDependeeOutdated`, `markPoDependeeUpToDate`, `markTransitiveDependersPotentiallyOutdated`, `findOutdatedToAnalyze`) combined with [dod-and-parallelism.md](../dod-and-parallelism.md)'s 2-bit status bitmap, this algorithm guarantees **minimum necessary recomputation** while allowing **maximum parallel dispatch** of every unit whose upstream dependencies have already settled.
+
+#### Invariants of the PO Refcount State Machine
+
+At every point during an incremental update:
+- Every `UnitSlotIdx` u is in **at most one** of four disjoint states:
+  1. **Clean** (`status_bits[u] == 0b00`, absent from `potentially_outdated`, `outdated`, and `outdated_ready`): guaranteed up-to-date in the current epoch.
+  2. **Potentially Outdated (`PO`)** (`status_bits[u] == 0b01`, present in `potentially_outdated` with `po_deps > 0`): at least one upstream dependee is currently dirty or PO, so u *might* need re-analysis, depending on whether those upstream dependees change fingerprints.
+  3. **Definitely Outdated (`O`)**:
+     - Waiting on upstream PO dependees (`present in outdated` with `po_deps > 0`): at least one upstream dependee has *already changed*, so u will definitely re-run, but we wait until its remaining upstream PO dependees finish so u never reads stale data or runs twice!
+     - Ready (`present in outdated_ready`, `po_deps == 0`): all upstream dependencies are settled; u can be dispatched to worker threads immediately in parallel!
+  4. **Verified** (`status_bits[u] == 0b11`): already re-analyzed (or verified clean) in the current epoch.
+
+#### The Three Phases of an Incremental Update
 
 1. **Stage 1–5 Input Diff → Push Phase (No Computation)**:
    - When a file is edited (e.g., 1 line inside `fn main()` in `complex/flurry`):
@@ -1224,10 +2215,51 @@ Adapted directly from Zig's `Zcu.zig:3050–3277` (`markDependeeOutdated`, `mark
      - If `HeaderHirHash` is unchanged and `fn main()` is opaque: ONLY `Dependee::SrcBodyHash(main)` is invalidated!
      - `mark_dependee_outdated(NotMarkedPo, SrcBodyHash(main))`:
        - Direct depender `FnBody(main)` moves to `outdated[FnBody(main)] = 0` and enters `outdated_ready` (status bit = `MaybeDirty`).
-       - Transitive dependers (`FnVerify(main)`) enter `potentially_outdated` with `po_deps = 1` (status bit = `MaybeDirty`).
+       - Transitive dependers (`FnVerify(main)`) enter `potentially_outdated` with `po_deps = 1` (status bit = `MaybeDirty`) via `mark_transitive_dependers_po`.
        - All 163 sysroot files and all other workspace modules remain **`Clean` (`0b00`)** — zero units touched!
+
+   ```rust
+   pub enum PoMarkState {
+       /// The changed dependee was NOT previously marked PO (e.g., a root Stage 4/5 Src*Hash edit).
+       NotMarkedPo,
+       /// The changed dependee WAS previously marked PO (a downstream unit re-ran and changed fingerprint).
+       MarkedPo,
+   }
+
+   fn mark_dependee_outdated(&mut self, state: PoMarkState, dependee: Dependee) {
+       for depender in self.dependers_of(dependee) {
+           if let Some(old_po) = self.potentially_outdated.remove(&depender) {
+               // Promote PO -> Outdated. If `dependee` itself was counted in `old_po`, decrement by 1.
+               let remaining = match state {
+                   PoMarkState::NotMarkedPo => old_po,
+                   PoMarkState::MarkedPo => old_po - 1,
+               };
+               if remaining == 0 {
+                   self.outdated_ready.push_back(depender);
+               } else {
+                   self.outdated.insert(depender, remaining);
+               }
+           } else if let Some(cur_po) = self.outdated.get_mut(&depender) {
+               if matches!(state, PoMarkState::MarkedPo) {
+                   *cur_po -= 1;
+                   if *cur_po == 0 {
+                       self.outdated.remove(&depender);
+                       self.outdated_ready.push_back(depender);
+                   }
+               }
+           } else if self.status_bits.get(depender) == Status::Clean {
+               // First time touching this unit: mark definitely outdated & propagate PO transitively.
+               self.status_bits.set(depender, Status::MaybeDirty);
+               self.outdated_ready.push_back(depender);
+               self.mark_transitive_dependers_po(depender);
+           }
+       }
+   }
+   ```
+
 2. **Pull + Early-Cutoff Phase (Parallel)**:
    - Worker threads pop units from `outdated_ready` (all guaranteed to have `po_deps == 0`, meaning all their upstream dependencies are already settled!).
+   - Before dispatching a wave of `outdated_ready` units, the coordinator resets ONLY those units' `UnitSlot`s to `Unstarted` (incrementing the 53-bit generation counter) during the quiescent wave boundary.
    - After re-analyzing `unit` and computing its new output fingerprint `new_fp`:
      - **Case A — Fingerprint Unchanged (Early Cutoff!)**:
        - Call `mark_po_dependee_up_to_date(dependee)`:
@@ -1240,13 +2272,151 @@ Adapted directly from Zig's `Zcu.zig:3050–3277` (`markDependeeOutdated`, `mark
        - Call `mark_dependee_outdated(MarkedPo, dependee)`:
          - Every depender `d` in `potentially_outdated` is promoted to `outdated[d] = old_po_deps - 1` (and pushed to `outdated_ready` if `0`).
 3. **Mutually Recursive Cycle Breaker (`find_outdated_to_analyze`)**:
-   - If `outdated.is_empty()`: any remaining entries in `potentially_outdated` form closed cycles with zero changed roots — clear `potentially_outdated`, reset their status bits to `Clean`, and finish!
+   - If `outdated.is_empty()` and `outdated_ready.is_empty()`: any remaining entries in `potentially_outdated` form closed cycles with zero changed roots — clear `potentially_outdated`, reset their status bits to `Clean`, and finish!
    - If `outdated_ready` is non-empty: dispatch all ready units in parallel (LPT-ordered)!
    - If `outdated` is non-empty but `outdated_ready` is empty (mutually recursive declarations): select the unit in `outdated ∪ potentially_outdated` with the highest depender fanout (skipping `FnBody` and `ComptimeBlock`), promote it to ready, and analyze it to break the cycle.
 
+#### 5.3.1 Reference Implementation of Early-Cutoff & Cycle-Breaker Passes
+
+```rust
+impl DepGraphInner {
+    /// Called when `dependee`'s newly computed output fingerprint equals its previous
+    /// fingerprint (Case A: Early Cutoff). Propagates cleanliness transitively without
+    /// re-analyzing any downstream unit whose `po_deps` reaches 0!
+    fn mark_po_dependee_up_to_date(
+        &mut self,
+        status_bits: &AtomicBitMap2,
+        dependee: Dependee,
+    ) {
+        let mut worklist: SmallVec<[Dependee; 16]> = SmallVec::new();
+        worklist.push(dependee);
+        while let Some(dep) = worklist.pop() {
+            for depender in self.dependers_of(dep) {
+                if let Some(rem) = self.outdated.get_mut(&depender) {
+                    debug_assert!(*rem > 0);
+                    *rem -= 1;
+                    if *rem == 0 {
+                        self.outdated.remove(&depender);
+                        self.outdated_ready.push_back(depender);
+                    }
+                } else if let Some(po) = self.potentially_outdated.get_mut(&depender) {
+                    debug_assert!(*po > 0);
+                    *po -= 1;
+                    if *po == 0 {
+                        self.potentially_outdated.remove(&depender);
+                        status_bits.set(depender, Status::Clean);
+                        // Early Cutoff cascades to all dependees produced by `depender`!
+                        for produced in self.dependees_produced_by(depender) {
+                            worklist.push(produced);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the next parallel wave of units ready to analyze, or `None` when
+    /// the incremental update has converged.
+    fn next_ready_wave(
+        &mut self,
+        status_bits: &AtomicBitMap2,
+        unit_meta: &[AnalUnit],
+    ) -> Option<Vec<UnitSlotIdx>> {
+        if !self.outdated_ready.is_empty() {
+            return Some(self.outdated_ready.drain(..).collect());
+        }
+        if self.outdated.is_empty() {
+            // Any units still in `potentially_outdated` form closed cycles with zero
+            // changed roots: sweep all of them cleanly back to `Clean (0b00)`.
+            for (u, _) in self.potentially_outdated.drain() {
+                status_bits.set(u, Status::Clean);
+            }
+            return None;
+        }
+        // Mutually recursive declarations: `outdated` is non-empty, `outdated_ready` is empty.
+        // Pick the non-body unit in `outdated ∪ potentially_outdated` with highest depender fanout
+        // so breaking the cycle unblocks the largest number of downstream units at once.
+        let mut best: Option<(UnitSlotIdx, u32)> = None;
+        for &u in self.outdated.keys().chain(self.potentially_outdated.keys()) {
+            let kind = unit_meta[u.0 as usize].kind;
+            if matches!(kind, AnalUnitKind::FnBody | AnalUnitKind::ComptimeBlock) {
+                continue;
+            }
+            let fanout = self.total_depender_fanout(u);
+            if best.map_or(true, |(_, best_f)| fanout > best_f) {
+                best = Some((u, fanout));
+            }
+        }
+        let chosen = best
+            .map(|(u, _)| u)
+            .unwrap_or_else(|| *self.outdated.keys().next().unwrap());
+        self.outdated.remove(&chosen);
+        self.potentially_outdated.remove(&chosen);
+        Some(vec![chosen])
+    }
+}
+```
+
+#### Five Worked End-to-End Incremental Scenarios
+
+##### Scenario 1: Leaf Opaque Function Body Edit (`<= 150 ms` Target)
+
+Developer edits one line inside `fn main()` in `complex/flurry`:
+1. Stage 3–5 re-lowers only `main`'s file into a new `Arc<FileHir>`. `SrcHeaderHash(main)` is unchanged; `SrcBodyHash(main)` changed.
+2. Push marks `outdated_ready = [FnBody(main)]`, `potentially_outdated = { FnVerify(main): 1 }`. All other 2,000+ units stay `Clean (0b00)`.
+3. Wave 1 runs `FnBody(main)` on 1 thread (reading upstream `DeclSig`s and `.flimg` buckets lock-free with zero recomputation).
+4. Wave 2 runs `FnVerify(main)` immediately while `BodyIr(main)` is hot in L2 cache, then drops `BodyIr(main)`.
+5. Total work: **2 `AnalUnit`s** out of the entire workspace + sysroot!
+
+##### Scenario 2: Helper Body Edit with Early Cutoff at `FnSummary`
+
+Suppose `fn helper(x: i32) -> i32` is called by 150 functions `caller_1 .. caller_150`. Developer optimizes `helper`'s internal arithmetic without changing its signature, errors, memory effects, or drop behavior:
+1. Push invalidates `SrcBodyHash(helper)`:
+   - `outdated_ready = [FnBody(helper)]`
+   - `potentially_outdated = { FnVerify(helper): 1, FnVerify(caller_1): 1, ..., FnVerify(caller_150): 1 }`
+   - Notice that `FnBody(caller_1 .. caller_150)` are **NEVER even marked PO** because `helper` is opaque and callers' `FnBody` units subscribe only to `DeclSig(helper)`!
+2. Wave 1 runs `FnBody(helper)` → produces new `BodyIr(helper)` → promotes `FnVerify(helper)` to `outdated_ready`.
+3. Wave 2 runs `FnVerify(helper)` → computes new `FnVerificationSummary(helper)` → hashes to the **exact same 128-bit fingerprint** as before!
+4. Case A fires `mark_po_dependee_up_to_date(FnSummary(helper))`: all 150 `FnVerify(caller_i)` decrement `po_deps: 1 -> 0` and flip directly back to `Clean (0b00)` in ~5 µs!
+5. Total units re-analyzed: **2** (`FnBody(helper)` + `FnVerify(helper)`), instead of 152!
+
+##### Scenario 3: Helper Body Edit That *Changes* `FnVerificationSummary`
+
+Same 150 callers, but now developer modifies `helper` so it performs a newly tracked heap/reachability mutation that changes `FnVerificationSummary(helper)`:
+1. Waves 1–2 run `FnBody(helper)` and `FnVerify(helper)`.
+2. `new_fp != old_fp` → Case B fires `mark_dependee_outdated(MarkedPo, FnSummary(helper))`.
+3. All 150 `FnVerify(caller_i)` transition from `potentially_outdated(1)` to `outdated_ready` (still `FnBody(caller_i)` stays `Clean`—only `FnVerify` runs!).
+4. Wave 3 dispatches all 150 `FnVerify(caller_i)` in parallel across all cores!
+
+##### Scenario 4: Struct Private Field Reorder vs Field Type Change
+
+```flurry
+struct PacketHeader {
+    version: u8,
+    flags: u8,
+    length: u16,
+}
+```
+
+- **Edit A (reorder `flags` and `version`, same types)**:
+  - `NominalHeader(PacketHeader)` changes field order → `NominalLayout(PacketHeader)` recomputes field offsets (`version` offset `0 -> 1`, `flags` offset `1 -> 0`), while `size_of == 4` and `align_of == 2` stay unchanged.
+  - Functions calling `h.version` re-lower offsets in `CodegenUnit`; `ConstVal`s reading only `size_of(PacketHeader)` cut off cleanly if size/align dependee is unchanged.
+- **Edit B (add comment or edit an `impl PacketHeader` method body)**:
+  - Neither `SrcHeaderHash(PacketHeader)`, `NominalHeader(PacketHeader)`, nor `NominalLayout(PacketHeader)` changes! Zero struct consumers are touched.
+
+##### Scenario 5: Mutually Recursive Declarations & Cycle Breaker
+
+Suppose `struct A { b: *B }` and `struct B { a: *A }` both live in `src/graph.fl`, and developer edits a field type on `A`:
+1. `NominalHeader(A)` is marked `outdated_ready` (from `SrcHeaderHash(A)`).
+2. `NominalHeader(B)` depends on `NominalHeader(A)` AND `NominalHeader(A)` depends on `NominalHeader(B)`, so both have mutual PO edges (`po_deps > 0`).
+3. If `outdated_ready` drains while `outdated` still contains `{NominalHeader(A)}`, `find_outdated_to_analyze` selects the highest-fanout non-body unit in `outdated ∪ potentially_outdated` (`NominalHeader(A)`), promotes it to `outdated_ready`, re-analyzes it, and lets the PO refcounts drain cleanly to completion.
+4. Conversely, if an edit touched an upstream dependency that cut off early before reaching the `{A, B}` cycle, `outdated` is empty while `potentially_outdated` still holds `{NominalHeader(A): 1, NominalHeader(B): 1}`; step 3 detects `outdated.is_empty()` and sweeps both back to `Clean (0b00)` with zero re-analysis!
+
+---
+
 ### 5.4 CSR + High-Bit Single-Edge Inline Disk Snapshot
 
-When persisting incremental state to disk (`.flimg` / workspace incremental cache, per `dod-and-parallelism.md` §1.3), the live pooled `DepEntry` linked lists are compacted into a zero-copy **Compressed Sparse Row (CSR)** reverse-dependency section:
+When persisting incremental state to disk (`.flimg` / workspace incremental cache, per [dod-and-parallelism.md](../dod-and-parallelism.md) §1.3), the live pooled `DepEntry` linked lists are compacted into a zero-copy **Compressed Sparse Row (CSR)** reverse-dependency section:
 
 ```rust
 #[repr(C)]
@@ -1265,6 +2435,85 @@ pub struct CsrDepSnapshotHeader {
 //     Dependers live in `edges[offsets[i] .. next_non_inline_offset]`.
 ```
 
+#### Worked Binary Layout & Zero-Copy Decode Routine
+
+Consider 4 dependees in a small module:
+- Dependee `0` (`SrcBodyHash(main)`) has **1 depender**: `UnitSlotIdx(42)` → **inlined** as `0x8000_0000 | 42`!
+- Dependee `1` (`DeclSig(helper)`) has **3 dependers**: `[UnitSlotIdx(10), UnitSlotIdx(11), UnitSlotIdx(42)]` → stored in `edges[0..3]`, `offsets[1] = 0`.
+- Dependee `2` (`SrcBodyHash(helper)`) has **1 depender**: `UnitSlotIdx(7)` → **inlined** as `0x8000_0000 | 7`!
+- Dependee `3` (`ConstVal(LIMIT)`) has **2 dependers**: `[UnitSlotIdx(5), UnitSlotIdx(10)]` → stored in `edges[3..5]`, `offsets[3] = 3`.
+- Sentinel `offsets[4] = 5` (`edge_count`).
+
+```text
+offsets[0..5]:  [ 0x8000_002A,  0,  0x8000_0007,  3,  5 ]
+                     ▲          │       ▲         │   │
+                  inline(42)    │   inline(7)     │   └── end sentinel
+                                ▼                 ▼
+edges[0..5]:                 [ 10, 11, 42,       5, 10 ]
+```
+
+Exact decode routine on an `mmap`'d `.flimg` / workspace cache (zero heap allocations):
+
+```rust
+#[inline]
+pub fn csr_dependers<'a>(
+    offsets: &'a [u32],
+    edges: &'a [u32],
+    dependee_idx: usize,
+    inline_buf: &'a mut [u32; 1],
+) -> &'a [u32] {
+    let raw = offsets[dependee_idx];
+    if (raw & 0x8000_0000) != 0 {
+        inline_buf[0] = raw & 0x7FFF_FFFF;
+        return inline_buf;
+    }
+    let start = raw as usize;
+    // Scan forward to the next non-inlined entry (or the final sentinel `offsets[dependee_count]`).
+    // Because inlined entries do not consume slots in `edges[]`, the next non-inlined entry
+    // holds the exact exclusive end offset!
+    let mut k = dependee_idx + 1;
+    while (offsets[k] & 0x8000_0000) != 0 {
+        k += 1;
+    }
+    let end = offsets[k] as usize;
+    &edges[start..end]
+}
+```
+
+**Why the single-edge inline optimization pays off**: In real Flurry workspaces, over 70% of dependees (`SrcBodyHash(f)` for every opaque function, `NominalLayout` of private structs, `ModuleExport` of leaf helpers) have **exactly one** depender. Inlining that single `UnitSlotIdx` into `offsets[i]` eliminates >70% of secondary pointer chases into `edges[]` and cuts disk snapshot size by ~35%.
+
+#### 5.4.1 Cold-Start CLI Hydration vs. Resident `luna` Daemon Mode
+
+Because `luna` runs both as a one-shot CLI (`luna check` / `luna build`) and as a resident multi-package daemon, `Fcu` and `DepGraph` support both execution lifecycles over the exact same data model:
+
+| Lifecycle Aspect | One-Shot CLI Incremental (`luna check`) | Resident `luna` Daemon (In-Memory `Fcu`) |
+|---|---|---|
+| **Upstream Sysroot & Deps** | Zero-copy `mmap` of immutable `.flimg` files (`0..upstream_pkg_count`) | Already mapped in `Fcu::packages` (zero re-`mmap` across edits) |
+| **Previous Workspace State** | `mmap` previous workspace `.flimg` + CSR `DepGraph` snapshot; hydrate only dirty subgraphs into mutable `DepEntry` pool | Live `DepGraphInner` already resident in memory (zero disk read!) |
+| **Epoch Transition** | Re-parse/re-lower modified `FileId`s into new `Arc<FileHir>`, run Push phase over CSR/live `DepGraph` | Acquire exclusive `&mut Fcu` at quiescent barrier, swap changed `Arc<FileHir>`, run Push phase |
+| **`UnitSlot` Reset** | Only dirty `outdated_ready` units start as `Unstarted`; clean units stay `Done` backed by `.flimg` | `Fcu::units.reset_slots(&mut fcu, &dirty_wave)` transitions ONLY dirty units back to `Unstarted` with incremented 53-bit generation |
+| **Persistence on Exit** | Compact updated `DepGraph` to CSR snapshot + emit updated workspace `.flimg` | Asynchronous background flush to disk on idle; immediate diagnostic return to IDE/LSP |
+
+### 5.5 Incremental Soundness Edge Cases & Invalidation Pitfalls
+
+Five subtle incremental-compilation failure modes are explicitly prevented by the `Fcu` + `DepGraph` contract:
+
+1. **Deleted or Renamed Declarations**:
+   - When a file edit removes `pub fn foo()` from module `M`, Stage 4/5 notices `foo`'s `DeclId` is absent in the updated `FileHir`.
+   - Before running the Pull phase, the coordinator marks `ModuleExport { module: M, name: "foo" }` outdated (`Some(DeclId) -> None`), unlinks all stale `DepEntry` chains owned by `foo`'s retired `AnalUnit`s into `free_entries`, removes `foo`'s buckets from `DiagnosticStore`, and lets Push-Pull propagate the removal to every unit that previously imported or called `M.foo`.
+2. **Negative Dependencies Inside Rolled-Back Speculative Probes**:
+   - Suppose `UnitElab` probes candidate #1 under `AttemptMode::Probe`, queries `pt.ensure_impl_bucket(Trait, Head)` (which returns an empty slice), and rolls back candidate #1 before succeeding with candidate #2.
+   - Because `UnitElab::dep_sink` is **NOT** truncated by `LocalUndoLog::rollback()`, `Dependee::ImplSet { Trait, Head }` remains recorded on the unit. If a later edit adds an `impl Trait for Head`, this unit is guaranteed to be re-analyzed so ambiguity or candidate-selection changes are never missed!
+3. **Failed Units Recovering After Upstream Fixes**:
+   - If `FnBody(A)` fails (`Tag::Failed` or `Tag::TransitiveFail`) after observing `DeclSig(B)` and `NominalHeader(S)`, `UnitElab` still flushes `dep_sink` into `DepGraph` before exiting (§2.4.1 Step 6).
+   - When the developer subsequently fixes `B` or `S`, Push invalidation immediately finds `FnBody(A)` in `DeclSig(B)`'s doubly-linked depender list, schedules `FnBody(A)` into `outdated_ready`, and clears the stale diagnostic once `A` compiles cleanly.
+4. **Pure Comptime Memo Hits Preserving Transitive Dependencies**:
+   - A cache hit in `Fcu::comptime_memo.pure_calls` (§2.2.6) copies the stored `PureMemoEntry::deps` slice into the caller's `dep_sink`. Therefore, editing any constant or helper `comptime fn` inside a memoized pure computation invalidates BOTH the unit that populated the memo AND every unit that hit the memo cache.
+   - During a quiescent epoch transition, any `pure_calls` entry whose `deps` contains a changed `Dependee` is evicted before the new Pull wave starts.
+5. **Unidirectional Upstream `.flimg` Isolation**:
+   - Upstream packages (`0..upstream_pkg_count`) can NEVER depend on downstream workspace packages ([incremental-architecture.md](../incremental-architecture.md)).
+   - If an upstream workspace library crate is rebuilt and produces a new `.flimg`, the downstream workspace compares exported `Dependee` fingerprints (`DeclSig`, `NominalHeader`, `NominalLayout`, `ImplSet`, `FnSummary`, `ModuleExport`) between the old and new upstream `.flimg` headers and feeds ONLY the changed exported dependees into Push invalidation—so an upstream body refactor that preserves exported headers and `FnVerificationSummary`s triggers **zero** downstream re-elaboration!
+
 ---
 
 ## 6. Eliminated Legacy Plumbing & Resource Budget
@@ -1274,7 +2523,7 @@ pub struct CsrDepSnapshotHeader {
 | Legacy File / Type | Approximate LOC | Why 100% Eliminated |
 |---|---:|---|
 | `compiler/elaboration/src/program/parallel.rs` (`fork_for_worker`, `WorkerDelta`, `IdRemapper`, `SharedOpenCache`, `SyncHirPackage`, `SyncBaseChecker`, `merge_delta_into_main`) | **3,638 LOC** | Replaced by ~450 LOC of `UnitTable` + `WaitGraph` + `WorkStealingPool` — single unified code path for `1..=N` threads! |
-| `compiler/elaboration/src/program/world_cache.rs` (`UpstreamDeclarationWorld`, `PrebakedWorldIndices`, `OwnerRange`, Phase A/B hydration codec) | **2,755 LOC** | Replaced by zero-copy `mmap` `.flimg` upstream packages (`04-downstream-no-package.md`) + demand-driven `Fcu` |
+| `compiler/elaboration/src/program/world_cache.rs` (`UpstreamDeclarationWorld`, `PrebakedWorldIndices`, `OwnerRange`, Phase A/B hydration codec) | **2,755 LOC** | Replaced by zero-copy `mmap` `.flimg` upstream packages ([04-downstream-no-package.md](04-downstream-no-package.md)) + demand-driven `Fcu` |
 | `compiler/elaboration/src/program/incremental.rs` (`CachedUpstreamBodies`, `FLUB` v5 cold body index, cursor-matching side-effect replay) | **3,504 LOC** | Replaced by `.flimg` + `DepGraph` PO early-cutoff (no global cursor coupling!) |
 | `compiler/elaboration/src/program/checking_attempts.rs` (`UndoMatchPlans`, `UndoBTreeMap`, `UndoBTreeSet`, `UndoHashSet`, 7-layer global checkpointing) | **~1,100 LOC** | Replaced by ~250 LOC `UnitElab::LocalUndoLog` |
 | `compiler/elaboration/src/program/generated_functions.rs` (`GeneratedFunctions::next`, `fork_shared`, `replay_bundle`) | **374 LOC** | Replaced by `OpenInstanceTable` (content-addressed Hole-normalized) |
@@ -1282,11 +2531,26 @@ pub struct CsrDepSnapshotHeader {
 | `compiler/hir/src/lib.rs::Package::lazy_bodies` & whole-world HIR merge (`hir::definitions::fork_package`) | **~600 LOC** | Replaced by per-file immutable `HirStore` (`Arc<FileHir>` / `.flimg`) |
 | **Total Legacy Concurrency/Caching Plumbing Removed** | **~12,400 LOC** | Replaced by ~1,800 LOC of clean, composable, zero-divergence FCU infrastructure |
 
+#### Replacement Module Map (~1,800 LOC Total)
+
+| New FCU Module | Approx. LOC | Single Responsibility |
+|---|---:|---|
+| `fcu/src/unit_table.rs` | ~320 LOC | 16B `UnitSlot`, `UnitTable`, `InFlightGuard`, intrusive `WaitNode` futex park/wake |
+| `fcu/src/wait_graph.rs` | ~180 LOC | `WaitGraph` (128-thread matrix), cross-thread cycle walk, `u_min` canonicalization |
+| `fcu/src/scheduler.rs` | ~220 LOC | LPT `hir_body_weight` enqueue, Chase-Lev deques, cooperative root-only stealing |
+| `fcu/src/decl_table.rs` | ~280 LOC | `ChunkedOnceSlab<T>`, `OnceSlot<T>`, `DenseDeclTable`, provenance `synth_map` |
+| `fcu/src/open_instances.rs` | ~160 LOC | Hole-canonical `OpenInstanceKey`, 64-way sharded `OpenInstanceTable` |
+| `fcu/src/dep_graph.rs` | ~390 LOC | 16B pooled `DepEntry`, `AtomicBitMap2`, PO refcount Early Cutoff, CSR disk codec |
+| `fcu/src/local_undo.rs` | ~250 LOC | `UnitElab::LocalUndoLog`, `UndoCheckpoint`, `UndoOp`, non-replayable comptime guard |
+| **Total New Concurrency & Query Core** | **~1,800 LOC** | **~6.9x net code reduction** with strictly stronger determinism and soundness |
+
+---
+
 ### 6.2 Memory & Concurrency Budget (`complex/flurry`, 8–16 Cores)
 
 | Component | Old `Checker` + `parallel.rs` (`complex/flurry`) | New `Fcu` Architecture (`complex/flurry`) | Reduction |
 |---|---:|---:|---:|
-| Semantic Types / Values | ~2.8 GB (`Arc<Term>` / `Box<Term>` heap trees + copies) | ~65 MB (`SemanticPool`, `01-semantic-pool.md`) | **43x** |
+| Semantic Types / Values | ~2.8 GB (`Arc<Term>` / `Box<Term>` heap trees + copies) | ~65 MB (`SemanticPool`, [01-semantic-pool.md](01-semantic-pool.md)) | **43x** |
 | HIR Storage | ~620 MB (merged `hir::Package` + materialized upstream bodies) | ~18 MB (workspace `FileHir`s + `mmap` sysroot `.flimg` demand-paged) | **34x** |
 | Declaration Catalogs | ~480 MB (40+ `BTreeMap<OwnerId,_>` + `CowArc` forks across workers) | ~14 MB (`DenseDeclTable` SoA slabs, 1 shared copy!) | **34x** |
 | Per-Thread Handle & Scratch (16 threads) | ~1.4 GB (16 forked `Checker`s + `WorkerDelta`s + `GeneratedFunctions` clones) | `16 × (64B PerThread + ~2 MB reusable BumpArena)` = **~32 MB** | **44x** |
@@ -1295,16 +2559,176 @@ pub struct CsrDepSnapshotHeader {
 | `DepGraph` + `UnitTable` + Indices | ~180 MB (`BTreeMap` indices + `PushPullEngine` strings) | ~16 MB (16B pooled `DepEntry` + 2-bit bitmap + SwissTable indices) | **11x** |
 | **Total Peak RSS (`luna check` cold)** | **8.06 GB** | **~181 MB** (well inside `<= 500 MB` budget!) | **44x** |
 
+#### Streaming `BodyIrBudget` Enforcement & Thread Scaling
+
+1. **In `luna check` mode (`<= 24 MB` peak in-flight)**:
+   - Every worker thread executes `AnalUnit::FnBody(f)` → `AnalUnit::FnVerify(f)` back-to-back on the same core while `BodyIr(f)` sits hot in L2/L3 cache.
+   - As soon as `FnVerify(f)` publishes its 80-byte `FnVerificationSummary` to `Fcu::decls.verify_summaries[f]` (and provided `f` is not pinned as a hot transparent `comptime fn` / `inline fn` needed by other units), `BodyIrStore::release(body_ref)` immediately reclaims `BodyIr(f)`'s slab pages.
+   - At 16 concurrent worker threads, at most ~16–32 bodies are simultaneously resident in memory (average ~40–120 KB per `BodyIr`), keeping peak in-flight `BodyIr` storage strictly `<= 24 MB`.
+2. **In `luna build` / `luna test` mode (`<= 64 MiB` cap)**:
+   - `BodyIr` is retained only until its owning `CodegenUnit` lowers it to `Iir` -> LLVM IR.
+   - `BodyIrBudget` tracks live bytes with a single relaxed `AtomicUsize`; if live `BodyIr` approaches `64 MiB`, the scheduler prioritizes ready `CodegenUnit` tasks ahead of spawning new `FnBody` tasks, acting as automatic backpressure so even multi-million-line packages never spike RSS!
+3. **Why Latency Drops >20x (`22.51s` → `<= 1.1s` cold, `<= 150 ms` dirty-leaf)**:
+   - **Single-thread CPU efficiency (~6–7x)**: Eliminating `Arc<Term>` heap trees, 40+ `BTreeMap` pointer chases, 24,228 `prepare_required_root` miniature-package rebuilds, 19x `nir::Package::clone()`, and 2%-hit-rate open re-elaboration removes >80% of raw CPU instructions and LLC cache misses.
+   - **Multi-core parallel efficiency (~3–4x additional scaling over legacy `parallel.rs`)**: Eliminating eager pre-warming, worker `Checker` forks, `mutated_global_world` single-thread fallbacks, and sequential `IdRemapper` merging lifts parallel scalability from ~0.62 to >0.96 across 8–16 cores, while cooperative work-stealing (§4.4) prevents core stalls during contention.
+   - **Dirty-leaf incrementality (`<= 150 ms`)**: Zero-copy `.flimg` sysroot loading + per-file `FileHir` + `DepGraph` PO Early Cutoff means editing one leaf function touches only 2 `AnalUnit`s (`FnBody` + `FnVerify`) instead of re-hydrating and merging the whole world.
+
+---
+
 ### 6.3 Cross-Document Constraints & Handoff Contracts
 
-1. **Contract with `01-semantic-pool.md`**:
+```text
+  Stage 3–5 (Per-File)       Layer 1–3 Elaboration              Downstream Streaming (04)
+  ────────────────────       ─────────────────────              ─────────────────────────
+  FileHir / .flimg mmap ───► Fcu::hir + DenseDeclTable ───┐
+                                  │                       │
+                             PerThread<'fcu>              ├───► AnalUnit::FnVerify
+                                  │                       │      ├─ reads BodyIr (hot in L2!)
+                             UnitElab<'pt>                │      ├─ emits FnVerificationSummary
+                              ├─ InferenceArena (bump)    │      └─ drops BodyIr (luna check)
+                              ├─ LocalUndoLog             │
+                              ├─ ComptimeSlots (03) ◄─────┤───► ComptimeVm v2 (03)
+                              └─ BodyIrBuilder (03) ──────┘      └─ direct Fcu + PerThread!
+                                                                      │
+                                                                 AnalUnit::CodegenUnit
+                                                                  └─ BodyIr -> Iir -> LLVM / .flimg
+```
+
+1. **Contract with [01-semantic-pool.md](01-semantic-pool.md)**:
    - `SemanticPool::intern` takes `tid: ThreadId` from `PerThread<'fcu>` for lock-free thread-local chunk appends.
    - `InferenceTerm` with `MetaId` unification variables lives strictly in `UnitElab::inf` (`BumpArena`) and MUST freeze to `TermId` before writing to any `Fcu` slab (`DenseDeclTable`, `OpenInstanceTable`, `ComptimeMemoTable`).
    - `OpenInstanceKey` canonicalizes all call-site `RuntimeId`s to de Bruijn `Hole(u16)` so `OpenInstanceTable` deduplicates allocator-parameterized instantiations across call sites without conflating `TypeRef { core, env }`.
-2. **Contract with `03-body-ir-and-comptime.md`**:
+2. **Contract with [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md)**:
    - `ComptimeVm` operates directly on `pt: &mut PerThread<'fcu>` and `UnitElab::comptime_slots` — zero `nir::Package` staging, zero comptime pointers.
    - Pure comptime calls record `Dependee`s into `pt.dep_sink` and memoize into `Fcu::comptime_memo`.
    - `BodyIr` owns unit-local `match_plans`, `pattern_infos`, `expansion_sources`, and `env_params`, eliminating all global `Checker` side tables.
-3. **Contract with `04-downstream-no-package.md`**:
+3. **Contract with [04-downstream-no-package.md](04-downstream-no-package.md)**:
    - `AnalUnit::FnVerify(target)` runs immediately after `AnalUnit::FnBody(target)` (or `OpenInstance`) on the same worker thread, producing `FnVerificationSummary` stored in `Fcu::decls.verify_summaries[decl]` and immediately releasing `BodyIr` in `luna check` mode.
    - Upstream `.flimg` archives map directly into `Fcu::hir`, `Fcu::pool`, `Fcu::decls`, `Fcu::impl_index`, and `Fcu::deps` (CSR snapshot) with zero deserialization and zero eagerly elaborated upstream declarations.
+
+---
+
+### 6.4 Architectural Boundary & Rejection Cases
+
+To prevent regressions into legacy patterns or violations of Flurry's normative language semantics ([AGENTS.md](../../../AGENTS.md)), the following twelve boundary conditions are strict invariants of the FCU concurrency engine:
+
+| # | Forbidden Pattern / Violation | Why It Breaks Soundness or Determinism | Enforcement Mechanism |
+|---:|---|---|---|
+| 1 | Writing an unfrozen `InferenceTerm` / `MetaId` into `Fcu::decls`, `OpenInstanceTable`, or `ComptimeMemoTable` | `MetaId` indices belong exclusively to a stack-local `UnitElab::inf` bump arena; leaking one causes cross-thread aliasing and dangling unification state | Type-level separation: `Fcu` APIs accept ONLY `TermId` (never `InferenceTerm`) |
+| 2 | Inserting a block-local `impl` or `loose` comptime `impl` into `Fcu::impl_index` | Breaks lexical visibility frontiers and creates schedule-dependent trait resolution across parallel workers | `FrozenImplIndex` accepts writes ONLY from `AnalUnit::ImplBucket`; local impls live strictly in `UnitElab::local_defs.local_impl_overlay` |
+| 3 | Executing `meta.compilation.err`, host I/O, or committed builder publication while `UnitElab::undo.in_speculative_probe()` is true | Failed candidate probes would emit spurious errors or pollute `DenseDeclTable::synth_map` before the winning candidate is selected | `LocalUndoLog::assert_replayable()` returns `SpeculativeNonReplayable` blocker to candidate solver |
+| 4 | Restoring `UnitBudgets` (`alias_expr_budget`, `optional_probe_budget`, `lexical_dep_steps`) during `LocalUndoLog::rollback()` | Allows exponentially nested failing probes to execute unbounded work without exhausting fuel | `UnitBudgets` is explicitly excluded from `UndoCheckpoint` |
+| 5 | Conflating two `TypeRef { core, env }` values with identical `core: TermId` but distinct `env: RuntimeEnvId` | Violates Flurry's runtime-dependent type soundness (e.g., swapping `Vec`s owned by two different arena allocators) | `OpenInstanceTable` deduplicates body elaboration by `core`, while `UnitElab` type equality checks **both** `core` AND `env` |
+| 6 | Branching on `if num_threads > 1` anywhere in elaboration, comptime, verification, or codegen | Causes single-threaded and multi-threaded paths to drift silently over time | Zero `if parallel` branches; `-j 1` runs `Fcu` + `PerThread(tid=0)` + `UnitTable` verbatim |
+| 7 | Stealing Stratum 0/1 units (`DeclSig`, `ConstVal`, `ImplBucket`, `ComptimeBlock`) inside `try_steal_ready_unit()` | Could allow a stolen unit to close a hidden dependency cycle with a paused outer unit while `waiting_on` is temporarily cleared | Work-stealing queues accept ONLY Stratum 2/3 roots (`FnBody`, `FnVerify`, `CodegenUnit`) |
+| 8 | Hashing or sorting by raw `TermId.0` in `dependee_fingerprints`, diagnostics, LLVM symbols, or `.flimg` | Raw `TermId` encodes `(tid << shift) \| local_idx`, which varies with thread scheduling | Structural hashing (`StableDefHash128`) for fingerprints; deterministic `DeclId`/span sorting for outputs |
+| 9 | Reading `Fcu::decls.*` slabs directly without calling `pt.ensure_*()` | Skips both the `UnitSlot` `Acquire` happens-before barrier (UB/data race!) and `DepGraph` edge recording (broken incrementality!) | Private `ChunkedOnceSlab` getters; public access exclusively through `PerThread::ensure_*()` + debug `state == 1` assert |
+| 10 | Resetting a `UnitSlot` from `Done` back to `Unstarted` while worker threads are active | Violates the single-flight monotonicity invariant and risks ABA on in-flight waiters | `UnitTable::reset_for_next_epoch(&mut self)` requires exclusive `&mut Fcu` at quiescent barrier |
+| 11 | Simulating `comptime` mutable `self` with raw comptime pointers (`*self`, `.ref`, `.*`) | Violates Flurry's no-comptime-pointers rule; comptime storage must remain isolated and rollback-safe | `UnitElab::comptime_slots` implements indexed value-reference cells (`ComptimeSlots`) with `LocalUndoLog` marks |
+| 12 | Adding special-case `DeclId` / name checks for `Tuple` or `meta.List<Type>` in `AnalUnit::DeclSig` or `OpenInstanceKey` | Violates Flurry's generic `NormalForm` semantics and hides compiler bugs that affect user-defined variadic normal forms | `Tuple` uses the standard `pure comptime fn<...Es: meta.List<Type>> -> Type` binding with zero special-cased query paths |
+
+#### Idiomatic Flurry Boundary Examples Exercising These Contracts
+
+##### Boundary Example A: Shared `TermId` Core with Distinct `RuntimeEnvId` (MUST Be Rejected)
+
+```flurry
+use std.prelude.*;
+use std.mem;
+
+-- Two Vec values backed by distinct arena allocators share the exact same
+-- Hole-canonical TermId core in SemanticPool and share one OpenInstanceId for `.push`,
+-- yet their full TypeRef { core, env } types are strictly incompatible!
+fn reject_mismatched_allocators(
+    arena_a: *mem.ArenaAllocator,
+    arena_b: *mem.ArenaAllocator,
+) -> !mem.AllocErr void {
+    var va = std.collections.Vec<u32, .A = mem.ArenaAllocator, .allocator = arena_a>.new();
+    var vb = std.collections.Vec<u32, .A = mem.ArenaAllocator, .allocator = arena_b>.new();
+    va.push(1)!;
+    vb.push(2)!;
+
+    -- REJECTED: TypeRef { core: Vec<u32, ArenaAllocator, Hole(0)>, env: [arena_a] }
+    --        != TypeRef { core: Vec<u32, ArenaAllocator, Hole(0)>, env: [arena_b] }
+    va = vb;
+}
+```
+
+##### Boundary Example B: Algebraic Effect Handler Isolation in `UnitElab::effects`
+
+```flurry
+-- Algebraic effect declarations and scoped handlers stay 100% inside the unit-local
+-- effect frame stack and roll back cleanly via RestoreEffect during speculative probing.
+effect emit(value: u32) -> void;
+
+fn produce_two() -> #emit void {
+    emit(10)#;
+    emit(20)#;
+}
+
+fn collect_sum() -> u32 {
+    var total: u32 = 0;
+    produce_two()# {
+        emit(v) => {
+            total = total + v;
+            resume ();
+        },
+    };
+    total
+}
+```
+
+##### Boundary Example C: Comptime Value-Reference `self` via `ComptimeSlots` (Zero Comptime Pointers)
+
+```flurry
+-- Valid: comptime method mutates `self` by value-reference semantics backed by
+-- ComptimeSlots (no comptime pointers, rollback-safe under LocalUndoLog).
+struct Counter {
+    count: usize,
+}
+
+comptime impl Counter {
+    comptime fn bump(self, delta: usize) -> usize {
+        self.count = self.count + delta;
+        self.count
+    }
+}
+
+const FINAL_COUNT: usize = comptime {
+    var c = Counter { count: 0 };
+    let _ = c.bump(3);
+    c.bump(4)
+};
+```
+
+##### Boundary Example D: Generic Normal-Form Uniformity (No Special-Casing `Tuple` or `meta.List<Type>`)
+
+```flurry
+-- User-defined normal-form type constructor using the exact same variadic
+-- `...Es: meta.List<Type>` mechanism as builtin `Tuple`.
+-- Under Fcu, both pass through identical DeclSig, SemanticPool,
+-- and ComptimeMemoTable paths with zero name-based special cases.
+pure comptime fn PairBox<...Es: meta.List<Type>> -> Type {
+    Tuple<.Es = Es>
+}
+```
+
+---
+
+### 6.5 Implementation & Concurrency Verification Checklist
+
+Every stage of the FCU concurrency engine implementation must pass five concrete verification gates before cutover:
+
+1. **Memory-Ordering & Concurrency Model Checking**:
+   - Run `loom` (exhaustive thread-interleaving model checking) on `UnitSlot` (`Unstarted -> InProgress -> Done/Failed/Poisoned` + intrusive `WaitNode` push/wake + `InFlightGuard` panic unwinding) and `ChunkedOnceSlab::ensure_chunk` / `publish` / `get_published`.
+   - Run `miri` on `UnitElab::bump` (`BumpSlabLease` reset and reuse), `OnceSlot<T>` (`UnsafeCell<MaybeUninit<T>>`), and `DepGraphInner` doubly-linked unlink/recycle operations to prove zero undefined behavior and zero aliasing violations.
+2. **Cross-Thread Deadlock & Cycle Stress Tests**:
+   - Stress-test 2-node, 3-node, and 8-node cycles across `ConstVal`, `NominalLayout`, `AliasDef`, and `DeclSig` under 1, 2, 4, 8, and 16 worker threads with randomized start barriers, asserting zero hangs and byte-identical canonical diagnostics anchored on `u_min`.
+   - Stress-test cooperative stealing (`MAX_STEAL_NESTING = 8`) with synthetic slow `ImplBucket` / `ConstVal` units and 500 concurrent `FnBody` tasks, verifying no false cycle reports and no `DepGraph` edge leakage across stolen units.
+3. **Zero-Divergence Differential Oracle (`-j 1` vs `-j N`)**:
+   - Compile `builtin`, `meta`, `build`, `attrs`, `std`, `verification`, and `complex/flurry` with `luna check -j 1`, `luna check -j 4`, and `luna check -j 16`, verifying bit-identical diagnostics, warnings, `FnVerificationSummary` hashes, and `.flimg` payloads.
+4. **Incremental Early-Cutoff Soundness Oracle**:
+   - Apply a fuzzing/mutation harness of single-file edits (whitespace, opaque body edits, helper summary-preserving vs summary-changing edits, wildcard `use M.*` non-colliding vs colliding additions, struct field reorders, `build.*` key toggles) and verify on every edit that incremental `luna check` produces **100% identical** diagnostics and outputs to a fresh cold `luna check --no-cache`, while asserting that Early Cutoff bounds the number of re-analyzed `AnalUnit`s to the theoretical minimum.
+5. **Performance & Memory Budget Gates (`complex/flurry`, 8–16 Cores)**:
+   - Cold `luna check`: wall time `<= 1.1s`, peak RSS `<= 500 MB` (target ~181 MB), `BodyIr` peak in-flight `<= 24 MB`.
+   - Dirty-leaf `luna check`: wall time `<= 150 ms`, `<= 2` `AnalUnit`s re-analyzed on opaque leaf body edits.
+   - `OpenInstanceTable` cache hit rate on `quote .allocator` containers (`Vec`, `String`, `JsonDoc`): `>= 90%`.

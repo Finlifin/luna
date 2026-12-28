@@ -1,38 +1,70 @@
-# 效应限定类型
+# Effect-Qualified Types
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/effect-type.md)
 
-效应限定描述计算可以请求哪些操作，以及这些请求对应的处理层。这一机制源自代数效应（algebraic effects）的研究：将副作用建模为可被外部处理器拦截和解释的请求，从而在保持纯函数式推理的同时支持受控的副作用。效应限定记录允许行为，不逐次统计执行轨迹。
+## Introduction
 
-同一个操作可以调用多次并使用同一处理器；嵌套处理器则可能需要同名标签的多个层次。
+An **effect-qualified type** (`#E T`) describes which effect operations a computation is permitted to request and which handler layers answer those requests. Grounded in algebraic effects, this mechanism models side effects as typed requests intercepted and interpreted by enclosing handlers—combining structured, composable control flow with static tracking of effect permissions.
 
-## 语法
+Crucially, an effect qualifier records the **permitted effect environment (layers)**, not a dynamic execution trace counting how many times an operation is called:
 
-~~~text
+- Calling the same effect operation multiple times within one computation uses the **same** handler layer.
+- Nesting handlers for the same effect label creates **distinct ordered layers** (occurrences) so an inner handler can forward requests outward to an enclosing handler without triggering infinite self-recursion.
+
+## Syntax
+
+```text
 effect_type -> #expr expr
 effect_handle -> expr# { case_arm* }
 perform_effect -> expr#
-~~~
+```
 
-独立 effect 声明与操作签名沿用全局语法。effect enum 的 E 引用整组独立操作，E.v 引用其中一项；各项采用操作签名。Comp(E,A) 是内部记号，表示允许行 E 下产生 A 的计算。
+Standalone `effect` declarations (`effect op(...) -> R;`) and grouped `effect enum` declarations follow the global grammar:
 
-## 正式定义
+- For an `effect enum E { ... }`, `E` refers to the entire group of independent operations declared inside `E`, while `E.v` refers to one individual operation `v` with its own operation signature.
+- In internal specification notation, `Comp(E, A)` denotes a computation permitted to perform effect row `E` and producing result type `A`.
 
-效应标签按完整独立操作实例区分。分组用于组织操作，不把整组自动变成一个不可分割标签。相同声明但不同参数实例的身份按参数关系判断。
+## Formal Specification
 
-行采用 scoped labels：不同标签在已证明不等时交换，同标签 occurrence 保序。这一设计来源于行类型效应系统中对多层 handler 的需求——传统集合行无法区分同一效应的多层嵌套处理，而 scoped labels 通过保持 occurrence 顺序解决了这一问题。#a #a T 保留两层 a；空效应限定消去。
+### Operation Identity and Grouping
 
-同类前缀按行连接保留层次。顺序组合计算则在共同允许行下检查，不按调用次数连接行。这是两个不同操作。
+- **Identity by complete operation instance**: Each effect label in a row is identified by its complete, standalone operation instance.
+- **Grouping is organizational, not indivisible**: Declaring operations inside an `effect enum` organizes related operations together, without collapsing them into a single indivisible label. Individual operations within a group may still be handled or propagated independently.
+- **Parameterized effects**: Two instances of the same parameterized effect declaration compare by their parameter identities (via PTC equality rules).
 
-handler 消去选定层，并将分支与剩余计算检查到输出环境。分支可以向外请求同种效应，前提是输出环境有对应路由。部分覆盖需要未覆盖请求的向外路径，不能宣称整个标签已经消失。
+### Scoped Labels and Layer Ordering
 
-操作的入口类别还可能要求捕获、异步处理或安装时直接传值。这些属性与结果交付共同组成 ABI 契约，不能只保留一个表面返回类型。完整规则见[代数效应主题](../../algebraic-effect-and-delimited-continuation/index.md)。
+Flurry effect rows use **scoped labels** (see [Error Rows and Effect Rows](../rows.md)):
 
-## 常见示例
+| Row Law | Normative Behavior |
+|---|---|
+| **Different labels** | Two distinct labels `a` and `b` commute **only** when `a != b` is provably established |
+| **Duplicate labels (same label)** | `#a #a T` preserves **two distinct ordered layers** of `a`—innermost occurrence first, outer occurrence second; duplicate labels never collapse into one |
+| **Empty effect row** | `#[ ] T == T` (empty effect qualification eliminates cleanly) |
+| **Prefix stacking vs. sequential composition** | Prefixing nested `#E1 (#E2 T)` concatenates rows and preserves layering; sequentially composing two computations checks both in a **common permitted row** without concatenating rows by call count |
 
-声明一个请求数值的操作。主体只决定如何使用结果，handler 决定每次请求返回什么：
+Maintaining occurrence order solves a classic limitation of set-based effect rows: nested handlers for the same effect operation remain unambiguously distinguishable at the type level and during runtime dispatch.
 
-~~~flurry
+### Handler Elimination and Partial Coverage
+
+When an effect handler `expr# { ... }` intercepts a computation:
+
+1. **Selected-layer elimination**: Handling a label removes **one** selected occurrence (layer) of that label from the handled computation's input row.
+2. **Arm checking in the output environment**: Each handler arm and the final result are type-checked against the **output effect environment**.
+3. **Outward forwarding**: A handler arm handling effect `op` may itself invoke `op(...)#`, provided the output environment contains an outer `op` occurrence with a valid route. That outward request routes to the enclosing handler, never back into the same handler arm.
+4. **Partial coverage**: If a handler matches only a subset of an operation's arguments or payloads (partial coverage), any unhandled request must have a valid outward route; the handler cannot claim that the label has been completely eliminated from the output row.
+
+### Effect ABI Categories
+
+An effect operation's declaration category (e.g., direct-passing, stack/delimited continuation capture, or `async` handling) combines with its return type to form its complete **ABI contract**. A compiler must preserve both the surface result type and the operation's handling/invocation category. Complete rules appear in the [Algebraic Effects and Delimited Continuations](../../algebraic-effect-and-delimited-continuation/index.md) chapter.
+
+## Examples
+
+### Multiple Calls Using a Single Handler Layer
+
+Declare an effect operation that requests a number. The computation calls `read_number()#` twice while requiring only a single `read_number` layer in its effect row:
+
+```flurry
 effect read_number() -> u32;
 
 fn sum_two_requests() -> #[read_number] u32 {
@@ -47,13 +79,17 @@ test {
     }
     println("total: {}", total);
 }
-~~~
+```
 
-输出为 `total: 14`。两次请求都进入同一个分支；函数的允许行只需要一层 `read_number`。
+Output: `total: 14`.
 
-再给内层处理分支一个向外请求的用途：从外层取得数值，除以二以后交回主体：
+Both invocations (`left` and `right`) enter the same `read_number() => 7` handler arm. Sequential composition checks both calls against the same permitted row `#[read_number]`, rather than requiring `#[read_number, read_number]`.
 
-~~~flurry
+### Nested Handler Layers and Outward Forwarding
+
+Now wrap `sum_two_requests()` in an inner handler that intercepts `read_number`, requests a value from an *outer* `read_number` layer, halves it, and returns the result to the body:
+
+```flurry
 fn sum_with_halved_input() -> #[read_number] u32 {
     sum_two_requests()# {
         read_number() => {
@@ -69,24 +105,86 @@ test {
     }
     println("total: {}", total);
 }
-~~~
+```
 
-输出为 `total: 10`。每次内层请求得到 `5`，主体相加得到 `10`。内层分支中的请求由外层提供 `10`，不会重新进入自己的除二分支。
+Output: `total: 10`.
 
-两个例子把次数与层次分开：第一段执行两次请求，使用一层；第二段每次请求经过内外两个入口。内层处理结束后，`sum_with_halved_input` 仍要求外层 `read_number` 环境。
+Step-by-step trace:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+1. `sum_two_requests()` executes `read_number()#`, entering the inner handler in `sum_with_halved_input`.
+2. Inside the inner handler arm, `let outside = read_number()#;` targets the **outer** `read_number` layer (not the inner arm itself) and receives `10`.
+3. The inner arm returns `10 / 2 = 5` to `sum_two_requests()`.
+4. Repeating for the second request gives `5 + 5 = 10`.
 
-这些语言没有与 scoped effect 行及其 handler 规则直接对应的通用构造。实际替代包括回调、显式上下文参数、错误返回和异常；它们并不同时提供本篇的类型层次与恢复契约。实现类比可参考行类型效应编译研究，但不据此引入其他语言的完整机制。[行类型效应编译](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/algeff.pdf)
+Compare the two examples carefully:
 
-## 运行时实现设计引导
+| Example | Number of Calls to `read_number` | Required Handler Layers |
+|---|---|---|
+| `sum_two_requests` | 2 sequential calls | 1 layer (`#[read_number]`) |
+| `sum_with_halved_input` (handled by `test`) | 2 inner calls, each forwarding once outward | 2 nested layers (inner halving handler + outer `=> 10` handler) |
 
-直接返回的效应可以降为普通调用与返回。当计算需要恢复能力时，编译器应采用[handler 契约](../handlers.md)所规定的边界，不因“代数效应”这个名称无条件复制或外带栈片段。
+After the inner handler finishes, `sum_with_halved_input` still exposes `#[read_number]` in its return type because its handler arm requires an enclosing `read_number` layer.
 
-运行时入口映射保留每个 occurrence。分支发出的同名请求不能错误回到自身。
+### Rejected Case: Unhandled Effect Escaping a Pure Function
 
-## 编译器实现引导
+```flurry
+-- Rejected: sum_two_requests requires #[read_number], which is not permitted in a plain u32 return type
+fn missing_effect_row() -> u32 {
+    sum_two_requests()
+}
+```
 
-编译器将允许行、操作签名和路由证据共同附着在计算上。实例化开放行时同步替换证据，不能只修改类型文本。
+A function whose return type omits `#[read_number]` must handle `read_number` locally via `...# { ... }`; it cannot silently discard the effect requirement.
 
-编译器在组合时先决定共同环境，再验证子计算嵌入；在处理时拆出选定层并验证分支输出。所有规范化都需保留同标签次序，而未知标签关系保持残余。
+### Grouped `effect enum` Operations Handled Independently
+
+An `effect enum` organizes related operations under one namespace without fusing them into an indivisible label:
+
+```flurry
+effect enum Console {
+    read_line() -> str,
+    write_line(msg: str) -> void,
+}
+
+fn greet() -> #[Console] void {
+    let name = Console.read_line()#;
+    Console.write_line(name)#;
+}
+
+-- Handling only Console.read_line leaves Console.write_line in the output row
+fn greet_fixed_user() -> #[Console.write_line] void {
+    greet()# {
+        Console.read_line() => "flurry",
+    }
+}
+```
+
+Here `#[Console]` expands to the group's independent operations (`Console.read_line` and `Console.write_line`). Eliminating `Console.read_line` leaves `#[Console.write_line]` cleanly in the output row without forcing the handler to also intercept `Console.write_line`.
+
+### Prefix Stacking vs. Sequential Composition Summary
+
+| Operation | Input Types | Resulting Effect Row | Why |
+|---|---|---|---|
+| **Prefix stacking** | `#a (#b T)` | `#[a, b] T` | Nested effect qualifiers concatenate rows and keep layering (`#a #a T` has 2 layers of `a`) |
+| **Sequential calls** | `e1: #[a] U`, `e2: #[a] V` | `#[a] V` | Both steps share the same enclosing handler layer of `a` |
+| **Handling one layer** | `expr: #[a, a] T` handled for `a` (arm pure) | `#[a] T` | Handler removes only the innermost selected occurrence of `a` |
+| **Handling with outward forwarding** | `expr: #[a] T` handled for `a` (arm calls `a()#`) | `#[a] T` | Input layer of `a` is consumed; arm's outward call requires an outer `a` layer in output |
+| **Empty row elimination** | `#[ ] T` | `T` | No permitted effects remain |
+
+## Design Comparison with Other Systems Languages
+
+C, C++, Rust, and Zig do not have a built-in construct directly equivalent to scoped effect rows with layered handler elimination. Practical alternatives in those languages—callbacks, explicit context parameters, error return types, and exceptions—do not simultaneously provide Flurry's occurrence-ordered type layers and delimited resumption contracts. For compilation research on row-typed algebraic effects, see [Type Directed Compilation of Row-Typed Algebraic Effects](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/12/algeff.pdf); that paper serves as an implementation analogy rather than importing another language's semantics.
+
+## Runtime Implementation Guidance
+
+- **Direct-return lowering**: Effect operations that return directly without capturing or re-invoking a continuation can lower to ordinary direct calls and returns (zero stack-copying overhead).
+- **Resumption boundaries**: Whenever a computation requires continuation capture/resumption, lowering must follow the explicit capability boundaries specified in [Handler Type Contracts](../handlers.md)—never unconditionally copying or escaping stack segments merely because a feature is called an "algebraic effect."
+- **Occurrence-accurate runtime routing**: The runtime handler dispatch table/chain must distinguish every occurrence of the same label so that a request emitted from inside a handler arm routes strictly to the enclosing occurrence and never loops back to the arm itself.
+
+## Compiler Implementation Guidance
+
+1. **Co-attached evidence**: Attach the permitted effect row, resolved operation signatures, and concrete occurrence-routing evidence together on every effectful computation node.
+2. **Synchronized instantiation**: When instantiating an open effect row variable (e.g., `#[E]`), substitute both the type row and its routing evidence simultaneously—never rewrite type syntax without updating routing descriptors.
+3. **Sequential composition**: Determine the common target effect environment first, then validate embedding of each subcomputation (generating explicit route mappings) into that common environment.
+4. **Handler checking**: Split the selected label occurrence out of the input row, verify that each handler arm and the handler result embed into the output row, and check exhaustiveness/outward routing for partial handlers.
+5. **Canonicalization discipline**: Every normalization pass must preserve relative order among identical labels; whenever inequality between two symbolic labels is unproved, retain their order as a residual rather than commuting them speculatively.

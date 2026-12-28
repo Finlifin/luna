@@ -1,72 +1,164 @@
-# 接口声明与契约
+# Interface Declarations and Contracts
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/traits/declarations.md)
 
-Trait 声明告诉调用者可以依赖什么。方法描述操作，关联项描述操作共同使用的类型或值，默认成员则把可复用代码放在接口中。
+## Overview
 
-接口越准确，使用它的函数就越少依赖某个具体实现的细节。
+A trait declaration defines the exact contract that callers may rely upon without inspecting any concrete implementation. Within a trait body:
 
-## 语法
+- **Methods** specify callable operations together with their receiver forms, execution stages, purity, safety, error rows, effect rows, and contracts.
+- **Associated items** specify types or compile-time values that vary with each implementation and tie the trait's methods together.
+- **Default members** place reusable implementations directly inside the interface so implementers only need to supply the minimal core operations.
 
-~~~text
+The more precisely a trait states its contract, the less generic code needs to assume about concrete data layouts or implementation internals.
+
+## Syntax
+
+```text
 trait_def -> (unsafe | pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 assoc_decl -> final? assoc id: expr (= default)? clauses?
 impl_trait_def -> comptime? unsafe? final? impl not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 trait_bound_decl_clause -> id :- expr
 normal_form_head_application -> expr<argument*>
 for_type -> for<parameter_type*> expr
-~~~
+```
 
-`unsafe trait` 声明需要实现者额外保证的契约。实现必须写成 `unsafe impl`，编译期阶段写成 `comptime unsafe impl`。具名实现也在定义处承担义务，挂载时沿用该实现的契约。普通安全接口使用普通 `impl`。
+### Key Syntactic Rules
 
-方法调用只依据方法自身的安全性。`unsafe impl` 不会将其方法体变为不安全上下文，也不会要求调用安全方法时使用 `unsafe`。
+1. **Unsafe traits and implementations**:
+   - `unsafe trait` declares an interface whose contract includes invariants that the compiler cannot prove from member signatures alone.
+   - Implementing an `unsafe trait` requires `unsafe impl` (or `comptime unsafe impl` for the comptime phase). Named implementations (`impl:name`) assume this obligation at their definition site and carry it forward when mounted. Ordinary safe traits use ordinary `impl`.
+   - Method invocation safety depends solely on the method's own signature. Writing `unsafe impl` neither makes its method bodies implicit `unsafe` blocks nor requires callers to use `unsafe` when invoking safe methods declared on the trait.
 
-`assoc` 只有 `assoc id: type_expr (= default_expr)? clauses?` 这一种声明形式（不存在 `assoc id<parameter*>: expr`）。需要按参数计算类型或值的关联项，应将 `type_expr` 声明为纯编译时函数类型或 `for<parameter*> type_expr`。其中 `for<parameter*> type_expr` 是 `pure comptime fn<parameter*> -> type_expr` 的语法糖，可用于签名、类型位置、表达式位置及关联项（例如 `assoc Tmp: for<S: Type> Type`）。
+2. **Associated item syntax (`assoc`)**:
+   - Associated items have exactly one declaration form: `assoc id: type_expr (= default_expr)? clauses?`. There is **no** parameterized-header form such as `assoc id<parameter*>: expr`.
+   - When an associated type or value must be computed from parameters, declare `type_expr` as a pure compile-time function type or use the `for<parameter*> type_expr` syntax. The form `for<parameter*> type_expr` is syntax sugar for `pure comptime fn<parameter*> -> type_expr` and is valid in signatures, type positions, expression positions, and associated items (for example, `assoc Tmp: for<S: Type> Type;`).
 
-Trait 内的方法可以只有签名，末尾使用分号；带默认主体的方法采用普通函数定义。属性和执行阶段见[两相](../comptime/the-comptime-phases-of-traits.md)。
+3. **Abstract vs. default methods**:
+   - Required methods without a default body end with a semicolon (`;`).
+   - Methods with a default body use ordinary function definition syntax. Phase attributes and execution-stage rules are detailed in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
 
-`pure comptime trait` 将整个接口限定为 comptime phase，`pure` 在这里表示 only，
-不表示方法纯度。关联项、方法和默认成员无需逐项添加 phase 属性；实现仍写
-`comptime impl`，需要在编译时执行的方法仍显式声明 `comptime fn`。普通 trait
-与 pure comptime trait 可以分别为同一类型提供同名方法；未限定的 comptime
-成员查找优先使用后者的合法来源，完整限制见上述两相章节。
+4. **Comptime-only traits (`pure comptime trait`)**:
+   - `pure comptime trait` restricts the entire interface to the comptime phase. Here `pure` means **only** (comptime-phase only), **not** mathematical purity or absence of side effects.
+   - Associated items, methods, and default members inside a `pure comptime trait` do not need per-item phase attributes. Implementations are still written `comptime impl`, and methods intended to execute at compile time must still explicitly declare `comptime fn`.
+   - An ordinary trait and a `pure comptime trait` may independently provide identically named methods for the same type. Unqualified comptime member lookup prioritizes legal sources from `pure comptime trait`; full rules and boundaries appear in [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md).
 
-父接口和 trait bound 中 `:-` 右侧的 expr 可以组合多个约束，例如 `trait Report :- Reading + Named`、`where T :- Reading + Named`。这里复用表达式的 `+` 形式；否定约束写在子句中，例如 `requires not (T :- Disabled)`。
+5. **Supertrait and bound conjunctions (`+`)**:
+   - The expression on the right-hand side of `:-` in both supertrait declarations and trait bounds accepts `+` to combine multiple positive interface requirements: `trait Report :- Reading + Named` and `where T :- Reading + Named`.
+   - Negative requirements are never written inside `:-` conjunctions; they are written as boolean type propositions in `requires` clauses, such as `requires not (T :- Disabled)`.
 
-声明类型变量与约束该变量有两种写法：`where T, requires T :- Reading + Named` 先声明 T，再用 requires 子句中的类型命题约束它；`where T :- Reading + Named` 则是声明并约束 T 的语法糖。`requires` 本身不声明变量，也不是放在变量名与 trait 表达式之间的运算符，因此 `where T requires Reading` 非法。例如，迭代器适配器的子句可以写成 `where I :- Iterator, U`，也可以写成 `where I, U, requires I :- Iterator`。
+6. **Declaring vs. constraining type variables in `where`**:
+   - There are two valid ways to introduce and constrain a type parameter:
+     - Explicit separation: `where T, requires T :- Reading + Named` declares `T` and then constrains it with a type proposition in `requires`.
+     - Combined shorthand: `where T :- Reading + Named` is syntax sugar that declares and constrains `T` in one clause.
+   - `requires` never introduces a new parameter binding, and it is not an infix operator between a parameter name and a trait expression. Consequently, `where T requires Reading` is **syntactically and semantically illegal**. For example, an iterator adapter may write `where I :- Iterator, U` or `where I, U, requires I :- Iterator`, but never `where I requires Iterator, U`.
 
-## 正式定义
+### Trait Declaration Modifiers and Matching Implementation Forms
 
-### 身份与参数
+The table below summarizes how trait-level modifiers pair with valid `impl` headers and member-level modifiers:
 
-每个 trait 声明具有独立身份。完整接口实例由该身份及全部语义实参确定；接口参数可以是类型，也可以是契约允许的其他值。关联项是实现提供的结果，不因被查询就变成接口输入。
+| Trait Declaration | Required `impl` Form | Member Phases Permitted | Effect on Method `unsafe fn` / `pure fn` |
+|---|---|---|---|
+| `trait Tr` | `impl Tr for T` (runtime), `comptime impl Tr for T` (comptime) | Runtime phase by default; `^attrs.comptime_phase` for comptime phase | Each method independently enforces its own `unsafe fn` and `pure fn` contract |
+| `unsafe trait Tr` | `unsafe impl Tr for T` (runtime), `comptime unsafe impl Tr for T` (comptime) | Runtime phase by default; `^attrs.comptime_phase` for comptime phase | `unsafe impl` discharges only trait invariants; method `unsafe fn` / `pure fn` boundaries remain unchanged |
+| `pure comptime trait Tr` | `comptime impl Tr for T` | Comptime phase only (runtime-phase members forbidden) | `pure` means comptime-phase **only**, not method purity; methods running at comptime still declare `comptime fn` |
 
-Implementation 主体须是允许用户实现的类型值，包括满足这一条件的运行时依赖类型。普通对象通过它的类型、实现证据和环境使用接口，不因当前内容不同而单独产生实现身份。
+## Formal Definition
 
-Reachability 等嵌入层类型、CMTT 类型和闭包类型不作为用户 impl 的主体。限制针对最终主体，直接实现和泛型实现的匹配都必须检查；typealias 不隐藏真实主体。合法名义包装按自己的身份及资源契约独立检查，不据“含有特殊字段”就一概禁止。
+### Identity, Parameters, and Legal Implementation Subjects
 
-语言提供的调用、代码接入或资源能力不要求用户为这些类型手写 impl。类型能作为值存在，也不意味着用户可以替它构造语言所要求的代码项、绑定或环境。
+Every `trait` declaration establishes a unique nominal identity. A **complete interface instance** is uniquely determined by that declaration identity together with all of its semantic arguments. Interface parameters may be types (`Type`) or any other compile-time value permitted by the trait's contract (such as `bool`, `u32`, `Symbol`, or records). Associated items are *outputs* provided by a selected implementation; querying an associated item never turns it into an input parameter of the trait.
 
-### 实现者承担的不变量
+An implementation subject must be a type value eligible for user implementation, which includes qualifying runtime-dependent types. Ordinary runtime values use an interface via their type, implementation evidence, and environment; two values of the same type do not obtain distinct implementation identities merely because their runtime contents differ.
 
-`unsafe trait` 声明安全代码可以依赖、但编译器无法仅凭成员签名验证的不变量。接口作者须说明每个不变量的成立条件。实现者写 `unsafe impl`，并对全部满足子句的实例承担这些义务。具名、局部和跨包实现都按解析后的接口身份检查。普通固有实现和普通 trait 实现不能写 `unsafe impl`。
+#### Prohibited User Implementation Subjects
 
-`unsafe impl` 只承担接口不变量。成员仍按各自签名检查，调用者只需在调用 `unsafe fn` 时满足其安全前提。实现不能改变成员的 `unsafe fn` 边界，也不能丢失接口承诺的 `pure fn` 纯度。两相接口分别检查对应阶段的成员。
+Certain language-internal type families cannot serve as the subject of a user `impl`:
 
-标准库中需要实现者承担安全不变量的协议均采用 `unsafe trait`，包括：
-- `std.mem.Allocator`（DR-0012）：承诺返回的 `RawBlock` 有效、独占、已对齐且满足布局大小，配合 `unsafe fn RawBlock.from_raw_parts` 守住分配边界。
-- `std.sync.Send` 与 `std.sync.Sync`（DR-0014）：跨线程转移与共享访问的线程安全契约；用户类型应优先使用编译器结构性验证的 `derive Send, Sync`（递归检查全部字段），仅底层并发原语（如 `Arc`、`Mutex`、`RwLock`、通道）手写 `unsafe impl`；对于 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation`、`Slice<T>` 等非线程安全类型，通过显式负实现（`impl not Send` / `impl not Sync`）阻止下游包装伪造实现。
-- `builtin.OptionCase`、`std.runtime.StackPool` 及稳定模式视图协议等同样遵循同一套 `unsafe trait` / `unsafe impl` 机制。
+- Embedded-layer types such as reachability types;
+- Contextual Modal Type Theory (CMTT) code/context types;
+- Closure types (`%env fn(...) -> ...`).
 
-### 关联项
+This restriction is enforced against the **final resolved subject**:
 
-关联项允许声明任意合法类型的值，`assoc Element: Type` 只是其中一种。其声明阶段、求值和使用仍遵守对应类型与阶段契约；允许任意类型不等于允许运行时对象内容参与任意编译时计算。
+- Both direct implementations (`impl Tr for Forbidden`) and generic/wildcard implementations (`impl Tr for T where T`) must check subject eligibility after substitution.
+- A `typealias` never hides or bypasses the true underlying subject.
+- A legal nominal wrapper (such as a `struct` or `newtype`) is checked independently according to its own nominal identity and resource contract; it is not blanket-rejected merely because it contains a field of a restricted type.
 
-关联项通过选定的完整接口实例取得。两个接口都声明 Element，不意味着两个 Element 相等。依赖其他关联项的成员在替换后重新检查要求；关联项的循环定义不能作为自身成立的证明。
+Language-provided invocation, code-splicing, and resource capabilities do not require users to write manual `impl` blocks for these restricted types. Likewise, the fact that a type can be passed as a first-class value does not entitle user code to fabricate the compiler-managed code items, bindings, or environments required by the language runtime.
 
-有默认值的关联项可由实现替换。没有默认的必需项必须提供；不能以另一 phase 或另一 trait 的同名成员补齐。在结构精度特化下（DR-0013 B1），若某份通配或低精度实现的关联类型仍可能被更高精度实现覆盖，则该关联类型在泛型定义端的 `ordinary` 归一化中保持抽象符号 `T.as(Tr).Assoc`，不提前归约为通配定义，除非实现或对应关联项显式标记 `final`（或主体本身已闭合不可再特化）。
+```flurry
+trait Tag {
+    fn tag(*self) -> str;
+}
 
-泛型关联值的初始化可以依赖接口值参数，并调用 comptime 函数。此时先检查初始化程序，待选择具体实现并完成参数替换后再执行；不能在泛型定义处把尚未确定的参数当作闭合常量求值。
+typealias ClosureAlias = %{scale: u32} fn(u32) -> u32;
+
+-- Rejected: `typealias` does not hide the underlying closure type, which is prohibited as a user impl subject.
+-- impl Tag for ClosureAlias {
+--     fn tag(*self) -> str { "closure" }
+-- }
+
+-- Valid: `ScaledAction` is a nominal struct with its own identity and resource contract.
+struct ScaledAction {
+    action: %{scale: u32} fn(u32) -> u32,
+}
+
+impl Tag for ScaledAction {
+    fn tag(*self) -> str { "scaled_action" }
+}
+```
+
+### Implementer-Assumed Invariants
+
+An `unsafe trait` declares semantic invariants that safe callers may rely on, but that the compiler cannot mechanically verify from method signatures alone.
+
+#### Obligations on Authors and Implementers
+
+- **Trait authors** must clearly document the exact invariants that every implementation must uphold.
+- **Implementers** write `unsafe impl` (or `comptime unsafe impl`), assuming legal responsibility for those invariants across *all* parameter instantiations permitted by the implementation's `where` and `requires` clauses.
+- Named implementations, local implementations, and cross-package implementations are all checked against the resolved identity of the target trait.
+- Inherent implementations (`impl MyType`) and implementations of ordinary safe traits **must not** be written with `unsafe impl`.
+
+#### Preservation of Method-Level Safety and Purity
+
+`unsafe impl` discharges only the trait-level invariants:
+
+- Every member inside the implementation is still checked against its own declared signature.
+- Callers only need an `unsafe` block when invoking a method declared `unsafe fn`, regardless of whether the enclosing trait is `unsafe trait`.
+- An implementation cannot add or remove `unsafe fn` on a method relative to the trait declaration, nor can it drop a `pure fn` purity promise made by the trait.
+- For two-phase traits, runtime-phase and comptime-phase members are verified independently against their respective phase contracts.
+
+#### Standard Library Protocols Using `unsafe trait`
+
+Standard library protocols that rely on implementer-guaranteed safety invariants use this uniform `unsafe trait` / `unsafe impl` mechanism:
+
+| Standard Protocol | Reference | Core Invariant Assumed by Implementer |
+|---|---|---|
+| `std.mem.Allocator` | DR-0012 | Returned `RawBlock` values are valid, exclusively owned, properly aligned, and satisfy the requested layout size; pairs with `unsafe fn RawBlock.from_raw_parts` to guard the allocation boundary. |
+| `std.sync.Send` and `std.sync.Sync` | DR-0014 | Cross-thread ownership transfer (`Send`) and shared cross-thread access (`Sync`) thread-safety contracts. User types should prefer compiler-verified structural derivation (`derive Send, Sync`, recursively checking every field); hand-written `unsafe impl` is reserved for low-level concurrency primitives (`Arc`, `Mutex`, `RwLock`, channels). Non-thread-safe types (`*T`, `Rc<T>`, `MutexGuard<T>`, `Continuation`, `Slice<T>`) declare explicit negative implementations (`impl not Send` / `impl not Sync`) to prevent downstream wrappers from forging positive implementations. |
+| `builtin.OptionCase`, `std.runtime.StackPool`, stable pattern view protocols | Core / stdlib | Low-level layout, niche/tag, stack-lifetime, and view-stability invariants enforced across the language and runtime boundary. |
+
+### Associated Items
+
+An `assoc` declaration may have **any legal type**, not only `Type`—`assoc Element: Type` is simply the most common special case. Every associated item still obeys the rules of its type and phase; allowing arbitrary types does not allow runtime object contents to participate in arbitrary compile-time evaluation.
+
+#### Resolution, Uniqueness, and Cycles
+
+- Associated items are always projected through a specific complete interface instance (e.g., `Counter.as(SampleSource).Element`).
+- Declaring `assoc Element: Type;` in two different traits does not imply equality between their `Element` projections.
+- Any trait member whose signature references another associated item is re-checked after associated-item substitution.
+- Cyclic associated-item definitions cannot be used as circular proof of their own validity.
+
+#### Defaults, Required Items, and Specialization Overridability (DR-0013 B1)
+
+- An associated item with a default definition (`= default_expr`) may be overridden by an implementation; if omitted, the default is used.
+- An associated item without a default is mandatory and must be provided by the implementation. A missing item cannot be filled by a same-named member from another phase or another trait.
+- **Specialization overridability (DR-0013 B1)**: Under structural-specificity specialization, if a wildcard or lower-specificity implementation can still be overridden by a more specific implementation, its associated type **remains an abstract symbol** `T.as(Tr).Assoc` during generic definition-site `ordinary` normalization. It is **not** eagerly reduced to the wildcard implementation's right-hand side unless the implementation or the specific `assoc` item is explicitly marked `final` (or the subject itself is closed and cannot be specialized further).
+
+#### Generic Associated Value Initializers
+
+The initializer of a generic associated value may depend on interface value parameters and invoke `comptime fn` helpers. The compiler checks the initializer symbolically at the definition site, and executes it only after a concrete implementation has been selected and its parameters substituted; unbound parameters are never evaluated as closed constants at the generic definition site:
 
 ```flurry
 comptime fn invert(value: bool) -> bool { not value }
@@ -84,35 +176,106 @@ fn check() -> bool {
 }
 ```
 
-这里两个完整接口实例得到不同的关联值。初始化遵守 comptime 调用的前置条件、阶段限制和求值预算；初始化程序不会作为运行时代码遗留在具体实例中。关联项之间可以引用，但循环初始化不能借由延迟求值获得合法性。
+Here `Switch<true>.as(Flags<true>).inverted` evaluates to `false`, while `Switch<false>.as(Flags<false>).inverted` evaluates to `true`. Initializer execution obeys all `comptime` preconditions, phase limits, and evaluation budgets. Initializers do not remain as runtime code inside concrete instances. Associated items may reference one another, but cyclic initialization never becomes valid merely because evaluation is deferred until instantiation.
 
-初始化也可以选择并返回运行时函数值。冻结结果保留函数声明及泛型实参；trait 方法值还保留接口来源、Self 与接口／方法实参。选择函数在 comptime 执行，所选运行时函数体只在实际调用时执行。当前普通 callable 尚不能承载程序契约时，带程序契约的 trait 方法值明确拒绝转换，不能退化为实现函数来绕过接口要求。
+#### Initializers Returning Runtime Function Values
 
+An associated value initializer may also select and return a **runtime function value**:
 
-### 默认方法
+- The frozen result preserves the function's declaration identity and generic arguments.
+- For a trait method value, the frozen result also preserves the interface source, `Self`, and both interface and method arguments.
+- The selector function executes at compile time, while the chosen runtime function body executes only when called at runtime.
+- While ordinary callables cannot yet carry program verification contracts, converting a trait method value that carries program contracts into an ordinary callable is **explicitly rejected**; the compiler never degrades it to a raw implementation function to bypass the trait's contract.
 
-默认主体在 trait 声明提供的要求下检查。它可以使用同一接口的其他成员和已声明的父接口能力；不能依赖某个具体实现碰巧存在的字段或方法。
+```flurry
+fn inc(x: u32) -> u32 { x + 1 }
+fn dec(x: u32) -> u32 { x - 1 }
 
-实现采用默认主体时，代入 Self、接口实参和关联项，再兑现相应义务。替换默认成员不会产生第二份 implementation，也不形成按导入顺序选择的重载。
+comptime fn choose_op(up: bool) -> fn(u32) -> u32 {
+    if up { inc } else { dec }
+}
 
-### 父接口与契约替换
+trait Stepper where up: bool {
+    assoc step_fn: fn(u32) -> u32 = choose_op(up);
+}
 
-`trait D :- A + B + C` 要求 D 的实现主体同时满足 A、B、C；`where T :- A + B + C` 对 T 提出相同的能力合取。各项都可以是带实参的完整 trait 表达式，不限于单个声明名。
+struct Counter where up: bool {}
+impl Stepper<up> for Counter<up> where up: bool {}
 
-合取要求每项能力分别成立，不合并各 trait 的声明身份，也不按书写顺序赋予同名成员优先级。提供 D 中同名方法不会自动创建父接口的实现。泛型环境有 D 的合法证据时，可以使用其要求的各项能力；实际调用仍保留各自来源。
+fn apply_step(value: u32) -> u32 {
+    -- `choose_op(true)` runs at compile time; `inc` runs at runtime.
+    let f = Counter<true>.as(Stepper<true>).step_fn;
+    f(value)
+}
+```
 
-这两个 `:-` 位置用于正向能力组合。否定要求放进子句的 requires，例如 `where T :- A + B, requires not (T :- C)`。否定需要有效证明；没有找到 C 的实现或查询仍未决，不自动证明 T 不满足 C（禁止开放世界失败即否定 NAF）。否定证据只允许来自三类合法引入规则（DR-0013 A1）：
-1. **显式负实现**：`impl not C for T where ...`（受与正向 `impl` 相同的孤儿规则与一致性检查约束，严禁与任何正向 `impl C` 重叠），为开放世界提供跨包稳定的否定证据；
-2. **本地闭合对（Closed Local Orphan Pair）**：当前包同时拥有主体 `T` 与接口 `C` 的定义归属权（下游包按孤儿规则不可能为 `T` 补充 `impl C`），且包内不存在适用的正向实现时，可导出否定证据；
-3. **内建互斥与禁止主体**：规范明确禁止用户实现或内建互斥的主体/协议（如闭包类型、`Linear` 与 `Copy` 互斥，以及标准库对 `*T`/`Rc`/`MutexGuard`/`Continuation`/`Slice` 声明的负实现）。
+In this example, `choose_op` executes entirely at compile time when `Stepper<true>` is instantiated, freezing the runtime function identity `inc`. If a trait method additionally carries a program-level `requires` or `ensures` contract that an ordinary `fn(u32) -> u32` value cannot represent, projecting that method into an ordinary callable is rejected rather than silently stripping the contract.
 
-实现方法的参数、接收者、返回值及阶段必须兑现接口。前提只能在合法替换关系下减弱，结果保证只能保持或加强；错误、效应和环境需求不能超出接口允许的范围。可接受差异必须有已定义的适配依据，不由此开放任意参数逆变或结果协变。
+### Default Methods
 
-## 常见示例
+A default method body is type-checked strictly under the obligations declared by the trait itself:
 
-以下接口同时使用关联类型、关联整数和默认方法：
+- It may call sibling methods, access associated items of the same trait, and rely on capabilities guaranteed by declared supertraits.
+- It **must not** rely on fields, inherent methods, or unstated traits that merely happen to exist on a particular implementing type.
 
-~~~flurry
+When an implementation adopts a default method, the compiler substitutes `Self`, interface arguments, and associated items, and verifies all resulting obligations. Overriding a default method in an `impl` replaces the member within that single implementation; it never creates a second competing implementation, nor does it establish import-order overloading.
+
+### Supertraits, Negative Requirements, and Contract Substitution
+
+#### Positive Capability Conjunctions
+
+`trait D :- A + B + C` requires every implementation subject of `D` to also satisfy `A`, `B`, and `C`. Likewise, `where T :- A + B + C` requires `T` to supply evidence for all three interfaces. Each term in a `+` conjunction may be any complete parameterized trait expression, not merely a bare trait identifier.
+
+Conjunctions obey four strict rules:
+
+1. Each interface requirement must hold independently.
+2. Conjunction never merges the nominal identities of `A`, `B`, and `C`.
+3. Left-to-right writing order never assigns name-resolution priority when two supertraits declare identically named members.
+4. Defining a method inside `D` with the same name as a method in `A` does not automatically implement `A`.
+
+Inside generic code that holds legal evidence for `D`, all capabilities from `A`, `B`, and `C` are available, and every resolved invocation preserves its true originating trait source.
+
+#### Negative Requirements and Legal Negative Evidence (DR-0013 A1)
+
+Both supertrait lists (`trait D :- ...`) and bound clauses (`where T :- ...`) are strictly for **positive** capability combinations. Negative requirements are written inside `requires` clauses, such as `where T :- A + B, requires not (T :- C)`.
+
+Flurry **forbids open-world negation-as-failure (NAF)**: failing to find an implementation of `C`, or encountering a pending (`Unknown`) query, never proves `not (T :- C)`. Negative evidence may only be introduced through three sound rules (DR-0013 A1):
+
+1. **Explicit negative implementations**: `impl not C for T where ...`, subject to the exact same orphan ownership and coherence overlap checks as positive `impl` declarations (strictly prohibited from overlapping with any positive `impl C`). This provides cross-package, open-world-stable negative evidence.
+2. **Closed local orphan pairs**: The current package owns the defining package of *both* the subject `T` and the trait `C`. Because orphan rules forbid any downstream package from adding `impl C for T`, the absence of any applicable positive implementation inside the current package legally yields negative evidence.
+3. **Built-in mutual exclusions and prohibited subjects**: Types explicitly forbidden from user implementation or governed by built-in mutual exclusions—such as closure types, the mutual exclusion between `Linear` and `Copy`, and standard library negative implementations on `*T`, `Rc<T>`, `MutexGuard<T>`, `Continuation`, and `Slice<T>`.
+
+| Negative Evidence Source | Open-World Stable? | Requires Both `T` and `C` Local? | Example |
+|---|---|---|---|
+| Explicit `impl not C for T` | Yes | No (follows standard orphan rules) | `impl not Send for *T where T {}` |
+| Closed local orphan pair | Yes | Yes | Local `MyHandle` + local `MyMarker` with no positive `impl` |
+| Built-in exclusion / forbidden subject | Yes | No | `Linear` vs. `Copy`; closure types |
+| "No positive `impl` found" on foreign pair | **No (Rejected)** | N/A | Forbidden open-world NAF |
+
+#### Contract Substitution Rules
+
+Every method in an `impl` must fulfill the contract declared by the trait across parameters, receiver, return value, and phase. The exact substitution direction for each contract dimension is summarized below:
+
+| Contract Dimension | Trait Declares | Valid in `impl` | Rejected in `impl` |
+|---|---|---|---|
+| Preconditions (`requires`) | `P_trait` | Same or weaker (`P_trait => P_impl`) | Stronger precondition not implied by `P_trait` |
+| Postconditions (`ensures`) | `Q_trait` | Same or stronger (`Q_impl => Q_trait`) | Weaker postcondition that fails to imply `Q_trait` |
+| Error row (`!E`) | Row `R_err` | Subset of `R_err` (fewer or same errors) | Introducing any error tag outside `R_err` |
+| Effect row (`#E`) | Row `R_eff` | Subset of `R_eff` (fewer or same effects) | Introducing any effect operation outside `R_eff` |
+| Purity (`pure fn`) | `pure fn` | Must remain `pure fn` | Dropping `pure` on a trait-promised pure method |
+| Safety (`unsafe fn`) | `unsafe fn` vs. safe `fn` | Exact match with trait method safety | Adding `unsafe` to a safe trait method or mismatching the boundary |
+| Phase (`runtime` vs. `comptime`) | Member's declared phase | Must reside in matching `impl` / `comptime impl` | Filling a missing phase member from the other phase |
+| Signature adaptation | Trait signature | Differences backed by defined adaptation rules | Arbitrary parameter contravariance or return-type covariance |
+
+Any permitted difference between trait and implementation signatures must come from an explicitly defined adaptation rule; Flurry does not open arbitrary parameter contravariance or return-type covariance here.
+
+## Common Examples
+
+### Associated Type, Associated Constant, and Default Method
+
+The following interface combines a required associated type, a defaulted associated integer value, a required method, and a default method:
+
+```flurry
 trait SampleSource {
     assoc Element: Type;
     assoc capacity: usize = 1;
@@ -141,13 +304,31 @@ test {
     let sample: Counter.as(SampleSource).Element = counter.sample();
     println("{} {}", sample, counter.declared_capacity());
 }
-~~~
+```
 
-输出 `12 1`。capacity 是关联的整数值，Element 是关联的类型值。默认方法不访问 Counter 的字段，因此可以在接口定义处检查。实现也可以显式提供另一个 capacity 值。
+This prints `12 1`. `Element` is an associated type (`Type`), while `capacity` is an associated `usize` value defaulting to `1` (which an implementation may override). Because `declared_capacity` never touches concrete fields of `Counter`, it is verified once at the trait definition site.
 
-多个父接口分别提供能力，不重复生成实现：
+### Parameterized Associated Types Using `for<...>`
 
-~~~flurry
+Because `assoc` has no angle-bracket header form, a parameterized associated type uses `for<parameter*> type_expr`:
+
+```flurry
+trait Mapper {
+    -- Valid: `for<S: Type> Type` desugars to `pure comptime fn<S: Type> -> Type`.
+    assoc Output: for<S: Type> Type;
+}
+
+-- Rejected syntax:
+-- trait BadMapper {
+--     assoc Output<S: Type>: Type;
+-- }
+```
+
+### Multiple Supertraits and Capability Conjunctions
+
+Multiple supertraits require independent implementations without generating duplicate code:
+
+```flurry
 trait Reading {
     fn read(*self) -> u32;
 }
@@ -191,14 +372,82 @@ test {
     meter.report();
     show_reading(meter.ref);
 }
-~~~
+```
 
-两次输出均为 `meter: 8`。Report 的父接口组合和 show_reading 的参数约束都要求 Reading、Named 分别成立。移除其中任一实现，空的 Report 实现就不能满足父接口要求。若把 read 改成返回 str，也不能兑现 Reading 的 u32 结果。
+Both lines output `meter: 8`. Both `Report`'s supertrait list and `show_reading`'s parameter bound require `Reading` and `Named` to hold independently. Removing either `impl Reading for Meter` or `impl Named for Meter` causes `impl Report for Meter {}` to fail supertrait checking. Similarly, changing `Meter`'s `read` to return `str` fails signature conformance against `Reading`'s `u32` return type.
 
-否定要求使用普通子句表达：
+### Supertrait Diamonds and Explicit Disambiguation
 
-~~~flurry
--- 接续上例的 Reading、Named 声明。
+Because conjunction never merges trait identities or assigns left-to-right precedence, a diamond hierarchy shares the single base implementation without duplication while still requiring explicit `.as(...)` views whenever sibling supertraits declare identically named members:
+
+```flurry
+trait Identifiable {
+    fn id(*self) -> u32;
+}
+
+trait LeftChannel :- Identifiable {
+    fn label(*self) -> str;
+}
+
+trait RightChannel :- Identifiable {
+    fn label(*self) -> str;
+}
+
+trait DualChannel :- LeftChannel + RightChannel {
+    fn summary(*self) -> u32 {
+        -- `Identifiable` is shared unambiguously; `label` exists on both `LeftChannel`
+        -- and `RightChannel`, so each call names its originating interface explicitly.
+        let _ = self.as(LeftChannel).label();
+        let _ = self.as(RightChannel).label();
+        self.as(Identifiable).id()
+    }
+}
+
+struct Bus {
+    bus_id: u32,
+}
+
+impl Identifiable for Bus {
+    fn id(*self) -> u32 { self.bus_id.* }
+}
+
+impl LeftChannel for Bus {
+    fn label(*self) -> str { "left" }
+}
+
+impl RightChannel for Bus {
+    fn label(*self) -> str { "right" }
+}
+
+impl DualChannel for Bus {}
+```
+
+Writing `self.label()` unqualified inside `DualChannel.summary` is rejected even though `LeftChannel` appears before `RightChannel` in `LeftChannel + RightChannel`.
+
+### Associated Item Dependency Cycles (Rejected)
+
+Associated items may reference sibling associated items in their defaults or signatures as long as the dependency graph is acyclic:
+
+```flurry
+trait ValidChain {
+    assoc base: u32 = 4;
+    assoc doubled: u32 = Self.as(ValidChain).base * 2;
+}
+
+-- Rejected: cyclic associated-item defaults cannot serve as proof of each other,
+-- even if deferred until concrete instantiation.
+-- trait CyclicChain {
+--     assoc a: u32 = Self.as(CyclicChain).b;
+--     assoc b: u32 = Self.as(CyclicChain).a;
+-- }
+```
+
+### Negative Requirements in `requires` Clauses
+
+Negative constraints are written in `requires` clauses rather than in `:-` conjunctions:
+
+```flurry
+-- Continuing Reading and Named from above.
 trait Disabled {}
 
 fn show_enabled(value: *T)
@@ -207,42 +456,128 @@ where T :- Reading + Named,
 {
     show_reading(value);
 }
-~~~
+```
 
-调用方既要交付两项正向能力，也要证明否定要求。该函数没有把否定能力加入父接口列表或 `+` 组合。
+A caller invoking `show_enabled` must supply positive evidence for `Reading` and `Named` and also establish valid negative evidence for `not (T :- Disabled)`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Example: Invalid Clause Syntax and Contract Strengthening
 
-Rust 同样有默认方法、关联项和 supertrait；其关联类型与关联常量采用不同声明形式。Flurry 的 assoc 直接给出关联值的类型。[Rust traits](https://doc.rust-lang.org/reference/items/traits.html)
+```flurry
+-- Rejected: `requires` is not an operator between a type variable and a trait.
+-- fn bad_clause(value: *T)
+-- where T requires Reading
+-- {
+--     let _ = value.read();
+-- }
 
-Zig 可用 comptime 检查类型上的声明；C 可将相关常量和函数表一同传入；C++ 的 concepts 检查表达式要求，类模板提供成员类型和实现。它们都不等于 Flurry 中一份名义 trait implementation 的关联项来源。[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[C++ constraints](https://eel.is/c++draft/temp.constr)
+-- Rejected: an implementation cannot demand an error or strengthen preconditions
+-- beyond what the trait allows.
+enum ReadErr {
+    Disconnected,
+}
 
-## 运行时实现设计引导
+trait SafeReading {
+    fn read(*self) -> u32;
+}
 
-类型关联项和编译时已确定的常量可以消去；运行时操作实际使用的值则通过接口允许的环境取得。默认方法调用其他成员时，应使用同一实现证据支持的入口，而不是再次按字符串查找名字。
+struct FaultySensor {}
 
-父接口调用可静态展开，也可从动态接口携带的证据取得入口；两种情况都必须兑现父接口要求。
+-- Rejected: SafeReading.read promises no errors, so returning !ReadErr u32 violates contract substitution.
+-- impl SafeReading for FaultySensor {
+--     fn read(*self) -> !ReadErr u32 {
+--         error ReadErr.Disconnected
+--     }
+-- }
 
-## 编译器实现引导
+-- Rejected: an implementation cannot drop `pure` promised by the trait
+-- or add `unsafe` to a safe trait method.
+trait PureMetric {
+    pure fn metric(*self) -> u32;
+}
 
-1. 为 trait 建立声明身份、参数上下文和成员表；分别记录 phase 与执行阶段。
-2. 在声明要求下检查关联项默认值和默认主体；建立关联项依赖图。
-3. 对具体实现匹配成员，补入默认项，检查缺项和重复项。
-4. 代入关联项后验证所有类型、阶段、前提和结果保证。
-5. 将父接口与 trait bound 的 `+` 组合分解为对同一主体的逐项能力义务，分别取得有效证据；保留各自成员来源，检测递归要求中的无进展环。
-6. 输出完整成员表和证据；失败不能登记为已成立的实现。
+-- impl PureMetric for FaultySensor {
+--     fn metric(*self) -> u32 { 0 }          -- missing `pure`
+-- }
 
-契约检查可按内部义务 `trait 前提 ⇒ impl 前提`、`impl 结果保证 ⇒ trait 结果保证` 组织，但两条蕴含还需共同的合法签名与适配前提。效果检查使用已定义的行关系，不能直接当作普通布尔蕴含。
+-- Rejected: safe trait cannot be implemented with `unsafe impl`.
+-- unsafe impl SafeReading for FaultySensor {
+--     fn read(*self) -> u32 { 0 }
+-- }
+```
 
-子句中的否定交给 PTC 的否定查询处理，保留实现世界及其排除依据；不能把正向候选检索的失败直接翻转为否定证据。
+### Valid Example: `unsafe trait` with Safe Method Calls
 
-依赖图处理在固定图上为 O(V+E)；具体关联项计算和 PTC 查询的成本另计。求值超限与循环是诊断，不是任选默认值的理由。
+```flurry
+-- Invariant: `stride()` must return a non-zero alignment-compatible byte stride.
+unsafe trait FixedStride {
+    fn stride(*self) -> usize;
+}
 
-### 初始化返回匿名编译时函数
+struct WordBlock {}
 
-关联值初始化也可以返回匿名 comptime callable。无捕获 lambda 保留其已检查的主体和参数绑定；冻结本身不调用主体，也不将 lambda 伪装成具名函数。以下代码在具体实现选定后取得回调，在编译时调用它，再把结果交给 runtime 实例：
+unsafe impl FixedStride for WordBlock {
+    fn stride(*self) -> usize {
+        8
+    }
+}
 
-~~~flurry
+fn read_stride(block: *T) -> usize
+where T :- FixedStride
+{
+    -- Calling `stride()` requires NO `unsafe` block because `stride` itself is a safe `fn`.
+    block.stride()
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+Rust also supports default methods, associated items, and supertraits, but separates associated types (`type Item;`) from associated constants (`const N: usize;`) syntactically. Flurry unifies all associated items under `assoc id: type_expr`, where associated types simply have type `Type`. See [Rust traits](https://doc.rust-lang.org/reference/items/traits.html).
+
+Zig can inspect declarations on a type during `comptime`; C passes related constants and function tables explicitly in structs; C++ uses `concepts` for syntactic/semantic constraints and class templates (such as traits classes) for associated member types and implementations. None of these directly corresponds to a nominal trait implementation acting as a single verified source of associated items, phase-checked methods, and safety invariants. See [Zig comptime](https://ziglang.org/documentation/master/#comptime), [C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf), and [C++ constraints](https://eel.is/c++draft/temp.constr).
+
+## Runtime Implementation Design Guidance
+
+- **Compile-time erasure**: Associated types and compile-time-known associated constants are erased during lowering and occupy no runtime memory.
+- **Environment-backed values**: Any runtime value required by a trait operation is obtained through the environment channels explicitly permitted by the interface.
+- **Direct sibling dispatch**: When a default method invokes a sibling method on `self`, the lowered call uses the entry point proven by the same implementation evidence rather than performing dynamic name lookup.
+- **Supertrait dispatch**: Supertrait method calls may either inline/devirtualize statically or extract the supertrait entry point from the evidence carried inside a dynamic interface; in both cases, the supertrait's contract must be upheld.
+
+## Compiler Implementation Guidance
+
+Trait declaration and implementation checking proceeds in six stages:
+
+1. **Build trait schema**: Assign declaration identity, parameter context, and member table; record each member's trait phase and function execution stage independently.
+2. **Validate defaults and dependencies**: Type-check default associated-item values and default method bodies under the trait's own obligations; construct the associated-item dependency graph.
+3. **Match implementation members**: Pair implementation members against trait requirements, inject defaults for omitted defaulted items, and diagnose missing required items or duplicate definitions.
+4. **Substitute and verify contracts**: Substitute resolved associated items, then verify all types, phases, safety/purity modifiers, preconditions, postconditions, error rows, and effect rows.
+5. **Decompose supertraits and bounds**: Split `A + B + C` conjunctions into per-trait proof obligations on the same subject, gather independent evidence while preserving original member provenance, and detect non-progressing cycles in recursive requirements.
+6. **Commit verified evidence**: Emit the complete member table and implementation evidence only upon full success; a failed implementation must never be registered as valid.
+
+### Verification Architecture Notes
+
+- **Contract checking**: Implementation conformance can be structured around the internal verification obligations `trait precondition => impl precondition` and `impl postcondition => trait postcondition`, both conditioned on legal signature matching and receiver/argument adaptation.
+- **Effect and error rows**: Error and effect compatibility is checked via the defined row-subsumption relations, not flattened into ordinary boolean implications.
+- **Negative constraints**: `requires not (T :- C)` obligations are dispatched to the Propositional Type Constraint (PTC) negative query engine, preserving the implementation world and exact exclusion justification; a failed positive candidate search must never be flipped into negative evidence.
+- **Complexity and diagnostics**: Dependency-graph cycle detection runs in `O(V + E)` on a fixed graph; concrete associated-item evaluation and PTC queries incur separate costs. Evaluation budget exhaustion and cyclic definitions are hard diagnostics, never justification for silently falling back to a default value.
+
+### Definition-Site vs. Instantiation-Site Verification Matrix
+
+| Verification Obligation | Checked at Trait / Generic Definition Site | Deferred to Concrete Instantiation |
+|---|---|---|
+| Trait signature & default method well-typedness | Yes (strictly against trait's own clauses and supertraits) | Re-instantiated with concrete `Self`, args, and associated items |
+| `unsafe trait` / `unsafe impl` pairing & method `unsafe fn` / `pure fn` match | Yes | Preserved identically across all instantiations |
+| Non-`final` overridable `assoc` type reduction (DR-0013 B1) | Kept symbolic as `T.as(Tr).Assoc` | Unfolded only after final specialization commits |
+| Generic associated value initializer (`comptime fn` / lambda) | Type- and stage-checked symbolically under declared domains | Executed once concrete parameters are substituted |
+| Negative constraints `requires not (T :- C)` | Checked via PTC negative introduction rules (DR-0013 A1); `Pending` if open | Must be definitively proved (never open-world NAF) |
+| Supertrait formation conditions independent of `Self` | Established independently (never bootstrapped from assuming `Tr`) | Verified for concrete arguments |
+
+## Staged Associated Values and Generic Domain Evidence
+
+### Initializers Returning Anonymous Compile-Time Functions
+
+An associated value initializer may evaluate to an anonymous compile-time callable. A captureless lambda preserves its type-checked body and parameter bindings; freezing the lambda neither invokes its body prematurely nor disguises it as a named top-level function. In the example below, the callback is selected once the concrete implementation is chosen, invoked at compile time, and its boolean result is passed to the runtime instance:
+
+```flurry
 comptime fn select(enabled: bool) -> comptime fn(bool) -> bool {
     if enabled { |value| not value } else { |value| value }
 }
@@ -257,43 +592,43 @@ fn run() -> bool {
     not Holder<true>.as(Flags<true>).get()
         and Holder<false>.as(Flags<false>).get()
 }
-~~~
+```
 
-当前这条分阶段关联值冻结路径支持无捕获匿名函数；带捕获环境的函数还需要环境图传递，不能通过丢弃捕获或提前执行主体来替代。
+This staged associated-value freezing path supports captureless anonymous functions. Functions that capture an environment require full environment-graph transport; the compiler must never work around missing environment transport by discarding captures or eagerly executing the lambda body.
 
-### 名义类型参数提供的域证据
+### Domain Evidence from Nominal Type Parameters
 
-名义类型的值参数可传给 trait 的值参数。定义检查使用其声明域，随后才匹配实现；不会因为目标 trait 要求 `bool` 就将未知参数认作 `bool`。例如，接续上面的 `Flags`、`select` 和 `decide`：
+Value parameters of a nominal type may be forwarded directly to value parameters of a trait. Definition-site checking relies on each parameter's declared domain before matching implementations; it never infers that an unknown parameter has type `bool` merely because the target trait expects `bool`. Continuing with `Flags`, `select`, and `decide` from above:
 
-~~~flurry
+```flurry
 struct Switch where enabled: bool {
     pub fn get() -> bool {
         decide(Switch<enabled>.as(Flags<enabled>).callback(true))
     }
 }
 impl Flags<enabled> for Switch<enabled> where enabled: bool {}
-~~~
+```
 
-泛型定义内的 `enabled` 尚未取具体值，但它的声明身份和 `bool` 域已经确定。实例化后按实际参数执行关联初始化。不同参数即使域相同，也不能因此判为同一个值；值域证据不替代类型要求或程序规格。
+Inside the generic definition of `Switch`, `enabled` does not yet hold a concrete boolean value, but its declaration identity and `bool` domain are already established. Upon instantiation, the associated initializer runs with the concrete argument. Two distinct parameters that happen to share the same domain are never equated on that basis alone, and value-domain evidence never substitutes for trait requirements or program specifications.
 
-名义类型的 trait bound 也保留接口提供的类型保证，包括经父 trait 继承的保证。下面的 `convert` 在泛型定义处即可使用 `S == T`，不需要等到 `bool` 实例出现：
+Trait bounds on nominal types also preserve the type-level guarantees promised by the trait, including guarantees inherited through supertraits. In the following example, `convert` can rely on `S == T` directly at the generic definition site without waiting for a concrete `bool` instantiation:
 
-~~~flurry
+```flurry
 trait Same where T, enabled: bool, requires Self == T {}
 impl Same<T, enabled> for T where T, enabled: bool {}
 struct Conversion where enabled: bool, T, S :- Same<T, enabled> {
     pub fn convert(value: S) -> T { value }
 }
 fn example() -> bool { Conversion<true, bool, bool>.convert(true) }
-~~~
+```
 
-去掉 `S` 的接口约束后，函数体不再有 `S == T` 的依据。传入不满足保证的实例也会拒绝。接口中只约束参数、而不涉及 Self 的形成条件仍须独立建立，不能从“假定该接口成立”反向证明该接口可以形成。
+Removing the `S :- Same<T, enabled>` bound removes the justification for `S == T` inside `convert`, and instantiating `Conversion` with types that violate the guarantee is rejected. Formation conditions of a trait that constrain only its parameters (without involving `Self`) must still be established independently; the compiler must never bootstrap the well-formedness of a trait from assuming that the trait holds.
 
-### 调用带捕获的关联 comptime 回调
+### Invoking Associated Compile-Time Callbacks with Captures
 
-当一次关联 comptime 回调调用的输入已经确定、表达式不再依赖调用者局部绑定时，实例化可以把关联初始化与调用放在同一次编译时执行中，只冻结最终结果。环境在调用结束前保持活跃，不必先将闭包本身冻结成独立的跨阶段值：
+When all inputs to an associated compile-time callback invocation are determined at instantiation time and the call expression does not depend on runtime caller bindings, instantiation may execute both the associated initializer and the callback invocation within a **single compile-time invocation**, freezing only the final output value. The closure's captured environment stays live until the call returns, avoiding the need to freeze the closure itself as a standalone cross-stage value:
 
-~~~flurry
+```flurry
 typealias Callback = %{flag: bool} comptime fn() -> bool;
 comptime fn make(flag: bool) -> Callback { || flag }
 trait Flags where enabled: bool {
@@ -307,22 +642,25 @@ struct Holder where enabled: bool {
 }
 impl Flags<enabled> for Holder<enabled> where enabled: bool {}
 fn example() -> bool { Holder<true>.get() and not Holder<false>.get() }
-~~~
+```
 
-一次调用中的嵌套闭包与可变捕获保留其状态，程序条件仍检查。该路径不代表带捕获闭包已能任意跨阶段传递；闭包作为返回值或独立实例输入离开这次调用时，仍需要相应的环境传递支持。runtime 回调不因此获得编译时执行权限。
+Within that single invocation, nested closures and mutable captures retain their state, and all program preconditions and postconditions remain enforced. Two boundaries apply strictly:
 
-必需实参可以先建立局部绑定，再调用关联回调。例如，将上例的回调改成接收一个布尔实参：
+- This single-invocation path does **not** grant general cross-stage transport for capturing closures; if a capturing closure escapes as a return value or standalone instance input, full environment transport is still required.
+- Runtime callbacks never gain compile-time execution privileges through this mechanism.
 
-~~~flurry
+Required arguments to the associated callback may establish local bindings and control flow before calling the callback. For instance, modifying the callback above to accept a boolean argument:
+
+```flurry
 typealias Callback = %{flag: bool} comptime fn(bool) -> bool;
 comptime fn make(flag: bool) -> Callback { |value| flag and value }
 comptime fn identity(value: bool) -> bool where requires value { value }
 
--- Holder.get 的主体：
+-- Inside Holder.get:
 decide(do {
     let value = if enabled { identity(true) } else { false };
     Holder<enabled>.as(Flags<enabled>).callback(value)
 })
-~~~
+```
 
-`enabled` 尚未确定时，整个实参保留到实例化；局部绑定、分支和回调在同一次 invocation 中求值。`identity` 的前置条件仍须成立。程序验证在关联值尚未完成时只知道它的类型范围，不会根据其初始化函数猜测值，也不会将程序条件交给 PTC。
+While `enabled` remains symbolic, the entire argument expression is deferred until instantiation; local bindings, branches, and the callback call all evaluate together in one invocation, and `identity`'s `requires value` precondition is checked normally. Before an associated value finishes evaluating, the program verification layer knows only its declared type range—it never guesses concrete values by peeking inside the initializer, nor does it offload program-level conditions to PTC.

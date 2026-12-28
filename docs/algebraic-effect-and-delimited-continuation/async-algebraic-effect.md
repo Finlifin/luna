@@ -1,162 +1,339 @@
-# 异步效应与结构化并发
+# Asynchronous Effects and Structured Concurrency
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md)
 
-异步效应把 handler 的处理工作交给一个子 task。请求点取得 Future 后继续执行；需要结果时才等待，因此多个请求可以先发出，再按程序需要取得结果。
+## Overview
 
-runtime 实例由使用者选择。它负责安排工作和完成通知，底层挂起与恢复通过代数效应的控制协议完成。
+Asynchronous effects decouple *submitting* work from *waiting* for its result. When a computation requests an `async effect`, the installed `async` handler arm runs as a structured child task on its own execution stack, and the request site immediately receives a `Future`. The caller can submit additional requests or perform local work, then `.await` each `Future` only when its value is actually needed.
 
-## 语法
+In Flurry, the caller explicitly selects the runtime instance via `.use(runtime)`. The runtime schedules child tasks, delivers completion notifications, and supplies execution stacks; underneath, suspension at `.await` and resumption on completion are driven by the same typed algebraic effect and delimited continuation protocol described in this chapter.
 
-~~~text
+## Syntax
+
+```text
 algebraic_effect -> async? inline? effect id(parameter*) (-> result)? clauses?
 async_pattern -> async pattern
 effect_handle -> expr# { case_arm* }
 async_await -> expr.await
 handler_application -> expr.use(expr)
-~~~
+```
 
-async 声明与 async 分支相对应。await 是协议接入的后缀形式；本篇使用 .use(runtime) 显式选择运行时实例，由该实例封装并供应栈池。
+An `async effect` declaration pairs with an `async` handler arm (`async op(args) => ...`). Postfix `.await` is a protocol-wired operation on `Future` values. In this chapter, `.use(runtime)` installs an explicit runtime instance that encapsulates and supplies both task scheduling and stack pool storage.
 
-## 正式定义
+## Formal Specification
 
-### 请求启动工作
+### Requesting Spawns Structured Child Work
 
-声明的操作结果为 Y 时，异步请求交付该次子工作的 Future，子工作完成后产生 Y。Future 的具体实现由协议提供；不因采用这个名称就要求固定数据布局。
+When an `async effect` declares completion result type `Y`:
 
-请求时已经登记子工作。等待不是启动工作的唯一时刻；丢弃尚未等待的 Future 也不会自动取消工作。所属结构化范围仍负责其完成或取消。
+1. **Immediate `Future` delivery**: Performing `op(args)#` registers a child task with the installed runtime and immediately returns a `Future` representing that child task's eventual `Y`. The concrete `Future` representation is defined by the runtime protocol rather than a single rigid compiler-hardcoded struct layout.
+2. **Eager task registration**: Work is registered at the moment `op(args)#` is performed—not deferred until `.await` is first called.
+3. **Dropping an unawaited `Future` does not auto-cancel**: Discarding a `Future` handle without calling `.await` does not automatically cancel the spawned child task. Ownership of the child task's lifetime remains bound to the enclosing structured handler installation scope, which is responsible for awaiting or cancelling all of its children before exiting.
+4. **Execution stack separation**: Each `async` handler arm executes on a child task stack supplied by the runtime's stack pool. Synchronous direct handler arms execute in the current task without spawning an async child task; physical stack switching for synchronous explicit continuation capture is managed separately by the delimited control backend.
 
-async 分支在子 task 的执行栈上运行。同步分支在当前工作中执行，不另创建异步子 task；显式 continuation 捕获需要的物理栈切换由控制后端另行管理。
+### Waiting (`.await`)
 
-### 等待
+Evaluating `future.await` follows a two-path protocol:
 
-await 先检查结果是否就绪。就绪时按结果所有权契约交付；未就绪时，通过 runtime 安装的可恢复效应交出当前计算。完成事件使这份恢复权变为可运行，随后由调度器消费它。
+- **Ready fast path**: First inspect the result slot. If the child task has already completed, deliver `Y` immediately according to the result's ownership contract without suspending.
+- **Typed suspension path**: If the child task is not yet complete, yield the current computation through the resumable effect installed by the runtime. When the child task finishes, the completion event transitions that single-shot resumption right into the runnable queue so the scheduler resumes it.
+- **Result ownership and single-shot waiting**: Whether a given `Future` type may be awaited more than once is governed by its result-delivery protocol; a move-only (`Once`) result `Y` can never be implicitly duplicated across multiple `.await` calls. Likewise, `Future` never grants permission to clone or multi-shot-resume its waiting continuation.
 
-Future 被等待多次是否合法由结果交付协议决定，不能默认复制一个只能消费一次的 Y。Future 也不提供复制其等待 continuation 的许可。
+### Structured Scope Ownership and Resource Safety
 
-### 结构化范围与资源
+Every handler installation containing `async` arms acts as a **structured concurrency scope** owning every child task spawned by its arms:
 
-含 async 分支的安装范围拥有它派生的子工作。正常退出先等待未完成工作；提前退出先发起取消，并等待相关清理完成，再释放子工作依赖的环境。
+| Scope exit path | Required behavior before leaving the handler scope |
+|---|---|
+| Normal completion of handled body | Wait for all still-running child tasks owned by this scope to complete (including tasks whose `Future` handles were dropped unawaited) before destroying handler-captured resources |
+| Early exit (error propagation, `return`, `break`, `continue`, or outer abandonment) | Issue cancellation to all still-running child tasks owned by this scope, wait for their cancellation and cleanup to finish, and only then release the handler environment they depend on |
 
-一个 runtime 可以服务多个安装范围。runtime 对象仍存活，不能代替每个范围对自己的子工作履行等待和清理责任。
+Additional ownership and pool invariants:
 
-runtime 可以在内部封装 stack pool，安装 runtime 时一并供应所需存储；使用者只需指定 runtime 实例。runtime 的调度身份与栈池的存储身份仍分别保留。所有子工作、挂起栈和清理结束前，仍被使用的池及其存储必须有效；等待完成不等于可以提前释放尚被 continuation 持有的栈。
+- **Per-scope responsibility**: One runtime instance may serve many nested or sequential handler scopes. The fact that `runtime` itself remains alive does not absolve an inner handler scope from awaiting/cancelling and cleaning up its own child tasks before exiting.
+- **Encapsulated stack pool with distinct identities**: A runtime may encapsulate a stack pool internally and supply execution stacks automatically whenever `.use(runtime)` is installed, freeing callers from passing a separate pool. Even so, the runtime's *scheduling identity* and the stack pool's *storage identity* remain logically separate. Every backing pool and its storage must stay valid until all child tasks, suspended stacks, and cleanups referencing that pool have completely finished—finishing `.await` alone does not permit freeing a stack segment still held by a live continuation.
+- **Handler environment concurrency safety**: Captured state inside an `async` handler arm may be accessed by multiple concurrently spawned child tasks. Sharing, copying, ownership transfer, or serialization of captured values must satisfy their actual Flurry resource and concurrency contracts. Spawning child tasks from the same handler never authorizes duplicating `Once` resources or performing unsynchronized conflicting writes.
 
-handler 的捕获可能被多个子工作访问。共享、复制、所有权转交或串行执行必须满足实际对象契约；不能因为它们来自同一个 handler，就复制 Once 资源或允许冲突写入。
+### Interaction Between Async Handler Scopes, Errors, and Cancellation
 
-### 调度边界
+| Scenario | Behavior of child tasks | What the caller observes |
+|---|---|---|
+| Body finishes normally; all `Future`s awaited | All children already completed | Body result returned immediately after scope cleanup |
+| Body finishes normally; some `Future`s dropped unawaited | Enclosing scope waits for remaining children to finish before exiting | Body result returned only after all child tasks complete and clean up |
+| Body exits early via `!` error propagation or `return` | Enclosing scope cancels all live children and waits for their cleanups | Original error or early return value delivered after child drain |
+| Child task itself returns `!E Y` | Child task finishes normally with error-qualified value `!E Y` | Caller receives `!E Y` from `future.await` and handles it via `!` or `! { ... }` |
+| Outer enclosing scope cancels the parent task | Cancellation cascades down through nested async handler scopes | Every child runs cleanup at its cancellation/suspension boundary; no orphan tasks survive |
 
-调度采用协作方式，只在类型化的效应挂起点交出当前计算。已经挂起的计算在线程内恢复；在其他线程执行新的工作也必须先满足普通资源转交要求。
+### Cooperative Scheduling and Cancellation Boundaries
 
-完成、等待登记与取消必须协调同一份恢复权。取消尚在运行的工作只设置相应请求，并在允许的控制点执行退出；取消已经挂起的工作可以直接交给放弃协议。两者都不能跳过资源清理。
+- **Typed cooperative yield points**: Scheduling is cooperative—a task yields control only at typed effect suspension points (such as `.await` or explicit runtime effects).
+- **Same-thread resumption vs. task placement**: An already-suspended computation resumes on its original thread. Placing a *new* child task onto another worker thread is permitted only when the task's arguments and captured environment satisfy Flurry's ordinary cross-thread transfer contracts.
+- **Unified ownership of completion, waiting, and cancellation**: Completion publication, waiter registration, and task cancellation contend for the same single-shot resumption right:
+  - Cancelling a *currently running* child task marks the cancellation request; the task executes its exit and cleanup at the next legal cancellation/control point.
+  - Cancelling an *already suspended* child task hands its waiting continuation directly to the abandonment protocol.
+  - Neither cancellation path may skip resource destructors (`Drop`) or unwind cleanup.
 
-## 常见示例
+## Common Examples
 
-### 先发出两个请求，再等待
+### Submitting Two Asynchronous Requests Before Awaiting Either
 
-下列使用端片段中的 runtime 是使用者预先创建的运行时实例，内部封装栈池并供应执行存储。运行时库负责实现 task、Future、await 与挂起协议；调用方通过 .use(runtime) 接入这些服务。
+In the following usage snippets, `runtime` is a pre-constructed runtime instance that encapsulates a stack pool and implements the async task, `Future`, `.await`, and suspension protocols, wired into the computation via `.use(runtime)`.
 
-~~~flurry
+```flurry
 async effect double(value: u32) -> u32;
 
-let total = (do {
-    let first = double(20u32)#;
-    let second = double(1u32)#;
-    println("submitted");
-    let left = first.await;
-    let right = second.await;
-    left + right
-}# {
-    async double(value) => value * 2u32,
-}).use(runtime);
+test submit_two_then_await {
+    let total = (do {
+        let first = double(20u32)#;
+        let second = double(1u32)#;
+        println("submitted");
+        let left = first.await;
+        let right = second.await;
+        left + right
+    }# {
+        async double(value) => value * 2u32,
+    }).use(runtime);
 
-println("{}", total);
-~~~
+    println("{}", total);
+}
+```
 
-结果为 42。两个请求都在第一次等待前发出；子工作具体何时运行由所选 runtime 决定。源码没有承诺它们在哪个工作线程并行，也没有承诺先发出的工作先完成。
+This produces `42`. Both `double(20u32)#` and `double(1u32)#` are submitted before `first.await` executes. The exact scheduling order and thread placement are chosen by `runtime`: the source code does not assume which worker thread runs either task or that `first` finishes before `second`.
 
-### 异步结果携带错误
+### Nested Async Scopes Sharing One Runtime Instance
 
-~~~flurry
-enum DivideErr { Zero, }
+One runtime instance can serve multiple nested or sibling handler scopes concurrently. Each scope owns *only* the child tasks spawned by its own `async` handler arms and must wait for or cancel them before leaving that scope:
+
+```flurry
+async effect compute_outer(x: u32) -> u32;
+async effect compute_inner(x: u32) -> u32;
+
+test nested_scopes_one_runtime {
+    let total = (do {
+        let outer_future = compute_outer(10u32)#;
+        let inner_sum = (do {
+            let a = compute_inner(3u32)#;
+            let b = compute_inner(4u32)#;
+            a.await + b.await
+        }# {
+            async compute_inner(x) => x * 2u32,
+        }).use(runtime);
+        outer_future.await + inner_sum
+    }# {
+        async compute_outer(x) => x + 1u32,
+    }).use(runtime);
+
+    println("{}", total);
+}
+```
+
+This prints `25` (`11 + (6 + 8)`). Even though both scopes install the same `runtime`, the inner scope drains all `compute_inner` tasks before returning `inner_sum`, while `outer_future` continues belonging to the outer scope until the outer scope completes.
+
+### Asynchronous Result Carrying an Error-Qualified Type
+
+```flurry
+enum DivideErr {
+    Zero,
+}
+
 async effect divide(numerator: u32, denominator: u32) -> !DivideErr u32;
 
-let value = (do {
-    let pending = divide(12u32, 0u32)#;
-    let completed = pending.await;
-    completed! { .Zero => 0u32, }
-}# {
-    async divide(numerator, denominator) => {
-        if denominator == 0u32 {
-            error DivideErr.Zero
-        } else {
-            numerator / denominator
+test async_error_result {
+    let value = (do {
+        let pending = divide(12u32, 0u32)#;
+        let completed = pending.await;
+        completed! {
+            .Zero => 0u32,
         }
-    },
-}).use(runtime);
+    }# {
+        async divide(numerator, denominator) => {
+            if denominator == 0u32 {
+                error DivideErr.Zero
+            } else {
+                numerator / denominator
+            }
+        },
+    }).use(runtime);
 
-println("{}", value);
-~~~
+    println("{}", value);
+}
+```
 
-输出 0。await 取得一个 !DivideErr u32，之后才发生普通错误消去。错误没有成为另一种 continuation 信号。
+This prints `0`. Calling `pending.await` yields a value of type `!DivideErr u32`, and standard error elimination (`! { .Zero => 0u32, }`) runs afterward. Errors remain ordinary tagged return values inside the completed result rather than becoming a separate continuation control signal.
 
-### 未等待的工作仍属于当前范围
+### Unawaited Work Still Completes Inside Its Structured Scope
 
-~~~flurry
+```flurry
 async effect report(value: u32);
 
-(do {
-    let pending = report(7u32)#;
-    println("body end");
-}# {
-    async report(value) => println("report: {}", value),
-}).use(runtime);
+test structured_scope_waits_unawaited {
+    (do {
+        let pending = report(7u32)#;
+        let _ = pending;
+        println("body end");
+    }# {
+        async report(value) => println("report: {}", value),
+    }).use(runtime);
 
-println("scope end");
-~~~
+    println("scope end");
+}
+```
 
-pending 的丢弃不取消 report。scope end 在子工作完成和范围清理之后输出；body end 与子工作输出的先后不作额外承诺。
+Dropping `pending` does **not** cancel `report(7u32)`. The enclosing handler scope waits for `report(7u32)` to finish and cleans up before exiting, so `scope end` is guaranteed to print only after `report: 7` has completed. The relative order between `body end` and `report: 7` is not fixed by the language.
 
-### 同步计算的异步测试处理器
+### Early Error Exit Triggers Structured Cancellation of Sibling Tasks
 
-第一个例子的 double 分支可以直接计算乘法作为 mock。它仍写 async，保留子工作归属和 Future 交付契约。删去 async 不表示“自动构造已完成 Future”，而是入口类别不符合该声明。
+When a body spawns multiple asynchronous child tasks and then exits early via error propagation (`!`), the enclosing structured handler scope cancels any still-running sibling child tasks and waits for their cleanup before releasing shared handler resources:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```flurry
+enum FetchErr {
+    TimedOut,
+}
 
-Rust async 表达式产生 Future，执行由轮询推进；本篇 async effect 在请求时登记子工作，等待协议另行决定如何取得结果。C 与 C++ 可以使用回调、线程或协程库完成类似工作，但这些替代手段不自动提供本篇 handler 安装范围的任务归属。[Rust async blocks](https://doc.rust-lang.org/reference/expressions/block-expr.html#async-blocks)、[C++ 协程](https://eel.is/c++draft/dcl.fct.def.coroutine)
+async effect fetch_part(id: u32) -> !FetchErr u32;
 
-## 运行时实现设计引导
+fn load_both() -> #[fetch_part] !FetchErr u32 {
+    let first = fetch_part(1u32)#;
+    let second = fetch_part(2u32)#;
+    let a = first.await!;
+    let b = second.await!;
+    a + b
+}
 
-结果槽至少区分未完成、已完成、已取消和结果已交付。等待登记与结果发布必须具有原子交接点；单线程运行时也要处理登记过程中同步完成的重入情况。
+test structured_cancel_on_error {
+    let outcome = (load_both()# {
+        async fetch_part(id) => {
+            if id == 1u32 {
+                error FetchErr.TimedOut
+            } else {
+                100u32
+            }
+        },
+    }).use(runtime);
 
-~~~text
+    let total = outcome! {
+        .TimedOut => 0u32,
+    };
+    println("{}", total);
+}
+```
+
+This prints `0`. As soon as `first.await!` propagates `FetchErr.TimedOut` out of `load_both`, `second` is not leaked as a detached background task: the structured handler scope cancels `second` (if still running), waits for its cleanup to finish, and only then destroys the handler environment and delivers `error FetchErr.TimedOut`.
+
+### Synchronous Calculation Inside an `async` Test/Mock Handler
+
+In the first example, the handler arm `async double(value) => value * 2u32` performs a purely synchronous multiplication—a common pattern in unit tests and mocks. Writing `async` on the arm is still mandatory: it preserves child-task scope ownership and the `Future` delivery contract required by `async effect double`.
+
+```flurry
+-- Rejected: omitting `async` on a handler arm for an `async effect` is a category mismatch,
+-- not an automatic wrapper producing an already-completed Future.
+fn mismatch_sync_arm_rejected() -> u32 {
+    (do {
+        let f = double(21u32)#;
+        f.await
+    }# {
+        double(value) => value * 2u32,
+    }).use(runtime)
+}
+```
+
+Omitting `async` is a static category mismatch rather than an implicit conversion into a ready `Future`.
+
+### Rejected Cases Summary
+
+In addition to omitting `async` on a handler arm, two other static errors protect structured async soundness:
+
+```flurry
+-- Rejected 1: awaiting a Future whose result is move-only (Once) twice.
+struct Handle {}
+
+async effect open_handle() -> Handle;
+
+fn double_await_once_rejected() -> #[open_handle] (Handle, Handle) {
+    let pending = open_handle()#;
+    let first = pending.await;
+    -- Rejected: Handle is Once (not Copy); protocol cannot duplicate it on a second await.
+    let second = pending.await;
+    (first, second)
+}
+
+-- Rejected 2: spawning concurrent child tasks that mutate a non-synchronized
+-- captured local without a valid shared/serial concurrency contract.
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust `async` blocks and `Future` polling**: A Rust `async` expression constructs a lazy state-machine `Future` whose execution progresses only when polled by an executor. In Flurry, performing an `async effect` registers child work immediately under the enclosing handler scope, while the `.await` protocol handles synchronization and suspension. See [Rust async blocks](https://doc.rust-lang.org/reference/expressions/block-expr.html#async-blocks).
+- **C and C++**: C and C++ express asynchronous work via callbacks, OS threads, or coroutine libraries, none of which automatically ties spawned work to a lexically scoped handler installation with structured scope-exit waiting and cancellation. See [C++ Coroutines](https://eel.is/c++draft/dcl.fct.def.coroutine).
+
+## Runtime Implementation Design Guide
+
+### Result-Slot State Machine and Atomic Handoff
+
+Every task result slot must distinguish at least four states: **Pending**, **Completed**, **Cancelled**, and **Delivered**. Waiter registration and result publication must meet at a single atomic synchronization point—even in a single-threaded runtime, which must handle synchronous completion re-entrancy during registration:
+
+```text
 await(result):
-    如果已经完成：按交付契约取出结果
-    否则：建立唯一等待权；原子地登记等待或观察到完成
-    确认已经登记且需要挂起后：把 continuation 转交等待状态
+    if result is Completed:
+        extract and deliver value per ownership contract
+    else:
+        establish unique waiter resumption right
+        atomically register waiter OR observe Completed
+        only after confirmed registration and required suspension:
+            transfer continuation into waiting state
 
 complete(result, value):
-    取得结果槽的发布权
-    保存 value，并把唯一等待权交给就绪队列
+    acquire unique publication right on result slot
+    store value and move unique waiter right (if registered) into ready queue
 
 cancel(work):
-    与完成争用同一完成／恢复权
-    若取得挂起 continuation：执行放弃和清理
-    最终向所属范围报告已经停止
-~~~
+    contend for the same completion / resumption right
+    if suspended continuation is acquired:
+        run abandonment and cleanup protocol
+    report stopped status to owning structured scope
+```
 
-不得出现“先检查未完成，随后无保护登记”的空隙；否则完成可能发生在中间并丢失唤醒。也不能把已入队的 continuation 再交给取消路径恢复一次。
+Critical concurrency hazards to prevent:
 
-任务归属、handler 上下文和 continuation 栈链分别保存。子工作继承合法的入口环境，不通过读取父任务随时变化的当前栈取得 handler。栈槽归还其实际来源 pool，不能仅凭当前 runtime 或恢复点的供应决定归还对象。
+- **Lost wakeup**: Never check "not completed" and then register a waiter in a separate unprotected step; a concurrent `complete` landing in that window would lose the wakeup forever.
+- **Double resume / double unwind**: Once a waiter's continuation has been enqueued onto the ready queue by `complete`, a concurrent `cancel` must never acquire and resume or abandon that same continuation a second time.
 
-## 编译器实现引导
+### Decoupled Runtime State and Pool Return
 
-1. 区分操作的完成结果 Y 与请求交付的 Future 接口。
-2. 检查 async 声明和分支类别，按协议接入选定 runtime。
-3. 将分支环境的捕获和参数交付纳入资源检查。
-4. 将 await 接到就绪快路径和类型化挂起路径，保留对应允许行。
-5. 为安装范围建立正常等待、提前取消与最终清理的出口。
-6. 保留错误结果的独立表示与传播，不把取消包进用户错误行。
-7. 检查挂起计算的线程约束、依赖存活以及不重复交付恢复权。
+Maintain **task scope ownership**, **handler evidence context**, and **continuation stack chains** as distinct records:
 
-编译器不能因为 inline 意向就消去可观察的工作启动、完成关系或安装范围；内联只在保持这些行为时成立。
+- A newly spawned child task inherits its legal handler environment snapshot at spawn time—never by chasing the parent task's mutating live call stack.
+- Each stack slot returns to its recorded **origin pool**, not blindly to whichever runtime or pool happens to be installed at the resumption site.
+
+### Structured Scope & Result-Slot Synchronization Flow
+
+```mermaid
+flowchart TD
+    Req["Body performs op(args)#"] --> Spawn["Runtime spawns child task on origin-tracked stack slot"]
+    Spawn --> RetF["Returns Future immediately to body"]
+    RetF --> Wait{"Body calls future.await?"}
+    Wait -->|"Yes: Completed"| Fast["Fast path: deliver Y per ownership contract"]
+    Wait -->|"Yes: Pending"| Atomic["Atomic register waiter OR observe Completed"]
+    Atomic -->|"Observed Completed"| Fast
+    Atomic -->|"Registered"| Suspend["Suspend via runtime resumable effect"]
+    Suspend --> Wake["Child complete() publishes Y -> enqueues unique waiter K"]
+    Wake --> Fast
+    Wait -->|"No: Future dropped"| Scope["Enclosing handler scope retains task ownership"]
+    Scope --> Exit{"Scope exit kind"}
+    Exit -->|"Normal"| Drain["Wait for all remaining children to finish"]
+    Exit -->|"Early / Cancel"| Cancel["Cancel live children & wait for Drop cleanup"]
+    Drain --> Free["Release handler environment & return stack slots to origin pools"]
+    Cancel --> Free
+```
+
+## Compiler Implementation Guide
+
+1. **Separate completion type from request type**: Distinguish the operation's declared completion result `Y` from the protocol-supplied `Future` type delivered by `op(args)#`.
+2. **Enforce `async` category matching**: Verify that `async effect` declarations match `async` handler arms and wire `.use(runtime)` through the runtime handling protocol.
+3. **Verify concurrent captures**: Include all handler-arm captures and request arguments in resource and concurrency checks so non-`Copy`/non-shareable values are never raced or duplicated across child tasks.
+4. **Lower `.await` cleanly**: Emit both the ready fast path and the typed suspension path while preserving the caller's permitted effect row.
+5. **Emit structured scope exits**: Generate normal-exit child waiting, early-exit cancellation propagation + waiting, and post-drain handler environment cleanup for every scope containing `async` arms.
+6. **Keep errors and cancellation orthogonal**: Preserve independent `!E T` result representation and propagation; never wrap internal task cancellation into a user error row.
+7. **Check thread, liveness, and single-shot invariants**: Enforce same-thread resumption for suspended stacks, pool/environment liveness across suspension, and unique resumption-right transfer.
+
+The compiler must never let an `inline` hint eliminate observable child-task spawning, completion ordering, or structured scope-exit boundaries; inlining is valid only when every observable concurrency behavior is preserved identically.

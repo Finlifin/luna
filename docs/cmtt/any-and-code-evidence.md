@@ -1,60 +1,96 @@
-# Any、any 与代码接入的证据
+# `Any`, `any`, and Evidence for Code Splicing
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/cmtt/any-and-code-evidence.md)
 
-生成器有时需要把不同接口的代码放在同一容器里。放宽静态描述可以做到这一点，但代码的真实类别、绑定和依赖仍要保留。
+## Introduction
 
-取出代码准备接入时，使用处需要的是它实际能够提供的接口，不能只凭“与 Any 相容”认定任意操作都合法。
+Compile-time code generators frequently need to store, route, or transform quoted code values whose exact interfaces differ—for example, collecting expression fragments of several return types in a single heterogeneous compile-time container, or passing code through a generic compile-time helper that does not commit to one fixed contextual type. Widening the static description to `Any` makes such storage and routing possible, while preserving the concrete code value's actual kind, bindings, and dependencies underneath.
 
-## 语法
+When a generator later extracts a code value and prepares to splice it into a runtime program, the use site requires **concrete evidence** of the interface that the value actually provides. Static compatibility with `Any` is never enough to authorize an arbitrary splice, type conversion, context omission, or stage crossing.
 
-~~~text
-contextual_expr_type -> < runtime_binding* |- expr >
+## Grammar
+
+```text
+contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 contextual_pattern_type -> < expr -| runtime_binding* >
 splice_expr -> ~<expr> | ~[ substitution* ] <expr>
 splice_pattern -> ~<expr> | ~[ substitution* ] <expr>
-~~~
+```
 
-Any 和 any 继续使用既有 comptime 通配描述规则，不为 quoted code 引入另一套同名值。
+`Any` and `any` reuse Flurry's existing compile-time wildcard description rules (see [Compile-Time Gradual Dependent Types](../type/comptime-gradual-dependent-type.md)). Quoted code does not introduce a separate pair of wildcard types or values with ad hoc coercion rules.
 
-## 正式定义
+## Formal Specification
 
-### 四种不同信息状态
+### Four Distinct Information States
 
-| 情形 | 已知什么 | 接入还需要什么 |
+Splicing and type checking distinguish sharply among four different levels of static and actual knowledge about a value:
+
+| Case | What Is Statically Known | What Splicing Still Requires |
 |---|---|---|
-| q: Any | 静态描述未说明 q 的实际种类 | 从实际值或合法观察恢复代码类别与接口 |
-| q: < Ψ &#124;- Any > | 已知是表达式代码，并有上下文接口 | 取得本次结果交付所需的实际类型关系 |
-| 接口部分使用 Any 或 any | 某些信息允许未知或结构匹配 | 保持真实参数关联、依赖和上下文要求 |
-| 直接接入 any | 只有通配值，没有给定程序主体 | 不具备代码接入依据，拒绝 |
+| `q: Any` | The static description does not fix the actual kind or interface of `q`. | Recover the actual code kind (`expr`, `pattern`, or `arm`) and concrete contextual interface from the actual value or a valid compile-time observation. |
+| `q: < Ψ \|- Any >` | `q` is known to be expression code with runtime context interface `Ψ`. | Obtain the actual result type relationship required to deliver a value at the splice site. |
+| Interface partially uses `Any` or `any` | Specific positions permit unknown or structurally matched metadata. | Preserve all real parameter correlations, runtime-identity dependencies, and contextual requirements. |
+| Directly splicing `any` | Only the wildcard value is present; no concrete program body has been supplied. | Rejected: there is no code-splicing witness and no program body to instantiate. |
 
-Any 是类型描述的通配，any 是任意 comptime 值的通配描述；二者都不是等待统一器任选答案的新变量。相容不等于类型相等，也没有经由 Any 的传递闭包。
+`Any` is a wildcard over type descriptions, and `any` is a wildcard over arbitrary compile-time values. Neither behaves as a fresh unification variable whose solution the type checker may invent to satisfy a surrounding expectation. Compatibility with `Any` is **not** type equality, and there is no transitive closure through `Any`: knowing that `bool` is compatible with `Any` and `i32` is compatible with `Any` never relates `bool` to `i32`.
 
-### 静态描述与实际见证
+### Static Descriptions vs. Actual Witnesses
 
-实际代码值保留 expr、pattern 或 arm 类别、原始接口、主体、绑定来源、固定依赖和必要义务。标注 Any 不擦除这些内容，也不自动将接口泛化到所有上下文或所有类型。
+Every actual quoted code value carries its complete compile-time witness:
 
-接入可以使用仍含合法参数的接口，不要求所有输入提前具体化；但实际交付前必须兑现所需的阶段、替换和表示依据。不能把“以后检查”无限延迟到 runtime。
+1. **Code kind**: whether the value represents expression code (`expr`), pattern code (`pattern`), or a quoted rule (`arm`).
+2. **Original contextual interface**: input context `Ψ` (or pattern subject `T` and success output context `Ψ`), plus any `unsafe` capability mark (`unsafe < Ψ |- R >`).
+3. **Program body**: the checked body structure with resolved declaration provenance.
+4. **Binding provenance and fixed dependencies**: which identifiers refer to substitutable open ports and which remain bound to fixed outer runtime declarations or lexical bindings.
+5. **Pending obligations**: any still-parametric type, value, trait, or verification obligations carried by the code fragment.
 
-若 q 原本产生 bool，使用位置要求 i32 不能把 q 改造成 i32 代码。若 q 是 pattern，表达式位置也不能仅凭共同静态描述 Any 接受它。
+Annotating a binding or helper signature with `Any` widens only the static view seen by callers; it never erases any part of the witness, nor does it generalize the code value's interface so that it becomes valid in arbitrary contexts or at arbitrary result types.
 
-### 上下文不能被放宽掉
+Splicing may consume an interface that still contains legitimate compile-time parameters—not every input must be monomorphized before the splice site is reached. However, before runtime code delivery (lowering to runtime IR), every required stage constraint, context substitution, representation proof, and obligation must be discharged. The compiler does not defer unresolved `Any` checks to runtime.
 
-隐藏开放代码的静态类型，不会使其成为闭代码；未知 Ψ 不等于空 Ψ。已固定的存储或外部对象身份不会因 any 而获得替换为另一个同型对象的资格。
+Concretely:
 
-Type 和代码值即使经过 Any，仍是其原有阶段的值，不能直接成为 runtime-only 上下文成员。上下文 rank 同样保留；隐藏一个高秩方案并不能把它变成合法的 rank-1 代码参数。
+- If `q` actually produces `bool`, placing `~<q>` in a position expecting `i32` cannot reinterpret or coerce `q` into `i32` code.
+- If `q` is actually pattern code `< u32 -| number: u32 >`, widening `q` to `Any` does not allow `~<q>` to be spliced into an expression position.
+- If `q` is actually an ordinary compile-time data value (such as `42u32` or a `Type`) stored under `Any`, `~<q>` cannot fabricate a quoted code witness out of it (ordinary data cross-stage lifting uses the `Splice` protocol, not code-interface forgery; see [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md)).
 
-### 证据必须关联同一份值
+### Contexts, Stages, and Rank Cannot Be Widened Away
 
-从异构 comptime 容器取出某个元素后，可以依据这份实际元素恢复接口。容器被修改后，再读取相同下标可能取得另一份代码；旧检查不能授权新值。
+Passing an open code value through `Any` or `any` never weakens its contextual, stage, or rank invariants:
 
-代码值共享或复制只涉及编译时描述。生成程序多次消费同一 runtime 资源时，仍按真正的控制流拒绝非法重复使用。
+| Invariant | What `Any` / `any` Does NOT Do | Normative Consequence |
+|---|---|---|
+| **Open runtime context `Ψ`** | Does not turn open code into closed code; an unknown `Ψ` is never equivalent to an empty context `<>`. | Splicing still requires every open port in `Ψ` to be supplied by a valid default correspondence or explicit substitution `~[port = var]<q>`. |
+| **Fixed runtime identity** | Does not strip fixed storage or external object provenance. | Two objects of identical type (or even identical source name) are not interchangeable when a fixed runtime identity is recorded in the witness. |
+| **Execution stage** | Does not demote `Type` or quoted code values into runtime-only values. | A `Type` or quoted code value wrapped in `Any` remains a compile-time value and cannot enter a runtime-only context `Ψ` or a runtime struct field. |
+| **Context polymorphism rank** | Does not lower a higher-rank polymorphic scheme into a rank-1 code parameter. | Context rank is preserved on the witness; hiding a higher-rank scheme behind `Any` does not make it a valid rank-1 code argument. |
+| **Safety boundary (`unsafe`)** | Does not erase an `unsafe < Ψ \|- R >` capability requirement. | Splicing a code value whose witness requires `unsafe` still demands an `unsafe` function or `unsafe { ... }` block at the splice site. |
 
-## 常见示例
+### Evidence Must Bind to the Same Value Identity
 
-### 经过 Any 保存仍可接入具体代码
+When a generator extracts an element from a heterogeneous compile-time container, the splice check recovers the code kind and interface from **that specific extracted value**. If the container is subsequently mutated (for example, an element at index `i` is overwritten inside a `comptime fn` via `var` or value-reference `self`), a later read from the same index may yield a different code value with a different kind, context, or result type. An earlier check never authorizes a later read.
 
-~~~flurry
+Similarly, sharing or copying a quoted code value at compile time duplicates only the **compile-time description**, never the runtime resources referenced by its body. If the generated program splices the same code value twice—or binds two ports to the same affine runtime owner—post-splice resource checking inspects the resulting control flow and rejects any illegal double consumption (see [Once, Clone, and Copy](../resource-management/once-clone-copy.md) and [Moves and Initialization](../resource-management/moves-and-initialization.md)).
+
+### Step-by-Step Splice Evidence Verification
+
+When the compiler checks a splice `~<expr>` or `~[sub*]<expr>` whose operand has static type `Any`, `< Ψ |- Any >`, or a partially wildcarded contextual type, it performs the following ordered verification steps:
+
+1. **Concrete Value Recovery**: Evaluate or resolve the compile-time operand to its actual code witness (or a statically valid parametric code interface). If the operand is the bare wildcard `any`, reject immediately because no program body exists.
+2. **Code-Kind Matching**: Confirm that the witness kind matches the syntactic splice site (`expr` at an expression splice, `pattern` at a pattern splice). Reject cross-kind mismatches without conversion.
+3. **Stage and Rank Verification**: Verify that the splice occurs in a runtime code position (or inside a runtime quote body obeying the single-hole rule), that no compile-time-only value leaks into `Ψ`, and that rank-1 context instantiation holds.
+4. **Safety Capability Check**: If the witness carries `unsafe`, verify that the splice site is within an `unsafe` context.
+5. **Context Substitution and Dependency Checking**: Bind every open port in `Ψ` through simultaneous substitution and valid default correspondence, preserving fixed external dependencies and runtime-identity constraints.
+6. **Result Delivery Check**: Verify that the witness's actual result type (including error rows `!E` and effect rows `#Eff`) satisfies the target site's expected type without coercing incompatible types.
+7. **Post-Splice Resource and Control Verification**: Re-verify affine moves, drop obligations, aliasing, reachability, and control boundaries on the resulting runtime program.
+
+## Common Examples
+
+### Preserving Concrete Code Through `Any`
+
+Passing a quoted expression through an `Any`-typed compile-time helper preserves its concrete witness, so splicing still succeeds when the actual code matches the target site:
+
+```flurry
 pure comptime fn keep(value: Any) -> Any { value }
 
 fn through_any(value: i32) -> i32 {
@@ -63,83 +99,201 @@ fn through_any(value: i32) -> i32 {
 }
 
 test { println("{}", through_any(41i32)); }
-~~~
+```
 
-输出 42。本次编译时实例能够恢复 expr 类别、value 的绑定及 i32 结果。keep 没有把任意输入转换成代码。
+Output: `42`. For this compile-time instantiation, the compiler recovers the `expr` kind, the preserved binding to `value`, and the `i32` result type. `keep` does not convert arbitrary values into code; it merely forwards an existing code witness unchanged.
 
-### 目标类型不能改写实际主体
+### Storing Expression Code Under `< Ψ |- Any >`
 
-以下为独立拒绝例：
+When the context interface is statically fixed and only the result type is widened to `Any`, the splice site still checks the actual result type produced by the underlying witness:
 
-~~~flurry
+```flurry
+pure comptime fn wrap_result(flag: bool) -> < x: i32 |- Any > {
+    if flag {
+        '(x + 10i32)
+    } else {
+        '(x > 0i32)
+    }
+}
+
+fn add_ten(value: i32) -> i32 {
+    const code: < x: i32 |- Any > = wrap_result(true);
+    ~[x = value]<code>
+}
+
+fn is_positive(value: i32) -> bool {
+    const code: < x: i32 |- Any > = wrap_result(false);
+    ~[x = value]<code>
+}
+
+test {
+    println("{} {}", add_ten(32i32), is_positive(5i32));
+}
+```
+
+Output: `42 true`. In `add_ten`, the recovered witness produces `i32`; in `is_positive`, the recovered witness produces `bool`. Calling `wrap_result(false)` inside `add_ten` would be rejected because the actual witness produces `bool`, not `i32`.
+
+### Rejected: Target Type Cannot Rewrite the Actual Body
+
+The following standalone example is rejected:
+
+```flurry
 fn wrong_result() -> i32 {
     const code: Any = '(true);
     ~<code>
 }
-~~~
+```
 
-实际代码产生 bool，不能因为外部描述为 Any 就按 i32 交付。
+Although `code` is annotated as `Any`, its actual witness produces `bool`. Expecting `i32` at `~<code>` cannot reinterpret or coerce `true` into an `i32`.
 
-### 类别放宽不产生转换
+### Rejected: Widening Kind Does Not Convert Patterns to Expressions
 
-~~~flurry
+The following standalone example is rejected:
+
+```flurry
 fn wrong_kind() -> u32 {
     const pattern: < u32 -| number: u32 > = '<number>;
     const code: Any = pattern;
     ~<code>
 }
-~~~
+```
 
-这是拒绝例：实际取得模式代码，当前位置需要表达式代码。应把它接到模式位置，再在成功路径使用模式提供的绑定。
+The actual witness is pattern code, whereas `~<code>` appears in an expression position. Widening `pattern` through `Any` does not transform a pattern into an expression. To use `pattern`, splice it into a pattern position (such as `let ~<pattern> = ...;` or a `match` arm) and read `number` on the success path.
 
-### any 不是等待生成的程序
+### Rejected: `any` Is Not a Program Waiting to Be Synthesized
 
-~~~flurry
+The following standalone example is rejected:
+
+```flurry
 fn missing_program() -> u32 {
     ~<any>
 }
-~~~
+```
 
-这是拒绝例。目标 u32 不能替生成器提供一个任意程序，也不能使 any 自动变成 0 或某个局部变量。
+Having a concrete target type `u32` does not authorize the compiler to synthesize an arbitrary program body, nor does it turn `any` into a default value such as `0u32` or an arbitrary local variable in scope.
 
-### 运行时条件不能决定 comptime 代码值
+### Rejected: Missing Context Cannot Be Hidden Behind `Any`
 
-~~~flurry
+The following standalone example is rejected:
+
+```flurry
+fn hidden_context() -> i32 {
+    const open_code: < missing: i32 |- i32 > = '(missing + 1i32);
+    const erased: Any = open_code;
+    ~<erased>
+}
+```
+
+Widening `open_code` to `Any` does not make it closed code. At `~<erased>`, the recovered witness still requires the runtime port `missing: i32`, which has neither a default correspondence nor an explicit substitution `~[missing = ...]`.
+
+### Rejected: Container Mutation Invalidates Prior Witness Assumptions
+
+The following standalone example is rejected:
+
+```flurry
+comptime fn stale_slot() -> < |- i32 > {
+    var slot: Any = '(41i32);
+    slot = '(true);
+    '(~<slot> + 1i32)
+}
+```
+
+Even though `slot` initially held an `i32` expression witness, the subsequent assignment replaces it with a `bool` expression witness. Splicing `slot` checks the witness currently stored in `slot` at the splice point and rejects the `bool` witness where `i32` is required.
+
+### Rejected: A Runtime Condition Cannot Choose a Compile-Time Code Value
+
+The following standalone example is rejected:
+
+```flurry
 fn late_choice(flag: bool) -> u32 {
-    const code = if flag { '(1u32) } else { '(2u32) }
+    const code = if flag { '(1u32) } else { '(2u32) };
     ~<code>
 }
-~~~
+```
 
-这是拒绝例：flag 在 runtime 才有值。把 code 标成 Any 不改变阶段。正确做法是引用一个含有 flag 的 runtime 条件：
+`flag` has a value only at runtime. Annotating `code: Any` does not move `flag` into compile time or permit runtime code-value dispatch. The valid pattern is to quote a runtime conditional that references `flag`:
 
-~~~flurry
+```flurry
 fn runtime_choice(flag: bool) -> u32 {
     const code = '(if flag { 1u32 } else { 2u32 });
     ~<code>
 }
 
 test { println("{} {}", runtime_choice(true), runtime_choice(false)); }
-~~~
+```
 
-输出 1 2。代码结构在编译时已确定，分支选择留给运行时。
+Output: `1 2`. The program structure is fixed at compile time, while branch selection occurs at runtime.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected: `Any` Cannot Strip `unsafe` Capability Requirements
 
-无对等的 Any/any 与 contextual 代码接口组合。C 的 void 指针或 C++ 类型擦除对象可以隐藏运行时表示，但不等于保留并检查这里的编译时代码主体；Rust 宏片段和 Zig comptime 则使用各自的代码生成规则。[Rust 宏](https://doc.rust-lang.org/reference/macros-by-example.html)、[Zig comptime](https://ziglang.org/documentation/master/#comptime)
+The following standalone example is rejected:
 
-## 运行时实现设计引导
+```flurry
+fn safe_caller(ptr: *u32) -> u32 {
+    const raw_read: Any = '(unsafe { ptr.* });
+    ~<raw_read>
+}
+```
 
-目标程序不因某个生成步骤使用 Any 而获得统一的 runtime Any 代码对象。接入前确定实际表示与操作；运行时只执行相应生成主体。
+Because the quoted body contains `unsafe { ... }`, its witness carries the `unsafe` capability mark (`unsafe < ... |- u32 >`). Passing it through `Any` does not erase that requirement; splicing `~<raw_read>` inside a safe function without an enclosing `unsafe` context is rejected.
 
-对运行时输入的引用继续保持对象身份、有效期和资源责任。编译时包装的删除不得抹去这些依赖。
+## Key Differences from Rust, Zig, C, and C++
 
-## 编译器实现引导
+None of Rust, Zig, C, or C++ combines a compile-time `Any`/`any` wildcard layer with typed contextual code interfaces in the same manner:
 
-接入检查依次执行类别、阶段、rank、上下文、结果与生成后资源核验。每一步必须有实际代码或保留接口的依据，不能从目标要求反向伪造主体。
+- **C and C++**: C `void*` pointers and C++ type-erased wrappers (such as `std::any`) hide runtime representations behind runtime type tags or untyped addresses, rather than preserving and statically verifying compile-time contextual code witnesses before lowering.
+- **Rust**: Declarative and procedural macros operate over syntactic token streams and fragment specifiers with their own hygiene rules rather than first-class compile-time contextual code values checked against `< Ψ |- T >` witnesses ([Rust Macros by Example](https://doc.rust-lang.org/reference/macros-by-example.html)).
+- **Zig**: `comptime` functions and `anytype` parameters support compile-time specialization over values and types, using Zig's own compile-time evaluation and monomorphization model rather than explicit contextual code witnesses ([Zig comptime](https://ziglang.org/documentation/master/#comptime)).
 
-内部检查结果关联代码值身份和实际接口。缓存键至少覆盖主体、接口、声明来源、固定依赖、替换和相关阶段事实；不能只用 Any 或表面源码文本作键。
+## Runtime Implementation Guidance
 
-代码构造保留尚待实例化义务时，记录义务来源与兑现边界。交付 runtime IR 前不允许留下未知类别、缺失上下文、未定表示或 unresolved splice。
+The compiled runtime program never acquires a universal runtime `Any` code object merely because a generator stored or forwarded quoted code through `Any`:
 
-PTC 处理类型命题，程序验证处理生成后的程序状态。Any 相容结果不能跨越这两个层次，成为任意代码接入或内存操作的许可。
+- Every concrete representation, type layout, and operation is determined **before** lowering past the splice boundary.
+- At runtime, the program executes only the instantiated generated body, with zero dynamic dispatch or runtime tag checks attributable to compile-time `Any`.
+- References to runtime inputs captured by or substituted into the spliced body retain their exact object identity, lifetime/validity constraints, and affine cleanup obligations. Erasing the compile-time `Any` wrapper during lowering must never discard those runtime dependencies.
+
+## Compiler Implementation Guidance
+
+### Ordered Verification Pipeline
+
+Splice checking executes, in order, verification of:
+
+1. **Code kind** (`expr` vs. `pattern` vs. `arm`),
+2. **Execution stage** (compile-time witness spliced into runtime target),
+3. **Context rank** (rank-1 instantiation without higher-rank smuggling),
+4. **Safety capability** (`unsafe` propagation),
+5. **Runtime context `Ψ`** (substitutions, default bindings, and fixed dependencies),
+6. **Result type** (including error rows `!E` and effect rows `#Eff`), and
+7. **Post-splice resources** (affine moves, aliasing, reachability, and drop schedules).
+
+Every step must be grounded in an actual code witness or a preserved parametric interface. The checker must never fabricate a program body or synthesize bindings backward from a target type expectation.
+
+### Evidence Identity and Incremental Cache Keys
+
+Internal verification results must be keyed to the **identity of the actual code value and its concrete witness**, not to its widened static annotation:
+
+- Incremental cache keys must cover at minimum: the quoted body, its concrete contextual interface, declaration provenance, fixed dependencies, active substitution map, safety mark, and relevant stage facts.
+- Cache keys must **never** collapse distinct witnesses under `Any` or key solely on surface source text.
+
+### Obligation Tracking and Lowering Boundary
+
+When a code construction retains pending instantiation obligations (for example, parametric types or deferred trait bounds), the compiler records both the obligation origin and its discharge boundary. Before delivering runtime IR (IIR), the compiler enforces a strict completeness invariant:
+
+- No unknown code kind,
+- No missing or unverified runtime context `Ψ`,
+- No undetermined runtime representation, and
+- No unresolved splice node may remain in runtime IR.
+
+### Separation Between PTC and Program Verification
+
+Propositional Type Constraints (PTC) handle type-level propositions only, whereas the program verification layer handles post-generation program states, memory validity, and resource obligations (see [Propositional Type Constraints](../type/propositional-constraints/index.md) and [Contracts and Verification](../resource-management/contracts-and-verification.md)). A compatibility result involving `Any` must never cross the boundary between these two layers to authorize arbitrary code splicing or unchecked memory operations.
+
+## Related Specifications
+
+- [CMTT Overview](index.md)
+- [Quotation and Generation Stages](quotation-and-stages.md)
+- [Contexts, Binding Identity, and Substitution](contexts-and-substitution.md)
+- [Pattern Code and Quoted Arms](patterns-and-arms.md)
+- [Compile-Time Gradual Dependent Types](../type/comptime-gradual-dependent-type.md)
+- [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md)

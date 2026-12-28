@@ -1,12 +1,36 @@
-# 视图提取（View Taking）
+# View Taking
 
-Flurry 使用后缀语法 `expr'view_kind`（可选地附带索引或参数）从表达式或位置提取特定语义视图，而不改变语言的核心运算符优先级。所有源码级 view kind 在 AST lowering 阶段进入专门的 HIR 节点并在后续编译阶段按各自的静态契约检查与降码。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/others/view-taking.md)
 
-## 已接通的源码级 view kind
+Flurry provides a uniform postfix view-taking syntax, `expr'view_kind` (optionally followed by index brackets or call arguments), to project a specific semantic view from an expression, type, or place without introducing new keywords or perturbing core operator precedence. Because the apostrophe binds as a postfix operator at the same structural layer as field access (`.field`), dereferencing (`.*`), and indexing (`[i]`), view expressions compose cleanly inside larger expressions, patterns, places, and contract clauses.
+
+During AST lowering, every source-level view kind is translated into a dedicated HIR node rather than desugared into ad-hoc function calls. Subsequent compilation phases—elaboration, comptime evaluation, propositional type-constraint (PTC) solving, resource/reachability verification, and IR lowering—each validate and lower these nodes according to their exact static contracts.
+
+## Overview of View Kinds
+
+The following table summarizes all source-level and compiler-internal view kinds, their execution phases, operand expectations, and resource/place semantics:
+
+| View Kind | Primary Use | Phase | Evaluates Operand? | Place / Write Support |
+| --- | --- | --- | --- | --- |
+| `'type` | Static type identity extraction (`Type`) | Comptime / type observation | No | No (yields comptime `Type`) |
+| `'tuple_enumerate` | Static heterogeneous tuple unrolling in `inline for` | Comptime unrolling over runtime or comptime values | Consumes / observes tuple fields per unrolled arm | No (iterator view only) |
+| `'tuple_indexed` | Static tuple unrolling with 0-based compile-time `Integer` index | Comptime unrolling over runtime or comptime values | Consumes / observes tuple fields per unrolled arm | No (iterator view only) |
+| `'tag_name` | Active variant path (`str`) from enum value or `Symbol` | Runtime, comptime, or pattern variants | Yes (reads discriminant / symbol) | No (yields `str`) |
+| `'old` | Entry-state parameter snapshot in `ensures` | Verification / contract boundary | Captured at function entry | No (read-only snapshot) |
+| `'bitvec` | Bit-vector view projection and bit-slice addressing on `BitVec<N>` | Runtime / comptime | Yes (addresses place or reads value) | Yes, when applied to a writable place |
+| `'attribute` | Merged `meta.Object` metadata lookup | Comptime only | No (checked in type / target position) | No (yields comptime `meta.Object`) |
+| `'multi_deref` | Multi-level pointer chain dereference (`***...*T -> T`) | Runtime | Yes (loads pointer chain) | Yes (lvalue write-back, field projection, `.ref`, `'bitvec`) |
+| `'builtin` / `'intrinsic` | Centralized compiler binding layer (6 builtin packages only) | Compiler binding resolution | N/A | N/A |
+
+Additional verification and memory-effect views—such as `ptr'refcell`, `ptr'refcell(b..e)`, `x'reach`, `f(a)'call_outcomes`, `f(a)'call_view`, `x'drop_outcomes`, and planned `self'unfold` / `self'fold`—reuse the same syntactic `expr'view` mechanism; their formal rules are specified in [Memory Views](../resource-management/memory-views.md), [Memory Effects](../resource-management/memory-effects.md), and [Program Verification and Structural Program Observation Vision](../program-verification/design-vision.md).
+
+---
+
+## Source-Level View Kinds
 
 ### `'type`
 
-提取操作数的静态类型身份 `Type`，但不求值该操作数。
+`expr'type` extracts the static type identity (`Type`) of its operand without evaluating the operand expression.
 
 ```flurry
 inline for arg in args'tuple_enumerate {
@@ -17,56 +41,243 @@ inline for arg in args'tuple_enumerate {
 }
 ```
 
-- 操作数仅在未求值类型观测作用域中检查，不会捕获运行时变量，也不会触发运行时副作用或消费仿射资源。
-- 在开放函数、泛型上下文或受 `Type.predicates.*` / trait bound 精化的分支中，`'type` 保持严谨（rigid）类型身份，直接参与 PTC 谓词与 occurrence typing。
+#### Static Contract and Behavioral Rules
+
+- **Unevaluated observation scope**: The operand of `'type` is type-checked in an unevaluated type-observation scope. It never captures runtime variables into a closure environment, never executes runtime side effects, and never consumes affine (`Once`) resources. Taking `handle'type` leaves `handle` completely live and unmoved.
+- **Rigid type identity in generic and refined contexts**: Inside open functions, generic scopes, or branches refined by `Type.predicates.*` or trait bounds, `'type` preserves rigid type identity rather than collapsing to an erased or approximate type. The resulting `Type` value participates directly in PTC predicates and occurrence typing (see [Occurrence Typing](../type/propositional-constraints/occurrence-typing.md)).
+- **Comptime result**: Because `'type` yields a compile-time `Type`, its result may be bound with `const`, passed to `pure comptime fn` helpers, or tested with `inline if` / `inline when`.
+
+```flurry
+fn inspect_without_moving(resource: FileHandle) -> FileHandle {
+    -- `resource` is not evaluated or moved by `'type`.
+    const R = resource'type;
+    inline if R :- Drop {
+        log_comptime_type_name(R);
+    }
+    -- `resource` remains fully owned and live here.
+    resource
+}
+```
+
+---
 
 ### `'tuple_enumerate`
 
-用于 `inline for element in tuple'tuple_enumerate` 的逐元素静态展开视图。
+`tuple'tuple_enumerate` provides a static, element-by-element unrolling view exclusively for `inline for` loops:
 
-- 每次迭代直接绑定当前元组元素本身（`element`），**不**生成 `(index, element)` 二元组。
-- 异构元组不会被收窄为单一运行期元素类型：每次展开保留各自字段的静态类型与资源所有权；未访问字段在 `break`、`return` 或错误传播时按作用域次序清理。
-- 支持空元组 `()`：空元组循环执行零次，但其模式、守卫与循环体仍会按抽象元素类型完成一次静态类型与阶段检查。
-- 合法操作数要求以下任一静态证据：
-  1. 结构上已确立为具体元组（如 `Tuple<A, B>`、`()` 或通过 `==` 已知）；或
-  2. PTC 已证明 `Type.predicates.is_tuple(T)`（例如参数来自带 `where ensures Type.predicates.is_tuple(R)` 的 deferred producer、签名 `requires Type.predicates.is_tuple(T)`、`refines` 或作用域内的 `assumes Type.predicates.is_tuple(...)`）。
-- 编译器不会通过窥探类型生产函数体来绕过上述契约要求。
+```flurry
+inline for element in tuple'tuple_enumerate {
+    handle_element(element);
+}
+```
+
+#### Ownership, Heterogeneity, and Empty-Tuple Semantics
+
+- **Direct element binding**: Each unrolled iteration binds the current tuple element directly (`element`). It does **not** synthesize an `(index, element)` pair; when an index is needed, use `'tuple_indexed`.
+- **Heterogeneous static typing and affine cleanup**: Heterogeneous tuples are never widened or erased into a single runtime element type. Each unrolled iteration retains the exact static type and resource ownership of that tuple slot. If an early `break`, `return`, or error propagation (`!`) exits the loop mid-way, every remaining unvisited tuple field is still cleaned up in deterministic scope order according to its affine ownership obligations.
+- **Empty tuple `()`**: Unrolling an empty tuple executes zero runtime iterations. However, the loop's binding pattern, guard (if any), and body still undergo a single static type-checking and stage-checking pass against an abstract element type, ensuring that empty-tuple instantiations do not silently hide ill-typed code.
+
+#### Required Static Tuple Evidence
+
+A legal operand to `'tuple_enumerate` (and `'tuple_indexed`) must carry static proof that its type `T` is a tuple via one of two mechanisms:
+
+1. **Structural tuple proof**: The operand's type is structurally established as a concrete tuple (such as `Tuple<A, B>`, `()`, or a type proven equal to a tuple through `==`).
+2. **PTC predicate proof**: The propositional type-constraint solver has established `Type.predicates.is_tuple(T)`—for instance, because the value comes from a deferred producer declaring `where ensures Type.predicates.is_tuple(R)`, from a function signature declaring `requires Type.predicates.is_tuple(T)`, from a `refines` clause, or from an in-scope `assumes Type.predicates.is_tuple(...)`.
+
+The compiler **never** peeks inside the body of a type-producing function to discover that it happens to return a tuple. Without structural evidence or an explicit PTC proof, `'tuple_enumerate` is rejected at definition time.
+
+```flurry
+-- Valid: explicit PTC evidence in the generic contract
+fn log_all(items: T)
+where
+    T,
+    requires Type.predicates.is_tuple(T),
+{
+    inline for item in items'tuple_enumerate {
+        const ItemT = item'type;
+        inline if ItemT :- Display {
+            write_display(item);
+        }
+    }
+}
+
+-- Rejected: unconstrained `T` has no structural or PTC evidence that it is a tuple
+fn bad_unroll(items: T)
+where
+    T,
+{
+    inline for item in items'tuple_enumerate {
+        -- Compile error: cannot prove `Type.predicates.is_tuple(T)`
+        let _ = item;
+    }
+}
+```
+
+---
 
 ### `'tuple_indexed`
 
-用于 `inline for (index, element) in tuple'tuple_indexed` 的带编译期下标静态展开视图。
+`tuple'tuple_indexed` extends `'tuple_enumerate` with a zero-based compile-time `Integer` index on each unrolled iteration:
 
-- 与 `'tuple_enumerate` 遵循相同的合法元组操作数与异构字段所有权规则，仅额外在每次展开绑定从 `0` 开始的编译期 `Integer` 常量索引 `index`（支持模式 `(index_pat, element_pat)` 或通配符 `_`；两个子模式不能绑定同一标识符）。
-- `index_pat` 作为编译期常量阶段绑定参与循环展开、守卫及循环体中的 `const` / `inline if` / `comptime` 参数计算；仅允许在 `inline for` 的迭代器位置使用。
+```flurry
+inline for (index, element) in tuple'tuple_indexed {
+    const SLOT_OFFSET: usize = index.as(usize) * 8usize;
+    inline if index == 0 {
+        process_first(element);
+    } else {
+        process_rest(SLOT_OFFSET, element);
+    }
+}
+```
+
+#### Rules and Restrictions
+
+- **Shared tuple and ownership rules**: `'tuple_indexed` obeys the exact same static tuple evidence requirements, heterogeneous typing rules, empty-tuple checking, and early-exit cleanup guarantees as `'tuple_enumerate`.
+- **Binding pattern**: Each iteration exposes a `(index_pat, element_pat)` pair where `index_pat` receives the zero-based compile-time `Integer` constant for the current slot (`0`, `1`, `2`, ...) and `element_pat` receives the slot value. Either side may use the wildcard `_`, and the two sub-patterns must not bind the same identifier name.
+- **Comptime-phase index**: `index_pat` is bound at the compile-time constant stage, so it can participate directly in `const` declarations, `inline if` / `inline when` conditions, loop guards, and `comptime` parameter computations.
+- **Iterator-position restriction**: Both `'tuple_enumerate` and `'tuple_indexed` are valid **only** in the iterator position of an `inline for` expression; materializing them as standalone runtime values is rejected.
+
+---
 
 ### `'tag_name`
 
-从枚举值或 `Symbol` 获取当前激活变体的标签名称（`str`），用于调试、格式化及反射相关设施。对于多级分组枚举（例如 `enum E { a.{ b.{ c(u32), d } } }`），无论运行期、编译期还是模式变体，均返回以点号连接的完整路径（如 `"a.b.c"`、`"a.b.d"`），与枚举变体路径规则一致。
+`expr'tag_name` returns the active variant's tag name as a `str` from an enum value or a `Symbol`. It serves debugging, diagnostic formatting, serialization fallbacks, and reflection utilities.
+
+#### Dot-Joined Paths for Grouped Enums
+
+For flat enums, `'tag_name` yields the variant identifier (for example, `"ok"` or `"InvalidInput"`). For multi-level grouped enums, `'tag_name` consistently returns the full dot-joined variant path across runtime values, comptime values, and pattern variants, matching Flurry's enum variant path grammar:
+
+```flurry
+enum Packet {
+    control.{
+        handshake.{
+            syn(u32),
+            ack,
+        },
+        close,
+    },
+    data(u64),
+}
+
+fn describe_packet(pkt: Packet) -> str {
+    -- Returns "control.handshake.syn", "control.handshake.ack",
+    -- "control.close", or "data" depending on the active variant.
+    pkt'tag_name
+}
+
+const SYM_NAME: str = (.serialization_rename)'tag_name; -- "serialization_rename"
+```
+
+---
 
 ### `'old`
 
-用于在 `ensures` 后置条件中引用函数入口处参数状态的快照（如 `param'old`），按函数契约的入口快照边界采集，不可用于普通函数体表达式。
+`param'old` captures the entry-state snapshot of a parameter for use inside `ensures` postconditions, letting contracts relate a function's exit state to the value held when the call began.
+
+```flurry
+verified fn advance_counter(counter: *u64, delta: u64)
+where
+    requires counter.* <= 18446744073709551615u64 - delta,
+    ensures counter.* == counter'old.* + delta,
+{
+    counter.* = counter.* + delta;
+}
+```
+
+#### Boundary Rules
+
+- **Entry snapshot boundary**: The snapshot is taken at the function contract's entry boundary, prior to any body mutations.
+- **Postcondition-only restriction**: `'old` is valid only inside `ensures` (and postcondition outcome expressions). Writing `param'old` inside an ordinary executable function body is rejected.
+
+---
 
 ### `'bitvec`
 
-用于 `BitVec<N>` 的位向量视图投影与位切片定位，服务于读/写位置语义及边界验证（参见 BitVec 与位域文档）。
+`expr'bitvec` projects a bit-vector view and bit-slice address onto a `BitVec<N>` value or place, supporting both bit-range reads and in-place bit-slice writes together with static/verified range checks.
+
+```flurry
+fn set_header_flags(header: *BitVec<32>, flags: BitVec<4>) {
+    header.*'bitvec[4..8] = flags;
+}
+```
+
+- When applied to a writable place, the projected bit range supports direct assignment (`place'bitvec[lo..hi] = rhs`), updating the underlying storage in place.
+- Reading a bit slice produces a standalone `BitVec<M>` value that does not retain a live alias to the source storage.
+- For full bit-indexing, slicing, pattern matching, and bounds-verification rules, see [BitVec Pattern Matching and Bit-Field Views](../control-flow/pattern-matching/bitvec.md).
+
+---
 
 ### `'attribute`
 
-仅可在 `comptime` 上下文调用，读取附着在类型、实例或目标声明上的合并后 `meta.Object` 元数据（包含官方 `__flurry_*` 条目与用户属性）；目标无任何属性时返回空 `{}`。
+`target'attribute` reads the merged `meta.Object` metadata attached to a type, instance, or declaration target. The merged object combines official compiler-recognized `__flurry_*` entries (authored through `^attrs.*`) with user-defined and ecosystem attributes. When the target carries no attributes, `'attribute` returns an empty `meta.Object` (`{}`).
 
-- 操作数在类型/目标位置检查，不会消费运行时资源或执行运行时求值，仅允许在 `comptime` 阶段读取（在 runtime 值上下文或 quoted runtime body 中使用会被拒绝）。
-- 与命令行 `--emit merged-attributes` 输出使用同一合并属性视图。
+```flurry
+comptime fn field_wire_name(comptime T: Type, comptime fallback: Symbol) -> str {
+    let attrs = T'attribute;
+    attrs.get(.serialization_rename, str).unwrap_or(fallback'tag_name)
+}
+```
+
+#### Phase and Safety Rules
+
+- **Comptime-only**: `'attribute` may only be evaluated in a `comptime` context. Invoking it in a runtime value expression or inside a quoted runtime body (`'(...)`) is rejected.
+- **No runtime evaluation or consumption**: The operand is checked in type/target position; it does not evaluate runtime expressions and does not consume affine resources.
+- **Consistency with CLI inspection**: The returned `meta.Object` is identical to the merged attribute representation emitted by `luna --emit merged-attributes` (see [Attributes](../comptime/attribute.md) and [Official Attribute Keys](../comptime/official-attribute-keys.md)).
+
+```flurry
+-- Rejected: `'attribute` cannot be evaluated at runtime
+fn bad_runtime_attr(x: u32) -> meta.Object {
+    -- Compile error: `'attribute` is only permitted in comptime contexts
+    x'attribute
+}
+```
+
+---
 
 ### `'multi_deref`
 
-用于沿嵌套指针链执行多级解引用（`***...*T -> T`），单层解引用统一使用 `ptr.*`。
+`ptr'multi_deref` traverses an arbitrarily deep chain of nested pointers (`***...*T -> T`) down to the final non-pointer target type `T`. For a single pointer layer, idiomatic Flurry always uses `ptr.*`.
 
-- 要求操作数至少具备一层指针类型（`*T`、`*(*T)` 等），沿结构化类型逐层穿透至最终非指针目标 `T`。
-- 中间指针层自动按固有指针读取；最终值读取要求目标类型满足 `Copy` 或内建可读取原语约束，避免绕过 `Once` 所有权移动检查。
-- 支持位置写回与成员投影：作为左值或投影基址（如 `pp'multi_deref = v`、`pp'multi_deref.field`、`pp'multi_deref.ref`、`pp'multi_deref'bitvec[lo..hi] = rhs`）时，自动穿透外层指针并定位到最内层 `*T` 位置进行安全读/写或受控借用。
+```flurry
+struct Entry {
+    value: u64,
+    flags: BitVec<8>,
+}
 
-## 编译器内部专用 view kind
+fn update_nested(pp: *(*Entry), next_value: u64, next_flags: BitVec<4>) -> u64 {
+    -- Place write-back through two pointer levels
+    pp'multi_deref.value = next_value;
+    -- Chaining with `'bitvec` place projection
+    pp'multi_deref.flags'bitvec[0..4] = next_flags;
+    -- Controlled borrow of the innermost target place
+    let entry_ref: *Entry = pp'multi_deref.ref;
+    entry_ref.value.*
+}
+```
 
-- `'builtin` 与 `'intrinsic`（例如 `.Tuple'builtin`）仅限六个内置包（`builtin`、`meta`、`build`、`attrs`、`std`、`verification`）内部的集中绑定定义使用。
-- 普通用户代码及库高层实现禁止直接书写 `'builtin` 或 `'intrinsic`，必须通过公开导出名称或集中绑定访问。
+#### Static Contract and Place Semantics
+
+- **Pointer depth requirement**: The operand must have at least one pointer layer (`*T`, `*(*T)`, etc.). Applying `'multi_deref` to a non-pointer value is rejected.
+- **Intermediate reads vs. final value read**: All intermediate pointer layers are dereferenced automatically as intrinsic pointers. When `'multi_deref` is used in a value-reading position, the final non-pointer target `T` must satisfy `Copy` (or be a built-in readable primitive), ensuring `'multi_deref` never bypasses `Once` move/ownership checking.
+- **Place write-back and projections**: When used as an assignment target or projection base—such as `pp'multi_deref = v`, `pp'multi_deref.field`, `pp'multi_deref.ref`, or `pp'multi_deref'bitvec[lo..hi] = rhs`—the compiler traverses the outer pointer layers and resolves directly to the innermost `*T` place, preserving reachability and memory-effect checks.
+
+```flurry
+-- Rejected: reading a non-Copy affine value through `'multi_deref`
+struct UniqueToken {}
+
+fn bad_copy_out(pp: *(*UniqueToken)) -> UniqueToken {
+    -- Compile error: final target `UniqueToken` does not implement `Copy`
+    pp'multi_deref
+}
+```
+
+---
+
+## Compiler-Internal View Kinds
+
+The view kinds `'builtin` and `'intrinsic` (for example, `.Tuple'builtin` or `.u8'builtin`) bridge the compiler's internal definitions to named Flurry bindings.
+
+- **Strict package restriction**: `'builtin` and `'intrinsic` are permitted **exclusively** inside centralized binding definitions within the six builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, and `verification`).
+- **Prohibited outside the binding layer**: Ordinary user code, ecosystem packages, and higher-level implementations inside the builtin packages themselves must never write `.symbol'builtin` or `.op'intrinsic` directly. Instead, every consumer references the named `typealias`, `const`, or function exported by the centralized binding layer (for example, `pub typealias u8 = .u8'builtin;` once, followed by `u8` everywhere else).
+
+See [Builtin Packages](../code-organization/builtin-packages.md) and [Idiomatic Flurry](../style/idiomatic-code.md#6-syntax-and-naming-hygiene) for how centralized bindings interact with prelude visibility and package boundaries.
