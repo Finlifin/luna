@@ -4,12 +4,12 @@
     `FlowIntBinOp`, `FlowCmpKind`, `WasmNullaryOp`, and `Linear` control guards.
 -}
 use encode.WasmFuncBody;
-use luna_pool.TermId;
-use lower_float.float_compare;
-use lower_integer.{integer_bits, signed_term}
 use errors.WasmErr;
+use lower_float.float_compare;
 use lower_flow.WasmLowerCtx;
+use lower_integer.{integer_bits, signed_term}
 use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeId, OverflowMode}
+use luna_pool.TermId;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
@@ -301,7 +301,10 @@ where
         let bits = integer_bits(term);
         let signed = signed_term(term);
         return error WasmErr.UnsupportedFlowOp while bits > 64u32;
-        let mode = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(0u32)).ok_or(WasmErr.MalformedFlowGraph)!;
+        let mode =
+            OverflowMode
+                .decode(graph.packet_aux(pkt, 1usize).unwrap_or(0u32))
+                .ok_or(WasmErr.MalformedFlowGraph)!;
         let l_loc = self.try_ensure_val(body, lhs_v)!;
         let dst = self.try_ensure_node_out(body, nid)!;
 
@@ -413,7 +416,10 @@ where
         let bits = integer_bits(term);
         let signed = signed_term(term);
         return error WasmErr.UnsupportedFlowOp while bits > 64u32;
-        let mode = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(0u32)).ok_or(WasmErr.MalformedFlowGraph)!;
+        let mode =
+            OverflowMode
+                .decode(graph.packet_aux(pkt, 1usize).unwrap_or(0u32))
+                .ok_or(WasmErr.MalformedFlowGraph)!;
         graph.packet_aux(pkt, 0usize).unwrap_or(0u32) match {
             0u32 => self.try_negate(body, s_loc, mode, bits, signed)!,
             1u32 => {
@@ -454,12 +460,20 @@ where
         let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
         let bits_only = graph.op_of(nid) == luna_flow_ir.FlowOpKind.bit_eq;
         let raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
-        let cmp_kind = if bits_only { FlowCmpKind.eq } else { FlowCmpKind.from_code(raw).ok_or(WasmErr.MalformedFlowGraph)! }
+        let cmp_kind = if bits_only {
+            FlowCmpKind.eq
+        } else {
+            FlowCmpKind.from_code(raw).ok_or(WasmErr.MalformedFlowGraph)!
+        }
         var bits = if bits_only { 0u32 } else { graph.packet_aux(pkt, 1usize).unwrap_or(0u32) }
         if not bits_only and bits == 0u32 {
             if graph.value_type(lhs_v) is t? do {
-                if t.term() == TermId.ty_f32 { bits = 32u32; }
-                if t.term() == TermId.ty_f64 { bits = 64u32; }
+                if t.term() == TermId.ty_f32 {
+                    bits = 32u32;
+                }
+                if t.term() == TermId.ty_f64 {
+                    bits = 64u32;
+                }
             }
         }
         let l_loc = self.try_ensure_val(body, lhs_v)!;
@@ -698,5 +712,4 @@ where
         }
         body.try_local_set(dst)!;
     }
-
 }

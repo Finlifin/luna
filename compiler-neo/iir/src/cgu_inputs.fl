@@ -11,7 +11,7 @@ use pipeline.{CodegenInfo, DebugLevel}
 use reach.CodegenReach;
 use std.collections.{HashMap, HashSet}
 use std.prelude.*;
-use unit.IirUnit;
+use unit.{IirInstId, IirUnit}
 use views.IirInstView;
 
 struct Witness {
@@ -209,6 +209,25 @@ impl Index {
         var reach = CodegenReach { indexed: true }
         reach.unit(pool, unit);
         self.sites(out, pool, info, unit, reach.ref);
+        if not info.projections.is_empty() {
+            for i in 0usize..unit.inst_count() {
+                let id = IirInstId.from_index(i).unwrap();
+                let op = unit.op_of(id).unwrap();
+                continue while not (op matches .record or .union_init or .variant_op or .variant_unit);
+                let target =
+                    luna_pool.TypeRef.with_env(unit.ty_of(id).unwrap().term(), unit.env_of(id).unwrap());
+                let range? = info.projection_ranges.get(target) else { continue; }
+                out.write_str("constructor-projections");
+                out.write_u32(id.raw_u32());
+                out.write_u32(range.len());
+                for j in range.start_usize()..range.end_usize() {
+                    let field = info.projections.get(j).unwrap();
+                    out.write_u64(field.index.as(u64));
+                    ty(out, pool, field.resolved.core, field.resolved.env);
+                    reach.term(pool, field.resolved.core);
+                }
+            }
+        }
         var seen = HashSet<DeclId>.new();
         while not reach.pending.is_empty() or not reach.subjects.is_empty() {
             while reach.pending.pop() is id? do {

@@ -94,7 +94,8 @@ where
                 let relocation = row.relocs.get(j).unwrap();
                 let target = self.data.get(relocation.target_sym).ok_or(WasmErr.InvalidMemoryIndex)!;
                 let start = relocation.byte_off.as(usize);
-                return error WasmErr.InvalidMemoryIndex while start > image.len() or image.len() - start < 8usize;
+                return error WasmErr.InvalidMemoryIndex while start > image.len()
+                    or image.len() - start < 8usize;
                 for byte in 0u32..8u32 {
                     let word = builtin.math.wrapping_shr(target.address.as(u64), byte * 8u32);
                     image.set(start + byte.as(usize), builtin.math.bit_and(word, 255u64).as(u8));

@@ -4,9 +4,17 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
-use luna_flow_ir.FlowOpKind;
 use lower_flow.WasmLowerCtx;
-use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SRET, FlowPacket, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_flow_ir.FlowOpKind;
+use luna_flow_ir.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeId,
+    FlowPacket,
+    FlowRegionId,
+    FlowValId,
+}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use types.{Align1, Align2, Align4, Align8, BlockType, ValType, WasmLocalId, WasmMemOp, WasmNullaryOp}
@@ -492,7 +500,8 @@ where
         when {
             propagates => {
                 let abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
-                return error WasmErr.MalformedFlowGraph while abi != FLOW_RET_ABI_PAIR16 and abi != FLOW_RET_ABI_SRET;
+                return error WasmErr.MalformedFlowGraph while abi != FLOW_RET_ABI_PAIR16
+                    and abi != FLOW_RET_ABI_SRET;
                 let width = graph.err_elim_error_bytes(pkt).ok_or(WasmErr.MalformedFlowGraph)!;
                 self.try_emit_results(graph, body, pkt.val_in, abi, width)!;
                 self.try_emit_restore_sp(body)!;
@@ -504,7 +513,8 @@ where
                     if not graph.arm_always_exits(catch_rid) {
                         let row = graph.region_row(catch_rid).ok_or(WasmErr.MalformedFlowGraph)!;
                         return error WasmErr.MalformedFlowGraph while row.results.len() != 1u32;
-                        let word = graph.extra_word(row.results.start_usize()).ok_or(WasmErr.MalformedFlowGraph)!;
+                        let word =
+                            graph.extra_word(row.results.start_usize()).ok_or(WasmErr.MalformedFlowGraph)!;
                         let value = FlowValId.new(word).ok_or(WasmErr.MalformedFlowGraph)!;
                         body.try_local_get(self.try_ensure_val(body, value)!)!;
                         body.try_local_set(dst)!;

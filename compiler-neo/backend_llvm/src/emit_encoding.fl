@@ -75,8 +75,13 @@ impl:discrete Writer {
         for i in 0usize..c.fields.len() {
             let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let ty = self.frame.core(child)!;
-            return error LlvmBackendErr.VerificationFailed while pool.tag_of(ty) != .primitive_bitvec;
-            let offset = remaining.ref.consume(pool.data_of(ty)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            return error LlvmBackendErr.VerificationFailed while self.frame.module.*.pool.*.tag_of(ty)
+                != .primitive_bitvec;
+            let offset =
+                remaining
+                    .ref
+                    .consume(self.frame.module.*.pool.*.data_of(ty))
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             result = self.ir.put(result, self.visit(child)!, offset, false)!;
         }
         return error LlvmBackendErr.VerificationFailed while not remaining.empty();
@@ -200,8 +205,9 @@ impl:discrete Writer {
         var result = 0u64;
         for i in 0usize..count {
             let field = if record { m.member(payload, i)! } else { payload }
-            return error LlvmBackendErr.VerificationFailed while pool.tag_of(field) != .primitive_bitvec;
-            let width = pool.data_of(field);
+            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(field)
+                != .primitive_bitvec;
+            let width = m.pool.*.data_of(field);
             let offset = remaining.ref.consume(width).ok_or(LlvmBackendErr.VerificationFailed)!;
             continue while i != index;
             let layout = m.layout(field)!;
@@ -547,7 +553,8 @@ fn capture_layouts(pool: *luna_pool.SemanticPool) -> Tuple<EnumRepr, TermId, Ter
     std.panic.assert(table.append(siblings));
     let half = luna_pool.BitEncoding { mask: 0xFFFF_FFF0u128, value: 0u128, captures: 0xFu128 }
     std.panic.assert(table.append(half));
-    let mid = luna_pool.BitEncoding { mask: 0xFF00_00FFu128, value: 0x0100_0001u128, captures: 0x00FF_FF00u128 }
+    let mid = luna_pool
+        .BitEncoding { mask: 0xFF00_00FFu128, value: 0x0100_0001u128, captures: 0x00FF_FF00u128 }
     std.panic.assert(table.append(mid));
     let repr = table.freeze(pool, TermId.ty_u32).unwrap();
     let nibble = pool.alloc_term(.primitive_bitvec, 4u32);
@@ -561,12 +568,17 @@ fn check_capture_offsets(w: *Writer, layouts: Tuple<EnumRepr, TermId, TermId, Te
     std.panic.assert_eq(w.encoded_field_offset(repr, 0u32, row, 1usize).unwrap(), 0u64);
 
     -- A nibble shares its byte. A 16-bit capture at byte 1 lacks alignment.
-    std.panic.assert(
-        w.encoded_field_offset(repr, 1u32, nibble, 0usize) matches error LlvmBackendErr.UnsupportedIirOp,
-    );
-    std.panic.assert(
-        w.encoded_field_offset(repr, 2u32, word, 0usize) matches error LlvmBackendErr.UnsupportedIirOp,
-    );
+    std
+        .panic
+        .assert(
+            w.encoded_field_offset(repr, 1u32, nibble, 0usize)
+                matches error LlvmBackendErr.UnsupportedIirOp,
+        );
+    std
+        .panic
+        .assert(
+            w.encoded_field_offset(repr, 2u32, word, 0usize) matches error LlvmBackendErr.UnsupportedIirOp,
+        );
 }
 
 fn emit_discrete_niche_probe(

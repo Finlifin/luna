@@ -383,11 +383,15 @@ test flprod_4k_roundtrip_and_sexpr_display {
     std.panic.assert(wire.region2_offset >= wire.region1_offset + wire.region1_bytes);
 
     -- Region 0 header-only decode succeeds using ONLY [0 .. region0_bytes)
-    let raw_slice = raw.as_slice();
-    let r0_only = raw_slice.slice(0usize, wire.region0_bytes.as(usize)).unwrap();
-    let dec0 = unwrap_ok(decode_flprod_region0(r0_only, strings.ref));
+    -- Use a physically separate allocation, so no code path in the
+    -- reader can depend on bytes following the first region.
+    var r0_only = Vec<u8>.new();
+    r0_only.extend_from_slice(raw.as_slice().slice(0usize, wire.region0_bytes.as(usize)).unwrap());
+    -- A reader has no access to the writer's string IDs.
+    var reader = StringPool.new();
+    let dec0 = unwrap_ok(decode_flprod_region0(r0_only.as_slice(), reader.ref));
     std.panic.assert_eq(dec0.header.exports.len(), 1usize);
-    std.panic.assert_eq(strings.get(dec0.header.exports.get(0usize).unwrap().name).unwrap(), "_start");
+    std.panic.assert_eq(reader.get(dec0.header.exports.get(0usize).unwrap().name).unwrap(), "_start");
 
     -- Full decode matches payload bytes & Lisp S-expression Display renders cleanly
     let full = unwrap_ok(decode_flprod_full(raw.as_slice(), strings.ref));

@@ -45,8 +45,12 @@ pub struct Discovered {
     -- Explicit quote captures are verified during lowering, while the
     -- lexical stack is still available. Discovery needs the unrenamed
     -- environment to compose the parent and child instance substitutions.
-    closure_envs: std.collections.HashMap<ExprId, RuntimeEnvId> =
-        std.collections.HashMap<ExprId, RuntimeEnvId>.new(),
+    closure_envs: std
+        .collections
+        .HashMap<ExprId, RuntimeEnvId> = std
+        .collections
+        .HashMap<ExprId, RuntimeEnvId>
+        .new(),
     refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
     resolved_calls: Vec<ResolvedCall> = Vec<ResolvedCall>.new(),
     resolved_types: Vec<TypeRef> = Vec<TypeRef>.new(),

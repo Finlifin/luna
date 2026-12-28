@@ -515,9 +515,11 @@ test safety_analysis_tracks_traps_after_operand_truncation {
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let neg = u.append(.lit_u64, 0xFFFF_FFFFu64, ty, RuntimeEnvId.empty, s);
     let zero = u.append(.lit_u64, 0x1_0000_0000u64, ty, RuntimeEnvId.empty, s);
-    std.panic.assert(not emit_fn.is_provably_safe_divisor(u.ref, neg, 32u32, true));
-    std.panic.assert(emit_fn.is_provably_safe_divisor(u.ref, neg, 32u32, false));
-    std.panic.assert(not emit_fn.is_provably_safe_divisor(u.ref, zero, 32u32, false));
+    let minus_one = emit_fn.divisor_literal(u.ref, neg);
+    let trunc_zero = emit_fn.divisor_literal(u.ref, zero);
+    std.panic.assert(not emit_fn.is_provably_safe_divisor(minus_one, 32u32, true));
+    std.panic.assert(emit_fn.is_provably_safe_divisor(minus_one, 32u32, false));
+    std.panic.assert(not emit_fn.is_provably_safe_divisor(trunc_zero, 32u32, false));
     let ops = [
         luna_iir.IntrinsicOperation.simd_extract,
         .simd_insert,

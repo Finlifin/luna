@@ -300,7 +300,7 @@ impl IntrinsicCall {
             .scalar_mul_high => {
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(first);
                 let signed = self.writer.*.frame.module.*.signed(self.input_core(0usize)!)!;
-                self.mul_high(first, args[1usize].*, signed)
+                self.mul_high(first, self.arguments.*[1usize].*, signed)
             },
 
             .scalar_add_overflow or .scalar_sub_overflow or .scalar_mul_overflow => self.overflow(first),

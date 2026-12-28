@@ -526,7 +526,10 @@ fn run_ipra_stage(
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     run_ipra: bool,
     arch: ElfArch,
-) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>> {
+) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>>
+where
+    outcomes read(headers, headers'reach, symtab, cgu_import_sym_ids) and heap_effect(),
+{
     let cgu_count = headers.len();
     if not run_ipra or cgu_count == 0usize {
         for cgu_i in 0usize..cgu_count {
@@ -719,9 +722,8 @@ pub fn collect_link_graph(
 ) -> ![AllocErr, HydrateErr] CollectedLinkGraph
 where
     outcomes
-        strings.intern_outcomes()
-            and read(relocations, relocations'reach, headers, headers'reach, config'reach)
-            and write(headers, headers'reach),
+        strings.intern_io_outcomes()
+            and read(relocations, relocations'reach, headers, headers'reach, config'reach),
 {
     let cgu_count = headers.len();
     var reg = register_global_symbols(headers, strings, config)!;
@@ -838,7 +840,7 @@ pub fn find_unresolved_symbols_in_headers(
     config: LinkConfig,
 ) -> !AllocErr Vec<SymId>
 where
-    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach),
+    outcomes strings.intern_io_outcomes() and read(headers, headers'reach, config'reach),
 {
     var missing = Vec<SymId>.new();
     let cgu_count = headers.len();

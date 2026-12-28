@@ -132,7 +132,7 @@ impl:branches Writer {
         *self,
         tag: Operand,
         miss: BlockRef,
-        cases: Slice<llvm_kit.Value>,
+        cases: Slice<u64>,
         targets: Slice<BlockRef>,
     ) -> !LlvmBackendErr void {
         return while self.ir.terminated.*;
@@ -141,13 +141,26 @@ impl:branches Writer {
         -- Release the borrowed block handles before updating incoming edges.
         do {
             var blocks = Vec<llvm_kit.BasicBlock>.new();
+            var values = Vec<llvm_kit.Value>.new();
+            let ty = self.ir.ty(kind_of(tag));
             for i in 0usize..targets.len() {
+                values
+                    .push(
+                        self.ir.f.*.constant_of(ty, cases[i].*)! {
+                            _ => return error LlvmBackendErr.VerificationFailed,
+                        }
+                    );
                 blocks.push(self.ir.flow.block(targets[i].*));
             }
             self
                 .ir
                 .builder
-                .switch(self.ir.resolve_value(tag), self.ir.flow.block(miss), cases, blocks.as_slice())! {
+                .switch(
+                    self.ir.resolve_value(tag),
+                    self.ir.flow.block(miss),
+                    values.as_slice(),
+                    blocks.as_slice(),
+                )! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
         }

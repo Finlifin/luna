@@ -165,7 +165,10 @@ fn hash_env_word(pool: *SemanticPool, raw: u32) -> u64 {
     environment_hash(pool, id)
 }
 
-fn hash_call_aux(h: *Blake3Hasher, pool: *SemanticPool, op: RawIirOp, words: Slice<u32>) {
+fn hash_call_aux(h: *Blake3Hasher, pool: *SemanticPool, op: RawIirOp, words: Slice<u32>)
+where
+    requires separated(h.state_view(), words'reach),
+{
     let n = words.len();
     let base = (op == RawIirOp.call_direct).select(1usize, 0usize);
     if n < base + 3usize {

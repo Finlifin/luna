@@ -86,17 +86,12 @@ fn resolve_impl_member(
 impl:calls Lower {
     -- Resolve an abstract caller-assumption or dependent-member witness once
     -- the enclosing unit's `Self` and type arguments are concrete.
-    fn select_witness_impl(
-        *self,
-        w: BodyWitnessRecord,
-        .trait_args: ?*Vec<TypeRef> = null,
-    ) -> !IirVerifyErr SelectedWitness {
-        -- Specialization may append declarations. Bind the solver's
-        -- runtime identity only after the subject has been specialized.
+    -- Specialization may append declarations. Bind the solver's
+    -- runtime identity only after the subject has been specialized.
+    fn select_witness_impl(*self, w: BodyWitnessRecord) -> !IirVerifyErr SelectedWitness {
         let actual = self.specialize(w.subject)!;
         let fc = self.fc.*;
-        let args = if trait_args is bound? do { bound.as_slice() } else { Slice<TypeRef>.empty() }
-        self.select_witness_impl_in<fc>(w, args, actual)
+        self.select_witness_impl_in<fc>(w, Slice<TypeRef>.empty(), actual)
     }
 
     fn select_witness_impl_in(
@@ -197,7 +192,8 @@ impl:calls Lower {
     ) -> !IirVerifyErr RuntimeEnvId {
         let body = self.body.*;
         let pool = self.fc.*.pool;
-        let raw = discovery.actual_env(pool, body, f.source, env, frozen, .captures = self.captures.as_slice())! {
+        let raw = discovery
+            .actual_env(pool, body, f.source, env, frozen, .captures = self.captures.as_slice())! {
             _ => return error IirVerifyErr.DanglingRuntimeEnv,
         }
 
@@ -581,7 +577,9 @@ impl:calls Lower {
             for i in 0usize..interface_arguments.len_usize() / 2usize {
                 trait_args.push(self.type_at(interface_arguments.start_usize() + i * 2usize)!);
             }
-            let selected = self.select_witness_impl(w, .trait_args = trait_args.ref)!;
+            let actual = self.specialize(w.subject)!;
+            let fc = self.fc.*;
+            let selected = self.select_witness_impl_in<fc>(w, trait_args.as_slice(), actual)!;
             let (target_decl, inherited) =
                 resolve_impl_member(self.fc.*, selected.impl_decl, iface, member)!;
 

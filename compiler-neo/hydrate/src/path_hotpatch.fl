@@ -1104,16 +1104,18 @@ where
     }
     entry.text_len = new_len;
     entry.digest = patch.new_digest;
-    state.entries.set(patch.cgu_idx, entry);
+    let cgu_idx = patch.cgu_idx;
+    let bytes_written = patch.new_code.len();
+    state.entries.set(cgu_idx, entry);
     state.patch_generation.* += 1u32;
 
     if relocated {
         .relocated_to_slack {
-            cgu_idx: patch.cgu_idx,
+            cgu_idx: cgu_idx,
             new_vaddr: target_vaddr,
             plt_slot_idx: entry.plt_slot_idx,
         }
     } else {
-        .patched_in_place { cgu_idx: patch.cgu_idx, bytes_written: patch.new_code.len() }
+        .patched_in_place { cgu_idx: cgu_idx, bytes_written: bytes_written }
     }
 }

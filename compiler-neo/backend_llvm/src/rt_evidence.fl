@@ -111,10 +111,11 @@ fn build_flurry_find_operation(t: RuntimeTypes, f: Function, trap_fn: Function) 
 
     let b_next = bb_next.builder();
     let base =
-        b_next.phi(
-            [v_p, v_p, v_p, tail].as_slice(),
-            [bb_compare, bb_boundary, bb_scan, bb_ancestor].as_slice(),
-        )!;
+        b_next
+            .phi(
+                [v_p, v_p, v_p, tail].as_slice(),
+                [bb_compare, bb_boundary, bb_scan, bb_ancestor].as_slice(),
+            )!;
     let v_prev = b_next.load(t.evidence(b_next.ref, base)!.next()!)!;
     b_next.branch(bb_test)!;
     b_test.incoming(v_p, bb_next, v_prev)!;

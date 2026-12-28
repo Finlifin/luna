@@ -77,7 +77,10 @@ pub fn stream_dwarf_regions(
     cu_base_vaddrs: Slice<u64>,
     build_id: Digest256,
     _cfg: DwarfStreamConfig,
-) -> !AllocErr Tuple<Vec<u8>, DwarfStreamStats> {
+) -> !AllocErr Tuple<Vec<u8>, DwarfStreamStats>
+where
+    outcomes read(region2_slices, region2_slices'reach, cu_base_vaddrs) and heap_effect(),
+{
     var total_in: u64 = 0u64;
     var non_empty_cus: usize = 0usize;
     for i in 0usize..region2_slices.len() {

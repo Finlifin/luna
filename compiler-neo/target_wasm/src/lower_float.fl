@@ -53,7 +53,11 @@ where
         body.try_local_tee(x)!;
         body.try_op(float_op(wide, .f32_trunc, .f64_trunc))!;
         body.try_local_tee(t)!;
-        if wide { body.try_f64_const(0x3FF0_0000_0000_0000u64)!; } else { body.try_f32_const(0x3F80_0000u32)!; }
+        if wide {
+            body.try_f64_const(0x3FF0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x3F80_0000u32)!;
+        }
         body.try_local_get(x)!;
         body.try_op(float_op(wide, .f32_copysign, .f64_copysign))!;
         body.try_op(float_op(wide, .f32_add, .f64_add))!;
@@ -62,7 +66,11 @@ where
         body.try_local_get(t)!;
         body.try_op(float_op(wide, .f32_sub, .f64_sub))!;
         body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
-        if wide { body.try_f64_const(0x3FE0_0000_0000_0000u64)!; } else { body.try_f32_const(0x3F00_0000u32)!; }
+        if wide {
+            body.try_f64_const(0x3FE0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x3F00_0000u32)!;
+        }
         body.try_op(float_op(wide, .f32_ge, .f64_ge))!;
         body.try_op(WasmNullaryOp.select)!;
     }
@@ -104,7 +112,11 @@ where
             body.try_local_get(divisor)!;
             body.try_op(float_op(wide, .f32_gt, .f64_gt))!;
             body.try_local_get(step)!;
-            if wide { body.try_f64_const(0x3FE0_0000_0000_0000u64)!; } else { body.try_f32_const(0x3F00_0000u32)!; }
+            if wide {
+                body.try_f64_const(0x3FE0_0000_0000_0000u64)!;
+            } else {
+                body.try_f32_const(0x3F00_0000u32)!;
+            }
             body.try_op(float_op(wide, .f32_mul, .f64_mul))!;
             body.try_local_set(step)!;
             body.try_br_if(0u32)!;
@@ -121,10 +133,18 @@ where
     ) -> ![AllocErr, WasmErr] void {
         body.try_local_get(original)!;
         body.try_op(float_op(wide, .f32_abs, .f64_abs))!;
-        if wide { body.try_f64_const(0x7FF0_0000_0000_0000u64)!; } else { body.try_f32_const(0x7F80_0000u32)!; }
+        if wide {
+            body.try_f64_const(0x7FF0_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x7F80_0000u32)!;
+        }
         body.try_op(float_op(wide, .f32_lt, .f64_lt))!;
         body.try_local_get(divisor)!;
-        if wide { body.try_f64_const(0u64)!; } else { body.try_f32_const(0u32)!; }
+        if wide {
+            body.try_f64_const(0u64)!;
+        } else {
+            body.try_f32_const(0u32)!;
+        }
         body.try_op(float_op(wide, .f32_gt, .f64_gt))!;
         body.try_op(WasmNullaryOp.i32_and)!;
         body.try_op(WasmNullaryOp.i32_eqz)!;
@@ -137,7 +157,10 @@ where
         body.try_br_if(0u32)!;
         let scale = body.try_block(BlockType.empty)!;
         let grow = body.try_loop(BlockType.empty)! {
-            e => { scale.abort(); return error e; },
+            e => {
+                scale.abort();
+                return error e;
+            },
         }
         if Self.try_remainder_step(body, wide, true, rem, divisor, step) is error e do {
             grow.abort();
@@ -145,7 +168,10 @@ where
             return error e;
         }
         body.try_end_loop(grow)! {
-            e => { scale.abort(); return error e; },
+            e => {
+                scale.abort();
+                return error e;
+            },
         }
         body.try_end_block(scale)!;
         let reduce = body.try_loop(BlockType.empty)!;
@@ -169,7 +195,11 @@ where
         body.try_local_tee(divisor)!;
         body.try_local_set(step)!;
         body.try_local_set(original)!;
-        if wide { body.try_f64_const(0x7FF8_0000_0000_0000u64)!; } else { body.try_f32_const(0x7FC0_0000u32)!; }
+        if wide {
+            body.try_f64_const(0x7FF8_0000_0000_0000u64)!;
+        } else {
+            body.try_f32_const(0x7FC0_0000u32)!;
+        }
         body.try_local_set(rem)!;
         let guard = body.try_block(BlockType.empty)!;
         if Self.try_remainder_loops(body, wide, original, rem, divisor, step) is error e do {
@@ -265,12 +295,20 @@ where
                 Self.try_import_scalar(body, .f32, false)!;
             },
             .i64_to_f32 or .u64_to_f32 => {
-                let op = if kind == .i64_to_f32 { WasmNullaryOp.f32_convert_i64_s } else { WasmNullaryOp.f32_convert_i64_u }
+                let op = if kind == .i64_to_f32 {
+                    WasmNullaryOp.f32_convert_i64_s
+                } else {
+                    WasmNullaryOp.f32_convert_i64_u
+                }
                 body.try_op(op)!;
                 Self.try_import_scalar(body, .f32, false)!;
             },
             .i64_to_f64 or .u64_to_f64 => {
-                let op = if kind == .i64_to_f64 { WasmNullaryOp.f64_convert_i64_s } else { WasmNullaryOp.f64_convert_i64_u }
+                let op = if kind == .i64_to_f64 {
+                    WasmNullaryOp.f64_convert_i64_s
+                } else {
+                    WasmNullaryOp.f64_convert_i64_u
+                }
                 body.try_op(op)!;
                 Self.try_import_scalar(body, .f64, false)!;
             },

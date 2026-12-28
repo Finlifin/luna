@@ -57,7 +57,7 @@ pub fn compute_cgu_digest(
     backend: Digest128,
 ) -> Digest256
 where
-    outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
+    outcomes read(group, pool, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
 {
     let index = Index.build(cfg.info);
     indexed_digest(group, cfg, pool, backend, index.ref)
@@ -71,7 +71,8 @@ fn indexed_digest(
     index: *Index,
 ) -> Digest256
 where
-    outcomes read(group, pool, index, .heap, .external) and write(.heap, .external) and system(),
+    outcomes
+        read(group, pool, index, .heap, .external) and write(.heap, .external) and kill(.heap) and system(),
 {
     var hash = Blake3Hasher.new();
     hash.write_str("luna.cgu.v6");
@@ -158,7 +159,30 @@ fn empty(key: CguKind) -> CguUnit {
     }
 }
 
+fn atomic_group(unit: IirUnit) -> &unit CguUnit {
+    var group = empty(atomic_kind(unit.ref));
+    group.uses_capturing_continuations = unit.behavior.has_capturing_effect;
+    group.units.push(unit);
+    group
+}
+
 impl CguPlan {
+    -- Plan a standalone unit without allocating and retiring a sorting buffer.
+    pub fn single(
+        unit: IirUnit,
+        cfg: CodegenConfig,
+        pool: *luna_pool.SemanticPool,
+        .backend: Digest128 = Digest128.ZERO,
+    ) -> &unit Self
+    where
+        outcomes read(pool) and io_effect(),
+    {
+        let continuation = unit.behavior.has_capturing_effect;
+        var groups = Vec<CguUnit>.new();
+        groups.push(atomic_group(unit));
+        Self.finish(groups, continuation, cfg, pool, backend)
+    }
+
     pub fn build(
         units: Vec<IirUnit>,
         cfg: CodegenConfig,
@@ -204,24 +228,30 @@ impl CguPlan {
                 }
                 prev_key = unit.physical_key;
 
-                let key = atomic_kind(unit.ref);
-                var group = empty(key);
-                if unit.behavior.has_capturing_effect {
-                    continuation = true;
-                    group.uses_capturing_continuations = true;
-                }
-                group.units.push(unit);
-                groups.push(group);
+                continuation = continuation or unit.behavior.has_capturing_effect;
+                groups.push(atomic_group(unit));
             }
         }
+        Self.finish(groups, continuation, cfg, pool, backend)
+    }
 
+    fn finish(
+        groups: Vec<CguUnit>,
+        continuation: bool,
+        cfg: CodegenConfig,
+        pool: *luna_pool.SemanticPool,
+        backend: Digest128,
+    ) -> &groups Self
+    where
+        outcomes read(pool) and io_effect(),
+    {
+        var planned = Self { groups: groups }
         if continuation and not cfg.include_runtime {
-            groups.push(empty(.continuation_runtime));
+            planned.groups.push(empty(.continuation_runtime));
         }
 
-        var plan = Self { groups: groups }
-        plan.refresh_keys(cfg, pool, backend);
-        plan
+        planned.refresh_keys(cfg, pool, backend);
+        planned
     }
 
     pub fn refresh_keys(*self, cfg: CodegenConfig, pool: *luna_pool.SemanticPool, backend: Digest128)

@@ -564,7 +564,8 @@ impl:calls FlowLowerer {
             }
             args.push(ctx);
         }
-        let val_ty = TypeId.from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, ty.term())).unwrap_or(ty);
+        let val_ty =
+            TypeId.from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, ty.term())).unwrap_or(ty);
         self
             .emit_apply_direct(
                 rid,
@@ -1052,7 +1053,11 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    self.unit.*.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                    self
+                        .unit
+                        .*
+                        .input(ec.handlers, ec.handlers.len() - 1usize)
+                        .ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(crid, last_inst)!;
                 if produces_val {
                     let av_arr = [av];
@@ -1065,7 +1070,12 @@ impl:calls FlowLowerer {
         -- Allocate catch-local merge/handled slots inside `crid` (not `root_rid`) so outer-region
         -- mem2reg never kills slots whose only accesses live inside this `err_elim` catch region.
         let merge_slot: ?FlowValId = if produces_val {
-            self.alloc_region_stack_slot(crid, flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()), span)
+            self
+                .alloc_region_stack_slot(
+                    crid,
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    span,
+                )
         } else {
             null
         }
@@ -1110,7 +1120,8 @@ impl:calls FlowLowerer {
                 }
                 let arm_rid = self.alloc_child_region(crid, .gamma);
                 if dlen != 0u32 and cursor + dlen.as(usize) <= ec.patterns.end_usize() {
-                    let payload_ty = TypeId.from_term(self.fc.*.pool, payload_term).unwrap_or(self.ty_u64.*);
+                    let payload_ty =
+                        TypeId.from_term(self.fc.*.pool, payload_term).unwrap_or(self.ty_u64.*);
                     let inner = self.emit_mem_load(arm_rid, err_slot, 8i32, payload_ty, false, span, inst);
                     let range = ExtraSlice.new(cursor.as(u32), dlen).unwrap();
                     let ops = self.unit.*.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
@@ -1170,7 +1181,11 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(fallback_rid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    self.unit.*.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                    self
+                        .unit
+                        .*
+                        .input(ec.handlers, ec.handlers.len() - 1usize)
+                        .ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(fallback_rid, last_inst)!;
                 if merge_slot is slot? do {
                     self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
@@ -1214,8 +1229,8 @@ impl:calls FlowLowerer {
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
         -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max]`.
-        let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ec.source)!;
+        let pool = self.fc.*.pool;
         let src_row = self.unit.*.ty_of(ec.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let ok_w = width_hint_for_term(pool, self.layouts.*, ty.term());
 
@@ -1877,7 +1892,8 @@ impl:calls FlowLowerer {
                             0u32,
                         )!;
                     if u.continuation_local(arg_pat) is binding? do {
-                        let owned = child.ref.emit_ptr_offset(crid, cont_arg, 8i32, child.ty_u64, span, origin);
+                        let owned =
+                            child.ref.emit_ptr_offset(crid, cont_arg, 8i32, child.ty_u64, span, origin);
                         child.ref.continuation_binding(binding, owned);
                     }
                     continue;
@@ -3229,18 +3245,24 @@ impl:calls FlowLowerer {
     fn continuation_binding(*self, local: u32, owned: FlowValId) {
         for i in 0usize..self.drop_cells.len() {
             var cell = self.drop_cells.get(i).unwrap();
-            continue while cell.temporary or cell.subject != local or self.drop_cell_step_count(cell) != 0usize;
+            continue while cell.temporary
+                or cell.subject != local
+                or self.drop_cell_step_count(cell) != 0usize;
             cell.flag_slot = owned;
             self.drop_cells.set(i, cell);
             return;
         }
-        self.drop_cells.push(FlowDropCell {
-            subject: local,
-            field: u32.MAX,
-            path: ExtraSlice.EMPTY,
-            temporary: false,
-            flag_slot: owned,
-        });
+        self
+            .drop_cells
+            .push(
+                FlowDropCell {
+                    subject: local,
+                    field: u32.MAX,
+                    path: ExtraSlice.EMPTY,
+                    temporary: false,
+                    flag_slot: owned,
+                }
+            );
     }
 
     fn set_local_drop_flags(
@@ -3960,7 +3982,10 @@ impl:calls FlowLowerer {
                     );
             let word_idx = if idx == 0u32 { 0usize } else { idx.as(usize) + 1usize }
             let next_term =
-                self.fc.*.pool
+                self
+                    .fc
+                    .*
+                    .pool
                     .extra_word(cur_term, word_idx)
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(TermId.ty_u64);
@@ -3984,7 +4009,13 @@ impl:calls FlowLowerer {
             let next_term = if tag == RawTermTag.lift_op {
                 TermId.from_raw(self.fc.*.pool.data_of(cur_term)).unwrap_or(TermId.ty_u64)
             } else {
-                self.fc.*.pool.extra_word(cur_term, 0usize).and_then(|r| TermId.from_raw(r)).unwrap_or(TermId.ty_u64)
+                self
+                    .fc
+                    .*
+                    .pool
+                    .extra_word(cur_term, 0usize)
+                    .and_then(|r| TermId.from_raw(r))
+                    .unwrap_or(TermId.ty_u64)
             }
             self
                 .emit_projected_drop_rec(

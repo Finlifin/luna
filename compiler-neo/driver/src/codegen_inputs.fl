@@ -135,7 +135,9 @@ fn snapshot(
         for j in 0usize..count {
             let alignment = if meta.has_field_alignment {
                 fc.field_alignment(id, j).ok_or(DriverErr.CacheCorrupted)!
-            } else { 1u32 }
+            } else {
+                1u32
+            }
             if meta.has_field_alignment {
                 alignments.push(alignment);
             }
@@ -157,7 +159,8 @@ fn snapshot(
             niche: niche,
             encoding: meta.encoding,
             minimum_alignment: meta.minimum_alignment,
-            alignments: ExtraSlice.from_range(alignment_start, alignments.len() - alignment_start)
+            alignments: ExtraSlice
+                .from_range(alignment_start, alignments.len() - alignment_start)
                 .ok_or(DriverErr.CompilationFailed)!,
 
             fields: range,

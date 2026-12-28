@@ -62,10 +62,16 @@ where
         let f_end = row.fields.end_usize();
         continue while f_end > all_fields.len();
         let fields = all_fields.slice(f_start, f_end).unwrap();
-        world.register(
-            decl, row.kind, fields, .niche = row.niche, .encoding = row.encoding,
-            .minimum_alignment = row.minimum_alignment, .field_alignments = info.field_alignments(row),
-        );
+        world
+            .register(
+                decl,
+                row.kind,
+                fields,
+                .niche = row.niche,
+                .encoding = row.encoding,
+                .minimum_alignment = row.minimum_alignment,
+                .field_alignments = info.field_alignments(row),
+            );
     }
 }
 
@@ -189,8 +195,13 @@ pub fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId
 where
     outcomes pool.intern_outcomes(DefaultAllocator.default) and read(unit),
 {
-    let base = unit.return_ty.*.term();
-    let errors = unit.error_row.*.term();
+    effective_return_term_from_parts(pool, unit.return_ty.*.term(), unit.error_row.*.term())
+}
+
+pub fn effective_return_term_from_parts(pool: *SemanticPool, base: TermId, errors: TermId) -> TermId
+where
+    outcomes pool.intern_outcomes(DefaultAllocator.default),
+{
     return base while errors == TermId.val_empty_error_row;
     let n = pool.extra_slice(errors).len_usize();
     var labels = Vec<TermId>.with_capacity(if n > 1usize { n - 1usize } else { 0usize });
@@ -2205,8 +2216,12 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     for i in 0usize..out.graph.node_count() {
         let id = FlowNodeId.from_index(i).unwrap();
         let hot = out.graph.hot_row(id).unwrap();
-        if hot.op == .stack_slot and hot.data == 16u64 { slots += 1usize; }
-        if hot.op == .int_binary { std.panic.assert(not native_lower_wide.wide_integer(hot.result_ty.term())); }
+        if hot.op == .stack_slot and hot.data == 16u64 {
+            slots += 1usize;
+        }
+        if hot.op == .int_binary {
+            std.panic.assert(not native_lower_wide.wide_integer(hot.result_ty.term()));
+        }
     }
     std.panic.assert(slots >= 5usize);
 }

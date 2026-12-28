@@ -252,7 +252,7 @@ impl:values Lower {
 
     fn lower_pattern_exprs(*self, pat: PatId, seen: *Vec<u32>, depth: u32) -> !IirVerifyErr void
     where
-        requires separated(seen, self.fc.*.decls),
+        requires separated(seen, union_view(self.fc.*.decls, self.fc.*.pool)),
     {
         return error IirVerifyErr.InvalidControlTarget while depth >= 256u32;
         for k in 0usize..seen.len() {
@@ -596,7 +596,8 @@ impl:values Lower {
         for i in 0usize..fields.len() {
             let item = fields.get(i).unwrap();
             var field = f;
-            field.ty = luna_pool.TypeId.from_term(self.fc.*.pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            field.ty =
+                luna_pool.TypeId.from_term(self.fc.*.pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
             field.env = item.env;
             elements.push(self.emit_1_1(field, RawIirOp.anon_field, read, i.as(u32)));
         }
@@ -627,7 +628,8 @@ impl:values Lower {
         for i in 0usize..expected.len() {
             let item = expected.get(i).unwrap();
             let value = elements.inputs.get(i).unwrap();
-            return error IirVerifyErr.MalformedTypeRef while self.out.*.ty_of(value).unwrap().term() != item.core
+            return error IirVerifyErr.MalformedTypeRef while self.out.*.ty_of(value).unwrap().term()
+                != item.core
                 or self.out.*.env_of(value) != item.env;
         }
         steps.push(self.emit(f, RawIirOp.tuple, elements.ref));

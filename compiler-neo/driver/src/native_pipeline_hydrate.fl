@@ -350,7 +350,7 @@ fn hydrate_streaming_darwin(
     image_digest: ?*Digest128,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     var encoded = Vec<Vec<u8>>.with_capacity(products.len());
     for i in 0usize..products.len() {
@@ -702,7 +702,7 @@ fn hydrate_and_publish_elf64_inner(
     link_args: ?Slice<str>,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     let eff_mode = opts.hydrate_mode match {
         .auto_mode =>
@@ -836,7 +836,7 @@ fn hydrate_and_publish_elf64(
     .link_args: ?Slice<str> = null,
 ) -> !DriverErr void
 where
-    requires separated(fc, products),
+    requires separated(fc, union_view(products, image_digest'reach)),
 {
     var saved = Vec<CguAtomKey>.with_capacity(products.len());
     let order = canonicalize_keys_for_hydrate(fc, products, saved.ref);

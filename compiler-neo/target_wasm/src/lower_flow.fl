@@ -11,14 +11,21 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
+use leb128.try_checked_u32_len;
+use lower_integer.{integer_bits, signed_term}
 use lower_symbols.{FuncBinding, WasmSymbols}
 use luna_base.SymId;
+use luna_base.{Blake3Hasher, Digest128, ExtraSlice, deliver_domain_alloc}
 use luna_flow_ir.native_rodata.RodataEntry;
-use lower_integer.{integer_bits, signed_term}
-use leb128.try_checked_u32_len;
-use luna_pool.{TermId, TypeId}
-use luna_base.{ExtraSlice, Blake3Hasher, Digest128, deliver_domain_alloc}
-use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_flow_ir.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeId,
+    FlowRegionId,
+    FlowValId,
+}
 use luna_pipeline.{
     CguAtomKey,
     CguProduct,
@@ -30,11 +37,22 @@ use luna_pipeline.{
     ProductPayloadKind,
     SymbolVisibility,
 }
+use luna_pool.{TermId, TypeId}
 use module.{WasmExportTarget, WasmGlobalInit, WasmModule, try_validate_wasm_binary}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use types.{WasmFuncId, Limits, RefType, Align8, WasmMemOp, MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
-
+use types.{
+    Align8,
+    Limits,
+    MemoryLimits,
+    RefType,
+    ValType,
+    WasmFuncId,
+    WasmGlobalId,
+    WasmLocalId,
+    WasmMemOp,
+    WasmNullaryOp,
+}
 
 pure fn no_value(term: TermId) -> bool =
     term == TermId.ty_unit or term == TermId.ty_void or term == TermId.ty_noreturn;
@@ -47,8 +65,13 @@ pure fn wasm_scalar_type(ty: ?TypeId) -> ValType {
     let term = t.term();
     return .f32 while term == TermId.ty_f32;
     return .f64 while term == TermId.ty_f64;
-    return .i32 while small_signed(term) or term == TermId.ty_u8 or term == TermId.ty_u16
-        or term == TermId.ty_u32 or term == TermId.ty_usize or term == TermId.ty_bool or term == TermId.ty_char;
+    return .i32 while small_signed(term)
+        or term == TermId.ty_u8
+        or term == TermId.ty_u16
+        or term == TermId.ty_u32
+        or term == TermId.ty_usize
+        or term == TermId.ty_bool
+        or term == TermId.ty_char;
     .i64
 }
 
@@ -164,7 +187,12 @@ where
         signed: bool,
     ) -> !AllocErr void {
         ty match {
-            .i32 => body.try_op(if signed { WasmNullaryOp.i64_extend_i32_s } else { WasmNullaryOp.i64_extend_i32_u })!,
+            .i32 =>
+                body.try_op(if signed {
+                    WasmNullaryOp.i64_extend_i32_s
+                } else {
+                    WasmNullaryOp.i64_extend_i32_u
+                })!,
             .f32 => {
                 body.try_op(WasmNullaryOp.i32_reinterpret_f32)!;
                 body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
@@ -222,8 +250,11 @@ where
             let raw = graph.extra_word(values.start_usize()).ok_or(WasmErr.MalformedFlowGraph)!;
             let src = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
             let source = self.try_ensure_val(body, src)!;
-            if abi == FLOW_RET_ABI_PAIR16 { return self.try_return_pair(body, source); }
-            let dest_word = graph.extra_word(values.start_usize() + 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+            if abi == FLOW_RET_ABI_PAIR16 {
+                return self.try_return_pair(body, source);
+            }
+            let dest_word =
+                graph.extra_word(values.start_usize() + 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
             let dest = FlowValId.new(dest_word).ok_or(WasmErr.MalformedFlowGraph)!;
             let target = self.try_ensure_val(body, dest)!;
             body.try_local_get(target)!;
@@ -241,7 +272,9 @@ where
             let raw = graph.extra_word(i).ok_or(WasmErr.MalformedFlowGraph)!;
             let value = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
             let logical = graph.value_type(value);
-            if logical is t? do { continue while no_value(t.term()); }
+            if logical is t? do {
+                continue while no_value(t.term());
+            }
             let source = self.bound_val(value).ok_or(WasmErr.MalformedFlowGraph)!;
             let local = self.local_ty(body, source).ok_or(WasmErr.InvalidLocalIndex)!;
             let wire = if local != .i64 {
@@ -456,9 +489,11 @@ where
                 or .const_addr => self.try_lower_sym_addr(graph, nid, hot.data, body)!,
                 -- The producer emits link, witness, mask and restoration
                 -- stores explicitly. Supply the frame-local address here.
-                .stack_slot or .osdc_drop_node => self.try_lower_stack_slot(graph, nid, hot.data, body)!,
+                .stack_slot
+                or .osdc_drop_node => self.try_lower_stack_slot(graph, nid, hot.data, body)!,
                 .int_binary => self.try_lower_int_binary(graph, nid, body)!,
-                .float_binary or .float_unary => self.try_lower_float(graph, nid, body, hot.op == .float_binary)!,
+                .float_binary
+                or .float_unary => self.try_lower_float(graph, nid, body, hot.op == .float_binary)!,
                 .int_unary => self.try_lower_int_unary(graph, nid, body)!,
                 .scalar_cmp or .bit_eq => self.try_lower_scalar_cmp(graph, nid, body)!,
                 .bit_slice => self.try_lower_bit_slice(graph, nid, body)!,
@@ -765,7 +800,10 @@ where
             sret_bytes: graph.sret_bytes.*,
         }
         return error WasmErr.MalformedFlowGraph while graph.has_sret() != (binding.sret_bytes > 0u32);
-        return error WasmErr.DuplicateExport while symbols.funcs.try_insert(graph.symbol.*, binding)!.is_some();
+        return error WasmErr.DuplicateExport while symbols
+            .funcs
+            .try_insert(graph.symbol.*, binding)!
+            .is_some();
         let frame = compute_wasm_frame_bytes(graph, need_table.ref)!;
         frame_max = frame_max.max(frame);
         frames.try_push(frame)!;
@@ -786,15 +824,16 @@ where
     }
     for i in 0usize..units.len() {
         let unit = units[i];
-        let func_id = try_add_body(
-            module.ref,
-            unit.graph.*,
-            unit.config.*,
-            unit.imports.*,
-            symbols.ref,
-            sp,
-            frames.get(i).unwrap(),
-        )!;
+        let func_id =
+            try_add_body(
+                module.ref,
+                unit.graph.*,
+                unit.config.*,
+                unit.imports.*,
+                symbols.ref,
+                sp,
+                frames.get(i).unwrap(),
+            )!;
         if unit.exported.* {
             module.try_add_export(unit.config.export_name.*, WasmExportTarget.func(func_id))!;
         }
@@ -802,7 +841,9 @@ where
     if need_table {
         let table = module.try_add_table(RefType.funcref, Limits.new(count + 1u32, count + 1u32)!)!;
         var indices = Vec<WasmFuncId, .A = A, .allocator = alloc>.try_with_capacity(units.len())!;
-        for i in 0usize..units.len() { indices.try_push(WasmFuncId.from_index(i).unwrap())!; }
+        for i in 0usize..units.len() {
+            indices.try_push(WasmFuncId.from_index(i).unwrap())!;
+        }
         module.try_add_element(table, 1i32, indices.as_slice())!;
     }
     if config.tier1_plugin {
@@ -843,14 +884,18 @@ where
     header.wire = wire;
     for i in 0usize..units.len() {
         continue while not units[i].exported.*;
-        header.exports.try_push(ExportedSymbol {
-            name: units[i].graph.*.symbol.*,
-            section_idx: 0u32,
-            visibility: SymbolVisibility.global_export,
-            offset: 0u32,
-            size: wasm_len_u32,
-            align: 1u32,
-        })!;
+        header
+            .exports
+            .try_push(
+                ExportedSymbol {
+                    name: units[i].graph.*.symbol.*,
+                    section_idx: 0u32,
+                    visibility: SymbolVisibility.global_export,
+                    offset: 0u32,
+                    size: wasm_len_u32,
+                    align: 1u32,
+                }
+            )!;
     }
 
     let product = CguProduct<
@@ -889,7 +934,6 @@ where
     )
 }
 
-
 pub fn lower_wasm_program(
     units: Slice<WasmFunction>,
     entries: Slice<RodataEntry>,
@@ -916,7 +960,9 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    let unit = WasmFunction<.A = GA, .allocator = ga> {
+    let unit = WasmFunction<
+        .A = GA,
+        .allocator = ga> {
         graph: graph,
         imports: Slice<SymId>.empty(),
         config: config,

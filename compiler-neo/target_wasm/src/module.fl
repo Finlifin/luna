@@ -7,7 +7,6 @@
     isolation (zero host imports).
 -}
 use encode.WasmFuncBody;
-use validation.{WireModule, WireList, WireSignature, WireGlobal, validate_initializer, validate_segments, validate_body}
 use errors.WasmErr;
 use leb128.{decode_uleb32, try_checked_u32_len, try_encode_sleb32, try_encode_sleb64, try_encode_uleb32}
 use luna_base.{ExtraSlice, deliver_domain_alloc, str_as_bytes}
@@ -34,6 +33,15 @@ use types.{
     WasmMemoryId,
     WasmTableId,
     WasmTypeId,
+}
+use validation.{
+    WireGlobal,
+    WireList,
+    WireModule,
+    WireSignature,
+    validate_body,
+    validate_initializer,
+    validate_segments,
 }
 
 pub const WASM_MAGIC_0: u8 = 0x00u8;
@@ -1251,10 +1259,14 @@ where
                         return error WasmErr.SignatureMismatch while ValType.from_code(vt).is_none();
                         cur = p7;
                     }
-                    env.signatures.try_push(WireSignature {
-                        params: WireList { start: p4, count: np.as(usize) },
-                        results: WireList { start: p6, count: nr.as(usize) },
-                    })!;
+                    env
+                        .signatures
+                        .try_push(
+                            WireSignature {
+                                params: WireList { start: p4, count: np.as(usize) },
+                                results: WireList { start: p6, count: nr.as(usize) },
+                            }
+                        )!;
                 }
                 return error WasmErr.UnexpectedEof while cur != sec_end;
             },
@@ -1290,7 +1302,14 @@ where
                             let (mut_b, p5) = read_u8(bytes, p4, sec_end)!;
                             return error WasmErr.SignatureMismatch while mut_b > 1u8;
                             cur = p5;
-                            env.globals.try_push(WireGlobal { ty: ValType.from_code(vt).unwrap(), writable: mut_b != 0u8 })!;
+                            env
+                                .globals
+                                .try_push(
+                                    WireGlobal {
+                                        ty: ValType.from_code(vt).unwrap(),
+                                        writable: mut_b != 0u8,
+                                    },
+                                )!;
                             env.imported_globals += 1usize;
                         },
                         _ => return error WasmErr.SignatureMismatch,
@@ -1382,7 +1401,8 @@ where
                 return error WasmErr.InvalidFuncIndex while f_us >= env.functions.len();
                 let tid = env.functions.get(f_us).unwrap().as(usize);
                 let sig = env.signatures.get(tid).unwrap();
-                return error WasmErr.SignatureMismatch while sig.params.count != 0usize or sig.results.count != 0usize;
+                return error WasmErr.SignatureMismatch while sig.params.count != 0usize
+                    or sig.results.count != 0usize;
                 cur = p2;
             },
             .code_sec => {

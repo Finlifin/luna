@@ -166,9 +166,9 @@ fn format_verify_err(e: VerifyAllocErr) -> String {
             std.fmt.format("InvalidEdit(bb={}, position={})", block, position)
         },
         .InvalidBlock { block } => std.fmt.format("InvalidBlock(bb={})", block),
-        .InvalidOperand { block, inst } => {
-            std.fmt.format("InvalidOperand(bb={}, inst={})", block, inst)
-        },
+        .InvalidOperand { block, inst } => { std
+            .fmt
+            .format("InvalidOperand(bb={}, inst={})", block, inst) },
         .InvalidAssignment { vreg } => std.fmt.format("InvalidAssignment(v={})", vreg),
         .OverlappingDefinitions { block, inst } => {
             std.fmt.format("OverlappingDefinitions(bb={}, inst={})", block, inst)
@@ -1466,41 +1466,49 @@ fn compile_wasm_products(
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
         let name = fc.strings.get(item.flow.symbol.*).ok_or(DriverErr.LinkFailed)!;
-        units.push(WasmFunction {
-            graph: item.flow,
-            imports: item.import_syms.as_slice(),
-            config: WasmLowerConfig {
-                key: item.atom_key.*,
-                hydrate_group: item.plan.hydrate_group.*,
-                export_name: name,
-                int128_runtime: int128_runtime,
-                interface_hash: u.abi_sig_hash.*,
-            },
-        });
+        units
+            .push(
+                WasmFunction {
+                    graph: item.flow,
+                    imports: item.import_syms.as_slice(),
+                    config: WasmLowerConfig {
+                        key: item.atom_key.*,
+                        hydrate_group: item.plan.hydrate_group.*,
+                        export_name: name,
+                        int128_runtime: int128_runtime,
+                        interface_hash: u.abi_sig_hash.*,
+                    },
+                }
+            );
     }
     let first = session.lowered[0usize];
     for i in 0usize..session.synth_helpers.len() {
         let helper = session.synth_helpers[i];
         let name = fc.strings.get(helper.sym.*).ok_or(DriverErr.LinkFailed)!;
-        units.push(WasmFunction {
-            graph: helper.graph,
-            imports: helper.import_syms.as_slice(),
-            exported: false,
-            config: WasmLowerConfig {
-                key: first.atom_key.*,
-                hydrate_group: first.plan.hydrate_group.*,
-                export_name: name,
-                int128_runtime: int128_runtime,
-            },
-        });
+        units
+            .push(
+                WasmFunction {
+                    graph: helper.graph,
+                    imports: helper.import_syms.as_slice(),
+                    exported: false,
+                    config: WasmLowerConfig {
+                        key: first.atom_key.*,
+                        hydrate_group: first.plan.hydrate_group.*,
+                        export_name: name,
+                        int128_runtime: int128_runtime,
+                    },
+                }
+            );
     }
     let out = lower_wasm_program(units.as_slice(), session.rodata.entries.as_slice())! {
-        _ => return error codegen.failure(
-            fc,
-            session.units[first.unit_idx.*].key.decl.*,
-            "Wasm32 lowering",
-            "failed to bind or emit the Wasm32 program",
-        ),
+        _ =>
+            return error codegen
+                .failure(
+                    fc,
+                    session.units[first.unit_idx.*].key.decl.*,
+                    "Wasm32 lowering",
+                    "failed to bind or emit the Wasm32 program",
+                ),
     }
     var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(1usize);
     var products = Vec<CguProduct>.with_capacity(1usize);

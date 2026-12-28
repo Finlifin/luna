@@ -43,19 +43,22 @@ impl:dynamic Writer {
         let ret_plan = m.abi(ret, out, .flurry_fast, true)!;
         let indirect_ret = ret_plan.class == .indirect_sret;
         let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret_plan.wire_ty }
-        let ctx = p.tag_of(ret) == RawTermTag.effect_qualified;
+        let ctx = m.pool.*.tag_of(ret) == RawTermTag.effect_qualified;
         let receiver = m.child(sig, 2usize)!;
         let by_value = receiver == entry.subject.*;
         let ty = m.kind(receiver)!;
 
         if not by_value {
-            return error LlvmBackendErr.VerificationFailed while p.tag_of(receiver) != RawTermTag.pointer
-                or p.data_of(receiver) != entry.subject.*.raw_u32();
+            return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(receiver)
+                != RawTermTag.pointer
+                or m.pool.*.data_of(receiver) != entry.subject.*.raw_u32();
         }
         let adapter = std.fmt.format(".witness{}", m.serial());
         var params = Vec<LlvmTypeKind>.new();
         var explicit_plans = Vec<backend.CAbiParamPlan>.new();
-        var explicit_cores = Vec<TermId>.new();
+        -- Finish layout queries before borrowing the emitted adapter.
+        var reps = Vec<backend.CAbiParamPlan>.new();
+        reps.push(m.abi(receiver, if by_value { ty } else { .pointer }, target_conv, false)!);
         var explicit_kinds = Vec<LlvmTypeKind>.new();
         if indirect_ret {
             params.push(.pointer);
@@ -68,9 +71,14 @@ impl:dynamic Writer {
             continue while k == .unit_type;
             let plan = m.abi(p_core, k, .flurry_fast, false)!;
             explicit_plans.push(plan);
-            explicit_cores.push(p_core);
+            reps.push(m.abi(p_core, k, target_conv, false)!);
             explicit_kinds.push(k);
             params.push(plan.wire_ty);
+        }
+        for i in 0usize..captured_envs.len() {
+            let env = captured_envs[i].*;
+            continue while env.kind == .unit_type;
+            reps.push(m.abi(env.core, env.kind, target_conv, false)!);
         }
         if ctx {
             params.push(.pointer);
@@ -95,15 +103,12 @@ impl:dynamic Writer {
         }
 
         var args = Vec<Operand>.new();
-        var reps = Vec<backend.CAbiParamPlan>.new();
         let recv_val = if by_value { thunk.ir.load(ty, addr_of(subject_ptr)) } else { subject_ptr }
         args.push(recv_val);
-        reps.push(m.abi(receiver, kind_of(recv_val), target_conv, false)!);
 
         for i in 0usize..explicit_plans.len() {
             let plan = explicit_plans.get(i).unwrap();
             let p_kind = explicit_kinds.get(i).unwrap();
-            let p_core = explicit_cores.get(i).unwrap();
             abi.parameter(m.ctx.*, plan, m.cfg.*.target.*, param_idx, f, null, .foreign = false)!;
             let raw_arg = thunk.ir.param(plan.wire_ty, param_idx);
             param_idx += 1u32;
@@ -113,7 +118,6 @@ impl:dynamic Writer {
                 thunk.ir.transfer(raw_arg, p_kind)
             }
             args.push(val);
-            reps.push(m.abi(p_core, p_kind, target_conv, false)!);
         }
 
         for i in 0usize..captured_envs.len() {
@@ -122,7 +126,6 @@ impl:dynamic Writer {
             let env_addr = thunk.ir.at_offset_u64(addr_of(erased_ptr), env_field.byte_offset);
             let env_val = thunk.ir.load(env_field.kind, env_addr);
             args.push(env_val);
-            reps.push(m.abi(env_field.core, env_field.kind, target_conv, false)!);
         }
 
         if ctx {
@@ -232,17 +235,19 @@ impl:dynamic Writer {
             entries.set(at, i);
         }
 
-        var array = Vec<llvm_kit.Value>.new();
-        let null_entry = self.ir.f.*.zero(m.ctx.*.pointer()).unwrap();
+        -- Lowering another method can grow the layout tables. Keep only
+        -- indices while generating thunks, then resolve all handles together.
+        var entries_ir = Vec<Operand>.new();
         for j in 0usize..entries.len() {
             if j == 0usize and borrowed {
-                array.push(null_entry);
+                entries_ir.push(null);
                 continue;
             }
             let index = entries.get(j).unwrap().ok_or(LlvmBackendErr.VerificationFailed)!;
-            let method = info.methods[index];
+            let method =
+                self.frame.module.*.cfg.*.info.*.ok_or(LlvmBackendErr.UnsupportedIirOp)!.methods[index];
             if j == 0usize and method.steps.is_empty() {
-                array.push(null_entry);
+                entries_ir.push(null);
                 continue;
             }
             let f = if j == 0usize {
@@ -250,11 +255,18 @@ impl:dynamic Writer {
             } else {
                 self.erased_method(method, borrowed, captured_envs)!
             }
-            array.push(self.ir.f.*.function_address(f).unwrap());
+            entries_ir.push(self.ir.function_ptr(f));
+        }
+        self.ir.values.reserve(1usize);
+        var array = Vec<llvm_kit.Value>.new();
+        let null_entry = self.ir.f.*.zero(m.ctx.*.pointer()).unwrap();
+        for j in 0usize..entries_ir.len() {
+            let handle = entries_ir.get(j).unwrap();
+            array.push(if handle.is_some() { self.ir.resolve_value(handle) } else { null_entry });
         }
         let table = self.ir.f.*.constant_array(m.ctx.*.pointer(), array.as_slice()).unwrap();
         let global = m.ir.*.global_constant(table).unwrap();
-        self.ir.keep(.pointer, self.ir.f.*.global_address(global).unwrap())
+        self.ir.keep_reserved(.pointer, self.ir.f.*.global_address(global).unwrap())
     }
 
     fn dyn_cast(*self, id: IirInstId, c: DynamicCast) -> !LlvmBackendErr Operand {
@@ -282,7 +294,8 @@ impl:dynamic Writer {
             m.layout(c.subject.core)!.align.max(1u32)
         }
         for i in 1usize..c.arguments.len() {
-            let env_inst = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let env_inst =
+                self.frame.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let env_val = self.visit(env_inst)!;
             return null while self.ir.terminated.*;
             let env_core = self.frame.core(env_inst)!;
@@ -350,7 +363,8 @@ impl:dynamic Writer {
         let u = self.frame.unit.*;
         let slot = c.slot;
         return error LlvmBackendErr.VerificationFailed while slot > u32.MAX / (m.bits() / 8u32);
-        let receiver = self.visit(u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+        let receiver_id = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let receiver = self.visit(receiver_id)!;
         return null while self.ir.terminated.*;
         let data = self.ir.take(receiver, 0u32, .pointer)!;
         let table = self.ir.take(receiver, m.bits(), .pointer)!;
@@ -361,7 +375,7 @@ impl:dynamic Writer {
         args.push(data);
         reps.push(abi.direct(.pointer));
         if c.by_value {
-            self.consume_local(u.input(c.arguments, 0usize).unwrap());
+            self.consume_local(receiver_id);
         }
         var supplied = Vec<bool>.new();
         supplied.push(true);
@@ -371,7 +385,7 @@ impl:dynamic Writer {
             reps.push(abi.direct(.unit_type));
         }
         for i in 1usize..c.arguments.len() {
-            let flags = u.extra_slice()[c.flags.start_usize() + i - 1usize].*;
+            let flags = self.frame.unit.*.extra_slice()[c.flags.start_usize() + i - 1usize].*;
 
             -- BodyIr indexes only explicit arguments. Slot zero in the
             -- erased signature holds the receiver.
@@ -381,7 +395,7 @@ impl:dynamic Writer {
                 or flags % 256u32 >= 8u32
                 or flags % 4u32 == 3u32;
             supplied.set(target, true);
-            let child = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let child = self.frame.unit.*.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let value = if flags % 4u32 == 0u32 { self.visit(child)! } else { self.address(child)! }
             return null while self.ir.terminated.*;
             if flags % 4u32 == 0u32 {
@@ -399,9 +413,10 @@ impl:dynamic Writer {
 
         -- Validate any quote-binding local slots recorded on the call site.
         for j in c.bindings.start_usize()..c.bindings.end_usize() {
-            let raw_local = u.extra_slice()[j].*;
+            let raw_local = self.frame.unit.*.extra_slice()[j].*;
             continue while raw_local == u32.MAX;
-            return error LlvmBackendErr.VerificationFailed while raw_local.as(usize) >= u.locals.len();
+            return error LlvmBackendErr.VerificationFailed while raw_local.as(usize)
+                >= self.frame.unit.*.locals.len();
         }
         if m.pool.*.tag_of(self.frame.core(id)!) == RawTermTag.effect_qualified {
             return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
@@ -522,16 +537,15 @@ fn check_receiver(pointer_value: bool, borrow: bool, .captured: bool = false) {
     let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, view.select(1u32, 0u32), target.decl.raw_u32(), 0u32];
     let encoded = if captured {
         let env_value = u.append(RawIirOp.lit_u64, 2u64, u.return_ty, env, span);
-        let packet =
-            [
-                iface.raw_u32(),
-                ty.raw_u32(),
-                0u32,
-                view.select(1u32, 0u32),
-                target.decl.raw_u32(),
-                0u32,
-                TermId.ty_u32.raw_u32(),
-            ];
+        let packet = [
+            iface.raw_u32(),
+            ty.raw_u32(),
+            0u32,
+            view.select(1u32, 0u32),
+            target.decl.raw_u32(),
+            0u32,
+            TermId.ty_u32.raw_u32(),
+        ];
         u.encode([a, env_value].as_slice(), packet.as_slice())
     } else {
         u.encode(values.as_slice(), cast.as_slice())

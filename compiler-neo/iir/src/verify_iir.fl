@@ -293,7 +293,12 @@ pub fn verify_iir_unit(
     pool: *SemanticPool,
     .site: ?*VerificationSite = null,
     .info: ?*CodegenInfo = null,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(unit, info) and modify(site) and pool.write_outcomes(std.mem.DefaultAllocator.default),
+{
     if site is cursor? do {
         cursor.started.* = true;
         cursor.span.* = ItemRelSpan.SYNTHETIC;
@@ -688,7 +693,8 @@ where
                         or pool.tag_of(ptr) != RawTermTag.pointer;
                     let owner = TermId.from_raw(pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     return error IirVerifyErr.MalformedTypeRef while not (pool.tag_of(owner)
-                        matches .nominal or .nominal_nullary);
+                        matches .nominal
+                        or .nominal_nullary);
                 },
                 .assign_place(
                     store,
@@ -1120,7 +1126,8 @@ where
             -- place of the asynchronous operation's declared handle.
             if slot.abi == .async_request {
                 let value = unit.ty_of(arm.body).ok_or(IirVerifyErr.InvalidTableIndex)!;
-                return error IirVerifyErr.ErrorEffectAbiMismatch while pool.extra_word(slot.signature.core, 0usize)
+                return error IirVerifyErr.ErrorEffectAbiMismatch while pool
+                    .extra_word(slot.signature.core, 0usize)
                     != value.term().raw_u32();
             }
             if arm.guard is cond? do {

@@ -82,9 +82,8 @@ pub fn compute_global_link_plan(
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan
 where
     outcomes
-        strings.intern_outcomes()
-            and read(relocations, relocations'reach, headers, headers'reach, config'reach)
-            and write(headers, headers'reach),
+        strings.intern_io_outcomes()
+            and read(relocations, relocations'reach, headers, headers'reach, config'reach),
 {
     let collected = collect_link_graph(headers, strings, config, .relocations = relocations)!;
     layout_collected_link_graph(headers, strings, config, collected)!
@@ -233,12 +232,15 @@ fn plan_direct_products(
     strings: *StringPool,
     config: LinkConfig,
     native_icf: bool,
-) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan
+where
+    outcomes strings.intern_io_outcomes() and read(products, products'reach, order, config'reach),
+{
     var normalized = Vec<Vec<CompactReloc>>.new();
     var relocations = Vec<Slice<CompactReloc>>.try_with_capacity(order.len())!;
     var headers = Vec<*CguProductHeader>.try_with_capacity(order.len())!;
     for i in 0usize..order.len() {
-        let product = products[order[i].*].*;
+        let product = products[order.get(i).unwrap()].*;
         headers.try_push(product.header)!;
         normalized.try_push(product_format.planning_relocations(product)!)!;
     }
@@ -294,7 +296,7 @@ pub fn find_unresolved_symbols_in_products(
     config: LinkConfig,
 ) -> !AllocErr Vec<SymId>
 where
-    outcomes strings.intern_outcomes() and read(products, products'reach, config'reach),
+    outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
 {
     let n = products.len();
     var keys = Vec<CguAtomKey>.try_with_capacity(n)!;

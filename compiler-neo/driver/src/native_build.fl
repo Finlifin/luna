@@ -65,6 +65,7 @@ impl Native {
         .tests: Slice<DeclId> = Slice<DeclId>.empty(),
     ) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
         let opts = self.options.*;
+        let test_wrappers = not tests.is_empty();
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
         var methods = Vec<luna_iir.CodegenMethod>.new();
         let units =
@@ -80,7 +81,7 @@ impl Native {
                     .methods = methods.ref,
                 )!;
 
-        let info =
+        var info =
             codegen_inputs
                 .snapshot(
                     fc,
@@ -92,6 +93,9 @@ impl Native {
                     .remap_prefixes = self.req.remap_path_prefixes.*,
                 )!;
 
+        info.freeze_projections<fc>(self.bindings.*.world, units.as_slice())! {
+            _ => return error DriverErr.CompilationFailed,
+        }
         let (cpu_name, feat_str) = llvm_cpu_and_features(opts.target_cpu);
         let cfg = CodegenConfig {
             target: opts.target,
@@ -103,7 +107,7 @@ impl Native {
             include_runtime: single,
             artifact: kind,
             entry: entry,
-            test_wrappers: not tests.is_empty(),
+            test_wrappers: test_wrappers,
             info: info.ref,
             target_cpu: cpu_name,
             target_features: feat_str,
@@ -194,7 +198,12 @@ fn execute(
     bindings: *Bindings,
     log: *String,
     .sources: ?*source_map.SourceMap = null,
-) -> !DriverErr i32 where quote fc: *Fcu {
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(union_view(fc, bindings, host), log),
+    requires separated(fc, req'reach),
+{
     let abi = host.backend_abi_id();
     if abi == Digest128.ZERO {
         log.push_str("luna: failed to initialize the native backend\n");
@@ -217,6 +226,7 @@ fn execute(
     if emits_module(cmd, req) {
         let (kind, suffix) = file_kind(cmd)!;
         let wrapper = if selected.is_none() or main == selected { main } else { null }
+        let path = if cmd matches .dump_cmd(_) { String.new() } else { destination(req, suffix)! }
         let bytes = build.products<fc>(selected, wrapper, kind, true)!;
 
         if cmd matches .dump_cmd(_) {
@@ -228,7 +238,6 @@ fn execute(
                 log.push_str(text.as_str());
             }
         } else {
-            let path = destination(req, suffix)!;
             luna_fcu.publish_artifact(path.as_str(), bytes[0usize])! {
                 _ => return error DriverErr.IoFailed,
             }

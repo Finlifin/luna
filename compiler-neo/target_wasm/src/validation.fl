@@ -6,10 +6,10 @@
     only. Concrete operands above that height still have to type-check.
 -}
 use errors.WasmErr;
-use leb128.{decode_uleb32, decode_sleb32, decode_sleb33, decode_sleb64}
+use leb128.{decode_sleb32, decode_sleb33, decode_sleb64, decode_uleb32}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
-use types.{ValType, RefType}
+use types.{RefType, ValType}
 
 struct WireList {
     start: usize = 0usize,
@@ -32,10 +32,19 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    signatures: Vec<WireSignature, .A = A, .allocator = allocator> = Vec<WireSignature, .A = A, .allocator = allocator>.new(),
+    signatures: Vec<WireSignature, .A = A, .allocator = allocator> = Vec<
+        WireSignature,
+        .A = A,
+        .allocator = allocator>
+        .new(),
     functions: Vec<u32, .A = A, .allocator = allocator> = Vec<u32, .A = A, .allocator = allocator>.new(),
-    tables: Vec<ValType, .A = A, .allocator = allocator> = Vec<ValType, .A = A, .allocator = allocator>.new(),
-    globals: Vec<WireGlobal, .A = A, .allocator = allocator> = Vec<WireGlobal, .A = A, .allocator = allocator>.new(),
+    tables: Vec<ValType, .A = A, .allocator = allocator> = Vec<ValType, .A = A, .allocator = allocator>
+        .new(),
+    globals: Vec<WireGlobal, .A = A, .allocator = allocator> = Vec<
+        WireGlobal,
+        .A = A,
+        .allocator = allocator>
+        .new(),
     imported_globals: usize = 0usize,
     memories: usize = 0usize,
 }
@@ -122,7 +131,12 @@ impl Reader {
     }
 }
 
-fn validate_initializer(env: *WireModule<.A = A, .allocator = alloc>, bytes: Slice<u8>, start: usize, expected: ValType) -> !WasmErr usize
+fn validate_initializer(
+    env: *WireModule<.A = A, .allocator = alloc>,
+    bytes: Slice<u8>,
+    start: usize,
+    expected: ValType,
+) -> !WasmErr usize
 where
     A: Type,
     requires A :- Allocator,
@@ -147,7 +161,12 @@ where
     reader.cursor
 }
 
-fn validate_segments(env: *WireModule<.A = A, .allocator = alloc>, bytes: Slice<u8>, start: usize, elements: bool) -> !WasmErr void
+fn validate_segments(
+    env: *WireModule<.A = A, .allocator = alloc>,
+    bytes: Slice<u8>,
+    start: usize,
+    elements: bool,
+) -> !WasmErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -223,9 +242,15 @@ where
     env: *WireModule<.A = A, .allocator = allocator>,
     code: Reader,
     signature: WireSignature,
-    locals: Vec<LocalSpan, .A = A, .allocator = allocator> = Vec<LocalSpan, .A = A, .allocator = allocator>.new(),
-    frames: Vec<ControlFrame, .A = A, .allocator = allocator> = Vec<ControlFrame, .A = A, .allocator = allocator>.new(),
-    values: Vec<?ValType, .A = A, .allocator = allocator> = Vec<?ValType, .A = A, .allocator = allocator>.new(),
+    locals: Vec<LocalSpan, .A = A, .allocator = allocator> = Vec<LocalSpan, .A = A, .allocator = allocator>
+        .new(),
+    frames: Vec<ControlFrame, .A = A, .allocator = allocator> = Vec<
+        ControlFrame,
+        .A = A,
+        .allocator = allocator>
+        .new(),
+    values: Vec<?ValType, .A = A, .allocator = allocator> = Vec<?ValType, .A = A, .allocator = allocator>
+        .new(),
 }
 
 impl Checker<.A = A, .allocator = alloc>
@@ -242,7 +267,11 @@ where
         var hi = self.locals.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2usize;
-            if self.locals[mid].end.* <= index { lo = mid + 1usize; } else { hi = mid; }
+            if self.locals[mid].end.* <= index {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
         }
         let span = self.locals.get(lo).ok_or(WasmErr.InvalidLocalIndex)!;
         span.ty
@@ -295,7 +324,9 @@ where
     fn diverge(*self) {
         let frame = self.frames[self.frames.len() - 1usize];
         frame.unreachable.* = true;
-        while self.values.len() > frame.height.* { let _ = self.values.pop(); }
+        while self.values.len() > frame.height.* {
+            let _ = self.values.pop();
+        }
     }
 
     fn jump(*self, depth: usize) -> !WasmErr usize {
@@ -327,7 +358,8 @@ where
             -- An implicit else is an identity from parameters to results.
             return error WasmErr.SignatureMismatch while sig.params.count != sig.results.count;
             for i in 0usize..sig.params.count {
-                return error WasmErr.SignatureMismatch while self.at(sig.params, i) != self.at(sig.results, i);
+                return error WasmErr.SignatureMismatch while self.at(sig.params, i)
+                    != self.at(sig.results, i);
             }
         }
         self.produce(sig.results)!;
@@ -335,7 +367,9 @@ where
 
     fn scalar(*self, input: ValType, output: ValType, binary: bool) -> ![AllocErr, WasmErr] void {
         self.expect(input)!;
-        if binary { self.expect(input)!; }
+        if binary {
+            self.expect(input)!;
+        }
         self.push(output)!;
     }
 
@@ -351,10 +385,18 @@ where
             }
             return self.scalar(input, .i32, op != 0x45u8 and op != 0x50u8);
         }
-        if op <= 0x78u8 { return self.scalar(.i32, .i32, op >= 0x6Au8); }
-        if op <= 0x8Au8 { return self.scalar(.i64, .i64, op >= 0x7Cu8); }
-        if op <= 0x98u8 { return self.scalar(.f32, .f32, op >= 0x92u8); }
-        if op <= 0xA6u8 { return self.scalar(.f64, .f64, op >= 0xA0u8); }
+        if op <= 0x78u8 {
+            return self.scalar(.i32, .i32, op >= 0x6Au8);
+        }
+        if op <= 0x8Au8 {
+            return self.scalar(.i64, .i64, op >= 0x7Cu8);
+        }
+        if op <= 0x98u8 {
+            return self.scalar(.f32, .f32, op >= 0x92u8);
+        }
+        if op <= 0xA6u8 {
+            return self.scalar(.f64, .f64, op >= 0xA0u8);
+        }
         let src = when {
             op == 0xA7u8 => ValType.i64,
             op <= 0xA9u8 => ValType.f32,
@@ -395,20 +437,48 @@ where
 
     fn memory(*self, op: u8) -> ![AllocErr, WasmErr] void {
         let alignments = [
-            2usize, 3usize, 2usize, 3usize, 0usize, 0usize, 1usize, 1usize, 0usize, 0usize, 1usize, 1usize, 2usize, 2usize,
-            2usize, 3usize, 2usize, 3usize, 0usize, 1usize, 0usize, 1usize, 2usize,
+            2usize,
+            3usize,
+            2usize,
+            3usize,
+            0usize,
+            0usize,
+            1usize,
+            1usize,
+            0usize,
+            0usize,
+            1usize,
+            1usize,
+            2usize,
+            2usize,
+            2usize,
+            3usize,
+            2usize,
+            3usize,
+            0usize,
+            1usize,
+            0usize,
+            1usize,
+            2usize,
         ];
         self.memarg(alignments[(op - 0x28u8).as(usize)].*)!;
         let ty = when {
             op == 0x2Au8 or op == 0x38u8 => ValType.f32,
             op == 0x2Bu8 or op == 0x39u8 => ValType.f64,
-            op == 0x28u8 or (op >= 0x2Cu8 and op <= 0x2Fu8) or op == 0x36u8
-                or op == 0x3Au8 or op == 0x3Bu8 => ValType.i32,
+            op == 0x28u8
+                or (op >= 0x2Cu8 and op <= 0x2Fu8)
+                or op == 0x36u8
+                or op == 0x3Au8
+                or op == 0x3Bu8 => ValType.i32,
             else => ValType.i64,
         }
-        if op >= 0x36u8 { self.expect(ty)!; }
+        if op >= 0x36u8 {
+            self.expect(ty)!;
+        }
         self.expect(.i32)!;
-        if op < 0x36u8 { self.push(ty)!; }
+        if op < 0x36u8 {
+            self.push(ty)!;
+        }
     }
 
     fn simd(*self) -> ![AllocErr, WasmErr] void {
@@ -421,9 +491,13 @@ where
                 else => 3usize,
             }
             self.memarg(alignment)!;
-            if sub == 11usize { self.expect(.v128)!; }
+            if sub == 11usize {
+                self.expect(.v128)!;
+            }
             self.expect(.i32)!;
-            if sub != 11usize { self.push(.v128)!; }
+            if sub != 11usize {
+                self.push(.v128)!;
+            }
             return;
         }
         if sub == 12usize {
@@ -461,26 +535,37 @@ where
             }
             return self.scalar(.v128, ty, false);
         }
-        if sub == 77usize { return self.scalar(.v128, .v128, false); }
+        if sub == 77usize {
+            return self.scalar(.v128, .v128, false);
+        }
         if sub == 82usize {
             self.expect(.v128)!;
             return self.scalar(.v128, .v128, true);
         }
-        if sub == 83usize or (sub >= 99usize and sub <= 196usize and (sub % 32usize == 3usize or sub % 32usize == 4usize)) {
+        if
+            sub == 83usize
+                or (sub >= 99usize
+                    and sub <= 196usize
+                    and (sub % 32usize == 3usize or sub % 32usize == 4usize))
+        {
             return self.scalar(.v128, .i32, false);
         }
         if sub >= 107usize and sub <= 205usize and sub % 32usize >= 11usize and sub % 32usize <= 13usize {
             self.expect(.i32)!;
             return self.scalar(.v128, .v128, false);
         }
-        if sub == 14usize or (sub >= 35usize and sub <= 81usize)
-            or (sub >= 110usize and sub <= 209usize and (sub % 32usize == 14usize or sub % 32usize == 17usize))
-            or (sub >= 118usize and sub <= 121usize)
-            or (sub >= 149usize and sub <= 153usize)
-            or (sub >= 181usize and sub <= 185usize)
-            or (sub >= 213usize and sub <= 219usize)
-            or (sub >= 228usize and sub <= 233usize)
-            or (sub >= 240usize and sub <= 245usize)
+        if
+            sub == 14usize
+                or (sub >= 35usize and sub <= 81usize)
+                or (sub >= 110usize
+                    and sub <= 209usize
+                    and (sub % 32usize == 14usize or sub % 32usize == 17usize))
+                or (sub >= 118usize and sub <= 121usize)
+                or (sub >= 149usize and sub <= 153usize)
+                or (sub >= 181usize and sub <= 185usize)
+                or (sub >= 213usize and sub <= 219usize)
+                or (sub >= 228usize and sub <= 233usize)
+                or (sub >= 240usize and sub <= 245usize)
         {
             return self.scalar(.v128, .v128, true);
         }
@@ -543,23 +628,34 @@ where
     }
 
     fn step(*self, op: u8) -> ![AllocErr, WasmErr] void {
-        if op == 0u8 { self.diverge(); return; }
+        if op == 0u8 {
+            self.diverge();
+            return;
+        }
         return while op == 1u8;
         if op >= 0x02u8 and op <= 0x04u8 {
             let sig = self.code.block_type(self.env.*)!;
-            if op == 0x04u8 { self.expect(.i32)!; }
+            if op == 0x04u8 {
+                self.expect(.i32)!;
+            }
             self.consume(sig.params)!;
             let height = self.values.len();
             self.frames.try_push(ControlFrame { signature: sig, height: height, opcode: op })!;
             self.produce(sig.params)!;
             return;
         }
-        if op == 0x05u8 or op == 0x0Bu8 { return self.close(op); }
+        if op == 0x05u8 or op == 0x0Bu8 {
+            return self.close(op);
+        }
         if op == 0x0Cu8 or op == 0x0Du8 {
-            if op == 0x0Du8 { self.expect(.i32)!; }
+            if op == 0x0Du8 {
+                self.expect(.i32)!;
+            }
             let depth = self.code.index()!;
             let _ = self.jump(depth)!;
-            if op == 0x0Cu8 { self.diverge(); }
+            if op == 0x0Cu8 {
+                self.diverge();
+            }
             return;
         }
         if op == 0x0Eu8 {
@@ -579,14 +675,25 @@ where
             self.diverge();
             return;
         }
-        if op == 0x10u8 or op == 0x11u8 { return self.invoke(op == 0x11u8); }
-        if op == 0x1Au8 { let _ = self.take()!; return; }
-        if op == 0x1Bu8 or op == 0x1Cu8 { return self.choose(op == 0x1Cu8); }
+        if op == 0x10u8 or op == 0x11u8 {
+            return self.invoke(op == 0x11u8);
+        }
+        if op == 0x1Au8 {
+            let _ = self.take()!;
+            return;
+        }
+        if op == 0x1Bu8 or op == 0x1Cu8 {
+            return self.choose(op == 0x1Cu8);
+        }
         if op >= 0x20u8 and op <= 0x22u8 {
             let index = self.code.index()!;
             let ty = self.local(index)!;
-            if op != 0x20u8 { self.expect(ty)!; }
-            if op != 0x21u8 { self.push(ty)!; }
+            if op != 0x20u8 {
+                self.expect(ty)!;
+            }
+            if op != 0x21u8 {
+                self.push(ty)!;
+            }
             return;
         }
         if op == 0x23u8 or op == 0x24u8 {
@@ -603,15 +710,23 @@ where
         if op == 0x25u8 or op == 0x26u8 {
             let index = self.code.index()!;
             let ty = self.env.*.tables.get(index).ok_or(WasmErr.InvalidTableIndex)!;
-            if op == 0x26u8 { self.expect(ty)!; }
+            if op == 0x26u8 {
+                self.expect(ty)!;
+            }
             self.expect(.i32)!;
-            if op == 0x25u8 { self.push(ty)!; }
+            if op == 0x25u8 {
+                self.push(ty)!;
+            }
             return;
         }
-        if op >= 0x28u8 and op <= 0x3Eu8 { return self.memory(op); }
+        if op >= 0x28u8 and op <= 0x3Eu8 {
+            return self.memory(op);
+        }
         if op == 0x3Fu8 or op == 0x40u8 {
             return error WasmErr.InvalidMemoryIndex while self.code.index()! >= self.env.*.memories.*;
-            if op == 0x40u8 { self.expect(.i32)!; }
+            if op == 0x40u8 {
+                self.expect(.i32)!;
+            }
             self.push(.i32)!;
             return;
         }
@@ -620,7 +735,9 @@ where
             self.push(ty)!;
             return;
         }
-        if op >= 0x45u8 and op <= 0xC4u8 { return self.numeric(op); }
+        if op >= 0x45u8 and op <= 0xC4u8 {
+            return self.numeric(op);
+        }
         if op == 0xD1u8 {
             if self.take()! is ty? do {
                 return error WasmErr.SignatureMismatch while not (ty matches .funcref or .externref);
@@ -633,13 +750,22 @@ where
             self.push(.funcref)!;
             return;
         }
-        if op == 0xFCu8 { return self.extended(); }
-        if op == 0xFDu8 { return self.simd(); }
+        if op == 0xFCu8 {
+            return self.extended();
+        }
+        if op == 0xFDu8 {
+            return self.simd();
+        }
         return error WasmErr.UnsupportedFlowOp;
     }
 }
 
-fn validate_body(env: *WireModule<.A = A, .allocator = alloc>, bytes: Slice<u8>, start: usize, function: usize) -> ![AllocErr, WasmErr] void
+fn validate_body(
+    env: *WireModule<.A = A, .allocator = alloc>,
+    bytes: Slice<u8>,
+    start: usize,
+    function: usize,
+) -> ![AllocErr, WasmErr] void
 where
     A: Type,
     requires A :- Allocator,
@@ -647,7 +773,9 @@ where
 {
     let tid = env.functions.get(function).ok_or(WasmErr.InvalidFuncIndex)!;
     let sig = env.signatures.get(tid.as(usize)).ok_or(WasmErr.InvalidTypeIndex)!;
-    var check = Checker<.A = A, .allocator = alloc> { env: env, code: Reader { bytes: bytes, cursor: start }, signature: sig }
+    var check = Checker<
+        .A = A,
+        .allocator = alloc> { env: env, code: Reader { bytes: bytes, cursor: start }, signature: sig }
     let groups = check.code.index()!;
     var total = sig.params.count;
     for _ in 0usize..groups {
@@ -655,7 +783,9 @@ where
         let ty = ValType.from_code(check.code.byte()!).ok_or(WasmErr.SignatureMismatch)!;
         return error WasmErr.ModuleTooLarge while count > u32.MAX.as(usize) - total;
         total += count;
-        if count != 0usize { check.locals.try_push(LocalSpan { end: total, ty: ty })!; }
+        if count != 0usize {
+            check.locals.try_push(LocalSpan { end: total, ty: ty })!;
+        }
     }
     check.frames.try_push(ControlFrame { signature: sig, height: 0usize, opcode: 0u8 })!;
     while not check.frames.is_empty() {

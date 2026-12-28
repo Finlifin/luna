@@ -2102,7 +2102,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     let tx = graph.begin_tx();
     let res = try_hoist_body(graph, cfg, base_loop_gpr_pressure, .includes_free_vars = includes_free_vars);
@@ -2128,7 +2128,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and verification.read(alloc),
 {
     deliver_domain_alloc<alloc>(
         FlowErr,

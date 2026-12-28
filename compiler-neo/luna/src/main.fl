@@ -18,7 +18,10 @@ fn usage() -> i32 {
     EXIT_USAGE
 }
 
-pub fn main() -> i32 {
+pub fn main() -> i32
+where
+    outcomes io_effect() and std.sync.thread.thread_id_effect()
+{
     let args = std.env.args()! {
         _ => return usage(),
     }

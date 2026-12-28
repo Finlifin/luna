@@ -83,9 +83,16 @@ impl:patterns Writer {
                 -- Test the current subject first. Its bindings are inputs
                 -- to the next subject, which runs only on this success edge.
                 let first = self.child_pattern(lo, id)!;
-                let raw = self.frame.unit.*.pattern_word(hi.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let raw =
+                    self.frame.unit.*.pattern_word(hi.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let next = IirInstId.new(raw).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let nested = self.frame.unit.*.pattern_word(hi.as(usize) + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let nested =
+                    self
+                        .frame
+                        .unit
+                        .*
+                        .pattern_word(hi.as(usize) + 1usize)
+                        .ok_or(LlvmBackendErr.VerificationFailed)!;
                 let second = self.child_pattern(nested, id)!;
                 self.pattern(first, v, t, fail, depth + 1u32, source)!;
                 let value = self.visit(next)!;
@@ -99,7 +106,13 @@ impl:patterns Writer {
                 for i in 0usize..lo.as(usize) {
                     let last = i + 1usize == lo.as(usize);
                     let next = if last { fail } else { self.fresh() }
-                    let raw = u.pattern_word(hi.as(usize) + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let raw =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .pattern_word(hi.as(usize) + i)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     self.pattern(self.child_pattern(raw, id)!, v, t, next, depth + 1u32, source)!;
                     self.jump(end);
                     if not last {
@@ -143,7 +156,6 @@ impl:patterns Writer {
         depth: u32,
         source: ?IirInstId,
     ) -> !LlvmBackendErr void {
-        let u = self.frame.unit.*;
         let m = self.frame.module.*;
 
         var base = v;
@@ -164,7 +176,7 @@ impl:patterns Writer {
             let target = if op == RawPatOp.variant_unit {
                 hi
             } else {
-                u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!
+                self.frame.unit.*.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!
             }
             self.test_pattern(self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), (target).as(u64))), fail);
             return while op == RawPatOp.variant_unit;
@@ -175,23 +187,33 @@ impl:patterns Writer {
                 return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
                     or decl.encoding.is_some()
                     or kind_of(v) != .pointer;
-                base = emit_fn.pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.tagged_payload_offset()));
+                base =
+                    emit_fn
+                        .pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.tagged_payload_offset()));
             } else {
                 base = self.variant_payload(v, owner, target, kind)!;
             }
         }
 
         if op == RawPatOp.record or op == RawPatOp.variant_op {
-            count = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+            count =
+                self.frame.unit.*.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
             cursor += 1usize;
         }
         for i in 0usize..count {
             var field = i;
             if op == RawPatOp.anon_record {
-                field = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                field =
+                    self
+                        .frame
+                        .unit
+                        .*
+                        .pattern_word(cursor)
+                        .ok_or(LlvmBackendErr.VerificationFailed)!
+                        .as(usize);
                 cursor += 1usize;
             }
-            let raw = u.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let raw = self.frame.unit.*.pattern_word(cursor).ok_or(LlvmBackendErr.VerificationFailed)!;
             cursor += 1usize;
             let child = self.child_pattern(raw, id)!;
             let raw_elem = if direct { kind } else { m.member(kind, field)! }
@@ -227,12 +249,12 @@ impl:patterns Writer {
         let end = self.fresh();
         self.pattern(b.pat, value, self.frame.core(source)!, fail, 0u32, source)!;
         if guarded {
-            let guard = u.input(b.inputs, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let guard = self.frame.unit.*.input(b.inputs, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.test_pattern(self.visit(guard)!, fail);
         }
         self.jump(end);
         self.mark(fail);
-        if u.input(b.inputs, guarded.select(2usize, 1usize)) is alternative? do {
+        if self.frame.unit.*.input(b.inputs, guarded.select(2usize, 1usize)) is alternative? do {
             let _ = self.visit(alternative)!;
             self.jump(end);
         } else {

@@ -307,14 +307,16 @@ struct Request {
 }
 
 fn request(args: *Arguments) -> &args ?Request {
-    let .run_driver(cmd) = args.action.* else { return null; }
+    return null while not (args.action.* matches .run_driver(_));
     let req = SemanticRequest {
         path: args.parsed.value("path", .index = 0usize).unwrap_or("."),
         sysroot: args.text("sysroot"),
         cache_dir: args.text("cache-dir"),
         member: args.text("package"),
     }
-    let start = Request { command: cmd, opts: options(args)?, req: req }
+    let opts = options(args)?;
+    let .run_driver(cmd) = args.action.* else { return null; }
+    let start = Request { command: cmd, opts: opts, req: req }
     cmd match {
         .format_cmd => file_args.parse(args, start),
         .pkg_op_cmd(kind) => pkg_args.parse(args, start, kind),

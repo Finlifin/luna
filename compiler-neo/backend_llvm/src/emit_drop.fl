@@ -211,15 +211,20 @@ impl:drops Writer {
             return;
         }
         let address = self.frame.slot(local.as(usize))!.ptr;
-        self.drops.cells.push(DropCell {
-            subject: local,
-            field: u32.MAX,
-            path: ExtraSlice.EMPTY,
-            temporary: false,
-            address: address,
-            alive: owned,
-            ty: TermId.ty_continuation,
-        });
+        self
+            .drops
+            .cells
+            .push(
+                DropCell {
+                    subject: local,
+                    field: u32.MAX,
+                    path: ExtraSlice.EMPTY,
+                    temporary: false,
+                    address: address,
+                    alive: owned,
+                    ty: TermId.ty_continuation,
+                }
+            );
     }
 
     fn save_temp(*self, id: IirInstId, value: Operand) {
@@ -445,7 +450,7 @@ impl:drops Writer {
         var n = scope.drops.len();
         while n > 0usize {
             n -= 1usize;
-            let site = u.input(scope.drops, n).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let site = self.frame.unit.*.input(scope.drops, n).ok_or(LlvmBackendErr.VerificationFailed)!;
             let _ = self.visit(site)!;
             let top = self.drops.frames.len() - 1usize;
             if not self.drops.frames[top].unwind.* {
@@ -574,8 +579,11 @@ impl:drops Writer {
         let m = self.frame.module.*;
         var target = root;
         var current = ty;
-        for i in 0usize..path.len() {
-            let index = path[i].*;
+        -- Projecting the receiver can grow the layout world that owns the path.
+        var indices = Vec<u32>.new();
+        indices.extend_from_slice(path);
+        for i in 0usize..indices.len() {
+            let index = indices.get(i).unwrap();
             let outer = m.pool.*.tag_of(current);
             if
                 outer == RawTermTag.contextual_closure
@@ -661,31 +669,24 @@ impl:drops Writer {
         record: Operand,
         target: Operand,
     ) -> !LlvmBackendErr void {
-        let m = self.frame.module.*;
-        let u = self.frame.unit.*;
-        let key = u.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
+        let m = thunk.frame.module.*;
+        let key = thunk.frame.unit.*.callee_for(id).ok_or(LlvmBackendErr.UnsupportedIirOp)!;
         return error LlvmBackendErr.VerificationFailed while witness != key.decl;
         let call_cc = m.call_cc(m.link(key).call_conv);
 
         let name = m.symbol(key);
-        var args = Vec<Operand>.new();
-        args.push(target);
+        -- Populate the caller's capture record before the callback
+        -- resolves globals and layouts in its own emission frame.
+        var locations = Vec<?Tuple<usize, bool>>.new();
         for i in 0usize..deliveries.len_usize() {
+            let u = self.frame.unit.*;
             let item =
                 u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            if item.source is .from_global_val(global) do {
-                let value = thunk.frame.global_value(thunk.ir, global)!;
-                continue while kind_of(value) == .unit_type;
-                args.push(value);
-                continue;
-            }
-            if item.source is .from_global_static(global) do {
-                let address = thunk.frame.global_ptr(thunk.ir, global)!;
-                args.push(address);
-                continue;
-            }
             let (index, addr) = item.source match {
-                .omitted_default_global => continue,
+                .omitted_default_global or .from_global_static(_) or .from_global_val(_) => {
+                    locations.push(null);
+                    continue;
+                },
                 .from_env_param(
                     v,
                 ) =>
@@ -700,10 +701,31 @@ impl:drops Writer {
                     ),
                 .from_local_addr(v) => (v.as(usize), true),
                 .from_local_value(v) or .from_local_field { local: v, ... } => (v.as(usize), false),
-                _ => return error LlvmBackendErr.UnsupportedIirOp,
             }
             let pos = (FIRST_DELIVERY + i.as(u32)) * WORD_BYTES;
             self.ir.store(self.ir.at_offset(frame, pos), emit_fn.pointer(self.frame.slot(index)!.ptr));
+            locations.push((index, addr));
+        }
+
+        var args = Vec<Operand>.new();
+        args.push(target);
+        for i in 0usize..deliveries.len_usize() {
+            let u = thunk.frame.unit.*;
+            let item =
+                u.deliveries.get(deliveries.start_usize() + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if item.source is .from_global_val(global) do {
+                let value = thunk.frame.global_value(thunk.ir, global)!;
+                continue while kind_of(value) == .unit_type;
+                args.push(value);
+                continue;
+            }
+            if item.source is .from_global_static(global) do {
+                let address = thunk.frame.global_ptr(thunk.ir, global)!;
+                args.push(address);
+                continue;
+            }
+            let (index, addr)? = locations.get(i).unwrap() else { continue; }
+            let pos = (FIRST_DELIVERY + i.as(u32)) * WORD_BYTES;
             let base = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), pos));
             let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
             let value = if addr {
@@ -820,7 +842,7 @@ fn exercise_cleanup(
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
-    let plan = tests.single_unit_plan(u, cfg, pool);
+    let plan = luna_iir.CguPlan.single(u, cfg, pool);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
         let api = backend.api().unwrap();

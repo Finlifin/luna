@@ -1760,9 +1760,12 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
     }
     u.refresh_hash(pool.ref);
     if abi == 3u32 and resumes {
-        std.panic.assert(
-            luna_iir.verify_iir_unit(u.ref, pool.ref) matches error luna_iir.IirVerifyErr.UnverifiedEffect,
-        );
+        std
+            .panic
+            .assert(
+                luna_iir.verify_iir_unit(u.ref, pool.ref)
+                    matches error luna_iir.IirVerifyErr.UnverifiedEffect,
+            );
         return;
     }
     luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();

@@ -9,7 +9,7 @@
 use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
-use luna_flow_ir.{FlowGraph, FlowNodeId, FlowPacket, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR}
+use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FlowGraph, FlowNodeId, FlowPacket}
 use luna_pool.TermId;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -297,13 +297,16 @@ where
         return error WasmErr.UnsupportedFlowOp while not mode.is_node_out();
         let id = FlowNodeId.from_index(mode.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
         let row = graph.hot_row(id).ok_or(WasmErr.MalformedFlowGraph)!;
-        return error WasmErr.UnsupportedFlowOp while row.op != .const_int or row.flags.is_dead
-            or row.data >= 96u64 or builtin.math.bit_and(row.data, 32u64) != 0u64;
+        return error WasmErr.UnsupportedFlowOp while row.op != .const_int
+            or row.flags.is_dead
+            or row.data >= 96u64
+            or builtin.math.bit_and(row.data, 32u64) != 0u64;
         let op = builtin.math.bit_and(row.data, 7u64);
         let signed = builtin.math.bit_and(row.data, 8u64) != 0u64;
         let checked = builtin.math.bit_and(row.data, 16u64) != 0u64;
         let pred_only = builtin.math.bit_and(row.data, 64u64) != 0u64;
-        return error WasmErr.UnsupportedFlowOp while op < 2u64 or op > 4u64
+        return error WasmErr.UnsupportedFlowOp while op < 2u64
+            or op > 4u64
             or (pred_only and (op != 2u64 or not checked));
         let declared = graph.result_ty_of(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         if pred_only {
@@ -360,7 +363,9 @@ where
                 a
             }
         }
-        if sign is mask? do { Self.apply_sign(body, output, mask)!; }
+        if sign is mask? do {
+            Self.apply_sign(body, output, mask)!;
+        }
         body.try_local_get(output.lo)!;
         body.try_local_get(output.hi)
     }

@@ -308,7 +308,10 @@ pub fn compute_canonical_section_hash(
     icf_flags: u8,
     raw_bytes: Slice<u8>,
     relocs: Slice<CompactReloc>,
-) -> Digest256 {
+) -> Digest256
+where
+    outcomes read(raw_bytes, relocs, .heap) and write(.heap) and system(),
+{
     var h = Blake3Hasher.new();
     h.write_str("luna.hydrate.icf.sec.v1");
     let meta = [kind.code(), align_log2, icf_flags];
@@ -433,7 +436,10 @@ where
     push_u64_le(out, hdr._reserved0)!;
 }
 
-pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
+pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader
+where
+    outcomes read(buf) and system(),
+{
     return error ProductErr.TruncatedBuffer while buf.len() < FLPROD_HEADER_BYTES;
     let magic = read_u64_le(buf, 0usize)!;
     return error ProductErr.InvalidMagic while magic != FLPROD_MAGIC;
@@ -484,7 +490,7 @@ fn classified_relocation(
     r._pad1 = 0u16;
     let s = r.section_idx.as(usize);
     return r while s >= sections.len() or r._pad0 != 0u8 or r.addend != -4i32;
-    let sec = sections[s];
+    let sec = sections.get_ref(s).unwrap();
     return r while builtin.math.bit_and(sec.toc.icf_flags.*, SECTION_FLAG_EXECUTABLE) == 0u8;
     let off = r.offset.as(usize);
     let code = sec.bytes.as_slice();
@@ -506,7 +512,10 @@ fn classified_relocation(
     r
 }
 
-fn planning_relocations(product: *CguProduct) -> !AllocErr Vec<CompactReloc> {
+fn planning_relocations(product: *CguProduct) -> !AllocErr Vec<CompactReloc>
+where
+    outcomes read(product, product'reach) and heap_effect(),
+{
     let .native_sections { sections, relocs, ... } = product.payload else { return Vec<CompactReloc>
         .new(); }
     var result = Vec<CompactReloc>.try_with_capacity(relocs.len())!;
@@ -1128,10 +1137,15 @@ where
 {-
     Phase C debug region slice helper (zero-copy view into Region 2).
 -}
-pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_buf !ProductErr Slice<u8> {
+pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_buf !ProductErr Slice<u8>
+where
+    outcomes read(full_buf),
+{
     return Slice<u8>.empty() while wire.region2_offset == 0u64 or wire.region2_bytes == 0u64;
     let start = wire.region2_offset.as(usize);
-    let end = start.checked_add(wire.region2_bytes.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
+    let end? = start.checked_add(wire.region2_bytes.as(usize)) else {
+        return error ProductErr.TruncatedBuffer;
+    }
     let slice? = full_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
     slice
 }

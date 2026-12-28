@@ -8,7 +8,8 @@ use types.VectorShape;
 fn access(w: *Writer, op: IntrinsicOperation, shape: VectorShape, args: Slice<Operand>) -> Operand {
     let ir = w.ir;
     let base = args[0usize].*;
-    var address = addr_of(if kind_of(base) == .pointer { base } else { ir.convert(.inttoptr, base, .pointer) });
+    var address =
+        addr_of(if kind_of(base) == .pointer { base } else { ir.convert(.inttoptr, base, .pointer) });
     let stride = shape.width / 8u32;
     if op matches .simd_load_aligned or .simd_store_aligned {
         address = address.with_alignment((stride * shape.lanes).min(64u32).max(1u32));

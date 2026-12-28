@@ -33,7 +33,7 @@ use ops.{
     FlowOpKind,
     purity_rank,
 }
-use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, alloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.try_encode_packet_raw_tys;
@@ -154,6 +154,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph) and alloc_effect(alloc),
 {
     let n_regs = graph.region_count();
     var owners = Vec<?FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
@@ -248,6 +249,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph, graph.hot_view(), graph.extra_view()),
 {
     hot.op match {
         .stack_slot
@@ -294,6 +296,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(graph) and alloc_effect(alloc),
 {
     let n_nodes = graph.node_count();
     let n_regs = graph.region_count();
@@ -1385,7 +1388,8 @@ where
         continue while hot.flags.is_dead;
         if hot.op.code() == FlowOpKind.early_exit.code() {
             let epkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
-            return error FlowErr.MalformedPacket while graph.early_exit_kind(epkt) != ops.EarlyExitKind.ret_val;
+            return error FlowErr.MalformedPacket while graph.early_exit_kind(epkt)
+                != ops.EarlyExitKind.ret_val;
             tail_val_opt = graph.packet_val_in(epkt, 0usize);
             tail_exit_opt = nid;
             break;
@@ -1927,6 +1931,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes graph.mutate_outcomes(alloc),
 {
     var report = TcoReport.EMPTY;
     let root_rid? = graph.root_region.* else { return report; }

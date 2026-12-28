@@ -1492,17 +1492,23 @@ test product_operations_preserve_order_and_reject_mistyped_fields {
             var b = BodyIrBuilder.new(decl);
             var reads = Vec<luna_body_ir.ExprId>.new();
             for t in [lhs, rhs] {
-                let slot = b.push_local(LocalMeta {
-                    name: SymId.empty,
-                    ty: t,
-                    is_mutable: false,
-                    is_env_param: false,
-                    is_comptime: false,
-                    is_param: true,
-                }).unwrap();
+                let slot =
+                    b
+                        .push_local(
+                            LocalMeta {
+                                name: SymId.empty,
+                                ty: t,
+                                is_mutable: false,
+                                is_env_param: false,
+                                is_comptime: false,
+                                is_param: true,
+                            }
+                        )
+                        .unwrap();
                 reads.push(b.local_read(slot).unwrap());
             }
-            let pair = b.binary(op, reads.get(0usize).unwrap(), reads.get(1usize).unwrap(), result).unwrap();
+            let pair =
+                b.binary(op, reads.get(0usize).unwrap(), reads.get(1usize).unwrap(), result).unwrap();
             let body = b.finish(pair).unwrap();
             let summary = certificate();
             let ir = lower_body(

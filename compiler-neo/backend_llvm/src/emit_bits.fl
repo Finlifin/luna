@@ -105,22 +105,29 @@ impl:bits Writer {
         end: usize,
         rhs: IirInstId,
     ) -> !LlvmBackendErr Operand {
-        let u = self.frame.unit.*;
         let size = self.frame.module.*.bits();
         let k = self.frame.module.*.kind(core)!;
 
-        let count = u.extra_slice().get(start).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let count = self.frame.unit.*.extra_slice().get(start).ok_or(LlvmBackendErr.VerificationFailed)!;
         var pos = start + 1usize;
         var n = width;
         var offset = self.ir.number(.integer(64u32), base.as(u64));
         for i in 0usize..count.as(usize) {
-            let mode = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let mode = self.frame.unit.*.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
             pos += 1usize;
             var length = 1u32;
             let index = when {
                 mode == 0u32 => {
-                    let lo = u.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
-                    let hi = u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let lo =
+                        self.frame.unit.*.extra_slice().get(pos).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let hi =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .extra_slice()
+                            .get(pos + 1usize)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     return error LlvmBackendErr.VerificationFailed while lo > hi or hi > n;
                     length = hi - lo;
                     pos += 2usize;
@@ -134,7 +141,14 @@ impl:bits Writer {
                 mode == 2u32 => {
                     let a = self.selection_index(id, pos)!;
                     let b = self.selection_index(id, pos + 1usize)!;
-                    length = u.extra_slice().get(pos + 2usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    length =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .extra_slice()
+                            .get(pos + 2usize)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     pos += 3usize;
                     self.selection(a, b, length, n)!
                 },
@@ -213,7 +227,14 @@ impl:bits Writer {
         var base = 0u32;
         for i in 0usize..count.as(usize) {
             let field =
-                u.extra_slice().get(pos + 1usize).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                self
+                    .frame
+                    .unit
+                    .*
+                    .extra_slice()
+                    .get(pos + 1usize)
+                    .ok_or(LlvmBackendErr.VerificationFailed)!
+                    .as(usize);
             base += self.frame.field_offset(t, field)!;
             t = self.frame.member(t, field)!;
             pos += 2usize;
@@ -225,8 +246,8 @@ impl:bits Writer {
             return self.selected_store(id, slot, core, base, width, pos, limit, x.source);
         }
         return error LlvmBackendErr.VerificationFailed while pos + 2usize != limit;
-        let lo = u.extra_slice()[pos].*;
-        let hi = u.extra_slice()[pos + 1usize].*;
+        let lo = self.frame.unit.*.extra_slice()[pos].*;
+        let hi = self.frame.unit.*.extra_slice()[pos + 1usize].*;
 
         let value = self.visit(x.source)!;
         return error LlvmBackendErr.VerificationFailed while hi > width

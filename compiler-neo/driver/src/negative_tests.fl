@@ -3342,7 +3342,11 @@ test verification_reports_independent_failures_before_rechecking {
     std.panic.assert_eq(rejected.diagnostics.len(), 2usize);
     std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 7301u16);
     std.panic.assert_eq(rejected.diagnostics[1usize].code.*.number, 7301u16);
-    std.panic.assert(rejected.diagnostics[0usize].primary.*.start < rejected.diagnostics[1usize].primary.*.start);
+    std
+        .panic
+        .assert(
+            rejected.diagnostics[0usize].primary.*.start < rejected.diagnostics[1usize].primary.*.start,
+        );
     engine.set_overlay(req.path, valid).unwrap();
     let repaired = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(repaired.exit_code, 0i32);

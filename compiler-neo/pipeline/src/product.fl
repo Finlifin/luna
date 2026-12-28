@@ -582,7 +582,10 @@ where
         deliver_alloc<alloc>(self.try_add_contract(contract))
     }
 
-    pub fn certified_max_frame(*self) -> ?u32 {
+    pub fn certified_max_frame(*self) -> ?u32
+    where
+        outcomes read(self) and system(),
+    {
         var bound: ?u32 = null;
         for i in 0usize..self.contracts.len() {
             if self.contracts.get(i).unwrap() is .certified_max_frame { bound_bytes } do {

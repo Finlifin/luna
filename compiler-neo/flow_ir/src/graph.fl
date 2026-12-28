@@ -333,8 +333,11 @@ where
                 -- A cleanup witness consumes a target pointer followed by
                 -- zero or more delivery arguments and produces no value.
                 if hot.op == .osdc_drop_call {
-                    return null while n_in == 0usize or explicit or pkt.val_out_tys.len() != 0u32
-                        or pkt.aux.len() != 2u32 or self.packet_aux(pkt, 1usize) != FLOW_RET_ABI_SCALAR;
+                    return null while n_in == 0usize
+                        or explicit
+                        or pkt.val_out_tys.len() != 0u32
+                        or pkt.aux.len() != 2u32
+                        or self.packet_aux(pkt, 1usize) != FLOW_RET_ABI_SCALAR;
                 }
                 let ret_abi = self.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR);
                 let ret_bytes = self.packet_aux(pkt, 2usize).unwrap_or(0u32);
@@ -819,19 +822,18 @@ where
         let abi? = self.packet_aux(pkt, 0usize) else { return null; }
         if abi == FLOW_RET_ABI_SCALAR {
             return .ret_val while n == 1usize;
-            return null while n < 4usize or self.packet_aux(pkt, 1usize) != 0u32
+            return null while n < 4usize
+                or self.packet_aux(pkt, 1usize) != 0u32
                 or self.packet_aux(pkt, 2usize) != 0u32;
             return EarlyExitKind.decode(self.packet_aux(pkt, 3usize)?);
         }
-        if abi == FLOW_RET_ABI_PAIR16 {
-            return null while n != 2usize or self.packet_aux(pkt, 1usize) != 16u32;
-        } else if abi == FLOW_RET_ABI_SRET {
-            return null while n != 2usize or self.packet_aux(pkt, 1usize).unwrap_or(0u32) == 0u32;
-        } else if abi == FLOW_RET_ABI_GPRS or abi == FLOW_RET_ABI_HFA {
-            return null while n != 3usize;
-        } else {
-            return null;
+        let valid = when {
+            abi == FLOW_RET_ABI_PAIR16 => n == 2usize and self.packet_aux(pkt, 1usize) == 16u32,
+            abi == FLOW_RET_ABI_SRET => n == 2usize and self.packet_aux(pkt, 1usize).unwrap_or(0u32) > 0u32,
+            abi == FLOW_RET_ABI_GPRS or abi == FLOW_RET_ABI_HFA => n == 3usize,
+            else => false,
         }
+        return null while not valid;
         return EarlyExitKind.ret_val;
     }
 

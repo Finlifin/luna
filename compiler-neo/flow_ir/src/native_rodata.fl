@@ -744,9 +744,16 @@ test rodata_identity_includes_minimum_alignment {
     for i in 0usize..alignments.len() {
         var bytes = Vec<u8>.new();
         bytes.push(9u8);
-        let name = table.intern_ro_blob(
-            fc.ref, "__flurry_const_", bytes, Vec<DataRelocEntry>.new(), alignments[i].*,
-        ).unwrap();
+        let name =
+            table
+                .intern_ro_blob(
+                    fc.ref,
+                    "__flurry_const_",
+                    bytes,
+                    Vec<DataRelocEntry>.new(),
+                    alignments[i].*,
+                )
+                .unwrap();
         symbols.push(name);
     }
     std.panic.assert_eq(table.entries.len(), 2usize);

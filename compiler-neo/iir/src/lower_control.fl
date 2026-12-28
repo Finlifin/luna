@@ -371,14 +371,14 @@ impl:control Lower {
         return error IirVerifyErr.InvalidControlTarget while not body.validate_plan(plan);
         var current = plan.root_decision.as(usize);
         while current >= plan.nodes.start_usize() {
-            let node = body.decisions_slice()[current].*;
+            let node = self.body.*.decisions_slice()[current].*;
             return null while not node.path.is_empty() or node.witness.is_some();
             if node.kind == .leaf_arm {
-                return body.arms_slice()[node.value.as(usize)].body.*;
+                return self.body.*.arms_slice()[node.value.as(usize)].body.*;
             }
             return null while node.kind != .switch_tag;
             let pat = node.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
-            let op = body.pat_op(pat).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let op = self.body.*.pat_op(pat).ok_or(IirVerifyErr.InvalidControlTarget)!;
             let compatible = tag match {
                 .val_err_success or .val_err_label => op == RawPatOp.error_result,
                 .val_opt_none or .val_opt_some => op matches .optional_present or .optional_absent,
@@ -729,7 +729,7 @@ impl:control Lower {
                                 for ti in 0usize..inst_args.len() {
                                     let raw_t =
                                         inst_args
-                                            .get(body.extra_slice(), ti)
+                                            .get(self.body.*.extra_slice(), ti)
                                             .ok_or(IirVerifyErr.MalformedTypeRef)!;
                                     type_args_vec.push(self.specialize(raw_t)!);
                                 }
@@ -746,7 +746,7 @@ impl:control Lower {
                                     for ti in 0usize..inst_args.len() {
                                         let raw_t =
                                             inst_args
-                                                .get(body.extra_slice(), ti)
+                                                .get(self.body.*.extra_slice(), ti)
                                                 .ok_or(IirVerifyErr.MalformedTypeRef)!;
                                         type_args_vec.push(self.specialize(raw_t)!);
                                     }
@@ -835,7 +835,7 @@ impl:control Lower {
                                         method,
                                         type_args_vec.as_slice(),
                                         pattern_op,
-                                        body.pat_data(pat).unwrap_or(0u64),
+                                        self.body.*.pat_data(pat).unwrap_or(0u64),
                                     )!;
                                 self
                                     .out
@@ -1101,11 +1101,13 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null, .via_local: bool = f
     }
     let value = b.match_expr(read, plan, t).unwrap();
     let result = if via_local {
-        let bind = b.push_expr(
-            RawOp.let_op,
-            luna_body_ir.pack2(local.raw_u32(), literal.raw_u32()),
-            TypeRef.pure_core(TermId.ty_void),
-        );
+        let bind =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    luna_body_ir.pack2(local.raw_u32(), literal.raw_u32()),
+                    TypeRef.pure_core(TermId.ty_void),
+                );
         let steps = [bind];
         b.block(steps.as_slice(), value, t).unwrap()
     } else {
@@ -1137,7 +1139,9 @@ fn check_result_switch(nested: bool, .frozen: ?bool = null, .via_local: bool = f
         let .block(selected) = selected_view else { std.panic.panic("missing selected arm"); }
         std.panic.assert(selected.has_result);
         std.panic.assert_eq(selected.statements.len(), 1usize);
-        let chosen = views.IirInstView<.unit = ir.ref> { id: ir.input(selected.statements, 0usize).unwrap() }
+        let chosen = views
+            .IirInstView<
+            .unit = ir.ref> { id: ir.input(selected.statements, 0usize).unwrap() }
         let .lit_i64(n) = chosen else { std.panic.panic("expected selected arm constant"); }
         std.panic.assert_eq(n, if ok { 5i64 } else { 3i64 });
         std.panic.assert_eq(ir.inst_count(), if via_local { 4usize } else { 2usize });

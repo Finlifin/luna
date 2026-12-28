@@ -162,8 +162,7 @@ pub pure fn features_for_target(
     backend: BackendKind,
     target: TargetSpec,
     cpu: TargetCpuProfile,
-) -> PipelineIsaMask =
-    pipeline_features_for_target(backend, target, cpu);
+) -> PipelineIsaMask = pipeline_features_for_target(backend, target, cpu);
 
 -- Keep the atom context aligned with the actual emitter and hydration
 -- defaults. Native Mach-O executables are PIE, ELF defaults to ET_EXEC.

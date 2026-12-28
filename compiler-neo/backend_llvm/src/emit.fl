@@ -44,6 +44,7 @@ struct Program {
     pending_ctors: Vec<PendingOptionCtor> = Vec<PendingOptionCtor>.new(),
     lookup_ready: bool = false,
     sequence: u32 = 0u32,
+    failed_decl: ?*?DeclId = null,
 
     impl use types.types;
     impl use abi.classify;
@@ -276,7 +277,15 @@ fn render(
         }
     }
 
-    var module = Program { ctx: ctx, ir: ir, cgu: cgu, pool: pool, cfg: cfg, world: world.ref }
+    var module = Program {
+        ctx: ctx,
+        ir: ir,
+        cgu: cgu,
+        pool: pool,
+        cfg: cfg,
+        world: world.ref,
+        failed_decl: failed_decl,
+    }
     if cfg.debug.* != .none {
         let detail = if cfg.debug.* == .full {
             llvm_kit.DebugDetail.full
@@ -295,31 +304,32 @@ fn render(
         let debug = ir.debug_info(primary, ".", detail, cfg.opt_level.* != 0u8 or cfg.opt_size.* != 0u8)! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
-        definitions(module.ref, debug.ref, failed_decl)!;
+        definitions(module.ref, debug.ref)!;
         debug.annotate_all()! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
     } else {
-        definitions(module.ref, null, failed_decl)!;
+        definitions(module.ref, null)!;
     }
 }
 
-fn definitions(
-    module: *Program,
-    session: ?*llvm_kit.DebugInfo,
-    failed_decl: ?*?DeclId,
-) -> !LlvmBackendErr void {
+fn definitions(module: *Program, session: ?*llvm_kit.DebugInfo) -> !LlvmBackendErr void
+where
+    requires separated(session'reach, module.world.*.cache_view()),
+{
     for i in 0usize..module.cgu.*.units.len() {
         let unit = module.cgu.*.units[i];
-        if failed_decl is out? do {
+        if module.failed_decl.* is out? do {
             out.* = unit.key.decl.*;
         }
         luna_iir.verify_iir_unit(unit, module.pool.*, .info = module.cfg.*.info.*)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
-        emit_fn.function(unit, module, .debug = session)!;
+        -- Verification may intern types. Take the emission input from
+        -- the CGU again after the pool update.
+        emit_fn.function(i, module, .debug = session)!;
     }
-    if failed_decl is out? do {
+    if module.failed_decl.* is out? do {
         out.* = null;
     }
     emit_global_ctors(module)!;

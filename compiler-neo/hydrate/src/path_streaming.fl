@@ -298,7 +298,7 @@ pub fn link_path_streaming(
 ) -> ![AllocErr, HydrateErr] StreamingLinkOutput
 where
     requires separated(strings.meta_view(), flprod_sources'reach),
-    outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
+    outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
@@ -635,7 +635,7 @@ pub fn link_path_streaming_to_file(
 where
     requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes
-        strings.intern_outcomes()
+        strings.intern_io_outcomes()
             and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
@@ -1108,7 +1108,7 @@ pub fn link_path_streaming_from_packs(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
-    outcomes strings.intern_outcomes() and read(pack_paths, pack_paths'reach, out_path, cfg'reach),
+    outcomes strings.intern_io_outcomes() and read(pack_paths, pack_paths'reach, out_path, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;

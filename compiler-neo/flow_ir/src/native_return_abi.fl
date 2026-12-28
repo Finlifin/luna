@@ -10,19 +10,21 @@ use graph.{FlowGraph}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use lower_iir.{verify_flow_graph}
 use luna_body_ir.pack2;
-use luna_fcu.Fcu;
-use luna_iir.IirUnit;
-use luna_pool.PoolLayoutWorld;
-use native_lower.{SyntheticFlowUnit, effective_return_term, ret_abi_for_term}
+use luna_iir.FunctionLinkAttrs;
+use luna_pool.{PoolLayoutWorld, TermId}
+use native_lower.{SyntheticFlowUnit, effective_return_term_from_parts, ret_abi_for_term}
 use native_rodata.RodataTable;
 use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowPacket}
 use std.collections.HashMap;
 use std.prelude.*;
 
 -- The driver decides linkage and object-level eligibility. This pass only
--- needs the corresponding graph, import list, and index in the IIR slice.
+-- needs the graph and the scalar ABI facts. Interning a qualified
+-- result during layout must not keep a borrow of the IIR unit table.
 pub struct ReturnAbiUnit {
-    pub unit_idx: usize,
+    pub link_attrs: FunctionLinkAttrs,
+    pub return_ty: TermId,
+    pub error_row: TermId,
     pub sym: SymId,
     pub flow: *FlowGraph,
     pub imports: Slice<SymId>,
@@ -37,13 +39,8 @@ struct Candidate {
 
 derive Clone, Copy for Candidate;
 
-fn definition(
-    fc: *Fcu,
-    world: *PoolLayoutWorld,
-    unit: *IirUnit,
-    item: *ReturnAbiUnit,
-) -> ?Candidate {
-    let link = unit.link_attrs.*;
+fn definition(world: *PoolLayoutWorld, item: *ReturnAbiUnit) -> ?Candidate {
+    let link = item.link_attrs.*;
     return null while link.call_conv != .flurry_fast
         or link.is_variadic
         or link.is_weak
@@ -51,10 +48,8 @@ fn definition(
         or link.no_mangle
         or link.is_test
         or not item.eligible.*;
-    let meta = fc.decls.metadata(unit.key.decl.*)?;
-    return null while meta.exported or meta.public_member;
-    let term = effective_return_term(fc.pool, unit);
-    let (abi, bytes) = ret_abi_for_term(fc.pool, world, term);
+    let term = effective_return_term_from_parts(world.semantic_pool(), item.return_ty.*, item.error_row.*);
+    let (abi, bytes) = ret_abi_for_term(world.semantic_pool(), world, term);
     return null while abi != FLOW_RET_ABI_SRET or bytes <= 16u32 or bytes > 32u32;
     let g = item.flow.*;
     let root = g.region_row(g.root_region.*?)?;
@@ -285,19 +280,16 @@ fn rewrite(
 }
 
 pub fn specialize(
-    fc: *Fcu,
     world: *PoolLayoutWorld,
-    units: Slice<IirUnit>,
     items: *Vec<ReturnAbiUnit>,
     helpers: *Vec<SyntheticFlowUnit>,
     data: *RodataTable,
 ) -> !LoweringErr void
 where
-    requires separated(union_view(fc, world), union_view(items, helpers)),
+    requires separated(world, union_view(items, helpers)),
     outcomes
-        fc.pool.intern_outcomes(DefaultAllocator.default)
-            and world.layout_outcomes()
-            and read(fc, units, data)
+        world.intern_layout_outcomes()
+            and read(data)
             and modify(items'reach, helpers'reach)
             and kill(items'reach)
             and kill(helpers'reach),
@@ -311,8 +303,7 @@ where
             continue;
         }
         let item_sym = item.sym.*;
-        let unit = units[item.unit_idx.*];
-        if definition(fc, world, unit, item) is c? do {
+        if definition(world, item) is c? do {
             let _ = plan.insert(item_sym, c);
         }
     }
@@ -330,7 +321,7 @@ where
     }
     for i in 0usize..items.len() {
         let item = items[i];
-        let fast = units[item.unit_idx.*].link_attrs.call_conv.* == .flurry_fast;
+        let fast = item.link_attrs.call_conv.* == .flurry_fast;
         inspect(plan.ref, item.flow.*, item.imports.*, fast);
     }
     return while plan.is_empty();

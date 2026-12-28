@@ -183,7 +183,8 @@ fn forwarder_edges(publish_first: bool) -> Vec<Observation> {
     let _ = providers.ensure_fn_body(pt.ref, input, caller).unwrap();
     let unit = AnalUnit.of(.fn_body, caller.raw_u32());
     let edges = fc.ref.deps.dependencies(unit);
-    let edit = [Observation.new(.src_body_hash, relay.raw_u32().as(u64), luna_base.Digest128.hash_str("edit"))];
+    let edit =
+        [Observation.new(.src_body_hash, relay.raw_u32().as(u64), luna_base.Digest128.hash_str("edit"))];
     std.panic.assert(not fc.verify_or_invalidate(unit, edit.as_slice()));
     edges
 }

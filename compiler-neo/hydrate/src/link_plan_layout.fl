@@ -134,7 +134,10 @@ pub fn compute_hot_text_order(
     symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
-) -> !AllocErr Vec<usize> {
+) -> !AllocErr Vec<usize>
+where
+    outcomes read(headers, placed, cgu_sec_base, symtab, cgu_import_sym_ids) and heap_effect(),
+{
     let total_secs = placed.len();
     var gidx_to_hot = Vec<u32>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
@@ -290,7 +293,10 @@ fn assign_relative_section_offsets(
     page_size: u64,
     veneer_after_sec: ?usize,
     veneer_bytes: u64,
-) -> !AllocErr RelativeSectionOffsets {
+) -> !AllocErr RelativeSectionOffsets
+where
+    outcomes read(headers, placed, cgu_sec_base, symtab, cgu_import_sym_ids) and heap_effect(),
+{
     let total_secs = placed.len();
     var text_cursor: u64 = 0u64;
     var rodata_cursor: u64 = 0u64;

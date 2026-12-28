@@ -23,11 +23,22 @@ impl CodegenReach {
     pub fn new() -> Self = Self {}
 
     pub spec fn term_view(*self) -> MemoryView =
-        union_view(self.terms.buffer(), self.stack.buffer(), self.pending.buffer(), self.subjects.buffer());
+        union_view(
+            self.terms.buffer(),
+            self.stack.storage_view(),
+            self.pending.buffer(),
+            self.subjects.buffer(),
+        );
 
     pub fn term(*self, pool: *SemanticPool, root: TermId)
     where
-        outcomes read(pool) and modify(self) and kill(self.term_view()) and io_effect(),
+        outcomes
+            read(pool)
+                and modify(self)
+                and kill(self.term_view())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
     {
         return while self.terms.contains_key(root);
         self.stack.push(root);
@@ -66,7 +77,13 @@ impl CodegenReach {
 
     pub fn method(*self, pool: *SemanticPool, row: *pipeline.CodegenMethod)
     where
-        outcomes read(pool, row) and modify(self) and kill(self.term_view()) and io_effect(),
+        outcomes
+            read(pool, row)
+                and modify(self)
+                and kill(self.term_view())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
     {
         self.term(pool, row.subject.*);
         self.term(pool, row.interface_type.*);
@@ -93,7 +110,12 @@ impl CodegenReach {
     pub fn unit(*self, pool: *SemanticPool, u: *IirUnit)
     where
         outcomes
-            read(pool, u) and modify(self) and kill(self.term_view(), self.sites.buffer()) and io_effect(),
+            read(pool, u)
+                and modify(self)
+                and kill(self.term_view(), self.sites.buffer())
+                and heap_effect()
+                and read(.external)
+                and write(.external),
     {
         self.pending.push(u.key.decl.*);
         self.term(pool, u.return_ty.*.term());

@@ -174,6 +174,17 @@ impl IrEmit {
 impl IrEmit {
     fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, 1u32);
 
+    -- Handles can borrow the module that owns the value table.
+    -- Reserve before borrowing the module, then publish without growth.
+    fn keep_reserved(*self, ty: LlvmTypeKind, value: llvm_kit.Value) -> !LlvmBackendErr Operand {
+        let at = ValIdx.from_index(self.values.len());
+        return error LlvmBackendErr.VerificationFailed while self
+            .values
+            .push_within_capacity(value)
+            .is_some();
+        ValRef.new(ty, at)
+    }
+
     -- Reserve before resolving the operands of a checked operation. Both
     -- extracted handles must be published without moving the value table.
     fn reserve_flagged(*self) {

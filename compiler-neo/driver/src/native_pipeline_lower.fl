@@ -693,10 +693,11 @@ fn run_inlining_rounds(
     features: PipelineIsaMask,
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
-    requires separated(union_view(fc, flows), early),
+    requires separated(union_view(fc, flows, units), early),
     requires separated(fc, union_view(metas, flows, summaries))
-        and separated(metas, union_view(flows, summaries))
-        and separated(flows, summaries),
+        and separated(metas, union_view(units, flows, summaries))
+        and separated(data, units)
+        and separated(flows, union_view(summaries, units)),
 {
     let flow_features = FlowIsaMask { bits: features.bits() }
 
@@ -808,6 +809,7 @@ where
                 if prof != .debug {
                     fold_byte_predicate(fc, u, caller_flow.ref, m.import_syms, data, features)!;
                 }
+                let u = units[m.unit_idx.*];
                 let refreshed =
                     build_unit_summary(
                         u,
@@ -936,11 +938,7 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        {
-            InlineHint.always
-        } else {
-            resolved_attrs.inline_hint
-        }
+        { InlineHint.always } else { resolved_attrs.inline_hint }
         let plan = resolved_attrs.plan;
         let plan_hash = if resolved_attrs.is_default_plan {
             default_aug_hash
@@ -1164,7 +1162,9 @@ where
     -- Consume in original order. Rerun symbol misses, synthesized helpers
     -- and failures with the coordinator's interner and diagnostic sink.
     plans.reverse();
+    results.reverse();
     for i in 0usize..units.len() {
+        let worker_result = results.pop().unwrap();
         let u = units[i];
         let ready = plans.pop().unwrap();
         if skip_lower.get(i).unwrap() {
@@ -1192,7 +1192,7 @@ where
                 );
             continue;
         }
-        var low = if results[i].take() is done? do {
+        var low = if worker_result is done? do {
             effect_synth.uses_effect_rt = effect_synth.uses_effect_rt or done.uses_effect_rt;
             effect_synth.uses_capturing_rt = effect_synth.uses_capturing_rt or done.uses_capturing_rt;
             done.low
@@ -1703,23 +1703,31 @@ where
         var candidates = Vec<ReturnAbiUnit>.with_capacity(lowered.len());
         for li in 0usize..lowered.len() {
             let item = lowered[li];
+            let unit = units[item.unit_idx.*];
+            let decl = unit.key.decl.*;
+            let private_symbol = if fc.decls.metadata(decl) is meta? do {
+                not meta.exported and not meta.public_member
+            } else {
+                false
+            }
             candidates
                 .push(
                     ReturnAbiUnit {
-                        unit_idx: item.unit_idx.*,
+                        link_attrs: unit.link_attrs.*,
+                        return_ty: unit.return_ty.*.term(),
+                        error_row: unit.error_row.*.term(),
                         sym: item.sym.*,
                         flow: item.flow,
                         imports: item.import_syms.as_slice(),
-                        eligible: (item.atom_key.role.* matches .normal_fn)
+                        eligible: private_symbol
+                            and (item.atom_key.role.* matches .normal_fn)
                             and not item.plan.is_naked.*
                             and item.plan.multiversion.is_empty(),
                     }
                 );
         }
         specialize(
-            fc,
             layout_world.ref,
-            units.as_slice(),
             candidates.ref,
             effect_synth.synth_units.ref,
             rodata.ref,
@@ -2255,11 +2263,7 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        {
-            InlineHint.always
-        } else {
-            resolved_attrs.inline_hint
-        }
+        { InlineHint.always } else { resolved_attrs.inline_hint }
         var item_plan = resolved_attrs.plan;
         let plan_hash = item_plan.compute_augment_hash(fc.strings);
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {

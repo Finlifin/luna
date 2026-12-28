@@ -73,7 +73,8 @@ test pointer_payload_and_loaded_callback_share_a_carrier {
     let expected = pool.alloc_term(RawTermTag.pointer, sig.raw_u32());
     let owner = fc.decls.add();
     let nominal = pool.application(RawTermTag.normal_form_type, owner, [field].as_slice());
-    let ordinary = pool.intern(RawTermTag.refinement, 0u32, [sig.raw_u32(), TermId.val_true.raw_u32()].as_slice());
+    let ordinary =
+        pool.intern(RawTermTag.refinement, 0u32, [sig.raw_u32(), TermId.val_true.raw_u32()].as_slice());
     let other = pool.alloc_term(RawTermTag.pointer, ordinary.raw_u32());
     std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(callback)).unwrap().ty.core, sig);
     std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(field)).unwrap().ty.core, expected);
@@ -218,15 +219,15 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
     let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
     let direct = pool.effect_result(reached, op_decl, Slice<TermId>.empty());
-    let direct_result = resolver.resolve(TypeRef.pure_core(direct)).unwrap();
     let expected = pool.effect_result(TermId.ty_u32, op_decl, Slice<TermId>.empty());
-    std.panic.assert_eq(direct_result.ty, TypeRef.pure_core(expected));
-    std.panic.assert(not direct_result.row_emptied);
-
     let deferred = pool.error_result(reached, [delayed].as_slice());
 
     -- Effect-qualified deferred result strips the verified reachability path.
     let eff_deferred = pool.effect_result(deferred, op_decl, Slice<TermId>.empty());
+    let direct_result = resolver.resolve(TypeRef.pure_core(direct)).unwrap();
+    std.panic.assert_eq(direct_result.ty, TypeRef.pure_core(expected));
+    std.panic.assert(not direct_result.row_emptied);
+
     let eff_default = resolver.resolve(TypeRef.with_env(eff_deferred, default_env)).unwrap();
     std.panic.assert(eff_default.row_emptied);
     std.panic.assert(eff_default.ty.env.is_empty());
@@ -984,14 +985,107 @@ test associated_family_lowering_preserves_argument_and_rejects_unresolved_member
     fc.ref.impl_index.* = builder.freeze();
 
     var world = ImplOverlay.new();
-    let words = [iface.raw_u32(), member.raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let words =
+        [iface.raw_u32(), member.raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
     let call = pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice());
     let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, call.raw_u32()));
     let resolved = normalize_associated_type<fc.ref>(world.ref, ptr, 0usize).unwrap();
     let expected = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u16.raw_u32()));
     std.panic.assert_eq(resolved, expected);
 
-    let missing = [iface.raw_u32(), decls.add().raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
-    let unknown = TypeRef.pure_core(pool.intern(RawTermTag.associated_type_call, 0u32, missing.as_slice()));
+    -- The constructor declaration keeps the generic projection. Its
+    -- callback accepts and returns the associated family application.
+    let carrier = decls.add();
+    -- A function signature opens its own binder.
+    let formal = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let arg = [iface.raw_u32(), member.raw_u32(), formal.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let projected = pool.intern(.associated_type_call, 0u32, arg.as_slice());
+    let signature = [projected.raw_u32(), 1u32, projected.raw_u32(), 0u32];
+    var info = pipeline.CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<pipeline.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    info.selected.push(carrier);
+    let _ = info.positions.insert(carrier, 0usize);
+    info.fields.push(pool.intern(.function, 0u32, signature.as_slice()));
+    info
+        .declarations
+        .push(
+            pipeline.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .structure,
+                fields: luna_base.ExtraSlice.new(0u32, 1u32).unwrap(),
+                value: null,
+                signature: null,
+            }
+        );
+    let product = pool.application(.nominal, carrier, [receiver].as_slice());
+    let mutator = [TermId.ty_u16.raw_u32(), 1u32, TermId.ty_u16.raw_u32(), 0u32];
+    let concrete = pool.intern(.function, 0u32, mutator.as_slice());
+    let wrong = [TermId.ty_u16.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 0u32];
+    let other = pool.intern(.function, 0u32, wrong.as_slice());
+    var ir = tests.empty(TypeId.from_term(pool, product).unwrap());
+    let good =
+        ir
+            .append(
+                .fn_ref,
+                1u64,
+                TypeId.from_term(pool, concrete).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let bad =
+        ir
+            .append(
+                .fn_ref,
+                2u64,
+                TypeId.from_term(pool, other).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    let ctor = ir.encode([good].as_slice(), [carrier.raw_u32()].as_slice());
+    ir.root =
+        ir
+            .append(
+                .record,
+                ctor,
+                TypeId.from_term(pool, product).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    var units = Vec<unit.IirUnit>.new();
+    units.push(ir);
+    info.freeze_projections<fc.ref>(world.ref, units.as_slice()).unwrap();
+    let u = units[0usize];
+    verify_iir.verify_iir_unit(u, fc.ref.pool, .info = info.ref).unwrap();
+    let invalid = u.encode([bad].as_slice(), [carrier.raw_u32()].as_slice());
+    u.root.* =
+        u
+            .append(
+                .record,
+                invalid,
+                TypeId.from_term(fc.ref.pool, product).unwrap(),
+                RuntimeEnvId.empty,
+                tests.origin(),
+            );
+    std
+        .panic
+        .assert(
+            verify_iir.verify_iir_unit(u, fc.ref.pool, .info = info.ref)
+                matches error IirVerifyErr.MalformedTypeRef,
+        );
+
+    let missing = [
+        iface.raw_u32(),
+        fc.ref.decls.add().raw_u32(),
+        receiver.raw_u32(),
+        0u32,
+        1u32,
+        TermId.ty_u16.raw_u32(),
+    ];
+    let unknown =
+        TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.associated_type_call, 0u32, missing.as_slice()));
     std.panic.assert_eq(normalize_associated_type<fc.ref>(world.ref, unknown, 0usize).unwrap(), unknown);
 }

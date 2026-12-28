@@ -22,7 +22,7 @@ use luna_base.{
     SymId,
     TargetSpec,
 }
-use luna_pool.{NominalKind, SemanticPool, TermId}
+use luna_pool.{NominalKind, SemanticPool, TermId, TypeRef}
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit}
@@ -262,7 +262,24 @@ impl CodegenOptionCase {
     }
 }
 
+-- Sparse, immutable projection results for instantiated constructor fields.
+-- The key includes the runtime origins of the nominal application.
+pub struct ProjectedField {
+    index: usize,
+    source: TypeRef,
+    resolved: TypeRef,
+}
+
+derive Clone, Copy for ProjectedField;
+
 pub struct CodegenInfo {
+    pub projection_ranges: std
+        .collections
+        .HashMap<TypeRef, ExtraSlice> = std
+        .collections
+        .HashMap<TypeRef, ExtraSlice>
+        .new(),
+    pub projections: Vec<ProjectedField> = Vec<ProjectedField>.new(),
     -- Digest snapshots use dense rows. Native snapshots keep the original
     -- DeclIds in a directory and store only the reachable rows.
     pub selected: Vec<DeclId> = Vec<DeclId>.new(),
@@ -279,6 +296,83 @@ pub struct CodegenInfo {
 }
 
 impl CodegenInfo {
+    -- Freeze the same impl selection used during lowering before the
+    -- backend borrows the snapshot. No CGU worker may query the FCU.
+    pub fn freeze_projections(
+        *self,
+        world: *luna_resolution.ImplOverlay,
+        units: Slice<IirUnit>,
+    ) -> !IirVerifyErr void
+    where
+        quote fc: *luna_fcu.Fcu,
+        outcomes
+            modify(self, fc)
+                and kill(
+                    self.projection_ranges.buffer(),
+                    self.projections.storage_view(),
+                    fc.decls,
+                    fc.pool,
+                    fc.pool.bindings_view(),
+                )
+                and read(world, units)
+                and io_effect(),
+    {
+        var seen = std.collections.HashSet<TypeRef>.new();
+        for i in 0usize..units.len() {
+            let u = units[i];
+            for j in 0usize..u.inst_count() {
+                let id = IirInstId.from_index(j).ok_or(IirVerifyErr.InvalidInstruction)!;
+                let op = u.op_of(id).ok_or(IirVerifyErr.InvalidInstruction)!;
+                continue while not (op matches .record or .union_init or .variant_op or .variant_unit);
+                let core = u.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+                let env = u.env_of(id).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let target = TypeRef.with_env(core, env);
+                continue while not seen.insert(target);
+                self.freeze_fields<fc>(world, target)!;
+            }
+        }
+    }
+
+    fn freeze_fields(
+        *self,
+        world: *luna_resolution.ImplOverlay,
+        target: TypeRef,
+    ) -> !IirVerifyErr void where quote fc: *luna_fcu.Fcu {
+        let pool = fc.pool;
+        let raw = pool.tag_of(target.core) match {
+            .nominal_nullary => pool.data_of(target.core),
+            .nominal
+            or .normal_form_type =>
+                pool.extra_word(target.core, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!,
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        let owner = DeclId.new(raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let row = self.declaration(owner).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let start = self.projections.len();
+        var args = Vec<TypeRef>.new();
+        for j in 0usize..row.fields.len_usize() {
+            let field =
+                self.fields.get(row.fields.start_usize() + j).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            continue while not lower_rows.contains_associated_type(pool, field, 0usize);
+            if args.is_empty() {
+                for k in 2usize..pool.extra_slice(target.core).len_usize() {
+                    args.push(lower_rows.row_component(pool, target, k)!);
+                }
+            }
+            let source = verify_operands.declared_payload(pool, self, row, j, args.as_slice())!;
+            let resolved = lower_rows.normalize_associated_type<fc>(world, source, 0usize)!;
+            continue while resolved == source;
+            self.projections.push(ProjectedField { index: j, source: source, resolved: resolved });
+        }
+        if start != self.projections.len() {
+            let range =
+                ExtraSlice
+                    .from_range(start, self.projections.len() - start)
+                    .ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let _ = self.projection_ranges.insert(target, range);
+        }
+    }
+
     pub fn field_alignments(*self, row: CodegenDecl) -> &self Slice<u32> {
         self.alignments.as_slice().slice(row.alignments.start_usize(), row.alignments.end_usize()).unwrap()
     }

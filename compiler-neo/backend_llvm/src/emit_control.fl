@@ -90,19 +90,20 @@ impl:control Writer {
         core: luna_pool.TermId,
         domain: u32,
     ) -> !LlvmBackendErr Operand {
-        let edge = self
-            .frame
-            .unit
-            .*
-            .find_switch_tag_call(origin, decision)
-            .ok_or(LlvmBackendErr.VerificationFailed)!;
+        let edge =
+            self
+                .frame
+                .unit
+                .*
+                .find_switch_tag_call(origin, decision)
+                .ok_or(LlvmBackendErr.VerificationFailed)!;
         let key = edge.callee.ok_or(LlvmBackendErr.VerificationFailed)!;
         return error LlvmBackendErr.VerificationFailed while edge.method != key.decl;
         let m = self.frame.module.*;
         let cc = m.link(key).call_conv;
         let symbol = m.symbol(key);
-        let receiver = if m.pool.*.tag_of(core) == luna_pool.RawTermTag.pointer
-            and core != edge.subject.core
+        let receiver = if
+            m.pool.*.tag_of(core) == luna_pool.RawTermTag.pointer and core != edge.subject.core
         {
             return error LlvmBackendErr.VerificationFailed while kind_of(input) != .pointer;
             input
@@ -117,24 +118,26 @@ impl:control Writer {
         reps.push(abi.direct(.pointer));
         if key.env_abi_kind != .empty_env {
             for k in edge.carried_insts.start_usize()..edge.carried_insts.end_usize() {
-                let arg = self.frame.unit.*.switch_tag_env_insts.get(k).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let arg =
+                    self.frame.unit.*.switch_tag_env_insts.get(k).ok_or(LlvmBackendErr.VerificationFailed)!;
                 let value = self.visit(arg)!;
                 continue while kind_of(value) == .unit_type;
                 args.push(value);
                 reps.push(m.abi(self.frame.core(arg)!, kind_of(value), cc, false)!);
             }
         }
-        let raw = self
-            .invoke_abi(
-                null,
-                symbol.as_str(),
-                cc,
-                null,
-                edge.tag_term,
-                args.as_slice(),
-                reps.as_slice(),
-                null,
-            )!;
+        let raw =
+            self
+                .invoke_abi(
+                    null,
+                    symbol.as_str(),
+                    cc,
+                    null,
+                    edge.tag_term,
+                    args.as_slice(),
+                    reps.as_slice(),
+                    null,
+                )!;
         self.tag_value(raw, edge.tag_term, domain)
     }
 
@@ -148,13 +151,18 @@ impl:control Writer {
         fail: ?BlockRef,
         .origin: ?IirInstId = null,
     ) -> !LlvmBackendErr void {
-        let unit = self.frame.unit.*;
         let base = self.ir.flow.next();
         let subjects = self.decision_slots(s)!;
 
         self.jump(base.offset(s.root.as(usize)));
         for i in 0usize..(s.root.as(usize) + 1usize) {
-            let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let d =
+                self
+                    .frame
+                    .unit
+                    .*
+                    .decision(s, DecisionIdx.new(i).unwrap())
+                    .ok_or(LlvmBackendErr.VerificationFailed)!;
             self.mark(base.offset(i));
             let (input, core) = self.projected(source, ty, d.path, s, subjects.ref)!;
             d.action match {
@@ -166,7 +174,7 @@ impl:control Writer {
                     },
                 .leaf(target) => {
                     if not self.drops.cells.is_empty() {
-                        if unit.find_match_leaf_drop(target) is leaf_drop? do {
+                        if self.frame.unit.*.find_match_leaf_drop(target) is leaf_drop? do {
                             if leaf_drop.consumes_whole {
                                 self.move_source(leaf_drop.scrutinee);
                             } else {
@@ -175,7 +183,7 @@ impl:control Writer {
                                     .start_usize()..leaf_drop
                                     .consumed_fields
                                     .end_usize() {
-                                    let fidx = unit.match_leaf_words.get(fi).unwrap();
+                                    let fidx = self.frame.unit.*.match_leaf_words.get(fi).unwrap();
                                     let fpath = [fidx];
                                     self.move_source_at(leaf_drop.scrutinee, fpath.as_slice());
                                 }
@@ -185,7 +193,7 @@ impl:control Writer {
                                 .start_usize()..leaf_drop
                                 .bound_locals
                                 .end_usize() {
-                                let lraw = unit.match_leaf_words.get(bi).unwrap();
+                                let lraw = self.frame.unit.*.match_leaf_words.get(bi).unwrap();
                                 self.set_live(lraw.as(usize), true);
                             }
                         }
@@ -211,7 +219,13 @@ impl:control Writer {
                     self.jump(base.offset(next.index()));
                 },
                 .bind { local_pattern, next } => {
-                    let data = unit.pattern_data(local_pattern).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let data =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .pattern_data(local_pattern)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!;
                     let local = data'bitvec[0..32].as(u32).as(usize);
                     self.ir.store_slot(self.frame.slot(local)!, input);
                     self.jump(base.offset(next.index()));
@@ -224,19 +238,23 @@ impl:control Writer {
                         self.tag_value(input, core, domain, .site = s.scrutinee)!
                     }
                     let miss = if fallback is fall? do { base.offset(fall.index()) } else { self.fresh() }
-                    var cases = Vec<llvm_kit.Value>.new();
+                    var cases = Vec<u64>.new();
                     var blocks = Vec<BlockRef>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
-                        let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
+                        let edge =
+                            self
+                                .frame
+                                .unit
+                                .*
+                                .tag_target(targets, j)
+                                .ok_or(LlvmBackendErr.VerificationFailed)!;
                         let label = if
-                            implementation.is_none() and domain == 0u32
+                            implementation.is_none()
+                                and domain == 0u32
                                 and self.frame.module.*.pool.*.tag_of(self.pattern_row(core)!)
                                     == luna_pool.RawTermTag.error_qualified
                         { self.pattern_error_tag(self.pattern_row(core)!, edge.tag)! } else { edge.tag }
-                        cases
-                            .push(
-                                self.ir.f.*.constant_of(self.ir.ty(kind_of(tag)), label.as(u64)).unwrap(),
-                            );
+                        cases.push(label.as(u64));
                         blocks.push(base.offset(edge.target.index()));
                     }
                     self.emit_switch_table(tag, miss, cases.as_slice(), blocks.as_slice())!;

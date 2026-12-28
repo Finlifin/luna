@@ -1217,7 +1217,8 @@ fn hydrate_from_cached_bundle(
     .link_args: ?Slice<str> = null,
 ) -> bool
 where
-    requires separated(fc.strings.meta_view(), bundle.raw_buf.buffer()),
+    requires separated(fc.strings.meta_view(), bundle.raw_buf.buffer())
+        and separated(fc, image_digest'reach),
 {
     var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
     let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
@@ -1254,7 +1255,10 @@ fn try_exact_bundle_hydrate(
     fc: *Fcu,
     image_digest: ?*Digest128,
     .prof: ?*timings.PhaseTimings = null,
-) -> bool {
+) -> bool
+where
+    requires separated(fc, image_digest'reach),
+{
     return false while not is_inc_eligible_build(cmd, req, opts, proj);
     let backend = opts.backend;
     let cdir? = semantic.effective_cache_dir(req, opts) else { return false; }

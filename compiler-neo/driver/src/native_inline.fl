@@ -352,7 +352,9 @@ impl MidendRules {
     fn new(target: PipelineIsaMask) -> Self = Self { target: target, cached: null }
 
     fn prepare_phase1_rule_pool(*self, fc: ?*Fcu, decl: DeclId) -> !DriverErr CertifiedRuleMask {
-        if self.cached.* is ready? do { return ready; }
+        if self.cached.* is ready? do {
+            return ready;
+        }
         let pool = build_phase1_certified_rule_pool(self.target.*)! {
             e => {
                 let dmsg = std.fmt.format("build_phase1_certified_rule_pool failed: {}", e'tag_name);

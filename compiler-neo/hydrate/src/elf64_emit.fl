@@ -1254,11 +1254,23 @@ derive Clone, Copy, Eq, Debug for Elf64ImageLayout;
 test elf64_explicit_data_alignment_respects_image_base_and_section_offsets {
     let base = 0x401000u64;
     for dynamic_sizes in [Elf64DynSizes.NONE, Elf64DynSizes { interp_size: 32u64, dynamic_size: 128u64 }] {
-        let layout = compute_elf64_layout(
-            base, 11u64, 13u64, 7u64, 3u64, 0u64, 0u64, 0u64, 0u64, false,
-            .dyn_sizes = dynamic_sizes,
-            .rodata_align = 131072u64, .data_align = 65536u64, .bss_align = 262144u64,
-        );
+        let layout =
+            compute_elf64_layout(
+                base,
+                11u64,
+                13u64,
+                7u64,
+                3u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                false,
+                .dyn_sizes = dynamic_sizes,
+                .rodata_align = 131072u64,
+                .data_align = 65536u64,
+                .bss_align = 262144u64,
+            );
         std.panic.assert_eq(layout.rodata_vaddr % 131072u64, 0u64);
         std.panic.assert_eq(layout.data_vaddr % 65536u64, 0u64);
         std.panic.assert_eq(layout.bss_vaddr % 262144u64, 0u64);

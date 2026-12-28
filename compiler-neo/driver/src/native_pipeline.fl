@@ -120,7 +120,10 @@ fn dump_or_emit_mach_ir(
     req: SemanticRequest,
     opts: SessionOptions,
     log: *String,
-) -> !DriverErr i32 {
+) -> !DriverErr i32
+where
+    requires separated(fc, log),
+{
     var rendered = String.from_str("(mach-program");
     let isa_mnemonic = mach_isa_mnemonic_fn(opts.target);
     for i in 0usize..session.lowered.len() {
@@ -172,7 +175,10 @@ fn execute_wasm_track(
     req: SemanticRequest,
     opts: SessionOptions,
     log: *String,
-) -> !DriverErr i32 {
+) -> !DriverErr i32
+where
+    requires separated(fc, log),
+{
     let (modules, products) = compile_wasm_products(fc, session)!;
     if cmd == .dump_cmd(.wasm) {
         var rendered = String.from_str("(wasm-program");
@@ -210,7 +216,8 @@ fn try_execute_incremental_splice(
 ) -> !DriverErr bool
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings) and separated(fc, inc_ctx),
+    requires separated(fc, req'reach),
+    requires separated(fc, bindings) and separated(fc, inc_ctx) and separated(fc, image_digest'reach),
 {
     let bundle? = inc_ctx.bundle else { return false; }
     let plan? = inc_ctx.plan else { return false; }
@@ -360,7 +367,9 @@ fn execute(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings) and separated(fc, inc_ctx),
+    requires separated(fc, req'reach),
+    requires separated(bindings, log),
+    requires separated(fc, union_view(bindings, log, inc_ctx'reach, image_digest'reach)),
 {
     let backend = active_backend(cmd, opts);
     return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
@@ -557,6 +566,9 @@ fn run_tests(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
+    requires separated(fc, req'reach),
+    requires separated(fc, log),
+    requires separated(bindings, log),
     requires separated(fc, bindings),
 {
     let backend = active_backend(.test_cmd, opts);
@@ -669,6 +681,9 @@ fn test_roots(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
+    requires separated(fc, req'reach),
+    requires separated(fc, payload),
+    requires separated(bindings, payload),
     requires separated(fc, bindings),
 {
     var code = 0i32;

@@ -913,7 +913,8 @@ where
     raw_op match {
         .return_op => aux_words.try_extend_from_slice(EarlyExitKind.ret_val.control_header().as_slice())!,
         .break_op => aux_words.try_extend_from_slice(EarlyExitKind.break_loop.control_header().as_slice())!,
-        .continue_op => aux_words.try_extend_from_slice(EarlyExitKind.continue_loop.control_header().as_slice())!,
+        .continue_op =>
+            aux_words.try_extend_from_slice(EarlyExitKind.continue_loop.control_header().as_slice())!,
         _ => {},
     }
     var ptr_param_hint: ?u32 = null;

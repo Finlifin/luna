@@ -128,14 +128,16 @@ impl:exprs FlowLowerer {
                         layout_member_term(self.fc.*, self.info.*, target_core, variant_idx.as(usize));
                     let is_rec = p.tag_of(member) == RawTermTag.record;
                     for i in 0usize..count {
-                        let c_raw = self.fc.*.pool.extra_word(term, 3usize + i).ok_or(LoweringErr.InvalidLowering)!;
+                        let c_raw =
+                            self.fc.*.pool.extra_word(term, 3usize + i).ok_or(LoweringErr.InvalidLowering)!;
                         let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
                         let fcore = if is_rec {
                             layout_member_term(self.fc.*, self.info.*, member, i)
                         } else {
                             member
                         }
-                        let w = bitvec_width_of_term(self.fc.*.pool, fcore).ok_or(LoweringErr.InvalidLowering)!;
+                        let w =
+                            bitvec_width_of_term(self.fc.*.pool, fcore).ok_or(LoweringErr.InvalidLowering)!;
                         let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
                         let fty = TypeId.from_term(self.fc.*.pool, fcore).unwrap_or(self.ty_u64.*);
                         let fv = self.lower_lit_term(rid, c_term, fty, span, origin)!;
@@ -174,7 +176,10 @@ impl:exprs FlowLowerer {
             let fcore = if direct_payload {
                 payload_core
             } else if typed_record {
-                self.fc.*.pool
+                self
+                    .fc
+                    .*
+                    .pool
                     .extra_word(term, extra_len - count + i)
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(layout_member_term(self.fc.*, self.info.*, payload_core, i))
@@ -232,7 +237,8 @@ impl:exprs FlowLowerer {
                 } else {
                     base_pay_off
                 }
-                let fsz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
                 pack_in.push(fvals.get(k).unwrap());
                 pack_aux
                     .push(
@@ -264,7 +270,8 @@ impl:exprs FlowLowerer {
                     let off = layout_field_byte_offset(self.layouts.*, self.fc.*, target_core, k.as(u32));
                     if off > 0i32 { off.as(u32) } else { 0u32 }
                 }
-                let fsz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
                 pack_aux
                     .push(
                         pack_agg_field_desc(
@@ -987,7 +994,11 @@ impl:exprs FlowLowerer {
                 cur_term = layout_member_term(self.fc.*, self.info.*, cur_term, fidx.as(usize));
                 pos += 2usize;
             }
-            let is_fixed = if self.unit.*.op_of(inst) is rop? do { rop == RawIirOp.bit_assign } else { false }
+            let is_fixed = if self.unit.*.op_of(inst) is rop? do {
+                rop == RawIirOp.bit_assign
+            } else {
+                false
+            }
             if is_fixed and pos + 2usize <= sel_end {
                 let lo = self.unit.*.extra_slice().get(pos).unwrap_or(0u32);
                 let hi = self.unit.*.extra_slice().get(pos + 1usize).unwrap_or(lo);

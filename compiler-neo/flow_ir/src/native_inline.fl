@@ -3973,7 +3973,7 @@ where
         caller.mutate_outcomes(DefaultAllocator.default)
             and callee_graph.mutate_outcomes(DefaultAllocator.default)
             and modify(pending)
-            and kill(pending.buffer())
+            and kill(pending.storage_view())
             and modify(pool, callee_summary)
             and read(caller_imports, callee_imports),
 {
@@ -4571,7 +4571,7 @@ where
         caller.mutate_outcomes(DefaultAllocator.default)
             and source.mutate_outcomes(DefaultAllocator.default)
             and modify(pending)
-            and kill(pending.buffer())
+            and kill(pending.storage_view())
             and modify(pool, summary)
             and read(caller_imports, imports),
 {

@@ -19119,7 +19119,12 @@ test early_exit_control_and_return_convention_are_independent {
         state_out: ExtraSlice.EMPTY,
         aux: ExtraSlice.EMPTY,
     }
-    let kinds = [ops.EarlyExitKind.ret_val, ops.EarlyExitKind.break_loop, ops.EarlyExitKind.continue_loop, ops.EarlyExitKind.err_propagate];
+    let kinds = [
+        ops.EarlyExitKind.ret_val,
+        ops.EarlyExitKind.break_loop,
+        ops.EarlyExitKind.continue_loop,
+        ops.EarlyExitKind.err_propagate,
+    ];
     for i in 0usize..kinds.len() {
         let kind = kinds[i].*;
         let header = kind.control_header();

@@ -511,9 +511,9 @@ fn package_for_attrs(input: UnitInput) -> ?PackageId {
     -- package root itself may have no live declarations in this view.
     if input.module_names is modules? do {
         if input.package_names is packages? do {
-            if modules.get(root.index()) is canonical? do {
-                for i in 0usize..input.sysroot_count.min(packages.len()) {
-                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+            if modules.values.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.values.len()) {
+                    return PackageId.new(i.as(u16)) while packages.values.get(i) == canonical;
                 }
             }
         }
@@ -777,7 +777,8 @@ fn find_param_call_child_index(h: *FileHir, owner_node: HirNodeId, param_name: S
 -- its canonical `__flurry_*` keys and bind either constant fields or positional call arguments.
 fn apply_official_constructor(
     fc: *Fcu,
-    call_input: UnitInput,
+    sources: *pipeline_session.Sources,
+    owner_decl: DeclId,
     attrs_decl: DeclId,
     call_node: HirNodeId,
     called: bool,
@@ -786,8 +787,11 @@ fn apply_official_constructor(
     groups: *HydrateGroupTable,
 ) -> !DriverErr void
 where
-    requires separated(fc, union_view(plan, inline_hint, groups)),
+    requires separated(fc, union_view(plan, inline_hint, groups))
+        and separated(sources, fc)
+        and separated(sources, groups),
 {
+    let call_input? = sources.input(owner_decl) else { return error DriverErr.CompilationFailed; }
     let source? = call_input.for_decl(attrs_decl) else { return; }
     let owner? = source.owner(attrs_decl) else { return; }
     let h = source.hir;
@@ -826,17 +830,20 @@ where
 
 fn scan_owner_attrs(
     fc: *Fcu,
-    input: UnitInput,
+    sources: *pipeline_session.Sources,
     decl: DeclId,
     attrs_pkg: ?PackageId,
     plan: *AugmentPlan,
     inline_hint: *InlineHint,
     groups: *HydrateGroupTable,
-) -> !DriverErr void
+) -> !DriverErr bool
 where
-    requires separated(fc, union_view(plan, inline_hint, groups)),
+    requires separated(fc, union_view(plan, inline_hint, groups))
+        and separated(sources, fc)
+        and separated(sources, groups),
 {
-    let owner? = input.owner(decl) else { return; }
+    let input? = sources.input(decl) else { return false; }
+    let owner? = input.owner(decl) else { return true; }
     let hir = input.hir;
 
     -- 1. Direct config fields (`^{ __flurry_*: ... }`): only canonical `__flurry_*` keys accepted.
@@ -872,7 +879,8 @@ where
                         if resolve_official_attrs_decl(fc, input, pkg, callee) is target_decl? do {
                             apply_official_constructor(
                                 fc,
-                                input,
+                                sources,
+                                decl,
                                 target_decl,
                                 expr,
                                 true,
@@ -889,7 +897,8 @@ where
                     if resolve_official_attrs_decl(fc, input, pkg, expr) is target_decl? do {
                         apply_official_constructor(
                             fc,
-                            input,
+                            sources,
+                            decl,
                             target_decl,
                             expr,
                             false,
@@ -903,6 +912,7 @@ where
             _ => {},
         }
     }
+    true
 }
 
 {-
@@ -978,9 +988,10 @@ where
             while idx > 0usize {
                 idx -= 1usize;
                 let scope_decl = chain.get(idx).unwrap();
-                if srcs.input(scope_decl) is sfile? do {
-                    var scope_plan = AugmentPlan.new();
-                    scan_owner_attrs(fc, sfile, scope_decl, attrs_pkg, scope_plan.ref, hint.ref, groups)!;
+                var scope_plan = AugmentPlan.new();
+                let found =
+                    scan_owner_attrs(fc, srcs, scope_decl, attrs_pkg, scope_plan.ref, hint.ref, groups)!;
+                if found {
                     merged_plan = AugmentPlan.merge_child(merged_plan.ref, scope_plan.ref)! {
                         _ =>
                             return error codegen

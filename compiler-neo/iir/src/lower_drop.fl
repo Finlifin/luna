@@ -291,7 +291,8 @@ test runtime_cleanup_projects_from_the_erased_value_and_preserves_storage_guards
     let value = pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
     let reach = [value.raw_u32(), TermId.ty_reachability.raw_u32(), TermId.val_true.raw_u32()];
     let qualified = pool.intern(RawTermTag.refinement, 0u32, reach.as_slice());
-    let refined = pool.intern(RawTermTag.refinement, 0u32, [value.raw_u32(), TermId.val_true.raw_u32()].as_slice());
+    let refined =
+        pool.intern(RawTermTag.refinement, 0u32, [value.raw_u32(), TermId.val_true.raw_u32()].as_slice());
     let id = luna_body_ir.ExprId.new(0u32).unwrap();
     let local = luna_body_ir.LocalIdx.new(1u32).unwrap();
     let path = [0u32, 0u32, 7u32, 0u32];
@@ -306,10 +307,12 @@ test runtime_cleanup_projects_from_the_erased_value_and_preserves_storage_guards
     std.panic.assert_eq(drop.path, ExtraSlice.new(1u32, 3u32).unwrap());
     std.panic.assert(drop.conditional and drop.runs_on_unwind);
     std.panic.assert_eq(runtime_site(pool.ref, refined, source, path.as_slice()).unwrap(), source);
-    std.panic.assert(
-        runtime_site(pool.ref, qualified, source, [1u32, 0u32, 7u32, 0u32].as_slice())
-            matches error IirVerifyErr.InvalidControlTarget,
-    );
+    std
+        .panic
+        .assert(
+            runtime_site(pool.ref, qualified, source, [1u32, 0u32, 7u32, 0u32].as_slice())
+                matches error IirVerifyErr.InvalidControlTarget,
+        );
 
     source.kind = .drop_field { local: local, field_idx: 0u16 }
     source.path = ExtraSlice.new(0u32, 2u32).unwrap();

@@ -615,7 +615,10 @@ pub fn resolve_shared_library_path(
     lib_spec: str,
     extra_search_dirs: Slice<str>,
     arch: ElfArch,
-) -> !AllocErr ?String {
+) -> !AllocErr ?String
+where
+    outcomes read(lib_spec, extra_search_dirs) and io_effect(),
+{
     return null while lib_spec.is_empty();
     let lib_name = if str_starts_with_bytes(lib_spec, "-l") {
         let sb = str_as_bytes(lib_spec);
@@ -743,7 +746,7 @@ where
     outcomes
         modify(strings)
             and kill(strings.meta_view())
-            and heap_effect()
+            and io_effect()
             and read(extra_libs, extra_search_dirs),
 {
     var libs = Vec<SharedLibraryImport>.new();

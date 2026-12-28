@@ -15,15 +15,20 @@ use types.{BlockType, ValType, WasmLocalId, WasmNullaryOp}
 pure fn integer_bits(term: TermId) -> u32 {
     return 8u32 while term == TermId.ty_u8 or term == TermId.ty_i8;
     return 16u32 while term == TermId.ty_u16 or term == TermId.ty_i16;
-    return 32u32 while term == TermId.ty_u32 or term == TermId.ty_i32
-        or term == TermId.ty_usize or term == TermId.ty_isize;
+    return 32u32 while term == TermId.ty_u32
+        or term == TermId.ty_i32
+        or term == TermId.ty_usize
+        or term == TermId.ty_isize;
     return 128u32 while term == TermId.ty_i128 or term == TermId.ty_u128;
     64u32
 }
 
 pure fn signed_term(term: TermId) -> bool =
-    term == TermId.ty_i8 or term == TermId.ty_i16 or term == TermId.ty_i32
-        or term == TermId.ty_i64 or term == TermId.ty_isize;
+    term == TermId.ty_i8
+        or term == TermId.ty_i16
+        or term == TermId.ty_i32
+        or term == TermId.ty_i64
+        or term == TermId.ty_isize;
 
 pure fn word_mask(bits: u32) -> i64 {
     return -1i64 while bits == 64u32;
@@ -109,7 +114,9 @@ where
                 body.try_i64_const(shift.as(i64))!;
                 body.try_op(.i64_shl)!;
             }
-            if byte != 0u32 { body.try_op(.i64_or)!; }
+            if byte != 0u32 {
+                body.try_op(.i64_or)!;
+            }
         }
     }
 
@@ -234,7 +241,9 @@ where
             body.try_local_get(overflow)!;
             Self.try_trap_if(body)!;
         }
-        if mode == .saturating { body.try_i64_const(max)!; }
+        if mode == .saturating {
+            body.try_i64_const(max)!;
+        }
         body.try_local_get(x)!;
         body.try_i64_const(1i64)!;
         body.try_local_get(y)!;
@@ -264,7 +273,9 @@ where
         }
         let left = op == .bit_shl or op == .bit_rotl;
         body.try_local_get(x)!;
-        if op == .bit_shr or rotate { Self.try_int_width(body, bits, false)!; }
+        if op == .bit_shr or rotate {
+            Self.try_int_width(body, bits, false)!;
+        }
         body.try_local_get(y)!;
         if bits == 64u32 and rotate {
             return body.try_op(if left { WasmNullaryOp.i64_rotl } else { WasmNullaryOp.i64_rotr })!;

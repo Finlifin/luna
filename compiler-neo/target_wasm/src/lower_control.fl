@@ -8,7 +8,16 @@ use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.{WasmLowerCtx, no_value, small_signed, wasm_scalar_type}
 use lower_integer.integer_bits;
-use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowGraph, FlowNodeId, FlowPacket, FlowRegionId, FlowValId}
+use luna_flow_ir.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeId,
+    FlowPacket,
+    FlowRegionId,
+    FlowValId,
+}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use types.{Align8, BlockType, ValType, WasmFuncId, WasmLocalId, WasmNullaryOp}
@@ -35,7 +44,8 @@ where
         let rrow? = graph.region_row(rid) else { return error WasmErr.MalformedFlowGraph; }
         let n_res = rrow.results.len_usize();
         for ri in 0usize..n_res {
-            let raw_v = graph.extra_word(rrow.results.start_usize() + ri).ok_or(WasmErr.MalformedFlowGraph)!;
+            let raw_v =
+                graph.extra_word(rrow.results.start_usize() + ri).ok_or(WasmErr.MalformedFlowGraph)!;
             let rv = FlowValId.new(raw_v).ok_or(WasmErr.MalformedFlowGraph)!;
             let src_loc = self.bound_val(rv).ok_or(WasmErr.MalformedFlowGraph)!;
             let ty = self.local_ty(body, src_loc).ok_or(WasmErr.InvalidLocalIndex)!;
@@ -87,7 +97,8 @@ where
             if abi.has_sret {
                 let destination = abi.sret_arg.ok_or(WasmErr.MalformedFlowGraph)!;
                 if destination.is_node_out() {
-                    let node = FlowNodeId.from_index(destination.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
+                    let node =
+                        FlowNodeId.from_index(destination.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
                     let storage = graph.hot_row(node).ok_or(WasmErr.MalformedFlowGraph)!;
                     if storage.op == .stack_slot {
                         let capacity = if graph.decode_packet(node) is slot? do {
@@ -631,7 +642,8 @@ where
             let word = graph.extra_word(arg_base + ai).ok_or(WasmErr.MalformedFlowGraph)!;
             let arg = FlowValId.new(word).ok_or(WasmErr.MalformedFlowGraph)!;
             let dst = self.bound_val(arg).ok_or(WasmErr.MalformedFlowGraph)!;
-            return error WasmErr.SignatureMismatch while self.local_ty(body, res) != self.local_ty(body, dst);
+            return error WasmErr.SignatureMismatch while self.local_ty(body, res)
+                != self.local_ty(body, dst);
             body.try_local_get(res)!;
         }
         for step in 0usize..carried {
@@ -828,7 +840,8 @@ where
                 if graph.packet_val_in(pkt, 0usize) is value? do {
                     let dest = self.loop_break_target.*.ok_or(WasmErr.InvalidControlNesting)!;
                     let source = self.bound_val(value).ok_or(WasmErr.MalformedFlowGraph)!;
-                    return error WasmErr.SignatureMismatch while self.local_ty(body, source) != self.local_ty(body, dest);
+                    return error WasmErr.SignatureMismatch while self.local_ty(body, source)
+                        != self.local_ty(body, dest);
                     body.try_local_get(source)!;
                     body.try_local_set(dest)!;
                 }

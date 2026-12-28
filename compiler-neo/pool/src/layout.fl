@@ -115,6 +115,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
     }
 
+    -- Queries that intern new terms must use this world's pool. Recover
+    -- the handle at the point of use instead of carrying a second alias
+    -- across layout updates that invalidate local term storage.
+    pub fn semantic_pool(*self) -> &self.pool.* *SemanticPool<.A = A, .allocator = alloc>
+    where
+        outcomes read(self),
+    {
+        self.pool.*
+    }
+
+    pub spec fn intern_layout_outcomes(*self) -> MemoryEffect =
+        self.layout_outcomes() and self.pool.*.intern_outcomes(alloc);
+
     pub spec fn invalidate_view(*self) -> MemoryView =
         union_view(self.cache.buffer(), self.widths.buffer(), self.discrete_niches.buffer());
 
@@ -227,7 +240,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         outcomes
             realloc_effect(
             self,
-            union_view(self.defs.buffer(), self.members.buffer(), self.alignments.buffer(), self.invalidate_view()),
+            union_view(
+                self.defs.buffer(),
+                self.members.buffer(),
+                self.alignments.buffer(),
+                self.invalidate_view(),
+            ),
             alloc,
         )
                 and io_effect(),
@@ -262,13 +280,21 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         outcomes
             realloc_effect(
             self,
-            union_view(self.defs.buffer(), self.members.buffer(), self.alignments.buffer(), self.invalidate_view()),
+            union_view(
+                self.defs.buffer(),
+                self.members.buffer(),
+                self.alignments.buffer(),
+                self.invalidate_view(),
+            ),
             alloc,
         )
                 and io_effect(),
     {
         let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
-        let positions = ExtraSlice.from_range(self.alignments.len(), field_alignments.len()).ok_or(AllocErr.OutOfMemory)!;
+        let positions =
+            ExtraSlice
+                .from_range(self.alignments.len(), field_alignments.len())
+                .ok_or(AllocErr.OutOfMemory)!;
         -- Stage alignment overrides before growing either backing buffer.
         -- An ordinary declaration has no extra words or allocation.
         var requested = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -557,9 +583,11 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             return error LayoutErr.UnsupportedIncompleteType;
         }
 
-        if not valid_minimum_alignment(def.minimum_alignment)
-            or (not def.alignments.is_empty() and (def.kind != .structure or def.alignments.len() != def.fields.len()))
-            or (def.minimum_alignment > 1u32 and (def.kind matches .packed_byte or .packed_bit))
+        if
+            not valid_minimum_alignment(def.minimum_alignment)
+                or (not def.alignments.is_empty()
+                    and (def.kind != .structure or def.alignments.len() != def.fields.len()))
+                or (def.minimum_alignment > 1u32 and (def.kind matches .packed_byte or .packed_bit))
         {
             return error LayoutErr.UnsupportedIncompleteType;
         }
@@ -648,10 +676,19 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         }
 
         return self.bit_fields(id, fields) while def.kind == .packed_bit;
-        self.aggregate(
-            id, fields, def.kind, def.niche, def.is_volatile,
-            .field_start = if not def.alignments.is_empty() { def.alignments.start_usize() } else { null },
-        )
+        self
+            .aggregate(
+                id,
+                fields,
+                def.kind,
+                def.niche,
+                def.is_volatile,
+                .field_start = if not def.alignments.is_empty() {
+                    def.alignments.start_usize()
+                } else {
+                    null
+                },
+            )
     }
 
     fn composite(*self, id: TermId, tag: RawTermTag) -> ![AllocErr, LayoutErr] TypeLayout {
@@ -888,9 +925,14 @@ test explicit_alignment_controls_positions_stride_and_redefinition {
     let item = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
     var world = PoolLayoutWorld.new(pool.ref);
     let fields = [TermId.ty_u8, TermId.ty_u16, TermId.ty_u8];
-    world.register(head, .structure, fields.as_slice(),
-        .minimum_alignment = 32u32,
-        .field_alignments = [1u32, 16u32, 1u32].as_slice());
+    world
+        .register(
+            head,
+            .structure,
+            fields.as_slice(),
+            .minimum_alignment = 32u32,
+            .field_alignments = [1u32, 16u32, 1u32].as_slice(),
+        );
     let shape = world.layout_of(item).unwrap();
     std.panic.assert_eq(shape.align, 32u32);
     std.panic.assert_eq(shape.size, 32u64);

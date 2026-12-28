@@ -275,13 +275,14 @@ impl Lower {
         }
 
         let original = body.ty_of(id).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let span = body.spans_slice()[id.index()].*;
         let ready = self.resolve_type(original)!;
         let t = ready.ty;
         let proof = self.flow.*.get(id.index() / 32usize).unwrap_or(0u32);
         let frame = Frame {
             source: id,
             row_emptied: ready.row_emptied,
-            span: body.spans_slice()[id.index()].*,
+            span: span,
             ty: TypeId.from_term(self.fc.*.pool, t.core).ok_or(IirVerifyErr.MalformedTypeRef)!,
             env: t.env,
             elided: builtin.math.bit_and(proof, 1u32.wrapping_shl(id.raw_u32() % 32u32)) != 0u32,
@@ -342,8 +343,7 @@ impl Lower {
     }
 
     fn prepare(*self, summary: FnVerificationSummary, declared_result: ?TypeRef) -> !IirVerifyErr void {
-        let body = self.body.*;
-        let meta = self.fc.*.metadata(body.owner.*)! {
+        let meta = self.fc.*.metadata(self.body.*.owner.*)! {
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
 
@@ -356,7 +356,7 @@ impl Lower {
         }
 
         let flags = summary.flags;
-        let body_flags = body.flags.*;
+        let body_flags = self.body.*.flags.*;
         self.out.*.verified_hash.* = summary.summary_hash;
         self.out.*.unsafe_function.* = flags.is_unsafe and summary.safety == 2u8;
         self.out.*.non_direct_effect_verified.* = flags.has_non_direct_effect;
@@ -373,6 +373,7 @@ impl Lower {
 
         self.parameters(summary)!;
         self.result(summary, declared_result)!;
+        let body = self.body.*;
         let pat_count = body.pat_count();
         if pat_count > 0usize {
             self.out.*.patterns.hot.try_reserve(pat_count)! {
@@ -421,7 +422,8 @@ impl Lower {
         while i > 0usize {
             i -= 1usize;
 
-            var site = cleanup_site(cleanup, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            let records = summary.words(self.words.*, 3usize).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            var site = cleanup_site(records, i).ok_or(IirVerifyErr.InvalidControlTarget)!;
             if not site.path.is_empty() {
                 site.path =
                     ExtraSlice

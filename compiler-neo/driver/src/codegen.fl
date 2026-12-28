@@ -1056,7 +1056,12 @@ fn instances(
     .roots: Slice<DeclId> = Slice<DeclId>.empty(),
     .skip_physical: Slice<luna_iir.PhysicalCodegenKey> = Slice<luna_iir.PhysicalCodegenKey>.empty(),
     .skipped_out: ?*usize = null,
-) -> !DriverErr Vec<IirUnit> where quote fc: *Fcu {
+) -> !DriverErr Vec<IirUnit>
+where
+    quote fc: *Fcu,
+    requires separated(fc, union_view(dump'reach, skipped_out'reach))
+        and separated(bindings, union_view(dump'reach, skipped_out'reach)),
+{
     var queue = MonoQueue<fc>.new();
     let prev_skipped_flag = bindings.has_skipped_bodies.*;
     if not skip_physical.is_empty() {
@@ -1066,10 +1071,16 @@ fn instances(
             queue.add_skip_physical(skip_physical[i].*);
         }
     }
-    if not roots.is_empty() {
-        for i in 0usize..roots.len() {
-            ensure_local_body_for_codegen(fc, roots[i].*, bindings)!;
-            root(queue.ref, roots[i].*)!;
+    let selective = not roots.is_empty();
+    if selective {
+        -- A root may trigger lazy registration. Finish reading the
+        -- caller's selection before entering the declaration provider.
+        var pending = Vec<DeclId>.with_capacity(roots.len());
+        pending.extend_from_slice(roots);
+        for i in 0usize..pending.len() {
+            let id = pending[i].*;
+            ensure_local_body_for_codegen(fc, id, bindings)!;
+            root(queue.ref, id)!;
         }
     } else if selected is id? do {
         root(queue.ref, id)!;
@@ -1106,7 +1117,7 @@ fn instances(
 
     -- A non-generic projection is an entry even with private visibility.
     -- Generic projections are reached through concrete caller instances.
-    if roots.is_empty() {
+    if not selective {
         for i in 0usize..bindings.pipeline.jobs.len() {
             let job = bindings.pipeline.jobs[i];
             continue while not job.standalone.*;

@@ -46,7 +46,7 @@ impl SymSet {
 
     pub fn insert(*self, sym: SymId)
     where
-        outcomes modify(self) and kill(self.keys.buffer()) and heap_effect(),
+        outcomes modify(self) and kill(self.keys.storage_view()) and heap_effect(),
     {
         if (self.len.* + 1usize) * 2usize >= self.keys.len() {
             self.grow(self.keys.len() * 2usize);

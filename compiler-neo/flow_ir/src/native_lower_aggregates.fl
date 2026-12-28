@@ -624,8 +624,7 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let pool = self.fc.*.pool;
-        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+        let leaf = repr.leaf(self.fc.*.pool, tag.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
         if c.fields.len() == 0usize {
             let word = (if leaf.is_range { leaf.range_lo } else { leaf.value })'bitvec[0..64].as(u64);
             return self.emit_const_int(rid, ty, word, span);
@@ -654,7 +653,7 @@ impl:aggregates FlowLowerer {
         for i in 0usize..c.fields.len() {
             let child = self.unit.*.input(c.fields, i).ok_or(LoweringErr.InvalidLowering)!;
             let child_term = self.unit.*.ty_of(child).map(|t| t.term()).unwrap_or(TermId.ty_bv8);
-            let w = bitvec_width_of_term(pool, child_term).ok_or(LoweringErr.InvalidLowering)!;
+            let w = bitvec_width_of_term(self.fc.*.pool, child_term).ok_or(LoweringErr.InvalidLowering)!;
             let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
             let fv = self.lower_inst(rid, child)!;
             let vin = [result, fv];
@@ -1150,7 +1149,8 @@ impl:aggregates FlowLowerer {
             for k in 0usize..fvals.len() {
                 let off = layout_field_byte_offset(self.layouts.*, self.fc.*, member, k.as(u32));
                 let foff = if off > 0i32 { off.as(u32) } else { 0u32 }
-                let fsz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ftys.get(k).unwrap().term());
                 pack_aux
                     .push(
                         pack_agg_field_desc(
@@ -1653,9 +1653,8 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) -> !LoweringErr FlowValId {
-        let pool = self.fc.*.pool;
         let op = self.unit.*.pattern_op(pat).ok_or(LoweringErr.InvalidLowering)!;
-        let core_ty = TypeId.from_term(pool, core).unwrap_or(self.ty_u64.*);
+        let core_ty = TypeId.from_term(self.fc.*.pool, core).unwrap_or(self.ty_u64.*);
         if op == RawPatOp.lit_inline {
             let raw = literal'bitvec[32..64].as(u32).as(u64);
             let lit0 = self.emit_const_int(rid, core_ty, raw, span);
@@ -1666,7 +1665,7 @@ impl:aggregates FlowLowerer {
             let lit_term =
                 TermId.from_raw(literal'bitvec[0..32].as(u32)).ok_or(LoweringErr.InvalidLowering)!;
             let lit_v = self.lower_lit_term(rid, lit_term, core_ty, span, origin)!;
-            if pool.tag_of(lit_term) == RawTermTag.val_str {
+            if self.fc.*.pool.tag_of(lit_term) == RawTermTag.val_str {
                 return self.emit_str_eq(rid, input, lit_v, span, origin);
             }
             -- Use the same ordered equality as an ordinary comparison.
@@ -1841,19 +1840,17 @@ impl:aggregates FlowLowerer {
         depth: u32,
     ) -> !LoweringErr void {
         return error LoweringErr.InvalidLowering while depth > 256u32;
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
-        let op = u.pattern_op(id).ok_or(LoweringErr.InvalidLowering)!;
-        let data = u.pattern_data(id).ok_or(LoweringErr.InvalidLowering)!;
+        let op = self.unit.*.pattern_op(id).ok_or(LoweringErr.InvalidLowering)!;
+        let data = self.unit.*.pattern_data(id).ok_or(LoweringErr.InvalidLowering)!;
         let lo = data'bitvec[0..32].as(u32);
         let hi = data'bitvec[32..64].as(u32);
-        let v_ty = TypeId.from_term(pool, t).unwrap_or(self.ty_u64.*);
+        let v_ty = TypeId.from_term(self.fc.*.pool, t).unwrap_or(self.ty_u64.*);
 
         when {
             op == RawPatOp.wild or op == RawPatOp.unit => return,
             op == RawPatOp.binding or op == RawPatOp.observe => {
                 let child = self.child_pattern_id(hi, id)!;
-                let child_is_wild = u.pattern_op(child) == RawPatOp.wild;
+                let child_is_wild = self.unit.*.pattern_op(child) == RawPatOp.wild;
                 if child_is_wild {
                     self.bind_local_val(rid, lo.as(usize), v, v_ty, span, origin);
                     return;
@@ -1961,7 +1958,7 @@ impl:aggregates FlowLowerer {
                 let target = if op == RawPatOp.variant_unit {
                     hi
                 } else {
-                    u.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!
+                    self.unit.*.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!
                 }
                 let exp_v = self.emit_const_int(rid, self.ty_u64.*, target.as(u64), span);
                 let ok_v =
@@ -1970,10 +1967,15 @@ impl:aggregates FlowLowerer {
                 let no_rid = self.alloc_child_region(rid, .gamma);
                 if op == RawPatOp.variant_op {
                     let member = layout_member_term(self.fc.*, self.info.*, t, target.as(usize));
-                    let direct = pool.tag_of(member) != RawTermTag.record;
+                    let direct = self.fc.*.pool.tag_of(member) != RawTermTag.record;
                     let payload = self.emit_variant_payload(yes_rid, v, t, target, member, span, origin)!;
                     let count =
-                        self.unit.*.pattern_word(hi.as(usize) + 1usize).ok_or(LoweringErr.InvalidLowering)!.as(usize);
+                        self
+                            .unit
+                            .*
+                            .pattern_word(hi.as(usize) + 1usize)
+                            .ok_or(LoweringErr.InvalidLowering)!
+                            .as(usize);
                     self
                         .match_aggregate_fields_rec(
                             yes_rid,
@@ -1998,7 +2000,7 @@ impl:aggregates FlowLowerer {
                 var count = lo.as(usize);
                 var cursor = hi.as(usize);
                 if op == RawPatOp.record {
-                    count = u.pattern_word(cursor).ok_or(LoweringErr.InvalidLowering)!.as(usize);
+                    count = self.unit.*.pattern_word(cursor).ok_or(LoweringErr.InvalidLowering)!.as(usize);
                     cursor += 1usize;
                 }
                 self
@@ -2020,8 +2022,9 @@ impl:aggregates FlowLowerer {
             },
             op == RawPatOp.then_op => {
                 let first_pat = self.child_pattern_id(lo, id)!;
-                let expr_raw = u.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
-                let second_raw = u.pattern_word(hi.as(usize) + 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                let expr_raw = self.unit.*.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                let second_raw =
+                    self.unit.*.pattern_word(hi.as(usize) + 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let second_pat = self.child_pattern_id(second_raw, id)!;
                 let expr_inst = IirInstId.new(expr_raw).ok_or(LoweringErr.InvalidLowering)!;
                 self.match_pattern_rec(rid, first_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
@@ -2030,7 +2033,8 @@ impl:aggregates FlowLowerer {
                     let yes_rid = self.alloc_child_region(rid, .gamma);
                     let no_rid = self.alloc_child_region(rid, .gamma);
                     let next_v = self.lower_inst(yes_rid, expr_inst)!;
-                    let next_term = self.unit.*.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    let next_term =
+                        self.unit.*.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
                     self
                         .match_pattern_rec(
                             yes_rid,
@@ -2045,7 +2049,8 @@ impl:aggregates FlowLowerer {
                     let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
                 } else {
                     let next_v = self.lower_inst(rid, expr_inst)!;
-                    let next_term = self.unit.*.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
+                    let next_term =
+                        self.unit.*.ty_of(expr_inst).map(|ty| ty.term()).unwrap_or(TermId.ty_u64);
                     self
                         .match_pattern_rec(
                             rid,
@@ -2923,7 +2928,8 @@ impl:aggregates FlowLowerer {
                     let off = layout_field_byte_offset(self.layouts.*, self.fc.*, ty.term(), k.as(u32));
                     if off > 0i32 { off.as(u32) } else { 0u32 }
                 }
-                let fsz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, vtys.get(k).unwrap().term());
+                let fsz =
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, vtys.get(k).unwrap().term());
                 let bit_off = (foff * 8u32).min(63u32).as(u8);
                 let bit_w = (fsz * 8u32).min(64u32).as(u8);
                 pack_aux.push(pack_agg_field_desc(bit_off, bit_w));
@@ -3136,7 +3142,15 @@ impl:aggregates FlowLowerer {
             code_ptr
         }
 
-        var child = self.new_child_thunk(name_str.as_str(), thunk_sym, self.unit.*.locals.len(), ret_ty, ret_bytes)!;
+        var child =
+            self
+                .new_child_thunk(
+                    name_str.as_str(),
+                    thunk_sym,
+                    self.unit.*.locals.len(),
+                    ret_ty,
+                    ret_bytes,
+                )!;
         child.fn_ret_term = ret_term;
         child.fn_ret_ty = ret_ty;
         child.fn_ret_abi = ret_abi;

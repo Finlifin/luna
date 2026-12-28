@@ -186,15 +186,15 @@ struct ParameterLayout {
     byval: bool = false,
 }
 
-fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
+fn parameters(index: usize, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
     var layout = ParameterLayout {}
-    let link = unit.link_attrs.*;
+    let link = module.cgu.*.units[index].link_attrs.*;
     if indirect {
         layout.params.push(.pointer);
     }
 
-    for i in 0usize..unit.params.len() {
-        let p = unit.params.get(i).unwrap();
+    for i in 0usize..module.cgu.*.units[index].params.len() {
+        let p = module.cgu.*.units[index].params.get(i).unwrap();
         let k = module.kind(p.ty.term())!;
         continue while k == .unit_type;
         let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
@@ -210,8 +210,8 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         layout.types.push(k);
     }
 
-    for i in 0usize..unit.env_params.len() {
-        let p = unit.env_params.get(i).unwrap();
+    for i in 0usize..module.cgu.*.units[index].env_params.len() {
+        let p = module.cgu.*.units[index].env_params.get(i).unwrap();
         let k = module.kind(p.ty)!;
         continue while k == .unit_type;
         let plan = module.abi(p.ty, k, link.call_conv, false)!;
@@ -222,8 +222,9 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         layout.types.push(k);
     }
 
-    layout.needs_ctx = unit.effect_row.*.term() != TermId.val_empty_effect_row
-        or module.hidden_context(unit.key.decl.*);
+    layout.needs_ctx =
+        module.cgu.*.units[index].effect_row.*.term() != TermId.val_empty_effect_row
+            or module.hidden_context(module.cgu.*.units[index].key.decl.*);
     if layout.needs_ctx {
         layout.params.push(.pointer);
     }
@@ -243,7 +244,11 @@ fn result_core(unit: *IirUnit, module: *Program) -> !LlvmBackendErr TermId {
     result_type
 }
 
-fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
+fn function(ordinal: usize, module: *Program, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void
+where
+    requires separated(debug'reach, module.world.*.cache_view()),
+{
+    let unit = module.cgu.*.units[ordinal];
     let name = module.symbol(unit.physical_key.*);
 
     let link = unit.link_attrs.*;
@@ -256,7 +261,8 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     let indirect = result_plan.class == .indirect_sret;
 
     let wire = if indirect { LlvmTypeKind.unit_type } else { result_plan.wire_ty }
-    let layout = parameters(unit, module, indirect)!;
+    let layout = parameters(ordinal, module, indirect)!;
+    let scan = scan_emit_safety(module.cgu.*.units[ordinal], module);
 
     let f =
         module
@@ -268,10 +274,11 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
                 .variadic = link.is_variadic,
                 .role = .exported,
             )!;
-    var w = Writer.new(unit, module, f, wire);
+    let body = module.cgu.*.units[ordinal];
+    var w = Writer.new(body, module, f, wire);
     w.frame.returns = ret;
 
-    if unit.error_row.*.term() != TermId.val_empty_error_row {
+    if body.error_row.*.term() != TermId.val_empty_error_row {
         w.frame.error_return = result_type;
     }
     let foreign = abi.is_foreign(link.call_conv);
@@ -287,7 +294,7 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     }
 
     pointer_attributes(f, layout.pointers.as_slice());
-    function_attributes(unit, module, f, layout.needs_ctx, indirect, layout.byval);
+    function_attributes(body, module, f, layout.needs_ctx, indirect, layout.byval, scan);
     if debug is session? do {
         w.frame.begin_debug(w.ir.ref, session, name.as_str())!;
     }
@@ -316,16 +323,16 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
         w.consume_local(root);
         w.finish(result);
     }
-    let emit_test = module.cfg.*.test_wrappers.* and unit.link_attrs.is_test.*;
-    return while not emit_test and module.cfg.*.entry.* != unit.key.decl.*;
+    let emit_test = module.cfg.*.test_wrappers.* and body.link_attrs.is_test.*;
+    return while not emit_test and module.cfg.*.entry.* != body.key.decl.*;
     return error LlvmBackendErr.UnsupportedIirOp while not layout.params.is_empty()
         and (not indirect or layout.params.len() != 1usize);
     let symbol = if emit_test {
-        luna_iir.CodegenConfig.test_symbol(unit.key.decl.*)
+        luna_iir.CodegenConfig.test_symbol(body.key.decl.*)
     } else {
         String.from_str("main")
     }
-    entry_wrapper(unit, module, name.as_str(), result_type, ret, symbol.as_str())
+    entry_wrapper(body, module, name.as_str(), result_type, ret, symbol.as_str())
 }
 
 fn pointer_attributes(f: llvm_kit.Function, pointers: Slice<PointerParameter>) {
@@ -398,17 +405,19 @@ fn find_unit_index(cgu: *luna_iir.CguUnit, key: luna_iir.PhysicalCodegenKey) -> 
     null
 }
 
-fn is_provably_safe_divisor(u: *IirUnit, right: IirInstId, width: u32, signed: bool) -> bool {
-    return false while width == 0u32;
+fn divisor_literal(u: *IirUnit, right: IirInstId) -> ?Tuple<u64, bool> {
     let v = IirInstView<.unit = u> { id: right }
-    let bits = v match {
-        .lit_u64(n) => {
-            return n != 0u64 while width > 64u32;
-            n
-        },
-        .lit_i64(n) => n'bitvec.as(u64),
-        _ => return false,
+    v match {
+        .lit_u64(n) => (n, false),
+        .lit_i64(n) => (n'bitvec.as(u64), true),
+        _ => null,
     }
+}
+
+fn is_provably_safe_divisor(literal: ?Tuple<u64, bool>, width: u32, signed: bool) -> bool {
+    return false while width == 0u32;
+    let (bits, sign_extend)? = literal else { return false; }
+    return bits != 0u64 while not sign_extend and width > 64u32;
 
     -- Compare the actual operand, after truncation or sign extension.
     let mask = u64.MAX.wrapping_shr(64u32 - width.min(64u32));
@@ -519,6 +528,9 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
     let cgu = module.cgu.*;
     let pool = module.pool.*;
     let root_idx = find_unit_index(cgu, root.physical_key.*);
+    -- Layout resolution can grow the world. Hold only operand facts
+    -- when resolving widths, after the borrowed CGU scan has finished.
+    var divisors = Vec<Tuple<TermId, ?Tuple<u64, bool>>>.new();
 
     -- Visiting a completed callee through a second caller is a shared
     -- dependency. Only a back edge to the current DFS path is recursive.
@@ -652,21 +664,8 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                             or code == luna_body_ir.RawOp.int_rem_trunc.code().as(u32)
                     {
                         let core = u.ty_of(b.left).unwrap().term();
-                        let kind = module.kind(core)! {
-                            _ => {
-                                out.mark_opaque();
-                                continue;
-                            },
-                        }
-                        let signed = module.signed(core)! {
-                            _ => {
-                                out.mark_opaque();
-                                continue;
-                            },
-                        }
-                        if not is_provably_safe_divisor(u, b.right, kind.width(module.bits()), signed) {
-                            out.may_trap = true;
-                        }
+                        let literal = divisor_literal(u, b.right);
+                        divisors.push((core, literal));
                     }
                 },
                 .variant_value(_) => {
@@ -748,6 +747,24 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
             return out while out.saturated();
         }
     }
+    for i in 0usize..divisors.len() {
+        let (core, literal) = divisors.get(i).unwrap();
+        let kind = module.kind(core)! {
+            _ => {
+                out.mark_opaque();
+                break;
+            },
+        }
+        let signed = module.signed(core)! {
+            _ => {
+                out.mark_opaque();
+                break;
+            },
+        }
+        if not is_provably_safe_divisor(literal, kind.width(module.bits()), signed) {
+            out.may_trap = true;
+        }
+    }
     out
 }
 
@@ -820,6 +837,7 @@ fn function_attributes(
     needs_ctx: bool,
     indirect: bool,
     byval: bool,
+    scan: EmitSafety,
 ) {
     let link = unit.link_attrs.*;
 
@@ -841,7 +859,6 @@ fn function_attributes(
         try_attribute(f, .minsize);
     }
 
-    let scan = scan_emit_safety(unit, module);
     let returns_never = unit.return_ty.*.term() == TermId.ty_noreturn;
     let may_trap =
         scan.may_trap
@@ -964,11 +981,14 @@ impl Writer {
     }
 
     fn block(*self, b: luna_iir.Block) -> !LlvmBackendErr Operand {
-        let unit = self.frame.unit.*;
         var result: Operand = null;
         for i in 0usize..b.statements.len() {
             break while self.ir.terminated.*;
-            result = self.visit(unit.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!)!;
+            result =
+                self
+                    .visit(
+                        self.frame.unit.*.input(b.statements, i).ok_or(LlvmBackendErr.VerificationFailed)!,
+                    )!;
         }
         if b.has_result { result } else { null }
     }
