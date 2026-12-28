@@ -38,6 +38,19 @@ test pointer_read_requires_a_declared_footprint {
     );
 }
 
+test static_operands_of_runtime_calls_use_their_declared_phase {
+    let prefix =
+        "fn use_symbols(comptime .reads:meta.List<Symbol> = []) -> usize { "
+        "const n=reads.len(); n.as(usize) } "
+        "pub unsafe fn restore(comptime A:Type, alloc:*A, erased:*u8) -> usize "
+        "where requires A :- std.mem.Allocator { "
+        "let vec=unsafe { erased.cast_ptr(std.collections.Vec<u8,.A=A,.allocator=alloc>) } "
+        "vec.len() } pub fn run() -> usize { use_symbols() + use_symbols(.reads=[";
+    let invalid = std.fmt.format("{}{}", prefix, "42u32]) }");
+    let valid = std.fmt.format("{}{}", prefix, ".velocity]) }");
+    repair(2202u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test selected_effect_member_uses_the_receivers_quote_slots {
     let prefix =
         "static count:u32=0u32; pub trait ReadCap { spec fn usage(*self)->MemoryEffect; } "

@@ -643,6 +643,24 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     }
                 }
             }
+            -- A static input not already supplied by the signature needs its
+            -- own phase even for a runtime callee. A default may depend on a
+            -- type with a runtime environment. Keep its substitution intact
+            -- for the call-site folder rather than reifying that environment.
+            if a.static_input and a.semantic.is_none() and not self.staging.* {
+                var closed = true;
+                for idx in default_mark..self.default_params.len() {
+                    let bound = self.default_params.get(idx).unwrap();
+                    continue while bound.is_clause;
+                    if bound.value is .frozen(v) do {
+                        if v.has_runtime_env() {
+                            closed = false;
+                            break;
+                        }
+                    }
+                }
+                self.staging.* = closed;
+            }
             let result = self.check_argument(a, expected, source);
             self.default_params.truncate(default_mark);
             self.staging.* = previous;
