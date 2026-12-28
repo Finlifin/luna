@@ -1,0 +1,41 @@
+use builtin.fmt.ByteWriter;
+use std.mem.Allocator;
+use std.string.String;
+
+trait Show {
+    spec fn source(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn inspect(*self, out: *W) -> usize
+    where
+        W :- ByteWriter,
+        requires separated(self.source(), out),
+        outcomes read(self);
+}
+
+impl Show for String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn source(*self) -> MemoryView {
+        self.buffer()
+    }
+
+    fn inspect(*self, out: *W) -> usize
+    where
+        W :- ByteWriter,
+        requires separated(self.source(), out),
+        outcomes read(self),
+    {
+        self.len()
+    }
+}
+
+test replay_spec_keeps_the_outer_allocator_bound {
+    let text = String.from_str("three");
+    var sink = std.collections.Vec<u8>.new();
+    std.panic.assert(text.inspect(sink.ref) == 5usize);
+}

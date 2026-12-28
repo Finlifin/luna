@@ -1812,6 +1812,18 @@ fn address_operand(
     state.unit.*.body.push_expr(op, pack2(receiver.raw_u32(), index), ty(TermId.ty_usize), .span = span)
 }
 
+-- Replaying an override does not remove the caller's method binder.
+-- The substituted receiver and the proof of each impl requirement must
+-- refer to the same outer slots, even if the method binds other types.
+fn application_depth(
+    state: *Expressions<fc, OwnerPhase>,
+) -> !ElabErr u32 where quote fc: *Fcu, OwnerPhase: Type {
+    let owner = state.unit.*.owner.*;
+    let file? = state.input.*.for_decl(owner) else { return 0u32; }
+    var method = sigs.Binder.open(fc, file, owner)!;
+    method.ref.outer_frames()
+}
+
 -- A trait's formal still owns the original local and its source location.
 -- Reuse that expression, substituting this application's rigid Self and
 -- instantiated trait arguments under any method-level binder frame.
@@ -1842,11 +1854,7 @@ fn projected_argument(
             trait_args.push(ty(raw[i].*));
         }
     }
-    var depth = 0u32;
-    if state.input.*.for_decl(unit.owner.*) is owner_file? do {
-        var method_scope = sigs.Binder.open(fc, owner_file, unit.owner.*)!;
-        depth = method_scope.ref.has_method_frame().select(1u32, 0u32);
-    }
+    let depth = application_depth(state)!;
     let initial = state.value_type(original);
     let concrete =
         fc
@@ -3799,7 +3807,8 @@ impl:expand_view_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, Owne
         let unit = self.unit.*;
         let overlay = unit.overlay.checkpoint();
         let mark = unit.ptc.checkpoint();
-        let bound = infra_contracts.bind<fc>(unit, file, implementation);
+        let bound =
+            infra_contracts.bind<fc>(unit, file, implementation, .frames = application_depth(self)!);
         let checked = bound match {
             _! =>
                 if self.input.*.for_decl(call.func) is scope? do {
