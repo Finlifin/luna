@@ -1,0 +1,175 @@
+use std.mem.{Allocator, ArenaAllocator, DefaultAllocator}
+use std.prelude.*;
+
+-- The output's allocator identity lives in the runtime argument pack.
+-- Its interface must be resolved on the independently inferred A.
+spec fn append_bytes(out: *Vec<u8, .A = A, .allocator = alloc>, provider: *A) -> MemoryEffect
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    modify(out, A.as(Allocator).alloc_state_view(provider)) and kill(out.buffer()) and heap_effect()
+}
+
+fn append(out: *Vec<u8, .A = A, .allocator = alloc>, byte: u8) -> !std.mem.DecideAllocErr(alloc) void
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+    outcomes append_bytes(out, alloc),
+{
+    out.push(byte)
+}
+
+test spec_replay_instantiates_static_types_beside_inferred_quotes {
+    var plain = Vec<u8>.new();
+    append(plain.ref, 17u8);
+    std.panic.assert_eq(plain.get(0usize), 17u8);
+
+    var arena = ArenaAllocator.new();
+    var buf = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    append<.A = ArenaAllocator, .alloc = arena.ref>(buf.ref, 42u8).unwrap();
+    std.panic.assert_eq(buf.get(0usize), 42u8);
+}
+
+trait Tracked {
+    spec fn state(*self) -> MemoryView { self }
+}
+
+struct Counter { value: u32 }
+impl Tracked for Counter {}
+
+spec fn tracked_write(item: *T) -> MemoryEffect
+where T :- Tracked
+{
+    modify(T.as(Tracked).state(item))
+}
+
+fn bump(item: *Counter)
+where outcomes tracked_write(item)
+{
+    item.value.* += 1u32;
+}
+
+struct Slot
+where
+    T: Type,
+    quote owner: lift *T,
+{
+    writes: u32,
+}
+
+spec fn changes(slot: *Slot<T, owner>) -> MemoryEffect
+where
+    T :- Tracked,
+    quote owner: lift *T,
+{
+    modify(slot, T.as(Tracked).state(owner))
+}
+
+fn update(slot: *Slot<Counter, owner>)
+where
+    quote owner: lift *Counter,
+    outcomes changes(slot),
+{
+    slot.writes.* += 1u32;
+    owner.value.* += 1u32;
+}
+
+test generic_spec_preserves_its_trait_receiver {
+    var counter = Counter { value: 0u32 }
+    var slot = Slot<Counter, counter.ref> { writes: 0u32 }
+    update(slot.ref);
+    bump(counter.ref);
+    std.panic.assert_eq(counter.value, 2u32);
+    std.panic.assert_eq(slot.writes, 1u32);
+}
+
+const increment: u32 = 9u32;
+
+-- Dynamic quotes have expression slots. The global between them only
+-- contributes an identity. Routing them by raw ordinal mixes up the slots.
+spec fn copy_effects() -> MemoryEffect
+where
+    quote source: lift *u32,
+    quote offset: lift *u32,
+    quote target: lift *u32,
+{
+    read(source, offset) and modify(target)
+}
+
+fn copy_into(dst: *u32, src: *u32)
+where
+    outcomes copy_effects<src, increment.ref, dst>(),
+{
+    dst.* = src.* +% increment;
+}
+
+test spec_replay_keeps_mixed_arguments_in_declaration_order {
+    var input = 12u32;
+    var output = 0u32;
+    copy_into(output.ref, input.ref);
+    std.panic.assert_eq(input, 12u32);
+    std.panic.assert_eq(output, 21u32);
+}
+
+static global_number: u32 = 13u32;
+
+spec fn global_read() -> MemoryEffect
+where quote value: lift *u32
+{
+    read(value)
+}
+
+fn get() -> u32
+where outcomes global_read<global_number.ref>()
+{
+    global_number
+}
+
+test a_global_is_a_quote_without_a_physical_delivery {
+    std.panic.assert_eq(get(), 13u32);
+}
+
+spec fn assign() -> MemoryEffect
+where
+    A: Type,
+    quote source: lift *A,
+    B: Type,
+    quote target: lift *B,
+{
+    read(source) and modify(target)
+}
+
+fn convert(value: *u8, result: *u32)
+where outcomes assign<u8, value, u32, result>()
+{
+    result.* = value.*.as(u32);
+}
+
+test types_do_not_count_as_deliveries {
+    let value = 42u8;
+    var output = 0u32;
+    convert(value.ref, output.ref);
+    std.panic.assert_eq(output, 42u32);
+}
+
+struct Pair { left: *u32, right: *u32 }
+
+fn copy_pair()
+where
+    quote src: lift *u32,
+    quote dst: lift *u32,
+    outcomes copy_effects<src, increment.ref, dst>(),
+{
+    dst.* = src.* +% increment;
+}
+
+test spec_replay_preserves_the_selected_field {
+    var input = 12u32;
+    var output = 0u32;
+    let pair = Pair { left: input.ref, right: output.ref }
+    copy_pair<pair.left, pair.right>();
+    std.panic.assert_eq(input, 12u32);
+    std.panic.assert_eq(output, 21u32);
+}

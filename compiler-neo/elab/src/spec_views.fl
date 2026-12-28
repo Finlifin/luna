@@ -1580,6 +1580,8 @@ struct Invocation {
     target: ExprId,
     func: DeclId,
     args: ExtraSlice,
+    deliveries: ExtraSlice = ExtraSlice.EMPTY,
+    quotes: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     indexed: bool,
 }
 
@@ -1604,7 +1606,23 @@ fn invocation(body: *BodyIr, id: ExprId) -> ?Invocation {
         or .call(.method { member: d, ... }) => d,
         _ => return null,
     }
-    Invocation { target: target, func: decl, args: args, indexed: indexed }
+    let deliveries = call match {
+        .call_witness(w) => w.environments,
+        .call(.general { environments, ... }) => environments,
+        _ => ExtraSlice.EMPTY,
+    }
+    let quotes = callee match {
+        .call(.function { arguments, ... }) => arguments.runtime,
+        _ => luna_pool.RuntimeEnvId.empty,
+    }
+    Invocation {
+        target: target,
+        func: decl,
+        args: args,
+        deliveries: deliveries,
+        quotes: quotes,
+        indexed: indexed,
+    }
 }
 
 fn argument(body: *BodyIr, call: Invocation, slot: usize) -> ?ExprId {
@@ -3345,23 +3363,23 @@ fn expand_selected(
             let head_view = BodyExprView<.body = body> { id: call.target }
             head_view match {
                 .call(.function { arguments, ... }) => {
-                    if arguments.runtime == luna_pool.RuntimeEnvId.empty {
-                        let fn_args = expr_methods.type_arguments(body, arguments.types)!;
-                        if not fn_args.is_empty() {
-                            -- Inherent method calls also use a function head.
-                            -- The pack flattens two lexical frames. Recover
-                            -- the split before replaying either binder.
-                            var binder = sigs.Binder.open(fc, file, call.func)!;
-                            if binder.ref.parent() is parent? do {
-                                impl_frame = witness_impl_frame(fc, file, call.func, parent)!;
-                            }
-                            if impl_frame is frame? do {
-                                return error ElabErr.InvalidCall while fn_args.len() < frame.prefix();
-                            } else {
-                                impl_frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: true }
-                            }
-                            impl_args = fn_args;
+                    -- The static substitution and quote deliveries are independent.
+                    -- A nonempty runtime pack must not hide the type parameters.
+                    let fn_args = expr_methods.type_arguments(body, arguments.types)!;
+                    if not fn_args.is_empty() or not arguments.runtime.is_empty() {
+                        -- Inherent method calls also use a function head.
+                        -- The pack flattens two lexical frames. Recover
+                        -- the split before replaying either binder.
+                        var binder = sigs.Binder.open(fc, file, call.func)!;
+                        if binder.ref.parent() is parent? do {
+                            impl_frame = witness_impl_frame(fc, file, call.func, parent)!;
                         }
+                        if impl_frame is frame? do {
+                            return error ElabErr.InvalidCall while fn_args.len() < frame.prefix();
+                        } else {
+                            impl_frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: true }
+                        }
+                        impl_args = fn_args;
                     }
                 },
                 .call(.method { interface_arguments, method_arguments, ... }) => {
@@ -3720,6 +3738,38 @@ impl:expand_view_body_ops Expressions<fc, OwnerPhase> where quote fc: *Fcu, Owne
         let converted = self.coerce(n, result, output);
         self.spec_depth.* -= 1u32;
         converted
+    }
+
+    -- A function quote is numbered independently of ordinary generic
+    -- arguments. Non-global slots already have checked expressions in the
+    -- outer call. Reuse those expressions without evaluating them again.
+    fn replay_quote(*self, n: HirNode, call: Invocation, hole: TermId) -> !ElabErr ExprId {
+        let body = self.unit.*.body.body;
+        let env = call.quotes;
+        let index = fc.pool.data_of(hole)'bitvec[0..16].as(usize);
+        let atom = fc.pool.env_atom(env, index).ok_or(ElabErr.InvalidCall)!;
+        if atom.global_tag() is tag? do {
+            let decl = DeclId.new(atom.payload_a).ok_or(ElabErr.InvalidDeclaration)!;
+            let stored = self.signature(decl)!;
+            let domain = if atom.kind == .global_addr {
+                fc.pool.alloc_term(RawTermTag.pointer, stored.raw_u32(), .local = self.pt.*.pool_local)
+            } else {
+                stored
+            }
+            let term = fc.pool.alloc_term(tag, atom.payload_a, .local = self.pt.*.pool_local);
+            return self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(domain));
+        }
+        var slot = 0usize;
+        for i in 0usize..index {
+            if not fc.pool.env_atom(env, i).ok_or(ElabErr.InvalidCall)!.is_global() {
+                slot += 1usize;
+            }
+        }
+        return error ElabErr.InvalidCall while slot >= call.deliveries.len_usize();
+        let word = body.extra_slice()[call.deliveries.start_usize() + slot].*;
+        let actual = ExprId.new(word).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while actual.index() >= body.expr_count();
+        actual
     }
 
     -- An override can refer to protocols on the implementation's generic

@@ -1542,6 +1542,34 @@
         "ir_absent": []
       },
       "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_verify_e2e::spec_replay_rejects_writes_to_read_only_quotes",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nconst increment: u32 = 9u32;\n\n-- Dynamic quotes have expression slots. The global between them only\n-- contributes an identity. Routing them by raw ordinal mixes up the slots.\nspec fn copy_effects() -> MemoryEffect\nwhere\n    quote source: lift *u32,\n    quote offset: lift *u32,\n    quote target: lift *u32,\n{\n    read(source, offset) and modify(target)\n}\n\nfn copy_into(dst: *u32, src: *u32)\nwhere\n    outcomes copy_effects<src, increment.ref, dst>(),\n{\n    src.* = 1u32;\n}\n\npub fn main() -> i32 {\n    var input = 12u32;\n    var output = 0u32;\n    copy_into(output.ref, input.ref);\n    input.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
     }
   ]
 }

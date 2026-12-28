@@ -755,6 +755,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     -- read the caller's delivery instead of freezing the
                     -- callee's bound slot in an unrelated scope.
                     if self.spec_call.* is active? do {
+                        if
+                            active.binds_impl
+                                and active.func == self.source_owner()
+                                and not active.quotes.is_empty()
+                                and fc.pool.tag_of(binding) == RawTermTag.hole
+                        {
+                            return self.replay_quote(n, active, binding);
+                        }
                         if active.binds_impl and (fc.pool.tag_of(binding) matches .bound or .bound_large) {
                             let frame = unit.body.body.impl_frame.*.ok_or(ElabErr.InvalidCall)!;
                             let (depth, index, sort) = fc.pool.bound_parts(binding);
