@@ -38,6 +38,8 @@ pattern 变体的模式作用于 base type。对于 enum 表示中的位模式�
 2. **多值集合且不产生绑定 → 单位置载荷元组变体（tuple variant）**：若模式覆盖多个合法编码值且不产生任何命名绑定（如 `at: 0..0xFFFF`、`even: 0bxxxxxxx0`、`at: 0b0 (_: BitVec<7>)`、`any: _`），该变体具有一个类型为 `base_type`（未指定 `base_type` 时为对应位宽的 `BitVec<W>`）的位置载荷，以 `E.at(v)` / `.at(v)` 构造和匹配。构造时校验实参落在该变体的合法编码域内（comptime 拒绝非法值，runtime 越界触发 trap）；需要受检转换时使用 `E.try_from(raw) -> ?E`。
 3. **产生绑定 → 结构体变体（struct variant）**：若模式显式产生命名绑定——无论是整数/位模式上的外层 `as` 绑定（如 `at: (0..0xFFFF) as index`、`low: 0b0001xxxx as raw`）还是位模式中的命名位段（如 `data: 0xA (payload: BitVec<4>)`）——该变体成为命名字段结构体变体，字段名与类型与所产生的绑定一一对应，以 `E.data { payload: 5 }` / `.data { payload }` 构造和匹配。
 
+通过 `*E` 匹配模式变体时，先读取编码，再把匹配成功的载荷按值交给绑定。以 `.data { payload }` 为例，若编码中 `payload` 只有四位，绑定的类型是 `BitVec<4>`。随后改写原枚举，已解码的 `payload` 保留原值。`payload.ref` 取到局部绑定的地址，不能作为依赖原枚举的指针返回。覆盖整个编码字的范围载荷也遵守这项规则。
+
 discrete_tag 使判别布局由所写模式承担，变体区分依赖模式约束的互斥性。不能再附加一个并未声明的 tag 来掩盖编码冲突。
 
 width 约束整个 enum 表示，包括载荷。设置 base type 时，以 base type 的表示约束为准。不能把 width 当作只限制判别字段。

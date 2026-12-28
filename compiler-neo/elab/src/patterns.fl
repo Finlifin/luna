@@ -749,12 +749,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl_meta = fc.metadata(decl)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
-        let is_dst_encoded = if decl_meta.encoding is enc? do { enc.is_dst(fc.pool) } else { false }
-        return error ElabErr.InvalidPattern while borrowed
-            and decl_meta.encoding.is_some()
-            and not is_dst_encoded
-            and not bare
-            and not v.children.is_empty();
+        -- A fixed-width or DST capture is a decoded value. Even a
+        -- pointer to the encoding gives no address to a captured bit range.
+        let project_address = borrowed and decl_meta.encoding.is_none();
         let encoded_positional =
             not named and v.named and kind == .app_tuple and decl_meta.encoding.is_some();
         if not bare and named != v.named and not encoded_positional {
@@ -841,14 +838,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 if not borrowed {
                     self.partial_move(shape, t, child)!;
                 }
-                let field = if borrowed and not is_dst_encoded { self.pointer_to(t) } else { t }
+                let field = if project_address { self.pointer_to(t) } else { t }
                 fields[at].* =
                     self
                         .pattern(
                             child,
                             field,
                             domains,
-                            .projected_address = borrowed and not is_dst_encoded,
+                            .projected_address = project_address,
                         )!;
             }
         }
@@ -6418,23 +6415,39 @@ test view_qualified_str_pointer_enum_and_discrete_tag_bit_patterns {
         err => std.panic.panic("bit_tag failed {} {}", code, err'tag_name),
     }
 
-    -- Negative: matching a bit-packed discrete_tag payload through a pointer cannot
-    -- fabricate a byte-addressed pointer to a sub-byte BitVec payload.
-    let bad_ptr_bit_tag =
+    -- Reading a discriminant and extracting a value are valid. A
+    -- sub-byte capture cannot be matched as an address.
+    let prefix =
         "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
         "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
         "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
         "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
         "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
-        "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } "
-        "fn run(b: *ByteClass) -> bool { b matches .high(_) }";
+        "enum ByteClass { zero = 0x00, high: 0b1 (bits: BitVec<7>), } ";
+    let ptr_bit_tag =
+        std.fmt.format("{}{}", prefix, "fn run(b: *ByteClass) -> bool { b matches .high(_) }");
     std
         .panic
         .assert(
             expr_tests
-                .program(bad_ptr_bit_tag, code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .program(ptr_bit_tag.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches _!,
+        );
+    let bad_ptr_bit_tag =
+        std.fmt.format("{}{}", prefix, "fn run(b: *ByteClass) -> bool { b matches .high(ref bits) }");
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    bad_ptr_bit_tag.as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                    .attrs_protocols = true,
+                )
                 matches error ElabErr.InvalidPattern,
         );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2226.number);
 }
 
 test deferred_error_pattern_unwraps_inner_qualified_error_rows_and_preserves_borrow_safety {

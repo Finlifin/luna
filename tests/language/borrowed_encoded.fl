@@ -1,0 +1,102 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8usize)
+^attrs.layout.discrete_tag
+enum ByteClass {
+    low: 0b0 (bits: BitVec<7>),
+    high: 0b1 (bits: BitVec<7>),
+}
+
+fn value(p: *ByteClass) -> u32 {
+    p match {
+        .low { bits } => bits.as(u32),
+        .high { bits } => 128u32 + bits.as(u32),
+    }
+}
+
+fn high(p: *ByteClass) -> u32 {
+    let .high { bits } = p else { return 0u32; }
+    bits.as(u32)
+}
+
+test encoded_fields_decode_by_value_in_borrowed_patterns {
+    var lo = 23u8.as(ByteClass);
+    var hi = 242u8.as(ByteClass);
+    std.panic.assert_eq(value(lo.ref), 23u32);
+    std.panic.assert_eq(value(hi.ref), 242u32);
+    std.panic.assert_eq(high(lo.ref), 0u32);
+    std.panic.assert_eq(high(hi.ref), 114u32);
+}
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16usize)
+enum SlotId {
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
+}
+
+fn read_slot(id: *SlotId) -> u16 {
+    id match {
+        .invalid => 13u16,
+        .at(index) => index,
+    }
+}
+
+test borrowed_range_payload_reads_the_complete_word {
+    var usable = SlotId.at(65534u16);
+    var bad = SlotId.invalid;
+    std.panic.assert_eq(read_slot(usable.ref), 65534u16);
+    std.panic.assert_eq(read_slot(bad.ref), 13u16);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8usize)
+^attrs.layout.discrete_tag
+enum Header {
+    split: 0b0 (first: BitVec<3>)(last: BitVec<4>),
+    single: 0b1 (last: BitVec<7>),
+}
+
+struct Frame {
+    status: u32,
+    header: Header,
+}
+
+fn pack(f: *Frame) -> u32 {
+    let { header, ... } = f;
+    header match {
+        .split { first, last } => 16u32 * first.as(u32) + last.as(u32),
+        .single { last } => 128u32 + last.as(u32),
+    }
+}
+
+test decoded_fields_under_a_borrowed_record {
+    var f = Frame { status: 0u32, header: 0u8.as(Header) }
+    for n in 0u32..256u32 {
+        f.header = n.as(u8).as(Header);
+        std.panic.assert_eq(pack(f.ref), n);
+    }
+}
+
+fn nested(f: *Frame) -> u32 {
+    f match {
+        { header: .split { first, last }, ... } => 16u32 * first.as(u32) + last.as(u32),
+        { header: .single { last }, ... } => 128u32 + last.as(u32),
+    }
+}
+
+fn observed_before_write(h: *Header) -> u32 {
+    let .single { last } = h else { return 0u32; }
+    h.* = 0u8.as(Header);
+    last.as(u32)
+}
+
+test decoded_fields_do_not_borrow_a_bit_range {
+    var f = Frame { status: 0u32, header: 0x76u8.as(Header) }
+    std.panic.assert_eq(nested(f.ref), 0x76u32);
+    f.header = 0xBFu8.as(Header);
+    std.panic.assert_eq(nested(f.ref), 0xBFu32);
+    std.panic.assert_eq(observed_before_write(f.header.ref), 0x3Fu32);
+    std.panic.assert_eq(nested(f.ref), 0u32);
+}

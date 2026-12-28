@@ -38,6 +38,20 @@ test pointer_read_requires_a_declared_footprint {
     );
 }
 
+test decoded_enum_captures_have_their_own_storage {
+    let decl =
+        "^attrs.layout.base_type(u8) ^attrs.layout.width(8usize) ^attrs.layout.discrete_tag "
+        "enum ByteClass { low: 0b0 (bits: BitVec<7>), high: 0b1 (bits: BitVec<7>), } "
+        "derive Clone, Copy for ByteClass; ";
+    let invalid = "pub fn decode(p: *ByteClass) -> &p ?*BitVec<7> { let .high { bits } = ";
+    let valid = "pub fn decode(p: *ByteClass) -> ?BitVec<7> { let .high { bits } = ";
+    for subject in ["p", "p.*"] {
+        let bad = std.fmt.format("{}{}{}{}", decl, invalid, subject, " else { return null; } bits.ref }");
+        let good = std.fmt.format("{}{}{}{}", decl, valid, subject, " else { return null; } bits }");
+        repair(7306u16, bad.as_str(), good.as_str(), .sysroot = "library");
+    }
+}
+
 test static_operands_of_runtime_calls_use_their_declared_phase {
     let prefix =
         "fn use_symbols(comptime .reads:meta.List<Symbol> = []) -> usize { "

@@ -456,6 +456,14 @@ impl:control Lower {
                     payload
                 }
                 return member while not borrowed;
+                if variant {
+                    let decl = DeclId.new(part.owner).ok_or(invalid)!;
+                    let meta = fc.metadata(decl)! {
+                        _ => return error invalid,
+                    }
+                    return member while meta.encoding.is_some();
+                }
+                let pool = self.fc.*.pool;
                 let ptr = pool.alloc_term(RawTermTag.pointer, member.core.raw_u32());
                 return pool
                     .try_instantiate(TypeRef.with_env(ptr, member.env), Slice<TypeRef>.empty())

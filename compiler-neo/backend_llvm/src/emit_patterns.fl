@@ -185,11 +185,18 @@ impl:patterns Writer {
             direct = m.pool.*.tag_of(kind) != RawTermTag.record;
             if borrowed {
                 return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
-                    or decl.encoding.is_some()
                     or kind_of(v) != .pointer;
-                base =
-                    emit_fn
-                        .pointer(self.ir.at_offset(addr_of(v), m.layout(owner)!.tagged_payload_offset()));
+                if decl.encoding is repr? do {
+                    let raw = self.encoded_at(v, repr, target)!;
+                    base = self.variant_payload(raw, owner, target, kind)!;
+                    borrowed = false;
+                } else {
+                    base =
+                        emit_fn
+                            .pointer(
+                                self.ir.at_offset(addr_of(v), m.layout(owner)!.tagged_payload_offset()),
+                            );
+                }
             } else {
                 base = self.variant_payload(v, owner, target, kind)!;
             }

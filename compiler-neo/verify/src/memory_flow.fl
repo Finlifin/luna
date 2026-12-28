@@ -239,6 +239,7 @@ impl:origins Analysis {
         }
         var address = borrowed;
         var variant_indirect = false;
+        var decoded = false;
         var record_indirect = false;
         var variant_owner = Place { root: .param, ordinal: 0u32 }
         if node.op matches .record or .anon_record {
@@ -260,6 +261,20 @@ impl:origins Analysis {
                 }
                 let tag_path = BorrowedPath { owner: variant_owner, value: variant_owner }
                 self.payload_origin(graph, source, tag_path, null)!;
+            }
+            if node.children > 0usize {
+                let raw = self.body.*.pat_data(pattern).ok_or(VerifyErr.CfgMalformed)!;
+                let decl = luna_base.DeclId.new(raw.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+                let meta = self.fc.*.metadata(decl)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                -- Captures are decoded into independent local slots,
+                -- whether the selector is borrowed or explicitly loaded.
+                if meta.encoding.is_some() {
+                    decoded = true;
+                    variant_indirect = false;
+                    address = null;
+                }
             }
             subject = null;
         } else if node.op matches .optional_present or .optional_absent or .error_result {
@@ -307,7 +322,7 @@ impl:origins Analysis {
                 self.address(graph, source, source, storage, 0u32)!;
                 graph.payload_view(storage, field, source)!;
             }
-            let t = body.locals_slice()[local.index()].ty.*;
+            let t = self.body.*.locals_slice()[local.index()].ty.*;
             let preserves_sum_view =
                 unwrapped_sum
                     and address.is_none()
@@ -395,7 +410,9 @@ impl:origins Analysis {
                 next_unwrapped_sum = false;
             }
             var field = payload;
-            if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
+            if decoded {
+                field = null;
+            } else if node.op == luna_body_ir.RawPatOp.variant_op and payload.is_none() {
                 field = i.as(u32);
             }
             self
