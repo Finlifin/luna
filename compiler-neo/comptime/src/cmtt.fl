@@ -48,6 +48,8 @@ pub struct CodeWitness {
     -- Zero denotes the active body or a published declaration. Private
     -- instances of one declaration may have distinct fragment roots.
     pub source_slot: u32 = 0u32,
+    source_instance: ?TermId = null,
+    impl_prefix: usize = 0usize,
     pub form: CodeForm = .fragment,
     pub owner: DeclId,
     pub root: u32,
@@ -77,6 +79,18 @@ impl SplicePlan {
 }
 
 impl CodeWitness {
+    -- A generic source body remains shared. Apply only its lexical
+    -- instance here, leaving ordinary generator snapshots to the caller.
+    pub fn source_type(*self, pool: *SemanticPool, t: TypeRef) -> !ComptimeErr TypeRef
+    where
+        outcomes read(self) and pool.write_outcomes(std.mem.DefaultAllocator.default),
+    {
+        let instance? = self.source_instance.* else { return t; }
+        return error ComptimeErr.InvalidBody while not pool.contains(t.core);
+        return t while pool.tag_of(t.core) == RawTermTag.primitive;
+        kernel.specialize_instance(pool, instance, self.impl_prefix.*, t, null)
+    }
+
     -- After expression substitution the fragment owns fresh locals and
     -- contains the captured constants. Only the declared runtime ports
     -- survive. Keep their original names and check every relocated type.
@@ -471,9 +485,31 @@ impl:code Vm {
             }
         }
 
+        let source_slot = self.arena.data.get(row.words + 5usize).unwrap();
+        var instance: ?TermId = null;
+        var prefix = 0usize;
+        if row.count != 0usize {
+            return error ComptimeErr.InvalidQuote while row.count != 2usize or source_slot != 0u32;
+            let key? = self.arena.fields.get(row.fields).unwrap() else {
+                return error ComptimeErr.InvalidQuote;
+            }
+            let count? = self.arena.fields.get(row.fields + 1usize).unwrap() else {
+                return error ComptimeErr.InvalidQuote;
+            }
+            let frozen = key.as_term_id().ok_or(ComptimeErr.InvalidQuote)!;
+            let layout = kernel.InstanceLayout.read(pool, frozen).ok_or(ComptimeErr.InvalidQuote)!;
+            let split = count.as_u64().ok_or(ComptimeErr.InvalidQuote)!;
+            return error ComptimeErr.InvalidQuote while layout.owner != owner
+                or split > layout.count.as(u64);
+            prefix = split.as(usize);
+            instance = frozen;
+        }
+
         CodeWitness {
             owner: owner,
-            source_slot: self.arena.data.get(row.words + 5usize).unwrap(),
+            source_slot: source_slot,
+            source_instance: instance,
+            impl_prefix: prefix,
             root: row.aux,
             is_pattern: row.kind == ArenaObjKind.PATTERN,
             ty: ty,
@@ -609,6 +645,8 @@ impl:code Vm {
             }
         }
 
+        -- Invocation-private source slots already contain specialized IR.
+        let retain_instance = f.instance.is_some() and tail[5usize].* == 0u32;
         let v =
             self
                 .arena
@@ -616,11 +654,16 @@ impl:code Vm {
                     if pattern { ArenaObjKind.PATTERN } else { ArenaObjKind.CODE },
                     ty,
                     root,
-                    0usize,
+                    retain_instance.select(2usize, 0usize),
                     tail.len(),
                 )!;
         let row = self.arena.row(v)!;
         self.arena.data[row.words].* = owner;
+        if retain_instance {
+            self.arena.fields[row.fields].* = ComptimeVal.from_term_id(f.instance.unwrap());
+            self.arena.fields[row.fields + 1usize].* =
+                ComptimeVal.from_u64(f.impl_prefix.as(u64)).ok_or(ComptimeErr.InvalidQuote)!;
+        }
 
         for j in 1usize..tail.len() {
             self.arena.data[row.words + j].* = tail[j].*;
@@ -1056,6 +1099,8 @@ test quote_packet_instantiates_port_and_result_in_both_tiers {
                 if k == 0usize {
                     let captured = fragment.unwrap();
                     std.panic.assert_eq(captured.result, actual);
+                    let source = captured.ref.source_type(pool.ref, data.ty).unwrap();
+                    std.panic.assert_eq(source.core, actual);
                     std.panic.assert_eq(captured.ports.get(0usize).unwrap().ty.core, actual);
                 } else {
                     std.panic.assert(fragment matches error ComptimeErr.InvalidQuote);

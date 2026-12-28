@@ -1130,12 +1130,15 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Type values captured during construction are immutable semantic
     -- identities. Runtime locals and open outer binders cannot supply them.
     fn captured_type(*self, proof: *CodeWitness, t: TypeRef) -> !ElabErr TypeRef {
-        let core = self.captured_core(proof, t.core, 0u32, 0u32)!;
+        let instantiated = proof.source_type(fc.pool, t)! {
+            _ => return error ElabErr.InvalidType,
+        }
+        let core = self.captured_core(proof, instantiated.core, 0u32, 0u32)!;
         return error ElabErr.InvalidType while core != t.core
             and t.has_runtime_env()
             and (fc.pool.tag_of(t.core) matches .bound or .bound_large);
-        return t while core == t.core;
-        self.reduce_type_call(TypeRef.with_env(core, t.env))
+        return instantiated while core == t.core;
+        self.reduce_type_call(TypeRef.with_env(core, instantiated.env))
     }
 
     -- Sparse type snapshots close references to the generator without
@@ -1742,8 +1745,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let src = self.source.*;
         let binding = BodyExprView<.body = src> { id: code }
         let .local_read(slot) = binding else { return error ElabErr.InvalidExpression; }
-        let witness = self.witness.*;
-        return error ElabErr.InvalidExpression while witness.splice_slot.* != slot;
+        return error ElabErr.InvalidExpression while self.witness.*.splice_slot.* != slot;
         var actuals = Vec<CodePort>.new();
         for i in 0usize..ports.len_usize() / 2usize {
             let at = ports.start_usize() + 2usize * i;
@@ -1753,8 +1755,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let actual = self.dest.*.body.locals_slice()[local.index()].ty.*;
             actuals.push(CodePort { name: key, local: local, ty: actual });
         }
+        let raw = self.source.*.ty_of(code).ok_or(ElabErr.InvalidType)!;
+        let obligation = self.caller.*.captured_type(self.witness.*, raw)!;
         let child? = self.witness.*.nested.get_ref(0usize) else { return error ElabErr.InvalidExpression; }
-        let obligation = self.source.*.ty_of(code).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while obligation.has_runtime_env()
             or not fc.pool.code_capture_accepts(child.ty.*, obligation.core)
             or (result.core != TermId.ty_any
@@ -1933,6 +1936,19 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         dest.rollback(mark);
         let term = result!;
         dest.push_expr(RawOp.comptime_value, term.raw_u32().as(u64), t, .span = self.span.*)
+    }
+
+    -- Type packets and evidence are in the same lexical frame as the
+    -- expressions they describe. Rebuild their arguments before rehoming
+    -- the ranges, including comptime values embedded in generic types.
+    fn captured_arguments(*self, span: ExtraSlice) -> !ElabErr Vec<TypeRef> {
+        var args = expr_methods.type_arguments(self.source.*, span)!;
+        for i in 0usize..args.len() {
+            let original = args.get(i).unwrap();
+            let actual = self.caller.*.captured_type(self.witness.*, original)!;
+            args.set(i, actual);
+        }
+        args
     }
 
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
@@ -2133,31 +2149,31 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 -- Cold offsets are relative to the generator. Only closed
                 -- substitutions can cross frames without runtime delivery.
                 return error ElabErr.InvalidCall while not arguments.runtime.is_empty();
-                let types = expr_methods.type_arguments(src, arguments.types)!;
+                let types = self.captured_arguments(arguments.types)!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.word(types.len().as(u32)));
                 words.push(.env(arguments.runtime));
                 for i in 0usize..types.len() {
-                    let actual = self.caller.*.captured_type(self.witness.*, types.get(i).unwrap())!;
+                    let actual = types.get(i).unwrap();
                     return error ElabErr.InvalidCall while actual.has_runtime_env();
                     words.push(.ty(actual));
                 }
                 return self.packet(op, .decl(decl), words.as_slice(), t);
             },
             .call(.method { member, iface, subject, interface_arguments, method_arguments }) => {
-                let args = expr_methods.type_arguments(src, interface_arguments)!;
+                let args = self.captured_arguments(interface_arguments)!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.decl(iface));
                 words.push(.word(args.len().as(u32)));
                 if method_arguments is extra? do {
                     words.push(.word(extra.len() / 2u32));
                 }
-                words.push(.ty(subject));
+                words.push(.ty(self.caller.*.captured_type(self.witness.*, subject)!));
                 for i in 0usize..args.len() {
                     words.push(.ty(args.get(i).unwrap()));
                 }
                 if method_arguments is extra? do {
-                    let types = expr_methods.type_arguments(src, extra)!;
+                    let types = self.captured_arguments(extra)!;
                     for i in 0usize..types.len() {
                         words.push(.ty(types.get(i).unwrap()));
                     }
@@ -2347,13 +2363,8 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidCall while original != member
             or abstract != proof.subject
             or iface != proof.trait_decl;
-        let suffix =
-            expr_methods.type_arguments(self.source.*, method_arguments.ok_or(ElabErr.InvalidCall)!)!;
-        let originals = expr_methods.type_arguments(self.source.*, interface_arguments)!;
-        var args = Vec<TypeRef>.new();
-        for i in 0usize..originals.len() {
-            args.push(caller.captured_type(self.witness.*, originals.get(i).unwrap())!);
-        }
+        let suffix = self.captured_arguments(method_arguments.ok_or(ElabErr.InvalidCall)!)!;
+        let args = self.captured_arguments(interface_arguments)!;
         let unit = caller.unit.*;
         let slot =
             WitnessIdx.new(self.dest.*.body.witnesses_slice().len().as(u32)).ok_or(ElabErr.InvalidCall)!;
@@ -2400,7 +2411,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             words.push(.ty(args.get(i).unwrap()));
         }
         for i in 0usize..suffix.len() {
-            words.push(.ty(caller.captured_type(self.witness.*, suffix.get(i).unwrap())!));
+            words.push(.ty(suffix.get(i).unwrap()));
         }
         let emitted = self.packet(RawOp.trait_method, .decl(target), words.as_slice(), sig)!;
         self.cache[method.index()].* = emitted;
@@ -2411,7 +2422,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Local addresses refer to the fragment's renamed runtime slots.
     fn import_witness(*self, call: luna_body_ir.WitnessCall) -> !ElabErr WitnessIdx {
         let src = self.source.*;
-        let proof = src.witness_of(call.witness).ok_or(ElabErr.InvalidCall)!;
+        var proof = src.witness_of(call.witness).ok_or(ElabErr.InvalidCall)!;
         if proof.kind is .dependent_member(member) do {
             return self.select_captured(call, proof, member);
         }
@@ -2421,7 +2432,8 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if proof.kind matches .caller_assumption(_) {
             return self.select_captured(call, proof, null);
         }
-        let types = expr_methods.type_arguments(src, proof.impl_subst)!;
+        proof.subject = self.caller.*.captured_type(self.witness.*, proof.subject)!;
+        let types = self.captured_arguments(proof.impl_subst)!;
         var deliveries = Vec<luna_body_ir.RuntimeDelivery>.new();
         let range = proof.env_deliveries;
         for i in range.start_usize()..range.end_usize() {

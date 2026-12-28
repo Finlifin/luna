@@ -54,6 +54,68 @@ impl InstanceLayout {
     }
 }
 
+-- VM execution and replay share the same lexical instance. Neither
+-- path consults generator-local storage during this substitution.
+fn specialize_instance(
+    pool: *SemanticPool,
+    instance: TermId,
+    prefix: usize,
+    value: TypeRef,
+    cache: ?*PoolLocal,
+) -> !ComptimeErr TypeRef
+where
+    outcomes pool.substitute_outcomes(std.mem.DefaultAllocator.default, cache),
+{
+    let layout = InstanceLayout.read(pool, instance).ok_or(ComptimeErr.InvalidBody)!;
+    let n = layout.count;
+    var small = Array<TypeRef, 4usize>.from_repeat(TypeRef.pure_core(TermId.ty_void));
+    let inline_args = small.as_slice();
+    var spill = Vec<TypeRef>.new();
+    if n > inline_args.len() {
+        spill.reserve(n);
+    }
+    for j in 0usize..n {
+        let t =
+            TermId
+                .from_raw(pool.extra_word(instance, j + layout.start).unwrap())
+                .ok_or(ComptimeErr.InvalidBody)!;
+        return error ComptimeErr.InvalidBody while not pool.contains(t);
+        if n <= inline_args.len() {
+            inline_args[j].* = TypeRef.pure_core(t);
+        } else {
+            spill.push(TypeRef.pure_core(t));
+        }
+    }
+    let args = if n <= inline_args.len() { inline_args.slice(0usize, n).unwrap() } else { spill.as_slice() }
+
+    -- The lexical impl and the method both number their first
+    -- parameter zero. Instantiate each at its own binder depth.
+    if prefix == 0usize {
+        pool
+            .try_instantiate(
+                value,
+                args,
+                .receiver = layout.receiver,
+                .local = cache,
+            )
+            .unwrap()
+    } else {
+        let parent = args.slice(0usize, prefix).ok_or(ComptimeErr.InvalidBody)!;
+        let local = args.slice(prefix, n).ok_or(ComptimeErr.InvalidBody)!;
+        let inner =
+            pool
+                .try_instantiate(
+                    value,
+                    parent,
+                    .receiver = layout.receiver,
+                    .under = 1u32,
+                    .local = cache,
+                )
+                .unwrap();
+        pool.try_instantiate(inner, local, .local = cache).unwrap()
+    }
+}
+
 struct Frame {
     impl_prefix: usize = 0usize,
     instance: ?TermId = null,
@@ -535,58 +597,14 @@ impl Vm {
             .* while hit.term.* == term
             and hit.instance.* == instance
             and hit.impl_prefix.*.as(usize) == f.impl_prefix;
-        let layout = InstanceLayout.read(pool, instance).ok_or(ComptimeErr.InvalidBody)!;
-        let n = layout.count;
-        var small = Array<TypeRef, 4usize>.from_repeat(TypeRef.pure_core(TermId.ty_void));
-        let inline_args = small.as_slice();
-        var spill = Vec<TypeRef>.new();
-        if n > inline_args.len() {
-            spill.reserve(n);
-        }
-        for j in 0usize..n {
-            let t =
-                TermId
-                    .from_raw(pool.extra_word(instance, j + layout.start).unwrap())
-                    .ok_or(ComptimeErr.InvalidBody)!;
-            return error ComptimeErr.InvalidBody while not pool.contains(t);
-            if n <= inline_args.len() {
-                inline_args[j].* = TypeRef.pure_core(t);
-            } else {
-                spill.push(TypeRef.pure_core(t));
-            }
-        }
-        let args = if n <= inline_args.len() {
-            inline_args.slice(0usize, n).unwrap()
-        } else {
-            spill.as_slice()
-        }
-
-        -- The lexical impl and the method both number their first
-        -- parameter zero. Instantiate each at its own binder depth.
-        let actual = if f.impl_prefix == 0usize {
-            pool
-                .try_instantiate(
-                    TypeRef.pure_core(term),
-                    args,
-                    .receiver = layout.receiver,
-                    .local = self.pool_local.*,
-                )
-                .unwrap()
-        } else {
-            let parent = args.slice(0usize, f.impl_prefix).ok_or(ComptimeErr.InvalidBody)!;
-            let local = args.slice(f.impl_prefix, n).ok_or(ComptimeErr.InvalidBody)!;
-            let inner =
-                pool
-                    .try_instantiate(
-                        TypeRef.pure_core(term),
-                        parent,
-                        .receiver = layout.receiver,
-                        .under = 1u32,
-                        .local = self.pool_local.*,
-                    )
-                    .unwrap();
-            pool.try_instantiate(inner, local, .local = self.pool_local.*).unwrap()
-        }
+        let actual =
+            specialize_instance(
+                pool,
+                instance,
+                f.impl_prefix,
+                TypeRef.pure_core(term),
+                self.pool_local.*,
+            )!;
         return error ComptimeErr.EscapingReference while actual.has_runtime_env();
 
         -- A successful split bounds impl_prefix by the u32 argument count.

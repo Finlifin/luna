@@ -1,0 +1,70 @@
+use std.prelude.*;
+use meta.{compose_branch, compose_seq}
+
+struct Buffer where N: usize {
+    data: Array<u32, N>,
+}
+
+comptime fn checked_update(index: usize) -> < dst: *Buffer<N> |- bool >
+where N: usize
+{
+    let ready: < dst: *Buffer<N> |- bool > = '(dst.data[index].* == 41u32);
+    let set: < dst: *Buffer<N> |- void > = '(do { dst.data[index].* = 42u32; });
+    let done: < dst: *Buffer<N> |- bool > = '(true);
+    let skip: < dst: *Buffer<N> |- bool > = '(false);
+    compose_branch(ready, compose_seq(set, done), skip)
+}
+
+test composed_generic_ports_preserve_their_instance_and_runtime_binding {
+    var one = Buffer<1usize> { data: [41u32] }
+    var two = Buffer<2usize> { data: [17u32, 41u32] }
+    const left = checked_update<1usize>(0usize);
+    const right = checked_update<2usize>(1usize);
+    let a = one.ref;
+    let b = two.ref;
+    let first = ~[dst = a]<left>;
+    let second = ~[dst = b]<right>;
+    let again = ~[dst = a]<left>;
+    std.panic.assert(first and second and not again);
+    std.panic.assert_eq(one.data[0usize].*, 42u32);
+    std.panic.assert_eq(two.data[0usize].*, 17u32);
+    std.panic.assert_eq(two.data[1usize].*, 42u32);
+}
+
+comptime fn read_value(index: usize) -> < src: *Buffer<N> |- u32 >
+where N: usize
+{
+    '(src.data[index].*)
+}
+
+test replay_instantiates_types_inside_a_generic_source_body {
+    var values = Buffer<2usize> { data: [9u32, 21u32] }
+    const read = read_value<2usize>(1usize);
+    let ptr = values.ref;
+    let got = ~[src = ptr]<read>;
+    std.panic.assert_eq(got, 21u32);
+}
+
+comptime fn prepend_write(index: usize, next: < dst: *Buffer<N> |- R >) -> < dst: *Buffer<N> |- R >
+where N: usize, R: Type
+{
+    let write: < dst: *Buffer<N> |- void > = '(do { dst.data[index].* = 37u32; });
+    compose_seq(write, next)
+}
+
+comptime fn update_then_read(index: usize) -> < dst: *Buffer<N> |- u32 >
+where N: usize
+{
+    let read: < dst: *Buffer<N> |- u32 > = '(dst.data[index].*);
+    prepend_write<N, u32>(index, read)
+}
+
+test replay_specializes_index_evidence_in_a_nested_generator {
+    var values = Buffer<2usize> { data: [9u32, 21u32] }
+    const update = update_then_read<2usize>(1usize);
+    let ptr = values.ref;
+    let got = ~[dst = ptr]<update>;
+    std.panic.assert_eq(got, 37u32);
+    std.panic.assert_eq(values.data[0usize].*, 9u32);
+    std.panic.assert_eq(values.data[1usize].*, 37u32);
+}
