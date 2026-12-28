@@ -1597,6 +1597,60 @@ where
 }
 
 #[test]
+fn forwarded_allocation_uses_known_members_of_a_mixed_view() {
+    let dir = fresh_temp_dir("mixed-allocation-union");
+    let source = r#"use std.prelude.*;
+struct Pair { left: Vec<u8>, right: Vec<u8>, marker: *u32 }
+impl Pair {
+    spec fn storage(*self) -> MemoryView {
+        union_view(self.marker.*'refcell, self.right.buffer())
+    }
+}
+fn accept(view: Slice<u8>, dst: *Vec<u8>)
+where requires separated(dst.buffer(), view)
+{}
+fn relay(src: *Pair, dst: *Pair)
+where requires separated(dst.left.buffer(), src.storage())
+{
+    accept(src.right.as_slice(), dst.left);
+}
+"#;
+    for (name, valid) in [
+        ("after", source.to_string()),
+        (
+            "before",
+            source.replace(
+                "self.marker.*'refcell, self.right.buffer()",
+                "self.right.buffer(), self.marker.*'refcell",
+            ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &valid);
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+    for (name, invalid) in [
+        (
+            "sibling",
+            source.replace("src.right.as_slice()", "src.left.as_slice()"),
+        ),
+        (
+            "destination",
+            source.replace("as_slice(), dst.left", "as_slice(), dst.right"),
+        ),
+        (
+            "partial",
+            source.replace("self.right.buffer()", "self.right.sub_view(1usize, 2usize)"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn forwarded_allocation_proof_is_specific_to_both_field_paths() {
     let dir = fresh_temp_dir("owned-buffer-relay");
     let source = r#"use std.prelude.*;

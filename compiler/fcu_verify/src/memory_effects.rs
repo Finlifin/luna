@@ -19588,15 +19588,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
                 let mut buffers = SmallVec::new();
-                if self.collect_spec_alloc_field_paths(
+                self.collect_spec_alloc_field_paths(
                     self.body,
                     view,
                     &mut FxHashMap::default(),
                     &mut SmallVec::new(),
                     &mut buffers,
                     0,
-                ) && !buffers.is_empty()
-                {
+                );
+                if !buffers.is_empty() {
                     let mut regions = Vec::new();
                     self.range_views(self.body, allocation, true, 0, &mut regions);
                     for (slot, field) in buffers {
@@ -22766,6 +22766,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         None
     }
 
+    // Return whether these paths describe the entire view. A separation
+    // assumption can use each known union member independently. Consumers
+    // that must cover a callee requirement or a kill need the complete set.
     fn collect_spec_alloc_field_paths(
         &mut self,
         body: BodyIrRef<'_>,
@@ -22793,9 +22796,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Return(result) => {
                 self.collect_spec_alloc_field_paths(body, result, let_inits, active, out, depth + 1)
             }
-            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => items.iter().all(|it| {
-                self.collect_spec_alloc_field_paths(body, it, let_inits, active, out, depth + 1)
-            }),
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
+                let mut complete = true;
+                for item in items.iter() {
+                    complete &= self.collect_spec_alloc_field_paths(
+                        body,
+                        item,
+                        let_inits,
+                        active,
+                        out,
+                        depth + 1,
+                    );
+                }
+                complete
+            }
             ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
                 let args = view_call_args(body, expr);
                 if let Some(decl) = extract_direct_callee_decl(body, callee) {
@@ -22803,16 +22817,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         return true;
                     }
                     if Some(decl) == self.pt.fcu.protocols.union_view {
-                        return args.iter().all(|&(_, a)| {
-                            self.collect_spec_alloc_field_paths(
+                        let mut complete = true;
+                        for (_, a) in args {
+                            complete &= self.collect_spec_alloc_field_paths(
                                 body,
                                 a,
                                 let_inits,
                                 active,
                                 out,
                                 depth + 1,
-                            )
-                        });
+                            );
+                        }
+                        return complete;
                     }
                 }
                 let Some((target_decl, spec_arc)) =
@@ -22847,7 +22863,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     depth + 1,
                 );
                 active.pop();
-                if !ok || child_paths.is_empty() {
+                if child_paths.is_empty() {
                     return false;
                 }
                 for (child_slot, child_proj) in child_paths {
@@ -22866,7 +22882,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         out.push((caller_slot, combined));
                     }
                 }
-                true
+                ok
             }
             _ => false,
         }
