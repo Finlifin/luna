@@ -1229,7 +1229,12 @@ where
                 effect_synth.ref,
             )! {
                 e => {
-                    let dmsg = std.fmt.format("lower_unit_structured failed: {}", e'tag_name);
+                    let dmsg = e match {
+                        .InvalidLowering => std.fmt.format("lower_unit_structured failed: InvalidLowering"),
+                        .VerificationFailed(fe) => std
+                            .fmt
+                            .format("lower_unit_structured verify_flow_graph failed: {}", fe'tag_name),
+                    }
                     return error codegen.failure(fc, u.key.decl.*, "FlowIR lowering", dmsg.as_str());
                 },
             }

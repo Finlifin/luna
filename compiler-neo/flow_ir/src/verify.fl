@@ -198,7 +198,7 @@ fn scalar_carrier_class(term: TermId) -> u8 {
     }
 }
 
-fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> bool {
+pub fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> bool {
     let actual? = actual_opt else { return true; }
     let actual_term = actual.term();
     if actual_term == expected_term {

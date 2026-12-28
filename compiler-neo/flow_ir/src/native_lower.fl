@@ -1876,7 +1876,7 @@ impl FlowLowerer {
 
         self.flush_all_regions()!;
         verify_flow_graph(self.graph)! {
-            _ => return error LoweringErr.InvalidLowering,
+            e => return error LoweringErr.VerificationFailed(e),
         }
     }
 }

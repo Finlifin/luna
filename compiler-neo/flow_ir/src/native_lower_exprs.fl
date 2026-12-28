@@ -61,6 +61,7 @@ use ops.{
     pack_agg_field_desc,
 }
 use std.prelude.*;
+use verify.types_compatible;
 
 fn canonicalize_const_int(term: TermId, raw: u64) -> u64 {
     when {
@@ -837,6 +838,11 @@ impl:exprs FlowLowerer {
         if src_term == TermId.ty_bool and dst_term != TermId.ty_bool {
             let m = self.emit_const_int(rid, ty, 1u64, span);
             return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, cur, m, span, inst);
+        }
+        -- Preserve exact carrier type across zero-cost bit reinterpretations
+        -- (e.g. `u64'bitvec.as(f64)`, `f64'bitvec.as(u64)`, `bv1.as(bool)`).
+        if not types_compatible(dst_term, self.graph.value_type(cur)) {
+            return self.emit_scalar_conv(rid, FlowScalarConvKind.identity, ty, cur, span, inst);
         }
         cur
     }

@@ -69,6 +69,7 @@ unsafe impl Sync for SplErr {}
 -- Failure to represent an IIR operation or its concrete layout in Flow IR.
 pub enum LoweringErr {
     InvalidLowering,
+    VerificationFailed(FlowErr),
 }
 
 derive Clone, Copy, Eq, Debug for LoweringErr;
