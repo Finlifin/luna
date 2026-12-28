@@ -1120,10 +1120,23 @@ struct Forward {
     no: Cases,
 }
 
-fn skip_recipe_projection(words: Slice<u32>, at: usize) -> ?usize {
+fn direct_input(inputs: Slice<Place>, ordinal: u32) -> bool {
+    let p? = inputs.get(ordinal.as(usize)) else { return false; }
+    p == Place { root: .param, ordinal: ordinal }
+}
+
+fn skip_recipe_projection(
+    words: Slice<u32>,
+    at: usize,
+    .forwarded: ?Slice<Place> = null,
+) -> ?usize {
     return null while at + 3usize > words.len();
     let depth = words[at + 2usize].*;
     return null while depth > Place.MAX_DEPTH;
+    if forwarded is inputs? do {
+        return null while depth != 0u32 or words[at + 1usize].* == u32.MAX
+            or not direct_input(inputs, words[at].*);
+    }
     let next = at + 3usize + depth.as(usize);
     return null while next > words.len();
     next
@@ -1144,37 +1157,68 @@ fn skip_recipe_limit(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
     skip_recipe_condition(words, p3 + 1usize, depth + 1u32)
 }
 
-fn skip_recipe_operand(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
+fn skip_recipe_operand(
+    words: Slice<u32>,
+    at: usize,
+    depth: u32,
+    .forwarded: ?Slice<Place> = null,
+) -> ?usize {
     return null while depth >= 64u32;
     let tag = words.get(at)?;
+    if forwarded is inputs? do {
+        -- Bound type slots and frozen terms refer to the declaring binder.
+        -- Their numeric identities alone cannot prove substitution.
+        return null while tag > 3u32;
+        return null while tag == 0u32 and not direct_input(inputs, words.get(at + 1usize)?);
+    }
     tag match {
         0u32 or 5u32 => if at + 2usize <= words.len() { at + 2usize } else { null },
         1u32 => if at + 5usize <= words.len() { at + 5usize } else { null },
-        2u32 => skip_recipe_projection(words, at + 1usize),
+        2u32 => skip_recipe_projection(words, at + 1usize, .forwarded = forwarded),
         3u32 => {
-            let p1 = skip_recipe_projection(words, at + 1usize)?;
-            skip_recipe_projection(words, p1)
+            let p1 = skip_recipe_projection(words, at + 1usize, .forwarded = forwarded)?;
+            skip_recipe_projection(words, p1, .forwarded = forwarded)
         },
         4u32 or 10u32 => if at + 3usize <= words.len() { at + 3usize } else { null },
         6u32 => skip_recipe_limit(words, at + 1usize, depth + 1u32),
         7u32 => {
             let p1 = skip_recipe_limit(words, at + 1usize, depth + 1u32)?;
-            skip_recipe_projection(words, p1)
+            skip_recipe_projection(words, p1, .forwarded = forwarded)
         },
         _ => null,
     }
 }
 
-fn skip_recipe_condition(words: Slice<u32>, at: usize, depth: u32) -> ?usize {
+fn skip_recipe_condition(
+    words: Slice<u32>,
+    at: usize,
+    depth: u32,
+    .forwarded: ?Slice<Place> = null,
+) -> ?usize {
     return null while depth >= 64u32;
     let tag = words.get(at)?;
     if tag == 8u32 or tag == 9u32 {
-        let p1 = skip_recipe_condition(words, at + 1usize, depth + 1u32)?;
-        return skip_recipe_condition(words, p1, depth + 1u32);
+        let p1 = skip_recipe_condition(words, at + 1usize, depth + 1u32, .forwarded = forwarded)?;
+        return skip_recipe_condition(words, p1, depth + 1u32, .forwarded = forwarded);
     }
     return null while tag > 7u32;
-    let p1 = skip_recipe_operand(words, at + 1usize, depth + 1u32)?;
-    skip_recipe_operand(words, p1, depth + 1u32)
+    let p1 = skip_recipe_operand(words, at + 1usize, depth + 1u32, .forwarded = forwarded)?;
+    skip_recipe_operand(words, p1, depth + 1u32, .forwarded = forwarded)
+}
+
+-- An imported generic body can expand the caller's own scalar methods
+-- when specialized, yet its callee exposes only the abstract predicate.
+-- Compare the two authenticated public predicates in the same FCU. Every
+-- receiver and scalar must pass unchanged at its original formal position.
+fn public_forwarding(caller: Slice<u32>, callee: Slice<u32>, inputs: Slice<Place>) -> bool {
+    return false while caller.len() < 3usize or callee.len() < 3usize;
+    let end = caller[0usize].*.as(usize);
+    return false while end <= 3usize or end != callee[0usize].*.as(usize)
+        or end > caller.len() or end > callee.len();
+    for i in 3usize..end {
+        return false while caller[i].* != callee[i].*;
+    }
+    skip_recipe_condition(caller, 3usize, 0u32, .forwarded = inputs) == end
 }
 
 -- Match before simplifying. At a call inside a branch, the caller
@@ -1410,8 +1454,9 @@ fn forwarding(
     } else {
         false
     }
-    let first = local.select(boundary, 3usize);
-    let last = local.select(start, boundary);
+    let private_available = local and start > boundary;
+    let first = private_available.select(boundary, 3usize);
+    let last = private_available.select(start, boundary);
     return null while first == last;
     var recipe = Recipe {
         bits: fc.target.pointer_bits.*,
@@ -1422,6 +1467,14 @@ fn forwarding(
     if not same {
         encoding.facts = facts;
         same = recipe.ref.same(body, outer.condition, encoding.ref);
+        if not same and at_entry and boundary > 3usize and fc.upstream(body.owner.*).is_some() {
+            let published = fc.conditional_effects(body.owner.*)! {
+                _ => return error VerifyErr.CfgMalformed,
+            }
+            if published is caller? do {
+                same = public_forwarding(caller.as_slice(), data, inputs.as_slice());
+            }
+        }
         return null while not same and not recipe.ref.implied(body, outer.condition, encoding.ref, 0u32);
     }
     var out = Forward { yes: Cases {}, no: Cases {} }
@@ -1658,4 +1711,18 @@ test wave29b_recipe_disjunction_implication_and_negative_controls {
     -- Negative 2: `len < max` alone (without `size_of(T) == 0`) MUST NOT imply the disjunction recipe.
     var r4 = Recipe { bits: 64u8, words: encoded.as_slice() }
     std.panic.assert(not r4.ref.implied(body.ref, lt_max, enc.ref, 0u32));
+}
+
+test mounted_predicates_require_identical_accessors_and_unchanged_arguments {
+    let a = [12u32, 12u32, 12u32, 1u32, 2u32, 0u32, 40u32, 0u32, 2u32, 0u32, 41u32, 0u32];
+    let b = [12u32, 12u32, 12u32, 1u32, 2u32, 0u32, 40u32, 0u32, 2u32, 0u32, 42u32, 0u32];
+    let input = [Place { root: .param, ordinal: 0u32 }];
+    let sibling = [Place { root: .param, ordinal: 1u32 }];
+    let projected = [Place { root: .param, ordinal: 0u32, depth: 1u32 }];
+    std.panic.assert(public_forwarding(a.as_slice(), a.as_slice(), input.as_slice()));
+    std.panic.assert(not public_forwarding(a.as_slice(), b.as_slice(), input.as_slice()));
+    std.panic.assert(not public_forwarding(a.as_slice(), a.as_slice(), sibling.as_slice()));
+    std.panic.assert(not public_forwarding(a.as_slice(), a.as_slice(), projected.as_slice()));
+    let layout = [9u32, 9u32, 9u32, 1u32, 4u32, 0u32, 0u32, 0u32, 0u32];
+    std.panic.assert(not public_forwarding(layout.as_slice(), layout.as_slice(), input.as_slice()));
 }
