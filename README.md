@@ -599,7 +599,7 @@ The libraries above draw heavily on Flurry's call protocols, partial specializat
 | **Frontend Syntax** | **Template macros** & **construction macros** (AST, PEG grammars, token streams, raw source) | Extending surface syntax and embedding domain-specific grammars that go beyond call/record shapes |
 | **Call, Attribute & Literal Protocols** | `VariadicCollector`, `ExtendedVariadicCollector`, `LiteralInto`, `case` pattern views, named defaults, typed `^attrs.*` / domain attributes | Declarative trees, query/CLI schemas, custom units, compiler hints, and fluent APIs with full type inference |
 | **Semantic & Type Metaprogramming** | `comptime fn`, dependent parameters, PTC staged analysis, structural partial specialization, reflection, `StructBuilder` / `StructInit`, pluggable `derive fn` (grounded in two-level type theory) | Compile-time validation, type synthesis, format checking, transparent fast-path specialization, and competing Tier-3 strategies over Tier-2 protocols |
-| **Staged Code Generation** | **CMTT** (`<ctx |- T>`) typed code quotes for expressions, patterns, and match arms | Specializing automata, regex matchers, and parsers into typed native code |
+| **Staged Code Generation** | **CMTT** (`<ctx \|- T>`) typed code quotes for expressions, patterns, and match arms | Specializing automata, regex matchers, and parsers into typed native code |
 | **Optimization & Target Pipelines** | `pattern enum`, `BitVec<N>`, algebraic program synthesis, **pipeline projection** | Exposing domain structure to optimizers and targeting specialized hardware or custom compilation pipelines |
 
 ---

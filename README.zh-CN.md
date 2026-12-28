@@ -599,7 +599,7 @@ fn widget_with_raii_guard(dropped_flag: *bool, clicks: *u32) -> #widget_wait Cor
 | **前端语法层** | **模板宏**与**构造宏**（AST、PEG 文法、token 流、原始源码） | 扩展表面语法，嵌入超出函数调用/记录形状的领域文法 |
 | **调用、属性与字面量协议层** | `VariadicCollector`、`ExtendedVariadicCollector`、`LiteralInto`、`case` 模式视图、具名默认值、类型化 `^attrs.*` 与领域属性 | 声明式组件树、查询与 CLI 模式、自定义字面量单位、编译器语义标注、保留完整类型推导的流畅 API |
 | **语义与类型元编程层** | `comptime fn`、依赖参数、PTC 阶段化分析、结构偏特化、反射、`StructBuilder` / `StructInit`、可插拔 `derive fn`（基于两级类型论） | 编译期校验、动态类型合成、格式串校验、无感快路径特化，以及在共享 Tier-2 协议上竞争的 Tier-3 派生策略 |
-| **分阶段代码生成层** | **CMTT**（`<ctx |- T>`）带类型的表达式、模式与分支代码片段 | 将自动机、正则引擎与解析器特化为带类型保证的本地代码 |
+| **分阶段代码生成层** | **CMTT**（`<ctx \|- T>`）带类型的表达式、模式与分支代码片段 | 将自动机、正则引擎与解析器特化为带类型保证的本地代码 |
 | **优化与后端管线层** | `pattern enum`、`BitVec<N>`、代数程序合成、**流水线映射（pipeline projection）** | 向优化器暴露领域结构，或面向专用硬件与自定义编译管线生成代码 |
 
 ---
