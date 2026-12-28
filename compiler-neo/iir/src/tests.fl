@@ -1290,3 +1290,99 @@ test block_result_may_forget_only_the_outer_runtime_purity_guarantee {
         }
     }
 }
+
+-- A term can occur in a decision path and in its literal test, even
+-- when the whole decision packet is nested inside a catch handler.
+fn decision_digest(
+    pool: *SemanticPool,
+    label: TermId,
+    literal: TermId,
+    nested: bool,
+    inline_bits: bool,
+) -> luna_base.Digest256 {
+    let scalar = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    var ir = empty(scalar);
+    let input = ir.append(.lit_u64, 9u64, scalar, RuntimeEnvId.empty, origin());
+    let op = if inline_bits { RawPatOp.lit_inline } else { RawPatOp.lit_term }
+    ir.patterns.hot.push(PatHotRow { op: op, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    let packet = [
+        1u32,
+        2u32,
+        1u32,
+        5u32,
+        11u32,
+        1u32,
+        u32.MAX,
+        u32.MAX,
+        u32.MAX,
+        0u32,
+        1u32,
+        4u32,
+        0u32,
+        0u32,
+        0u32,
+        5u32,
+        u32.MAX,
+        RawPatOp.error_result.code().as(u32),
+        0u32,
+        label.raw_u32(),
+        0u32,
+        literal.raw_u32(),
+        0u32,
+    ];
+    var aux = Vec<u32>.new();
+    if nested {
+        let prefix = [0u32, 0u32, 0u32, 1u32, TermId.ty_u64.raw_u32(), 0u32, packet.len().as(u32)];
+        aux.extend_from_slice(prefix.as_slice());
+    }
+    aux.extend_from_slice(packet.as_slice());
+    let data = ir.encode([input, input].as_slice(), aux.as_slice());
+    let kind = if nested { RawIirOp.error_elim } else { RawIirOp.match_op }
+    ir.root = ir.append(kind, data, scalar, RuntimeEnvId.empty, origin());
+    ir.refresh_hash(pool);
+    ir.content_hash
+}
+
+test decision_terms_hash_by_content_but_inline_numbers_keep_their_bits {
+    var a = SemanticPool.new();
+    var b = SemanticPool.new();
+    let _ = b.alloc_term(RawTermTag.nominal_nullary, 71u32);
+    let left = a.alloc_term(RawTermTag.nominal_nullary, 7u32);
+    let right = b.alloc_term(RawTermTag.nominal_nullary, 7u32);
+    let changed = a.alloc_term(RawTermTag.nominal_nullary, 8u32);
+    std.panic.assert(left != right);
+    for nested in [false, true] {
+        let first = decision_digest(a.ref, left, left, nested, false);
+        std.panic.assert_eq(first, decision_digest(b.ref, right, right, nested, false));
+        std.panic.assert(first != decision_digest(a.ref, changed, left, nested, false));
+        std.panic.assert(first != decision_digest(a.ref, left, changed, nested, false));
+        let bits = decision_digest(a.ref, left, left, nested, true);
+        std.panic.assert(bits != decision_digest(b.ref, right, right, nested, true));
+    }
+}
+
+fn literal_digest(text: str, shifted: bool, op: RawIirOp) -> luna_base.Digest256 {
+    var strings = luna_base.StringPool.with_keys();
+    if shifted {
+        let _ = strings.intern("other").unwrap();
+    }
+    let name = strings.intern("subject").unwrap();
+    let key = strings.intern_generated(text).unwrap();
+    let (ids, writer) = luna_pool.DeclKeys.pair();
+    var pool = SemanticPool.with_keys(strings.symbol_keys().unwrap(), ids);
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var ir = empty(ty);
+    ir.symbol = name;
+    ir.root = ir.append(op, key.raw_u32().as(u64), ty, RuntimeEnvId.empty, origin());
+    ir.refresh_hash(pool.ref);
+    ir.content_hash
+}
+
+test content_keys_follow_interned_text_across_sessions {
+    for op in [RawIirOp.lit_str, RawIirOp.lit_sym] {
+        let first = literal_digest("same", false, op);
+        std.panic.assert_eq(first, literal_digest("same", true, op));
+        std.panic.assert(first != literal_digest("different", false, op));
+    }
+}

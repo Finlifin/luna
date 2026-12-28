@@ -94,6 +94,10 @@ impl:digests SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quot
         predefined(1u32, raw)
     }
 
+    pub fn canonical_symbol_key(*self, id: SymId) -> Digest128 {
+        self.symbol_key(id.raw_u32())
+    }
+
     pub fn canonical_decl_key(*self, id: DeclId) -> Digest128 {
         let raw = id.raw_u32();
         var start = 0usize;

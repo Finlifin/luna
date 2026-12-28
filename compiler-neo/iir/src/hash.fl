@@ -4,7 +4,7 @@
 -}
 use keys.PhysicalCodegenKey;
 use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, StableHasher}
-use luna_body_ir.RawPatOp;
+use luna_body_ir.{Projection, RawPatOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -55,6 +55,7 @@ fn has_semantic_aux(op: RawIirOp) -> bool {
         or .effect_request
         or .closure
         or .effect_handle
+        or .match_op
         or .error_elim => true,
         _ => false,
     }
@@ -74,9 +75,51 @@ fn term_pair(start: usize, index: usize) -> Role {
     }
 }
 
+-- Both match and catch arms carry decision packets. An offset table
+-- locates the node containing this word. Numeric tests and closed row
+-- indices remain raw even when their bits happen to name a pool term.
+fn decision_role(words: Slice<u32>, patterns: Slice<RawPatOp>, j: usize) -> Role {
+    let count = words.get(1usize).unwrap_or(0u32).as(usize);
+    return .plain while count == 0usize or j < 3usize + count or j >= words.len();
+    var lo = 0usize;
+    var hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if words[3usize + mid].*.as(usize) <= j {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    return .plain while lo == 0usize;
+    let start = words[2usize + lo].*.as(usize);
+    return .plain while start < 3usize + count or j < start + 5usize;
+    let data = start + 5usize + words[start + 4usize].*.as(usize);
+    return .plain while data > words.len();
+    if j >= data {
+        return .plain while j != data or words[start].* != 4u32;
+        let pat = words[start + 3usize].*.as(usize);
+        return .term while patterns.get(pat) == RawPatOp.lit_term;
+        return .plain;
+    }
+    var at = start + 5usize;
+    while at <= j {
+        if words[at].* != Projection.ESCAPE {
+            at += 1usize;
+            continue;
+        }
+        return .plain while at + Projection.WIDTH > data;
+        return .term while j == at + 3usize
+            and words[at + 1usize].* == RawPatOp.error_result.code().as(u32)
+            and words[j].* != u32.MAX;
+        at += Projection.WIDTH;
+    }
+    .plain
+}
+
 -- All offsets use the schema of the live packet. Superseded packets in
 -- append-only storage do not participate in either dumps or cache keys.
-fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
+fn role(op: RawIirOp, words: Slice<u32>, patterns: Slice<RawPatOp>, j: usize) -> Role {
     when {
         (op matches .call_direct or .call_indirect) => {
             let base = (op == RawIirOp.call_direct).select(1usize, 0usize);
@@ -121,13 +164,18 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
             .plain
         },
 
+        op == RawIirOp.match_op => decision_role(words, patterns, j),
         op == RawIirOp.error_elim and words.len() >= 4usize => {
             var at = 4usize;
             for _ in 0usize..words[3usize].*.as(usize) {
                 break while at + 3usize > words.len();
 
                 let next = at + 3usize + words[at + 2usize].*.as(usize);
-                return term_pair(at, j) while j < next;
+                if j < next {
+                    return term_pair(at, j) while j < at + 3usize;
+                    let block? = words.slice(at + 3usize, next) else { return .plain; }
+                    return decision_role(block, patterns, j - at - 3usize);
+                }
                 at = next;
             }
             .plain
@@ -207,9 +255,15 @@ where
 }
 
 ^attrs.compilation.inline_always
-fn aux_word_value(pool: *SemanticPool, op: RawIirOp, words: Slice<u32>, index: usize) -> u64 {
+fn aux_word_value(
+    pool: *SemanticPool,
+    op: RawIirOp,
+    words: Slice<u32>,
+    patterns: Slice<RawPatOp>,
+    index: usize,
+) -> u64 {
     let raw? = words.get(index) else { return u64.MAX; }
-    role(op, words, index) match {
+    role(op, words, patterns, index) match {
         .plain => raw.as(u64),
         .term => stable_term(pool, raw),
         .env => hash_env_word(pool, raw),
@@ -220,7 +274,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     pub fn aux_value(*self, pool: *SemanticPool, op: RawIirOp, aux: ExtraSlice, index: usize) -> u64 {
         let all = self.extra_slice();
         let words? = all.slice(aux.start_usize(), aux.end_usize()) else { return u64.MAX; }
-        aux_word_value(pool, op, words, index)
+        aux_word_value(pool, op, words, self.patterns.hot.col(.op), index)
     }
 
     fn compute_abi_hash(*self, pool: *SemanticPool) -> Digest128 {
@@ -258,7 +312,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     fn compute_content_hash(*self, pool: *SemanticPool, abi_hash: Digest128) -> Digest256 {
         let link = self.link_attrs.*;
         var h = Blake3Hasher.new();
-        h.write_str("luna.iir.unit.v3");
+        h.write_str("luna.iir.unit.v4");
         let abi = abi_hash.bytes;
         h.write_bytes(abi.as_slice());
 
@@ -266,7 +320,8 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         h.write_bytes(summary.as_slice());
         h.write_u32(self.owner_pkg.*.raw_u16().as(u32));
         h.write_u32(self.owner_module.*.raw_u32());
-        h.write_u32(self.symbol.*.raw_u32());
+        let symbol = pool.canonical_symbol_key(self.symbol.*).bytes;
+        h.write_bytes(symbol.as_slice());
         h.write_u32(self.behavior.*'bitvec.as(u32));
         h.write_u32(self.unsafe_function.*.select(1u32, 0u32));
         h.write_u32(self.non_direct_effect_verified.*.select(1u32, 0u32));
@@ -388,6 +443,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         let has_envs = not envs.is_empty();
         let extra = self.extra.as_slice();
         let extra_len = extra.len();
+        let pat_ops = self.patterns.hot.col(.op);
         h.write_u64(n_inst.as(u64));
 
         for i in 0usize..n_inst {
@@ -429,7 +485,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
                             } else if has_semantic_aux(op) {
                                 let words = extra.slice(aux_base, aux_base + aux_len_u).unwrap();
                                 for j in 0usize..aux_len_u {
-                                    h.write_u64(aux_word_value(pool, op, words, j));
+                                    h.write_u64(aux_word_value(pool, op, words, pat_ops, j));
                                 }
                             } else {
                                 for j in 0usize..aux_len_u {
@@ -443,13 +499,19 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             if not hashed_packet {
                 if op == RawIirOp.lit_term {
                     h.write_u64(term_content_hash(pool, TermId.from_raw(data.as(u32)).unwrap()));
+                } else if (op matches .lit_str or .lit_sym) and data <= u32.MAX.as(u64) {
+                    if luna_base.SymId.new(data.as(u32)) is id? do {
+                        let text = pool.canonical_symbol_key(id).bytes;
+                        h.write_bytes(text.as_slice());
+                    } else {
+                        h.write_u64(data);
+                    }
                 } else {
                     h.write_u64(data);
                 }
             }
         }
 
-        let pat_ops = self.patterns.hot.col(.op);
         let pat_datas = self.patterns.hot.col(.data);
         h.write_u64(pat_ops.len().as(u64));
         for i in 0usize..pat_ops.len() {
