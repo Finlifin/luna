@@ -2375,7 +2375,11 @@ impl FcuElabExecutor {
                     .is_some_and(fcu_iir::unit::intrinsic_requires_exec_ctx)
             }));
         }
+        // Ghost requirements live in typed predicate nodes, outside the
+        // executable precondition list. Even a bodyless interface can
+        // require several independent regions of one parameter pair.
         if body_id.is_none()
+            && !body_ir.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
             && body_ir.contracts.preconditions.is_empty()
             && body_ir.contracts.postconditions.is_empty()
             && body_ir.contracts.decreases.is_empty()

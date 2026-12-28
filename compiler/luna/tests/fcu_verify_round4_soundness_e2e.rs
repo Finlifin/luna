@@ -5071,3 +5071,42 @@ fn invoke() {
     );
     assert_eq!(errors, 0, "{diagnostics}");
 }
+
+#[test]
+fn abstract_member_keeps_slot_and_projected_writer_requirements() {
+    let dir = fresh_temp_dir("abstract-declared-regions");
+    let source = r#"use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+
+trait Emit {
+    fn emit(*self, out: *W)
+    where
+        W :- ByteWriter,
+        requires separated(self, out),
+        requires separated(self, W.as(ByteWriter).spare_view(out));
+}
+
+fn forward(values: *Vec<T>, out: *W)
+where
+    T :- Emit,
+    W :- ByteWriter,
+    requires separated(values.buffer(), out),
+    requires separated(values.buffer(), W.as(ByteWriter).spare_view(out)),
+{
+    let item? = values.get_ref(0usize) else { return; }
+    item.emit(out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "both", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, missing) in [
+        ("slot", "requires separated(values.buffer(), out),"),
+        (
+            "spare",
+            "requires separated(values.buffer(), W.as(ByteWriter).spare_view(out)),",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &source.replace(missing, ""));
+        assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    }
+}
