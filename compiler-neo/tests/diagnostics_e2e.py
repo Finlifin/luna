@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import tempfile
 
-from diagnostic_sources import NEGATIVE
+from diagnostic_sources import IIR_REPAIRS, NEGATIVE
 
 NEO = Path(__file__).resolve().parents[1]
 ROOT = NEO.parent
@@ -304,7 +304,11 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code in {"E5008", "E5009"}:
             args = ["dump", "hir", path]
-        if code == "E8102":
+        if code in IIR_REPAIRS:
+            checked = execute(binary, *args, "--format", "json")
+            declaration = json.loads(checked.stdout)
+            schema(declaration, source)
+            assert checked.returncode == 0 and not declaration["diagnostics"], code
             args = ["dump", "iir", path, "--entry", "main"]
         if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7409"}:
             args += ["--sysroot", sysroot]
@@ -327,6 +331,16 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
         found = [d for d in ds if d["code"] == code]
         assert found, (code, source, [(d["code"], d["message"]) for d in ds])
         d = found[0]
+        if code in IIR_REPAIRS:
+            assert ds == [d] and d["stage"] == "backend" and d["severity"] == "error", code
+            assert d["span"]["byte_start"] == source.index("pub fn main")
+            assert d["helps"] and d["notes"], code
+            # Reuse the path to ensure the earlier error is not cached.
+            path.write_text(IIR_REPAIRS[code])
+            repaired = execute(binary, *args, "--format", "json")
+            lowered = json.loads(repaired.stdout)
+            assert repaired.returncode == 0 and not lowered["diagnostics"], code
+            assert lowered["output"].startswith("(iir-program "), code
         if code.startswith("W"):
             assert d["severity"] == "warning" and d["suggestions"], code
         if code in {"E1002", "E2102", "E2201", "E2261", "E3008", "E4008"}:

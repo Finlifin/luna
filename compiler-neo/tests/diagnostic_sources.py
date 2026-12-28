@@ -173,6 +173,19 @@ comptime fn bad(x:Pt) -> u32 { x.read() }""",
     "E7504": 'verified fn run(x:u32) { asserts x == 1u32; }',
     "E7505": 'fn borrow(p:*u8) -> &p str; fn f() -> str { let b = 65u8; borrow(b.ref) }',
     "E8102": 'pub fn main(value:T) -> T where T { value }',
+    "E8104": """trait Source { assoc Item: Type; }
+pub fn main(item: T.as(Source).Item)
+where T :- Source
+{}""",
     "W2902": 'fn f(ptr:*u32, x:u32) { *ptr = x; }',
     "W2903": 'fn f(pred:bool) { if pred {} { 1u32 } }',
+}
+
+# A declaration can be well typed yet still need a concrete IIR entry.
+IIR_REPAIRS = {
+    "E8102": "pub fn main(value: u32) -> u32 { 7u32 }",
+    "E8104": """trait Source { assoc Item: Type; }
+struct Feed {}
+impl Source for Feed { assoc Item: Type = u32; }
+pub fn main(item: Feed.as(Source).Item) {}""",
 }
