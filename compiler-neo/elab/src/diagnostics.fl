@@ -530,8 +530,9 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             "parameter `{}` of `{}` expects `{}`",
             parameter, function, printer.format(t).as_str(),
         );
+        let span = file.span(source);
         primary_label(d, std.fmt.format("argument for `{}`", parameter).as_str());
-        label(d, file.span(source), msg.as_str());
+        label(d, span, msg.as_str());
     }
 
     fn type_parameter(*self, d: *CompilerDiag, t: TypeRef) {
