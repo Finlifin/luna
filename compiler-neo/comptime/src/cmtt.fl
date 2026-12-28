@@ -484,6 +484,26 @@ impl:code Vm {
         var root = i.x;
         var owner = tail[0usize].*;
 
+        -- The instruction type has already been instantiated by apply.
+        -- Its packet comes from the frozen body. Interpret the declared
+        -- port and result types under the same instance before comparing
+        -- them, keeping each port's name, local and runtime environment.
+        if f.instance.is_some() {
+            let ports = if quoted { pool.code_port_count(ty) } else { count }
+            return error ComptimeErr.InvalidQuote while ports > count;
+            for j in 0usize..ports {
+                let at = QUOTE_HEADER + j * 4usize + 2usize;
+                let raw = TermId.from_raw(tail[at].*).ok_or(ComptimeErr.InvalidQuote)!;
+                let closed = self.specialize(f, raw)!;
+                tail[at].* = closed.raw_u32();
+            }
+            if quoted and pool.tag_of(ty) == RawTermTag.contextual_code {
+                let raw = TermId.from_raw(tail[4usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+                let closed = self.specialize(f, raw)!;
+                tail[4usize].* = closed.raw_u32();
+            }
+        }
+
         if not quoted {
             let code = self.witness(self.get(f, i.x)!)!;
             return error ComptimeErr.InvalidQuote while code.result != i.ty or code.ports.len() != count;
@@ -944,6 +964,76 @@ test loop_captured_tags_compose_branch_and_survive_arena_gc {
             std.panic.assert_eq(pool.data_of(snap), expected);
             if rev < 3usize {
                 cur = cur.nested[2usize];
+            }
+        }
+    }
+}
+
+fn run_generic_quote(
+    pool: *SemanticPool,
+    ir: *BodyIr,
+    instance: TermId,
+    compiled: bool,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
+    var machine = Vm.new(pool, VmBudget.default_budget());
+    let args = values(Slice<TermId>.empty());
+    let value = if compiled {
+        let bc = compile_body_to_bc(ir)!;
+        tier1.run(machine.ref, bc.ref, args.as_slice(), .instance = instance)#
+    } else {
+        var scratch = bytecode.create(ir.owner.*);
+        tier0.run(machine.ref, ir, scratch.ref, args, .instance = instance)#
+    }
+    machine.ref.witness(value!)
+}
+
+test quote_packet_instantiates_port_and_result_in_both_tiers {
+    var pool = SemanticPool.new();
+    let name = SymId.new(19u32).unwrap();
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    for k in 0usize..3usize {
+        let input = if k == 1usize { TermId.ty_u8 } else { formal }
+        let output = if k == 2usize { TermId.ty_bool } else { formal }
+        let layout = [output.raw_u32(), 1u32, name.raw_u32(), input.raw_u32()];
+        let code = pool.intern(RawTermTag.contextual_code, 0u32, layout.as_slice());
+        var b = execution_tests.builder();
+        let data = luna_body_ir.LocalMeta {
+            name: name,
+            ty: TypeRef.pure_core(formal),
+            is_mutable: false,
+            is_comptime: false,
+            is_param: false,
+            is_env_param: false,
+        }
+        let port = b.push_local(data).unwrap();
+        let body = b.local_read(port).unwrap();
+        let words = [luna_body_ir.BodyOperand.word(1u32), .symbol(name), .local(port)];
+        let quoted =
+            b
+                .packet_expr(
+                    luna_body_ir.RawOp.quote_expr,
+                    .expr(body),
+                    words.as_slice(),
+                    TypeRef.pure_core(code),
+                )
+                .unwrap();
+        let ir = b.finish(quoted).unwrap();
+        for j in 0usize..2usize {
+            let actual = if j == 0usize { TermId.ty_u32 } else { TermId.ty_u64 }
+            let params = [ir.owner.raw_u32(), 1u32, actual.raw_u32()];
+            let instance = pool.intern(.val_fn, 0u32, params.as_slice());
+            for tier in 0usize..2usize {
+                let fragment = run_generic_quote(pool.ref, ir.ref, instance, tier == 1usize)# {
+                    comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+                    comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+                }
+                if k == 0usize {
+                    let captured = fragment.unwrap();
+                    std.panic.assert_eq(captured.result, actual);
+                    std.panic.assert_eq(captured.ports.get(0usize).unwrap().ty.core, actual);
+                } else {
+                    std.panic.assert(fragment matches error ComptimeErr.InvalidQuote);
+                }
             }
         }
     }
