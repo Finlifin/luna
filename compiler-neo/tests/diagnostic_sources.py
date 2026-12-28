@@ -172,20 +172,33 @@ comptime fn bad(x:Pt) -> u32 { x.read() }""",
     "E7503": 'fn f(x:u32) -> u32 { x / 0u32 }',
     "E7504": 'verified fn run(x:u32) { asserts x == 1u32; }',
     "E7505": 'fn borrow(p:*u8) -> &p str; fn f() -> str { let b = 65u8; borrow(b.ref) }',
+    "E8100": 'pub fn main(item: Type) {}',
     "E8102": 'pub fn main(value:T) -> T where T { value }',
+    "E8103": """trait Source { typealias Item = Self; }
+pub fn main(item: Source.Item) {}""",
     "E8104": """trait Source { assoc Item: Type; }
 pub fn main(item: T.as(Source).Item)
 where T :- Source
 {}""",
+    "E8105": """struct Mark where quote storage: lift *u32 { value: u32 }
+trait Source where quote storage: lift *u32 { typealias Item = Mark<storage>; }
+pub fn main(item: Source.Item) {}""",
     "W2902": 'fn f(ptr:*u32, x:u32) { *ptr = x; }',
     "W2903": 'fn f(pred:bool) { if pred {} { 1u32 } }',
 }
 
 # A declaration can be well typed yet still need a concrete IIR entry.
 IIR_REPAIRS = {
+    "E8100": "pub fn main(item: u32) {}",
     "E8102": "pub fn main(value: u32) -> u32 { 7u32 }",
+    "E8103": """struct Source { typealias Item = Self; }
+pub fn main(item: Source.Item) {}""",
     "E8104": """trait Source { assoc Item: Type; }
 struct Feed {}
 impl Source for Feed { assoc Item: Type = u32; }
 pub fn main(item: Feed.as(Source).Item) {}""",
+    "E8105": """struct Mark where quote storage: lift *u32 { value: u32 }
+pub fn main(item: Mark<storage>)
+where quote storage: lift *u32
+{}""",
 }

@@ -341,6 +341,8 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             lowered = json.loads(repaired.stdout)
             assert repaired.returncode == 0 and not lowered["diagnostics"], code
             assert lowered["output"].startswith("(iir-program "), code
+            if code == "E8105":
+                assert "(env-slots 1)" in lowered["output"], code
         if code.startswith("W"):
             assert d["severity"] == "warning" and d["suggestions"], code
         if code in {"E1002", "E2102", "E2201", "E2261", "E3008", "E4008"}:
