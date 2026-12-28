@@ -470,17 +470,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     } else {
                         luna_pool.Sort.comptime_val
                     });
-                    -- The signature and the physical instance key must use
-                    -- the same value. A type argument may itself be a call
-                    -- closed by specializing the outer function. Preserve
-                    -- open terms and runtime identities through the ordinary
-                    -- type reducer instead of freezing the callee too early.
-                    let resolved_ty = if
-                        a.static_input
-                            and is_type
-                            and not self.checking_inline.*
-                            and self.type_calls(input.core, 0u32, true)!.is_some()
-                    { self.reduce_type_call(input)! } else { input }
+                    -- A positional input used by a later parameter also
+                    -- supplies the physical instance key. Reduce closed
+                    -- calls in both types and ordinary comptime values so
+                    -- the key and the checked signature agree. Open inputs
+                    -- remain symbolic until the caller is specialized.
+                    let reduce = a.static_input and not self.checking_inline.*;
+                    let resolved_ty = if reduce and self.type_calls(input.core, 0u32, true)!.is_some() {
+                        self.reduce_type_call(input)!
+                    } else {
+                        input
+                    }
                     args[j].semantic.* = resolved_ty;
                     if resolved_ty.has_runtime_env() {
                         -- Positional types extend the signature environment.
@@ -3842,6 +3842,16 @@ test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
         luna_base.emit_diag(_) => {},
     }
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test computed_value_rejects_a_mismatched_dependent_parameter {
+    let source =
+        "struct Token where N: usize { id: usize, } "
+        "pure comptime fn width(wide: bool) -> usize { if wide { 8usize } else { 2usize } } "
+        "fn consume(comptime n: usize, token: Token<n>) -> usize { token.id } "
+        "fn run() -> usize { consume(width(true), Token<2usize> { id: 7usize }) }";
+    var code = 0u16;
+    std.panic.assert(expr_tests.program(source, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test positional_comptime_type_resorts_error_row_and_preserves_runtime_env {

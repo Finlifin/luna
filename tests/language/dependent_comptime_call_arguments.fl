@@ -1,0 +1,64 @@
+pure comptime fn position(first: bool) -> usize {
+    if first { 0usize } else { 1usize }
+}
+
+test dependent_positions_use_computed_values_for_nested_calls {
+    var pair = meta.TupleInit<.Es = [i64, bool]>.new();
+    pair.put(position(false), true);
+    pair.put(position(true), 99i64);
+    let built = pair.finish().unwrap();
+    std.panic.assert(built.get(0usize) == 99i64 and built.get(1usize));
+}
+
+enum Choice {
+    none,
+    some(i64, bool),
+}
+
+test reflected_member_positions_specialize_payload_writes {
+    var payload = meta.VariantInit<Choice, 1usize>.new();
+    const fields = Choice.variants()[1].fields();
+    const first = fields[0];
+    const second = fields[1];
+    payload.put(first, 42i64);
+    payload.put(second, true);
+    let result = payload.finish().unwrap();
+    let ok = result match {
+        .some(number, flag) => number == 42i64 and flag,
+        .none => false,
+    }
+    std.panic.assert(ok);
+}
+
+struct Token where N: usize {
+    id: usize,
+}
+
+pure comptime fn width(wide: bool) -> usize {
+    if wide { 8usize } else { 2usize }
+}
+
+fn adjusted(comptime size: usize, value: usize) -> usize {
+    inline if size == 8usize {
+        return value + 8usize;
+    }
+    value + 2usize
+}
+
+fn with_token(comptime size: usize, token: Token<size>) -> usize {
+    adjusted(size, token.id)
+}
+
+fn forward_token(comptime wide: bool, token: Token<width(wide)>) -> usize {
+    with_token(width(wide), token)
+}
+
+test computed_input_specializes_the_dependent_domain {
+    std.panic.assert(with_token(width(true), Token<8usize> { id: 20usize }) == 28usize);
+    std.panic.assert(with_token(width(false), Token<2usize> { id: 4usize }) == 6usize);
+}
+
+test open_input_preserves_the_call_until_specialization {
+    std.panic.assert(forward_token(true, Token<8usize> { id: 20usize }) == 28usize);
+    std.panic.assert(forward_token(false, Token<2usize> { id: 4usize }) == 6usize);
+}
