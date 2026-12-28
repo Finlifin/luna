@@ -773,7 +773,11 @@ where
             let u = units[m.unit_idx.*];
             var pending = Vec<SymId>.new();
             var deps = Vec<Digest128>.new();
-            let previous_end = if round == wrapper_start { 0usize } else { scanned.get(i).unwrap() }
+            let previous_end = if round == wrapper_start or changed_at.get(i).unwrap() >= round {
+                0usize
+            } else {
+                scanned.get(i).unwrap()
+            }
             scanned.set(i, caller_flow.node_count());
             let seed = if
                 changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt
@@ -1681,12 +1685,22 @@ where
 
     -- Phase 2C: Demand-synthesize zero-libc OSDC runtime helpers ONLY when algebraic effects are active.
     if effect_synth.uses_effect_rt or effect_synth.uses_capturing_rt {
+        let single_threaded =
+            effect_synth.uses_capturing_rt
+                and prove_closed_world_single_threaded(
+                    fc,
+                    units.as_slice(),
+                    lowered.as_slice(),
+                    effect_synth.synth_units.as_slice(),
+                    opts.target,
+                );
         synthesize_osdc_runtime_units(
             fc,
             effect_synth.uses_effect_rt,
             effect_synth.uses_capturing_rt,
             effect_synth.synth_units.ref,
             .target = opts.target,
+            .single_threaded = single_threaded,
         )!;
     }
     let synth_prof = profile_for_options(backend, opts);
@@ -3277,13 +3291,20 @@ fn synth_flurry_cont_field_getter(
     b.finish()
 }
 
-fn synth_flurry_cont_check_owner(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+fn synth_flurry_cont_check_owner(
+    fc: *Fcu,
+    .single_threaded: bool = false,
+) -> !DriverErr SyntheticFlowUnit {
     let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_check_owner", 0x7FFF_FD05u32, 1usize)!;
     var b = b0;
     let r = b.root_rid;
     let k = args.get(0usize).unwrap();
     let origin = b.ref.ld64(r, k, RT_CF_ORIGIN_THREAD);
-    let tid = b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    let tid = if single_threaded {
+        b.ref.c64(r, 1u64)
+    } else {
+        b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!
+    }
     let bad = b.ref.cmp(r, .ne, origin, tid);
     let bad_r = b.ref.alloc_region(r, .gamma);
     let ok_r = b.ref.alloc_region(r, .gamma);
@@ -3293,12 +3314,25 @@ fn synth_flurry_cont_check_owner(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.finish()
 }
 
-fn synth_flurry_cont_claim(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+fn synth_flurry_cont_claim(
+    fc: *Fcu,
+    .single_threaded: bool = false,
+) -> !DriverErr SyntheticFlowUnit {
     let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_claim", 0x7FFF_FD06u32, 1usize)!;
     var b = b0;
     let r = b.root_rid;
     let k = args.get(0usize).unwrap();
-    let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    if single_threaded {
+        let origin = b.ref.ld64(r, k, RT_CF_ORIGIN_THREAD);
+        let one = b.ref.c64(r, 1u64);
+        let bad_own = b.ref.cmp(r, .ne, origin, one);
+        let bad_own_r = b.ref.alloc_region(r, .gamma);
+        let ok_own_r = b.ref.alloc_region(r, .gamma);
+        b.ref.trap(bad_own_r);
+        b.ref.emit_gamma(r, bad_own, bad_own_r, ok_own_r)!;
+    } else {
+        let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    }
     let exp_slot = b.ref.slot(8u32);
     let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
     let s_run = b.ref.c32(r, RT_STATE_RUNNING);
@@ -3540,6 +3574,7 @@ fn synth_flurry_cont_drive(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
 fn synth_flurry_cap_start(
     fc: *Fcu,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+    .single_threaded: bool = false,
 ) -> !DriverErr SyntheticFlowUnit {
     let switch_frame_bytes = if target.arch == .aarch64 {
         RT_SWITCH_FRAME_BYTES_AARCH64
@@ -3621,7 +3656,11 @@ fn synth_flurry_cap_start(
     b.ref.st64(r, k, base, RT_CF_STACK_BASE);
     b.ref.st64(r, k, len, RT_CF_STACK_BYTES);
 
-    let tid = b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    let tid = if single_threaded {
+        b.ref.c64(r, 1u64)
+    } else {
+        b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!
+    }
     b.ref.st64(r, k, tid, RT_CF_ORIGIN_THREAD);
     b.ref.st64(r, k, k, RT_CF_INNER_ACTIVE);
     let p_tid = b.ref.ld64(r, ctx, RT_CTX_TASK_ID);
@@ -3709,7 +3748,10 @@ fn synth_flurry_cont_prepare(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.finish()
 }
 
-fn synth_flurry_cont_continue(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+fn synth_flurry_cont_continue(
+    fc: *Fcu,
+    .single_threaded: bool = false,
+) -> !DriverErr SyntheticFlowUnit {
     let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_continue", 0x7FFF_FD0Fu32, 3usize)!;
     var b = b0;
     let r = b.root_rid;
@@ -3717,7 +3759,17 @@ fn synth_flurry_cont_continue(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let out = args.get(1usize).unwrap();
     let ctx = args.get(2usize).unwrap();
 
-    let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    if single_threaded {
+        let origin = b.ref.ld64(r, k, RT_CF_ORIGIN_THREAD);
+        let one = b.ref.c64(r, 1u64);
+        let bad_own = b.ref.cmp(r, .ne, origin, one);
+        let bad_own_r = b.ref.alloc_region(r, .gamma);
+        let ok_own_r = b.ref.alloc_region(r, .gamma);
+        b.ref.trap(bad_own_r);
+        b.ref.emit_gamma(r, bad_own, bad_own_r, ok_own_r)!;
+    } else {
+        let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    }
     let exp_slot = b.ref.slot(8u32);
     let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
     let s_run = b.ref.c32(r, RT_STATE_RUNNING);
@@ -3810,12 +3862,339 @@ fn synth_flurry_cont_abort(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.finish()
 }
 
+fn flow_peel_bit_preserving_casts(graph: *FlowGraph, v0: FlowValId) -> FlowValId {
+    var v = v0;
+    for _ in 0usize..8usize {
+        break while not v.is_node_out();
+        let nid? = FlowNodeId.from_index(v.slot_index()) else { break; }
+        let hot? = graph.hot_row(nid) else { break; }
+        break while hot.flags.is_dead or not hot.flags.is_packet or hot.op != .scalar_conv;
+        let pkt? = graph.decode_packet(nid) else { break; }
+        let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(99u32);
+        -- `conv_kind == 0` (bitwise mov64) and `conv_kind == 1` (i32 -> i64 movsxd) preserve low 32 bits.
+        break while conv_kind > 1u32 or pkt.val_in.len_usize() < 1usize;
+        v = graph.packet_val_in(pkt, 0usize).unwrap();
+    }
+    v
+}
+
+fn flow_const_u64(graph: *FlowGraph, v0: FlowValId) -> ?u64 {
+    let v = flow_peel_bit_preserving_casts(graph, v0);
+    return null while not v.is_node_out();
+    let nid = FlowNodeId.from_index(v.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead or hot.flags.is_packet or hot.op != .const_int;
+    hot.data
+}
+
+fn flow_root_arg_index(graph: *FlowGraph, v0: FlowValId) -> ?usize {
+    let v = flow_peel_bit_preserving_casts(graph, v0);
+    return null while not v.is_region_arg();
+    let root = graph.root_region.*?;
+    let row = graph.region_row(root)?;
+    let raw = v.raw_u32();
+    for i in 0usize..row.args.len_usize() {
+        if graph.extra_word(row.args.start_usize() + i) == raw {
+            return i;
+        }
+    }
+    null
+}
+
+pure fn is_safe_single_thread_linux_syscall(target: TargetSpec, nr: u64) -> bool {
+    if target.arch == .x86_64 {
+        nr match {
+            0u64 -- read
+            or 1u64 -- write
+            or 3u64 -- close
+            or 5u64 -- fstat
+            or 9u64 -- mmap (PROT_EXEC checked separately)
+            or 10u64 -- mprotect (PROT_EXEC checked separately)
+            or 11u64 -- munmap
+            or 12u64 -- brk
+            or 20u64 -- writev
+            or 24u64 -- sched_yield
+            or 25u64 -- mremap
+            or 28u64 -- madvise
+            or 39u64 -- getpid
+            or 186u64 -- gettid
+            or 202u64 -- futex
+            or 228u64 -- clock_gettime
+            or 231u64 -- exit_group
+            or 318u64 -- getrandom
+            => true,
+            _ => false,
+        }
+    } else if target.arch == .aarch64 {
+        nr match {
+            57u64 -- close
+            or 63u64 -- read
+            or 64u64 -- write
+            or 66u64 -- writev
+            or 80u64 -- fstat
+            or 94u64 -- exit_group
+            or 98u64 -- futex
+            or 113u64 -- clock_gettime
+            or 124u64 -- sched_yield
+            or 172u64 -- getpid
+            or 178u64 -- gettid
+            or 214u64 -- brk
+            or 215u64 -- munmap
+            or 216u64 -- mremap
+            or 222u64 -- mmap (PROT_EXEC checked separately)
+            or 226u64 -- mprotect (PROT_EXEC checked separately)
+            or 233u64 -- madvise
+            or 278u64 -- getrandom
+            => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+pure fn is_mmap_or_mprotect_syscall(target: TargetSpec, nr: u64) -> bool {
+    if target.arch == .x86_64 {
+        nr == 9u64 or nr == 10u64
+    } else if target.arch == .aarch64 {
+        nr == 222u64 or nr == 226u64
+    } else {
+        false
+    }
+}
+
+pure fn is_flurry_syscall_name(name: str) -> bool {
+    name == "flurry_syscall0"
+        or name == "flurry_syscall1"
+        or name == "flurry_syscall2"
+        or name == "flurry_syscall3"
+        or name == "flurry_syscall4"
+        or name == "flurry_syscall5"
+        or name == "flurry_syscall6"
+}
+
+{-
+    Closed-world single-thread proof for Zero-TLS OSDC:
+    When building a standalone Linux executable with no C exports, no external
+    C/libc/libpthread symbols, no thread-spawning syscalls (`clone`/`clone3`/`fork`),
+    and no `PROT_EXEC` `mmap`/`mprotect` (ruling out runtime-emitted clone trampolines),
+    at most one OS thread can ever execute. In that case `origin_thread` is provably
+    constant (`1u64`), eliminating per-create/per-resume `SYS_gettid` syscalls while
+    preserving full `SYS_gettid` ownership enforcement whenever any concurrency path exists.
+-}
+fn prove_closed_world_single_threaded(
+    fc: *Fcu,
+    units: Slice<IirUnit>,
+    lowered: Slice<LoweredFlowUnit>,
+    synth_units: Slice<SyntheticFlowUnit>,
+    target: TargetSpec,
+) -> bool {
+    return false while target.os != .linux
+        or (target.arch != .x86_64 and target.arch != .aarch64);
+    for ui in 0usize..units.len() {
+        let u = units[ui];
+        return false while u.link_attrs.export_c.*;
+    }
+    var defined = std.collections.HashMap<SymId, usize>.with_capacity(lowered.len() + synth_units.len());
+    let n_low = lowered.len();
+    for li in 0usize..n_low {
+        let _ = defined.insert(lowered[li].sym.*, li);
+    }
+    for si in 0usize..synth_units.len() {
+        let _ = defined.insert(synth_units[si].sym.*, n_low + si);
+    }
+
+    -- Compute entry-reachable function set via BFS over `.apply_direct` and `.fn_addr`
+    -- so unreachable dead wrappers (e.g., already-inlined `raw_syscall*` helpers) do not
+    -- spuriously defeat the proof, while every reachable direct or indirect callee is checked.
+    let total_fns = n_low + synth_units.len();
+    var reachable = Vec<bool>.with_capacity(total_fns);
+    for _ in 0usize..total_fns {
+        reachable.push(false);
+    }
+    var worklist = Vec<usize>.new();
+    for li in 0usize..n_low {
+        let u_idx = lowered[li].unit_idx.*;
+        let is_root_entry =
+            (lowered[li].atom_key.role.* matches .domain_entry(_))
+                or fc.strings.get(lowered[li].sym.*).unwrap_or("") == "main"
+                or (u_idx < units.len()
+                    and (units[u_idx].link_attrs.is_test.* or units[u_idx].link_attrs.no_mangle.*));
+        if is_root_entry {
+            reachable.set(li, true);
+            worklist.push(li);
+        }
+    }
+    -- Fail closed if no executable/test entry root is present (e.g., library build).
+    return false while worklist.is_empty();
+    for si in 0usize..synth_units.len() {
+        let id = n_low + si;
+        if not reachable.get(id).unwrap() {
+            reachable.set(id, true);
+            worklist.push(id);
+        }
+    }
+    var wl_pos = 0usize;
+    while wl_pos < worklist.len() {
+        let cur = worklist.get(wl_pos).unwrap();
+        wl_pos += 1usize;
+        let fg = if cur < n_low { lowered[cur].flow } else { synth_units[cur - n_low].graph }
+        let imps = if cur < n_low {
+            lowered[cur].import_syms.as_slice()
+        } else {
+            synth_units[cur - n_low].import_syms.as_slice()
+        }
+        for ni in 0usize..fg.node_count() {
+            let nid = FlowNodeId.from_index(ni).unwrap();
+            let hot? = fg.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let imp_i = if hot.op == .fn_addr {
+                hot.data.as(usize)
+            } else if hot.op == .apply_direct {
+                let pkt? = fg.decode_packet(nid) else { return false; }
+                fg.packet_aux(pkt, 0usize).unwrap_or(u32.MAX).as(usize)
+            } else {
+                continue;
+            }
+            continue while imp_i >= imps.len();
+            if defined.get(imps[imp_i].*) is target_id? do {
+                if not reachable.get(target_id).unwrap() {
+                    reachable.set(target_id, true);
+                    worklist.push(target_id);
+                }
+            }
+        }
+    }
+
+    -- Pass 1: On every reachable function, reject external C/FFI symbols and verify every
+    -- `flurry_syscall*` / `flurry_sys_mmap` / `flurry_sys_mprotect` call.
+    -- Track pure 1-hop `mmap`/`mprotect` wrappers whose `prot` parameter must be
+    -- verified non-`PROT_EXEC` at every reachable call site in Pass 2.
+    var prot_wrappers = std.collections.HashMap<SymId, usize>.new();
+    for cur in 0usize..total_fns {
+        continue while not reachable.get(cur).unwrap();
+        let sym = if cur < n_low { lowered[cur].sym.* } else { synth_units[cur - n_low].sym.* }
+        let fg = if cur < n_low { lowered[cur].flow } else { synth_units[cur - n_low].graph }
+        let imps = if cur < n_low {
+            lowered[cur].import_syms.as_slice()
+        } else {
+            synth_units[cur - n_low].import_syms.as_slice()
+        }
+        for ni in 0usize..fg.node_count() {
+            let nid = FlowNodeId.from_index(ni).unwrap();
+            let hot? = fg.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            if hot.op == .fn_addr {
+                let imp_i = hot.data.as(usize);
+                continue while imp_i >= imps.len();
+                let isym = imps[imp_i].*;
+                continue while defined.contains_key(isym);
+                let name? = fc.strings.get(isym) else { return false; }
+                return false while not (name.starts_with("flurry_") or name.starts_with("__flurry_"));
+                return false while name.starts_with("flurry_aarch64_svc")
+                    or name.starts_with("flurry_sys_clone")
+                    or name.starts_with("flurry_thread_");
+                continue;
+            }
+            continue while hot.op != .apply_direct;
+            let pkt? = fg.decode_packet(nid) else { return false; }
+            let imp_i = fg.packet_aux(pkt, 0usize).unwrap_or(u32.MAX).as(usize);
+            continue while imp_i >= imps.len();
+            let callee_sym = imps[imp_i].*;
+            let cname? = fc.strings.get(callee_sym) else { return false; }
+            if not defined.contains_key(callee_sym) {
+                return false while not (cname.starts_with("flurry_") or cname.starts_with("__flurry_"));
+                return false while cname.starts_with("flurry_aarch64_svc")
+                    or cname.starts_with("flurry_sys_clone")
+                    or cname.starts_with("flurry_thread_");
+            }
+            if cname == "flurry_sys_mmap" or cname == "flurry_sys_mprotect" {
+                -- Both take `prot` at `val_in[2]`.
+                return false while pkt.val_in.len_usize() < 3usize;
+                let prot_v = fg.packet_val_in(pkt, 2usize).unwrap();
+                if flow_const_u64(fg, prot_v) is prot_c? do {
+                    return false while builtin.math.bit_and(prot_c, 4u64) != 0u64;
+                } else if flow_root_arg_index(fg, prot_v) is arg_i? do {
+                    if prot_wrappers.get(sym) is prev_i? do {
+                        return false while prev_i != arg_i;
+                    } else {
+                        let _ = prot_wrappers.insert(sym, arg_i);
+                    }
+                } else {
+                    return false;
+                }
+                continue;
+            }
+            continue while not is_flurry_syscall_name(cname);
+            return false while pkt.val_in.len_usize() < 1usize;
+            let nr_v = fg.packet_val_in(pkt, 0usize).unwrap();
+            let nr? = flow_const_u64(fg, nr_v) else { return false; }
+            return false while not is_safe_single_thread_linux_syscall(target, nr);
+            if is_mmap_or_mprotect_syscall(target, nr) {
+                -- `flurry_syscall6(SYS_mmap, addr, len, prot, ...)` and
+                -- `flurry_syscall3(SYS_mprotect, addr, len, prot)` both pass `prot` at `val_in[3]`.
+                return false while pkt.val_in.len_usize() < 4usize;
+                let prot_v = fg.packet_val_in(pkt, 3usize).unwrap();
+                if flow_const_u64(fg, prot_v) is prot_c? do {
+                    -- Reject PROT_EXEC (0x4).
+                    return false while builtin.math.bit_and(prot_c, 4u64) != 0u64;
+                } else if flow_root_arg_index(fg, prot_v) is arg_i? do {
+                    if prot_wrappers.get(sym) is prev_i? do {
+                        return false while prev_i != arg_i;
+                    } else {
+                        let _ = prot_wrappers.insert(sym, arg_i);
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true while prot_wrappers.is_empty();
+
+    -- Pass 2: Verify every reachable call to a `prot_wrapper` passes a constant `prot` without PROT_EXEC,
+    -- and no `fn_addr` escapes a `prot_wrapper`.
+    for cur in 0usize..total_fns {
+        continue while not reachable.get(cur).unwrap();
+        let fg = if cur < n_low { lowered[cur].flow } else { synth_units[cur - n_low].graph }
+        let imps = if cur < n_low {
+            lowered[cur].import_syms.as_slice()
+        } else {
+            synth_units[cur - n_low].import_syms.as_slice()
+        }
+        for ni in 0usize..fg.node_count() {
+            let nid = FlowNodeId.from_index(ni).unwrap();
+            let hot? = fg.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            if hot.op == .fn_addr {
+                let ii = hot.data.as(usize);
+                if ii < imps.len() and prot_wrappers.contains_key(imps[ii].*) {
+                    return false;
+                }
+                continue;
+            }
+            continue while hot.op != .apply_direct;
+            let pkt? = fg.decode_packet(nid) else { return false; }
+            let imp_i = fg.packet_aux(pkt, 0usize).unwrap_or(u32.MAX).as(usize);
+            continue while imp_i >= imps.len();
+            let prot_idx? = prot_wrappers.get(imps[imp_i].*) else { continue; }
+            return false while prot_idx >= pkt.val_in.len_usize();
+            let pv = fg.packet_val_in(pkt, prot_idx).unwrap();
+            let pc? = flow_const_u64(fg, pv) else { return false; }
+            return false while builtin.math.bit_and(pc, 4u64) != 0u64;
+        }
+    }
+    true
+}
+
 fn synthesize_osdc_runtime_units(
     fc: *Fcu,
     uses_effect_rt: bool,
     uses_capturing_rt: bool,
     out: *Vec<SyntheticFlowUnit>,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+    .single_threaded: bool = false,
 ) -> !DriverErr void
 where
     requires separated(fc, out),
@@ -3835,17 +4214,17 @@ where
                 RT_CF_ORIGIN_THREAD,
             )!,
         );
-    out.push(synth_flurry_cont_check_owner(fc)!);
-    out.push(synth_flurry_cont_claim(fc)!);
+    out.push(synth_flurry_cont_check_owner(fc, .single_threaded = single_threaded)!);
+    out.push(synth_flurry_cont_claim(fc, .single_threaded = single_threaded)!);
     out.push(synth_flurry_stack_acquire(fc)!);
     out.push(synth_flurry_stack_release(fc)!);
     out.push(synth_flurry_cont_retire(fc)!);
     out.push(synth_flurry_cont_entry(fc)!);
     out.push(synth_flurry_cont_drive(fc)!);
-    out.push(synth_flurry_cap_start(fc, .target = target)!);
+    out.push(synth_flurry_cap_start(fc, .target = target, .single_threaded = single_threaded)!);
     out.push(synth_flurry_cont_yield(fc)!);
     out.push(synth_flurry_cont_prepare(fc)!);
-    out.push(synth_flurry_cont_continue(fc)!);
+    out.push(synth_flurry_cont_continue(fc, .single_threaded = single_threaded)!);
     out.push(synth_flurry_cont_forward(fc)!);
     out.push(synth_flurry_cont_cancel(fc)!);
     out.push(synth_flurry_cont_abort(fc)!);
