@@ -74,7 +74,7 @@ Distributed function-level definitions obey strict modularity and determinism bo
 
 1. **Package-closed extensibility**: The complete set of branches belonging to an `open fn` is **closed within its owning package**. Splitting branches across multiple source files inside that package allows modular organization (for example, grouping AST-node handlers by compiler pass or module), without granting external dependent packages the ability to inject arbitrary new branches after compilation.
 2. **Name resolution and visibility**: Resolution of the public interface, visibility modifiers, and module provenance follow [Code Organization](../code-organization/index.md).
-3. **No file-scan priority**: Source-file enumeration order NEVER defines pattern priority that programs are allowed to depend on. Distributed branch sets MUST partition inputs unambiguously (mutually exclusive and exhaustive patterns) rather than relying on one file being compiled before another to win overlapping matches.
+3. **No file-scan priority**: Source-file enumeration order never defines pattern priority that programs are allowed to depend on. Distributed branch sets MUST partition inputs unambiguously (mutually exclusive and exhaustive patterns) rather than relying on one file being compiled before another to win overlapping matches.
 4. **Guards and matching effects**: Pattern conditions and guards must still satisfy Flurry's pattern-matching rules. Attempting and rejecting a branch during dispatch MUST NOT be treated as having executed that branch's success body, and MUST NOT prematurely consume non-`Copy` resources needed by subsequent candidate branches.
 
 #### Package-Closed vs. External-Open Comparison
@@ -100,7 +100,7 @@ Normative rules for quoted arms:
 
 1. **Surface representation**: Flurry expresses `arm` code directly through `quote fn` combined with function-level `case` patterns, without inventing a separate `quote arm` surface keyword.
 2. **Directional checking and joining**: Formal rules for pattern output contexts, directional checking, and arm splicing are specified in [CMTT Patterns and Arms](../cmtt/patterns-and-arms.md).
-3. **Distinct binding identities across arms**: Even when two branches both introduce a pattern variable spelled `value` (or `slot`), each binding belongs strictly to its own branch match. Identical identifier spelling NEVER causes two arms to share an object identity or storage slot.
+3. **Distinct binding identities across arms**: Even when two branches both introduce a pattern variable spelled `value` (or `slot`), each binding belongs strictly to its own branch match. Identical identifier spelling never causes two arms to share an object identity or storage slot.
 
 ### Templates and Open Code
 
@@ -118,7 +118,7 @@ Assembly of open code MUST preserve four components for every rule:
 3. Its pattern-exported success bindings.
 4. Its body expression/block.
 
-At the target site, the compiler still performs complete type checking, control-flow analysis, exhaustiveness checking, and resource/cleanup verification over the assembled match. Code generation NEVER waives any soundness obligation. Quoted code itself lives at comptime, whereas the assembled target dispatch executes in the generated runtime program.
+At the target site, the compiler still performs complete type checking, control-flow analysis, exhaustiveness checking, and resource/cleanup verification over the assembled match. Code generation never waives any soundness obligation. Quoted code itself lives at comptime, whereas the assembled target dispatch executes in the generated runtime program.
 
 #### End-to-End Assembly Lifecycle for Open Code
 
@@ -448,7 +448,7 @@ fn ambiguous_dispatch(case n) -> u32 {
 
 1. **Unified decision structure**: Lower a package-closed set of ordinary function-level branches into a single matching decision tree or automaton (see also [Matching Automata](../program-synthesis/matching-automata.md)).
 2. **Single argument acquisition**: Prepare all call arguments once before entering the decision structure.
-3. **Shared discriminant tests without premature moves**: The decision structure may factor and share tag/discriminant inspections across branches, provided it NEVER re-evaluates source arguments and NEVER performs a destructive move on a payload while a branch or guard could still fail.
+3. **Shared discriminant tests without premature moves**: The decision structure may factor and share tag/discriminant inspections across branches, provided it never re-evaluates source arguments and never performs a destructive move on a payload while a branch or guard could still fail.
 4. **Common result delivery and path-local cleanup**: Every branch writes its return value into the shared result location and executes cleanup exclusively for the bindings and residual responsibilities alive on that specific path.
 5. **Spliced `quote fn` lowering**: Splicing a `quote fn` arm collection eliminates the standalone call frame while preserving the exact same single-argument preparation, branch-local scopes, control flow, and cleanup edges inside the caller.
 
@@ -465,7 +465,7 @@ fn ambiguous_dispatch(case n) -> u32 {
 ### Complexity, Soundness, and Diagnostics
 
 - **Registration cost**: Collecting and indexing branch declarations scales linearly in the number of declarations; pattern exhaustiveness checking, guard verification, and code splicing are accounted separately.
-- **Forbidden shortcuts**: The compiler MUST NEVER use source-file scan order as an implicit dispatch priority, and MUST NEVER merge or reuse success-binding environments between two branches merely because they happen to have the same number or types of bindings.
+- **Forbidden shortcuts**: The compiler MUST never use source-file scan order as an implicit dispatch priority, and MUST never merge or reuse success-binding environments between two branches merely because they happen to have the same number or types of bindings.
 - **Required diagnostic precision**: Diagnostics must distinguish clearly among:
   1. Unresolved or ambiguous public interface for a branch.
   2. `case` parameter misaligned with anchored parameter positions.

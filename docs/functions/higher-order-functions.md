@@ -225,7 +225,7 @@ Substitutability for higher-order values obeys standard behavioral subtyping tog
 
 How a higher-order function uses its callback—whether it stores the callback, invokes it once or in a loop, invokes it conditionally, or propagates return dependencies—directly governs resource checking:
 - When a body is locally visible, existing flow-sensitive analysis checks the actual path behavior.
-- Across public or opaque interface boundaries, checking relies strictly on delivered contracts. An interface NEVER assumes that an arbitrary callback does not escape or can be invoked infinitely many times.
+- Across public or opaque interface boundaries, checking relies strictly on delivered contracts. An interface never assumes that an arbitrary callback does not escape or can be invoked infinitely many times.
 
 #### `requires repeatable(f)`
 
@@ -364,7 +364,7 @@ When designing a higher-order interface, explicitly account for every usage patt
 | Composing callbacks into a new callback | New environment owns both callbacks and preserves their combined dependencies and ordering |
 | Storing the callback in an outer container | Environment and every transitively reachable dependency satisfy the container's lifetime bounds |
 
-Matching parameter and return types alone never answers "how many times will this callback run?" A one-shot callback that consumes its capture MUST NEVER be passed to an interface requiring repeated invocation on the assumption that later inlining might remove the conflict.
+Matching parameter and return types alone never answers "how many times will this callback run?" A one-shot callback that consumes its capture MUST never be passed to an interface requiring repeated invocation on the assumption that later inlining might remove the conflict.
 
 Finally, keep the two verification layers separate: memory effects, access permissions, and post-call program state belong to the **program verification layer**. **PTC** checks type propositions and does not attempt full behavioral proofs of higher-order programs.
 
@@ -749,7 +749,7 @@ fn invalid_stored_closure() -> u32 {
 
 1. **Callable representation**: A closure value can be represented as a code entry paired with a valid environment location, or lowered during specialization to pass environment fields directly as extra arguments.
 2. **Direct vs. indirect calls**: When the callee target is statically known, the backend may devirtualize and eliminate indirect dispatch; for dynamically selected function values, dispatch proceeds through the actual runtime interface.
-3. **Zero unnecessary copying**: Delivering a closure across function boundaries does NOT mandate copying the entire environment. Moves, shared references, and indirect acquisition must strictly match verified resource contracts; an address pointing to a short-lived stack environment MUST NEVER masquerade as an owned environment.
+3. **Zero unnecessary copying**: Delivering a closure across function boundaries does NOT mandate copying the entire environment. Moves, shared references, and indirect acquisition must strictly match verified resource contracts; an address pointing to a short-lived stack environment MUST never masquerade as an owned environment.
 4. **Returning closures**: When returning a closure, the result slot carrying the environment must remain valid after local stack cleanup runs. External dependencies embedded inside the environment are verified independently—having a valid return slot never proves that internal captured pointers remain valid.
 5. **Callback composition**: Composed callbacks may store both sub-environments as fields or use an equivalent direct-passing representation. Either lowering MUST preserve execution order and ownership:
    - Invoke `second` only after `first` successfully delivers its output.
@@ -766,7 +766,7 @@ fn invalid_stored_closure() -> u32 {
 
 ### Soundness Boundaries for Generic `c` and Composition
 
-- **Opaque `c: Type.vars.Closure`**: When `c` is unconstrained, retain all environment obligations conservatively. Knowing only that `c` exists NEVER authorizes assuming `Copy`, absence of pointer dependencies, or arbitrary field reordering.
+- **Opaque `c: Type.vars.Closure`**: When `c` is unconstrained, retain all environment obligations conservatively. Knowing only that `c` exists never authorizes assuming `Copy`, absence of pointer dependencies, or arbitrary field reordering.
 - **User-`impl` eligibility**: Enforce the ban on user `impl`s for closure, CMTT, and reachability types during trait/impl selection so blanket generic `impl`s cannot override language-defined call semantics.
 - **Composite state transitions**: Composing higher-order callbacks composes not only function types, but also post-call state transitions. Every exit records which environment fields remain live, which original environment(s) the result depends on, and which external objects must remain valid. When a required higher-order preservation property cannot be derived from the interface alone, require explicit program contracts or checked assumptions—never push verification gaps onto PTC to guess.
 

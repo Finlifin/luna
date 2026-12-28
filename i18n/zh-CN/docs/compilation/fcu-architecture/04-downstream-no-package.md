@@ -52,7 +52,7 @@
 
 FCU 下游管线确立了三条贯穿 `luna check`、`luna test` 与 `luna build` 的数据流隔离铁律：
 
-- **`luna check` 铁律：** 绝不物化 `IirUnit`，绝不触发 LLVM 初始化，绝不读取上游不透明函数体，验证完毕立即丢弃主包不透明 `BodyIr`。
+- **`luna check` 铁律：** 不物化 `IirUnit`，不触发 LLVM 初始化，不读取上游不透明函数体，验证完毕立即丢弃主包不透明 `BodyIr`。
 - **`luna test` 铁律：** 共享库代码（`std.*` 与未改动的项目库模块）通过 `.flobj` 缓存零重编；仅针对改动模块与测试分片生成轻量 CGU，错误测试适配垫片直接以 `IirUnit` 合成而不克隆任何容器。
 - **`luna build` 铁律：** 仅沿真实可达 `MonoKey` 闭包流式生成 `IirUnit`，每个工作线程独占 `LLVMContextRef` 与 `TargetMachineRef`，通过内容寻址 `.flobj` / ThinLTO `.flbc` 与 `lld` 并行链接彻底消灭单核瓶颈。
 
@@ -107,7 +107,7 @@ flowchart LR
 | 16 | `runtime_function_identities: Vec<RuntimeFunctionIdentity>` | **删除（DELETED）** | 仅用于旧版 `prepare_required_root` 迷你包快照（见 [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md)） |
 | 17 | `open_function_identities: Vec<MethodLink>` | `Fcu::decl_table[DeclId]`（`DeclKind::OpenFn`） | `open fn` 候选直接通过 `DeclId` 索引 |
 | 18 | `method_links: Vec<MethodLink>` | **删除（DELETED）** | 仅用于旧版 `prepare_required_root` 迷你包快照 |
-| 19 | `normal_forms: SharedVec<normal_forms::Head>` | `Fcu::decl_table[DeclId]`（`DeclKind::NormalFormHead`） | 通用不展开的 NF 头（绝不对 `Tuple` / `meta.List` 做特判！） |
+| 19 | `normal_forms: SharedVec<normal_forms::Head>` | `Fcu::decl_table[DeclId]`（`DeclKind::NormalFormHead`） | 通用不展开的 NF 头（不对 `Tuple` / `meta.List` 做特判！） |
 | 20 | `normal_form_results: BTreeMap<DeclarationId, Term>` | `Fcu::decl_table[DeclId].nf_result_ty: TermId` | 4 字节 `TermId` 替代堆分配的 `Term` 树与 `BTreeMap` 节点 |
 | 21 | `dispatch_instances: SharedVec<DispatchInstance>` | `Fcu::dispatch_table`（按 `(TraitId, Args, Subject)` 按需索引） | 按 `(Trait, Subject)` 懒计算，替代全程序贪婪数组 |
 | 22 | `observed_associated_types: Arc<ObservedAssociatedTypes>` | `Fcu::assoc_table`（`AnalUnit::TraitAssoc`） | 按 `(ImplId, AssocDeclId)` 执行 single-flight 并发查询 |
@@ -118,7 +118,7 @@ flowchart LR
 | 27 | `structs: SharedVec<Struct>` | `Fcu::decl_table[DeclId]`（`DeclKind::Struct`） | 拆分为 `NominalHeader`（名称/参数）+ `NominalLayout`（按需计算的字段布局） |
 | 28 | `newtypes: SharedVec<Newtype>` | `Fcu::decl_table[DeclId]`（`DeclKind::Newtype`） | 稠密 `DeclId` 索引 |
 | 29 | `alias_contracts: SharedVec<type_aliases::Contract>` | `Fcu::decl_table[DeclId]`（`DeclKind::TypeAlias`） | 稠密 `DeclId` 索引 |
-| 30 | `enums: SharedVec<Enum>` | `Fcu::decl_table[DeclId]`（`DeclKind::Enum`） | 编译器生成的枚举直接驻留到 `Fcu::synthetic_decls`（**绝不触发 `Package::clone()`！**） |
+| 30 | `enums: SharedVec<Enum>` | `Fcu::decl_table[DeclId]`（`DeclKind::Enum`） | 编译器生成的枚举直接驻留到 `Fcu::synthetic_decls`（**不触发 `Package::clone()`！**） |
 | 31 | `statics: SharedVec<Static>` | `Fcu::decl_table[DeclId]`（`DeclKind::Static`） | 稠密 `DeclId` 索引 |
 | 32 | `definition_attributes: DefinitionAttributes` | `Fcu::decl_table[DeclId].attrs` | `OpenInstance` 通过 `origin_decl: DeclId` 自动继承属性（彻底删除 `resolve_generated_definition_attributes` 的 span 反查黑魔法！） |
 | 33 | `member_attributes: MemberAttributes` | `Fcu::decl_table[DeclId].member_attrs` | 按成员稠密存储的属性位图 |
@@ -149,7 +149,7 @@ flowchart LR
 上述 43 项迁移背后贯穿着四条硬性设计纪律，防止未来开发过程中 `nir::Package` 的反模式以新名字“借尸还魂”：
 
 1. **禁止全局单调自增游标（对应 #10、#11）：** 任何跨 `AnalUnit` 共享的自增 ID 生成器都会把多线程调度顺序泄漏进语义产物与哈希值，直接破坏 `-j 1` 与 `-j 16` 的位级确定性（见 §6 门禁 2）。所有 `DeclId` 由语法骨架 `(PkgId, FileId, ItemIdx)` 预先确定性指派；所有局部 `quote` / 合成项标识由 `(owning_decl, local_idx)` 或内容哈希确定性派生。
-2. **头体彻底分离（对应 #7、#25、#27、#36）：** 只要某个查询只需要知道被调方的签名、类型参数、错误/效应行或布局，就只能访问 `DenseDeclTable` 与 `NominalLayout`，严禁触发 `BodyStore` 的加载或反序列化。这保证上游 `std` 的不透明函数体在 `luna check` 期间物理上永远不会进入主存。
+2. **头体彻底分离（对应 #7、#25、#27、#36）：** 只要某个查询只需要知道被调方的签名、类型参数、错误/效应行或布局，就只能访问 `DenseDeclTable` 与 `NominalLayout`，禁止触发 `BodyStore` 的加载或反序列化。这保证上游 `std` 的不透明函数体在 `luna check` 期间物理上永远不会进入主存。
 3. **热数据与冷元数据物理分界（对应 #4、#14、#40）：** 规范路径字符串、宏展开链与反射源码位置统归 `ColdMetaSection`。热路径类型推导、验证与代码生成只处理 32 位紧凑整数句柄，只在报错渲染、调试信息发射或显式反射查询时才触及冷页。
 4. **合成声明无锁并发追加（对应 #30、#32）：** 任何阶段生成匿名返回包、错误聚合枚举或特化辅助声明，都直接按确定性键写入 `Fcu::synthetic_decls`，通过 `origin_decl: DeclId` 继承原始属性；任何路径都不允许为了插入新声明而拷贝既有世界状态。
 
@@ -168,7 +168,7 @@ flowchart LR
 | `luna/src/resources.rs` | `analyze(&Package, ...)`、`analyze_with_protocols`、`analyze_selected`、`ProtocolContext`（包装 `ClosedDeclarations` + `Arc<Package>`） | `ProtocolContext` 由 `Fcu::lang_items: LangItemsTable` 取代（在 `Fcu` 初始化时一次性按 `DeclId` 解析 `Copy` / `Drop` / `Once` 并经由 `AnalUnit::DeclSig` 校验）。`analyze_in_fcu(pt: &mut PerThread<'_>, entry: DeclId)` 调用 `pt.ensure_fn_verify(VerifyKey::Decl(entry))` 并返回格式化的 `FnVerificationSummary` 报告。 |
 | `luna/src/protocols.rs` + `protocols/{source,splice,type_constructors}.rs` | `copy_delivery(&Package, ...)`、`analyze_moves(&Package, ...)`、`select_drop(&Package, ...)`、`check_drop_access(&Package, ...)`、`acquire_cleanup(&Package, ...)`、`analyze_cleanup(&Package, ...)`、`splice::protocol(&Package, ...)`、`type_constructors` | 全部改为接收 `pt: &mut PerThread<'_>`（或 `fcu: &Fcu`）+ `TermId` / `DeclId`。`copy_delivery` 成为由 `FrozenImplIndex` 支撑的缓存 `Fcu` 查询 `pt.ensure_copy_delivery(ty: TermId) -> CopyDelivery`。 |
 | `luna/src/execution.rs` | `interpret(&Package, ...)`、`interpret_effects_with_protocols`、`ReferenceSession`、`CheckedSession` | 替换为 `interpret_in_fcu(pt: &mut PerThread<'_>, entry: DeclId, mode: ExecMode, fuel: u64) -> Result<ComptimeVal, String>`。在受检（checked）模式下，按需触发 `pt.ensure_fn_verify` 与 `pt.ensure_iir_unit`，并直接在 `Fcu` 上执行 `ComptimeVm::exec_iir(pt, entry_unit)`（见 [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md)）。 |
-| `luna/src/testing.rs` | `run[_filtered][_with_jobs](&Package, ...)`、`run_report*`、`synthesize_batch_test_root(&mut Package, ...)`、`run_native_tests` | `run_tests(fcu: &Fcu, pkg: PkgId, filter, mode, toolchain, jobs)` 枚举 `fcu.pkg_tests(pkg)`。返回错误的测试（`!E void`）直接以轻量 `IirUnit` 测试垫片生成包装入口（**绝不执行 `Package::clone()` 或 `synthesize_error_test_adapter(&mut Package)`！**）。原生测试复用共享库 CGU 与已缓存 `.flobj`，仅编译微小的测试分片 CGU（见 §3.2）。 |
+| `luna/src/testing.rs` | `run[_filtered][_with_jobs](&Package, ...)`、`run_report*`、`synthesize_batch_test_root(&mut Package, ...)`、`run_native_tests` | `run_tests(fcu: &Fcu, pkg: PkgId, filter, mode, toolchain, jobs)` 枚举 `fcu.pkg_tests(pkg)`。返回错误的测试（`!E void`）直接以轻量 `IirUnit` 测试垫片生成包装入口（**不执行 `Package::clone()` 或 `synthesize_error_test_adapter(&mut Package)`！**）。原生测试复用共享库 CGU 与已缓存 `.flobj`，仅编译微小的测试分片 CGU（见 §3.2）。 |
 | `luna/src/host/{mod,discard,intrinsic,test_entry,llvm,tools}.rs` | `llvm_ir*(&Package, ...)`、`Prepared`、`prepare_with_protocols`、`resolve_generated_definition_attributes(&Package, &iir::Package)`、`synthesize_error_test_adapter(&mut Package, ...)`、`host::intrinsic::*(Package)`、`llvm::emit(&iir::Package, ...)`、`Toolchain::compile_executable_in(ir: &str)` | 替换为 `host::build_native(fcu: &Fcu, entry: EntrySpec, opts: &HostBuildOptions) -> Result<NativeArtifact, String>`：（1）确保所有可达 `MonoKey` 的 `FnVerify` 与 `IirUnit` 闭包完备，（2）按确定性策略划分为 CGU（§3.2），（3）通过直接 LLVM-C API 并行生成并缓存 `.flobj` / `.flbc`，（4）调用 `lld` / `mold` 完成链接。`resolve_generated_definition_attributes` 彻底删除，因 `OpenInstance` 直接通过 `origin_decl.attrs` O(1) 继承属性。 |
 | `luna/src/package_cache.rs` + `incremental_funnel.rs` + `packages.rs` + `package_cli.rs` + `compilation_cache.rs` | 手写 `FLPK` / `FLUB` v1–v4 `BinaryWriter` / `BinaryReader` 编解码器、`CachedParsedPackage`、`ElaboratedBase` 编解码器、`Artifact::Nir(Package)` 检查 | 替换为零拷贝 `mmap` **`.flimg` 镜像加载器与写出器**（§4）+ `CguArtifactCache`（§3.2）+ `FcuSession`（同时服务常驻 LSP/daemon 与单次 CLI）。`incremental_funnel.rs` 将 Stage 1–5 哈希直接喂入 `Fcu::dep_graph`。 |
 | `luna/src/invocation.rs` + `instantiation.rs` + `macro_host.rs` + `comptime_keys.rs` + `memoization.rs` + `text_regions.rs` | `PreparedInvocation(Arc<Package>)`、`MacroPackageSession(Arc<Package>)`、`instantiation::instantiate(&Package, ...)`、`MacroAstTypes::discover(&Package, ...)`、`comptime_keys::Protocol::prepare(&Package, ...)`、`memoization::Invocation::prepare(&Package, ...)`、`text_regions::analyze_in_package(&Package, ...)` | 全部直接在 `Arc<Fcu>` + `PerThread<'_>` 上运行：宏提供者以不可变 `.flimg` 支撑的 `Fcu` 包加载；`MacroAstTypes` 在 `ExportSwissTable` 中 O(1) 查找 `meta.ast` 结构体 `DeclId`；`comptime_keys` 与 `memoization` 统一收拢进 `Fcu::comptime_memo`（见 [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md)）；`text_regions` 直接查询 `pt.ensure_fn_verify(entry).text_region_summary`。 |
@@ -205,8 +205,8 @@ flowchart LR
 
 为便于验证工具与黄金快照测试在无 `nir::Package` 条件下保持 100% 位级确定性，所有新增核心产物的 `DisplayWithFcu` 格式化输出遵循四条统一约定：
 1. **符号转义：** 所有字符串与规范路径均使用双引号包裹并按标准转义（`\"`、`\\`、`\n`、`\t`），标识符符号使用全小写连字符风格（kebab-case）。
-2. **规范排序：** 集合型字段（位标志名称、被调方列表、清理点、CGU 内函数列表）一律按规范序（`DeclId` 升序、指令下标升序或字典序）输出，绝不直接遍历 `HashMap` / `DashMap` 迭代顺序。
-3. **零内存地址泄漏：** 严禁在 S-表达式中打印原始指针地址或不稳定内部哈希种子；所有引用统一以规范声明路径或局部稳定索引呈现。
+2. **规范排序：** 集合型字段（位标志名称、被调方列表、清理点、CGU 内函数列表）一律按规范序（`DeclId` 升序、指令下标升序或字典序）输出，不直接遍历 `HashMap` / `DashMap` 迭代顺序。
+3. **零内存地址泄漏：** 禁止在 S-表达式中打印原始指针地址或不稳定内部哈希种子；所有引用统一以规范声明路径或局部稳定索引呈现。
 4. **冷路径按需读取：** 仅在用户显式传入 `--emit nir`、`--emit iir` 或启用调试转储时，才从 `.flimg` 的 `ColdMetaSection` 读取 `CanonicalDeclarationPath` 还原可读名称。
 
 以下是三类核心下游产物的规范 S-表达式输出示例：
@@ -264,8 +264,8 @@ flowchart LR
 在实际执行第 1.2 节的替换映射时，以下四个子系统最容易误把旧单体设计带入新架构，必须明确迁移红线：
 
 1. **`luna/src/cleanup.rs` 的解耦（缩减约 85% 代码量）：** 旧版 `cleanup.rs` 把“清理合法性验证（检查是否漏析构、双重释放、移动后使用）”与“清理代码生成（把析构调用插入控制流图）”混杂在同一个 64 轮物化循环里。新架构下，前者 100% 归属 `program_verification::moves` / `drop`（作为 `FnVerify` 第 4 步，产出紧凑的 `cleanup_sites` 切片），后者 100% 归属 `iir::cleanup::lower_cleanup_plan`（在 `BodyIr -> IirUnit` 降码期间按表直接发射 `IirOp::CleanupScope` / `IirOp::DropCall`）。`cleanup.rs` 不再持有任何 `Package` 或 `iir::Package` 副本。
-2. **`program_verification::PackageSession` 与 `SessionCaches` 的彻底移除：** 严禁为了平滑迁移而保留“每个线程一份 `Fcu` 局部缓存副本再合并”的模式。所有跨函数复用结果（`FnVerificationSummary`、`CopyDelivery`、`DropGlue`、`NominalLayout`）都直接走 `Fcu` 的并发 single-flight 表；`UnitVerify<'pt>` 仅在 `pt.scratch` 中持有单函数生命周期内的瞬时分析状态（如当前函数的局部两图状态与活跃变量位图），函数验证结束立即随 arena 归零。
-3. **`materialization` 快照抽象的连根拔除：** 旧版 `DeclarationSnapshot`、`BorrowedCatalog`、`PreparedCatalog` 与 `ClosedDeclarations` 的存在理由是“屏蔽 `nir::Package` 在验证期间被动态插入合成枚举的可变性”。在 `Fcu` 架构中，既有声明表与 `SemanticPool` 对已提交条目只追加、永不搬移或失效既有 ID，因此 `materialization` 直接持有 `&mut PerThread<'fcu>` 并发读取即可，不再需要任何形式的世界快照封装。
+2. **`program_verification::PackageSession` 与 `SessionCaches` 的彻底移除：** 禁止为了平滑迁移而保留“每个线程一份 `Fcu` 局部缓存副本再合并”的模式。所有跨函数复用结果（`FnVerificationSummary`、`CopyDelivery`、`DropGlue`、`NominalLayout`）都直接走 `Fcu` 的并发 single-flight 表；`UnitVerify<'pt>` 仅在 `pt.scratch` 中持有单函数生命周期内的瞬时分析状态（如当前函数的局部两图状态与活跃变量位图），函数验证结束立即随 arena 归零。
+3. **`materialization` 快照抽象的连根拔除：** 旧版 `DeclarationSnapshot`、`BorrowedCatalog`、`PreparedCatalog` 与 `ClosedDeclarations` 的存在理由是“屏蔽 `nir::Package` 在验证期间被动态插入合成枚举的可变性”。在 `Fcu` 架构中，既有声明表与 `SemanticPool` 对已提交条目只追加、不搬移或失效既有 ID，因此 `materialization` 直接持有 `&mut PerThread<'fcu>` 并发读取即可，不再需要任何形式的世界快照封装。
 4. **`middle::Db` 与 `HirPackageBox` 的去单体化：** 旧版将所有依赖包与主包的 HIR 合并为一个全程序 `HirPackageBox`。新架构中，`HirStore` 按 `(PkgId, FileId)` 独立管理文件级 HIR arena；一旦某个闭合上游包生成完 `.flimg`，其全部文件级 HIR arena 立即整块释放，内存中仅保留按需映射的 `.flimg` 与 `Fcu` 索引。
 
 #### 宏宿主、调用记忆化与受检解释器的无 `Package` 接线
@@ -284,7 +284,7 @@ flowchart LR
 
 旧架构在 `luna check` 期间被迫物化全程序调用图，表面上看似是因为清理与可达性分析需要跨函数信息，但实际上 Flurry 的语言规范本身就已经在语法与语义层面上确立了严格的模块化验证边界（参见 [`docs/compilation/incremental-architecture.md`](../incremental-architecture.md) §三.1、[`docs/resource-management/memory-effects.md`](../../resource-management/memory-effects.md) 与 [`docs/resource-management/reachability.md`](../../resource-management/reachability.md)）：
 
-- **公开接口完全自包含：** `pub fn`、`open fn`、`trait` 方法以及 `case def` **绝不**跨模块或跨包从函数体反推 `outcomes`、`&r T` 可达性关系、错误行（error row）或代数效应行（effect row）。调用方在验证调用点时，**严格且仅仅**依据被调方的已声明签名（`AnalUnit::DeclSig`）；被调方函数体是否满足该声明契约，由被调方自身的 `FnVerify` 独立检验。
+- **公开接口完全自包含：** `pub fn`、`open fn`、`trait` 方法以及 `case def` 不跨模块或跨包从函数体反推 `outcomes`、`&r T` 可达性关系、错误行（error row）或代数效应行（effect row）。调用方在验证调用点时，**严格且仅仅**依据被调方的已声明签名（`AnalUnit::DeclSig`）；被调方函数体是否满足该声明契约，由被调方自身的 `FnVerify` 独立检验。
 - **私有辅助函数局限于单模块：** 同模块内的私有辅助函数与闭包允许局部推导内存足迹（footprint）与可达性来源，因此调用方仅需依赖被调方的不可变 **`FnVerificationSummary`**（`AnalUnit::FnVerify`），而无需读取被调方的 `BodyIr` 或将其物化进自己的草稿包。
 - **泛型与 `open fn` 特化：** 泛型模板在定义点完成结构性检查（良型性、定义点语义约束、语法安全层级与签名契约）；其具体单态化实例（`OpenInstanceId`）与非泛型主函数则按规范化的 `VerifyKey` 执行一次完整的 `FnVerify`——通过 `Fcu` 的 single-flight 并发去重机制在全编译会话中共享同一份验证证书，彻底杜绝 19 个工作线程重复验证同一批 `std` 辅助函数的灾难。
 
@@ -300,7 +300,7 @@ enum ParseErr {
 
 -- 公开接口（ContractBoundary.Public）：
 -- 签名已完整声明参数权限、outcomes 契约与错误行；
--- 任意调用方验证 parse_entry 时，仅读取其 DeclSig，绝不阻塞等待其函数体 FnVerify。
+-- 任意调用方验证 parse_entry 时，仅读取其 DeclSig，不阻塞等待其函数体 FnVerify。
 pub fn parse_entry(input: str, cursor: *u32) -> !ParseErr u32
     where outcomes write(cursor)
 {
@@ -320,7 +320,7 @@ fn parse_atom(input: str, cursor: *u32) -> !ParseErr u32 {
 }
 ```
 
-反例（违反公开边界自包含契约）：若上述 `parse_entry` 的签名遗漏了 `outcomes write(cursor)`，而函数体调用了写入 `cursor` 的私有辅助函数 `parse_atom`，则 `parse_entry` 自身的 `FnVerify` 会立即报出 `E7301` 拒绝；但 `parse_entry` 的外部调用方**绝不会**悄悄继承 `parse_atom` 的隐式写入效应——从而保证公开模块接口的变更隔离与增量 Early Cutoff 绝对健全。
+反例（违反公开边界自包含契约）：若上述 `parse_entry` 的签名遗漏了 `outcomes write(cursor)`，而函数体调用了写入 `cursor` 的私有辅助函数 `parse_atom`，则 `parse_entry` 自身的 `FnVerify` 会立即报出 `E7301` 拒绝；但 `parse_entry` 的外部调用方不会悄悄继承 `parse_atom` 的隐式写入效应——从而保证公开模块接口的变更隔离与增量 Early Cutoff 绝对健全。
 
 #### 规范验证工作单元键（`VerifyKey`）
 
@@ -362,7 +362,7 @@ impl VerifyFlags {
     pub const IS_UNSAFE: u32             = 1 << 1;
     pub const IS_SPEC: u32               = 1 << 2;
     pub const HAS_TEXT_PROVENANCE: u32   = 1 << 3; // 仅当函数体或被调方触及 `str` 时置位
-    pub const TERMINATES: u32            = 1 << 4; // LLVM `willreturn`（P4 循环或递归 SCC 绝不置位）
+    pub const TERMINATES: u32            = 1 << 4; // LLVM `willreturn`（P4 循环或递归 SCC 不置位）
     pub const NO_TRAP_OR_UNWIND: u32     = 1 << 5; // LLVM `nounwind`（存在任意未消除检查/陷阱时清除）
     pub const NO_FREE: u32               = 1 << 6; // LLVM `nofree`
     pub const NO_SYNC: u32               = 1 << 7; // LLVM `nosync`（存在 volatile / atomic 时清除）
@@ -473,7 +473,7 @@ pub struct FnVerificationSummary {
 **为何该设计彻底消除了全部旧版开销：**
 - **零 `Expr` 指针：** `cleanup_sites` 与 `flow_elisions` 直接索引扁平 `BodyIr` 的指令下标（`u32`），天然可序列化且无需任何树结构深拷贝。
 - **零 `BehaviorAttributes` 事后全图重扫：** `flags`（`TERMINATES`、`NO_TRAP_OR_UNWIND`、`NO_FREE`、`NO_SYNC`）、`memory_effect`、`param_contracts`（含 `separated(i, j)`）以及 `callsite_behaviors` 已经完整承载了此前在 `program_verification::behavior::certify_iir_package` 中需要第二遍全程序扫描才能计算出的全部 LLVM 认证属性。
-- **生成枚举零 `Package::clone()`：** elaboration 或清理降码过程中产生的匿名枚举或内部返回包直接通过无锁并发插入驻留到 `Fcu::synthetic_decls`（分配确定的 `DeclId`）——绝不会触发 `nir::Package` 克隆。
+- **生成枚举零 `Package::clone()`：** elaboration 或清理降码过程中产生的匿名枚举或内部返回包直接通过无锁并发插入驻留到 `Fcu::synthetic_decls`（分配确定的 `DeclId`）——不会触发 `nir::Package` 克隆。
 
 ---
 
@@ -504,7 +504,7 @@ pt.ensure_fn_verify(key: VerifyKey) -> Result<FnSummaryId, DiagId>:
              // 仅对相互递归的 PRIVATE 函数触发！
              promote_to_local_scc_fixpoint(pt, key)
          else:
-             // 在持有者完成前窃取其他就绪 AnalUnit（绝不让 CPU 核心空等！）
+             // 在持有者完成前窃取其他就绪 AnalUnit（不让 CPU 核心空等！）
              pt.park_or_steal_until_done(AnalUnit::FnVerify(key))
 ```
 
@@ -517,7 +517,7 @@ pt.ensure_fn_verify(key: VerifyKey) -> Result<FnSummaryId, DiagId>:
 3. **单调 Kleene 迭代（全程在 `PerThread` 的 bump arena 内运行）：**
    - 将每个成员 `u ∈ SCC` 初始化为抽象格底元素 `⊥`：
      - `memory_effect = MemoryEffect::None`、`footprint = ∅`、`reachability = ∅`、`text_regions = ∅`、`has_text_provenance = false`。
-     - **健全性铁律（源自 `behavior.rs:5`）：** 含环 SCC 中的每一个成员强制固定 `terminates = false`（递归 SCC **绝不**获得 LLVM `willreturn` 属性），且除非静态证明了结构化终止度量（structural termination measure），否则 `purity_tier` 封顶为 `P4`（不得升格为保证停机的 `P5`）。
+     - **健全性铁律（源自 `behavior.rs:5`）：** 含环 SCC 中的每一个成员强制固定 `terminates = false`（递归 SCC 不获得 LLVM `willreturn` 属性），且除非静态证明了结构化终止度量（structural termination measure），否则 `purity_tier` 封顶为 `P4`（不得升格为保证停机的 `P5`）。
    - 循环迭代直至不动点收敛（上限硬性约束为 `MAX_SCC_ROUNDS = 16`；若超出预算，则全部成员安全退化至保守格顶 `MemoryEffect::Unknown` 并置位 `VerifyFlags::CONSERVATIVE_FALLBACK`）：
      - 按规范 `DeclId` 升序遍历每个 `u ∈ SCC`，调用 `verify_body_once(pt, u, &scc_table)`。
      - 将得到的 `new_summary` 与 `scc_table[u]` 做单调并运算（monotone join `⊔`）。
@@ -564,7 +564,7 @@ fn parse_array(src: str, pos: *u32) -> !ParseErr u32 {
 - **单调性保证终止：** 有限格元素（`MemoryEffect` 高度 5、`PurityTier` 高度 6、参数槽位集合大小有界）与 `MAX_SCC_ROUNDS = 16` 双重保证永不死循环。
 - **公开函数打断 SCC：** 如果 `parse_array` 被改为 `pub fn`，则 `parse_value` 调用 `parse_array` 时在第 2 步直接短路读取 `parse_array` 的 `DeclSig`，根本不形成等待环，两个函数各自单遍完成验证并在完全不同的 CPU 核心上并行执行。
 - **多线程并发认领无死锁论证：** 假设线程 T1 正在验证私有函数 `A` 并等待私有函数 `B`，而线程 T2 同时正在验证 `B` 并等待 `A`。在 `Fcu` 的 wait-edge 图中，`T1 -> B(owner=T2)` 与 `T2 -> A(owner=T1)` 立即被 `would_form_cycle` 检测到。由于全局存在严格的 `DeclId` 全序（假设 `A < B`），拥有最小 `DeclId` 的线程 T1 确定性赢得 `SccGuard` 协调权，T2 放弃局部阻塞并归还其未提交中间态转而窃取其他就绪任务。该全序打破了循环等待条件，从构造上证明永不发生跨线程活锁或死锁。
-- **递归类型的 `VerifyKey::DropGlue(TermId)` 处理：** 当结构体或枚举经由指针/堆容器形成自引用（例如链表节点 `struct Node { next: ?Box<Node> }`）时，`DropGlue(Node)` 的构造只遍历该类型自身的**直接拥有字段**并查询直接字段的 `Drop` 实现；对经由堆容器间接拥有的递归 `DropGlue`，`Drop` 协议只需确认其 `Drop` 实现签名良构并生成指向对应特化析构符号的 `Invoke(drop_key)` 边，绝不会无限展开递归类型的字段树。
+- **递归类型的 `VerifyKey::DropGlue(TermId)` 处理：** 当结构体或枚举经由指针/堆容器形成自引用（例如链表节点 `struct Node { next: ?Box<Node> }`）时，`DropGlue(Node)` 的构造只遍历该类型自身的**直接拥有字段**并查询直接字段的 `Drop` 实现；对经由堆容器间接拥有的递归 `DropGlue`，`Drop` 协议只需确认其 `Drop` 实现签名良构并生成指向对应特化析构符号的 `Invoke(drop_key)` 边，不会无限展开递归类型的字段树。
 
 ---
 
@@ -576,7 +576,7 @@ fn parse_array(src: str, pos: *u32) -> !ParseErr u32 {
 |---|---|---|---|
 | 1 | **标量流分析与机器算术验证**（`program_verification::flow`） | `BodyIrRef`、`DeclSig` 前后置条件 | 对未能证明安全的溢出、除零与位索引越界发射诊断；为所有已证安全的 `CheckPredicate` 生成 `flow_elisions` 位图 |
 | 2 | **双图内存效应与可达性验证**（`memory_effects`） | `BodyIrRef`、`FcuContractOracle` | 校验 `E7301`–`E7309`（`outcomes` 违规、释放/销毁后使用、布局失效、`&r T` 越界、局部变量逃逸、`separated` 冲突）；产出 `footprint`、`reachability` 与 `separated` 参数对 |
-| 3 | **文本区域溯源验证**（`memory::text_regions`） | 由 `BodyFlags::MENTIONS_STR \| callee.HAS_TEXT_PROVENANCE` 门控 | 对不涉及 `str` 的函数 O(1) 直接跳过！激活时验证文本切片绝不会比其底层缓冲活得更久，并写出 `text_regions` |
+| 3 | **文本区域溯源验证**（`memory::text_regions`） | 由 `BodyFlags::MENTIONS_STR \| callee.HAS_TEXT_PROVENANCE` 门控 | 对不涉及 `str` 的函数 O(1) 直接跳过！激活时验证文本切片不会比其底层缓冲活得更久，并写出 `text_regions` |
 | 4 | **所有权、仿射 `Once`、`Copy` 与 `Drop` 清理**（`moves`、`copy`、`drop`） | `BodyIrRef`、`pt.ensure_copy_delivery(ty)`、`pt.ensure_fn_verify(DropGlue(ty))` | 校验仿射 `Once` 的移动/使用规则；记录 `param_contracts` 与按 `BodyIr` 节点下标索引的 `cleanup_sites`。遇到泛型 `Drop` 实现时按需触发 `pt.ensure_open_instance(drop_key)`——**彻底消除 64 轮重建循环！** |
 | 5 | **纯度层级与 LLVM 行为认证**（`purity`、`behavior`） | `BodyIrRef`、步骤 1–4 的结果、被调方摘要 | 校验 `pure`（`P4` / `P5`）承诺及默认参数表达式的终止性；填充 `flags`（`TERMINATES`、`NO_TRAP_OR_UNWIND`、`NO_FREE`、`NO_SYNC`）、`memory_effect`、`PointerParamAttrs` 与 `callsite_behaviors` |
 
@@ -619,7 +619,7 @@ pub fn safe_avg(a: u32, b: u32) -> u32 {
 ```flurry
 -- 拒绝反例（E7306 局部逃逸）：
 -- 返回指向栈上局部变量 local_val 的指针，在步骤 2 中立即被内存效应验证器拒绝，
--- 绝不依赖全程序调用图或后端分析。
+-- 不依赖全程序调用图或后端分析。
 pub fn bad_escape() -> *u32 {
     let local_val: u32 = 42;
     return local_val.ref; -- 错误：局部变量地址逃逸出函数作用域
@@ -663,7 +663,7 @@ pub fn run_with_cleanup(flag: bool) -> #log_step !WorkErr u32 {
 }
 ```
 
-当 `run_with_cleanup` 在外层被 `expr# { ... }` 代数效应处理器捕获且处理器决定**中止（不恢复）**续体时，展开清理路径同样复用步骤 4 产出的规范 `cleanup_sites`（见 §3.1 清理帧规则），保证 `buf` 不会泄漏且绝不被双重析构。
+当 `run_with_cleanup` 在外层被 `expr# { ... }` 代数效应处理器捕获且处理器决定**中止（不恢复）**续体时，展开清理路径同样复用步骤 4 产出的规范 `cleanup_sites`（见 §3.1 清理帧规则），保证 `buf` 不会泄漏且不被双重析构。
 
 **5. 纯度层级（`PurityTier` `P0`–`P5`）与 LLVM 行为认证映射（步骤 5）：**
 
@@ -673,7 +673,7 @@ pub fn run_with_cleanup(flag: bool) -> #log_step !WorkErr u32 {
 | **`P1`** | 仅通过显式参数指针读写内存，无隐式全局可变状态 | `memory_effect <= ArgMemReadWrite`；无全局同步时可置 `NO_SYNC` | `Vec.push`、原地排序、解析器游标更新 |
 | **`P2`** | 仅只读访问显式参数内存或不可变全局常量 | `memory_effect <= ArgMemRead` / `ReadOnly`；可置 `NO_FREE`、`NO_SYNC` | 切片查找、哈希计算、字符串比较 |
 | **`P3`** | 局部确定性计算（可含局部栈/受控临时分配，无外部可观察副作用） | 同上，可参与局部公共子表达式消除 | 纯本地解析转换、结构化数据编码 |
-| **`P4`** | `pure` 但未静态证明必然停机（例如一般 `while` 循环或递归 SCC） | 置 `IS_PURE`；**严禁置 `TERMINATES`（无 LLVM `willreturn`）** | 相互递归私有解析器、无界输入迭代循环 |
+| **`P4`** | `pure` 但未静态证明必然停机（例如一般 `while` 循环或递归 SCC） | 置 `IS_PURE`；**禁止置 `TERMINATES`（无 LLVM `willreturn`）** | 相互递归私有解析器、无界输入迭代循环 |
 | **`P5`** | `pure` 且静态证明必然停机且无不可恢复陷阱 | 置 `IS_PURE`、`TERMINATES`（LLVM `willreturn`）、`NO_TRAP_OR_UNWIND` | 标量数学公式、有界位向量运算、已证停机递归 |
 
 ---
@@ -703,7 +703,7 @@ pub fn run_with_cleanup(flag: bool) -> #log_step !WorkErr u32 {
 | 函数体类别 | 典型代表 | `luna check` 后的内存留存 | `.flimg` 落盘区 | 原因说明 |
 |---|---|---|---|---|
 | **透明函数体（Transparent）** | `comptime fn`、`inline fn`、带类型参数/`where` 泛型的模板、`quote` 模板、`open fn` | 暂留 `Fcu::body_store`（直至本包闭合写出 `.flimg`） | `BodyIrSection`（冷区按需缺页） | 下游单态化、内联展开或 `ComptimeVm` 求值需要读取其 `BodyIr` |
-| **不透明运行时函数体（Opaque）** | 普通非泛型运行时 `fn`、非泛型方法、`test` 函数体、`static` 初始化器 | **验证完成后立即丢弃** | 主包增量分片 `.flimg` 的 `BodyIrSection`（仅当后续可能 `build` 时按需落盘） | 下游验证仅依赖 `DeclSig` 与 `FnVerificationSummary`（96 B），绝不回读其函数体 |
+| **不透明运行时函数体（Opaque）** | 普通非泛型运行时 `fn`、非泛型方法、`test` 函数体、`static` 初始化器 | **验证完成后立即丢弃** | 主包增量分片 `.flimg` 的 `BodyIrSection`（仅当后续可能 `build` 时按需落盘） | 下游验证仅依赖 `DeclSig` 与 `FnVerificationSummary`（96 B），不回读其函数体 |
 
 **在 `complex/flurry` 上的内存影响对比：**
 - **传统单体管线：** 19 个工作线程 × 完整 `nir::Package` 深拷贝 + `iir::Package` + `local_runtime_instances` = **+3.58 GiB 内存尖峰**（整体峰值 8.06 GiB）。
@@ -721,7 +721,7 @@ pub fn run_with_cleanup(flag: bool) -> #log_step !WorkErr u32 {
 | **工作线程 `pt.scratch`** | 每个 `AnalUnit` 结束游标归零 | 每个 `AnalUnit` / `IirUnit` 结束游标归零 | 每个 `AnalUnit` / `IirUnit` 结束游标归零 |
 | **LLVM `LLVMModuleRef` / `LLVMContextRef`** | **永不初始化** | 单个 CGU 写盘完成后立即 `LLVMDispose*` | 单个 CGU 写盘完成后立即 `LLVMDispose*` |
 
-这一全链路流式释放纪律保证：无论工程代码量从 1 万行增长到 100 万行，峰值 RSS 仅随“常驻声明头 + 活跃线程工作集”平缓增长，而绝不会随历史函数体或已生成 IR 总量线性累积。
+这一全链路流式释放纪律保证：无论工程代码量从 1 万行增长到 100 万行，峰值 RSS 仅随“常驻声明头 + 活跃线程工作集”平缓增长，而不会随历史函数体或已生成 IR 总量线性累积。
 
 ---
 
@@ -800,7 +800,7 @@ pub fn push_byte(
 }
 ```
 
-在这段代码中，若调用方分别使用局部栈上的两个 `Arena` 实例 `arena_a` 与 `arena_b` 调用 `push_byte`，类型系统会保证 `Vec` 携带的两个运行时依赖身份绝不混淆（不能把属于 `arena_a` 的缓冲区传给期望 `arena_b` 的接口），而 `PhysicalCodegenKey` 则确保最终只生成一份 `push_byte` 机器函数，接收统一的环境指针载体。相反，使用默认全局分配器调用 `push_byte` 时，`DecideAllocErr(DefaultAllocator.default)` 在编译期求值为 `[]`，生成独立且无错误标签检查的零开销快速路径。
+在这段代码中，若调用方分别使用局部栈上的两个 `Arena` 实例 `arena_a` 与 `arena_b` 调用 `push_byte`，类型系统会保证 `Vec` 携带的两个运行时依赖身份不混淆（不能把属于 `arena_a` 的缓冲区传给期望 `arena_b` 的接口），而 `PhysicalCodegenKey` 则确保最终只生成一份 `push_byte` 机器函数，接收统一的环境指针载体。相反，使用默认全局分配器调用 `push_byte` 时，`DecideAllocErr(DefaultAllocator.default)` 在编译期求值为 `[]`，生成独立且无错误标签检查的零开销快速路径。
 
 ---
 
@@ -813,7 +813,7 @@ pub fn push_byte(
    - 该依赖所声明的 `lift` 域决定调用方如何向被调方传递其物理载体：
      - 对于 `lift *A`：当调用方持有局部值 `A` 时，传递该局部变量的地址；当调用方持有局部指针 `*A` 时，直接传递其所保存的指针值。
      - 对于 `lift K`（其中 `K` 是一个记录/结构体类型）：调用方在调用点从源位置加载该记录，并**按值（by value）**传递给被调方。
-     - **LLVM 指针属性约束：** 只有指针载体（`lift *A` 对应的物理参数）才允许附加 LLVM 指针属性（例如 `nonnull`、`noalias`、`readonly`、`captures(none)`）；按值传递的记录载体（`lift K`）绝不附加指针属性。
+     - **LLVM 指针属性约束：** 只有指针载体（`lift *A` 对应的物理参数）才允许附加 LLVM 指针属性（例如 `nonnull`、`noalias`、`readonly`、`captures(none)`）；按值传递的记录载体（`lift K`）不附加指针属性。
 
 | `lift` 域形态 | 调用方局部绑定形态 | 调用点传递动作 | 物理载体类别 | 是否允许附加 LLVM 指针属性 |
 |---|---|---|---|---|
@@ -824,7 +824,7 @@ pub fn push_byte(
 
 2. **规范环境槽位保留顺序与去重规则：**
    - 特化（specialization）在为函数分配物理环境参数槽位（`IirUnit::env_params`）时，必须先按**空洞顺序（hole order）**为泛型输入所携带的全部依赖空洞保留槽位——包括 `Self` 接收者以及普通编译期类型实参所携带的空洞——然后才按**声明顺序（declaration order）**排布函数自身显式声明的物理 `quote` 参数。
-   - 若函数自身的直接 `quote` 参数指向一个已经被泛型输入携带的运行时依赖，则**复用其已保留的规范槽位**，绝不重复分配冗余参数。
+   - 若函数自身的直接 `quote` 参数指向一个已经被泛型输入携带的运行时依赖，则**复用其已保留的规范槽位**，不重复分配冗余参数。
    - 两个彼此独立的泛型输入各自在局部定义时可能都使用了“0 号空洞（hole zero）”；因此在具体特化时，必须依据它们所对应的**运行时原子（runtime atom）**来判定二者是共享同一个规范槽位还是分别占据两个独立槽位：
      - 若二者的运行时原子相同（指向同一外部依赖来源），则合并复用同一槽位；
      - 若二者的运行时原子不同（指向两个不同的局部绑定），则依次分配两个互不冲突的规范槽位。
@@ -839,7 +839,7 @@ pub fn push_byte(
    - 正常路径清理（normal cleanup，如作用域退出、`return`、`break`）与异常/展开清理（unwind cleanup）必须使用与对应特化析构函数**完全一致的载体类型**。
    - 清理帧（cleanup frame）中保存的是存活局部变量的地址（addresses of live locals）。
    - 当清理 thunk 被触发以调用特化析构函数时，对于按值传递的记录载体（`lift K`），thunk 从清理帧所记录的局部变量地址处加载该按值载体，再传递给析构函数；对于指针载体（`lift *A`），则按相同规则传递对应地址或指针值。
-   - **CGU 哈希失效不变量：** 调用方的 CGU 缓存键哈希必须包含每一个被调函数（callee）以及每一个析构根（drop root）的**环境形状（environment shape）**。一旦某个被调方或析构根的载体类型、槽位顺序或默认/自定义分配器状态发生改变，调用方的 CGU 哈希必然变化，从而干净地使旧目标文件缓存失效，绝不出现静默的 ABI 错配。
+   - **CGU 哈希失效不变量：** 调用方的 CGU 缓存键哈希必须包含每一个被调函数（callee）以及每一个析构根（drop root）的**环境形状（environment shape）**。一旦某个被调方或析构根的载体类型、槽位顺序或默认/自定义分配器状态发生改变，调用方的 CGU 哈希必然变化，从而干净地使旧目标文件缓存失效，不出现静默的 ABI 错配。
 
 ##### 槽位排布与去重演练
 
@@ -951,7 +951,7 @@ pub struct IirUnit {
    - **零拷贝应用 `summary.flow_elisions`：** 凡是在 `flow_elisions` 位图中被置位的 `CheckPredicate` 或整数溢出检查指令，直接降码为保序的 `IirOp::Discard`（严格遵循 `solvers-resources-and-lowering.md` §4.1，确保操作数的求值顺序与副作用不被改变，同时彻底消除运行时分支与陷阱指令）。
    - **内联物化 `summary.cleanup_sites`：** 将验证阶段确定的每一个清理动作（`Invoke(drop_mono_key)`、`Release`、`DropTraitObject`、`SwitchVariant`、`IfConstructed`）直接降码为结构化的 `IirOp::CleanupScope` 与 `IirOp::DropCall` 指令，按前文“运行时环境交付”规则绑定清理帧地址与载体加载 thunk。
    - **严格保持错误运输与代数效应的 ABI 分离（[`iir-and-codegen.md`](../iir-and-codegen.md)）：**
-     - 错误结果（`!E T`、`error e`、`expr! { ... }`）统一降码为 `IirOp::ErrorWrap` / `IirOp::ErrorElim`（带标签的值运输——**绝不**捕获续体或走控制流栈切换）。
+     - 错误结果（`!E T`、`error e`、`expr! { ... }`）统一降码为 `IirOp::ErrorWrap` / `IirOp::ErrorElim`（带标签的值运输——不捕获续体或走控制流栈切换）。
      - 代数效应（`#[Eff]`、`op()#`、`expr# { ... }`）统一降码为 `IirOp::EffectRequest` / `IirOp::EffectHandle`，并携带显式控制 ABI 标签（`DirectPassing` 与 `DelimitedContinuation`）。
    - **优化 `BitVec` 区域（`bitvec_opt`）：** 结构化的 `IirOp::BitVecRegion` 节点调用 `bitvec_opt::synthesize_with_budget`（结果按 `(canonical_region_hash, TargetProfile)` 缓存在 `Fcu::bitvec_synth_cache` 中），严格维护 `BehaviorBoundary`（如无未定义行为、溢出语义一致），并在求解器返回 `Unknown(Budget)` 时安全回退到经过验证的 `BaselineProgram`。
 3. **运行 `verify_iir_unit(fcu, &unit)`（强制执行 [`docs/compilation/iir-and-codegen.md`](../iir-and-codegen.md) 的全部 7 项核心契约）：**
@@ -960,7 +960,7 @@ pub struct IirUnit {
    - **(c) 推理变量与证据完备性：** 单元内残留的未解析 `MetaId` 合一变量或未满足的能力（capability）证据数量必须为 **零**。
    - **(d) 控制流与操作签名合法性：** 每一个局部跳转/循环标签目标、值角色（value role）以及操作数/结果签名均合法有效。
    - **(e) 运行时环境闭合性：** 每一个 `RuntimeEnvId` 依赖都必须精确匹配当前作用域内的某个 `env_param`、局部绑定或 `Fcu::const_deliveries` 条目（严厉拒绝任何悬空运行时环境引用）。
-   - **(f) 错误与效应 ABI 零交叉污染：** 错误运输指令（`ErrorWrap` / `ErrorElim`）与代数效应指令（`EffectRequest` / `EffectHandle`）绝不跨界混用或互相伪装。
+   - **(f) 错误与效应 ABI 零交叉污染：** 错误运输指令（`ErrorWrap` / `ErrorElim`）与代数效应指令（`EffectRequest` / `EffectHandle`）不跨界混用或互相伪装。
    - **(g) 诊断溯源完整性：** 所有与诊断或运行时陷阱相关的指令均保留有效的源码 span 索引。
 
 #### `verify_iir_unit` 七大契约的失败拦截矩阵
@@ -1053,7 +1053,7 @@ flowchart TB
 
 - **确定性拆分规则：** 当单个模块的可达 `IirUnit` 数量超过 250 个或总指令数超过 8,000 条时，切分器先按规范 `PhysicalCodegenKey` 字典序排列全部单元，再按贪心顺序装桶生成 `mod#0`、`mod#1`……确保无论多线程发现顺序如何，拆分边界永远完全一致。
 - **跨 CGU 符号链接属性：** 被同一包内其他 CGU 或主包 CGU 引用的函数标记为内部隐藏可见性（`hidden` / `dso_local`），允许链接器与 ThinLTO 执行激进的跨模块内联与死代码消除，同时避免无谓的动态符号表 PLT 间接跳转开销。
-- **`FastISel=0` 健全性约束：** 在 `-O0` 快速路径下始终保留 `FastISel=0`（参见 `tools.rs:1411`），确保对无限循环（无 `willreturn` 标记）与复杂宽整数/聚合类型降码保持语义精确，绝不为了局部提速引入指令选择误编译。
+- **`FastISel=0` 健全性约束：** 在 `-O0` 快速路径下始终保留 `FastISel=0`（参见 `tools.rs:1411`），确保对无限循环（无 `willreturn` 标记）与复杂宽整数/聚合类型降码保持语义精确，不为了局部提速引入指令选择误编译。
 - **并行 LLVM 并发度内存上限（`min(cores, mem_cap)`）：** 每个并行 LLVM 工作线程需独占一份 `LLVMContextRef` 与 `TargetMachineRef`（`-O3` 预链接优化峰值约占 40–70 MiB/线程）。在低内存容器或 CI 环境中，调度器按 `mem_cap = max(1, (available_ram_mib - fcu_resident_mib) / 96)` 动态约束并发 LLVM 线程数，防止高核低内存主机发生 OOM，同时保持确定性产出。
 - **`bitvec_opt` 综合缓存边界：** 在降码结构化 `IirOp::BitVecRegion` 时，`Fcu::bitvec_synth_cache` 的键严格由规范化区域内容哈希与 `TargetProfile`（架构、向量指令集特性、字宽）组成。任何涉及 `BehaviorBoundary`（如符号扩展、移位越界语义、有无溢出包装）的差异都会体现在规范区域哈希中；若综合求解在时间/步数预算内返回 `Unknown(Budget)`，缓存记录明确的 `BaselineFallback` 标记并直接降码经过验证的 `BaselineProgram`，确保冷热构建与重跑行为完全一致。
 
@@ -1072,7 +1072,7 @@ flowchart TB
 
 ##### `IirUnit` 认证属性到 LLVM-C 属性的精确投影表
 
-直接构造器在创建每个 `LLVMValueRef` 函数声明与定义时，严格按以下确定性映射调用 `LLVMAddAttributeAtIndex`（绝不依赖启发式猜测，亦绝不越权附加未认证属性）：
+直接构造器在创建每个 `LLVMValueRef` 函数声明与定义时，严格按以下确定性映射调用 `LLVMAddAttributeAtIndex`（不依赖启发式猜测，亦不越权附加未认证属性）：
 
 | `IirUnit` / `FnVerificationSummary` 来源字段 | 目标槽位 | 附加的 LLVM 属性 | 关键健全性守卫 |
 |---|---|---|---|
@@ -1082,7 +1082,7 @@ flowchart TB
 | `VerifyFlags::NO_SYNC` | 函数级 | `nosync` | 存在 `volatile`、原子操作或并发同步调用时清除 |
 | `MemoryEffect::{None, ArgMemRead, ArgMemReadWrite, ReadOnly}` | 函数级 | `memory(none)` / `memory(argmem: read)` / `memory(argmem: readwrite)` / `memory(read)` | `MemoryEffect::Unknown` 或 `CONSERVATIVE_FALLBACK` 时不附加任何限制性 `memory` 属性 |
 | `separated_params` 中的互异指针参数 | 参数级（1-based index） | `noalias` | 仅对经双图验证证明互不重叠的指针参数附加 |
-| `PointerParamAttrs`（只读/非空/无捕获） | 参数级 | `readonly`、`nonnull`、`captures(none)` | **仅允许附加给指针参数与 `lift *A` 指针环境载体；严禁附加给 `lift K` 按值记录载体！** |
+| `PointerParamAttrs`（只读/非空/无捕获） | 参数级 | `readonly`、`nonnull`、`captures(none)` | **仅允许附加给指针参数与 `lift *A` 指针环境载体；禁止附加给 `lift K` 按值记录载体！** |
 | `callsite_behaviors` | 调用指令级 | 调用点特化属性（如 direct-passing 效应回调的 `nounwind` / `memory(...)`） | 仅覆盖该具体调用点，不污染泛型多态目标声明 |
 
 ##### 单工作线程直接 LLVM-C 发射全流程（零内存泄漏与资源确定性释放）
@@ -1160,7 +1160,7 @@ pub struct CguCacheKeyInput<'a> {
 2. **`json_kit` 增量 `Fcu` 检查：** 映射未改动的 `json_kit` 模块 `.flimg` 分片；仅重新 elaborate 并 `FnVerify` 被编辑的那一个文件或测试函数（**~30–80 ms**）。
 3. **CGU 增量编译：**
    - 所有 `std` 以及未修改的 `json_kit` 库 CGU 全部直接命中磁盘 `.flobj` 缓存（**0 ms** LLVM 计算开销！）。
-   - 仅当库代码本身被修改时才重编对应的 1 个库模块 CGU；此外只通过直接 LLVM-C API 在 `-O0` 下编译极小的**测试入口分发 CGU**（该分片直接以轻量 `IirUnit` 合成 `!E void` 错误测试的标签检查垫片，**绝不克隆任何 `Package`**！耗时 **~40–120 ms**）。
+   - 仅当库代码本身被修改时才重编对应的 1 个库模块 CGU；此外只通过直接 LLVM-C API 在 `-O0` 下编译极小的**测试入口分发 CGU**（该分片直接以轻量 `IirUnit` 合成 `!E void` 错误测试的标签检查垫片，**不克隆任何 `Package`**！耗时 **~40–120 ms**）。
 4. **极速链接（`lld` / `mold`）：** 将命中的库 `.flobj` 与微小的测试分发 `.flobj` 链接成单一测试可执行文件（**~40–60 ms**）。
 5. **并行原生执行：** 沿用既有的 `--test-slot <idx>` 进程隔离语义，在多个工作进程中并行执行全部选中的测试（**~100–300 ms**）。
 
@@ -1237,7 +1237,7 @@ test decode_valid_header {
 +-------------------------------------------------------------------------+ 4 KiB 对齐
 | Section 8: FnSummarySection   (稠密 [FnVerificationSummary] + extra)    |
 |   - 固定 96 B Pod 证书结构 + summary_extra: [u32]                        |
-|   - 下游包绝不重新验证上游包！                                            |
+|   - 下游包不重新验证上游包！                                            |
 +-------------------------------------------------------------------------+ 4 KiB 对齐
 | Section 9: DepGraphCsrSection (CSR 反向依赖图 + 2-bit 状态位图)          |
 |   - offsets: [u32] (最高位 = 内联单边目标！)                              |
@@ -1392,7 +1392,7 @@ pub struct SectionEntry {
 pub struct MappedFlimg {
     mmap: MmapRegion,                      // 指向不可变 inode 的 PROT_READ | MAP_PRIVATE 映射
     /// 每 64 KiB 数据块占 1 比特：0 = 未校验，1 = 已通过 Section 1 校验和验证。
-    /// 在绝不强迫操作系统读取冷页的前提下，保证按需缺页级的完整性校验！
+    /// 在不强迫操作系统读取冷页的前提下，保证按需缺页级的完整性校验！
     verified_chunks: Box<[AtomicU64]>,
     /// 已解析的 ImportTable 映射表（局部导入下标 -> 当前活跃 Fcu 的 DeclId / PkgId）。
     /// 在加载时一次性以 O(|imports|) 填充完毕（耗时约 0.1 ms）。
@@ -1434,7 +1434,7 @@ impl MappedFlimg {
 2. **`ensure_range_verified(byte_offset, byte_len)`：**
    - 计算闭区间块范围 `first_chunk = byte_offset >> 16`、`last_chunk = (byte_offset + byte_len - 1) >> 16`。
    - 对每个 `c ∈ first_chunk..=last_chunk`：先执行 `verified_chunks[c >> 6].load(Ordering::Acquire)` 检查对应比特位；**热路径命中时直接跳过校验，开销仅数纳秒**。
-   - 若比特位为 0：对该 64 KiB 块（文件尾块取实际余长）计算 `xxh3_64` 并与 `Section 1[c]` 比对；一致则以 `fetch_or(1 << (c & 63), Ordering::Release)` 置位，不一致则立即返回 `Err(FlimgError::ChunkChecksumMismatch)`（绝不向调用方暴露损坏切片）。
+   - 若比特位为 0：对该 64 KiB 块（文件尾块取实际余长）计算 `xxh3_64` 并与 `Section 1[c]` 比对；一致则以 `fetch_or(1 << (c & 63), Ordering::Release)` 置位，不一致则立即返回 `Err(FlimgError::ChunkChecksumMismatch)`（不向调用方暴露损坏切片）。
 
 ---
 
@@ -1443,8 +1443,8 @@ impl MappedFlimg {
 直接对磁盘文件做 `mmap` 零拷贝转换若缺乏严格约束，极易在 Rust 中引发 `SIGBUS` 或无效枚举判别值等未定义行为（UB）。`.flimg` 规范通过以下四条不可逾越的铁律彻底消除全部 UB 风险：
 
 1. **零 `SIGBUS` 未定义行为：** 每一个 `.flimg` 文件均以其内容哈希命名（`cache/flimg/<hex[0..2]>/<hex>.flimg`），写出时必须先完整写入同目录下的唯一临时文件 `.tmp.<pid>.<tid>`，完成 `fsync` 与关闭后，再通过原子 `rename()` 发布到最终路径。**任何已经发布的 `.flimg` inode 永远不会被截断或原地修改**，从而从操作系统文件系统层杜绝并发读写截断引发的 `SIGBUS`。
-2. **零无效判别值（Invalid Discriminant）未定义行为：** 绝不允许把任意 `mmap` 字节范围直接 `transmute` 为 `&[RustEnum]` 或 `&[bool]`。磁盘上的每一个切片元素类型都必须是仅由原始整数类型与 `#[repr(transparent)] struct RawTag(u8)`（在 Rust 语义中全部 256 个位模式均为合法值）构成的 `#[repr(C)]` Pod 结构体；在通过 `bytemuck` 风格的安全 Pod 切片转换前，强制执行边界与对齐校验；转换为强类型 Rust 枚举时一律经过显式 `TryFrom<RawTag>`，非法标签或保留位返回 `Err(FlimgError::InvalidTagOrFlags)` 而非 UB。
-3. **跨进程确定性哈希：** 两张静态开放寻址表（`ExportSwissTable`、`ImplSwissTable`）一律使用**固定种子（fixed-seed）的确定性哈希函数**（`xxh3_64` / `rapidhash`，严禁使用 Rust 默认随机种子的 `RandomState`），并严格基于进程无关的物理键计算哈希（导出表使用 `UTF-8` 名称字节与模块局部 ID；实现表使用 `(StableDefHash128(Trait), StableDefHash128(Head))` 对）。因此一次构建生成的静态哈希表可被任意后续进程直接通过 SIMD 指令原地探测。
+2. **零无效判别值（Invalid Discriminant）未定义行为：** 不允许把任意 `mmap` 字节范围直接 `transmute` 为 `&[RustEnum]` 或 `&[bool]`。磁盘上的每一个切片元素类型都必须是仅由原始整数类型与 `#[repr(transparent)] struct RawTag(u8)`（在 Rust 语义中全部 256 个位模式均为合法值）构成的 `#[repr(C)]` Pod 结构体；在通过 `bytemuck` 风格的安全 Pod 切片转换前，强制执行边界与对齐校验；转换为强类型 Rust 枚举时一律经过显式 `TryFrom<RawTag>`，非法标签或保留位返回 `Err(FlimgError::InvalidTagOrFlags)` 而非 UB。
+3. **跨进程确定性哈希：** 两张静态开放寻址表（`ExportSwissTable`、`ImplSwissTable`）一律使用**固定种子（fixed-seed）的确定性哈希函数**（`xxh3_64` / `rapidhash`，禁止使用 Rust 默认随机种子的 `RandomState`），并严格基于进程无关的物理键计算哈希（导出表使用 `UTF-8` 名称字节与模块局部 ID；实现表使用 `(StableDefHash128(Trait), StableDefHash128(Head))` 对）。因此一次构建生成的静态哈希表可被任意后续进程直接通过 SIMD 指令原地探测。
 4. **按需缺页的 64 KiB 块级完整性校验：** 打开一份 3.5 MiB 的 sysroot `.flimg` 时，**仅校验 4 KiB 头部**（约 2 µs）。其余每一个 64 KiB 块均在首次被访问时通过 `verified_chunks` 原子位图惰性校验，既能拦截任意磁盘位翻转或外部篡改，又彻底避免在启动时把未触及的冷页强行读入 OS 物理内存。
 
 #### 对抗性损坏与异常回退矩阵
@@ -1468,8 +1468,8 @@ impl MappedFlimg {
 2. **两阶段布局定址：** 先顺序缓冲 Section 2 至 Section 11 的精确字节长度并向上对齐至 4 KiB，从而在写出前确定最终 `file_byte_len`、`chunk_count = ceil(file_byte_len / 65536)` 以及 `Section 1`（`ChunkChecksumTable`）的精确大小与偏移。
 3. **单遍流式块校验和计算：** 按最终文件偏移顺序写入临时文件 `.tmp.<pid>.<tid>`，每凑满 64 KiB 顺手计算一个 `xxh3_64` 校验和填入 `Section 1` 缓冲；最后回填 `Section 1` 与 4 KiB `FlimgHeader`（含 `header_checksum`）。
 4. **刷盘与关闭：** 对临时文件描述符执行 `sync_data()` / `fsync`（按配置策略）并关闭句柄，确保磁盘元数据与全部内容完整落盘。
-5. **同文件系统原子替换：** 调用 `rename(tmp_path, final_hash_path)` 将临时文件发布至内容寻址目标路径 `cache/flimg/<hex[0..2]>/<hex>.flimg`。由于文件名即内容哈希，若另一并发编译进程同时生成了完全相同的镜像，后执行的 `rename()` 在 POSIX 上为原子等价覆盖；既有映射进程持有的旧 inode 保持只读不可变，绝不触发 `SIGBUS`。
-6. **异常清理：** 若写出过程中发生磁盘满或 I/O 错误，RAII 守卫在 `Drop` 时立即 `unlink` 临时文件 `.tmp.<pid>.<tid>`，绝不在缓存目录留下半截损坏镜像。
+5. **同文件系统原子替换：** 调用 `rename(tmp_path, final_hash_path)` 将临时文件发布至内容寻址目标路径 `cache/flimg/<hex[0..2]>/<hex>.flimg`。由于文件名即内容哈希，若另一并发编译进程同时生成了完全相同的镜像，后执行的 `rename()` 在 POSIX 上为原子等价覆盖；既有映射进程持有的旧 inode 保持只读不可变，不触发 `SIGBUS`。
+6. **异常清理：** 若写出过程中发生磁盘满或 I/O 错误，RAII 守卫在 `Drop` 时立即 `unlink` 临时文件 `.tmp.<pid>.<tid>`，不在缓存目录留下半截损坏镜像。
 
 ---
 
@@ -1637,14 +1637,14 @@ flowchart LR
 
 #### 阶段切换期间的纪律约束
 
-- **禁止永久垫片：** D1–D3 期间若临时存在局部桥接转换以保持其他尚未切换的子命令可编译，该桥接必须在 D4 结束前连根拔除，绝不允许以“保留兼容层以便测试”的名义留在主干代码中。
-- **阶段内回归闭包：** 每一阶段合入 `dev` 前必须全量通过下方全部 5 项强验证门禁中适用于本阶段的检查项，严禁为追逐短期通过率而注释、弱化或跳过任何安全/资源检查。
+- **禁止永久垫片：** D1–D3 期间若临时存在局部桥接转换以保持其他尚未切换的子命令可编译，该桥接必须在 D4 结束前连根拔除，不允许以“保留兼容层以便测试”的名义留在主干代码中。
+- **阶段内回归闭包：** 每一阶段合入 `dev` 前必须全量通过下方全部 5 项强验证门禁中适用于本阶段的检查项，禁止为追逐短期通过率而注释、弱化或跳过任何安全/资源检查。
 
 ---
 
 ### 强制验证与健全性门禁
 
-依据 [`AGENTS.md`](../../../../../AGENTS.md) §1 的开发原则，以下 5 项验收门禁为不可妥协的硬标准（绝不为追求短期测试通过率而放松检查）：
+依据 [`AGENTS.md`](../../../../../AGENTS.md) §1 的开发原则，以下 5 项验收门禁为不可妥协的硬标准（不为追求短期测试通过率而放松检查）：
 
 1. **冷构建与热缓存位级一致（Cold vs Warm Bit-Exact Parity）：**
    - 对 `complex/flurry` 与整个 6 包 sysroot 分别执行无缓存冷构建（清空临时缓存目录）与复用 `.flimg` + `.flobj`/`.flbc` 缓存的热构建；二者必须产出**完全一致的诊断信息**、**逐字节相同的 `FnVerificationSummary` 哈希**，以及**完全一致的原生测试输出**。
@@ -1653,10 +1653,10 @@ flowchart LR
    - 对比单线程（`-j 1`）与 16 线程并行（`-j 16`）运行结果：所有诊断必须按完全相同的源码位置顺序输出，所有 `summary_hash`、`IirUnit::content_hash` 与 CGU 缓存键哈希必须**逐比特完全一致**，彻底证明不存在全局计数器竞争或调度序泄漏。
    - 特别覆盖含相互递归私有 SCC 的模块与多模块交错泛型实例化场景，确保线程竞争顺序不影响 `SccGuard` 协调结果与 `PhysicalCodegenKey` 分桶顺序。
 3. **程序验证健全性矩阵：**
-   - **相互递归私有函数 SCC 健全性：** 覆盖 2-环与 3-环相互递归私有函数用例，验证其经由局部 Tarjan SCC 不动点准确收敛，能够可靠拒绝 `outcomes` / `&r T` 违约（`E7301`–`E7308`），且**绝对不会**获得 LLVM `willreturn` 属性（在 `--emit llvm-ir` 输出中显式断言不含 `willreturn`）。
-   - **公开边界强制隔离：** 修改任意 `pub fn` 的函数体（保持签名不变）时，既绝不会削弱其调用方的任何契约检查，也绝不会触发调用方 `FnVerify` 的无效失效或重算（通过依赖追踪日志断言调用方 `FnVerify` 执行次数为 0）。
+   - **相互递归私有函数 SCC 健全性：** 覆盖 2-环与 3-环相互递归私有函数用例，验证其经由局部 Tarjan SCC 不动点准确收敛，能够可靠拒绝 `outcomes` / `&r T` 违约（`E7301`–`E7308`），且**不会**获得 LLVM `willreturn` 属性（在 `--emit llvm-ir` 输出中显式断言不含 `willreturn`）。
+   - **公开边界强制隔离：** 修改任意 `pub fn` 的函数体（保持签名不变）时，既不会削弱其调用方的任何契约检查，也不会触发调用方 `FnVerify` 的无效失效或重算（通过依赖追踪日志断言调用方 `FnVerify` 执行次数为 0）。
    - **全控制流仿射资源与清理顺序：** 全面覆盖提前 `return`、错误传播（`!`）、代数效应处理器（`#{}`，含恢复与中止两条分支）以及默认全局 `DefaultAllocator` vs 自定义运行时依赖 allocator 容器（`Vec`、`String`、`JsonDoc`）在正常路径与展开路径下的 `Once` / `Copy` / `Drop` 清理顺序与按值（`lift K`）/指针（`lift *A`）环境载体加载正确性（通过带计数探针的自定义 `Drop` 与自定义 `Allocator` 原生测试验证零泄漏、零双重释放）。
-   - **错误运输与代数效应 ABI 严格分离：** 在 `verify_iir_unit` 单元测试（含故意构造的跨界污染负例）与原生执行测试中双向验证 `!E T` 错误运输与 `#[Eff]` 代数效应控制流绝不发生 ABI 交叉污染。
+   - **错误运输与代数效应 ABI 严格分离：** 在 `verify_iir_unit` 单元测试（含故意构造的跨界污染负例）与原生执行测试中双向验证 `!E T` 错误运输与 `#[Eff]` 代数效应控制流不发生 ABI 交叉污染。
 4. **`.flimg` 内存安全与损坏弹性：**
    - **对抗性损坏单元测试：** 构造截断头部、损坏校验和、未 4 KiB 对齐节区偏移、越界 `RawTag(u8)` 以及冷区 `BodyIrSection` 某个 64 KiB 块内的单比特翻转等故障镜像；验证 `MappedFlimg` 全部确定性地返回 `FlimgError` 并干净回退至冷重建，全程**零 panic、零 `SIGBUS`、零未定义行为**（在 Miri / ASan / UBSan 下验证核心解析与 Pod 转换逻辑）。
    - **按需缺页实测验证：** 在冷页缓存环境（或 `posix_fadvise(..., POSIX_FADV_DONTNEED)` 清理后）下，通过 Linux `mincore` 系统调用检查已映射的 `std.flimg` 虚拟地址区间与进程 RSS 采样，确认对叶节点文件执行 `luna check` 时，上游 `std` 中未被引用函数的冷 `BodyIrSection` 页面物理缺页驻留数严格为 **0**。

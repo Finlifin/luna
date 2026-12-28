@@ -61,7 +61,7 @@ test runtime_dependent_handles {
 
 1. **零内嵌指针开销**：`Type.size_of(NodeIndex<first_storage.ref>) == Type.size_of(u32)`。包含 1,024 个 `NodeIndex<first_storage.ref>` 的数组仅占 4,096 字节，不会复制 1,024 份指针。
 2. **按身份判等，而非按值判等**：即便两个 `NodeStorage` 实例里的字节完全一致，`NodeIndex<first_storage.ref>` 与 `NodeIndex<second_storage.ref>` 依然是不同类型。
-3. **不窥探编译期内容**：`quote storage` 只追踪身份与环境交付——绝不在编译期读取 `storage` 的运行时字段，也不会延长 `storage` 的生命周期。
+3. **不窥探编译期内容**：`quote storage` 只追踪身份与环境交付——不在编译期读取 `storage` 的运行时字段，也不会延长 `storage` 的生命周期。
 4. **稳定路径要求**：运行时 `quote` 实参必须来自静态稳定路径：不可变 `let` 绑定、全局/静态常量（如 `DefaultAllocator.default`）、外层 `quote` 参数或 `owner.ref`（存储槽的固定地址）。可重绑定的 `var p`（以及 `p.ref.*`）会被拒绝，因为改绑 `p` 会割裂创建时的身份与后续方法及 `Drop` 的调用身份；如需使用，先用 `let snap = p;` 定格快照。
 
 当某个 `trait` 实现依赖了未出现在主体类型中的开放 `quote` 参数时，调用方通过 `value.as(Trait)<.dep = obj>.method()` 在实现视图上显式绑定它。而当依赖已经编码在主体类型中时（例如 `NodeIndex<storage>` 或 `Vec<T, .A = A, .allocator = alloc>`），编译器会直接从类型中自动恢复，调用点无需重复传参。

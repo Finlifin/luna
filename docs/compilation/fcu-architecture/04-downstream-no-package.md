@@ -253,8 +253,8 @@ flowchart TD
 ```
 
 Four hard architectural boundaries are enforced via Cargo workspace dependencies:
-1. **`program_verification` NEVER depends on `iir`:** All resource, move, cleanup, flow, text-region, purity, and LLVM behavior certification runs directly on `BodyIrRef` + `Fcu` and publishes `FnVerificationSummary`. Post-IIR whole-program re-verification (`certify_iir_package`) is structurally impossible to reintroduce.
-2. **`iir` NEVER depends on `nir::Package`:** `IirUnit` references types and nominal layouts exclusively through `TermId`, `TypeRef`, `DeclId`, and `&Fcu`.
+1. **`program_verification` never depends on `iir`:** All resource, move, cleanup, flow, text-region, purity, and LLVM behavior certification runs directly on `BodyIrRef` + `Fcu` and publishes `FnVerificationSummary`. Post-IIR whole-program re-verification (`certify_iir_package`) is structurally impossible to reintroduce.
+2. **`iir` never depends on `nir::Package`:** `IirUnit` references types and nominal layouts exclusively through `TermId`, `TypeRef`, `DeclId`, and `&Fcu`.
 3. **`luna::flimg` depends on `fcu` + `program_verification` summaries only:** `.flimg` persistence serializes flat Pod structures directly from `Fcu`, `SemanticPool`, `BodyIr`, and `FnSummaryTable` — never invoking `materialization` or `iir` during `luna check`.
 4. **`luna::host` consumes verified `IirUnit`s only:** LLVM-C IR emission never inspects source HIR, ASTs, or legacy `nir::program::Expr` trees; all attributes come straight from `IirUnit::behavior` and `IirUnit::separated_params`.
 
@@ -1028,7 +1028,7 @@ Extend the existing `dlopen`-loaded `LlvmCapi` (`compiler/luna/src/host/llvm_cap
 | `VerifyFlags::NO_FREE` | `nofree` | No deallocation in body or callees. |
 | `VerifyFlags::NO_SYNC` | `nosync` | Zero volatile accesses, atomics, or sync intrinsics in body or callees. |
 | `MemoryEffect` (`None` / `ArgMemRead` / `ArgMemReadWrite` / `ReadOnly`) | `memory(none)` / `memory(argmem: read)` / `memory(argmem: readwrite)` / `memory(read)` | Proven by two-graph memory-effect verifier (or conservative `Unknown` -> omitted). |
-| `param_contracts` (`PointerParamAttrs`) on pointer carriers | `readonly`, `nonnull`, `captures(none)`, `dereferenceable(N)` | Attached ONLY to pointer params and `lift *A` pointer env carriers (NEVER `lift K` records). |
+| `param_contracts` (`PointerParamAttrs`) on pointer carriers | `readonly`, `nonnull`, `captures(none)`, `dereferenceable(N)` | Attached ONLY to pointer params and `lift *A` pointer env carriers (never `lift K` records). |
 | `separated_params` (`separated(i, j)` for all pairwise disjoint pointers) | `noalias` | Proven disjoint by two-graph reachability/separation checks. |
 
 - **Artifact Emission & Memory Bound:**
@@ -1366,7 +1366,7 @@ impl MappedFlimg {
 
 1. **Zero `SIGBUS` UB:** Every `.flimg` file is named by its content hash (`cache/flimg/<hex[0..2]>/<hex>.flimg`), written completely to a unique temp file `.tmp.<pid>.<tid>` in the same directory, `fsync`/closed, and published via atomic `rename()`. An already-published `.flimg` inode is **never truncated or modified in place**.
 2. **Zero Invalid Discriminant UB:** No `mmap` byte range is ever transmuted to `&[RustEnum]` or `&[bool]`. Every on-disk slice is a `#[repr(C)]` Pod struct composed solely of integer primitives and `#[repr(transparent)] struct RawTag(u8)` (all 256 bit patterns valid in Rust), validated by bounds + alignment checks before slicing via `bytemuck`-style safe Pod casting.
-3. **Deterministic Cross-Process Hashing:** Both SwissTables (`ExportSwissTable`, `ImplSwissTable`) use a fixed-seed deterministic hash (`xxh3_64` / `rapidhash`, NEVER `RandomState`) over process-independent physical keys (`UTF-8` bytes for exports; `StableDefHash128` pairs for impl slots).
+3. **Deterministic Cross-Process Hashing:** Both SwissTables (`ExportSwissTable`, `ImplSwissTable`) use a fixed-seed deterministic hash (`xxh3_64` / `rapidhash`, never `RandomState`) over process-independent physical keys (`UTF-8` bytes for exports; `StableDefHash128` pairs for impl slots).
 4. **Demand-Paged Chunk Integrity:** Opening a 3.5 MiB sysroot `.flimg` verifies **only the 4 KiB header** (~2 µs). Each 64 KiB chunk is checksum-verified lazily on first access via `verified_chunks` atomic bitmap, keeping cold pages unmapped in OS physical RAM.
 
 #### Corruption, Compatibility & Rejection Matrix

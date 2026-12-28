@@ -26,7 +26,7 @@
 
 - **原生可选与错误结果**：统一使用语言原生的 `?T`、`!E T`、`![E1, E2] T`、`null`、`x?`、`x!` 与 `error E.Variant`，不定义也不引入名为 `Option` 或 `Result` 的包装枚举。
 - **点分路径与词法一致**：模块、类型与变体路径一律采用点分隔（`std.mem.DefaultAllocator`），不使用 `::`；布尔运算采用 `and`、`or`、`not`；注释采用 `--` 与 `{- ... -}`。
-- **严守内置绑定边界**：绝不在六个内置包（`builtin`、`meta`、`build`、`attrs`、`std`、`verification`）的集中绑定层之外直接书写 `.symbol'builtin` 或 `'intrinsic`。
+- **严守内置绑定边界**：不在六个内置包（`builtin`、`meta`、`build`、`attrs`、`std`、`verification`）的集中绑定层之外直接书写 `.symbol'builtin` 或 `'intrinsic`。
 
 ### 2. 扁平控制流优先
 
@@ -35,7 +35,7 @@
 
 ### 3. 显式、零开销的资源与分配契约
 
-- 所有需要堆分配的容器、编解码器与操作接口统一采用运行时依赖 allocator 子句（`.A: Type = DefaultAllocator` 与 `quote .allocator: lift *A = DefaultAllocator.default`），严禁在容器内部硬编码全局分配器。
+- 所有需要堆分配的容器、编解码器与操作接口统一采用运行时依赖 allocator 子句（`.A: Type = DefaultAllocator` 与 `quote .allocator: lift *A = DefaultAllocator.default`），禁止在容器内部硬编码全局分配器。
 - 统一复用 `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}`，在默认全局分配器路径下自动消去 `AllocErr` 错误行并实现零本体存储开销，而在自定义或区域（arena）分配器路径下自动保留 `![AllocErr]` 供调用方恢复。
 - 返回借用指针、切片或依赖视图时，必须显式标注精确可达性（如 `&self.buf.buffer()`），让编译器在静态阶段守护生命周期安全。
 
@@ -46,7 +46,7 @@
 
 ### 5. 概念正交则接口分离
 
-- 当两种抽象在寻址方式、类型变换规则或内存所有权形态上本质正交时（如 Struct SoA 与 Tuple SoA，或用户直调双轨 trait 与编译器内部单 trait 两相协议），各自提供清晰独立的一等接口，绝不为追求表面“大一统”而牺牲人体工学与类型推导质量。
+- 当两种抽象在寻址方式、类型变换规则或内存所有权形态上本质正交时（如 Struct SoA 与 Tuple SoA，或用户直调双轨 trait 与编译器内部单 trait 两相协议），各自提供清晰独立的一等接口，不为追求表面“大一统”而牺牲人体工学与类型推导质量。
 - 每个模块、每个 `.fl` 文件与每个 `impl use` 挂载块都应承担清晰、单一的语义职责，兼顾人类可读性与编译器增量早停效果。
 
 ---

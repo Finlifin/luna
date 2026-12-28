@@ -19,7 +19,7 @@ Flurry keeps two properties strictly separate:
 | `trait Tr` | `^attrs.comptime_phase` | Comptime phase | `comptime impl Tr for T` / `comptime derive Tr for T` |
 | `pure comptime trait CTr` | *(all members implicitly comptime phase)* | Comptime phase only | `comptime impl CTr for T` / `comptime derive CTr for T` |
 
-Inside a `comptime impl` (whether for a `^attrs.comptime_phase` member or for a `pure comptime trait`), every compile-time method **must explicitly declare `comptime fn`** and use pointer-free `self` (never `*self`). Writing `comptime impl` never silently rewrites an ordinary `fn` into `comptime fn`.
+Inside a `comptime impl` (whether for a `^attrs.comptime_phase` member or for a `pure comptime trait`), every compile-time method **must explicitly declare `comptime fn`** and use pointer-free `self` (not `*self`). A `comptime impl` block does not rewrite an ordinary `fn` into `comptime fn`.
 
 ## Single-Trait Two-Phase Protocols (`^attrs.comptime_phase`)
 

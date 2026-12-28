@@ -87,7 +87,7 @@ impl Counter {
 
 - 由于 `self` 的类型是 `*Counter`，**`self.value` 本身就已经是 `*u32`**（不要写成 `self.value.ref`）。
 - 原地修改（`self.value.* += 1u32`）或在没有明确 `Copy` 目标类型的地方（`let p = self.value;` 会保留 `*u32` 类型）时，显式使用 `self.value.*` 解引用。
-- 当上下文给出了明确的 `Copy` 目标类型（例如 `let n: u32 = self.value;` 或从 `-> u32` 返回 `self.value`）时，Flurry 会自动插入一次目标引导的指针读取。目标引导读取**绝不会**把非 `Copy` 字段从指针背后移走。
+- 当上下文给出了明确的 `Copy` 目标类型（例如 `let n: u32 = self.value;` 或从 `-> u32` 返回 `self.value`）时，Flurry 会自动插入一次目标引导的指针读取。目标引导读取不会把非 `Copy` 字段从指针背后移走。
 
 ## 接收者适配
 
@@ -114,7 +114,7 @@ fn demo_receiver_adaptation() -> u32 {
 
 - 接收者表达式始终只求值**一次**。
 - 为方法调用取得 `*self` **不会**在后续实参求值期间冻结接收者；内存契约检查在全部实参求值完毕、进入方法前验证最终状态。
-- 两个 trait 提供同名方法时，编译器**绝不会**依靠接收者深度（`self` 与 `*self`）来暗中消歧，必须显式写 `x.as(TraitName).method()`。
+- 两个 trait 提供同名方法时，编译器不会依靠接收者深度（`self` 与 `*self`）来隐式消歧，必须显式写 `x.as(TraitName).method()`。
 
 ## 可选具名参数（`.name = default`）
 

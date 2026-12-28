@@ -50,7 +50,7 @@ use codec.{
 }
 ```
 
-在 `use` 语句中，**前导点 `.`** 表示向上导航一层静态容器（`mod` 或无参 `struct` / `enum` / `union`），连续多个点（`..`）表示向上跨越多层，但绝不会越过包根：
+在 `use` 语句中，**前导点 `.`** 表示向上导航一层静态容器（`mod` 或无参 `struct` / `enum` / `union`），连续多个点（`..`）表示向上跨越多层，但不会越过包根：
 
 ```flurry
 struct RootConfig {}
@@ -130,7 +130,7 @@ pub use backend.{Packet, protocol_version}
 两条规则使门面封装清晰可控：
 
 1. **直接路径遍历逐段检查：** 外部包不能写 `transport.backend.Packet`，因为 `backend` 为 `private`。
-2. **`pub use` 提供经校验的公开入口而不提权：** 外部包可以导入 `transport.Packet` 与 `transport.protocol_version`，因为两者的原始声明都是 `pub`；链式别名绝无法将无修饰或 `private` 声明提升为 `pub`。
+2. **`pub use` 提供经校验的公开入口而不提权：** 外部包可以导入 `transport.Packet` 与 `transport.protocol_version`，因为两者的原始声明都是 `pub`；链式别名无法将无修饰或 `private` 声明提升为 `pub`。
 
 ## 六个内置包与 Prelude
 

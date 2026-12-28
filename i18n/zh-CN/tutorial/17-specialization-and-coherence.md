@@ -95,7 +95,7 @@ where
 
 ### 未决候选与 `final` 关联类型
 
-在泛型函数 `fn inspect(buf: *Buffer<U>) where U` 内部，编译器虽然看到 `Buffer<U>` 匹配 `Buffer<T>`（结构精度 1），但更高精度的 `Buffer<u8>`（结构精度 2）仍处于**未决（Pending）**状态，因为 `U` 后续仍可能被实例化为 `u8`。只要还有更高精度的候选处于未决状态，Flurry 绝不会提前提交低精度候选，而是等到 `U` 实例化后再敲定最终分派。
+在泛型函数 `fn inspect(buf: *Buffer<U>) where U` 内部，编译器虽然看到 `Buffer<U>` 匹配 `Buffer<T>`（结构精度 1），但更高精度的 `Buffer<u8>`（结构精度 2）仍处于**未决（Pending）**状态，因为 `U` 后续仍可能被实例化为 `u8`。只要还有更高精度的候选处于未决状态，Flurry 不会提前提交低精度候选，而是等到 `U` 实例化后再敲定最终分派。
 
 这条机制同样保护关联类型免受特化不健全问题的影响：
 
@@ -118,7 +118,7 @@ impl WireRepr for Buffer<u8> {
 }
 ```
 
-因为 `Buffer<u8>` 将 `Word` 覆写为 `u8`，对 `U` 参数化的泛型代码不能假定 `Buffer<U>.as(WireRepr).Word == u64`——除非通用实现显式用 `final assoc Word: Type = u64;` 将其封死（此后特化便不得再修改 `Word`）。同理，多态调用方只依赖 `trait` 自身声明的契约，绝不依赖从可覆盖回退实现体中偶然推断出的隐式纯度或内存摘要。
+因为 `Buffer<u8>` 将 `Word` 覆写为 `u8`，对 `U` 参数化的泛型代码不能假定 `Buffer<U>.as(WireRepr).Word == u64`——除非通用实现显式用 `final assoc Word: Type = u64;` 将其封死（此后特化便不得再修改 `Word`）。同理，多态调用方只依赖 `trait` 自身声明的契约，不依赖从可覆盖回退实现体中偶然推断出的隐式纯度或内存摘要。
 
 ## 包归属（孤儿规则）与一致性
 
@@ -154,9 +154,9 @@ where
     requires not (T :- Restricted),
 ```
 
-Flurry **禁止开放世界下的失败即否定（negation-as-failure）**：仅仅没有找到 `impl Restricted for T` 绝不构成 `not (T :- Restricted)` 的证明，因为其他包完全可能在之后合法地补充这份实现。否定证据只能来自三类在开放世界下保持稳定的来源：
+Flurry **禁止开放世界下的失败即否定（negation-as-failure）**：仅仅没有找到 `impl Restricted for T` 不构成 `not (T :- Restricted)` 的证明，因为其他包完全可能在之后合法地补充这份实现。否定证据只能来自三类在开放世界下保持稳定的来源：
 
-1. **显式负实现（`impl not`）**：`impl not Send for LocalCell<T> where T {}` 遵循与正向 `impl` 完全相同的孤儿归属规则，并且严禁与**任意结构精度**下的**任何正向 `impl`** 重叠。下游包无法伪造 `unsafe impl Send for LocalCell<MyData> {}`，哪怕 `LocalCell<MyData>` 结构精度更高也不行。
+1. **显式负实现（`impl not`）**：`impl not Send for LocalCell<T> where T {}` 遵循与正向 `impl` 完全相同的孤儿归属规则，并且禁止与**任意结构精度**下的**任何正向 `impl`** 重叠。下游包无法伪造 `unsafe impl Send for LocalCell<MyData> {}`，哪怕 `LocalCell<MyData>` 结构精度更高也不行。
 2. **本地闭合对（closed local orphan pair）**：当当前包同时拥有 `T` 与 `C` 两者的定义包归属时，任何下游包都无法补充 `impl C for T`；因此只要当前包内没有正向 `impl C for T`，`not (T :- C)` 即健全成立。
 3. **语言内建排除**：包括 `Linear` 与 `Copy` 互斥、闭包类型禁止作为用户 `impl` 主体，以及标准库为 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation` 和 `Slice<T>` 声明的 `impl not Send` / `impl not Sync`。
 

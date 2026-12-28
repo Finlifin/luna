@@ -240,7 +240,7 @@ fn multi_phase_gesture_card(
 
 该结构带来两项编译期与运行时联合保证：
 1. **结构上杜绝过期响应覆盖新查询结果**：在进入 `q2` 作用域之前，`q1` 的在飞 `fetch_results` 任务已完成取消与清理收敛，其响应永远无法在 `q2` 之后写回界面状态；
-2. **绝不泄漏动画定时器或网络句柄**：无需在每个早退分支手写 `stop_shimmer()` 或 `abort_controller.abort()`。
+2. **不泄漏动画定时器或网络句柄**：无需在每个早退分支手写 `stop_shimmer()` 或 `abort_controller.abort()`。
 
 ```flurry
 struct ShimmerGuard {

@@ -148,7 +148,7 @@ pub fn is_json_whitespace(b: u8) -> bool {
 }
 
 -- 受效应约束的边界示例：包含外部可观测效应 #AuditLog，
--- Layer 1/2 严禁将其条件分支与外部日志调用做跨效应重排或投机提升
+-- Layer 1/2 禁止将其条件分支与外部日志调用做跨效应重排或投机提升
 pub fn checked_emit(b: u8, flag: bool) -> #AuditLog bool {
     if flag {
         record_byte(b)#;
@@ -198,6 +198,6 @@ pub fn checked_emit(b: u8, flag: bool) -> #AuditLog bool {
 
 ## 6. 风险边界与后续演进
 
-1. **搜索空间与编译时长边界**：同余饱和受 `meta.runtime.invoke` Tier 1 WASM 沙箱的燃料（fuel）与内存上限硬性制约，任何规则包在最坏情况下都在预算内终止并回退至当前最优已过证计划，绝不挂死编译管线。
+1. **搜索空间与编译时长边界**：同余饱和受 `meta.runtime.invoke` Tier 1 WASM 沙箱的燃料（fuel）与内存上限硬性制约，任何规则包在最坏情况下都在预算内终止并回退至当前最优已过证计划，不挂死编译管线。
 2. **规则组合正交性**：不同库或架构的规则包在 Layer 2 统一汇入同一 E-Graph，通过等价类合并自然消除 pass 执行顺序敏感性，并由微架构代价模型统一裁决。
 3. **跨平台持续扩展**：完成 x86-64（SSE2/AVX2/AVX-512/BMI2）首发验证后，按相同规则包封装机制平滑扩展至 ARM NEON/SVE 与 RISC-V RVV 规则包，保持上游库源码零改动。

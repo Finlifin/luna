@@ -86,7 +86,7 @@ continue_stmt -> continue id? (while expr)?
 - **循环标签与统一命名空间**：
   - 循环标签写作 `for:name ...` 或 `while:name ...`；
   - `break name` 与 `continue name` 将控制流精确转移至名为 `name` 的包围循环；省略标签名时作用于最内层循环；
-  - 循环标签与普通变量、函数等名称共享[统一命名空间](../code-organization/scope-and-paths.md)。因此，循环体内部声明的同名局部绑定会**遮蔽**外层循环标签；当 `break name` / `continue name` 经名称解析选中了一个非标签绑定时，编译器**静态报错拒绝**，绝不静默跳过该局部绑定继续向外层寻找同名标签。
+  - 循环标签与普通变量、函数等名称共享[统一命名空间](../code-organization/scope-and-paths.md)。因此，循环体内部声明的同名局部绑定会**遮蔽**外层循环标签；当 `break name` / `continue name` 经名称解析选中了一个非标签绑定时，编译器**静态报错拒绝**，不静默跳过该局部绑定继续向外层寻找同名标签。
 
 ```flurry
 -- 静态错误示意：同名局部变量遮蔽了外层循环标签
@@ -152,7 +152,7 @@ fn visit(container: Container) {
 4. **证据优先级、冲突保留与单次转换规则**：
    - **泛型定义体内**：优先使用当前作用域已声明的 `Iterator` evidence；当仅声明了 `IntoIterator` evidence 时固定使用转换路径，**不会**因为未来某个实例化实参同时实现了 `Iterator` 而改变泛型正文已选定的语义路径。
    - **具体类型处（无已声明泛型证据）**：先查询具体类型是否实现 `Iterator`，仅在确认不存在 `Iterator` 实现时才继续查询 `IntoIterator`。
-   - **错误不掩盖**：若对具体类型的 `Iterator` 查询处于未决或存在冲突，编译器直接报错，绝不借回退到 `IntoIterator` 掩盖错误。
+   - **错误不掩盖**：若对具体类型的 `Iterator` 查询处于未决或存在冲突，编译器直接报错，不借回退到 `IntoIterator` 掩盖错误。
    - **求值与清理次序**：源表达式 `iterable` 与 `into_iter` 转换各执行一次，且均发生在循环目标建立与交付 handler 安装之前；转换过程中的资源转移与析构遵循普通函数调用规则。
    - **非递归转换**：`into_iter` 返回的迭代器只安装一次交付 handler，不会递归再次尝试 `IntoIterator` 转换。
 
@@ -191,7 +191,7 @@ fn ready() -> bool {
 2. **已知值的纯模式排除**：
    - 对已知字面量、元组、结构体与枚举构造值执行 `match` 时，分析器可按 arm 书写顺序排除确定不匹配的纯模式。例如 `true match { true => continue, false => break }` 确定不会走到 `break`，因此不为所在循环提供正常出口。
 3. **保守回退边界**：
-   - 模式中包含可执行计算、未知运行时主语或无法静态判定的模式时，保持保守处理，绝不遗漏其中可能发生的控制转移；
+   - 模式中包含可执行计算、未知运行时主语或无法静态判定的模式时，保持保守处理，不遗漏其中可能发生的控制转移；
    - 出口分析**不试图证明**任意程序的停机性，也**不免除**循环体内部任何类型检查与资源清理检查；
    - 当前实现仅判定具有直接表示的字面量，未规范化的数值拼写以及超出分析预算的深层结构仍按未知保守处理。
 
@@ -386,7 +386,7 @@ fn dispatch(shape: Shape) {
 | 泛型正文 | 仅声明 `I :- IntoIterator` 且 `I.as(IntoIterator).Iter :- Iterator` | 固定先调用一次 `into_iter(self)` 再调用 `iterate(self)`；即使未来具体实参也实现 `Iterator`，泛型正文选择**不变** |
 | 泛型正文 | 仅声明 `I :- IntoIterator`，但缺少 `Iter :- Iterator` | 静态报错：转换结果缺少 `Iterator` 证据 |
 | 具体类型 | 唯一匹配 `Iterator` 实现 | 直接使用 `Iterator.iterate(self)` |
-| 具体类型 | `Iterator` 查询未决或存在多候选冲突 | **立即报错**，绝不借回退 `IntoIterator` 掩盖冲突 |
+| 具体类型 | `Iterator` 查询未决或存在多候选冲突 | **立即报错**，不借回退 `IntoIterator` 掩盖冲突 |
 | 具体类型 | 确认不存在 `Iterator` 实现，存在唯一 `IntoIterator` 且其 `Iter` 实现 `Iterator` | 调用一次 `into_iter(self)` 后安装一次交付 handler（不递归二次转换） |
 | 任意上下文 | 仅有同名 `iterate` 方法但未实现协议 trait | 静态报错：不按鸭子类型授予 `for` 迭代能力 |
 
@@ -540,7 +540,7 @@ fn inner_handler_ok(nums: Slice<i32>) -> i32 {
 | `for` 本轮结束或 `continue` | 逆序清理本轮循环体绑定与当前元素，恢复生产者 | 不清理循环外层绑定 |
 | `for` 中执行 `break label` | 依次清理本轮局部、当前元素、生产者未交付资源以及内外层中间循环体 | 精确停在目标 `label` 循环出口 |
 | `return expr` | 先求值并暂存 `expr`，再自内向外清理直至当前词法函数根作用域（含活跃生产者） | 若带 `while cond`，条件为 `false` 时不触发清理 |
-| `while expr is pat do` 匹配失败 | 清理当轮主语临时值与观察期间临时资源后正常离开循环 | 绝不遗留未提交绑定 |
+| `while expr is pat do` 匹配失败 | 清理当轮主语临时值与观察期间临时资源后正常离开循环 | 不遗留未提交绑定 |
 
 ---
 

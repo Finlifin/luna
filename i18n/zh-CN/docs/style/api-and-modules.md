@@ -91,7 +91,7 @@ fn swap_columns(cols: *TupleSoa<u64, u64>) {
 
 | 协议形态 | 适用判断标准 | 实现机制 | 典型例子 |
 |---|---|---|---|
-| **双轨 Trait**（runtime `Trait` + `pure comptime trait ComptimeTrait`） | 同一类型同时存在于 runtime 与 comptime，且**用户代码会直接调用同名方法** | 分别提供 runtime trait 与 `pure comptime trait`，方法名保持完全一致（**绝不加 `comptime_` 前缀**），comptime 上下文自动优先解析后者 | `Eq`、`Hash`、`Ord`、`OptionalOps`、`Display` |
+| **双轨 Trait**（runtime `Trait` + `pure comptime trait ComptimeTrait`） | 同一类型同时存在于 runtime 与 comptime，且**用户代码会直接调用同名方法** | 分别提供 runtime trait 与 `pure comptime trait`，方法名保持完全一致（**不加 `comptime_` 前缀**），comptime 上下文自动优先解析后者 | `Eq`、`Hash`、`Ord`、`OptionalOps`、`Display` |
 | **单 Trait 两相**（`^attrs.comptime_phase`） | **编译器内部协议**，方法由编译器语法糖或协议展开隐式驱动，用户不直接手写调用 | 在同一个 trait 上通过 `^attrs.comptime_phase` 声明 comptime phase 成员，分别用 `impl` 兑现 runtime phase、用 `comptime impl` 兑现 comptime phase，由编译器按求值阶段自动选择 | 模式视图 `ListView` / `RangeView`、变参收集器 `VariadicCollector` |
 
 ```flurry
@@ -263,7 +263,7 @@ Flurry 将整个标准与生态包体系清晰划分为三个职责正交的层�
 | 生态层级 | 物理位置 | 职责范围 | 严格禁止事项 |
 |---|---|---|---|
 | **Tier 1（六个内置包）** | `library/{builtin,meta,build,attrs,std,verification}` | 仅承载与编译器直接耦合的语言原语、集中绑定层、元编程设施、官方 `^attrs.*`（`__flurry_*`）、构建脚本接口与核心标准库（`math` 归入 `builtin`） | 不引入重型高层应用框架；不在集中绑定层外散落 `.symbol'builtin` |
-| **Tier 2（官方薄协议包）** | `ecosystem/*` | 只定义参数化 trait、双相/双轨 comptime 契约、薄 `effect` 声明、领域 `*Err` 枚举、纯值描述符与域前缀属性（例如 `{ serialization_rename: ... }`） | **严禁占用 `__flurry_*` 命名空间**；**不夹带具体引擎、状态机、查表驱动或隐式全局堆分配** |
+| **Tier 2（官方薄协议包）** | `ecosystem/*` | 只定义参数化 trait、双相/双轨 comptime 契约、薄 `effect` 声明、领域 `*Err` 枚举、纯值描述符与域前缀属性（例如 `{ serialization_rename: ... }`） | **禁止占用 `__flurry_*` 命名空间**；**不夹带具体引擎、状态机、查表驱动或隐式全局堆分配** |
 | **Tier 3（具体实现包）** | `packages/*` 及社区第三方包 | 提供极致优化的编解码引擎、具名派生策略、SIMD 向量内核、异步运行器与具体效应 handler | **零编译器特权**，与用户业务代码地位完全平等，仅通过公开 API 与 Tier 1/2 交互 |
 
 坚持 Tier 1 / 2 / 3 的清晰分层，确保生态中可以同时存在多套面向不同权衡（零分配流式、SIMD 极限吞吐、最小代码体积）的 Tier 3 实现，而所有库仍可通过 Tier 2 薄协议无缝互操作。

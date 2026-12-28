@@ -82,14 +82,14 @@ Flurry 不为数据流引入特设的流上下文子类型系统或硬编码编�
 
 ## 已验证的融合重写律（CF-R1 .. CF-R6）
 
-每一条融合重写规则在应用时都必须附带显式的形式化证明证书（`CombinatorJustification`），严格守卫**副作用顺序、短路终止语义与 `Once`/`Drop` 资源清理守恒**。前提不满足时，严禁触发对应重写。
+每一条融合重写规则在应用时都必须附带显式的形式化证明证书（`CombinatorJustification`），严格守卫**副作用顺序、短路终止语义与 `Once`/`Drop` 资源清理守恒**。前提不满足时，禁止触发对应重写。
 
 | 法则编号 | 融合变换 | 必须满足的形式化前提与资源边界 |
 |---|---|---|
 | **CF-R1**（`map-map` 融合） | `Map(g, Map(f, s))` → `Map(g ∘ f, s)` | 在推送式单次直接恢复（one-shot direct passing）下恒成立：逐元素执行 `let t = f(x); g(t)` 与未融合时的逐项推送轨迹完全一致，严格保留每一步 `f` 紧跟 `g` 的副作用顺序，以及中间值 `t` 的所有权移交与析构时机 |
-| **CF-R2**（`filter-filter` 融合） | `Filter(q, Filter(p, s))` → `Filter(p && q, s)` | 严格依赖短路合取 `p(x) and q(x)`：当 `p(x)` 返回 `false` 时**绝不**求值 `q(x)`，确保 `q` 的副作用、内存访问前提与前置条件仅在 `p(x)` 成立时触发 |
-| **CF-R3**（`map-filter` / `filter-map` 融合） | `Filter(p, Map(f, s))` → `FilterMap(x => let y = f(x); if p(y) { y } else { null }, s)`；`Map(g, FilterMap(fm, s))` → `FilterMap(x => fm(x) match { y? => g(y), null => null }, s)`；`Filter(p, FilterMap(fm, s))` → `FilterMap(x => fm(x) match { y? if p(y) => y, _ => null }, s)` | 当中间产物 `y = f(x)` 被谓词 `p(y)` 拒绝、且 `y` 携带 `Once`/`Drop` 资源时，融合后进入 `null` 的分支**必须插入完整 `Drop` 析构**，严禁内存/句柄泄漏或重复释放 |
-| **CF-R4**（`take` / `skip` 融合与交换） | `Take(n, Map(f, s))` → `Map(f, Take(n, s))`；`Take(m, Take(n, s))` → `Take(min(m, n), s)`；`Skip(0, s)` → `s`；`Skip(m, Skip(n, s))` → `Skip(m + n, s)`；`Take(0, s)` 在确认无需拉取含初始化副作用的源时直接返回空流 | **关键边界**：`Take(n, Map(f, s))` 仅在 `Map` 之后无滤除操作且 `Take` 位于 `Map` 外侧时才可内推为 `Map(f, Take(n, s))`——因为原推送语义最多只对前 `n` 个元素求值 `f`；**绝不可**将 `Take(n, Filter(p, s))` 错推为 `Filter(p, Take(n, s))`（二者语义不等价） |
+| **CF-R2**（`filter-filter` 融合） | `Filter(q, Filter(p, s))` → `Filter(p && q, s)` | 严格依赖短路合取 `p(x) and q(x)`：当 `p(x)` 返回 `false` 时不求值 `q(x)`，确保 `q` 的副作用、内存访问前提与前置条件仅在 `p(x)` 成立时触发 |
+| **CF-R3**（`map-filter` / `filter-map` 融合） | `Filter(p, Map(f, s))` → `FilterMap(x => let y = f(x); if p(y) { y } else { null }, s)`；`Map(g, FilterMap(fm, s))` → `FilterMap(x => fm(x) match { y? => g(y), null => null }, s)`；`Filter(p, FilterMap(fm, s))` → `FilterMap(x => fm(x) match { y? if p(y) => y, _ => null }, s)` | 当中间产物 `y = f(x)` 被谓词 `p(y)` 拒绝、且 `y` 携带 `Once`/`Drop` 资源时，融合后进入 `null` 的分支**必须插入完整 `Drop` 析构**，禁止内存/句柄泄漏或重复释放 |
+| **CF-R4**（`take` / `skip` 融合与交换） | `Take(n, Map(f, s))` → `Map(f, Take(n, s))`；`Take(m, Take(n, s))` → `Take(min(m, n), s)`；`Skip(0, s)` → `s`；`Skip(m, Skip(n, s))` → `Skip(m + n, s)`；`Take(0, s)` 在确认无需拉取含初始化副作用的源时直接返回空流 | **关键边界**：`Take(n, Map(f, s))` 仅在 `Map` 之后无滤除操作且 `Take` 位于 `Map` 外侧时才可内推为 `Map(f, Take(n, s))`——因为原推送语义最多只对前 `n` 个元素求值 `f`；**不可**将 `Take(n, Filter(p, s))` 错推为 `Filter(p, Take(n, s))`（二者语义不等价） |
 | **CF-R5**（单遍 `Fold` / `Collect` 去森林化） | `Fold(init, step, stages(Source))` → `FusedLoop(Source, stages, Fold(init, step))`（`Collect` 同理） | 将多层 `Map`/`Filter`/`FilterMap`/`Take`/`Skip`/`FlatMap` 折叠进单一状态机循环，完全消除中间集合分配；`Take(n)` 与 `Skip(k)` 维护精确计数寄存器，并在 `Take` 达到上限时立即 `break` 退出上游循环 |
 | **CF-R6**（短路退出与 `Once` 清理守恒） | 下游在 `#emit_item` 处理臂中触发 `break`、`return`、`!` 错误传播或 `Take(n)` 提前结束 | 上游生产者持有状态、当前被跳过或过滤掉的中间元素以及未消费资源，必须在**每一条正常退出与提前退出路径**上按逆构造次序执行精确清理；携带 `Once` 契约的流元素禁止复制或二次消费 |
 
@@ -103,7 +103,7 @@ Flurry 不为数据流引入特设的流上下文子类型系统或硬编码编�
 
 #### 2. `CF-R3` 的早弃资源析构路径
 
-考虑 `Filter(p, Map(f, s))`：若 `f(x)` 分配并返回一个拥有堆内存的 `String`（受 `Once` + `Drop` 约束），随后 `p(y)` 返回 `false` 决定丢弃该元素，则融合生成的 `FilterMap` 在走入 `null` 分支前，必须先对 `y` 执行完整的 `Drop` 析构。消去中间载体绝不能省略任何被过滤元素的生命周期终点。
+考虑 `Filter(p, Map(f, s))`：若 `f(x)` 分配并返回一个拥有堆内存的 `String`（受 `Once` + `Drop` 约束），随后 `p(y)` 返回 `false` 决定丢弃该元素，则融合生成的 `FilterMap` 在走入 `null` 分支前，必须先对 `y` 执行完整的 `Drop` 析构。消去中间载体不能省略任何被过滤元素的生命周期终点。
 
 #### 3. `CF-R4` 中 `Skip` 合并的溢出防护
 
@@ -139,7 +139,7 @@ Flurry 不为数据流引入特设的流上下文子类型系统或硬编码编�
 |---|---|---|
 | 预算耗尽 | 重写步数、迭代轮次或管线嵌套深度超过 `CombinatorBudget` | 停止搜索，安全回退至已验证计划或基准计划 |
 | 语义前提不满足 | 遇到非单次恢复（multi-shot）处理器、不透明外部效应或无法证明终止/边界的 `FlatMap` 嵌套 | 放弃融合该区域，保留基准执行 |
-| 等价核验失败 | 结构证明检查或有界差分检验发现任何反例输入 | 记录反例诊断并拒绝该候选替换，绝不应用非法融合 |
+| 等价核验失败 | 结构证明检查或有界差分检验发现任何反例输入 | 记录反例诊断并拒绝该候选替换，不应用非法融合 |
 
 优化器的 `Unknown` 或回退永远不会使一个原本合法的 Flurry 程序编译失败，也不会放松任何语言级类型、效应或资源检查。
 
@@ -243,7 +243,7 @@ where
 
 ### 负例：违反 `Once` 单次消费契约（编译期拒绝）
 
-推送式组合子融合绝不削弱 Flurry 的默认仿射（`Once`）资源检查。下面试图将同一个拥有堆所有权的 `String` 向下游连续发射两次，会在编译期被移动与初始化检查直接拒绝：
+推送式组合子融合不削弱 Flurry 的默认仿射（`Once`）资源检查。下面试图将同一个拥有堆所有权的 `String` 向下游连续发射两次，会在编译期被移动与初始化检查直接拒绝：
 
 ```flurry
 use builtin.iterator.emit_item;

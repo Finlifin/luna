@@ -217,7 +217,7 @@ test compose_effect_and_error {
 }
 ```
 
-Here `# { ... }` discharges `read_token` first and produces `!ParseErr str`; `! { ... }` then eliminates `ParseErr`. An effect handler never silently swallows errors from `!E`.
+Here `# { ... }` discharges `read_token` first and produces `!ParseErr str`; `! { ... }` then eliminates `ParseErr`. An effect handler does not consume or hide errors from `!E`.
 
 An effect operation may itself declare an error-qualified return type (`effect try_read() -> !InputErr u32;`), in which case returning `error InputErr.Missing` from the handler arm is an ordinary valid delivery of `Y`. Conversely, returning an error when the effect declares a plain return type is rejected:
 

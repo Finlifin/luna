@@ -341,7 +341,7 @@ out.as(ByteWriter).write_str("ok")!;
 3. **关联类型、规格视图投影与 `newtype` 视角转换**：
    - 关联类型投影：`W.as(ByteWriter).Err`、`C.as(IntoIterator).Iter`（注意在 `where` 子句中对此类非标识符投影施加约束时，必须以 `requires` 开头，例如 `requires C.as(IntoIterator).Iter :- Iterator`）；
    - 规格视图投影：`Self.as(Allocator).alloc_state_view(self)`；
-   - `newtype` 视角构造与切换：`true.as(Flag)`、`word.as(LocalWord)`、`value.as(u64).as(Milliseconds)`（绝不使用函数调用式构造如 `Flag(true)` 或 `Flag.from(true)`）。
+   - `newtype` 视角构造与切换：`true.as(Flag)`、`word.as(LocalWord)`、`value.as(u64).as(Milliseconds)`（不使用函数调用式构造如 `Flag(true)` 或 `Flag.from(true)`）。
 
 ```flurry
 -- 三种合法 .as(...) 场景汇总

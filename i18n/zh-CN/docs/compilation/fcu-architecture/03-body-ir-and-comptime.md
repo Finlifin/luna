@@ -182,7 +182,7 @@
 
 ### 1. 句柄与基础类型
 
-全部核心索引均为 4 字节 `#[repr(transparent)]` 无填充 Pod 句柄（可零拷贝映射到 `.flimg` 磁盘页，绝不向 `mmap` 强转 Rust `enum`）：
+全部核心索引均为 4 字节 `#[repr(transparent)]` 无填充 Pod 句柄（可零拷贝映射到 `.flimg` 磁盘页，不向 `mmap` 强转 Rust `enum`）：
 
 ```rust
 /// Expr 节点在当前 BodyIr 内的密集索引；u32::MAX 为 NONE 哨兵。
@@ -266,7 +266,7 @@ pub struct SourceRange {
 3. **相对 `SourceRange` 与增量哈希抗抖动**：
    `SourceRange { start, end }` 记录相对于所属顶层项（例如函数声明起始字节）的相对偏移，而非整个源文件的绝对偏移。当用户在文件前半段插入注释、空行或另一个无关函数时，下方未修改函数的 `BodyIr` 及其冷 `spans` 保持逐字节完全一致，避免虚假增量失效。当 `start == u32::MAX` 时，该范围编码为生成代码哨兵（`SourceRange::generated(idx)`），`end` 指向当前 `BodyIr.expansions[end]`，使卫生宏/CMTT 展开来源完全局部化。
 4. **`TypeRef` 不可拆分原则**：
-   依据[运行时依赖类型](../runtime-dependent-types.md)，两个携带运行时依赖参数的类型（例如 `Vec<u8, .allocator = a1>` 与 `Vec<u8, .allocator = a2>`）在 `SemanticPool` 中共享同一个含 de Bruijn `Hole(0)` 的 `core: TermId`，但持有不同的 `env: RuntimeEnvId`。因此 `BodyIr` 中任意需要比较或传递表达式完整类型的场景都必须以完整的 `TypeRef { core, env }` 为单位，**绝不允许仅比较 `core` 即断言两类型相等**。
+   依据[运行时依赖类型](../runtime-dependent-types.md)，两个携带运行时依赖参数的类型（例如 `Vec<u8, .allocator = a1>` 与 `Vec<u8, .allocator = a2>`）在 `SemanticPool` 中共享同一个含 de Bruijn `Hole(0)` 的 `core: TermId`，但持有不同的 `env: RuntimeEnvId`。因此 `BodyIr` 中任意需要比较或传递表达式完整类型的场景都必须以完整的 `TypeRef { core, env }` 为单位，**不允许仅比较 `core` 即断言两类型相等**。
 
 ---
 
@@ -320,7 +320,7 @@ pub struct BodyIr {
     pub root: ExprId,
 
     // ======================== COLD SIDE TABLES (仅报错/调试/反射/卫生展开触及) =========
-    /// 长度 = N：8 B/node 源码范围，独立堆块/独立磁盘 Section，热分析绝不触页。
+    /// 长度 = N：8 B/node 源码范围，独立堆块/独立磁盘 Section，热分析不触页。
     pub spans: Vec<SourceRange>,
     /// 长度 = patterns.len()：模式节点源码范围（冷）。
     pub pat_spans: Vec<SourceRange>,
@@ -445,7 +445,7 @@ pub struct CompactMatchPlan {
 #### 结构性不变量与细节说明
 
 1. **完全冻结边界（Zero Active Inference State）**：
-   依据[阶段冻结与求值边界](../staging-and-freezing.md)，写入最终 `BodyIr` 的每一个 `TermId` 与 `TypeRef` 都必须已经完成当前单元的冻结：严禁在 `BodyIr` 中残留任何活动推断变量 `MetaId`、未决约束等待者（waiter）或投机候选事务句柄。合法的开放形参（`Param`）与延迟残余计算（`defer`）以规范冻结态进入 `BodyIr`，在后续实例化阶段按需替换求值。
+   依据[阶段冻结与求值边界](../staging-and-freezing.md)，写入最终 `BodyIr` 的每一个 `TermId` 与 `TypeRef` 都必须已经完成当前单元的冻结：禁止在 `BodyIr` 中残留任何活动推断变量 `MetaId`、未决约束等待者（waiter）或投机候选事务句柄。合法的开放形参（`Param`）与延迟残余计算（`defer`）以规范冻结态进入 `BodyIr`，在后续实例化阶段按需替换求值。
 2. **三区访存分离**：
    - **HOT ARRAYS（`ops`, `data`, `tys`, `extra`）**：按节点构造顺序密集排列。长度严格满足 `ops.len() == data.len() == tys.cores.len() == spans.len()`；若 `tys.envs` 非空，则 `tys.envs.len() == tys.cores.len()`。
    - **FUNCTION-LOCAL TABLES（`patterns`, `locals`, `env_params`, `runtime_deliveries`, `match_plans`, `contracts`, `quote_fragments`）**：仅包含当前单元自身数据，跨函数引用一律通过 `DeclId` 或 `TermId` 间接定位，不存在任何跨函数指针或包级索引。
@@ -532,7 +532,7 @@ pub struct CompactMatchPlan {
 - `pack2(a: u32, b: u32) -> u64`: `(a as u64) | ((b as u64) << 32)`
 - `pack_sub(sub: u8, payload: u32) -> u64`: `(sub as u64) | ((payload as u64) << 32)`
 - `pack_flags24(flags: u8, val24: u32, hi: u32) -> u64`: `((flags as u64) | ((val24 as u64) << 8)) | ((hi as u64) << 32)`
-- `ExtraSlice` 在 `extra: Vec<u32>` 中按定长前缀约定存储，**绝不在 `extra` 之外再做堆分配**。
+- `ExtraSlice` 在 `extra: Vec<u32>` 中按定长前缀约定存储，**不在 `extra` 之外再做堆分配**。
 
 ```text
 data: u64 三种标准位打包视图（小端序统一，.flimg 磁盘布局逐位一致）:
@@ -731,7 +731,7 @@ fn read_non_zero() -> #next_byte !ParseErr u8 {
 
 **E 组设计要点与边界**：
 - **高频算术 100% 零 `extra`**：`0x3F..=0x5D` 全部 31 个标量/位运算主操作码直接将两个操作数 `ExprId` 打包进 `data: u64`，不触及 `extra`，且操作数的数值域（定宽有符号/无符号 vs 任意精度 `Integer` vs `f16/bf16/f32/f64/DecimalFloat`）由 `tys[left]` / `tys[right]` 与 `tys[id]` 唯一确定。
-- **短路逻辑语义**：`0x59 And` 与 `0x5A Or` 保持严格的左到右短路求值语义；`ComptimeBc` 与 `Iir` 降码器分别将其降为 `JmpIfNot` / `JmpIf` 分支，确保右侧可能触发溢出、除零或 `CompileError` 的子表达式在短路成立时绝不求值。
+- **短路逻辑语义**：`0x59 And` 与 `0x5A Or` 保持严格的左到右短路求值语义；`ComptimeBc` 与 `Iir` 降码器分别将其降为 `JmpIfNot` / `JmpIf` 分支，确保右侧可能触发溢出、除零或 `CompileError` 的子表达式在短路成立时不求值。
 - **`0x5B UnaryConv` 九合一子操作码**：将 9 种单目表示/数值转换（含 newtype `.as(NewType)` 对应的 `NewtypeConvert`、验证前置快照 `Snapshot`、编译期任意精度转换 `ComptimeIntegerConvert` / `ComptimeFloatConvert` 等）归并为单条主操作码 + 1 字节 `sub`，既保持 0 `extra` 词，又避免主分发 `match` 膨胀。各子操作码精确分工如下：
 
 | `sub` | `UnaryConvOp` 名称 | 语义与阶段约束 |
@@ -774,7 +774,7 @@ fn to_ms(raw: u64) -> Milliseconds {
 - 将全部指针操作码集中排布在连续数值段上，使阶段检查器与 `ComptimeBc` 降码器可以用单条范围比较检测非法阶段渗漏，并在 Tier 0/1/2 中统一发出确定性的 `VmError::PhaseMismatch`（`comptime has no pointers`）。
 - 注意 `0x65 ConstAddress` 用于在 runtime 中取得只读常量的静态地址（例如默认全局分配器 `std.mem.DefaultAllocator.default` 指向私有静态只读常量的 `*SystemAllocator` 句柄），在 `ComptimeVm` 中不构成裸指针解引用，而是通过 `RuntimeId` / 符号常量身份在类型层比较 `Id<allocator>`。
 
-#### G. 类型构造、范式应用与阶段内联（13 个旧变体 — **绝不对 `Tuple`/`meta.List` 特判**）
+#### G. 类型构造、范式应用与阶段内联（13 个旧变体 — **不对 `Tuple`/`meta.List` 特判**）
 
 | `RawOp` 编号 & 名称 | 对应旧 `nir::ExprKind` | `data: u64` 布局 | `extra: [u32]` 布局 |
 |---|---|---|---|
@@ -801,7 +801,7 @@ fn to_ms(raw: u64) -> Milliseconds {
 > - `7 => [7, span_start, span_end, val_expr, arms_len, (pat_id, guard_opt, body_off)...]` (`Match`)
 
 **G 组核心语义红线（通用范式机制，零特判）**：
-- **范式头永不展开**：`0x73 NormalFormType` 与 `0x74 ApplyNormalForm` 构造的类型值永远保留透明的范式头身份（Normal-Form Head）。即使函数体是恒等返回，类型相等比较（`0x75 TypeEqual`）也绝不展开函数体：
+- **范式头不展开**：`0x73 NormalFormType` 与 `0x74 ApplyNormalForm` 构造的类型值永远保留透明的范式头身份（Normal-Form Head）。即使函数体是恒等返回，类型相等比较（`0x75 TypeEqual`）也不展开函数体：
 
 ```flurry
 -- 范式头定义：Identity<T> 与 T 保持不同类型身份
@@ -814,7 +814,7 @@ comptime fn verify_nf_head() -> bool {
 }
 ```
 
-- **绝不对 `Tuple` 或 `meta.List<Type>` 设立专用操作码或专用 NF 参数类别**：`Tuple` 通过 `builtin` 的集中具名绑定 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;` 暴露；在 `BodyIr` 中，`Tuple<i32, bool>` 或 `Tuple<.Es = Es>` 完全经由通用的 `0x73 NormalFormType` + `NFArgEnc` 编码，与任何用户定义的变参范式头遵循完全一致的参数收集、展开、求值、替换与身份比较规则。
+- **不对 `Tuple` 或 `meta.List<Type>` 设立专用操作码或专用 NF 参数类别**：`Tuple` 通过 `builtin` 的集中具名绑定 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;` 暴露；在 `BodyIr` 中，`Tuple<i32, bool>` 或 `Tuple<.Es = Es>` 完全经由通用的 `0x73 NormalFormType` + `NFArgEnc` 编码，与任何用户定义的变参范式头遵循完全一致的参数收集、展开、求值、替换与身份比较规则。
 - **`NFArgEnc` 相对偏移平铺**：`List`、`Tuple`、`If`、`Block`、`Match` 等嵌套上下文实参全部平铺在同一个 `BodyIr.extra` 数组中，通过 `child_offsets` / `then_off` / `else_off` / `body_off` 引用同池内的 `extra` 索引，消除递归 `Box<NormalFormArgument>` 堆分配。
 
 #### H. 反射、诊断、编译期构造与列表/对象/文本操作（46 个旧变体）
@@ -1154,7 +1154,7 @@ COLD SIDE TABLE (独立段，正常 FnVerify / Iir 降码 0 次触页):
    drop(body_ir)  // 立即归还内存！仅 comptime fn / quote template 按需保留至 Fcu 缓存
    ```
    - 峰值同时存活的 `BodyIr` 数量 = 活跃工作线程数 `T`（例如 16 核 × ~20 KB 平均函数体 = **< 500 KB**！），彻底把 `BodyIr` 从常驻 RSS 中抹除。
-   - **例外保留集极其狭窄**：仅有在后续 elaboration 中仍可能被 `ComptimeVm` 或 CMTT 调用的 `comptime fn` 体、`quote` 模板体、以及含延迟残余计算需要跨包实例化的开放泛型函数体会被按需保留（或写入 `.flimg` 后在内存压力下驱逐，再次需要时按页懒映射）。常规非泛型运行时函数在发布 `FnVerificationSummary` 后**绝不滞留内存**。
+   - **例外保留集极其狭窄**：仅有在后续 elaboration 中仍可能被 `ComptimeVm` 或 CMTT 调用的 `comptime fn` 体、`quote` 模板体、以及含延迟残余计算需要跨包实例化的开放泛型函数体会被按需保留（或写入 `.flimg` 后在内存压力下驱逐，再次需要时按页懒映射）。常规非泛型运行时函数在发布 `FnVerificationSummary` 后**不滞留内存**。
 
 2. **`luna build` / `luna test` 模式 — Zig `air_bytes` 风格有界飞行字节预算**：
    借鉴 Zig `Compilation.zig` 的 `air_bytes` 流量控制机制，在 `Fcu` 上维护原子飞行字节计数器：
@@ -1173,9 +1173,9 @@ COLD SIDE TABLE (独立段，正常 FnVerify / Iir 降码 0 次触页):
    - 结果：无论工程是 1 万行还是 100 万行，`BodyIr` 在 `luna build` 中的峰值内存被严格锁死在 **`<= 64 MiB`** 内！
 
 **背压无死锁证明与极端单函数边界**：
-- **为何“窃取消费优先于阻塞等待”绝不死锁**：若采用纯 `Condvar::wait` 阻塞前端线程，当线程池所有 `T` 个工作线程都在执行前端 elaboration 并同时触及 `in_flight_bytes >= max_bytes` 时，若无独立后台代码生成线程就会陷入全员互等死锁。通过让超额前端线程直接转入 `try_steal_codegen_job()` 主动消化 `CodegenQueue` 并释放 `BodyIr`，只要队列非空，至少一个线程必然持续推进下游降码并扣减 `in_flight_bytes`；只有当 `CodegenQueue` 为空且字节全部被其他正在运行的代码生成线程持有时，线程才会在 `gate`/`notify` 上短暂等待，待对方释放内存后立即唤醒。
+- **为何“窃取消费优先于阻塞等待”不死锁**：若采用纯 `Condvar::wait` 阻塞前端线程，当线程池所有 `T` 个工作线程都在执行前端 elaboration 并同时触及 `in_flight_bytes >= max_bytes` 时，若无独立后台代码生成线程就会陷入全员互等死锁。通过让超额前端线程直接转入 `try_steal_codegen_job()` 主动消化 `CodegenQueue` 并释放 `BodyIr`，只要队列非空，至少一个线程必然持续推进下游降码并扣减 `in_flight_bytes`；只有当 `CodegenQueue` 为空且字节全部被其他正在运行的代码生成线程持有时，线程才会在 `gate`/`notify` 上短暂等待，待对方释放内存后立即唤醒。
 - **单函数超大异常保护**：若极个别自动生成的巨型函数体自身 `body.heap_bytes() > max_bytes`，系统允许在 `in_flight_bytes == 0`（空跑道状态）下放行该单函数入队，并立即由当前线程独占降码释放，避免超大函数永远无法通过预算检查而活锁。
-- **精确会计口径**：`body.heap_bytes()` 统计 `ops`、`data`、`tys.cores`、`tys.envs`、`extra`、`patterns`、`locals`、`match_plans`、`spans`、`pat_spans`、`expansions` 等全部堆分配容量之和，并通过 RAII 守卫 `BudgetLease` 绑定到 `CodegenQueue` 条目——即便某单元因错误提前中止或发生 panic 展开，`BudgetLease::drop` 也能确保 `in_flight_bytes` 精确归零，绝不产生预算泄漏。
+- **精确会计口径**：`body.heap_bytes()` 统计 `ops`、`data`、`tys.cores`、`tys.envs`、`extra`、`patterns`、`locals`、`match_plans`、`spans`、`pat_spans`、`expansions` 等全部堆分配容量之和，并通过 RAII 守卫 `BudgetLease` 绑定到 `CodegenQueue` 条目——即便某单元因错误提前中止或发生 panic 展开，`BudgetLease::drop` 也能确保 `in_flight_bytes` 精确归零，不产生预算泄漏。
 
 #### `BodyIrBudget` 多线程工作窃取背压调度时序
 
@@ -1240,7 +1240,7 @@ pub struct ComptimeVal(u64);
 |                         Payload (61 bits)                           | Tag |
 +---------------------------------------------------------------+-----+-----+
 
-  Tag = 0b000  ArenaHandle   — 求值局部 ComptimeArena 句柄（严禁进入 SemanticPool！）
+  Tag = 0b000  ArenaHandle   — 求值局部 ComptimeArena 句柄（禁止进入 SemanticPool！）
                                [63:56] kind_hint (u8: ArenaObjKind 快速分派提示)
                                [55:35] reserved (21b, 必为 0)
                                [34:3]  arena_idx (32b, 1-based 非零索引; raw == 0 为非法哨兵)
@@ -1270,7 +1270,7 @@ pub struct ComptimeVal(u64);
 | `0x6` | `0x31` | `IMM_UNIT` | `0`（`TAG_UNIT = 0x31`） | `void` / `()` 单元值 |
 | `0x7` | `0x39` | `IMM_CHAR` | `[27:7]` Unicode 标量值 `ch as u32`（高位 0） | `char`（零分配） |
 | `0x8` | `0x41` | `IMM_TERM_ID` | `[38:7]` = `TermId.0 (u32)`，`[63:39]` = 0 | `SemanticPool` 不可变句柄（`Type`、`Symbol`、`NormalForm`、`FunctionInstance`、已驻留大常量） |
-| `0x9` | `0x49` | `IMM_SLOT_REF` | `[38:7]` = `SlotRefId.0 (u32)`，`[63:39]` = 0 | 单元局部值引用句柄（供 `self` 与 `ComptimeReference*`；**绝非 comptime 指针，严禁泄露至 `SemanticPool`**） |
+| `0x9` | `0x49` | `IMM_SLOT_REF` | `[38:7]` = `SlotRefId.0 (u32)`，`[63:39]` = 0 | 单元局部值引用句柄（供 `self` 与 `ComptimeReference*`；**并非 comptime 指针，禁止泄露至 `SemanticPool`**） |
 | `0xA` | `0x51` | `IMM_CODE` | `[38:7]` = `CodeHandleId.0 (u32)`，`[63:39]` = 0 | CMTT `BodyFragment` / `PatternFragment` 代码见证句柄（仅限 `UnitElab`） |
 | `0xB` | `0x59` | `IMM_USIZE_SMALL` | 57-bit 无符号整数 | `usize`：`[0, (1<<57)-1]`（保留精确类型身份）；溢出转 `ArenaObj::BoxedUsize` |
 | `0xC` | `0x61` | `IMM_ISIZE_SMALL` | 57-bit 二进制补码有符号整数 | `isize`：`[-(1<<56), (1<<56)-1]`；溢出转 `ArenaObj::BoxedIsize` |
@@ -1341,7 +1341,7 @@ raw = v.0
 - **定宽机器整数与浮点**（`i8..i64`, `u8..u64`, `isize`, `usize`, `f16`, `bf16`, `f32`, `f64`）保留其精确类型标签（`IMM_I64_SMALL` / `IMM_U64_SMALL` / `IMM_ISIZE_SMALL` / `IMM_USIZE_SMALL` / `IMM_NARROW` / `RotatedF64` / `IMM_F64` 或对应的 `ArenaObj::Boxed*`）；`i128`/`u128` 统一落入 `ArenaObj::BoxedI128` / `BoxedU128`。
 - **任意精度编译期整数 `Integer` 与精确十进制浮点 `Float`（`DecimalValue`）**：
   - 静态类型明确的算术指令由字节码子操作码区分定宽溢出检查 vs 任意精度运算；
-  - 任意精度 `Integer` 值在 `ComptimeArena` 中以 `ArenaObj::BigInt` 存储（搭配小整数内联 1-limb 快速路径与 limb 缓冲复用池，不与机器 `i64` 混淆，且对 `SemanticPool` 零写入）；精确十进制 `Float` 以 `ArenaObj::DecimalFloat` 存储，绝不因近似转换为 `f64` 丢失精度。
+  - 任意精度 `Integer` 值在 `ComptimeArena` 中以 `ArenaObj::BigInt` 存储（搭配小整数内联 1-limb 快速路径与 limb 缓冲复用池，不与机器 `i64` 混淆，且对 `SemanticPool` 零写入）；精确十进制 `Float` 以 `ArenaObj::DecimalFloat` 存储，不因近似转换为 `f64` 丢失精度。
 
 ```flurry
 -- 数值域精确区分示例：定宽机器整数 vs 任意精度编译期 Integer
@@ -1349,7 +1349,7 @@ comptime fn exact_factorial(n: u32) -> Integer {
     var acc: Integer = 1;
     var i: u32 = 2;
     while i <= n {
-        -- 此处走 ArenaObj.BigInt 任意精度乘法 + limb_pool 复用，绝不截断为 i64，也不污染 SemanticPool
+        -- 此处走 ArenaObj.BigInt 任意精度乘法 + limb_pool 复用，不截断为 i64，也不污染 SemanticPool
         acc = acc * i;
         i = i + 1;
     }
@@ -1364,7 +1364,7 @@ comptime fn checked_u64_sum(a: u64, b: u64) -> u64 {
 
 #### 2.5 与 JIT ABI 强绑定的编译期位布局断言
 
-实现 crate（`comptime_vm::value` 与 `comptime_vm::jit::layout`）必须包含以下编译期断言，保证 Rust 值编码与 `x86_64` 汇编常量永不漂移：
+实现 crate（`comptime_vm::value` 与 `comptime_vm::jit::layout`）必须包含以下编译期断言，保证 Rust 值编码与 `x86_64` 汇编常量保持稳定：
 
 ```rust
 pub mod layout {
@@ -1527,7 +1527,7 @@ pure comptime fn make_crc32_table() -> Array<u32, 256> {
 | `max_ref_path_depth` | **`128`** | 固定常量 | `SlotRefProject` 投影深度检查 → `VmError::DepthExhausted` |
 
 **预算防绕过边界说明**：
-- **前置检查（Check-Before-Allocate）**：对指数级字符串翻倍（`s = s + s`）或超大 `BigInt` 移位（`1 << 1_000_000_000`），必须在向 Rust 全局分配器请求内存**之前**完成 `checked_add(live_bytes, need) <= max_arena_bytes` 校验。一旦超限，直接返回 `Err(VmError::ArenaBudgetExhausted)`，绝不触发 Rust `handle_alloc_error` 进程中止。
+- **前置检查（Check-Before-Allocate）**：对指数级字符串翻倍（`s = s + s`）或超大 `BigInt` 移位（`1 << 1_000_000_000`），必须在向 Rust 全局分配器请求内存**之前**完成 `checked_add(live_bytes, need) <= max_arena_bytes` 校验。一旦超限，直接返回 `Err(VmError::ArenaBudgetExhausted)`，不触发 Rust `handle_alloc_error` 进程中止。
 - **跨 Tier 步数绝对一致**：无论运行在 Tier 0、Tier 1 还是 Tier 2 原生代码中，一个步数单位（step）被严格定义为**一次函数/闭包调用入口 + 一次循环回边（`JmpBack`）+ 一次显式 `Safepoint`**。因此，同一个触及 `max_steps` 的死循环在所有 Tier 下必然在完全相同的迭代次数与完全相同的 `SourceRange` 终止。
 
 #### 3.3 边界驻留契约（Zero `SemanticPool` Pollution Invariant）
@@ -1596,13 +1596,13 @@ impl ComptimeVal {
 
 **类型引导冻结（Type-Directed Freezing）的三条核心边界规则**：
 1. **`IMM_NULL` 的类型消除**：`IMM_NULL`（`0x29`）在 VM 寄存器中不携带内部负载，进入 `freeze_to_term(val, expected_ty)` 时必须结合 `expected_ty`（例如 `?i32` vs `?str`）驻留为 `TermKey::OptionalAbsent { ty: expected_ty }`，确保不同可选类型的 `null` 在 `SemanticPool` 中保持各自精确的类型身份；
-2. **`IMM_I64_SMALL` vs `ArenaObj::BigInt` 绝不串域**：当 `expected_ty` 为定宽 `i64` 时，`IMM_I64_SMALL` 与 `BoxedI64` 冻结为 `TermKey::SignedInt { width: 64, val }`；当 `expected_ty` 为任意精度 `Integer` 时，仅 `ArenaObj::BigInt` 合法并冻结为 `TermKey::BigInt(limbs)`。若在边界发现标签与 `expected_ty` 域不匹配（例如意外将 `i64` 句柄当作 `Integer`），触发内部一致性校验错误而非静默强转；
+2. **`IMM_I64_SMALL` vs `ArenaObj::BigInt` 不串域**：当 `expected_ty` 为定宽 `i64` 时，`IMM_I64_SMALL` 与 `BoxedI64` 冻结为 `TermKey::SignedInt { width: 64, val }`；当 `expected_ty` 为任意精度 `Integer` 时，仅 `ArenaObj::BigInt` 合法并冻结为 `TermKey::BigInt(limbs)`。若在边界发现标签与 `expected_ty` 域不匹配（例如意外将 `i64` 句柄当作 `Integer`），触发内部一致性校验错误而非静默强转；
 3. **聚合与递归深度保护**：冻结嵌套 `ArenaObj::List` / `Tuple` / `Struct` / `Enum` 时按 `expected_ty` 的字段/元素类型列表逐项递归，深度计数受 `VmBudget::max_call_depth` 约束，并在所有子节点都先驻留完毕后再将父节点一次性 intern 进 `SemanticPool`，确保即使中途发生错误也不会向 `SemanticPool` 写入半成品残缺 `TermId`。
 
 #### 3.4 `ComptimeSlots` 与 `AGENTS.md` §5 严格合规（零 Comptime 指针）
 
 严格遵守 `AGENTS.md` §5 三项不可妥协红线：
-1. **严禁 Comptime 指针**：`ComptimeVal` 的 `IMM_SLOT_REF` 是严格的求值局部值引用句柄，**绝不是指针类型**，不可出现在任何 `Type`、`TermId` 或 `SemanticPool` 中，也不可转换为整数。全部 6 个运行时指针操作（`AddressOf`、`ReadPtr`、`WritePtr`、`PtrField`、`PtrAnonField`、`BitWritePtr`）在 Tier 0、Tier 1、Tier 2 中均无条件触发 `VmError::PhaseMismatch`（`comptime has no pointers`）。
+1. **禁止 Comptime 指针**：`ComptimeVal` 的 `IMM_SLOT_REF` 是严格的求值局部值引用句柄，**并非指针类型**，不可出现在任何 `Type`、`TermId` 或 `SemanticPool` 中，也不可转换为整数。全部 6 个运行时指针操作（`AddressOf`、`ReadPtr`、`WritePtr`、`PtrField`、`PtrAnonField`、`BitWritePtr`）在 Tier 0、Tier 1、Tier 2 中均无条件触发 `VmError::PhaseMismatch`（`comptime has no pointers`）。
 2. **真实原地更新且不要求 runtime `Copy`/`Clone`**：`ComptimeSlots` 在扁平无锁 `Vec<SlotCell>` 上维护可变局部变量与 `self` 接收者（`ComptimeReference` / `ComptimeReferenceNoRebind`）：
    ```rust
    pub struct ComptimeSlots {
@@ -1639,7 +1639,7 @@ impl ComptimeVal {
    }
    ```
    - 当被调方法对 `self.field = v` 或 `self.push(x)` 原地写入时，若目标 `SlotCell.val` 当前是不可变 `IMM_TERM_ID`，按需物化一份可写副本到 `ComptimeArena` 并原地修改（写时复制仅针对首次从不可变 `TermId` 切换为可变 `ArenaHandle`，后续循环写入全为 O(1) 原地更新！），全程不要求 runtime `Copy`/`Clone`。
-3. **范式头永不展开 & 零 `Tuple`/`meta.List` 特判**：`NormalFormType` / `ApplyNormalForm` 永远保持透明头身份（`Identity<T> != T`）；`Tuple` 与 `meta.List<Type>` 不享有任何特设指令、参数类别或特判路径。
+3. **范式头不展开 & 零 `Tuple`/`meta.List` 特判**：`NormalFormType` / `ApplyNormalForm` 永远保持透明头身份（`Identity<T> != T`）；`Tuple` 与 `meta.List<Type>` 不享有任何特设指令、参数类别或特判路径。
 
 #### 值引用原地更新与合法/拒绝边界示例
 
@@ -1822,7 +1822,7 @@ pub struct ComptimeBc {
     pub slot_count: u16,
     pub param_count: u16,
     pub max_reg: u8, // <= 32
-    /// 仅报错时按 pc 查原 BodyIr 源码范围的冷表（热路径绝不触页）。
+    /// 仅报错时按 pc 查原 BodyIr 源码范围的冷表（热路径不触页）。
     pub source_map: Box<[ExprId]>,
     /// 跨线程共享的热化计数器（入口 +16，回边 +1）与 Tier-2 退优化计数器。
     pub hotness: AtomicU64,
@@ -1907,7 +1907,7 @@ code (每条恰好 4 字节):
 | `EffectPushHandler` | `[handler_pc_off, op_decl, op_args_slice, abi_u8, resume_dst_reg]` | 在 VM 效应处理器栈上压入可挂起/可恢复的轻量处理器帧 |
 
 **线性寄存器分配与 `local_slots` 零溢出协议**：
-`comptime_vm::bytecode` 的单遍降码器遵循极简线性寄存器策略，保证编译时间严格为 O(N) 微秒级（绝不引入昂贵的图着色分配器）：
+`comptime_vm::bytecode` 的单遍降码器遵循极简线性寄存器策略，保证编译时间严格为 O(N) 微秒级（不引入昂贵的图着色分配器）：
 1. **寄存器分区**：
    - `r0..r15`：函数前 16 个形参直传槽与表达式临时求值栈（超出 16 个形参的参数直接落入 `local_slots[16..]`）；
    - `r16..r17`：编译器保留暂存寄存器（供 `Swap`、`StoreSlotWide` 与复合解包使用）；
@@ -1947,7 +1947,7 @@ code (每条恰好 4 字节):
 
 ### 5. 三级统一执行阶梯（Tier 0 / Tier 1 / Tier 2 零 LLVM W^X `x86_64` OSR JIT）
 
-严格遵守[阶段冻结与求值边界](../staging-and-freezing.md)（“comptime interpretation”与“comptime invocation”共享完全一致的语言语义，执行层级与预算差异绝不分裂语言子集）：
+严格遵守[阶段冻结与求值边界](../staging-and-freezing.md)（“comptime interpretation”与“comptime invocation”共享完全一致的语言语义，执行层级与预算差异不分裂语言子集）：
 
 ```text
                       ┌──────────────────────────────────────────┐
@@ -1991,15 +1991,15 @@ code (每条恰好 4 字节):
 
 - **目标负载**：`Type.align_of(T)`、`DecideAllocErr(allocator)`、`is_default_allocator`、简单 `const` 常量、默认实参、`inline when` 简单分支等占比 >85% 的极短一次性无环表达式。
 - **特性**：直接在 `&BodyIr` 的 `ops`/`data`/`tys`/`extra` 扁平数组上以显式值栈执行，使用完全相同的 64-bit `ComptimeVal` 与 `ComptimeArena`，**0 ns 编译税、0 B 字节码分配**。
-- **触发条件与回退规则**：仅当 `body.header.flags` 未置 `HAS_LOOPS`、`body.ops.len() <= 64`、未以可挂起步进模式（`eval_step`）进入、且该 `DeclId` 尚未编译 `ComptimeBc` 时走 Tier 0。一旦同函数被第二次调用（或进入子调用发现 callee 已持有 `ComptimeBc`），立即无缝进入 Tier 1，确保热点逻辑绝不反复走直解释。
-- **显式迭代工作栈（防深嵌套递归栈溢出）**：Tier 0 严禁使用 Rust 原生函数递归求值 `BodyIr` 子节点；它使用线程局部复用的显式控制栈 `Vec<EvalTask>`（`EvalExpr(ExprId)` / `FinishOp { expr, op, arity }`）与扁平值栈 `Vec<ComptimeVal>` 顺序驱动，受 `VmBudget::max_steps` 约束，确保极端深嵌套表达式（例如机器生成的 10,000 层嵌套三元表达式）绝不引发 Rust 主线程栈溢出（stack overflow）。
+- **触发条件与回退规则**：仅当 `body.header.flags` 未置 `HAS_LOOPS`、`body.ops.len() <= 64`、未以可挂起步进模式（`eval_step`）进入、且该 `DeclId` 尚未编译 `ComptimeBc` 时走 Tier 0。一旦同函数被第二次调用（或进入子调用发现 callee 已持有 `ComptimeBc`），立即无缝进入 Tier 1，确保热点逻辑不反复走直解释。
+- **显式迭代工作栈（防深嵌套递归栈溢出）**：Tier 0 禁止使用 Rust 原生函数递归求值 `BodyIr` 子节点；它使用线程局部复用的显式控制栈 `Vec<EvalTask>`（`EvalExpr(ExprId)` / `FinishOp { expr, op, arity }`）与扁平值栈 `Vec<ComptimeVal>` 顺序驱动，受 `VmBudget::max_steps` 约束，确保极端深嵌套表达式（例如机器生成的 10,000 层嵌套三元表达式）不引发 Rust 主线程栈溢出（stack overflow）。
 
 #### 5.2 Tier 1 — 懒编译每 `DeclId` 共享 32-bit `ComptimeBc` + Normalization Continuation
 
 - **编译触发**：函数首次命中 `HAS_LOOPS`、调用次数 `>= 2`、或以可挂起步进模式（`eval_step` / `call_decl_step`）进入时，执行一次微秒级单遍 O(N) 降码并缓存于 `Fcu` 的 `OnceLock<Arc<ComptimeBc>>`。
 - **完整 Normalization Continuation 支持**：
   - 当遇到 `HostObserve`（未解推断变量 `MetaId`、待就绪兄弟类型输入、待解析 trait 义务或待冻结声明）时，`ComptimeVm` 打包当前全部调用帧（`Vec<BcActivation>`，每帧含 `Arc<ComptimeBc>`、`pc`、`regs: [ComptimeVal; 32]`、`local_slots: Vec<ComptimeVal>`、`return_dst`）、`ComptimeArena`、`ComptimeSlots`、`VmBudget`、`CodeStore`、闭包与效应处理器栈为自包含 `'static` 的 `SuspendedVmFrame`，停泊于 `UnitElab::GoalQueue`；
-  - 依赖就绪后按 `ResumeAction`（`DeliverToReg { dst }` / `RetryInstruction { inst_pc, dst }`）从精确指令 `pc` 继续执行，**绝不重放前半段副作用**；
+  - 依赖就绪后按 `ResumeAction`（`DeliverToReg { dst }` / `RetryInstruction { inst_pc, dst }`）从精确指令 `pc` 继续执行，**不重放前半段副作用**；
   - 若在 Tier 2 原生代码中触及 `HostObserve`，原生代码先将全部脏寄存器写回 `regs`/`local_slots`，以 `JitExitKind::HostObserve` 退回 Tier 1，再由 Tier 1 构造与纯 Tier 1 完全同构的 `SuspendedVmFrame`！
 
 **`SuspendedVmFrame` 与 Tier 1 ↔ Tier 2 Trampoline 调度核心数据结构**：
@@ -2063,7 +2063,7 @@ pub struct SuspendedVmFrame {
   [4] ComptimeVm::resume(suspended_frame)
        │  直接恢复调用栈、ComptimeArena 与 VmBudget，从精确指令 pc=24 重试该条 HostObserve
        │  获取 align_of([u64; 4]) = 8usize 写入 r5，继续执行 pc=25..
-       │  → 前半段已完成的副作用（如 EmitDiagnostic / SlotRef 写）绝不重放！
+       │  → 前半段已完成的副作用（如 EmitDiagnostic / SlotRef 写）不重放！
 ```
 
 #### 5.3 Tier 2 — 零 LLVM 轻量 W^X `x86_64` Baseline + Loop-OSR JIT
@@ -2075,16 +2075,16 @@ pub struct SuspendedVmFrame {
    - **严格 W^X 生命周期**：
      - Unix：`mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON)` → 写入机器码 → `mprotect(PROT_READ | PROT_EXEC)` 永久密封；
      - Windows：`VirtualAlloc(PAGE_READWRITE)` → 写入机器码 → `VirtualProtect(PAGE_EXECUTE_READ)` + `FlushInstructionCache`。
-     - 内存页在任何时刻**绝不同时具备可写与可执行权限**；密封后的 `ExecutableBuffer` 实现 `Send + Sync`，通过 `OnceLock<Arc<CompiledNativeFn>>` 跨 `Fcu` 所有工作线程无锁并发调用。
-   - 当 `CodeCache` 达到 16 MiB 上限时，返回 `JitError::CodeCacheFull` 并优雅退回 Tier 1 执行，**绝不报错中断编译**。
+     - 内存页在任何时刻**不同时具备可写与可执行权限**；密封后的 `ExecutableBuffer` 实现 `Send + Sync`，通过 `OnceLock<Arc<CompiledNativeFn>>` 跨 `Fcu` 所有工作线程无锁并发调用。
+   - 当 `CodeCache` 达到 16 MiB 上限时，返回 `JitError::CodeCacheFull` 并优雅退回 Tier 1 执行，**不报错中断编译**。
 
    **`CodeCache` 页级批分配与并发安全证明**：
    为避免每个小函数都执行一次独立的 `mmap`/`mprotect` 系统调用（按 4KB 页对齐会造成严重内部碎片与 TLB 压力），`Fcu` 的 `CodeCache` 采用**分块不可变密封策略**：
    - 每次写入新编译的 Stage 2A / Stage 2B 原生机器码时，在互斥写锁（仅编译路径持有，**执行路径 0 锁**）下校验 `committed_bytes + aligned_len <= max_code_bytes (16 MiB)`；超限直接返回 `Err(JitError::CodeCacheFull)`；
    - 分配粒度以 4KB OS 页（或按 64KB 独立段按需密封）为单位：仅在写入期间该页为 `PROT_READ | PROT_WRITE`；写入与指令缓存刷新完成后立即调用 `mprotect(PROT_READ | PROT_EXEC)` 永久密封，随后将不可变句柄 `Arc<ExecutableBuffer>` 发布到 `ComptimeBc::native` / `native_osr` 的 `OnceLock`；
    - **线程安全证明**：
-     1. 任意时刻同一内存页绝不同时处于可写与可执行态（严格满足 Linux SELinux / macOS Hardened Runtime / Windows CFG W^X 安全策略）；
-     2. 密封后的机器码段永不修改、永不重定位，因此 `CompiledNativeFn`（内含 `entry_ptr: JitEntryFn`、`pc_offsets: Box<[u32]>` 与持活用的 `Arc<ExecutableBuffer>`）天然满足 `Send + Sync`；
+     1. 任意时刻同一内存页不同时处于可写与可执行态（严格满足 Linux SELinux / macOS Hardened Runtime / Windows CFG W^X 安全策略）；
+     2. 密封后的机器码段不修改、永不重定位，因此 `CompiledNativeFn`（内含 `entry_ptr: JitEntryFn`、`pc_offsets: Box<[u32]>` 与持活用的 `Arc<ExecutableBuffer>`）天然满足 `Send + Sync`；
      3. 当 `Fcu` 整体析构时，所有 `Arc<ExecutableBuffer>` 引用计数归零，析构器统一调用 `munmap` / `VirtualFree` 完整归还全部可执行页，确保驻留编译守护进程与重复单元测试零可执行内存泄漏。
 
 2. **双阶段原生编译与热化阈值**：
@@ -2289,7 +2289,7 @@ pub struct ComptimeVm<'pt, 'fcu> {
 | 读取定义属性 (`DefinitionAttributes` / `StructFieldAttributes`) | `pt.ensure_decl_attrs(decl)` | `Dependee::DeclAttrs(decl)` | 消灭 `attribute_demands` 回调闭包与整表克隆 |
 | 展开类型别名 (`CheckTypeAlias`) | `pt.ensure_alias_contract(decl)` | `Dependee::DeclSig(decl)` | 消灭 `alias_contracts.values_snapshot()` |
 | `BoundedStackBytes(fn_val)` | `pt.ensure_fn_verify(target)`（读取 `FnVerificationSummary.stack_bytes`） | `Dependee::FnSummary(target)` | 消灭 `retain_bounded_stack_targets` 整闭包克隆 |
-| 循环依赖检测 | `pt` 的单飞等待边图（见 [02-fcu-and-concurrency.md](./02-fcu-and-concurrency.md)） | — | 跨线程确定性循环诊断，绝不死锁 |
+| 循环依赖检测 | `pt` 的单飞等待边图（见 [02-fcu-and-concurrency.md](./02-fcu-and-concurrency.md)） | — | 跨线程确定性循环诊断，不死锁 |
 
 > **关键不变量**：`ComptimeVm` 从不绕过 `pt.ensure_*()` 直接偷读未完成的 `Fcu` 表。任何跨声明读取都经由 `PerThread<'fcu>` 单飞进入，因此：
 > 1. 增量依赖图 `DepGraph` **自动 100% 完备**（不会遗漏任何 comptime 触发的隐藏依赖）；
@@ -2348,7 +2348,7 @@ pub struct MemoizedCallEntry {
 #### 7.2 严格的纯度与缓存准入栅栏
 
 仅当以下**全部条件**同时满足时，才查询并写入 `MemoizedCall`：
-1. `func` 声明为 `pure comptime fn`（非纯 `comptime fn` **绝不**走记忆化，遵循[阶段冻结与求值边界](../staging-and-freezing.md)：“需要发生的调用不能因上次返回了相同值而跳过”）；
+1. `func` 声明为 `pure comptime fn`（非纯 `comptime fn` 不走记忆化，遵循[阶段冻结与求值边界](../staging-and-freezing.md)：“需要发生的调用不能因上次返回了相同值而跳过”）；
 2. 全部实参均可经 `freeze_to_term` 冻结为规范 `TermId`（无 `SlotRef`、无 `Code`、无 `AbstractParam`、无未替换的自由 `MetaId`）；
 3. `implicit_call_site.is_none()`（不依赖调用方行号/文件/Span）；
 4. 执行期间 `allow_memoize` 保持 `true`（未触发 `EmitDiagnostic`、`BuildStruct`/`BuildNewtype`/`BuildEnum`、`PublishLocalDef`、`ImplicitQuery`）；
@@ -2369,7 +2369,7 @@ pub struct MemoizedCallEntry {
 | 目标相关查询 (`size_of` / `align_of` / `usize`) | `pure comptime fn word_bytes() -> usize = Type.size_of(usize);` | 以 `target_tag = fcu.target_tag()` 写入（交叉编译不同目标隔离） | `x86_64` 缓存的 `8` 污染 `wasm32` / `rv32` 的 `4` |
 
 **缓存命中时的三步严格重放协议**：
-当 `MemoizedCall` 在无锁并发分片表中命中 `entry: &MemoizedCallEntry` 时，VM 绝不是简单地“直接返回 `entry.result`”，而是必须原子地完成以下三步：
+当 `MemoizedCall` 在无锁并发分片表中命中 `entry: &MemoizedCallEntry` 时，VM 并非简单地“直接返回 `entry.result`”，而是必须原子地完成以下三步：
 1. **步数预算同步扣减**：`vm.budget.consume_steps(entry.steps_spent)?`；若调用方剩余步数不足，立即报 `VmError::StepBudgetExhausted`——由此保证无论某次调用是冷执行还是热命中，程序是否越过 `max_steps` 预算完全确定，不因并行线程调度先后（谁先预热缓存）产生非确定性通过/失败！
 2. **传递依赖批量注入**：`pt.record_dep_slice(owner_unit, entry.deps)`，将该纯调用内部访问过的全部 `Dependee` 边完整并入当前 `owner_unit` 的 `DepGraph`；
 3. **目标敏感性向上传播**：若命中的条目具有 `target_tag != 0`，同时将当前外层正在执行的父调用也标记为 target-sensitive，防止外层纯函数错误地以 `target_tag = 0` 缓存目标相关结果。
@@ -2649,7 +2649,7 @@ comptime fn emit_square_plus_one() -> < x: i64 |- i64 > {
 
 #### 8.4 编译期代数效应执行模型与 `VmError` 结构化诊断映射
 
-当 `comptime fn` 使用 Flurry 原生代数效应（`effect op(...) -> R;`、`op(...)#`、`expr# { ... }`、`resume v`）时，`ComptimeVm v2` 在 Tier 0 与 Tier 1 上提供完全一致的编译期效应处理器栈（Tier 2 遇到 `Effect*` 指令时通过 `JitExitKind::InterpretAt(pc)` 精确交接给 Tier 1，确保处理器帧捕获与恢复绝不丢失寄存器状态）：
+当 `comptime fn` 使用 Flurry 原生代数效应（`effect op(...) -> R;`、`op(...)#`、`expr# { ... }`、`resume v`）时，`ComptimeVm v2` 在 Tier 0 与 Tier 1 上提供完全一致的编译期效应处理器栈（Tier 2 遇到 `Effect*` 指令时通过 `JitExitKind::InterpretAt(pc)` 精确交接给 Tier 1，确保处理器帧捕获与恢复不丢失寄存器状态）：
 
 1. **处理器帧压栈（`EffectPushHandler`）**：在 `ComptimeVm::effect_handlers` 栈上记录 `(frame_index, handler_pc, op_decl, op_args_slice, abi, resume_dst_reg)`，同时确保未处理效应向外传播时按词法动态嵌套顺序精确匹配最内层处理器；
 2. **效应请求与界定续体捕获（`EffectRequest` / `EffectResume`）**：
@@ -2667,7 +2667,7 @@ comptime fn emit_square_plus_one() -> < x: i64 |- i64 > {
 | `EscapedValueReference { span }` | 边界 `freeze_to_term` | 返回值 / 缓存边界 `SourceRange` | 阻止任何 `IMM_SLOT_REF` 或 `IMM_CODE` 进入 `SemanticPool` | 编译期值引用或代码句柄非法逃逸 |
 | `ImmutableRebind { slot, span }` | Tier 0 / 1 | `SlotRefWrite` 位置 | RAII 复位 `SlotCell.locked`，回滚 | 对 `ComptimeReferenceNoRebind`（`rebind == false`）槽位尝试整体重绑 |
 | `AliasedSlotMutation { slot, span }` | Tier 0 / 1 | `SlotRefWrite` / `CallFull` 位置 | RAII 复位 `SlotCell.locked`，回滚 | 对 `locked == true` 的 `SlotCell` 发生重入别名写 |
-| `ArenaBudgetExhausted { requested, limit, span }` | Tier 0 / 1（Tier 2 经 `InterpretAt` 触发） | 触发分配的 `source_map[pc]` | 分配前即拦截，O(1) `arena.reset()`，绝不触发 OS OOM | 编译期临时内存预算耗尽（默认 `64 MiB`） |
+| `ArenaBudgetExhausted { requested, limit, span }` | Tier 0 / 1（Tier 2 经 `InterpretAt` 触发） | 触发分配的 `source_map[pc]` | 分配前即拦截，O(1) `arena.reset()`，不触发 OS OOM | 编译期临时内存预算耗尽（默认 `64 MiB`） |
 | `StepBudgetExhausted { limit, span }` | Tier 0 / 1 / 2 (`Safepoint` / `BudgetExhausted`) | 当前 `JmpBack`/`Safepoint` 的 `source_map[pc]` | 同上；四 Tier 在完全相同的步数触发 | 编译期步数预算耗尽（默认 `10_000_000`） |
 | `CallDepthExhausted { limit, span }` | Tier 0 / 1 | 触发压栈的 `Call*` 节点 | 完整回滚，保留顶部/底部递归环摘要 | 编译期调用深度超限（默认 `256`） |
 | `SynthDefBudgetExhausted { limit, span }` | Tier 0 / 1 | `BuildNominal`/`PublishLocalDef` 节点 | 丢弃整个 `StagedSynthDefs`，`Fcu` 零污染 | 编译期合成定义数量超限（默认 `4_096`） |
@@ -2726,8 +2726,8 @@ comptime fn emit_square_plus_one() -> < x: i64 |- i64 > {
 ```
 
 **收编切换红线**：
-- **零 LLVM 传递依赖**：`cargo tree -p comptime_vm` 绝不得出现任何 `inkwell`、`llvm-sys` 或 `cranelift-*` 节点，确保前端与 `luna check` 具备极速编译时间与全平台可移植性；
-- **零兼容桥接壳残留**：完成主线切换后，严禁保留“将 `BodyIr` 转回 `nir::Package` 以便复用旧解释器”的隐藏兼容层——旧 `nir::program::Package`、`prepare_required_root`、`comptime_executor`、`comptime_compiler` 与 `comptime_interpretor` 必须彻底从工作区删除。
+- **零 LLVM 传递依赖**：`cargo tree -p comptime_vm` 不得出现任何 `inkwell`、`llvm-sys` 或 `cranelift-*` 节点，确保前端与 `luna check` 具备极速编译时间与全平台可移植性；
+- **零兼容桥接壳残留**：完成主线切换后，禁止保留“将 `BodyIr` 转回 `nir::Package` 以便复用旧解释器”的隐藏兼容层——旧 `nir::program::Package`、`prepare_required_root`、`comptime_executor`、`comptime_compiler` 与 `comptime_interpretor` 必须彻底从工作区删除。
 
 ### 分阶段纵向切换里程碑（纵向可验收，零损坏基线）
 
@@ -2775,22 +2775,22 @@ comptime fn emit_square_plus_one() -> < x: i64 |- i64 > {
 
 ### 2. 不可妥协的语义验收不变量
 
-- **零 Comptime 指针**：任何指针操作码在 `ComptimeVm v2` 全部三级执行中必报 `PhaseMismatch`；comptime `self` 与可变槽仅通过 `ComptimeSlots` + `IMM_SLOT_REF` 值引用实现原地更新，不要求 runtime `Copy`/`Clone`，且绝不泄露 `SlotRef` 或 `ArenaHandle` 到 `SemanticPool`。
+- **零 Comptime 指针**：任何指针操作码在 `ComptimeVm v2` 全部三级执行中必报 `PhaseMismatch`；comptime `self` 与可变槽仅通过 `ComptimeSlots` + `IMM_SLOT_REF` 值引用实现原地更新，不要求 runtime `Copy`/`Clone`，且不泄露 `SlotRef` 或 `ArenaHandle` 到 `SemanticPool`。
 - **零 `SemanticPool` 污染（边界驻留）**：热循环内整数/浮点/大整数/字符串/列表/聚合运算对 `SemanticPool` 的写入次数严格为 **0**；仅边界 `freeze_to_term` 驻留最终 `TermId`，随后 `ComptimeArena::reset()` O(1) 全量回收，且 `max_arena_bytes`/`max_steps`/`max_call_depth` 硬护栏可确定性拦截失控 comptime。
-- **范式头永不展开**：`Op::NormalFormType` 与 `Op::ApplyNormalForm` 永远保留透明头身份，`Identity<u32> != u32`；`Tuple` 与 `meta.List<Type>` 不享有任何特判操作码或专用参数槽。
+- **范式头不展开**：`Op::NormalFormType` 与 `Op::ApplyNormalForm` 永远保留透明头身份，`Identity<u32> != u32`；`Tuple` 与 `meta.List<Type>` 不享有任何特判操作码或专用参数槽。
 - **三载体零分歧（`Tier0 == Tier1 == Tier2`）**：Tier 0（Direct `BodyIr`）、Tier 1（32-bit `ComptimeBc`）与 Tier 2（W^X `x86_64` Baseline + Loop-OSR JIT）在所有正例、拒绝例、预算边界、溢出提升、浮点 `NaN` 与 `SuspendedVmFrame` 挂起恢复测试中产出严格一致的 `TermId` 与诊断；非 `x86_64` 目标与 `LUNA_COMPTIME_JIT=off` 干净运行于 Tier 0 + Tier 1。
 - **确定性并发**：`threads=1` 与 `threads=N` 产出逐字节一致的 `BodyIr` S-expression dump、`SynthDeclKey` 与诊断顺序。
 - **内存与性能门禁**：`BodyIr` 热区 `<= 22 B/node`（空 env 路径 `<= 18 B/node`），`luna check` 常驻 `BodyIr` 接近 0，`luna build` 飞行 `BodyIr` 严格受限于 `BodyIrBudget`（默认 `<= 64 MiB`），`CodeCache` 严格受限于 16 MiB W^X，彻底杜绝 `prepare_required_root` 迷你包重建。
 
 ### 3. 验收测试矩阵与量化检查入口
 
-为确保上述六条不变量在长期演进中永不回退，每一条不变量必须绑定可自动执行的正例、拒绝例与量化门禁：
+为确保上述六条不变量在长期演进中不回退，每一条不变量必须绑定可自动执行的正例、拒绝例与量化门禁：
 
 | 验收不变量 | 正例验证场景 | 拒绝例 / 边界压力场景 | 量化门禁 / 断言方式 |
 |---|---|---|---|
 | 零 Comptime 指针 | `comptime` 方法通过 `self` 原地修改非 `Copy` 结构体、`ComptimeReferenceNoRebind` 修改字段 | `AddressOf`/`ReadPtr`/`WritePtr`/`PtrField`/`PtrAnonField`/`BitWritePtr`；对 `NoRebind` 整体重赋；别名重入 `f(x, x)` | Tier 0/1/2 全报 `PhaseMismatch` / `AliasedSlotMutation`；`SemanticPool` 中 0 个 `SlotRef`/`ArenaHandle` |
 | 零 `SemanticPool` 污染 | 10 万次迭代 `BigInt` 阶乘、CRC32 表、循环字符串拼接与 `meta.fields` 反射遍历 | 死循环（`max_steps`）、指数翻倍字符串（`max_arena_bytes = 64 MiB`）、深递归（`max_call_depth = 256`）、无限合成（`max_synth_defs = 4096`） | 循环前后 `SemanticPool.term_count()` 增量严格等于出口结果数（循环中增量 == 0）；超限在 OS OOM 前确定性返回 `VmError` |
-| 范式头永不展开 & 零特判 | `Identity<u32> != u32`；用户定义变参范式头与 `Tuple<.Es = Es>` 走同构路径 | 任何试图将 `Identity<T>` 静默归约到 `T` 或为 `Tuple` 新增专属 `RawOp` 的回归 | `TypeEqual(Identity<u32>, u32) == false`；`BodyIr` 静态审计确认 0 个 `Tuple`/`meta.List` 专属操作码 |
+| 范式头不展开 & 零特判 | `Identity<u32> != u32`；用户定义变参范式头与 `Tuple<.Es = Es>` 走同构路径 | 任何试图将 `Identity<T>` 静默归约到 `T` 或为 `Tuple` 新增专属 `RawOp` 的回归 | `TypeEqual(Identity<u32>, u32) == false`；`BodyIr` 静态审计确认 0 个 `Tuple`/`meta.List` 专属操作码 |
 | 三载体零分歧 | `Tier0Only` / `Tier1Only` / `JitBaseline` / `JitOsr` 四模式差分跑全部 std + 边界用例 | 57-bit 边界 `(1<<56)-1 + 1`、`±0.0`、自定义 NaN payload、`HostObserve` 在 Tier 2 内挂起恢复、`CodeCacheFull` 退回 | 四模式逐比特比对 `TermId`、`DepGraph` 边集合、`VmError`、`SourceRange` 与副作用次数 100% 相等 |
 | 确定性并发 & 增量完备 | `threads=1` 与 `threads=N` 编译 `complex/flurry`（含 CMTT `quote`/`splice` 与 `BuildNominal`） | 跨模块循环 `const A = B + 1; const B = A + 1;`；命中 `MemoizedCall` 后修改上游 `NominalLayout` | `BodyIrDisplay`、`SynthDeclKey`、诊断列表 100% 逐字节一致；修改上游后缓存命中方精确失效重检 |
 | 内存与性能门禁 | `luna check` 与 `luna build` 全量及叶节点脏增量基准 | 超大工程触发 `BodyIrBudget`（64 MiB）与 `CodeCache`（16 MiB W^X）上限 | 热区 `<= 22 B/node`（空 env `<= 18 B/node`）；`luna check <= 1.1s / <= 500 MB`；叶节点脏增量 `<= 150 ms`；`prepare_required_root` 调用数 `== 0` |
@@ -2801,9 +2801,9 @@ comptime fn emit_square_plus_one() -> < x: i64 |- i64 > {
 
 | 跨层交互场景 | 涉及文档 | 契约要求与故障隔离策略 |
 |---|---|---|
-| **目标三元组变更（交叉编译）** | `01` ↔ `03` ↔ `04` | `fcu.target_tag()` 纳入 `MemoizedCallKey.target_tag`；目标无关纯结果（`target_tag == 0`）跨目标复用，触及 `TypeLayout`/`usize`/`isize` 的结果自动按目标隔离，绝不跨架构污染 |
+| **目标三元组变更（交叉编译）** | `01` ↔ `03` ↔ `04` | `fcu.target_tag()` 纳入 `MemoizedCallKey.target_tag`；目标无关纯结果（`target_tag == 0`）跨目标复用，触及 `TypeLayout`/`usize`/`isize` 的结果自动按目标隔离，不跨架构污染 |
 | **开放泛型实例化（跨包残余求值）** | `01` ↔ `02` ↔ `03` ↔ `04` | 开放 `BodyIr` 合法保留 `StagedValue`、`LitPendingNum` 与开放 `Param`；实例化点经 `SubstSlice` 替换后直接交 `ComptimeVm v2` 归约残余阶段表达式，再直出 `Iir`，无需重建源 AST |
 | **投机重载 / Trait 候选失败回滚** | `02` ↔ `03` | `UnitElab::LocalUndoLog` 同步截断 `BodyIrBuilder` 游标与 `StagedSynthDefs` 暂存表；`ComptimeArena::reset()` 回收全部临时对象；对全局 `Fcu`、`ImplIndex` 与 `SemanticPool` 零污染 |
 | **Normalization Continuation 跨线程恢复** | `02` ↔ `03` | `SuspendedVmFrame` 为 `'static + Send`，内部 `ComptimeVal` 全为 64-bit 索引/立即数（零裸指针），`ComptimeArena` 随帧整体移动，跨工作线程恢复不出现悬垂引用 |
-| **`.flimg` 磁盘镜像损坏或版本不匹配** | `03` ↔ `04` | `RawOp(u8)` / `RawPatOp(u8)` 消除 `mmap` 判别值 UB；加载期校验魔数、版本、数组长度一致与索引范围，不匹配时自动回退冷编译重算并原子覆写缓存，绝不 UB 或静默产出错误代码 |
+| **`.flimg` 磁盘镜像损坏或版本不匹配** | `03` ↔ `04` | `RawOp(u8)` / `RawPatOp(u8)` 消除 `mmap` 判别值 UB；加载期校验魔数、版本、数组长度一致与索引范围，不匹配时自动回退冷编译重算并原子覆写缓存，不 UB 或静默产出错误代码 |
 | **上游叶节点局部修改（增量重检）** | `01` ↔ `02` ↔ `03` ↔ `04` | 相对 `SourceRange` 隔离无关行号平移；`DepGraph` 区分 `NominalHeader` / `NominalLayout` / `DeclSig` / `FnBody` / `FnSummary`；`SynthDeclKey` 保持稳定 `DeclId`；`MemoizedCall` 命中方凭借 `DepSliceId` 同步精确失效 |

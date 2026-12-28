@@ -499,7 +499,7 @@ Sharing external storage across captures can reduce copying, but it MUST NOT alt
 1. **Ingest capture plan**: Receive the semantically ordered environment fields and dependency graph from lambda capture analysis.
 2. **Build lifecycle summaries**: Establish the post-construction ownership state, the invocation preconditions and per-exit post-states, and the destruction sequence for remaining responsibilities.
 3. **Deliver call-site obligations**: At every invocation site, pass the environment identity together with actual arguments and return dependencies uniformly to the program verification layer.
-4. **Preserve join precision**: Across control-flow joins, retain the exact provable state of each field; an unknown or path-dependent state MUST NEVER be promoted back to "all fields valid."
+4. **Preserve join precision**: Across control-flow joins, retain the exact provable state of each field; an unknown or path-dependent state MUST never be promoted back to "all fields valid."
 5. **Verify escape boundaries**: At every return, store, or retaining call boundary, check the validity of the environment and all reachable objects; diagnostics must pinpoint both the concrete capture origin and the location where the referenced storage ends.
 6. **Select representation last**: Choose physical layout, environment-passing convention, and devirtualization only after verification, preserving all established cleanup orders and dependency proofs.
 

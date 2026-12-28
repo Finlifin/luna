@@ -111,7 +111,7 @@ where
 
 #### `asserts` 与 `assumes` 对偶
 
-- **`asserts`**：用于在函数体中书写要求静态证明的中间断言或证明提示步骤（例如引理应用前的算术桥梁或区间划分），由验证引擎强制 discharge，绝不跳过证明义务。
+- **`asserts`**：用于在函数体中书写要求静态证明的中间断言或证明提示步骤（例如引理应用前的算术桥梁或区间划分），由验证引擎强制 discharge，不跳过证明义务。
 - **`assumes`**：用于显式引入外部条件事实，或衔接下述渐进验证/运行时验证的动态检查门禁。所有 `assumes` 都在依赖图中显式留痕，不会静默伪装成静态定理。
 
 #### `unfold` / `fold` 作为 take view
@@ -260,8 +260,8 @@ fn oh_my_little_gpu_observer use GPUDevice.cluster.cta.sm.warp.decode_instructio
 
 | 运行模式 | 适用场景 | 同步与投递语义 | 过载 / 事件丢失策略 |
 |---|---|---|---|
-| **观测模式（Observational / Async）** | 性能追踪、仿真观测、线上诊断 | 采样端经 ringbuf 异步推送到用户态观测者，优先保证对被观测者的极低侵入 | 允许统计丢包并继续执行被观测程序，**绝不能**充当 `verified` 逻辑证据 |
-| **验证门禁模式（Enforcing / Sync）** | 支撑 `verified` 边界上的 `assumes`（如确认跨越非 direct passing 效应期间目标区域未被篡改） | 状态判定必须在采样点同步更新，在 `assumes` 检查点同步读取 | 缓冲区满、监控不可用或事件丢失时严格遵循 **fail-closed** 原则保守判为验证失败，绝不静默放行 |
+| **观测模式（Observational / Async）** | 性能追踪、仿真观测、线上诊断 | 采样端经 ringbuf 异步推送到用户态观测者，优先保证对被观测者的极低侵入 | 允许统计丢包并继续执行被观测程序，不能充当 `verified` 逻辑证据 |
+| **验证门禁模式（Enforcing / Sync）** | 支撑 `verified` 边界上的 `assumes`（如确认跨越非 direct passing 效应期间目标区域未被篡改） | 状态判定必须在采样点同步更新，在 `assumes` 检查点同步读取 | 缓冲区满、监控不可用或事件丢失时严格遵循 **fail-closed** 原则保守判为验证失败，不静默放行 |
 
 ---
 

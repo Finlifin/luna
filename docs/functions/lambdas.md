@@ -49,7 +49,7 @@ Default capture-by-value establishes resource responsibility at creation time, w
 
 - **`Copy` values**: Copied into the environment at creation time. The original outer binding remains live and independent.
 - **Non-`Copy` values**: Moved into the environment at creation time. Ownership leaves the outer binding immediately, even if the closure is never called.
-- **No implicit `Clone`**: `Clone` is NEVER invoked automatically during capture. Because `Clone` implementations may allocate or perform observable effects, obtaining an independent duplicate requires an explicit `.clone()` call before constructing the lambda.
+- **No implicit `Clone`**: `Clone` is never invoked automatically during capture. Because `Clone` implementations may allocate or perform observable effects, obtaining an independent duplicate requires an explicit `.clone()` call before constructing the lambda.
 
 #### Three Distinct Lifecycle Moments
 
@@ -63,7 +63,7 @@ Default capture-by-value establishes resource responsibility at creation time, w
 
 - **Body form**: A lambda body may be either a single expression (`|x: u32| x + 1`) or a block (`|x: u32| { ... }`).
 - **Return type**: The return type may be written explicitly (`-> T`) or inferred from the expected target type and body. When a lambda body uses `?` (optional propagation) or `!` (error propagation), those early exits target the lambda's own return type—never the enclosing function.
-- **Bare identifier parameters**: Writing `|value| value + 1` omits the **type annotation** of the parameter `value` so it can be inferred from the surrounding context. A bare identifier in a lambda parameter list is NEVER interpreted as a `Type` parameter declaration.
+- **Bare identifier parameters**: Writing `|value| value + 1` omits the **type annotation** of the parameter `value` so it can be inferred from the surrounding context. A bare identifier in a lambda parameter list is never interpreted as a `Type` parameter declaration.
 - **Lexical shadowing**: If a lambda parameter or a local declaration inside the lambda body shadows an outer binding of the same name, name resolution binds strictly to the inner declaration. The shadowed outer variable is not captured unless referenced outside the shadowed scope.
 
 #### Step-by-Step Elaboration of a Lambda Expression
@@ -82,7 +82,7 @@ Evaluating and checking a lambda expression proceeds through six well-defined st
 Capturing an ordinary pointer (`*T`) copies the pointer representation into the environment and preserves the real reachability dependency on its target object. It does NOT copy the pointee, and it does NOT extend the lifetime of the target object (see [Pointers](../resource-management/pointers.md) and [Reachability](../resource-management/reachability.md)).
 
 - Subsequent dereferences (`ptr.*`) inside invocations observe any legal mutations performed on the target after closure creation.
-- Directly naming an outer variable inside a lambda body NEVER automatically turns into a borrow capture merely because the body "only reads it." Shared observation is always opt-in via an explicit pointer (`x.ref`) or view.
+- Directly naming an outer variable inside a lambda body never automatically turns into a borrow capture merely because the body "only reads it." Shared observation is always opt-in via an explicit pointer (`x.ref`) or view.
 
 This rule eliminates hidden action-at-a-distance: reading a plain variable name inside a lambda always means value capture (copy or move), whereas observing live mutable state always shows an explicit pointer or view at the creation site.
 
@@ -108,7 +108,7 @@ To qualify for minimal-place capture, the independence proof must preserve all f
 #### Deduplication and Overlap Rules
 
 - **Same place referenced multiple times**: Captured only once. Each use inside the body reads or operates on that single environment field.
-- **Overlapping parent and child references**: If the body references both `pair` and `pair.left`, the capture plan merges them into the enclosing place `pair`. It MUST NEVER generate two separate copies of the same non-`Copy` responsibility.
+- **Overlapping parent and child references**: If the body references both `pair` and `pair.left`, the capture plan merges them into the enclosing place `pair`. It MUST never generate two separate copies of the same non-`Copy` responsibility.
 - **Non-splittable fields**: If a field cannot be proven independently deliverable, the textual syntax `object.field` alone does not authorize splitting it out of `object`.
 - **User-defined projections and calls**: Method calls, indexing operations, or user-defined getter functions do NOT acquire built-in field-separation proofs merely because their surface syntax resembles field access.
 - **Legality of fallback wider capture**: If minimal capture is unavailable and capture widens to an enclosing place, that wider capture must itself satisfy all move/copy and resource rules. If it does not, the compiler rejects the lambda rather than silently inserting a clone or heap allocation.
@@ -520,7 +520,7 @@ If environment construction can fail partway through (for example, when evaluati
 
 Registering `m` free references with total projection path length `p` into a per-root projection tree completes structural merging in `O(p)` traversal time (with independence proofs accounted separately).
 
-Two soundness invariants MUST NEVER be violated during capture analysis:
+Two soundness invariants MUST never be violated during capture analysis:
 - Never treat type equality as place identity (two distinct variables of the same type are distinct captures).
 - Never treat distinct physical byte offsets as sufficient proof of resource separation (whole-object `Drop`, dependent fields, and pointer reachability constraints still apply).
 

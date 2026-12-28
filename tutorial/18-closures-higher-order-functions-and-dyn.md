@@ -6,14 +6,17 @@ Higher-order APIs need to accept callbacks without forcing hidden heap allocatio
 
 ## Lambdas and Capture Semantics
 
-A lambda expression constructs an anonymous callable value directly in an expression. Single-expression bodies follow the parameter list directly; multi-statement bodies wrap their statements in `do { ... }`:
+A lambda expression constructs an anonymous callable value directly in an expression. Single-expression bodies follow the parameter list directly; multi-statement bodies use `{ ... }` (or `do { ... }` when omitting an explicit `-> T` return annotation):
 
 ```flurry
-let add_one = |x: u32| x + 1;
-let zero_arg = || 42u32;
-let clamp_step = |x: u32, limit: u32| -> u32 do {
-    let next = x + 1;
-    if next > limit { limit } else { next }
+test lambda_forms {
+    let add_one = |x: u32| x + 1;
+    let zero_arg = || 42u32;
+    let clamp_step = |x: u32, limit: u32| -> u32 {
+        let next = x + 1;
+        if next > limit { limit } else { next }
+    };
+    let _ = (add_one(1), zero_arg(), clamp_step(4, 3));
 }
 ```
 

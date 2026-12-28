@@ -11,7 +11,7 @@ Flurry 给出的答案清晰且可判定：将不透明的**范式头（normal-f
 在 Flurry 中，函数声明处的尖括号 `<...>` 专属于**范式头**（`pure comptime fn Name<...> -> Type`）；普通用于计算类型的编译期函数则使用圆括号（`pure comptime fn Name(...) -> Type`）。两种形式承担着截然相反的语义职责：
 
 - **透明类型计算函数（`Name(...)`）：** 调用 `Name(args)` 会在编译期执行函数体（声明 `pure` 时可缓存结果）并返回所得 `Type`。类型相等性比较的是**求值后的结果**。
-- **范式头（`Name<...>`）：** 应用 `Name<args>` 会保留头身份 `Name` 及其求值后的参数。编译器**绝不会展开** `Name` 的函数体去把 `Name<args>` 等同于函数体返回的类型——即便经过 `typealias` 也是如此。
+- **范式头（`Name<...>`）：** 应用 `Name<args>` 会保留头身份 `Name` 及其求值后的参数。编译器**不会展开** `Name` 的函数体去把 `Name<args>` 等同于函数体返回的类型——即便经过 `typealias` 也是如此。
 
 ```flurry
 -- 1. 保留范式头：`Identity<u32>` 保持自身独立的类型身份。
@@ -46,7 +46,7 @@ fn accept_plain(x: u32) -> PlainWord {
 | 经由 `typealias A = ...` | 解析为求值后的结果类型 | 解析为 `H<args>`，头 `H` 完整保留 |
 | 类型模式匹配 | 匹配求值结果的形状 | 直接匹配头 `H` 并提取 `args` |
 
-由于普通类型函数按求值结果比较，像 `pure comptime fn StorageFor(T: Type) -> Type { u32 }` 这样的函数对 `StorageFor(i32)` 与 `StorageFor(f32)` 都会求值为 `u32`。编译器绝不会试图从 `F(A) == F(B)` 反推出 `A == B`。
+由于普通类型函数按求值结果比较，像 `pure comptime fn StorageFor(T: Type) -> Type { u32 }` 这样的函数对 `StorageFor(i32)` 与 `StorageFor(f32)` 都会求值为 `u32`。编译器不会试图从 `F(A) == F(B)` 反推出 `A == B`。
 
 ### `Tuple` 是普通的范式头
 
@@ -78,8 +78,8 @@ pure comptime fn RowFromList(cols: meta.List<Type>) -> Type {
 许多实际接口需要根据某个编译期输入直接决定另一个参数或返回值的类型——例如日志辅助函数按格式标签决定期望的实参类型。Flurry 将透明类型计算函数、`defer` 参数/返回域以及 `inline if` / `inline when` 分支收窄组合起来解决这类问题：
 
 ```flurry
-pure comptime fn SpecArgType(spec: Symbol) -> Type {
-    spec match {
+pure comptime fn TagArgType(tag: Symbol) -> Type {
+    tag match {
         .int => i64,
         .flag => bool,
         _ => str,
@@ -88,17 +88,17 @@ pure comptime fn SpecArgType(spec: Symbol) -> Type {
 
 fn format_field(
     label: str,
-    comptime spec: Symbol,
-    value: defer SpecArgType(spec),
+    comptime tag: Symbol,
+    value: defer TagArgType(tag),
 ) -> str {
     inline when {
-        spec == .int => do {
-            -- 在该分支中已知 `spec == .int`，因此 `value` 按 `i64` 检查。
+        tag == .int => do {
+            -- 在该分支中已知 `tag == .int`，因此 `value` 按 `i64` 检查。
             let _scaled: i64 = value * 2;
             label
         },
-        spec == .flag => do {
-            -- 在该分支中已知 `spec == .flag`，因此 `value` 按 `bool` 检查。
+        tag == .flag => do {
+            -- 在该分支中已知 `tag == .flag`，因此 `value` 按 `bool` 检查。
             if value { label } else { "off" }
         },
         else => value,
@@ -116,11 +116,11 @@ test typed_format_fields {
 }
 ```
 
-这里的 `defer SpecArgType(spec)` 将 `value` 的类型构造推迟到调用点提供 `comptime spec` 之后。整个求值严格从左到右进行：
+这里的 `defer TagArgType(tag)` 将 `value` 的类型构造推迟到调用点提供 `comptime tag` 之后。整个求值严格从左到右进行：
 
-1. 在编译期绑定并求值 `spec`（`.int`、`.flag` 或 `.text`）。
-2. 执行 `SpecArgType(spec)`，确定 `value` 的具体类型域（`i64`、`bool` 或 `str`）。
-3. 在函数体内部，`inline when` 逐分支收窄 `spec`，解锁对应类型上的合法操作，并只为选中分支生成运行时代码。
+1. 在编译期绑定并求值 `tag`（`.int`、`.flag` 或 `.text`）。
+2. 执行 `TagArgType(tag)`，确定 `value` 的具体类型域（`i64`、`bool` 或 `str`）。
+3. 在函数体内部，`inline when` 逐分支收窄 `tag`，解锁对应类型上的合法操作，并只为选中分支生成运行时代码。
 
 ### 使用 `Any` 与 `any` 进行渐进精确化
 
@@ -194,7 +194,7 @@ const VALID_SLOT: usize = advance_checked(2, 5).as(usize);
 -- const BAD_SLOT: usize = advance_checked(4, 5).as(usize);
 ```
 
-精化检查绝不会静默降级为运行时断言：只要所需谓词为假或无法证明，编译便立即中止并报告诊断。
+精化检查不会静默降级为运行时断言：只要所需谓词为假或无法证明，编译便立即中止并报告诊断。
 
 ## 类型模式（`T match { ... }`）
 
@@ -254,8 +254,8 @@ comptime fn opaque_does_not_unfold() -> bool {
 
 两条规则守住了类型模式的可靠性：
 
-1. **绝不展开不透明范式头：** `Identity<Box<bool, true>>` 的头是 `Identity`，绝不是 `Box`。
-2. **绝不反推透明类型工厂：** 匹配 `WordType(true)` 看到的是求值结果 `u64`，绝不可能反推出当时传入的 `true`。
+1. **不展开不透明范式头：** `Identity<Box<bool, true>>` 的头是 `Identity`，并非 `Box`。
+2. **不反推透明类型工厂：** 匹配 `WordType(true)` 看到的是求值结果 `u64`，不可能反推出当时传入的 `true`。
 
 ## 核心要点
 

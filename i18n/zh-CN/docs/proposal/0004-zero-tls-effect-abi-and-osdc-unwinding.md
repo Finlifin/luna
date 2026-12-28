@@ -149,8 +149,8 @@ struct TaskContext {
 
 OSDCU 依托 Flurry 语言层面的三项核心不变量，在保留原生有栈协程人体工学与全平台硬件安全特性（Intel CET 影子栈、ARM64 PAC 指针认证）的前提下，彻底规避了 DWARF 表驱动展开、热路径控制字轮询、无栈状态机代码膨胀以及返回地址篡改的固有弊端：
 
-1. **错误行 `!E T` 与栈展开严格正交**：所有业务/领域错误均通过原生错误行与普通返回值 ABI 传递，绝不触发栈展开。OSDCU 仅服务于两类控制流终止事件：**Safe Cancellation（安全取消 / 续体放弃）** 与 **New Abort（契约违背 / 断言 / 越界 / 默认分配器 OOM / 显式 panic）**。
-2. **被展开帧永不“中间恢复”**：无论是安全取消还是 Abort，语义上只要求按严格 LIFO 次序析构沿途存活的 `Drop` 对象，并回到最近的限定作用域或故障隔离边界，绝不会在被展开帧的中间位置恢复 SSA 寄存器上下文继续执行。
+1. **错误行 `!E T` 与栈展开严格正交**：所有业务/领域错误均通过原生错误行与普通返回值 ABI 传递，不触发栈展开。OSDCU 仅服务于两类控制流终止事件：**Safe Cancellation（安全取消 / 续体放弃）** 与 **New Abort（契约违背 / 断言 / 越界 / 默认分配器 OOM / 显式 panic）**。
+2. **被展开帧不“中间恢复”**：无论是安全取消还是 Abort，语义上只要求按严格 LIFO 次序析构沿途存活的 `Drop` 对象，并回到最近的限定作用域或故障隔离边界，不会在被展开帧的中间位置恢复 SSA 寄存器上下文继续执行。
 3. **池化有栈模型天然存在宽敞的外层驱动栈 `S0` 与冻结的任务栈 `S`**：当任务栈 `S` 处于挂起状态或已切回外层栈 `S0` 时，只要 `S` 在归还 `StackPool` 之前保持内存映射有效，驻留在 `S` 栈帧中的所有 `DropFrame` 地址、字段偏移与局部指针均 100% 合法，因此所有 `Drop` 清理代码完全可以在宽敞的 **`S0`** 上直接执行，既不切换回 `S`，也不占用 `S` 的一字节栈深。
 
 ```text
@@ -174,7 +174,7 @@ OSDCU 依托 Flurry 语言层面的三项核心不变量，在保留原生有栈
 仅对**静态分析判定存在跨可挂起或可中止调用点的活跃 `Drop` 局部变量**的函数（典型程序中仅占约 10–15%），编译器才在其栈帧上分配一个 32 字节的侵入式 `DropNode` 与紧凑的 `DropFrame`：
 
 ```text
--- 32 字节栈上侵入式节点（只在函数入口入链一次、出口出链一次；循环内绝不入链/出链）
+-- 32 字节栈上侵入式节点（只在函数入口入链一次、出口出链一次；循环内不入链/出链）
 struct DropNode {
     prev       : *DropNode,                             -- 跳帧直指上一个真正有 Drop 的祖先帧
     thunk      : coldcc fn(*u8, u32, *TaskContext),     -- 位于 .text.unlikely 的冷态清理函数
@@ -198,10 +198,10 @@ struct DropNode {
 
 **四项关键健全性保证（防止 LLVM DSE 与指令重排破坏清理正确性）**：
 
-1. **Alias 逃逸锚定**：函数入口将 `&drop_node`（其 `frame_ptr` 字段指向 `&drop_frame`）写入外部指针 `ctx.drop_chain_head`。LLVM 别名分析天然知晓 `drop_frame` 与 `drop_node.live_state` 对所有可能访问 `ctx` 的可中止/可挂起调用可见，因此必然在调用发生前将最新状态刷出到内存，绝不会误判为死存储（Dead Store）而消除；与此同时，**所有非 `Drop` 局部变量均未进入 `drop_frame`**，不会发生伪逃逸，寄存器分配与向量化完全不受干扰。
+1. **Alias 逃逸锚定**：函数入口将 `&drop_node`（其 `frame_ptr` 字段指向 `&drop_frame`）写入外部指针 `ctx.drop_chain_head`。LLVM 别名分析天然知晓 `drop_frame` 与 `drop_node.live_state` 对所有可能访问 `ctx` 的可中止/可挂起调用可见，因此必然在调用发生前将最新状态刷出到内存，不会误判为死存储（Dead Store）而消除；与此同时，**所有非 `Drop` 局部变量均未进入 `drop_frame`**，不会发生伪逃逸，寄存器分配与向量化完全不受干扰。
 2. **只读却可能越界 Abort 的 Callee**：对于诸如带边界检查的只读索引访问等函数，LLVM IR 中**不得**标注 `readnone`，而必须标注 `memory(read, inaccessiblemem: readwrite)`（或将 `ctx` 标记为可观测内存域），从建模上阻止 LLVM 把调用点之前的 `drop_node.live_state` 更新下沉到该可能 Abort 的调用之后。
 3. **内联与 `DropNode` 合并**：当含 `Drop` 的小函数 `g` 被内联进调用者 `f` 时，`fcu_iir` 将二者的 `DropFrame` 与 `live_state` 位域合并为**同一个 `DropNode`**，消除内联后额外产生的多层链表入链/出链。
-4. **Move-Exactly-Once 精确性**：依托 `fcu_verify/src/affine_cleanup.rs` 已精确推导的仿射移动状态，在一个 `Drop` 变量按值 move 进被调函数之前，编译器立即清零其在调用者 `DropNode.live_state` 中的对应活跃位；若被调函数随后在内部触发 Abort，由被调函数自己的 `DropNode` 负责析构该对象，绝不发生二次 `Drop` 或资源泄漏：
+4. **Move-Exactly-Once 精确性**：依托 `fcu_verify/src/affine_cleanup.rs` 已精确推导的仿射移动状态，在一个 `Drop` 变量按值 move 进被调函数之前，编译器立即清零其在调用者 `DropNode.live_state` 中的对应活跃位；若被调函数随后在内部触发 Abort，由被调函数自己的 `DropNode` 负责析构该对象，不发生二次 `Drop` 或资源泄漏：
 
 ```flurry
 -- 展示 Move-Exactly-Once 与 live_state 精确位清除语义
@@ -213,7 +213,7 @@ fn transfer_handle(h: OwnedHandle) -> #IoOps void {
 fn caller_path(path: str) -> #IoOps !IoErr void {
     let h = open_handle(path)#!;      -- live_state |= (1 << slot_h)
     inspect_header(h.ref)#;           -- 若此处挂起并被取消：thunk 析构 h
-    transfer_handle(h)#;              -- 调用前先清零 slot_h 位，再移交所有权；绝不双重 Drop
+    transfer_handle(h)#;              -- 调用前先清零 slot_h 位，再移交所有权；不双重 Drop
 }
 ```
 
@@ -335,7 +335,7 @@ fn unbounded_rec(n: u32) -> u32 {
 针对 `compiler/fcu_verify/src/memory_effects.rs:3175` 与 `flow_behavior.rs:991-1023` 实施以下语义修正：
 
 1. **核心边界截断语义（修复关键语义缺陷）**：
-   - 当静态分析遇到未在本函数内处理的 `EffectAbi::Capturing` 或 `EffectAbi::Async` perform 时，**绝不置 `StackBoundKind::Unbounded`**。
+   - 当静态分析遇到未在本函数内处理的 `EffectAbi::Capturing` 或 `EffectAbi::Async` perform 时，**不置 `StackBoundKind::Unbounded`**。
    - 该 perform 是**限定边界截断点**：外层效应处理器运行在驱动栈 `S0` 上，本任务栈 `S` 仅需承担该挂起点的最小现场保存开销——即 `CTX_SWITCH_SAVE_BYTES = 64` 字节 + 实参/返回值槽对齐字节数 + 调用帧返回地址与栈对齐 32B。
    - 真正导致 `StackBoundKind::Unbounded` 的条件严格收敛为以下四类：
      - `in_cyclic_scc`（单栈上的直接递归或互递归调用环）；
@@ -361,7 +361,7 @@ fn unbounded_rec(n: u32) -> u32 {
 
 ### 4.4 `bounded_stack_bytes` 判定矩阵与拒绝诊断边界
 
-为确保静态栈界认证健全（sound，绝不低估真实栈深）且对协程实用（不被 `Capturing`/`Async` 截断点误杀），编译器按以下判定矩阵对每个目标函数求值：
+为确保静态栈界认证健全（sound，不低估真实栈深）且对协程实用（不被 `Capturing`/`Async` 截断点误杀），编译器按以下判定矩阵对每个目标函数求值：
 
 | 函数调用图特征 | `bounded_stack_bytes` 返回值 | 说明与处理方式 |
 |---|---|---|
@@ -450,7 +450,7 @@ fn run_on_bounded_pool(
 |---|---|---|
 | **ELF / Mach-O 零 TLS 门禁** | 在 `-O0` 与 `-O3` 产物上扫描符号表与节头：`.tdata`/`.tbss` 来自 Flurry 与 `flurry_cont_rt` 的条目数为 `0`，无 `_FL_eff_*` / `__flurry_direct_abort_flag` / `__tls_get_addr` / `TPOFF` | 防止任何新 pass 或 runtime helper 隐式引入 TLS |
 | **LLVM IR `nounwind` 零分支门禁** | 对无跨调用活跃 `Drop` 函数断言 LLVM IR 具备 `nounwind` 属性且不含 `flurry_cont_is_aborting`、`invoke` 或 `landingpad` | 防止热路径回退至旧式控制字轮询或 EH 表 |
-| **OSDCU 跨栈 LIFO 清理门禁** | 验证单层 `S1 -> S0` 与嵌套 `S2 -> S1 -> S0` 在取消与 Abort 下全部 `Drop` 按严格逆序于 `S0` 执行，Move 后变量绝不双重析构 | 防止活跃位掩码更新滞后或遗漏清除 |
+| **OSDCU 跨栈 LIFO 清理门禁** | 验证单层 `S1 -> S0` 与嵌套 `S2 -> S1 -> S0` 在取消与 Abort 下全部 `Drop` 按严格逆序于 `S0` 执行，Move 后变量不双重析构 | 防止活跃位掩码更新滞后或遗漏清除 |
 | **安全红线确定性 trap 门禁** | 分别构造跨 `CBarrierNode` 放弃续体与 `Drop` 内部二次 Abort 用例，断言二者均触发确定性硬件 trap | 防止未定义栈破坏或无限递归展开 |
 | **`bounded_stack_bytes` 正反例门禁** | 验证含 `Capturing`/`Async` perform 协程通过认证，同时验证直接递归、互递归、函数指针与未标注 extern C 均被编译期拒绝 | 防止栈界分析误拒协程或放行无界递归 |
 | **百万并发 VMA 与零泄漏门禁** | 实跑 1,000,000 并发 `BoundedStackPool<1024usize>` 协程（50 万恢复 + 50 万取消），断言 `active_slots == 0` 且 `/proc/self/maps` VMA `< 128` | 防止回归至逐栈 `mprotect` 或槽位/上下文泄漏 |

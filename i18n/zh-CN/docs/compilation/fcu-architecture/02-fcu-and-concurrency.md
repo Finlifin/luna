@@ -108,7 +108,7 @@
 
 #### 三层所有权边界矩阵
 
-为了确保开发与演进期间绝不重新退化回“跨层混装状态”，三层之间的权限边界由下表刚性约束：
+为了确保开发与演进期间不重新退化回“跨层混装状态”，三层之间的权限边界由下表刚性约束：
 
 | 架构层次 | 实例数量与生命周期 | 并发特性 | 内存分配策略 | 允许的写操作 | 试探回滚范围 |
 |---|---|---|---|---|---|
@@ -123,13 +123,13 @@
    - 整条编译链路中不再构造、复制或持有任何聚合全包声明与函数体的 `nir::Package` 对象。
 2. **不变量 2 — 零全局试探性可变状态**：
    - 一切试探性求值（`Probe`、`RetainCode`、可选分支试探、重载/Trait 候选试探）只能修改 `UnitElab<'pt>` 内部状态，并通过 `LocalUndoLog` 瞬时回滚。
-   - 全局 `Fcu` 表只接收单调、已定稿、内容寻址或受单飞槽位保护的发布结果。试探期间触发的跨单元查询（例如 `pt.ensure_decl_sig(callee)`）只会把纯且不可变的全局事实落盘到 `Fcu`，即便外层试探回滚也绝不污染全局状态。
+   - 全局 `Fcu` 表只接收单调、已定稿、内容寻址或受单飞槽位保护的发布结果。试探期间触发的跨单元查询（例如 `pt.ensure_decl_sig(callee)`）只会把纯且不可变的全局事实落盘到 `Fcu`，即便外层试探回滚也不污染全局状态。
 3. **不变量 3 — 零分歧（`threads=1` == `threads=N`）**：
    - 单线程运行与多线程运行执行**完全相同的代码路径**：零 `if parallel` 分支、零 `fork_for_worker`、零 `IdRemapper`、零 `merge_delta_into_main`。
    - `threads=1` 仅仅是 `WorkStealingPool` 只有一个工作线程（`tid = 0`）的特例，因此单线程测试即可验证与 16 核完全一致的状态机逻辑与确定性输出。
 4. **不变量 4 — 严格遵守 `AGENTS.md` 语言语义边界**：
-   - **无 `Option` / `Result` 标准库类型**：可选值与错误限定类型遵循语言原生 `?T` 与 `!E T` 语义和 ABI，绝不在内置库或编译器内部接口中强加同名枚举。
-   - **无编译期指针**：编译期方法（`pure comptime` / `comptime`）的 `self` 采用值引用语义，由 `UnitElab::comptime_slots` 索引化可变单元承载，绝不暴露 comptime 指针类型或 `*self` 操作。
+   - **无 `Option` / `Result` 标准库类型**：可选值与错误限定类型遵循语言原生 `?T` 与 `!E T` 语义和 ABI，不在内置库或编译器内部接口中强加同名枚举。
+   - **无编译期指针**：编译期方法（`pure comptime` / `comptime`）的 `self` 采用值引用语义，由 `UnitElab::comptime_slots` 索引化可变单元承载，不暴露 comptime 指针类型或 `*self` 操作。
    - **拒绝为 `Tuple` 或 `meta.List<Type>` 设特判**：`NormalForm` 保持完全通用且头不展开（`Identity<T>` 不会因函数体返回 `T` 就与 `T` 相等），参数绑定与类型身份遵循通用编译期值规则。
    - **共享 `TermId` 核心不等于完整类型相等**：运行时依赖类型始终通过 `TypeRef { core: TermId, env: RuntimeEnvId }` 传递；即便两个类型共享同一个带洞 `core`，只要其 `env` 不同，类型就不相等。
    - **六大内置包的 builtin 类型 `impl` 豁免**：`builtin`、`meta`、`build`、`attrs`、`std`、`verification` 六个内置包保留对编译器 builtin 类型的 `impl` 豁免权，通过 `Fcu::protocols.builtin_implementation_packages` 统一判定。
@@ -182,7 +182,7 @@ comptime impl Counter {
     }
 }
 
--- 3. 命名 impl:name 绝不进入 FrozenImplIndex，仅登记在 ModuleTree.export_slot 中
+-- 3. 命名 impl:name 不进入 FrozenImplIndex，仅登记在 ModuleTree.export_slot 中
 trait Tag {
     fn tag_id(self) -> u32;
 }
@@ -241,7 +241,7 @@ fn consume_pair() -> u32 {
 
 在 `Fcu` 中：
 - `FoldStep` 的成员阶段标志直接编码在 `DenseDeclTable::meta[member_decl].flags` 的 2 位域中，查询单次命中热缓存行；
-- `emit_token` 的 `DIRECT_PASSING_EFFECT` 标志同样存放在 1 位 `DeclMeta::flags` 中，而 `consume_pair` 细化处理器块期间的活跃效应操作栈与 `resume` 类型约束 100% 局限于 `UnitElab::effects`，试探回滚时通过 `UndoOp::RestoreEffect` 瞬时恢复，绝不泄露到其他并发任务。
+- `emit_token` 的 `DIRECT_PASSING_EFFECT` 标志同样存放在 1 位 `DeclMeta::flags` 中，而 `consume_pair` 细化处理器块期间的活跃效应操作栈与 `resume` 类型约束 100% 局限于 `UnitElab::effects`，试探回滚时通过 `UndoOp::RestoreEffect` 瞬时恢复，不泄露到其他并发任务。
 
 ---
 
@@ -412,8 +412,8 @@ pub struct Fcu {
 
 | `FileId` 来源类别 | 存储后端 | 内存分配特征 | 错误隔离边界 |
 |---|---|---|---|
-| **上游关闭包** (`0..upstream_file_count`) | `.flimg` 只读 `mmap` 切片 | 头部零拷贝映射；不透明体零缺页；透明体按 `DeclId` 按需分页解码 | 上游包在归档前已通过全套检查，永不携带语法错误 |
-| **当前工作区源码文件** (`upstream..source_end`) | 每文件独立 `Arc<FileHir>`（自有 `Bump` 区域） | 阶段 3–5 多核并行构建；增量编辑仅替换被修改文件的 `Arc<FileHir>` | 单文件词法/语法错误仅标记该文件对应受损项的 `HirError` 节点，绝不阻断同包其他文件并行构建与细化 |
+| **上游关闭包** (`0..upstream_file_count`) | `.flimg` 只读 `mmap` 切片 | 头部零拷贝映射；不透明体零缺页；透明体按 `DeclId` 按需分页解码 | 上游包在归档前已通过全套检查，不携带语法错误 |
+| **当前工作区源码文件** (`upstream..source_end`) | 每文件独立 `Arc<FileHir>`（自有 `Bump` 区域） | 阶段 3–5 多核并行构建；增量编辑仅替换被修改文件的 `Arc<FileHir>` | 单文件词法/语法错误仅标记该文件对应受损项的 `HirError` 节点，不阻断同包其他文件并行构建与细化 |
 | **编译期动态生成项** (`FileId::GENERATED_BASE..`) | `ChunkedSlab<GeneratedHirChunk>` | 固定大小块（如 1024 项/块），原子游标追加，读路径纯无锁 | 生成块失败仅使触发它的 `AnalUnit` 进入 `Failed`，不污染已提交块 |
 
 #### 2.2.2 `DenseDeclTable`：取代 40+ 个 `BTreeMap<OwnerId, _>`
@@ -444,7 +444,7 @@ pub struct OnceSlot<T> {
 为什么 `ChunkedOnceSlab<T>` 既不需要 `RwLock` 也不需要 `Vec` 扩容锁？
 
 1. **块指针稳定性**：顶层 `chunks` 是编译期固定大小的原子指针数组（256 × 8B = 2 KiB，可容纳超过一百万个声明）。首次写入第 `c` 块时，写入线程通过 `CAS(null -> allocated_chunk, AcqRel, Acquire)` 安装新块（若 CAS 竞争失败则立即释放自己刚分配的未发布块并复用胜出指针）。一旦非空，该块在 `Fcu` 整个生命周期内永不移动或释放，因此已获 `&'fcu T` 引用的读者永不悬垂。
-2. **单写者保证**：每个槽位 `OnceSlot<T>` 只对应唯一一个 `AnalUnit`（例如 `sigs[d]` 只能由 `AnalUnit::DeclSig(d)` 写入）。单飞状态机（第 4.2 节）在数学上保证同一时刻最多只有一个线程进入 `InProgress` 执行该单元，因此对 `UnsafeCell<MaybeUninit<T>>` 的写入绝无数据竞争。
+2. **单写者保证**：每个槽位 `OnceSlot<T>` 只对应唯一一个 `AnalUnit`（例如 `sigs[d]` 只能由 `AnalUnit::DeclSig(d)` 写入）。单飞状态机（第 4.2 节）保证同一时刻最多只有一个线程进入 `InProgress` 执行该单元，因此对 `UnsafeCell<MaybeUninit<T>>` 的写入不存在数据竞争。
 3. **Happens-Before 传递**：写者在填充完 `value` 后先执行 `slot.state.store(1, Ordering::Release)`，再将 `UnitSlot::state` 置为 `Done`（`Ordering::Release`）。所有通过 `pt.ensure_*(d)` 获得授权的读者都必须先观察到 `UnitSlot::state == Done`（`Ordering::Acquire`），这构成严格的 C++11/Rust 内存模型 happens-before 边，读者直接按共享引用 `&'fcu T` 零开销借出，连多余的原子校验都无需重复。
 
 ##### `ChunkedOnceSlab<T>` 核心读写参考实现
@@ -531,7 +531,7 @@ impl<T> ChunkedOnceSlab<T> {
 旧架构中，`DefinitionIdentities` 依靠一个全局自增计数器为编译期合成的结构体/枚举/局部定义分配 ID，直接导致多线程并行分配结果随调度时序漂移，并迫使 `parallel.rs` 退回单线程。`Fcu` 通过双轨分配彻底消除这一竞态：
 
 1. **静态源码声明（并行前预分配）**：所有包中静态出现在源码里的声明，在启动任何并行细化之前，按规范拓扑序 `(PackageId, FileId, item_index)` 分配连续的 `DeclId(0..static_decl_count)`。这一前缀在所有线程数下绝对一致。
-2. **编译期合成声明（出处键 / 内容哈希驻留）**：由编译期求值或元编程动态合成的声明（`BuildStruct`、`BuildEnum`、`BuildNewtype`、`PublishLocalDef`、`computed_scalar_packets`）**严禁从全局顺序计数器分配**。取而代之，它们依据以下两类确定性键之一驻留至 `DenseDeclTable::synth_map`：
+2. **编译期合成声明（出处键 / 内容哈希驻留）**：由编译期求值或元编程动态合成的声明（`BuildStruct`、`BuildEnum`、`BuildNewtype`、`PublishLocalDef`、`computed_scalar_packets`）**禁止从全局顺序计数器分配**。取而代之，它们依据以下两类确定性键之一驻留至 `DenseDeclTable::synth_map`：
    - **出处键（Provenance Key）**：`(parent_anal_unit: AnalUnit, site_seq: u32)`——用于名义生成型构造器（每一次独立求值站点产生不同名义身份）。因为 `parent_anal_unit` 在单飞保护下严格由单一线程按确定性控制流执行，且 `site_seq` 仅属于该 `UnitElab`，其生成的键对线程数与线程调度完全不变。
    - **结构内容哈希键（Content Hash Key）**：用于纯结构构造器（例如 `computed_scalar_packets`），相同输入描述子直接命中同一 `DeclId`。
    - 驻留时，`synth_map` 仅在首次插入时通过分片桶分配一个新槽位索引映射入 `ChunkedOnceSlab`；即便两个线程先后以不同绝对顺序驻留两个彼此独立的合成声明，其外部可观测身份、语义指纹、排序键和 `.flimg` 序列化均基于 `(parent_anal_unit, site_seq)` 或 `StableDefHash128`，从不暴露裸整数 `DeclId` 数值（见第 4.5 节）。
@@ -544,7 +544,7 @@ impl<T> ChunkedOnceSlab<T> {
   1. **匿名 `impl Trait for Type` 与匿名 `derive`**：严格限定只能出现在 `Trait` 所在模块或 `Type` 所在模块及其**非根子模块**（`!modules.is_pkg_root(target_mod)`）之中。按头部特征分桶索引至：
      - `ImplBucketKey { trait_id: DeclId, head: TypeHeadKey }` → SwissTable 查找（关闭上游包直接挂载只读 `mmap` 静态表；当前包使用紧凑冻结表）。
      - `BlanketList(trait_id: DeclId)` → 该 Trait 的覆盖实现（blanket impl）紧凑切片。
-     - 六大内置包（`builtin`、`meta`、`build`、`attrs`、`std`、`verification`）对编译器 builtin 类型的 `impl` 豁免，在 Wave 0 不可变 sysroot `.flimg` SwissTable 中干净地预建索引，绝不向用户包扩散，也不豁免一致性（coherence）冲突检查。
+     - 六大内置包（`builtin`、`meta`、`build`、`attrs`、`std`、`verification`）对编译器 builtin 类型的 `impl` 豁免，在 Wave 0 不可变 sysroot `.flimg` SwissTable 中干净地预建索引，不向用户包扩散，也不豁免一致性（coherence）冲突检查。
   2. **命名 `impl:name` 与命名 `derive:name`**：**永远不进入 `FrozenImplIndex`**；它们作为具名导出项存放在 `ModuleTree::export_slot(module, name)` 中，仅当调用方在词法作用域内通过显式视角（`.as(name)` 或 `impl use`）激活时，才登记在 `UnitElab::local_defs.mounted_named_impls` 中参与解析。
 
 以下 Flurry 示例展示两级孤儿局部性的合法与拒绝边界：
@@ -599,7 +599,7 @@ mod custom_views {
     2. 调用 `pt.ensure_impl_bucket(trait_id, head_key)` —— 该调用通过单飞槽位 `AnalUnit::ImplBucket(bucket_id)`，**只**对落在 `(trait_id, head_key)` 这一特定桶内的候选 `impl`（加上 `BlanketList(trait_id)`）触发 `AnalUnit::ImplHeader(impl_decl)`，执行桶内一致性校验（`ImplCoherence`），并将不可变切片发布至 `FrozenImplIndex`。
     3. 对于已关闭的上游 `.flimg` 包，其桶切片早已预构建并完成一致性验证；查询时直接做一次零拷贝 SIMD SwissTable 探测，**零细化开销**！
 - **块局部与动态生成的 `impl`**：
-  - 在函数体内部或 `loose` 编译期块中发布的局部 `impl`，完全停留在 `UnitElab::local_defs.local_impl_overlay` 中（作用域严格限于该单元的可见性前沿，遵循 `development/elaboration-state-and-publication.md` §2），**永不修改 `FrozenImplIndex`**。这直接消灭了旧架构中令并行完全失效的 `mutated_global_world` 全局回退路径。
+  - 在函数体内部或 `loose` 编译期块中发布的局部 `impl`，完全停留在 `UnitElab::local_defs.local_impl_overlay` 中（作用域严格限于该单元的可见性前沿，遵循 `development/elaboration-state-and-publication.md` §2），**不修改 `FrozenImplIndex`**。这直接消灭了旧架构中令并行完全失效的 `mutated_global_world` 全局回退路径。
 
 ##### `pt.resolve_trait_impl(trait_id, subject)` 的完整分优先级解析流
 
@@ -623,8 +623,8 @@ resolve_trait_impl(trait_id, subject):
 
 | 边界情形 | 触发条件 | 确定性处置规则 |
 |---|---|---|
-| **六大内置包 builtin 豁免** | `builtin` / `meta` / `build` / `attrs` / `std` / `verification` 为编译器内置类型编写匿名 `impl` | 通过 `Fcu::protocols.builtin_implementation_packages` 放行孤儿局部性检查，但仍参与桶内一致性（coherence）冲突校验；绝不扩展至用户包 |
-| **同名多候选歧义** | 头部桶与 `BlanketList` 同时匹配且无特化偏序胜出 | 立即报告确定性歧义诊断（候选按规范 `DeclId` 排序输出，绝不依赖哈希桶遍历顺序） |
+| **六大内置包 builtin 豁免** | `builtin` / `meta` / `build` / `attrs` / `std` / `verification` 为编译器内置类型编写匿名 `impl` | 通过 `Fcu::protocols.builtin_implementation_packages` 放行孤儿局部性检查，但仍参与桶内一致性（coherence）冲突校验；不扩展至用户包 |
+| **同名多候选歧义** | 头部桶与 `BlanketList` 同时匹配且无特化偏序胜出 | 立即报告确定性歧义诊断（候选按规范 `DeclId` 排序输出，不依赖哈希桶遍历顺序） |
 | **块局部 `impl` 作用域外溢** | 尝试在块外引用块内 `PublishLocalDef` 发布的局部 `impl` | 因为局部 `impl` 仅存于 `UnitElab::local_defs.local_impl_overlay` 从未进入 `FrozenImplIndex`，离开词法作用域即自然不可见，不可能外泄到并行任务 |
 
 #### 2.2.4 `OpenInstanceTable`：内容寻址与 Hole 规范化的开放函数特化
@@ -649,7 +649,7 @@ resolve_trait_impl(trait_id, subject):
    - **Hole 规范化如何兼得高命中率与严格依赖类型健全性**：
      假设调用点 1 调用 `vec1.push(x)`（其中 `allocator = &arena_a`，运行期身份为 `rt_101`），调用点 2 调用 `vec2.push(y)`（其中 `allocator = &arena_b`，运行期身份为 `rt_204`）。
      - 构造 `OpenInstanceKey` 时，扫描参数类型与签名中的调用点局部 `RuntimeId`，按首次出现顺序依次替换为规范去布鲁因洞 `Hole(0), Hole(1), ...`。于是调用点 1 和调用点 2 生成**逐比特完全相同的 `OpenInstanceKey`**，直接命中同一个 `OpenInstanceId`，将开放函数特化缓存命中率从 **~2% 提升至 >90%**！
-     - 与此同时，返回类型和容器值在调用点处始终以 `TypeRef { core, env }` 表示：调用点 1 持有 `env = [rt_101]`，调用点 2 持有 `env = [rt_204]`。按照 `AGENTS.md` 铁律“共享 core 不等于完整类型相等”，编译器绝不允许将 `arena_a` 分配的容器直接赋值给要求 `arena_b` 分配器的目标类型：
+     - 与此同时，返回类型和容器值在调用点处始终以 `TypeRef { core, env }` 表示：调用点 1 持有 `env = [rt_101]`，调用点 2 持有 `env = [rt_204]`。按照 `AGENTS.md` 铁律“共享 core 不等于完整类型相等”，编译器不允许将 `arena_a` 分配的容器直接赋值给要求 `arena_b` 分配器的目标类型：
 
      ```flurry
      use std.prelude.*;
@@ -737,7 +737,7 @@ pub fn canonicalize_open_call(
 3. **`GlobalRuntimeOrigins`（内容寻址全局运行时身份表）**：
    - 取代全局单调递增的 `next_runtime_id: u32` 与工作线程 `rt_remap`。
    - 凡具有编译期可静态识别全局唯一身份的对象——例如 `&STATIC`、`&CONST`、以及默认分配器句柄 `std.mem.DefaultAllocator.default`——均按结构键 `GlobalRuntimeOrigin`（如 `StaticAddr(DeclId)`、`ConstAddr(DeclId, TermId)`、`DefaultAllocator`）在 64 路分片表中驻留为确定性全局 `RuntimeId`。
-   - 函数体内部创建的局部变量地址（如 `arena_a.ref`）永不进入 `GlobalRuntimeOrigins`，而是完全停留在 `UnitElab::runtime_origins` 内，随着单元提交编码进局部 `BodyIr::env_params`。
+   - 函数体内部创建的局部变量地址（如 `arena_a.ref`）不进入 `GlobalRuntimeOrigins`，而是完全停留在 `UnitElab::runtime_origins` 内，随着单元提交编码进局部 `BodyIr::env_params`。
 
 ---
 
@@ -831,7 +831,7 @@ impl<'fcu> PerThread<'fcu> {
 
 当线程 `T` 正在细化 `U_outer = FnBody(f)`，中途调用 `pt.ensure_decl_sig(g)` 且 `DeclSig(g)` 恰好处于 `Unstarted` 状态时，线程 `T` 会在当前调用栈上同步内联执行 `U_inner = DeclSig(g)`。为避免 `U_inner` 的依赖边混入 `U_outer`、或 `U_inner` 的临时推断污染 `U_outer` 的内存区，`PerThread::enter_unit` 通过 RAII 帧守卫完成三项瞬时上下文切换：
 
-1. **保存与切换 `active_unit` / `dep_sink`**：在栈上暂存 `(prev_unit = U_outer, prev_sink = &mut outer.dep_sink)`，将 `pt.active_unit` 切换为 `U_inner`，并将 `pt.dep_sink` 指向 `U_inner` 自己的 `LocalDepSink`。因此 `DeclSig(g)` 期间触发的任何进一步查询（例如 `NominalHeader(S)`）只记录在 `DeclSig(g)` 的依赖集合里，绝不错误地把传递依赖塞进 `FnBody(f)`。
+1. **保存与切换 `active_unit` / `dep_sink`**：在栈上暂存 `(prev_unit = U_outer, prev_sink = &mut outer.dep_sink)`，将 `pt.active_unit` 切换为 `U_inner`，并将 `pt.dep_sink` 指向 `U_inner` 自己的 `LocalDepSink`。因此 `DeclSig(g)` 期间触发的任何进一步查询（例如 `NominalHeader(S)`）只记录在 `DeclSig(g)` 的依赖集合里，不错误地把传递依赖塞进 `FnBody(f)`。
 2. **租借独立的 `BumpSlabLease`**：从 `ThreadScratch::bump_pool` 弹出第二块（或惰性新建）`BumpArena` 供 `U_inner` 使用；`U_outer` 的 `BumpArena` 保持原位冻结不动。当 `U_inner` 完成退出时，其 `BumpArena` 游标归零并压回 `bump_pool`，对 `U_outer` 正在使用的临时对象零干扰。
 3. **维护 `active_stack` 与异常恢复**：进入时压入 `active_stack.push(U_inner)`，退出（含错误早退或 panic 展开）时由 RAII `Drop` 严格弹出 `U_inner` 并恢复 `prev_unit` 与 `prev_sink`，确保 `PerThread` 在任何控制流路径下都维持强异常安全不变量。
 
@@ -862,7 +862,7 @@ pub struct UnitElab<'pt, 'fcu> {
     pub next_temp_local: u32,                  // 单元局部临时变量计数器（永不全局！）
 
     // ── 编译期值引用存储（03-body-ir-and-comptime.md）────────────────────────
-    pub comptime_slots: ComptimeSlots,         // 索引化可变值单元 —— 绝无编译期指针！
+    pub comptime_slots: ComptimeSlots,         // 索引化可变值单元 —— 没有编译期指针！
 
     // ── 作用域控制流、效应、捕获、内联与 CMTT 帧 ─────────────────────────────
     pub control: ControlFrameStack,            // 返回目标、循环、break、continue
@@ -871,7 +871,7 @@ pub struct UnitElab<'pt, 'fcu> {
     pub inline_state: InlineBranchState,       // `inline if`/`when`/`match` 分支选择、前序否定条件
     pub cmtt_state: CmttLocalState,            // 代码/模式值、引用洞、生成器单元、单元局部展开来源
     pub open_state: OpenLocalState,            // 开放行为标志、循环转移、开放实例能力
-    pub local_defs: LocalDefState,             // 块局部类型/模板/impl 覆层（永不修改 Fcu::impl_index！）
+    pub local_defs: LocalDefState,             // 块局部类型/模板/impl 覆层（不修改 Fcu::impl_index！）
     pub runtime_origins: LocalRuntimeOrigins,  // 单元局部 RuntimeId + 交付记录 + 活跃环境参数
     pub modal: UnitModalFlags,                 // 紧凑位标志与深度计数器（unsafe_depth、numeric_defaults 等）
 
@@ -956,8 +956,8 @@ pub enum UndoOp {
 1. **O(1) `begin_attempt()`**：开启一次试探仅在栈上压入一个 48 字节的 `UndoCheckpoint` 结构体——**零映射克隆、零集合拷贝、零 `Arc::make_mut`**。
 2. **O(delta) `rollback()`**：反向回放 `UndoOp` 条目直至 `log_pos`，并将基于 `Vec` 的局部构建器（`body_ops`、`body_extra`、`match_plans`、`pattern_infos`、`warnings`、`inf`、`ptc`、`comptime_slots`）直接 `truncate` 回检查点游标。
 3. **永不触及 `Fcu` 全局状态**：试探期间可能通过 `pt.ensure_*()` 触发对 `Fcu` 的单调发布（例如细化被调函数签名或向 `SemanticPool` 驻留一个纯 `TermId`）。这些发布结果全部是与当前试探分支无关的、不可变的全局语义事实，因此无论试探最终提交还是回滚，**全局回滚在数学上完全没有必要**。
-4. **不可重放编译期效应守卫（[../candidate-solving.md](../candidate-solving.md)）**：当 `self.undo.in_speculative_probe()` 为真时，任何具有不可重放副作用的编译期操作（例如 `meta.compilation.err`、宿主 I/O、或对外可见的构造器声明发布）都会被**明确禁止**——`ComptimeVm` 会立即向候选求解器返回 `SpeculativeNonReplayable` 阻塞信号，将实际执行延迟到胜出候选进入 `Commit` 阶段之后；同时 `UndoCheckpoint::non_replayable_count` 作为调试不变量断言，确保绝不可能在已触发不可重放效应后静默回滚。
-5. **燃料永不退还（Fuel is Never Refunded）**：`UnitBudgets` 中的步数/预算计数器（`lexical_dep_steps`、`alias_expr_budget`、`optional_probe_budget`、`comptime_steps`）被刻意排除在 `UndoCheckpoint` 之外。这意味着反复失败的指数级嵌套试探依然会严格消耗单元预算，绝不会因回滚而绕过终止性保护。
+4. **不可重放编译期效应守卫（[../candidate-solving.md](../candidate-solving.md)）**：当 `self.undo.in_speculative_probe()` 为真时，任何具有不可重放副作用的编译期操作（例如 `meta.compilation.err`、宿主 I/O、或对外可见的构造器声明发布）都会被**明确禁止**——`ComptimeVm` 会立即向候选求解器返回 `SpeculativeNonReplayable` 阻塞信号，将实际执行延迟到胜出候选进入 `Commit` 阶段之后；同时 `UndoCheckpoint::non_replayable_count` 作为调试不变量断言，确保不可能在已触发不可重放效应后静默回滚。
+5. **燃料永不退还（Fuel is Never Refunded）**：`UnitBudgets` 中的步数/预算计数器（`lexical_dep_steps`、`alias_expr_budget`、`optional_probe_budget`、`comptime_steps`）被刻意排除在 `UndoCheckpoint` 之外。这意味着反复失败的指数级嵌套试探依然会严格消耗单元预算，不会因回滚而绕过终止性保护。
 
 ##### 嵌套试探与 `RetainCode` 交互步进推演
 
@@ -976,8 +976,8 @@ pub enum UndoOp {
 |---|---|---|
 | **`Probe` 嵌套在 `RetainCode` 内** | `undo.probe_depth` + `UndoCheckpoint` | 内层 `Probe` 无论成功与否都回滚全部局部变更（包括内层发射的 `body_ops`）；只有外层 `RetainCode` 自身成功退出时，才保留外层真正提交的 `BodyIr` 与 `match_plans` |
 | **通过 `.ref` 写入 `let` 绑定字段** | `LocalSlot::write_version` + `input_facts` | 按 Flurry 语义，`let` 禁止重绑定名称但不禁止通过 `.ref` 写入字段；任何 `.ref` 可变写入或 `var` 整体重赋值都会递增 `LocalSlot::write_version` 并记录 `UndoOp::SetLocalSlot`，同时失效依赖旧版本的 `input_facts`；试探回滚时版本号与事实一并恢复 |
-| **试探中发生 `ComptimeSlots` 变更** | `UnitElab::comptime_slots` + `slots_mark` | 编译期方法对 `self` 的值引用更新写入 `ComptimeSlots` 的局部撤销栈；回滚至 `slots_mark` 时按逆序还原旧值，绝不需要深拷贝整个编译期堆 |
-| **试探中命中 `SpeculativeNonReplayable`** | `non_replayable_count` | 只要外层栈上任意活跃检查点为 `Probe`（即 `probe_depth > 0`），`in_speculative_probe()` 即为真；不可重放效应在执行前被拦下并向上冒泡，绝不会递增 `non_replayable_count` 后再回滚 |
+| **试探中发生 `ComptimeSlots` 变更** | `UnitElab::comptime_slots` + `slots_mark` | 编译期方法对 `self` 的值引用更新写入 `ComptimeSlots` 的局部撤销栈；回滚至 `slots_mark` 时按逆序还原旧值，不需要深拷贝整个编译期堆 |
+| **试探中命中 `SpeculativeNonReplayable`** | `non_replayable_count` | 只要外层栈上任意活跃检查点为 `Probe`（即 `probe_depth > 0`），`in_speculative_probe()` 即为真；不可重放效应在执行前被拦下并向上冒泡，不会递增 `non_replayable_count` 后再回滚 |
 | **流敏感窄化视图（Occurrence Typing）** | `LocalSlot::cold_extra` → `local_type_views` | 进入 `if x is T do` 分支添加的窄化类型视图与 `ptc` 词法前提同步压栈，退出分支或试探失败时随 `ptc_mark` 与 `UndoOp` 同步回滚，不污染兄弟分支 |
 
 ---
@@ -1051,7 +1051,7 @@ pub enum UndoOp {
 | 46 | L5610 | `associated_definition_equations` | `CowArc<BTreeMap<DeclarationId, Vec<(Term, Term)>>>` | `Fcu::decls.impls[impl_decl].assoc_equations: SliceId` | `ImplHeaderData` 上驻留的 `(TermId, TermId)` 切片 |
 | 47 | L5611 | `associated_signature_values` | `CowArc<BTreeMap<OwnerId, n::Expr>>` | `Fcu::decls.assoc_recipes[decl].sig_val: TermId` | `AssociatedRecipeData` 上驻留的常量 `TermId` |
 | 48 | L5612 | `implementation_index` | `crate::implementation::Index` | `Fcu::impl_index: FrozenImplIndex` | 头部索引 SwissTable `(TraitId, Head) -> [DeclId]` + `BlanketList` |
-| 49 | L5613 | `named_implementations` | `CowArc<BTreeMap<DeclarationId, NamedImplInfo>>` | `Fcu::decls.impls[impl_decl].named_info` + `ModuleTree::export_slot` | 显式存于 `ExportSlot(Mod, Name)`，绝不进入 `FrozenImplIndex` |
+| 49 | L5613 | `named_implementations` | `CowArc<BTreeMap<DeclarationId, NamedImplInfo>>` | `Fcu::decls.impls[impl_decl].named_info` + `ModuleTree::export_slot` | 显式存于 `ExportSlot(Mod, Name)`，不进入 `FrozenImplIndex` |
 | 50 | L5615 | `tracked_build_keys` | `BTreeSet<String>` | `Fcu::build_config: BuildConfigTracker` | 按包并发键集合 + `Dependee::BuildConfigKey` 依赖边 |
 | 51 | L5616 | `trait_parameter_types` | `CowArc<BTreeMap<OwnerId, Vec<Term>>>` | `Fcu::decls.traits[decl].param_types: SliceId` | `TraitHeaderData` 上驻留的 `Slice<TermId>` |
 | 52 | L5617 | `parameter_domain_owners` | `CowArc<HashMap<DeclarationId, OwnerId>>` | `Fcu::decls.meta[param_decl].parent` | 复用稠密 `DeclMeta::parent` |
@@ -1110,7 +1110,7 @@ pub enum UndoOp {
 | # | 行号 | 原始字段名 | 原始类型 | 新 `PerThread<'fcu>` 位置 | 迁移说明与语义边界 |
 |---:|---:|---|---|---|---|
 | 98 | L5728 | `active_required` | `BTreeSet<(n::LocalId, required::RootKind)>` | `PerThread::scratch.active_comptime_frames` | 每线程编译期重入调用栈（`SmallVec`），检测单线程内递归求值 |
-| 99 | L5736 | `required_steps` | `u64` | `PerThread::stats.comptime_steps`（+ 单元级预算） | 每线程累计工作量记账；试探回滚时绝不退还 |
+| 99 | L5736 | `required_steps` | `u64` | `PerThread::stats.comptime_steps`（+ 单元级预算） | 每线程累计工作量记账；试探回滚时不退还 |
 | 100 | L5784 | `incremental_jobs` | `Option<usize>` | `Fcu::scheduler.num_threads()` / `PerThread::tid` | 线程池并发度配置；`1..=N` 统一走单条无分歧代码路径 |
 | 101 | L5565 | `active_body_declaration` | `Option<DeclarationId>` | `PerThread::active_unit` | 打包的 64 位 `AnalUnit`，精确标识本线程当前正在驱动的单元 |
 | 102 | L5566 | `active_implicit_call_site` | `Option<ImplicitCallSite>` | `PerThread::scratch.implicit_call_site` | 活跃调用期间用于 `ImplicitPassing` 的瞬态源码位置游标 |
@@ -1137,7 +1137,7 @@ pub enum UndoOp {
 | 114 | L5526 | `local_def_clause_capture_locals` | `BTreeMap<DeclarationId, LocalId>` | `UnitElab::local_defs.clause_capture_locals` | 当前单元内的反向捕获映射 |
 | 115 | L5527 | `local_def_capture_types` | `BTreeMap<LocalId, Term>` | `UnitElab::local_defs.capture_types` | 捕获 `LocalIdx` -> `TermId` |
 | 116 | L5528 | `local_def_instantiations` | `Vec<LocalDefInstantiation>` | `UnitElab::local_defs.instantiations` | 单元完成时一次性提交至 `BodyIr` / `Fcu::decls` |
-| 117 | L5529 | `published_local_implementations` | `Vec<n::Implementation>` | `UnitElab::local_defs.local_impl_overlay` | 作用域局部 `impl` 覆层；**永不修改 `Fcu::impl_index`** |
+| 117 | L5529 | `published_local_implementations` | `Vec<n::Implementation>` | `UnitElab::local_defs.local_impl_overlay` | 作用域局部 `impl` 覆层；**不修改 `Fcu::impl_index`** |
 | 118 | L5530 | `published_local_method_templates` | `BTreeMap<DeclarationId, OwnerId>` | `UnitElab::local_defs.method_templates` | 仅作用于本单元局部 `impl` 方法 |
 | 119 | L5532 | `checking_open_behavior` | `bool` | `UnitElab::modal.flags`（`CHECKING_OPEN_BEHAVIOR`） | `UnitModalFlags` 中的 1 位标志 |
 | 120 | L5533 | `in_unreachable_open_code` | `bool` | `UnitElab::modal.flags`（`IN_UNREACHABLE_OPEN`） | `UnitModalFlags` 中的 1 位标志 |
@@ -1166,8 +1166,8 @@ pub enum UndoOp {
 | 143 | L5607 | `selected_associated_initializer` | `Option<(DeclarationId, DeclarationId)>` | `UnitElab::modal.selected_assoc_init` | 当前选中的关联初始化器游标 |
 | 144 | L5609 | `declaration_projection_depth` | `usize` | `UnitElab::modal.projection_depth: u16` | 关联投影递归深度守卫 |
 | 145 | L5614 | `mounted_named_impls` | `BTreeMap<DeclarationId, String>` | `UnitElab::local_defs.mounted_named_impls` | 本单元词法可见的 `impl use` 命名挂载 |
-| 146 | L5618 | `nominal_input_prefixes` | `BTreeMap<DeclarationId, Term>` | `UnitElab::pending_uses.nominal_input_prefixes` | 细化 `AnalUnit::NominalHeader` 期间的活动望远镜前缀（绝不未完成就发布！） |
-| 147 | L5624 | `normal_input_prefixes` | `BTreeMap<OwnerId, Vec<(DeclId, LocalId, Term)>>` | `UnitElab::pending_uses.normal_input_prefixes` | 细化 `AnalUnit::DeclSig` 期间的活动签名前缀（绝不泄漏至 `Fcu`！） |
+| 146 | L5618 | `nominal_input_prefixes` | `BTreeMap<DeclarationId, Term>` | `UnitElab::pending_uses.nominal_input_prefixes` | 细化 `AnalUnit::NominalHeader` 期间的活动望远镜前缀（不未完成就发布！） |
+| 147 | L5624 | `normal_input_prefixes` | `BTreeMap<OwnerId, Vec<(DeclId, LocalId, Term)>>` | `UnitElab::pending_uses.normal_input_prefixes` | 细化 `AnalUnit::DeclSig` 期间的活动签名前缀（不泄漏至 `Fcu`！） |
 | 148 | L5628 | `lexical_dependency_steps` | `usize` | `UnitElab::budgets.lexical_dep_steps: u32` | 单元私有燃料计数器（永不退还） |
 | 149 | L5629 | `callable_type_inputs` | `BTreeMap<LocalId, Option<StagedParameter>>` | `UnitElab::local_extras`（经 `LocalSlot::cold_extra` 索引） | 每局部变量分阶段可调用元数据 |
 | 150 | L5631 | `open_staged_locals` | `BTreeSet<LocalId>` | `UnitElab::locals[idx].flags`（`OPEN_STAGED`） | 稠密 `LocalSlot` 中的 1 位标志 |
@@ -1317,7 +1317,7 @@ pub enum UndoOp {
 |---|---|---|---|
 | **1. PTC 理论与词法前提** | `declared_theory` (#1)、`context` (#166)、`unselected_prior_negations` (#188) | `Fcu::declared_theory` + `UnitElab::ptc` | `declared_theory` 在细化开始前只读冻结；任何局部前提仅存在 `LocalPtcStack` 且随 `ptc_mark` 回滚 |
 | **2. 名义类型、布局与位打包** | `structs`/`enums`/`newtypes` (#82, #84, #86)、`packed_structs` (#21)、`validated_bit_packed_instances` (#23)、`bit_packed_validation_ready` (#234 删) | `Fcu::decls.nominals` / `layouts` + `AnalUnit::NominalHeader` / `NominalLayout` | 取消全局 `bit_packed_validation_ready` 栅栏；指针互递归结构体只触发 `NominalHeader`，按值无限递归由 `WaitGraph` 报环 |
-| **3. Trait、Impl 与固有方法** | `checked_traits` (#40)、`checked_implementations` (#41)、`implementation_index` (#48)、`named_implementations` (#49)、`mounted_named_impls` (#145)、`published_local_implementations` (#117)、`interfaces_ready` (#233 删) | `Fcu::decls.traits` / `impls` + `FrozenImplIndex` + `UnitElab::local_defs` | 命名 `impl:name` 永不进 `FrozenImplIndex`；块局部 `impl` 永不触发 `mutated_global_world`；按需单飞构建 `(TraitId, Head)` 桶 |
+| **3. Trait、Impl 与固有方法** | `checked_traits` (#40)、`checked_implementations` (#41)、`implementation_index` (#48)、`named_implementations` (#49)、`mounted_named_impls` (#145)、`published_local_implementations` (#117)、`interfaces_ready` (#233 删) | `Fcu::decls.traits` / `impls` + `FrozenImplIndex` + `UnitElab::local_defs` | 命名 `impl:name` 永不进 `FrozenImplIndex`；块局部 `impl` 不触发 `mutated_global_world`；按需单飞构建 `(TraitId, Head)` 桶 |
 | **4. 开放函数与特化实例** | `open_functions` (#8)、`generated_functions` (#11)、`open_instance*` (#108–110)、`open_instance_stash*` / `shared_open_cache` (#261–263 删) | `Fcu::decls.open_defs` + `Fcu::open_instances` + `UnitElab::open_state` | 调用点 `RuntimeId` 经 Hole 规范化后，`Vec`/`String` 特化命中率 `> 90%`，且不同分配器 `TypeRef` 严格不可互赋 |
 | **5. 局部变量、模式与试探撤销** | `locals` (#167)、`immutable` (#220)、`local_write_versions` (#226)、`match_plans` (#134)、`*_pattern_infos` (#135–138)、`warned_*` (#132–133) | `UnitElab::locals: Vec<LocalSlot>` + `UnitElab::body` + `UnitElab::undo` | 零全局 `Undo*` 容器；`begin_attempt` O(1) 无克隆，`rollback` O(delta) 截断 |
 | **6. CMTT 代码/模式生成器** | `code_generators` (#74)、`pattern_generators` (#73)、`template_code_values` (#72)、`generator_cells` (#177)、`expansion_sources` (#194) | `Fcu::decls.generators` + `Fcu::comptime_memo` + `UnitElab::cmtt_state` + `BodyIr::expansion_sources` | 消除全局 `expansion_sources` 与 `exp_shift`；`generator_cells` 变更完全受 `LocalUndoLog` 保护 |
@@ -1391,7 +1391,7 @@ pub struct AnalUnit {
    ConstVal, StaticDecl, FnDefault, TypeDefault, FieldDefault, OpenDef
       │
       │ 仅透明编译期函数体 (comptime fn / pure comptime fn) 可被 ConstVal /
-      │ DeclSig / ComptimeBlock 按需触发；普通不透明 runtime FnBody 绝不可被层 1 依赖！
+      │ DeclSig / ComptimeBlock 按需触发；普通不透明 runtime FnBody 不可被层 1 依赖！
       ▼
 层 2：多阶段 / CMTT / 编译期执行层 (16..=19)
    CodeGenerator, PatternGenerator, DataConsumer, ComptimeBlock
@@ -1411,7 +1411,7 @@ pub struct AnalUnit {
 
 1. **彻底消除全量世界阶段栅栏**：
    - 将 `DeclSig`、`NominalHeader`、`NominalLayout`、`ConstVal`、`ImplHeader`、`ImplBucket`、`FnBody` 与 `FnVerify` 拆分为独立单元后，旧架构中 `interfaces_ready`、`bit_packed_validation_ready`、`Phase A -> Phase B` 这类“必须等全宇宙所有声明都算完才能检查第一个函数体”的同步栅栏全部消亡。
-   - 当某个函数体调用 `foo()` 时，细化阶段仅按需触发 `AnalUnit::DeclSig(foo)`，验证阶段仅按需触发 `AnalUnit::FnVerify(foo)`，**绝不等待同一包里任何无关声明**。
+   - 当某个函数体调用 `foo()` 时，细化阶段仅按需触发 `AnalUnit::DeclSig(foo)`，验证阶段仅按需触发 `AnalUnit::FnVerify(foo)`，**不等待同一包里任何无关声明**。
 2. **解耦结构体头与结构体布局（支持自引用/互引用指针类型）**：
    - `NominalHeader(S)` 仅确定结构体字段类型，不计算字节偏移与大小；`NominalLayout(S)` 仅在真正需要大小/对齐/偏移或按值内嵌字段时按需运行。因此 `struct Node { next: *Node }` 不会形成布局环，且修改无关字段对齐属性不会波及仅持有指针的调用方。
 3. **同核热缓存流水线释放 `BodyIr`**：
@@ -1467,7 +1467,7 @@ pub struct AnalUnit {
 ///     0b001 = InProgress      （正在由某线程单飞计算）
 ///     0b010 = Done            （已成功发布不可变结果）
 ///     0b011 = Failed          （本单元产生根诊断，记录于 DiagnosticStore[unit]）
-///     0b100 = TransitiveFail  （上游依赖失败导致传播中止；绝不重复报诊断）
+///     0b100 = TransitiveFail  （上游依赖失败导致传播中止；不重复报诊断）
 ///     0b101 = Poisoned        （持有线程发生 Rust panic；安全唤醒全部等待者）
 ///
 ///   当 Tag == InProgress 时：
@@ -1568,7 +1568,7 @@ pub struct WaitNode {
 }
 
 /// 持有者栈上的 RAII 守卫：保证即便执行 provider 期间发生 Rust panic，
-/// 槽位也会原子切换为 Tag::Poisoned 并唤醒所有等待线程，绝不发生永久挂死。
+/// 槽位也会原子切换为 Tag::Poisoned 并唤醒所有等待线程，不发生永久挂死。
 pub struct InFlightGuard<'a> {
     slot: &'a UnitSlot,
     committed: bool,
@@ -1639,14 +1639,14 @@ impl UnitSlot {
             }
         }
 
-        // 3. 在完成 wait_head 入链之后立即重载最新状态（Acquire），绝不可使用入链前的陈旧快照！
+        // 3. 在完成 wait_head 入链之后立即重载最新状态（Acquire），不可使用入链前的陈旧快照！
         //    然后将 InProgress 的 has_waiters 置为 1；若此时状态已离开 InProgress，
         //    说明所有者可能已在我们入链前/后完成 swap(final_state)，必须主动兜底唤醒并等待安全摘链！
         observed_state = self.state.load(Ordering::Acquire);
         loop {
             if decode_tag(observed_state) != Tag::InProgress {
                 // 所有者已完成；先尝试消费残留链表，再严格等待 node.woken == 1，
-                // 确保即使所有者已先一步摘走 wait_head 且正在遍历 node，也绝不会访问已弹出的栈帧！
+                // 确保即使所有者已先一步摘走 wait_head 且正在遍历 node，也不会访问已弹出的栈帧！
                 self.drain_self_after_finish(&node);
                 return;
             }
@@ -1688,7 +1688,7 @@ impl UnitSlot {
 **生命周期与悬垂指针安全性验证**：
 - 在步骤 2 与步骤 3 之间，如果所有者正好执行了 `finish_and_wake`：
   - **子情形 1**：所有者先于步骤 2 完成，且未看到 `has_waiters == 1`。此时等待者在步骤 3 立刻观测到 `tag != InProgress`，调用 `drain_self_after_finish()`（即 `wake_all_waiters()`）把残留在 `wait_head` 中的自身（及同窗口内其他竞态节点）全部安全摘出后才返回销毁栈帧。
-  - **子情形 2**：所有者恰在步骤 2 之后完成了 `wait_head.swap(null)`，正在遍历包含 `node` 的链表。此时等待者调用 `drain_self_after_finish()` 只看到 `null`，因此**还必须等待 `node.woken == 1`**（实际实现中 `drain_self_after_finish` 在 `wake_all_waiters()` 后若 `node.woken == 0` 则短等 futex 直至所有者写完 `node.woken = 1`），从而 100% 保证所有者绝对不会访问已弹出的栈帧！
+  - **子情形 2**：所有者恰在步骤 2 之后完成了 `wait_head.swap(null)`，正在遍历包含 `node` 的链表。此时等待者调用 `drain_self_after_finish()` 只看到 `null`，因此**还必须等待 `node.woken == 1`**（实际实现中 `drain_self_after_finish` 在 `wake_all_waiters()` 后若 `node.woken == 0` 则短等 futex 直至所有者写完 `node.woken = 1`），从而 100% 保证所有者不会访问已弹出的栈帧！
 - 代次字段（53 位）每次从 `Unstarted` 转为 `InProgress` 时单调递增，确保增量重置跨纪元场景下也不会出现任何 ABA 问题。
 
 ---
@@ -1747,7 +1747,7 @@ pub struct WaitEdge {
      ```
    - **情况 A（无环）**：登记 `wg.waiting_on[T.tid] = Some(WaitEdge { target_owner: owner_tid, target_unit: u_target, requester_unit: u_req })`，释放 `wait_graph` 锁，进入第 4.4 节的协作式工作窃取/休眠等待循环。一旦 `u_target` 脱离 `InProgress`，立即在短暂持锁下清空 `wg.waiting_on[T.tid] = None`。
    - **情况 B（发现环）**：
-     - **绝不休眠**（因此任何长度 k ≥ 2 的跨线程等待环在形成闭环的最后一条边登记前即被截断，死锁在数学上被彻底排除！）。
+     - **不休眠**（因此任何长度 k ≥ 2 的跨线程等待环在形成闭环的最后一条边登记前即被截断，死锁在数学上被彻底排除！）。
 3. **步骤 3 — 确定性环规范化（Deterministic Cycle Canonicalization）**：
    - 若不加规范化，单线程运行时从 `A` 出发报告 `A -> B -> A`，而双线程并行时可能由线程 1 率先从 `B` 闭合环并报告 `B -> A -> B`，从而破坏 `threads=1 == threads=N` 的逐比特诊断一致不变量。
    - 规范化协议如下：
@@ -1775,17 +1775,17 @@ pub struct WaitEdge {
 | **双线程同时闭合同一环** | Thread 0 与 Thread 1 几乎同时请求对方持有的单元，并先后进入 `wait_graph.lock()` | 因为 `wait_graph` 受互斥锁串行保护，第一个进锁者看到对方尚未登记 `waiting_on` 会先登记边，第二个进锁者立刻沿边回溯到自身并检测到环；即便存在更复杂的双分支同时成环，`DiagnosticStore::record_cycle_once(u_min, canonical_cycle)` 按规范化序列哈希去重，保证全局仅输出 1 条相同诊断 |
 | **自环（Self-Cycle）** | 单个单元直接递归请求自身（如 `const X: i32 = X + 1;`） | 步骤 1 线程内快检直接发现 `owner_tid == self.tid`，零加锁构造单元素规范环 `[ConstVal(X)]`，不触碰 `WaitGraph` |
 | **等待链中某节点 Panic 投毒** | 链 `T0 -> T1 -> T2` 中 `T2` 发生内部编译器 panic | `T2` 的 `InFlightGuard::drop` 立即将 `T2` 槽位置为 `Tag::Poisoned` 并唤醒 `T1`；`T1` 清空 `waiting_on[T1]` 向上返回 `ElabError::Poisoned` 并级联唤醒 `T0`，整条等待链毫秒级优雅解开 |
-| **根错误 vs 次生错误噪音抑制** | `DeclSig(foo)` 报语法/类型错误进入 `Tag::Failed`，随后 300 个函数体调用 `foo()` | 300 个调用方命中 `Tag::Failed` 后仅收到 `ElabError::TransitiveFail`，绝不生成“未知函数 / 类型不匹配”等 300 条雪崩次生报错；若某调用方自身函数体内还有其他独立不依赖 `foo()` 的错误，可继续局部分析并在不触发 `foo` 链处正常报告 |
+| **根错误 vs 次生错误噪音抑制** | `DeclSig(foo)` 报语法/类型错误进入 `Tag::Failed`，随后 300 个函数体调用 `foo()` | 300 个调用方命中 `Tag::Failed` 后仅收到 `ElabError::TransitiveFail`，不生成“未知函数 / 类型不匹配”等 300 条雪崩次生报错；若某调用方自身函数体内还有其他独立不依赖 `foo()` 的错误，可继续局部分析并在不触发 `foo` 链处正常报告 |
 
 #### 良性递归 vs 真实语义环对照表
 
 | 依赖模式 | 是否构成语义环？ | `Fcu` 处理机制 |
 |---|---|---|
-| 递归函数 `fn f()` 调用自身 `f()` | **否** | `FnBody(f)` 仅依赖 `DeclSig(f)`，绝不依赖 `FnBody(f)` |
+| 递归函数 `fn f()` 调用自身 `f()` | **否** | `FnBody(f)` 仅依赖 `DeclSig(f)`，不依赖 `FnBody(f)` |
 | 互指指针结构体 `struct A { b: *B }`、`struct B { a: *A }` | **否** | 指针字段布局只依赖目标 `NominalHeader(B)`，不需要 `NominalLayout(B)` |
 | 互递归常量 `const A: i32 = B + 1; const B: i32 = A + 1;` | **是（非法）** | `ConstVal(A) <-> ConstVal(B)` 由 `WaitGraph` 确定性检测并规范化报错 |
 | 按值无限递归结构体 `struct A { b: B }`, `struct B { a: A }` | **是（非法）** | `NominalLayout(A) <-> NominalLayout(B)` 由 `WaitGraph` 确定性检测并规范化报错 |
-| 验证期互递归函数 `fn f()` ↔ `fn g()`（清理/内存效应不动点） | **良性 SCC** | `AnalUnit::FnVerify` 在本地通过 Tarjan 强连通分量（SCC）不动点迭代求解（见 [04-downstream-no-package.md](04-downstream-no-package.md)），绝不把互递归调用图当成致命环错误 |
+| 验证期互递归函数 `fn f()` ↔ `fn g()`（清理/内存效应不动点） | **良性 SCC** | `AnalUnit::FnVerify` 在本地通过 Tarjan 强连通分量（SCC）不动点迭代求解（见 [04-downstream-no-package.md](04-downstream-no-package.md)），不把互递归调用图当成致命环错误 |
 
 以下 Flurry 代码清晰划定了上述合法递归与非法语义环的精确边界：
 
@@ -1864,7 +1864,7 @@ struct NodeB {
 围绕窃取任务临时清除 `waiting_on` 边是否会隐藏真实死锁或制造虚假环？以下三条设计不变量保证该协议 **100% 健全且栈有界**：
 
 1. **为什么清除 `waiting_on` 不会造成虚假环**：当线程 `T` 转去执行 `stolen_unit` 时，`T` 在物理上确实**没有阻塞**在 `u_target` 上，此时如果有另一线程查询 `T` 持有的单元，`T` 并不处于对 `u_target` 的等待状态，因此清除旧 `waiting_on` 边精确反映真实因果。
-2. **为什么绝不会遗漏真实死锁（单向根任务窃取约束）**：
+2. **为什么不会遗漏真实死锁（单向根任务窃取约束）**：
    - `try_steal_ready_unit()` **只允许窃取根级任务**——即 `FnBody`、`FnVerify` 或 `CodegenUnit`，且任何头部/常量/类型单元（第 4.1 节层 1：`0..=15`）都**永远不会依赖**一个普通不透明根 `FnBody`、`FnVerify` 或 `CodegenUnit`。
    - 同时，`ThreadScratch::active_stack` 仍完整保留着 `T` 被暂停的外层单元（`WaitGraph` 为每个线程保留所有暂停的 `active_units` 或直接以“被暂停的头单元永不被窃取的根任务依赖”确保无反向路径）。
    - 即便 `stolen_unit` 自身在运行中又请求了 `u_target` 或触发了 `T` 栈上的外层单元，线程内 `active_stack` 快检或 `reinstall_wait_edge_or_cycle` 也会立刻准确捕获。
@@ -1947,7 +1947,7 @@ pub fn worker_main_loop(pt: &mut PerThread<'_>) {
      - 静态源码声明：`BLAKE3(package_semantic_id, canonical_module_path, decl_kind, decl_name, disambiguator)`；
      - 编译期合成声明：`BLAKE3(parent_stable_def_hash, parent_anal_unit_kind, site_seq)`（或纯结构构造子描述子的结构化哈希）。
 2. **`TermId` 按结构递归哈希（带线程无关记忆表）**：
-   - 计算任意 `Dependee` 的 128-bit 输出指纹（用于第 5.3 节 Early Cutoff 比对）时，哈希器遍历 `SemanticPool` 中的结构节点标签、常量字面量、`SymId` 的 UTF-8 字节串以及声明的 `StableDefHash128` —— **绝不把裸 `TermId.0`、`SymId.0` 或 `OpenInstanceId.0` 整数直接混入 BLAKE3/XXH3 状态**！
+   - 计算任意 `Dependee` 的 128-bit 输出指纹（用于第 5.3 节 Early Cutoff 比对）时，哈希器遍历 `SemanticPool` 中的结构节点标签、常量字面量、`SymId` 的 UTF-8 字节串以及声明的 `StableDefHash128` —— **不把裸 `TermId.0`、`SymId.0` 或 `OpenInstanceId.0` 整数直接混入 BLAKE3/XXH3 状态**！
    - 每个 `TermId` 的 128-bit 结构哈希本身可按需惰性缓存于 `SemanticPool` 的冷哈希列中（只计算一次，之后 `O(1)` 复用），既保证绝对的跨核逐比特可复现，又避免对深层嵌套泛型类型重复递归哈希。
 3. **诊断输出六元组全序键**：
    - 在编译结束汇总 `DiagnosticStore` 时，所有活动单元的诊断条目按严格全序六元组排序：
@@ -1995,7 +1995,7 @@ pub enum Dependee {
     TraitAssoc(DeclId),
 
     /// 分桶匿名 impl 集合 `(TraitDeclId, TypeHeadKey)`。
-    /// 修改某个 impl 方法的函数体绝不会使此 Dependee 失效！
+    /// 修改某个 impl 方法的函数体不会使此 Dependee 失效！
     ImplSet { trait_id: DeclId, head: TypeHeadKey },
     /// 某个 Trait 的覆盖实现列表（`BlanketList(TraitID)`）。
     BlanketImplSet(DeclId),
@@ -2009,7 +2009,7 @@ pub enum Dependee {
 
     /// 点对点模块导出槽 `ExportSlot(Module, Name)` —— 同时完整覆盖负依赖
     /// （如通配导入 `use M.*` 期间查得的 `None`）！向模块 `M` 新增无关符号 `bar`
-    /// 只会弄脏 `ModuleExport(M, "bar")`，绝不波及 `ModuleExport(M, "foo")`！
+    /// 只会弄脏 `ModuleExport(M, "bar")`，不波及 `ModuleExport(M, "foo")`！
     ModuleExport { module: ModuleId, name: SymId },
     /// 某模块导出的 Trait 集合（专门隔离点号方法查找依赖）。
     ModuleExportedTraits(ModuleId),
@@ -2029,12 +2029,12 @@ pub enum Dependee {
 
 | 依赖分层 | 包含变体 | 阻断哪类常见编辑的伪失效？ | 关键边界与负依赖规则 |
 |---|---|---|---|
-| **源码哈希层** | `SrcHeaderHash`、`SrcBodyHash` | 格式化、增删注释、插入空行、移动同一文件内无关函数导致源码行号/字节偏移变化 | 哈希剔除 `Span` 字节偏移；不透明普通 runtime 函数的调用方**绝不**订阅其 `SrcBodyHash` |
+| **源码哈希层** | `SrcHeaderHash`、`SrcBodyHash` | 格式化、增删注释、插入空行、移动同一文件内无关函数导致源码行号/字节偏移变化 | 哈希剔除 `Span` 字节偏移；不透明普通 runtime 函数的调用方不订阅其 `SrcBodyHash` |
 | **语义声明头层** | `DeclSig`、`NominalHeader`、`NominalLayout`、`ConstVal`、`StaticDecl`、`AliasDef`、`TraitHeader`、`TraitAssoc` | 修改签名注释/局部重排导致 `SrcHeaderHash` 变动但细化后 `TermId` 语义指纹完全一致 | `NominalHeader` 与 `NominalLayout` 拆分：修改字段对齐不影响仅通过 `*T` 引用该类型的函数 |
-| **分桶方法解析层** | `ImplSet`、`BlanketImplSet`、`InherentSet` | 在模块中新增 `impl Display for TypeB` 绝不失效依赖 `impl Display for TypeA` 的任何单元；修改 `impl` 方法体绝不失效 `ImplSet` | 按 `(TraitId, TypeHeadKey)` 和 `(TypeHeadKey, SymId)` 双维度精确分桶；匿名 `impl` 遵循非根子模块局部性 |
+| **分桶方法解析层** | `ImplSet`、`BlanketImplSet`、`InherentSet` | 在模块中新增 `impl Display for TypeB` 不失效依赖 `impl Display for TypeA` 的任何单元；修改 `impl` 方法体不失效 `ImplSet` | 按 `(TraitId, TypeHeadKey)` 和 `(TypeHeadKey, SymId)` 双维度精确分桶；匿名 `impl` 遵循非根子模块局部性 |
 | **验证摘要早停层** | `FnSummary` | 改动叶函数内部实现（例如重构循环或更换局部变量）而未改变内存效应/移动/清理/安全摘要时，所有调用方的 `FnVerify` 直接剪枝 | 摘要指纹对 `FnVerificationSummary`（80B Pod + `ExtraSlice` 内容）做 128-bit BLAKE3 哈希 |
 | **点对点导出与负依赖层** | `ModuleExport`、`ModuleExportedTraits` | 向大模块 `std.io` 新增导出符号 `new_helper` 仅弄脏订阅 `"new_helper"` 的槽位，其余数百个使用 `use std.io.*` 引用 `Reader`/`Writer` 的模块毫发无损 | **负依赖规则**：当 `use M.*` 与局部名共同解析符号 `x` 且 `M` 中不存在 `x` 时，必须记录 `ModuleExport(M, "x") -> None`；一旦日后向 `M` 新增 `x`，该槽指纹从 `None` 变为 `Some(decl)`，精确唤醒可能产生遮蔽/歧义的调用方！ |
-| **构建配置与元编程层** | `BuildConfigKey`、`OpenCandidates`、`MacroClosure` | 修改未被引用的 `build.feature_y` 键绝不重编译仅读取 `build.feature_x` 的包 | 每次在 `comptime` 中读取 `build.<key>` 自动向 `UnitElab::dep_sink` 写入 `BuildConfigKey { pkg, key }` |
+| **构建配置与元编程层** | `BuildConfigKey`、`OpenCandidates`、`MacroClosure` | 修改未被引用的 `build.feature_y` 键不重编译仅读取 `build.feature_x` 的包 | 每次在 `comptime` 中读取 `build.<key>` 自动向 `UnitElab::dep_sink` 写入 `BuildConfigKey { pkg, key }` |
 
 ##### 点对点负依赖（Negative Dependency）的 Flurry 示例推演
 
@@ -2169,7 +2169,7 @@ first_dep[U2]─▶│ DepEntry #24     │──▶ NONE          │ DepEntry 
    inner.free_entries.push(idx);
    ```
 3. **重分析时的批量刷新与零竞争设计**：
-   - 在工作线程细化一个 `AnalUnit` 的整个过程中，**绝不在每次 `pt.ensure_*()` 时对 `DepGraph::inner` 加锁**！
+   - 在工作线程细化一个 `AnalUnit` 的整个过程中，**不在每次 `pt.ensure_*()` 时对 `DepGraph::inner` 加锁**！
    - 所有观察到的 `Dependee` 全部写入 `UnitElab::dep_sink` 的线程局部 `FxHashSet<Dependee>`（与 Zig `Sema.dependencies` 完全一致），期间零锁竞争、自动去重。
    - 仅在 `AnalUnit` 结束的瞬间，获取一次极短的 `DepGraph::inner` 写锁完成两步操作：
      1. 顺 `first_dependency[unit]` 摘除旧链中的全部 `DepEntry` 并压回 `free_entries`（`O(old_deps)` 整数改写，零堆释放）；
@@ -2252,7 +2252,7 @@ impl DepGraph {
 
 ##### 阶段 2：并行拉取 + 早停剪枝阶段（Pull + Early-Cutoff Phase）
 
-工作线程池从 `outdated_ready` 批量弹出就绪单元并并行执行（LPT 权重降序派发）。算法的核心不变量是：**每一个进入 `outdated_ready` 的单元都严格满足 `po_deps == 0`**，意味着它的所有上游潜在过时依赖都已经先一步完成了重算或验证，因此绝不会基于陈旧的中间态做无用功！
+工作线程池从 `outdated_ready` 批量弹出就绪单元并并行执行（LPT 权重降序派发）。算法的核心不变量是：**每一个进入 `outdated_ready` 的单元都严格满足 `po_deps == 0`**，意味着它的所有上游潜在过时依赖都已经先一步完成了重算或验证，因此不会基于陈旧的中间态做无用功！
 
 当工作线程完成某 `unit` 的重分析，产出其对应 `Dependee` 的新 128-bit 指纹 `new_fp` 并与 `dependee_fingerprints[dependee]` 比对后，进入严格二分分支：
 
@@ -2616,7 +2616,7 @@ pub fn compact_to_csr(inner: &DepGraphInner, dependees: &[Dependee]) -> CsrPaylo
 `02-fcu-and-concurrency.md` 处于四篇 `Fcu` 架构规范的调度与所有权中枢位置，以下三条跨文档接口契约构成硬性集成边界：
 
 1. **与 [01-semantic-pool.md](01-semantic-pool.md) 的契约**：
-   - `SemanticPool::intern` 从 `PerThread<'fcu>` 接收 `tid: ThreadId`，以无锁线程本地块追加方式分配新语义项，绝不回退到全局大锁。
+   - `SemanticPool::intern` 从 `PerThread<'fcu>` 接收 `tid: ThreadId`，以无锁线程本地块追加方式分配新语义项，不回退到全局大锁。
    - 含有 `MetaId` 统一变量的 `InferenceTerm` 严格存活于 `UnitElab::inf`（由当前单元的 `BumpArena` 支撑），在写入任何 `Fcu` 表（`DenseDeclTable`、`OpenInstanceTable`、`ComptimeMemoTable`）之前**必须**完成冻结（freeze）为不可变 `TermId`。
    - `OpenInstanceKey` 将所有调用点局部 `RuntimeId` 规范化为去布鲁因 `Hole(u16)`，使 `OpenInstanceTable` 跨调用点高效去重带分配器参数的开放特化实例，同时通过调用点 `TypeRef { core, env }` 严格守住运行时依赖类型的区分边界。
 2. **与 [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md) 的契约**：
@@ -2635,7 +2635,7 @@ pub fn compact_to_csr(inner: &DepGraphInner, dependees: &[Dependee]) -> CsrPaylo
 |---|---|---|---|
 | **推断变量冻结边界** | [01-semantic-pool.md](01-semantic-pool.md) | 含 `MetaId` 的 `InferenceTerm` 永不写入 `Fcu` 任意表 | `SemanticPool::intern` 与 `DenseDeclTable::publish` 调试断言零未解 `MetaId` |
 | **Hole 规范化与 `TypeRef` 隔离** | [01-semantic-pool.md](01-semantic-pool.md) | 不同 `allocator` 实例共享 `OpenInstanceId`，但 `TypeRef { core, env }` 保持严格不可互赋 | `Vec`/`String` 双分配器集成测试（正例缓存命中率 `> 90%` + 反例混赋编译拒绝） |
-| **无编译期指针值引用** | [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md) | `ComptimeVm` 直接运行在 `PerThread` + `UnitElab::comptime_slots`，绝不构造微型 `nir::Package` | `ComptimeSlots` 回滚单测 + 删除 `prepare_required_root` 静态检查 |
+| **无编译期指针值引用** | [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md) | `ComptimeVm` 直接运行在 `PerThread` + `UnitElab::comptime_slots`，不构造微型 `nir::Package` | `ComptimeSlots` 回滚单测 + 删除 `prepare_required_root` 静态检查 |
 | **不可重放编译期效应守卫** | [03-body-ir-and-comptime.md](03-body-ir-and-comptime.md) & [../candidate-solving.md](../candidate-solving.md) | `in_speculative_probe() == true` 时禁止执行不可重放效应，返回 `SpeculativeNonReplayable` | `UndoCheckpoint::non_replayable_count` 调试断言 + 候选求解拒绝例 |
 | **同核流式释放 `BodyIr`** | [04-downstream-no-package.md](04-downstream-no-package.md) | `luna check` 中 `FnBody(f) -> FnVerify(f) -> drop BodyIr(f)` 同线程完成，在途峰值 `<= 24 MB` | `BodyIrStore` 峰值水位统计断言 + `complex/flurry` RSS 回归基准 (`<= 500 MB`) |
 | **零分歧多线程确定性** | 本文档 §4.5 & [04-downstream-no-package.md](04-downstream-no-package.md) | `--jobs=1` 与 `--jobs=8` 诊断字节流与 `.flimg` 语义指纹逐比特一致 | CI 双配置差分比对门禁（覆盖含环、含 `BuildStruct`、含 `open fn` 复合用例） |

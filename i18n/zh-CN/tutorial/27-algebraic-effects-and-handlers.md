@@ -72,7 +72,7 @@ test direct_handler_and_resume {
 3. **借用调用方局部状态**：直接处理器分支可通过 `.ref` 指针修改调用方局部变量（`counter.* += 1u32;`）。在处理器激活期间，编译器禁止对被捕获的指针变量本身重新绑定，但在安装之前或完成之后重新绑定是允许的。
 4. **词法作用域的 `return`、`break` 与 `continue`**：处理器分支内的控制流跳转指向安装点所在的外层函数或外层循环，并在退出前按确定顺序对被放弃的被调方执行 `Drop` 清理。
 
-每个处理器分支都在安装点所处的**外层**效应环境中执行。如果内层 `scale` 处理器在自己的分支体内再次调用 `scale(...)#`，该请求会路由给更外一层的 `scale` 处理器，绝不会递归回环到自身：
+每个处理器分支都在安装点所处的**外层**效应环境中执行。如果内层 `scale` 处理器在自己的分支体内再次调用 `scale(...)#`，该请求会路由给更外一层的 `scale` 处理器，不会递归回环到自身：
 
 ```flurry
 fn with_offset() -> #[scale] u32 {
@@ -176,7 +176,7 @@ test explicit_use_installation {
 }
 ```
 
-声明 `let policy handles LimitErr = ...` **绝不会**把 `policy` 全局或隐式安装到周围语句中；安装严格发生在 `.use(policy)` 处。多项能力可用 `and` 组合（`let h handles CapA and CapB = ...`），各入口共享同一个处理器实例，并在离开作用域时统一清理一次。
+声明 `let policy handles LimitErr = ...` 不会把 `policy` 全局或隐式安装到周围语句中；安装严格发生在 `.use(policy)` 处。多项能力可用 `and` 组合（`let h handles CapA and CapB = ...`），各入口共享同一个处理器实例，并在离开作用域时统一清理一次。
 
 标准库在 [`std.time.Clock`](../../../library/std/time/clock.fl) 中采用了完全相同的模式：`Clock` 是一个 `pub effect enum`，包含 `now() -> Instant`、`system_now() -> SystemTime` 与 `sleep(dur: Duration) -> void`，并配套零大小的 `SystemClock` 处理器（以及 `with_system_clock` 辅助函数），让依赖时间的代码在生产环境对接宿主操作系统时钟，在测试中无缝替换为确定性的虚拟时钟。
 
@@ -217,7 +217,7 @@ test compose_effect_and_error {
 }
 ```
 
-上例中，`# { ... }` 先消去 `read_token` 并产出 `!ParseErr str`，随后的 `! { ... }` 再消去 `ParseErr`。效应处理器绝不会静默吞掉 `!E` 错误。
+上例中，`# { ... }` 先消去 `read_token` 并产出 `!ParseErr str`，随后的 `! { ... }` 再消去 `ParseErr`。效应处理器不会静默吞掉 `!E` 错误。
 
 效应操作自身也可以声明带错误限定的返回类型（如 `effect try_read() -> !InputErr u32;`），此时在处理器分支中返回 `error InputErr.Missing` 是对该结果类型 `Y` 的合法交付。反之，若效应声明的是普通返回类型，在分支中返回错误会在编译期被拒绝：
 

@@ -34,7 +34,7 @@ define error_codes 2 ... {
     const $0: u16 = $1;
 }
 
-$error_codes ERR_EOF 1u16 ERR_BAD_MAGIC 2u16 ERR_CRC 3u16 $
+$error_codes ERR_EOF 1 ERR_BAD_MAGIC 2 ERR_CRC 3 $
 
 -- 3. 具名参数：捕获任意多 token 表达式。
 define log_expr(expr) {
@@ -49,7 +49,7 @@ test template_macro_demo {
 使用模板宏时需牢记两条边界：
 
 - **不保证单次求值：** 在替换体中两次写出 `$expr` 会原样复制两份 token，导致该表达式在运行时执行两次。若需要单次求值与定义点类型检查，应使用 `fn`、`inline fn` 或 `quote fn`。
-- **完整下游检查：** 重新注入源码流的 token 仍会经过 Flurry 的语法解析器、名称解析器、类型检查器与阶段检查器——模板宏绝不绕过任何语义规则。
+- **完整下游检查：** 重新注入源码流的 token 仍会经过 Flurry 的语法解析器、名称解析器、类型检查器与阶段检查器——模板宏不绕过任何语义规则。
 
 ## 第二级：构造宏（`@define_macro1`、`@define_macro2`、`^macro3`、`^macro4`）
 
@@ -149,7 +149,7 @@ comptime fn passthrough(tokens: TokenBuffer) -> TokenBuffer {
 const RAW_CONFIG = @builtin.str.raw {
     host = 127.0.0.1
     symbols = $ @ ^ \n
-}
+};
 
 -- 去掉 `{` 后的首行空行、剥离公共前导缩进，
 -- 并保留相对缩进与末尾换行符。
@@ -157,10 +157,10 @@ const SQL_QUERY = @builtin.str.raw_aligned {
     SELECT id, name
       FROM users
      WHERE active = 1;
-}
+};
 ```
 
-与模板宏一样，模式 1–4 返回的每个 `TokenBuffer` 都会重新进入语法解析与完整语义检查。返回类型错误的 token 绝不可能绕过 Flurry 的类型、阶段、纯度或资源检查；调用定界符不匹配或漏写 `@use` 导入也会被立即诊断：
+与模板宏一样，模式 1–4 返回的每个 `TokenBuffer` 都会重新进入语法解析与完整语义检查。返回类型错误的 token 不可能绕过 Flurry 的类型、阶段、纯度或资源检查；调用定界符不匹配或漏写 `@use` 导入也会被立即诊断：
 
 ```flurry
 -- 编译期错误：模式 1（`@define_macro1`）使用圆括号 `@path(...)`，而非花括号。

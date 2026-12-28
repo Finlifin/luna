@@ -178,12 +178,37 @@ fn inspect_c_path(path: str) -> !NulErr usize {
 
 If `path` contains an interior `0u8`, `with_c_ptr` returns `error NulErr.InteriorNul { pos: pos }`. For long-lived owned C strings, construct `std.ffi.CString.new(text)` / `try_new(text)` or wrap a borrowed NUL-terminated buffer with `std.ffi.CStr`.
 
-### Linking External C Libraries (`c.StaticLink` and `c.DynamicLib`)
+### Linking External C Libraries (`c.StaticLink`, `c.DynamicLink`, and `c.DynamicLib`)
 
-`std.ffi.c` provides two comptime/runtime linking entry points:
+`std.ffi.c` provides compile-time library type builders and a low-level runtime loader:
 
-- **`c.StaticLink("m", .sin = fn(f64) -> f64)`**: Emits linker directives at compile time and generates a namespace type whose C functions wrap raw `c.Ptr<T>` / `c.ConstPtr<T>` returns in `?c.Ptr<T>` / `?c.ConstPtr<T>` by default (unless `.non_null_return = true` is declared).
-- **`c.DynamicLib.open("libm.so.6")`**: Loads a shared library at runtime (`!LinkErr DynamicLib`), cleans it up deterministically via `Drop`, and resolves required (`require_symbol`) or optional (`weak_symbol`) symbols inside `unsafe`.
+- **`c.StaticLink("m") { ... }`**: Uses extended-application brace syntax (`name: descriptor`) to emit linker directives (`-l<lib>`) at compile time and produce a zero-sized static namespace type (`-> !LinkErr Type`). Top-level `const` bindings eliminate `LinkErr` explicitly with `match` or `.expect(...)`.
+- **`c.DynamicLink { ... }`**: Builds a typed runtime dynamic library handle (`-> !LinkErr Type`) whose `.instantiate("libm.so.6")` method loads the shared library at runtime and resolves required and weak symbols into typed methods and `?FnTy` fields.
+- **`c.func(ret, ...args, ...)`**: Constructs a function descriptor inside `StaticLink` / `DynamicLink` braces with optional `.callconv`, `.weak`, `.variadic`, `.link_name`, and `.non_null_return` settings. C functions returning `c.Ptr<T>` or `c.ConstPtr<T>` are wrapped in `?c.Ptr<T>` / `?c.ConstPtr<T>` with automatic null checks by default unless `.non_null_return = true` is explicitly passed to `c.func(...)`.
+- **`c.DynamicLib.open("libm.so.6")`**: Lower-level runtime handle (`!LinkErr DynamicLib`), released deterministically by `Drop`, with `unsafe` symbol lookup via `require_symbol` and `weak_symbol`.
+
+```flurry
+use std.ffi.c;
+
+const LibM: Type = c.StaticLink("m") {
+    sin: fn(f64) -> f64,
+    c_cos: c.func(f64, f64, .link_name = "cos"),
+    missing_weak: c.func(i32, .weak = true),
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+const DynLibC: Type = c.DynamicLink {
+    -- Returns `?c.Ptr<c.void>` by default; pass `.non_null_return = true` to `c.func(...)` to opt out.
+    malloc: fn(usize) -> c.Ptr<c.void>,
+    free: fn(c.Ptr<c.void>) -> void,
+    getenv: c.func(c.ConstPtr<u8>, c.ConstPtr<u8>),
+} match {
+    t! => t,
+    error _ => c.void,
+};
+```
 
 ## Raw Pointer Contracts Checklist
 

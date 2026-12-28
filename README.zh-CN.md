@@ -258,7 +258,7 @@ where
 }
 ```
 
-因为 Precision 1 实现（`bool`、`String`、`JsonString`、`JsonStr`、`?T`、`Vec<T>`、`Box<T>`）可以毫无冲突地覆盖 Precision 0 通用桥接，所有底层优化对上层接口都保持彻底透明。调用方永远只需要面对同一套 `from_json_str(T, text)` 与 `Serialize<.json>` / `Deserialize<.json>`，任意组合 `Vec<User>`、`?StrictConfig` 或自定义解码器；而在底层，`json_kit` 自动分派到 SIMD 数值扫描器、编译期 PEXT 完美哈希键表、`MaybeUninit<Self>` 批量原位解码或精确切片回退路径。
+因为 Precision 1 实现（`bool`、`String`、`JsonString`、`JsonStr`、`?T`、`Vec<T>`、`Box<T>`）可以无冲突地覆盖 Precision 0 通用桥接，所有底层优化对上层接口都保持彻底透明。调用方永远只需要面对同一套 `from_json_str(T, text)` 与 `Serialize<.json>` / `Deserialize<.json>`，任意组合 `Vec<User>`、`?StrictConfig` 或自定义解码器；而在底层，`json_kit` 自动分派到 SIMD 数值扫描器、编译期 PEXT 完美哈希键表、`MaybeUninit<Self>` 批量原位解码或精确切片回退路径。
 
 同时，调用方保留按类型和按字段定制取舍的自由：选 `without_allocation` 直接流式写出，选 `from_json` 单遍高速解码，或选 `deserialize_json(.deny_unknown_fields = true, .max_depth = 16usize)` 严格校验；按字段混用可变 `String`、23 字节无堆内联 `JsonString` 与零拷贝 `JsonStr`；并在不破坏上层协议的前提下接入 `ArenaAllocator` 或 `FixedBufferAllocator`。
 

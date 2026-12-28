@@ -231,7 +231,7 @@ where
 
 - **默认分配器**：`!DecideAllocErr(DefaultAllocator.default) void` 求值为 `![] void`（即 `void`）。调用 `ring.push_back(10);` 时**不要**加 `!`——写 `ring.push_back(10)!;` 会在编译期报错，因为 `void` 不含错误行。
 - **自定义分配器**：`!DecideAllocErr(bump.ref) void` 求值为 `!AllocErr void`，因此必须用 `ring.push_back(10)!;` 向上传播，或用 `ring.push_back(10)! { ... }` 现场处理。
-- **对任意 `alloc` 泛型的辅助函数**：当 `alloc` 是泛型参数时，绝不要直接对 `!DecideAllocErr(alloc) void` 的调用加 `!`（因为它可能被实例化为 `DefaultAllocator.default`）。正确做法是在返回 `!AllocErr` 的内部辅助函数中调用 `try_push_back(item)!`，再在公开边界统一用 `deliver_alloc<alloc>(...)` 交付一次：
+- **对任意 `alloc` 泛型的辅助函数**：当 `alloc` 是泛型参数时，不要直接对 `!DecideAllocErr(alloc) void` 的调用加 `!`（因为它可能被实例化为 `DefaultAllocator.default`）。正确做法是在返回 `!AllocErr` 的内部辅助函数中调用 `try_push_back(item)!`，再在公开边界统一用 `deliver_alloc<alloc>(...)` 交付一次：
 
 ```flurry
 fn try_push_pair(ring: *RingBuf<T, .A = A, .allocator = alloc>, first: T, second: T) -> !AllocErr void

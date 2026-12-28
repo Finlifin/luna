@@ -234,7 +234,7 @@ fn is_ascii_digit_branchy(b: u8) -> bool {
 
 ## 6. 运行时依赖 Allocator 与默认分配器零 `AllocErr` 范式
 
-任何需要堆分配的容器、编解码器、序列化工具或协议接口，都必须采用 Flurry 的运行时依赖 allocator 参数子句，并统一复用 `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}`；严禁在容器或算法内部硬编码全局 `SystemAllocator`：
+任何需要堆分配的容器、编解码器、序列化工具或协议接口，都必须采用 Flurry 的运行时依赖 allocator 参数子句，并统一复用 `std.mem.{DecideAllocErr, is_default_allocator, deliver_alloc}`；禁止在容器或算法内部硬编码全局 `SystemAllocator`：
 
 ```flurry
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};

@@ -118,7 +118,7 @@ fn find_byte(buf: Slice<u8>, needle: u8) -> ?usize {
 
 - `StackPool` 定义为 `pub unsafe trait`，实现者必须保证 `acquire_stack(*self, min_bytes) -> &self !StackPoolErr StackSlot` 交付独占、满足架构对齐、未提前释放、且具备硬件溢出保护或已证明栈界的执行栈，并通过 `&self` 可达性注解静态防止栈槽或逃逸续体活过栈池本身；
 - 无硬件保护页的 `BoundedStackPool` 在后端机器级栈界证明落地前必须通过 `unsafe fn` 构造；
-- 带保护页的 `GuardedStackPool` 在无法建立硬件 `PROT_NONE` 保护页时，必须返回错误 `StackPoolErr.GuardPageSetupFailed`，**绝不**静默降级为无保护页的普通堆内存。
+- 带保护页的 `GuardedStackPool` 在无法建立硬件 `PROT_NONE` 保护页时，必须返回错误 `StackPoolErr.GuardPageSetupFailed`，不静默降级为无保护页的普通堆内存。
 
 ---
 
@@ -200,7 +200,7 @@ fn bad_caller(dst: *u8, src: *u8, len: usize) {
 Flurry 的三层安全等级体系体现了以下三项核心设计理念：
 
 1. **分层控制（Layered Control）**：不同工程场景需要不同强度的保障。一刀切的“全部 `safe`”难以直接覆盖裸硬件、自定义分配器与 ISA 向量内核；一刀切的“允许一切”则会使大型系统的内存与资源缺陷防不胜防。分层机制让每一层承担最匹配其成本收益的约束。
-2. **显式边界（Explicit Boundaries）**：`unsafe` 必须以关键字和代码块明确标出，绝不能在调用图中静默扩散。这使得代码评审、安全审计与回归追踪都能精准聚焦在有限的受控边界内。
+2. **显式边界（Explicit Boundaries）**：`unsafe` 必须以关键字和代码块明确标出，不能在调用图中静默扩散。这使得代码评审、安全审计与回归追踪都能精准聚焦在有限的受控边界内。
 3. **可验证的 `unsafe`（Verifiable `unsafe`）**：`verified` 等级打通了一条将底层 `unsafe` 实现逐步纳入形式化保证的演进路径，使“先以受控 `unsafe` 构建高性能内核，再通过 OSL 规范逐块验证并收紧不变量”成为切实可行的工程流程。
 
 ## 相关规范

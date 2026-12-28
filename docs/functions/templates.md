@@ -51,7 +51,7 @@ case_param -> case pattern
 A simple signature template factors out parameters, defaults, return types, and contracts; each `use` instance supplies its concrete body:
 
 - **Direct interface binding**: Inside an instance body, parameter names and dependencies bind directly through the template's interface bindings—never via runtime lookup tables.
-- **Function category preservation**: Reusing a signature template NEVER alters the instance's own function category. A plain `fn` instance obeys ordinary call rules; an `inline fn` instance records inlining intent; a `quote fn` instance guarantees mandatory code splicing. Similarly, declaring a `comptime` parameter on a template does NOT turn instances into `comptime fn`s.
+- **Function category preservation**: Reusing a signature template never alters the instance's own function category. A plain `fn` instance obeys ordinary call rules; an `inline fn` instance records inlining intent; a `quote fn` instance guarantees mandatory code splicing. Similarly, declaring a `comptime` parameter on a template does NOT turn instances into `comptime fn`s.
 - **Per-instance independence**: Instances inherit parameters, result types, and contracts; parameter names inside each instance body resolve to that instance's own fresh bindings, while the function name belongs to the instance itself. Two instances of the same template may have completely different bodies, different internal effects (within the shared signature's bounds), and independently generated machine code.
 
 #### Deferred (`defer`) Annotations in Signature Templates
@@ -86,7 +86,7 @@ Tracing the calls above:
 - `first(false)` is **rejected**: `Select(false) = u8`, so the `bool` default `true` violates the formed `u8` domain.
 
 Crucial declaration-time obligations:
-1. Supplying explicit arguments at a call site NEVER causes the declaration side to skip checking default-expression legality.
+1. Supplying explicit arguments at a call site never causes the declaration side to skip checking default-expression legality.
 2. An unused template CANNOT hide malformed type annotations or invalid contracts—template declarations are checked eagerly.
 
 #### Explicit Instance Annotations with `defer T`
@@ -159,7 +159,7 @@ fn check_invert() -> bool {
 
 `check_invert()` returns `true`. Here:
 - `code` is a comptime code value whose runtime context port is `seed: bool`.
-- Implicit splicing follows the lexical association recorded in the template declaration, connecting `seed` directly to each instance's own `seed` parameter—it NEVER re-resolves by name against a newly declared variable named `seed` inside an instance body.
+- Implicit splicing follows the lexical association recorded in the template declaration, connecting `seed` directly to each instance's own `seed` parameter—it never re-resolves by name against a newly declared variable named `seed` inside an instance body.
 - Cloning the signature creates fresh identities for contextual bindings, quote-internal bindings, and pattern-quote success outputs.
 - Explicit substitutions and the CMTT single-hole restriction are checked identically to ordinary code.
 - Only the default expression splices `code`; the function body itself is still supplied independently by `first_invert` and `second_invert`.
@@ -246,7 +246,7 @@ An advanced `template fn` with a body block receives the instance's body through
 
 1. **Runtime-only code contexts**: The context `< runtime_binding* |- Result >` may contain **runtime bindings only**. Comptime metadata belongs in comptime parameters or clauses—never stuffed into a runtime code context.
 2. **Typed binding correspondence**: Splicing connects each contextual binding by identity, type, and dependency. Standard cases rely on valid implicit substitution so authors do not rewrite identical substitution maps manually.
-3. **Instance isolation**: Two instances of the same shared-body template establish completely independent local identities. Having the same binding name in the contextual interface NEVER shares runtime storage between instances.
+3. **Instance isolation**: Two instances of the same shared-body template establish completely independent local identities. Having the same binding name in the contextual interface never shares runtime storage between instances.
 4. **Post-splice statements are NOT automatic cleanup**: Ordinary statements written after `~<body>` run only if `~<body>` completes normally and falls through. If `~<body>` returns early, propagates `null` (`?`), propagates an error (`!`), or aborts via an effect, post-splice statements do NOT run. Cleanup that must cover every exit MUST use deterministic resource ownership (`Drop`).
 5. **Definition-time binding of `quote lambda`**: The `quote lambda` body parameter binds once when defining `fn name use template { ... }`—callers of `name(...)` never pass code at runtime.
 6. **Strict encapsulation of template locals**: Private local variables declared inside the template are NOT exposed to the instance body unless explicitly declared in the `quote lambda` contextual type.
@@ -332,7 +332,7 @@ Normative rules for variadic list clauses on templates:
 A template's open-code capability can also organize multi-entry rule sets by combining `template quote fn` interfaces with `quote fn` + function-level `case` patterns (`quoted arm`):
 
 - Each rule delivers its pattern, exported success bindings, and body together as one coherent unit.
-- A same-named local variable in an enclosing scope NEVER fabricates a pattern-to-body binding link.
+- A same-named local variable in an enclosing scope never fabricates a pattern-to-body binding link.
 - This pattern is intended for large rule sets such as compiler passes; see [Function-Level Patterns and Distributed Definitions](pattern-functions.md) for the complete specification of distributed arms and coverage checking.
 
 ## Common Examples
@@ -817,7 +817,7 @@ fn bad_raw_param use with_bounds {
 
 1. **Zero runtime template overhead**: Every template instance delivers an ordinary compiled function or test body. The runtime never looks up template declarations and never parses or interprets body source text.
 2. **Unified control-flow and cleanup graph**: After splicing, template-created locals and user-body locals inhabit one coherent control-flow and ownership graph. Early returns, error propagations, and normal exits run one unified reverse-order destructor plan rather than two mutually unaware cleanup regimes.
-3. **Pattern branches and quoted arms**: Function-level branches lower to unified matching decision structures; spliced `quote arm` rules integrate directly into the target match. Code sharing or layout optimization MUST NEVER expose bindings produced by one matched arm to an unmatched arm.
+3. **Pattern branches and quoted arms**: Function-level branches lower to unified matching decision structures; spliced `quote arm` rules integrate directly into the target match. Code sharing or layout optimization MUST never expose bindings produced by one matched arm to an unmatched arm.
 
 ## Compiler Implementation Guide
 

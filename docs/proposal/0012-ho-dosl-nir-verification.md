@@ -47,7 +47,7 @@ Extending Flurry's native postfix take-view mechanism (already used by `'cell`, 
 
 | Syntax | Spec Type | Semantics |
 |---|---|---|
-| `x'reach` | `MemoryView` | Projects the union of external dependency views currently carried by value `x` (excluding `x`'s own storage slot). Scalars and pure values proven to carry no external references simplify directly to `empty_view()`. Opaque generic parameters, raw pointers, or callbacks of unknown provenance remain abstract `Reach(x)` and are NEVER silently treated as empty. |
+| `x'reach` | `MemoryView` | Projects the union of external dependency views currently carried by value `x` (excluding `x`'s own storage slot). Scalars and pure values proven to carry no external references simplify directly to `empty_view()`. Opaque generic parameters, raw pointers, or callbacks of unknown provenance remain abstract `Reach(x)` and are never silently treated as empty. |
 | `f(a1, ...)'call_outcomes` | `MemoryEffect` | Projects the memory-effect specification of the call expression `f(a1, ...)`. The inner call `f(a1, ...)` undergoes **complete, standard call elaboration and type checking** (arity, argument types, generic instantiation, trait bounds, and return type—zero type-system holes). In specification context, `f` is **not executed** and **none of the affine arguments `a1, ...` are consumed**. |
 | `f(a1, ...)'call_view` | `MemoryView` | Projects the external reachability view carried by the return value of `f(a1, ...)`. Like `'call_outcomes`, the inner call passes through full standard type checking with zero runtime execution and zero affine consumption. |
 
@@ -225,7 +225,7 @@ Suppose a function owns a struct `pair` with two distinct fields `left: i32` and
 
 **Strict Default-Deny Soundness (`E7307`):**
 
-Views of unknown provenance or without an explicit derivation in the closure graph are NEVER silently assumed separated. Passing two potentially aliasing pointers to a function requiring `separated(p, q)` triggers `E7307`:
+Views of unknown provenance or without an explicit derivation in the closure graph are never silently assumed separated. Passing two potentially aliasing pointers to a function requiring `separated(p, q)` triggers `E7307`:
 
 ```flurry
 pub fn swap_disjoint(a: *i32, b: *i32) -> void

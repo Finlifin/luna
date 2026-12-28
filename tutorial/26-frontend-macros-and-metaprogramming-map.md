@@ -34,7 +34,7 @@ define error_codes 2 ... {
     const $0: u16 = $1;
 }
 
-$error_codes ERR_EOF 1u16 ERR_BAD_MAGIC 2u16 ERR_CRC 3u16 $
+$error_codes ERR_EOF 1 ERR_BAD_MAGIC 2 ERR_CRC 3 $
 
 -- 3. Named parameter capturing an arbitrary multi-token expression.
 define log_expr(expr) {
@@ -149,7 +149,7 @@ When you need raw characters **before Flurry's lexer runs**—such as embedded S
 const RAW_CONFIG = @builtin.str.raw {
     host = 127.0.0.1
     symbols = $ @ ^ \n
-}
+};
 
 -- Drops the blank line after `{`, strips common leading indentation,
 -- and preserves relative indentation plus the trailing newline.
@@ -157,7 +157,7 @@ const SQL_QUERY = @builtin.str.raw_aligned {
     SELECT id, name
       FROM users
      WHERE active = 1;
-}
+};
 ```
 
 Like template macros, every `TokenBuffer` returned by Mode 1–4 re-enters parsing and full semantic checking. Returning ill-typed tokens never bypasses Flurry's type, stage, purity, or resource checks, and mismatched call delimiters or missing `@use` imports are diagnosed immediately:
