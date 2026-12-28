@@ -6680,11 +6680,19 @@ fn main() -> u32 {
         ] {
             assert_rejects_semantic(name, &source.replace("field.*", body), &["E7501", "P4"]);
         }
-        assert_rejects_semantic(
-            "value_receiver_volatile",
-            &source.replace("Inner { raw: u32", "Inner { ^attrs.mem.volatile raw: u32"),
-            &["E7501", "P4"],
+        // DR-0015 forbids projecting a plain pointer before the purity
+        // pass runs. A direct read is legal only outside a pure function.
+        let volatile = source.replace("Inner { raw: u32", "Inner { ^attrs.mem.volatile raw: u32");
+        assert_rejects_semantic("value_receiver_volatile_pointer", &volatile, &["E2263"]);
+        let direct = volatile.replace(
+            "let field = self.inner.raw;\n        field.*",
+            "self.inner.raw.*",
         );
+        assert_rejects_semantic("value_receiver_volatile", &direct, &["E7501"]);
+        let impure = direct
+            .replace("^attrs.purity.value_receiver", "")
+            .replace("pure fn inspect", "fn inspect");
+        assert_check_ok("volatile_direct_read", &impure);
         assert_rejects_semantic(
             "value_receiver_raw_write",
             &format!(
