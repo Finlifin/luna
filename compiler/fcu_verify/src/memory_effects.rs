@@ -15073,8 +15073,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         edge.source_kind == ReachSourceKind::PendingFrames,
                     ),
                 ReachSourceKind::Param | ReachSourceKind::ParamSlot => {
-                    let is_parametric = edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
-                        || edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD;
+                    // An explicit whole-value bound on a generic payload still
+                    // forwards a value. It does not load a second pointer from
+                    // that payload. Do not apply this to a projected source, a
+                    // slot reborrow or a concrete pointer-returning function.
+                    let declared_payload = edge.source_kind == ReachSourceKind::Param
+                        && edge.field_index == ReachabilityEdge::WHOLE_SLOT
+                        && arg_exprs.get(edge.param_slot as usize).is_some_and(|&arg| {
+                            arg.is_some()
+                                && arg.index() < self.body.node_count()
+                                && value_payload(self.pt.fcu, self.body.ty(arg).core) == Some(call_ret_ty)
+                        })
+                        && SignatureGuarantee::decode(guarantees).any(|g| {
+                            matches!(g, SignatureGuarantee::Reach(slot, []) if slot == edge.param_slot)
+                        })
+                        && returns_own_payload(self.pt.fcu, callee_decl, edge.param_slot);
+                    let is_parametric_value =
+                        edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD || declared_payload;
+                    let is_parametric =
+                        edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD || is_parametric_value;
                     if is_parametric
                         && !type_can_hold_pointer_or_view(
                             self.pt.fcu,
@@ -15605,22 +15622,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             if matches!(self.body.expr_view(ae), ExprView::Local(l) if l == loc)
                                     )
                                 });
-                            let is_by_val_unwrap = edge.field_index
-                                == PARAMETRIC_VALUE_PROVENANCE_FIELD
+                            let is_by_val_unwrap = is_parametric_value
                                 && by_val_is_carried_view
                                 && actual.is_some_and(|ae| {
-                                    let arg_ty = self.body.ty(ae).core;
-                                    match self.pt.fcu.pool.view(arg_ty) {
-                                        semantic_pool::TermData::Optional(inner) => {
-                                            inner == call_ret_ty
-                                        }
-                                        semantic_pool::TermData::ErrorResult { result, .. }
-                                        | semantic_pool::TermData::DeferredErrorResult {
-                                            result,
-                                            ..
-                                        } => result == call_ret_ty,
-                                        _ => false,
-                                    }
+                                    value_payload(self.pt.fcu, self.body.ty(ae).core)
+                                        == Some(call_ret_ty)
                                 });
                             // A proven inline address was not loaded through
                             // the field. Forward its slot proof without changing
@@ -29524,6 +29530,37 @@ fn ty_is_concrete_nominal(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
         }
     }
     false
+}
+
+fn value_payload(fcu: &fcu::Fcu, ty: TermId) -> Option<TermId> {
+    use semantic_pool::TermData;
+    match fcu.pool.view(ty) {
+        TermData::Optional(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => Some(inner),
+        _ => None,
+    }
+}
+
+// Compare the declaration's binder identities before substituting any
+// arguments. A call may instantiate two distinct type parameters alike.
+fn returns_own_payload(fcu: &fcu::Fcu, decl: DeclId, slot: u32) -> bool {
+    use semantic_pool::TermData;
+    let Some(sig) = fcu.decls.sigs.get(decl.0) else {
+        return false;
+    };
+    let Some(result) = crate::provider::inspect_fn_signature_return_ty(fcu, sig.sig) else {
+        return false;
+    };
+    if !matches!(
+        fcu.pool.view(result),
+        TermData::Bound { .. } | TermData::Rigid { .. }
+    ) {
+        return false;
+    }
+    extract_callable_param_tys(fcu, sig.sig)
+        .and_then(|params| params.get(slot as usize).copied())
+        .is_some_and(|param| value_payload(fcu, param) == Some(result))
 }
 
 /// Returns `true` iff `callee_decl`'s uninstantiated signature returns a concrete nominal type

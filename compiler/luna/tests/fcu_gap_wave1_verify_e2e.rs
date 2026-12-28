@@ -1574,3 +1574,76 @@ where
     );
     assert_has_error_code(&invalid, 7301, "the source quote must stay read-only");
 }
+
+#[test]
+fn explicit_payload_reach_preserves_projected_owner_provenance() {
+    let extract = r#"pub fn take(value: ?T) -> &value'reach T where T {
+    value match {
+        x? => x,
+        null => std.panic.panic("absent"),
+    }
+}"#;
+    let caller = r#"struct Item {
+    message: String,
+    sibling: String,
+}
+
+struct Scratch { entries: Vec<str> }
+
+fn sink(scratch: Scratch, out: *String)
+where
+    requires separated(scratch'reach, out),
+    requires separated(scratch.entries.buffer(), out),
+{}
+
+struct Input { notes: Vec<Item> }
+
+fn render(src: *Input, out: *String)
+where
+    requires separated(src, out),
+    requires separated(.constant, out),
+    requires out.ghost.mutability == .writable,
+    requires separated(src.notes.buffer(), out),
+    requires separated(src.notes.elements().message.buffer(), out),
+{
+    let item = take(src.notes.get_ref(0usize));
+    var entries = Vec<str>.new();
+    entries.push(item.message.as_str());
+    sink(Scratch { entries: entries }, out);
+}
+"#;
+    let source = format!("use std.prelude.*;\n{extract}\n{caller}");
+    let carried = check_source("carried_projection", &source);
+    assert_eq!(carried.error_count, 0, "{:?}", carried.diagnostics);
+    let sibling = check_source(
+        "sibling_projection",
+        &source.replace(".message.buffer()", ".sibling.buffer()"),
+    );
+    assert_has_error_code(&sibling, 7307, "a sibling buffer is not the input");
+    let distinct = r#"pub fn take(value: ?T) -> &value'reach U where T, U {
+    std.panic.panic("no conversion")
+}"#;
+    let caller = caller.replace("take(src.", "take<*Item, *Item>(src.");
+    let independent = format!("use std.prelude.*;\n{distinct}\n{caller}");
+    let unrelated = check_source("independent_payload", &independent);
+    assert_has_error_code(
+        &unrelated,
+        7307,
+        "different formal payload types must not alias by substitution",
+    );
+    let read = r#"pub fn read() -> u32 {
+    var input = Vec<u32>.new();
+    input.push(21u32);
+    let ptr = take(input.get_ref(0usize));
+    input.push(26u32);
+    ptr.*
+}"#;
+    let source = format!("use std.prelude.*;\n{extract}\n{read}");
+    let stale = check_source("stale_payload", &source);
+    assert_has_error_code(&stale, 7302, "moving a pointer retains the owner epoch");
+    let copied = check_source(
+        "copied_payload",
+        &source.replace("get_ref(", "get(").replace("ptr.*", "ptr"),
+    );
+    assert_eq!(copied.error_count, 0, "{:?}", copied.diagnostics);
+}
