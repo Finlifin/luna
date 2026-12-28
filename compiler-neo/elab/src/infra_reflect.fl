@@ -31,16 +31,12 @@ fn measure(fc: *Fcu, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
 
 fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = null) -> ?u64 {
     return null while not fc.pool.contains(id);
-    if selector == type_members.HAS_NICHE {
-        -- The payload's own layout may have been cached before an
-        -- optional wrapper queried the concrete OptionCase witness.
-        -- Require both a valid layout and a definite protocol answer.
-        return null while not luna_pool.all_closed(fc.pool, [id].as_slice());
-        let _ = layout(fc, id, 0u32, u32.MAX, .input = input)?;
-        return custom_optional<fc>(input?, id)?.select(1u64, 0u64);
-    }
+    let niche = selector == type_members.HAS_NICHE;
+    return null while niche and not luna_pool.all_closed(fc.pool, [id].as_slice());
     let tag = fc.pool.tag_of(id);
-    if tag == RawTermTag.nominal_nullary and selector != 3u32 {
+    -- A cached layout records the selected ABI but not the origin of
+    -- the spare representation. Reconstruct evidence from its definition.
+    if tag == RawTermTag.nominal_nullary and selector != 3u32 and not niche {
         let head = DeclId.new(fc.pool.data_of(id))?;
         let cached = fc.layout(head)! {
             _ => return null,
@@ -70,6 +66,10 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
             );
     var query = LayoutQuery { fc: fc, input: input, world: world }
     let answer = query.ref.resolve_layout(id)?;
+    if niche {
+        return 1u64 while query.world.has_pattern_niche(id);
+        return custom_optional<fc>(input?, id)?.select(1u64, 0u64);
+    }
     if selector == 3u32 {
         if head(fc, id) is d? do {
             let info = fc.metadata(d)! {
@@ -2424,4 +2424,41 @@ test reflect_unary_span_selectors_14_16_17_18_20 {
     std.panic.assert_eq(evf_spans.len(), 2usize);
     std.panic.assert_eq(evf_spans[0usize].len(), 0usize);
     std.panic.assert_eq(evf_spans[1usize].len(), 2usize);
+}
+
+test pattern_niche_reflection_survives_cached_layout_and_image_mount {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-structural-niche-{}.flimg", std.process.id());
+    let key = do {
+        var upstream = Fcu.new(target);
+        let fc = upstream.ref;
+        let id = fc.decls.add(.name = fc.strings.intern("Index").unwrap(), .exported = true);
+        let outer = fc.decls.add(.name = fc.strings.intern("Handle").unwrap(), .exported = true);
+        var table = luna_pool.EncodingTable.new(32u32).unwrap();
+        std.panic.assert(table.append(luna_pool.BitEncoding.range(32u32, 0u128, 0xFFFF_FFFEu128).unwrap()));
+        let repr = table.freeze(fc.pool, TermId.ty_u32).unwrap();
+        std
+            .panic
+            .assert(
+                fc.decls.set_fields(id, [TermId.ty_u32].as_slice(), .kind = .enumeration, .encoding = repr),
+            );
+        let index = fc.pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
+        std.panic.assert(fc.decls.set_fields(outer, [TermId.ty_bool, index].as_slice()));
+        let handle = fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
+        std.panic.assert_eq(layout(fc, handle, type_members.HAS_NICHE, u32.MAX).unwrap(), 1u64);
+        var query = LayoutQuery { fc: fc, input: null, world: PoolLayoutWorld.new(fc.pool) }
+        let value = query.ref.resolve_layout(handle).unwrap();
+        std.panic.assert_eq(query.world.discrete_niche(handle).unwrap().sentinel, 2u128);
+        std.panic.assert(fc.decls.set_layout(outer, value, [0u64, 4u64].as_slice()));
+        std.panic.assert_eq(layout(fc, handle, type_members.HAS_NICHE, u32.MAX).unwrap(), 1u64);
+        upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
+    }
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let fc = mounted.ref;
+    let outer = DeclId.new(1u32).unwrap();
+    std.panic.assert(fc.layout(outer).unwrap().is_some());
+    let handle = fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32());
+    std.panic.assert_eq(layout(fc, handle, type_members.HAS_NICHE, u32.MAX).unwrap(), 1u64);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

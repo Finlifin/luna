@@ -1450,6 +1450,8 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     let opt_gen_u16 = pool.alloc_term(RawTermTag.optional, gen_u16.raw_u32());
     let lift_slot = pool.alloc_term(RawTermTag.lift_op, slot_ty.raw_u32());
     let opt_lift_slot = pool.alloc_term(RawTermTag.optional, lift_slot.raw_u32());
+    let mixed_decl = DeclId.new(80u32).unwrap();
+    let mixed = pool.alloc_term(RawTermTag.nominal_nullary, mixed_decl.raw_u32());
     let lift_wrap_decl = DeclId.new(63u32).unwrap();
     let lift_wrap_ty = pool.alloc_term(RawTermTag.nominal_nullary, lift_wrap_decl.raw_u32());
     let opt_lift_wrap = pool.alloc_term(RawTermTag.optional, lift_wrap_ty.raw_u32());
@@ -1478,6 +1480,7 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     let slot_layout = world.layout_of(slot_ty).unwrap();
     std.panic.assert_eq(slot_layout.size, 2u64);
     std.panic.assert_eq(slot_layout.niche, NicheKind.discrete_sentinel);
+    std.panic.assert(world.has_pattern_niche(slot_ty));
     let slot_dn = world.discrete_niche(slot_ty).unwrap();
     std.panic.assert_eq(slot_dn.bit_offset, 0u32);
     std.panic.assert_eq(slot_dn.bit_width, 16u32);
@@ -1485,6 +1488,7 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     std.panic.assert_eq(world.layout_of(opt_slot).unwrap().size, 2u64);
     std.panic.assert_eq(world.layout_of(opt_slot).unwrap().niche, NicheKind.none);
     std.panic.assert(world.discrete_niche(opt_slot).is_none());
+    std.panic.assert(not world.has_pattern_niche(opt_slot));
     std.panic.assert_eq(world.layout_of(opt_opt_slot).unwrap().size, 4u64);
 
     world.register(node_decl, .enumeration, [TermId.ty_u32].as_slice(), .encoding = node_repr);
@@ -1525,10 +1529,22 @@ test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     world.register(outer_decl, .structure, [TermId.ty_u8, pair_ty].as_slice());
     std.panic.assert_eq(world.layout_of(opt_outer).unwrap().size, 12u64);
     std.panic.assert_eq(world.discrete_niche(outer_ty).unwrap().bit_offset, 64u32);
+    std.panic.assert(world.has_pattern_niche(outer_ty));
+    let _ = world.layout_of(outer_ty).unwrap();
+    std.panic.assert(world.has_pattern_niche(outer_ty));
+
+    -- The first qualifying field fixes the ABI, even when a later
+    -- field also supplies a structural pattern witness.
+    world.register(mixed_decl, .structure, [TermId.ty_bool, outer_ty].as_slice());
+    let _ = world.layout_of(mixed).unwrap();
+    std.panic.assert_eq(world.discrete_niche(mixed).unwrap().sentinel, 2u128);
+    std.panic.assert(world.has_pattern_niche(mixed));
 
     world.register(gen_decl, .structure, [param].as_slice());
     std.panic.assert_eq(world.layout_of(opt_gen_slot).unwrap().size, 2u64);
     std.panic.assert_eq(world.layout_of(opt_gen_u16).unwrap().size, 4u64);
+    std.panic.assert(world.has_pattern_niche(gen_slot));
+    std.panic.assert(not world.has_pattern_niche(gen_u16));
 
     -- Forwarding wrappers (lift_op / type_core) preserve the discrete_niche map entry.
     std.panic.assert_eq(world.layout_of(lift_slot).unwrap().niche, NicheKind.discrete_sentinel);
@@ -1695,6 +1711,7 @@ test niche_kind_type_layout_and_p2_niche_propagation {
     let bool_layout = world.layout_of(bool_struct).unwrap();
     std.panic.assert_eq(bool_layout.size, 8u64);
     std.panic.assert_eq(bool_layout.niche, NicheKind.discrete_sentinel);
+    std.panic.assert(not world.has_pattern_niche(bool_struct));
     let bool_dn = world.discrete_niche(bool_struct).unwrap();
     std.panic.assert_eq(bool_dn.bit_offset, 32u32);
     std.panic.assert_eq(bool_dn.bit_width, 8u32);
@@ -1706,6 +1723,7 @@ test niche_kind_type_layout_and_p2_niche_propagation {
     let ce_layout = world.layout_of(c_enum).unwrap();
     std.panic.assert_eq(ce_layout.size, 1u64);
     std.panic.assert_eq(ce_layout.niche, NicheKind.discrete_sentinel);
+    std.panic.assert(not world.has_pattern_niche(c_enum));
     let ce_dn = world.discrete_niche(c_enum).unwrap();
     std.panic.assert_eq(ce_dn.bit_offset, 0u32);
     std.panic.assert_eq(ce_dn.bit_width, 8u32);

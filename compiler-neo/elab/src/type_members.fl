@@ -176,3 +176,34 @@ test has_niche_follows_option_case_evidence_instead_of_payload_size {
         std.panic.assert(found);
     }
 }
+
+test has_niche_distinguishes_pattern_sentinels_from_representation_padding {
+    let declarations =
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "enum ValIdx { at: 0..0xFFFF_FFFF, } "
+        "^attrs.base_type(u32) ^attrs.width(32) ^attrs.discrete_tag "
+        "enum Full { invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF, } "
+        "struct Slot where T { value: T, } "
+        "struct Pair { flag: bool, item: Slot<ValIdx>, } ";
+    let cases =
+        ["ValIdx", "Slot<ValIdx>", "Pair", "Full", "Slot<Full>", "Slot<bool>", "Slot<*u32>", "?ValIdx"];
+    for i in 0usize..cases.len() {
+        let name = cases[i].*;
+        let text = std.fmt.format("{}fn inspect() -> bool {{ Type.has_niche({}) }}", declarations, name);
+        var code = 0u16;
+        let body = expr_tests.program(text.as_str(), code.ref, .attrs_protocols = true)! {
+            err => std.panic.panic("has_niche({}) {} {}", name, code, err'tag_name),
+        }
+        let expected = if i < 3usize { TermId.val_true } else { TermId.val_false }
+        var found = false;
+        for j in 0usize..body.expr_count() {
+            continue while body.ops_slice()[j].* != luna_body_ir.RawOp.comptime_value;
+            std.panic.assert_eq(body.data_slice()[j].*, expected.raw_u32().as(u64));
+            found = true;
+        }
+        std.panic.assert(found);
+    }
+}

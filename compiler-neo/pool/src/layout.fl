@@ -41,6 +41,16 @@ struct Definition {
 
 derive Clone, Copy for Definition;
 
+-- The ABI may select a spare boolean, pointer or ordinary tag before
+-- reaching a pattern-encoded field. Keep the existence of a pattern
+-- sentinel separate from the location chosen for actual storage.
+struct NicheRecord {
+    location: DiscreteNiche,
+    has_pattern: bool = false,
+}
+
+derive Clone, Copy for NicheRecord;
+
 fn scalar(size: u64, align: u32, .niche: NicheKind = .none) -> TypeLayout {
     TypeLayout { size: size, align: align, niche: niche, fields: ExtraSlice.EMPTY, is_zst: size == 0u64 }
 }
@@ -86,7 +96,7 @@ where
     alignments: Vec<u32, .A = A, .allocator = allocator>,
     option_cases: HashMap<TermId, bool, .A = A, .allocator = allocator>,
     widths: HashMap<TermId, u32, .A = A, .allocator = allocator>,
-    discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = allocator>,
+    discrete_niches: HashMap<TermId, NicheRecord, .A = A, .allocator = allocator>,
     cache: HashMap<TermId, TypeLayout, .A = A, .allocator = allocator>,
     active: Vec<TermId, .A = A, .allocator = allocator>,
     offsets: Vec<u64, .A = A, .allocator = allocator>,
@@ -108,7 +118,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             alignments: Vec<u32, .A = A, .allocator = alloc>.new(),
             option_cases: HashMap<TermId, bool, .A = A, .allocator = alloc>.new(),
             widths: HashMap<TermId, u32, .A = A, .allocator = alloc>.new(),
-            discrete_niches: HashMap<TermId, DiscreteNiche, .A = A, .allocator = alloc>.new(),
+            discrete_niches: HashMap<TermId, NicheRecord, .A = A, .allocator = alloc>.new(),
             cache: HashMap<TermId, TypeLayout, .A = A, .allocator = alloc>.new(),
             active: Vec<TermId, .A = A, .allocator = alloc>.new(),
             offsets: Vec<u64, .A = A, .allocator = alloc>.new(),
@@ -217,7 +227,15 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     pub fn discrete_niche(*self, core: TermId) -> ?DiscreteNiche {
         let layout = self.cache.get(core)?;
         return null while layout.niche != .discrete_sentinel;
-        self.discrete_niches.get(core)
+        self.discrete_niches.get(core)?.location
+    }
+
+    -- Like discrete_niche, consult only completed entries in this world.
+    pub fn has_pattern_niche(*self, core: TermId) -> bool {
+        let layout? = self.cache.get(core) else { return false; }
+        return false while layout.niche != .discrete_sentinel;
+        let evidence? = self.discrete_niches.get(core) else { return false; }
+        evidence.has_pattern
     }
 
     pub fn field_offset(*self, layout: TypeLayout, index: usize) -> ?u64 {
@@ -390,6 +408,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 and (kind == .structure or kind == .packed_byte)
                 and (niche == .none or niche == .discrete_sentinel);
         var propagated: ?DiscreteNiche = null;
+        var has_pattern = false;
 
         for i in 0usize..fields.len() {
             let field_id = fields[i].*;
@@ -430,11 +449,14 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             } else {
                 offsets.try_push(start)!;
             }
+            if can_propagate and field.niche == .discrete_sentinel and not has_pattern {
+                has_pattern = self.has_pattern_niche(field_id);
+            }
             if can_propagate and propagated.is_none() and start <= (u32.MAX / 8u32).as(u64) {
                 let base_bits = (start * 8u64).as(u32);
                 field.niche match {
                     .discrete_sentinel => {
-                        if self.discrete_niches.get(field_id) is child_dn? do {
+                        if self.discrete_niche(field_id) is child_dn? do {
                             if base_bits <= u32.MAX - child_dn.bit_offset {
                                 propagated = DiscreteNiche {
                                     bit_offset: base_bits + child_dn.bit_offset,
@@ -480,7 +502,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                         bit_width: 8u32,
                         sentinel: fields.len().as(u128),
                     }
-                    let _ = self.discrete_niches.try_insert(owner_id, dn)!;
+                    let _ = self.discrete_niches.try_insert(owner_id, NicheRecord { location: dn })!;
                 } else {
                     result.niche = .none;
                 }
@@ -497,7 +519,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         if owner is owner_id? do {
             if propagated is dn? do {
                 final_niche = .discrete_sentinel;
-                let _ = self.discrete_niches.try_insert(owner_id, dn)!;
+                let record = NicheRecord { location: dn, has_pattern: has_pattern }
+                let _ = self.discrete_niches.try_insert(owner_id, record)!;
             }
         }
 
@@ -617,7 +640,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             } else if repr.niche_sentinel(self.pool.*) is sentinel? do {
                 result.niche = .discrete_sentinel;
                 let dn = DiscreteNiche { bit_offset: 0u32, bit_width: repr.width, sentinel: sentinel }
-                let _ = self.discrete_niches.try_insert(id, dn)!;
+                let record = NicheRecord { location: dn, has_pattern: true }
+                let _ = self.discrete_niches.try_insert(id, record)!;
             } else {
                 result.niche = .none;
             }
