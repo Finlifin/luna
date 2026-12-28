@@ -1272,9 +1272,14 @@ fn closed_fragment(b: *BodyIrBuilder, pool: *SemanticPool, value: ExprId, result
     b.packet_expr(RawOp.quote_expr, .expr(value), ports.as_slice(), ty(code)).unwrap()
 }
 
+fn erase_operand(b: *BodyIrBuilder, e: ExprId) -> ExprId {
+    let args = luna_body_ir.pack_sub(RawOp.ERASE_ANY, e.raw_u32());
+    b.push_expr(RawOp.reflect_unary, args, ty(TermId.ty_any))
+}
+
 test code_composition_checks_interfaces_without_running_fragment_children_in_both_tiers {
     var pool = SemanticPool.new();
-    for mode in 0usize..4usize {
+    for mode in 0usize..10usize {
         var b = builder();
         let void = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
         let flag = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
@@ -1284,11 +1289,24 @@ test code_composition_checks_interfaces_without_running_fragment_children_in_bot
         let pre = closed_fragment(b.ref, pool.ref, void, TermId.ty_void);
         let yes = closed_fragment(b.ref, pool.ref, zero, TermId.ty_u8);
         let no = closed_fragment(b.ref, pool.ref, bad, TermId.ty_u8);
-        let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
         let any = ty(TermId.ty_any);
-        let branch = b.packet_expr(RawOp.code_branch, .expr(cond), arms.as_slice(), any).unwrap();
-        let prefix = if mode >= 2usize { cond } else { pre }
-        let root = b.binary(RawOp.code_seq, prefix, branch, any).unwrap();
+        let wrapped = mode >= 4usize;
+        let invalid = mode % 4usize >= 2usize;
+        let non_code = mode >= 8usize;
+        let prefix = if invalid { cond } else { pre }
+        let first = if wrapped { erase_operand(b.ref, prefix) } else { prefix }
+        let condition = if wrapped { erase_operand(b.ref, cond) } else { cond }
+        let positive = if non_code {
+            erase_operand(b.ref, zero)
+        } else if wrapped {
+            erase_operand(b.ref, yes)
+        } else {
+            yes
+        }
+        let negative = if wrapped { erase_operand(b.ref, no) } else { no }
+        let arms = [BodyOperand.expr(positive), BodyOperand.expr(negative)];
+        let branch = b.packet_expr(RawOp.code_branch, .expr(condition), arms.as_slice(), any).unwrap();
+        let root = b.binary(RawOp.code_seq, first, branch, any).unwrap();
         if mode % 2usize == 1usize {
             for _ in 0usize..65usize {
                 let _ = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -1297,7 +1315,7 @@ test code_composition_checks_interfaces_without_running_fragment_children_in_bot
 
         let body = b.finish(root).unwrap();
         let proof = cmtt.read_code(pool.ref, body.ref, VmBudget.default_budget());
-        if mode >= 2usize {
+        if invalid or non_code {
             std.panic.assert(proof matches error ComptimeErr.InvalidQuote);
         } else {
             let code = proof.unwrap();

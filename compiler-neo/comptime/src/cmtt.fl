@@ -342,7 +342,25 @@ impl:code Vm {
         var children = Vec<CodeWitness>.new();
         var remaining = self.budget.max_arena_bytes.*;
         for j in 0usize..args.len() {
-            children.push(self.read_witness(args.get(j).unwrap(), 1usize, remaining.ref)!);
+            let input = args.get(j).unwrap();
+            if input.as_code().is_some() {
+                children.push(self.read_witness(input, 1usize, remaining.ref)!);
+                continue;
+            }
+
+            -- A typed fragment passed through Any has one domain envelope.
+            -- Validate the entire sealed interface before retaining its code
+            -- handle. The composition must never keep an ordinary Any value.
+            let row = self.arena.row(input)! {
+                _ => return error ComptimeErr.InvalidQuote,
+            }
+            return error ComptimeErr.InvalidQuote while row.kind != ArenaObjKind.ERASED
+                or row.count != 1usize;
+            let value = self.arena.field(input, 0usize)!;
+            let proof = self.read_witness(value, 1usize, remaining.ref)!;
+            return error ComptimeErr.InvalidQuote while proof.ty != row.ty;
+            args.set(j, value);
+            children.push(proof);
         }
         let checked = composition(self.pool.*, children)!;
         let sealed = self.arena.aggregate(ArenaObjKind.COMPOSITION, checked.ty, 0u32, args.as_slice())!;
@@ -987,6 +1005,18 @@ fn run_generic_quote(
     machine.ref.witness(value!)
 }
 
+fn read_generic_quote(
+    pool: *SemanticPool,
+    ir: *BodyIr,
+    instance: TermId,
+    compiled: bool,
+) -> !ComptimeErr CodeWitness {
+    run_generic_quote(pool, ir, instance, compiled)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
 test quote_packet_instantiates_port_and_result_in_both_tiers {
     var pool = SemanticPool.new();
     let name = SymId.new(19u32).unwrap();
@@ -1023,10 +1053,7 @@ test quote_packet_instantiates_port_and_result_in_both_tiers {
             let params = [ir.owner.raw_u32(), 1u32, actual.raw_u32()];
             let instance = pool.intern(.val_fn, 0u32, params.as_slice());
             for tier in 0usize..2usize {
-                let fragment = run_generic_quote(pool.ref, ir.ref, instance, tier == 1usize)# {
-                    comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
-                    comptime_side_effect(_op) => error ComptimeErr.HostFailed,
-                }
+                let fragment = read_generic_quote(pool.ref, ir.ref, instance, tier == 1usize);
                 if k == 0usize {
                     let captured = fragment.unwrap();
                     std.panic.assert_eq(captured.result, actual);
