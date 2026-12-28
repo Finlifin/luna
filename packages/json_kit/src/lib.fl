@@ -1232,3 +1232,15 @@ test document_batch_resumes_after_growth_and_rejects_trailing_separator {
     let bad = "[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},]";
     expect(from_json_str(Vec<Address>, bad).contains_err(DeserializeErr.SyntaxError));
 }
+
+test json_document_decoder_retains_only_borrowed_text {
+    let bytes = str_to_vec("{\"id\":5,\"symbol\":\"spot\",\"note\":\"line\\nbreak\"}");
+    let item = BorrowedOrder.as(Deserialize<.json>).deserialize(bytes.as_slice())! {
+        _ => fail(),
+    }
+    expect(item.id == 5u64);
+    expect(item.symbol.is_borrowed());
+    expect(item.symbol.equals_str("spot"));
+    expect(item.note.is_owned());
+    expect(item.note.equals_str("line\nbreak"));
+}

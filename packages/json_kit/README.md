@@ -58,6 +58,11 @@ cursor decoder keeps control of each element unless it also provides
 batch decoding. A document decoder that declines `try_deserialize_batch`
 must leave the cursor and all slots untouched.
 
+A generated `Deserialize<.json>.deserialize` can return values containing
+`CowStr` fields that point into the caller's bytes. Keep those bytes alive for
+the lifetime of the result. Escapes may require separate storage for individual
+strings even when other fields still borrow from the source.
+
 ## Owned string fields
 
 Use `JsonString` for immutable text that must outlive the input. Its three

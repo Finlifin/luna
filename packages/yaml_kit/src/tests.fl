@@ -6,8 +6,8 @@ use dom.YamlDoc;
 use errors.{YamlErr, yaml_err_to_config_err, yaml_err_to_deserialize_err}
 use grammar.{BlockScalarHeader, ParserFlags}
 use parser.{parse_yaml, parse_yaml_slice, stream_yaml_events, stream_yaml_events_alloc}
-use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaField, SchemaKind, Serialize}
-use std.mem.{AllocErr, Allocator, ArenaAllocator, DefaultAllocator, FixedBufferAllocator, Layout}
+use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, OwnedDeserialize, Schema, SchemaField, SchemaKind, Serialize}
+use std.mem.{AllocErr, Allocator, ArenaAllocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, Layout}
 use std.prelude.*;
 use types.{YamlEvent, YamlNodeId, YamlOptions, on_yaml_event}
 
@@ -460,6 +460,13 @@ test yaml_allocator_arena_zero_copy_and_fixed_buffer_oom {
         let big_src = "a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7\nh: 8\ni: 9\nj: 10\n";
         let recovered = parse_node_count_fba(big_src, fba.ref).use(alloc_to_oom_handler).use(yaml_to_oom);
         expect(recovered.contains_err(OomRecoveryErr.HitOom));
+        let wire = str_to_bytes(big_src);
+        let cfg = YamlDoc<.A = FixedBufferAllocator, .allocator = fba.ref>
+            .as(ConfigLoad<.yaml>).load_config(wire.as_slice());
+        std.panic.assert(cfg.contains_err(ConfigErr.AllocFailed));
+        let doc = YamlDoc<.A = FixedBufferAllocator, .allocator = fba.ref>
+            .as(Deserialize<.yaml>).deserialize(wire.as_slice());
+        std.panic.assert(doc.contains_err(DeserializeErr.AllocFailed));
     }
 }
 
@@ -804,4 +811,71 @@ test yaml_negative_and_adversarial_rejections {
     overlong_utf8.push(0xC0u8);
     overlong_utf8.push(0xAFu8);
     expect(parse_yaml_slice(overlong_utf8.as_slice()).contains_err(YamlErr.InvalidUtf8));
+}
+
+test yaml_scratch_decoding_owns_mapping_text {
+    let input = str_to_bytes("name: alpha\n");
+    let direct = YamlDoc.as(Deserialize<.yaml>).deserialize(input.as_slice())! { _ => fail() }
+    let leaf? = direct.get_path("name") else { fail() }
+    std.panic.assert(direct.is_str_borrowed(leaf));
+    let cfg = do {
+        let local = str_to_bytes("name: alpha\n");
+        YamlDoc.as(ConfigLoad<.yaml>).load_config(local.as_slice())! { _ => fail() }
+    }
+    std.panic.assert(cfg.get_str("name") matches "alpha"?);
+    let value? = cfg.get_path("name") else { fail() }
+    std.panic.assert(not cfg.is_str_borrowed(value));
+    let detached = from_yaml_str(YamlDoc, "name: alpha\n")! { _ => fail() }
+    let owned? = detached.get_path("name") else { fail() }
+    std.panic.assert(not detached.is_str_borrowed(owned));
+    std.panic.assert(detached.get_str("name") matches "alpha"?);
+}
+
+struct BorrowedBytes {
+    data: Slice<u8>,
+}
+
+impl Deserialize<.yaml> for BorrowedBytes {
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        BorrowedBytes { data: input }
+    }
+}
+
+struct ByteCount {
+    count: usize,
+}
+
+impl Deserialize<.yaml> for ByteCount {
+    fn deserialize(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        Self.as(OwnedDeserialize<.yaml, Self>).deserialize_owned<.A = A, .allocator = allocator>(input)
+    }
+}
+
+impl OwnedDeserialize<.yaml, ByteCount> for ByteCount {
+    fn deserialize_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        ByteCount { count: input.len() }
+    }
+}
+
+test yaml_scratch_bridge_requires_an_owned_decoder {
+    inline if BorrowedBytes :- YamlDecode {
+        meta.compilation.err("an input-dependent decoder cannot read a temporary buffer")
+    }
+    let count = from_yaml_str(ByteCount, "abc")! { _ => fail() }
+    std.panic.assert_eq(count.count, 3usize);
 }

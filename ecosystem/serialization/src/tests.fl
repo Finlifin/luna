@@ -29,7 +29,7 @@ use reflect_schema.{
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, deliver_alloc}
 use std.prelude.*;
-use traits.{BatchDeserialize, CursorDeserialize, DecodeCursor, InPlaceDeserialize}
+use traits.{BatchDeserialize, CursorDeserialize, DecodeCursor, InPlaceDeserialize, ZeroCopyDeserialize}
 
 -- ============================================================================
 -- Fixture types for comptime reflection & schema tests
@@ -488,4 +488,30 @@ test {
     var bad_cursor = ByteCursor.new("1,x]");
     let bad = Digit.as(BatchDeserialize<.mock, ByteCursor>).deserialize_batch(bad_cursor.ref, budget, buf.as_slice());
     assert(bad matches error DeserializeErr.SyntaxError);
+}
+
+struct ByteView {
+    bytes: Slice<u8>,
+}
+
+impl ZeroCopyDeserialize<.bytes> for ByteView {
+    fn deserialize_borrowed(input: Slice<u8>) -> &input !DeserializeErr Self {
+        return error DeserializeErr.UnexpectedEof while input.len() == 0usize;
+        Self { bytes: input }
+    }
+}
+
+fn decode_view(input: Slice<u8>) -> &input !DeserializeErr T
+where T :- ZeroCopyDeserialize<.bytes>
+{
+    T.as(ZeroCopyDeserialize<.bytes>).deserialize_borrowed(input)
+}
+
+test zero_copy_decoder_retains_input_region {
+    var wire = Vec<u8>.new();
+    assert(decode_view<ByteView>(wire.as_slice()).contains_err(DeserializeErr.UnexpectedEof));
+    wire.push(17u8);
+    let value = decode_view<ByteView>(wire.as_slice()).unwrap();
+    assert(value.bytes.get_ref(0usize).unwrap() == wire.get_ref(0usize).unwrap());
+    assert(value.bytes.get(0usize).unwrap() == 17u8);
 }

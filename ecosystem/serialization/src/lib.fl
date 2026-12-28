@@ -36,6 +36,7 @@ pub use traits.{
     DecodeCursor,
     Deserialize,
     InPlaceDeserialize,
+    OwnedDeserialize,
     Schema,
     Serialize,
     StreamingSerialize,

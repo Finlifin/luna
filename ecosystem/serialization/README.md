@@ -19,7 +19,8 @@ Official **Tier 2 thin protocol package** defining format-parameterized serializ
 - **Runtime Traits**:
   - `Serialize<format: Symbol>` (`serialize_into` zero-allocation `ByteWriter` entry + default allocator-parameterized `serialize`)
   - `StreamingSerialize<format: Symbol>` (`begin_stream`, `step_stream`, `finish_stream`, default `write_all_stream`)
-  - `Deserialize<format: Symbol>` (allocator-parameterized `deserialize`)
+  - `Deserialize<format: Symbol>` (allocator-parameterized `deserialize`, with a result that can borrow from `input`)
+  - `OwnedDeserialize<format: Symbol, T: Type>` (`deserialize_owned` returns a value independent of `input`)
   - `ZeroCopyDeserialize<format: Symbol>` (borrowing `deserialize_borrowed`, zero allocator requirement)
   - `DecodeCursor` (optional byte-offset/remaining/EOF inspection for format cursors)
   - `CursorDeserialize<format: Symbol, Cursor: Type>` (single-pass cursor decoding with orthogonal real allocator + `DecodeBudget`)
@@ -35,6 +36,21 @@ Official **Tier 2 thin protocol package** defining format-parameterized serializ
   - `ComptimeDeserialize<format: Symbol>`
 - **Domain Attributes (`serialization.attrs`)** (plain `serialization_*` keys, zero `__flurry_*` keys):
   - `rename(wire_name)`, `skip`, `skip_if_null`, `flatten`, `untagged`, `default_with(provider_name)`, `tag_field(tag_name)`, `content_field(content_name)`
+
+## Input lifetimes
+
+Keep the source bytes alive for a result returned by generic
+`Deserialize<format>.deserialize` or `ZeroCopyDeserialize<format>.deserialize_borrowed`.
+An allocator supplies storage for computed values and escaped text. Its lifetime
+does not extend the lifetime of the original bytes.
+
+For a scratch buffer, require
+`T.as(Deserialize<format>).OwnedDecoder :- OwnedDeserialize<format, T>` and
+invoke that decoder's `deserialize_owned`. The associated decoder defaults to
+`T`, so a handwritten implementation can implement `OwnedDeserialize<format, T>`
+on `T` itself. A derivation strategy may select a separate decoder type to
+preserve its compile-time settings. The `&empty_view()` result contract
+requires the decoder to detach borrowed data before returning.
 
 ## Tier 3 Usage & Derivation Sketch
 

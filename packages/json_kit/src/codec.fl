@@ -159,7 +159,7 @@ where
 
 ^attrs.compilation.cold
 ^attrs.compilation.inline_never
-fn decode_custom_deserialize_fallback(comptime T: Type, reader: *JsonRawReader, saved_pos: *u8, depth: usize, max_depth: usize) -> !DeserializeErr T
+fn decode_custom_deserialize_fallback(comptime T: Type, reader: *JsonRawReader, saved_pos: *u8, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr T
 where
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,

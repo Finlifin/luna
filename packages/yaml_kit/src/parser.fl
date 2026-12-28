@@ -69,6 +69,7 @@ where
 
 struct YamlParser
 where
+    .own_strings: bool = false,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
@@ -82,14 +83,15 @@ where
     alias_expansions: usize,
 }
 
-impl YamlParser<.A = A, .allocator = alloc>
+impl YamlParser<.own_strings = own_strings, .A = A, .allocator = alloc>
 where
+    own_strings: bool,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
     fn new(cursor: YamlCursor, options: YamlOptions) -> &cursor Self {
-        YamlParser<.A = A, .allocator = alloc> {
+        YamlParser<.own_strings = own_strings, .A = A, .allocator = alloc> {
             cursor: cursor,
             doc: YamlDoc<.A = A, .allocator = alloc>.new(),
             options: options,
@@ -162,8 +164,20 @@ where
         self.active_anchors.clear();
     }
 
+    -- A document decoded from scratch storage must detach both mapping
+    -- keys and scalar values. Escaped and folded strings are already owned.
+    fn store_text(*self, text: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] u32 {
+        inline if own_strings {
+            if text.is_borrowed() {
+                let copy = text.try_clone()!;
+                return self.doc.push_cow_str_raw(copy);
+            }
+        }
+        self.doc.push_cow_str_raw(text)
+    }
+
     fn emit_cow_str_node(*self, cow: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] YamlNodeId {
-        let si = self.doc.push_cow_str_raw(cow)!;
+        let si = self.store_text(cow)!;
         self.emit_node(YamlNode.str_val(si), 1usize)
     }
 
@@ -586,7 +600,7 @@ where
                 let _ = explicit.set(idx, YamlEntry.new(prev.key_index().as(u32), val_id));
             },
             null => {
-                let ki = self.doc.push_cow_str_raw(key.text)!;
+                let ki = self.store_text(key.text)!;
                 explicit.try_push(YamlEntry.new(ki, val_id))!;
             },
         }
@@ -782,7 +796,7 @@ where
 pub fn parse_yaml_alloc(
     input: str,
     .options: YamlOptions = YamlOptions.default_options(),
-) -> ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
+) -> &input ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -796,7 +810,7 @@ where
 pub fn parse_yaml_slice_alloc(
     input: Slice<u8>,
     .options: YamlOptions = YamlOptions.default_options(),
-) -> ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
+) -> &input ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -804,6 +818,21 @@ where
 {
     let cursor = YamlCursor.from_slice(input)!;
     var parser = YamlParser<.A = A, .allocator = allocator>.new(cursor, options);
+    parser.parse_stream()!;
+    parser.doc
+}
+
+pub fn parse_owned_yaml_slice_alloc(
+    input: Slice<u8>,
+    .options: YamlOptions = YamlOptions.default_options(),
+) -> &empty_view() ![AllocErr, YamlErr] YamlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let cursor = YamlCursor.from_slice(input)!;
+    var parser = YamlParser<.own_strings = true, .A = A, .allocator = allocator>.new(cursor, options);
     parser.parse_stream()!;
     parser.doc
 }
@@ -817,7 +846,7 @@ where
 pub fn parse_yaml(
     input: str,
     .options: YamlOptions = YamlOptions.default_options(),
-) -> !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
+) -> &input !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -830,7 +859,7 @@ where
 pub fn parse_yaml_slice(
     input: Slice<u8>,
     .options: YamlOptions = YamlOptions.default_options(),
-) -> !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
+) -> &input !DecideAllocErr(allocator) !YamlErr YamlDoc<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

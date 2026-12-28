@@ -2,10 +2,10 @@ use builtin.fmt.{ByteWriter, Display}
 use config.{ConfigErr, ConfigLoad}
 use dom.YamlDoc;
 use emitter.{IndentedWriter, emit_yaml_doc_writer, emit_yaml_node, write_yaml_f64, write_yaml_scalar_str, write_yaml_spaces}
-use errors.{alloc_err_to_deserialize_err, deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
+use errors.{YamlErr, alloc_err_to_deserialize_err, deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
 use grammar.YamlByte;
 use parser.{parse_yaml_alloc, parse_yaml_slice_alloc}
-use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use serialization.{OwnedDeserialize, Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.string.CowStr;
@@ -15,8 +15,8 @@ use types.{YamlNodeId, YamlOptions}
     Local YAML 1.2 typed codec protocols (`YamlEncode`, `YamlDecode`) with
     structural-precision specialization:
 
-    - Precision 0 blanket bridges integrate ANY user type implementing Tier 2
-      `serialization.Serialize<.yaml>` or `serialization.Deserialize<.yaml>`.
+    - Precision 0 bridges accept `Serialize<.yaml>` for output and require
+      an owned decoder for input re-emitted through temporary storage.
     - Precision 1+ implementations provide direct encoding/decoding for Flurry
       primitives (batch-derived via internal `derive fn`), `str`, `String`,
       `CowStr`, `?T`, `Vec<T>`, and `YamlDoc`.
@@ -91,11 +91,34 @@ where
     }
 }
 
+fn read_using(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
+where
+    T: Type,
+    D :- OwnedDeserialize<.yaml, T>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    D.as(OwnedDeserialize<.yaml, T>).deserialize_owned<.A = A, .allocator = allocator>(input)
+}
+
+pub fn read_owned(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
+where
+    T :- Deserialize<.yaml>,
+    requires T.as(Deserialize<.yaml>).OwnedDecoder :- OwnedDeserialize<.yaml, T>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    read_using<T, T.as(Deserialize<.yaml>).OwnedDecoder, .A = A, .allocator = allocator>(input)
+}
+
 impl YamlDecode for T
 where
     T: Type,
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.yaml>,
+    requires T.as(Deserialize<.yaml>).OwnedDecoder :- OwnedDeserialize<.yaml, T>,
 {
     fn decode_yaml(doc: *YamlDoc<.A = DA, .allocator = da>, node_id: YamlNodeId) -> &empty_view() !DeserializeErr Self
     where
@@ -111,9 +134,9 @@ where
             _ => return error DeserializeErr.SyntaxError,
         }
         inline if std.mem.Id<da> == std.mem.Id<DefaultAllocator.default> {
-            T.as(Deserialize<.yaml>).deserialize(tmp.as_slice())
+            read_owned<T>(tmp.as_slice())
         } else {
-            T.as(Deserialize<.yaml>).deserialize<.A = DA, .allocator = da>(tmp.as_slice())! {
+            read_owned<T, .A = DA, .allocator = da>(tmp.as_slice())! {
                 AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
                 AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
             }
@@ -592,14 +615,14 @@ where
     deliver_domain_alloc<allocator>(SerializeErr, to_yaml_string_alloc<.A = A, .alloc = allocator>(value, indent, max_depth))
 }
 
-fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+fn from_yaml_str_alloc(comptime T: Type, input: str, options: YamlOptions) -> &empty_view() ![AllocErr, YamlErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
+    let doc = parse_yaml_alloc<.A = A, .allocator = allocator>(input, .options = options)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
     T.decode_yaml(doc.ref, root)
 }
@@ -613,24 +636,24 @@ pub fn from_yaml_str(
         resolve_merge_keys: true,
         allow_duplicate_keys: false,
     },
-) -> !DecideAllocErr(allocator) !DeserializeErr T
+) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_str_alloc<.A = A, .allocator = allocator>(T, input, options))
+    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_str_alloc<.A = A, .allocator = allocator>(T, input, options).use(yaml_err_to_deserialize_err))
 }
 
-fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> ![AllocErr, DeserializeErr] T
+fn from_yaml_slice_alloc(comptime T: Type, input: Slice<u8>, options: YamlOptions) -> &empty_view() ![AllocErr, YamlErr, DeserializeErr] T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let doc = parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options).use(yaml_err_to_deserialize_err)!;
+    let doc = parse_yaml_slice_alloc<.A = A, .allocator = allocator>(input, .options = options)!;
     let root? = doc.root_id() else { return error DeserializeErr.UnexpectedEof; }
     T.decode_yaml(doc.ref, root)
 }
@@ -644,12 +667,12 @@ pub fn from_yaml_slice(
         resolve_merge_keys: true,
         allow_duplicate_keys: false,
     },
-) -> !DecideAllocErr(allocator) !DeserializeErr T
+) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr T
 where
     requires T :- YamlDecode,
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_slice_alloc<.A = A, .allocator = allocator>(T, input, options))
+    deliver_domain_alloc<allocator>(DeserializeErr, from_yaml_slice_alloc<.A = A, .allocator = allocator>(T, input, options).use(yaml_err_to_deserialize_err))
 }

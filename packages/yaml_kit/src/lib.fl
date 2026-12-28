@@ -44,6 +44,7 @@ pub use serialization.{
     ComptimeSchemaFieldOps,
     Deserialize,
     DeserializeErr,
+    OwnedDeserialize,
     Schema,
     SchemaErr,
     SchemaField,
