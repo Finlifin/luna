@@ -752,6 +752,34 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    -- A pure projection can remove the last open component of an
+    -- aggregate. Preserve this boundary even when the enclosing staged
+    -- computation is an ordinary comptime call. The structural VM admits
+    -- no effects or open identity observations, and only a fully closed
+    -- result can replace the original call.
+    fn closed_projection(*self, n: HirNode, call: ExprId, mark: luna_body_ir.BodyMark) -> ?ExprId {
+        let t = self.value_type(call);
+        return null while t.has_runtime_env() or not luna_pool.all_closed(fc.pool, [t.core].as_slice())
+            or (fc.pool.tag_of(t.core) matches .contextual_code or .code_pattern);
+        var bindings = Vec<ExprId>.new();
+        let body = self.unit.*.body.body;
+        return null while not open_comptime_call(fc, body, mark, bindings.ref)
+            or not structural_inputs(fc, body, mark);
+        let before = self.unit.*.body.checkpoint();
+        let root = self.finish_steps(n, bindings.as_slice(), call)! {
+            _ => {
+                self.unit.*.body.rollback(before);
+                return null;
+            },
+        }
+        let result = self.structural_term(root, mark);
+        self.unit.*.body.rollback(before);
+        let folded? = result else { return null; }
+        return null while not luna_pool.all_closed(fc.pool, [folded].as_slice());
+        self.unit.*.body.rollback(mark);
+        self.emit(n, RawOp.comptime_value, folded.raw_u32().as(u64), t)
+    }
+
     fn fold_call(
         *self,
         n: HirNode,

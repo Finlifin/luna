@@ -2941,6 +2941,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let call =
             self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
+        if self.staging.* and comptime_call and not self.checking_inline.* and self.quote_scope.*.is_none() {
+            if target_decl is declared? do {
+                if sigs.is_pure_comptime_decl(fc, declared) {
+                    if self.closed_projection(n, call, mark) is value? do { return value; }
+                }
+            }
+        }
         if self.phase() == .runtime_phase and comptime_call {
             return self
                 .fold_call(
