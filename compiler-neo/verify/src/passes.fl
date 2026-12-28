@@ -3,7 +3,7 @@
 
     核心不变量（对齐 `docs/compilation/fcu-architecture/04-downstream-no-package.md`）：
     - 调用公开函数 / trait 方法 / case 视图时**仅读 callee 的 `DeclSig`**，绝不等待 callee 的 `FnVerify`。
-    - 同模块私有互递归函数经 `graph_kit` 局部 Tarjan SCC 发现并运行单调 Kleene 不动点（上限 16 轮）。
+    - 同模块私有互递归函数经 `graph_kit` 局部 Tarjan SCC 发现并运行单调 Kleene 不动点（按实际读取版本重算，限制每份摘要的事实规模）。
     - 资源分类与 Drop witness 100% 消费 `BodyIr.witnesses` 与 `luna_resolution.classify_resource_traits`，
       彻底根除 Stage-0 `fcu_verify/src/provider.rs` 的双份 `default_is_copy*` 与 `nominal_drop_method` 重查。
     - 聚合字段按**逆声明顺序**生成 `CleanupSite`，自定义 `Drop.drop(*self)` 先于字段析构执行。
@@ -17,7 +17,11 @@ use luna_pool.TermId;
 use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 
+-- Preserved for callers that report the historical round budget.
 pub const MAX_SCC_FIXPOINT_ROUNDS: u32 = 16u32;
+
+-- Use the same storage budget as the per-body memory graph.
+pub const MAX_SCC_SUMMARY_ENTRIES: usize = 65536usize;
 
 pub spec fn fcu_verify_outcomes(fc: *Fcu) -> MemoryEffect =
     modify(fc) and kill(fc.pool.intern_view(), fc.pool.bindings_view()) and io_effect();

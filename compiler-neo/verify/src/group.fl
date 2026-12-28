@@ -10,7 +10,7 @@ use luna_fcu.{BodyRead, BodySource, Fcu, PerThread}
 use luna_hir.FileHir;
 use luna_resolution.{BodyAssumptions, ImplOverlay}
 use oracle.{Behavior, Draft, Oracle}
-use passes.{MAX_SCC_FIXPOINT_ROUNDS, VerifyErr, VerifyOutput, pt_verify_outcomes}
+use passes.{MAX_SCC_SUMMARY_ENTRIES, VerifyErr, VerifyOutput, pt_verify_outcomes}
 use pipeline.{
     LocalEvidence,
     body_has_effect_or_ptr_capture,
@@ -254,6 +254,23 @@ struct Wave {
     defer_checks: bool,
 }
 
+-- The summary is private until sealing. A rejected join cannot expose
+-- an incomplete footprint to a caller outside the failed component.
+fn merge_summary(
+    current: *Draft,
+    next: *Draft,
+    .limit: usize = MAX_SCC_SUMMARY_ENTRIES,
+) -> !VerifyErr bool {
+    return false while not current.join(next);
+
+    -- Captures and behavior are finite bitsets. Recursive stack bounds
+    -- are unbounded from the first pass. Bound growth in the two sets
+    -- that can acquire new facts during specialization across an edge.
+    return error VerifyErr.SccBudgetExceeded while current.facts.len() > limit
+        or current.required_callbacks.len() > limit;
+    true
+}
+
 impl Wave {
     fn enqueue(*self, index: usize, step: Step) {
         self
@@ -293,20 +310,19 @@ impl Wave {
         var versions = Vec<usize>.new();
         var layers = Vec<usize>.new();
         var batches = Vec<Vec<usize>>.new();
-        var epoch = 0usize;
-        var rounds = Vec<u32>.new();
+        -- A member observes the version before its batch is dispatched.
+        -- A later join in that batch is therefore a back edge too.
+        var epoch = 1usize;
+        var observed = Vec<usize>.new();
         for _ in 0usize..self.members.len() {
             failed.push(false);
             versions.push(0usize);
+            observed.push(0usize);
             layers.push(0usize);
-        }
-        for _ in 0usize..order.len() {
-            rounds.push(0u32);
         }
         var completed = 0usize;
         var active = Vec<usize>.new();
         while not plan.ready.is_empty() {
-            epoch += 1usize;
             active.clear();
             active.append(plan.ready);
             for i in 0usize..active.len() {
@@ -324,7 +340,7 @@ impl Wave {
                     -- First discover actual reads in parallel. On subsequent
                     -- visits, respect the component's DeclId order for reads
                     -- of an earlier member. Independent bodies share a batch.
-                    item.dirty.* = rounds[index].* == 0u32;
+                    item.dirty.* = observed[k].* == 0usize;
                     let level = if item.dirty.* {
                         0usize
                     } else {
@@ -353,13 +369,14 @@ impl Wave {
                     -- A new dynamic edge takes effect no later than next round.
                     item.dirty.* =
                         item.dirty.*
-                            or reads_changed(item.reads.as_slice(), versions.as_slice(), epoch - 1usize)
-                            or reads_changed(item.reads.as_slice(), versions.as_slice(), epoch);
+                            or reads_changed(item.reads.as_slice(), versions.as_slice(), observed[k].*);
                     if item.dirty.* {
+                        observed.set(k, epoch);
                         self.enqueue(k, .infer);
                     }
                 }
                 self.dispatch()#!;
+                epoch += 1usize;
 
                 -- The oracle is immutable for the duration of a dispatch.
                 -- Drafts remain private until the whole SCC is certified.
@@ -367,7 +384,13 @@ impl Wave {
                     let k = batch[j].*;
                     continue while not self.members[k].dirty.* or self.members[k].failure.*.is_some();
                     let draft = self.members[k].draft.take().ok_or(VerifyErr.CfgMalformed)!;
-                    if self.oracle.*.table[k].join(draft.ref) {
+                    let changed = merge_summary(self.oracle.*.table[k], draft.ref)! {
+                        err => {
+                            self.members[k].failure.* = err;
+                            continue;
+                        },
+                    }
+                    if changed {
                         versions.set(k, epoch);
                     }
                 }
@@ -386,23 +409,27 @@ impl Wave {
                         }
                     }
                 }
-                if not failed[first].* {
-                    var changed = false;
+                if not failed[first].* and component.cyclic.* {
+                    -- A changed callee consumed by a later batch needs no
+                    -- replay. Requeue only if a recorded read is still stale.
+                    -- Newly discovered edges are included in the same check.
+                    var stale = false;
                     for j in 0usize..component.members.len() {
                         let k = component.members[j].*;
-                        if versions[k].* == epoch {
-                            changed = true;
+                        if
+                            reads_changed(
+                                self.members[k].reads.as_slice(),
+                                versions.as_slice(),
+                                observed[k].*,
+                            )
+                        {
+                            stale = true;
                             break;
                         }
                     }
-                    rounds[index].* += 1u32;
-                    if component.cyclic.* and changed {
-                        if rounds[index].* < MAX_SCC_FIXPOINT_ROUNDS {
-                            plan.ready.push(index);
-                            continue;
-                        }
-                        self.members[first].failure.* = VerifyErr.SccBudgetExceeded;
-                        component.mark(failed.ref);
+                    if stale {
+                        plan.ready.push(index);
+                        continue;
                     }
                 }
                 plan.finish(index);
@@ -609,7 +636,7 @@ fn read_level(reads: Slice<usize>, layers: Slice<usize>) -> usize {
 
 fn reads_changed(reads: Slice<usize>, versions: Slice<usize>, epoch: usize) -> bool {
     for i in 0usize..reads.len() {
-        return true while versions[reads[i].*].* == epoch;
+        return true while versions[reads[i].*].* > epoch;
     }
     false
 }
@@ -626,7 +653,37 @@ test cyclic_inference_tracks_exact_draft_reads {
     var versions = Vec<usize>.new();
     versions.push(1usize);
     versions.push(2usize);
-    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 1usize));
+    std.panic.assert(reads_changed(log.as_slice(), versions.as_slice(), 1usize));
+    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 2usize));
+    versions.set(0usize, 3usize);
+    std.panic.assert(not reads_changed(log.as_slice(), versions.as_slice(), 2usize));
+    versions.set(1usize, 4usize);
     std.panic.assert(reads_changed(log.as_slice(), versions.as_slice(), 2usize));
     std.panic.assert(table.reads.is_none());
+}
+
+test cyclic_inference_bounds_distinct_facts_and_callbacks_not_replays {
+    var current = Draft.seed();
+    var incoming = Draft.seed();
+    let place = places.Place { root: .param, ordinal: 0u32 }
+    incoming.facts.push(places.Fact { action: .read, place: place });
+    incoming.required_callbacks.push(callbacks.Requirement { ordinal: 1u32, kind: .repeatable });
+    std.panic.assert(merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap());
+    std.panic.assert(not merge_summary(current.ref, incoming.ref, .limit = 1usize).unwrap());
+    var other = Draft.seed();
+    std.panic.assert(merge_summary(other.ref, incoming.ref, .limit = 1usize).unwrap());
+    incoming.facts.push(places.Fact { action: .write, place: place });
+    std
+        .panic
+        .assert(
+            merge_summary(current.ref, incoming.ref, .limit = 1usize)
+                matches error VerifyErr.SccBudgetExceeded,
+        );
+    var calls = Draft.seed();
+    calls.required_callbacks.push(callbacks.Requirement { ordinal: 2u32, kind: .repeatable });
+    std
+        .panic
+        .assert(
+            merge_summary(other.ref, calls.ref, .limit = 1usize) matches error VerifyErr.SccBudgetExceeded,
+        );
 }

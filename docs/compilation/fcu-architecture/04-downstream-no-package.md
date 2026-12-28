@@ -300,6 +300,8 @@ pt.ensure_fn_verify(key: VerifyKey) -> Result<FnSummaryId, DiagId>:
 
 #### Local Tarjan SCC Fixed-Point (Strictly for Mutually Recursive Private Functions)
 
+The 16-round fallback below describes the Rust Stage-0 verifier. The [Neo verifier](../../../compiler-neo/docs/design/06-performance-repair-plan.md) tracks the snapshot reads of each member and bounds the size of its monotone draft. It rejects summary overflow before the group can publish.
+
 For the ~98% of functions that are either acyclic or have public boundaries, `FnVerify` runs **once in a single pass** with zero iteration. For mutually recursive private functions (e.g. a recursive descent parser pair `parse_value` <-> `parse_array` in the same module):
 
 1. **SCC Discovery:** Starting from the cycle-forming edge, run Tarjan's SCC over the module-local private call graph (reading only lightweight `BodyIr::direct_callees` slices — O(|SCC|), typically 2–6 functions).

@@ -114,8 +114,11 @@ test earlier_callee_updates_flow_through_a_reverse_ring_in_one_round {
     std.panic.assert_eq(recursive(32usize, true, .reverse = true).unwrap(), 32usize);
 }
 
-test private_summary_fixpoint_has_strict_round_budget {
-    std.panic.assert(recursive(18usize, true) matches error VerifyErr.SccBudgetExceeded);
+test late_callee_updates_propagate_across_long_recursive_rings {
+    -- The same effect crosses more than sixteen back edges in DeclId
+    -- order. Every caller must still publish it and stay nonterminating.
+    std.panic.assert_eq(recursive(18usize, true).unwrap(), 18usize);
+    std.panic.assert_eq(recursive(32usize, true).unwrap(), 32usize);
 }
 
 test pure_declaration_rejects_reads_from_mutable_storage {
