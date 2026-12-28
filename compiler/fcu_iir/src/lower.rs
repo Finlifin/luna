@@ -7551,16 +7551,11 @@ impl<'a> UnitLowerer<'a> {
                     && (self.body.ty(left).core == TermId::TYPE
                         || self.body.ty(right).core == TermId::TYPE)
                 {
-                    if let (Some(lt), Some(rt)) = (
-                        self.extract_comptime_arg_term(left),
-                        self.extract_comptime_arg_term(right),
-                    ) {
-                        let lc = self.subst_term_concrete(lt);
-                        let rc = self.subst_term_concrete(rt);
-                        let eq = lc == rc;
-                        let res = if op == body_ir::IntegerOp::Equal { eq } else { !eq };
-                        return Ok(self.unit.push_inst(IirOp::LitBool, res as u64, ty, span));
-                    }
+                    let eq = self.compare_type_operands(left, right).ok_or_else(|| {
+                        self.emit_lower_error(span, "unresolved type comparison")
+                    })?;
+                    let res = if op == body_ir::IntegerOp::Equal { eq } else { !eq };
+                    return Ok(self.unit.push_inst(IirOp::LitBool, res as u64, ty, span));
                 }
                 let is_cmp_op = matches!(
                     op,
@@ -7616,13 +7611,10 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::ScalarEq(l, r) | ExprView::TemplateEq(l, r) => {
                 if self.body.ty(l).core == TermId::TYPE || self.body.ty(r).core == TermId::TYPE {
-                    if let (Some(lt), Some(rt)) = (
-                        self.extract_comptime_arg_term(l),
-                        self.extract_comptime_arg_term(r),
-                    ) {
-                        let eq = self.subst_term_concrete(lt) == self.subst_term_concrete(rt);
-                        return Ok(self.unit.push_inst(IirOp::LitBool, eq as u64, ty, span));
-                    }
+                    let eq = self.compare_type_operands(l, r).ok_or_else(|| {
+                        self.emit_lower_error(span, "unresolved type comparison")
+                    })?;
+                    return Ok(self.unit.push_inst(IirOp::LitBool, eq as u64, ty, span));
                 }
                 self.lower_cmp(ScalarCmpOp::Eq, l, r, ty, span)
             }
@@ -8059,11 +8051,10 @@ impl<'a> UnitLowerer<'a> {
                 self.lower_type_layout_query(query, subj, None, ty, span)
             }
             ExprView::TypeEqual(l, r) => {
-                let lt = self.extract_type_operand(l);
-                let rt = self.extract_type_operand(r);
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::LitBool, (lt == rt) as u64, ty, span))
+                let eq = self.compare_type_operands(l, r).ok_or_else(|| {
+                    self.emit_lower_error(span, "unresolved type comparison")
+                })?;
+                Ok(self.unit.push_inst(IirOp::LitBool, eq as u64, ty, span))
             }
             ExprView::NamedField { value, name } => {
                 let raw_val_ty = self.subst_type_ref_concrete(self.body.ty(value)).core;
@@ -11146,6 +11137,24 @@ impl<'a> UnitLowerer<'a> {
                 .unit
                 .push_inst(IirOp::LitConstTerm, concrete.0 as u64, ty, span)),
         }
+    }
+
+    /// Holes are local to each operand's environment. Resolve both
+    /// operands in a common alpha scope before comparing their cores.
+    fn compare_type_operands(&self, left: ExprId, right: ExprId) -> Option<bool> {
+        let operand = |expr| {
+            let ty = match self.body.expr_view(expr) {
+                ExprView::TypeValue(tr)
+                | ExprView::ComptimeValue(tr)
+                | ExprView::StagedValue(tr) => tr,
+                _ => TypeRef::from_closed(self.extract_comptime_arg_term(expr)?),
+            };
+            Some(self.subst_type_ref_concrete(ty))
+        };
+        let lhs = operand(left)?;
+        let rhs = operand(right)?;
+        let mut scope = semantic_pool::OpenInstanceCanonicalizer::new(&self.fcu.pool, self.tid);
+        Some(scope.canon_type_ref(lhs) == scope.canon_type_ref(rhs))
     }
 
     fn extract_type_operand(&self, expr: ExprId) -> TermId {

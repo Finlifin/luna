@@ -1365,3 +1365,23 @@ fn main() -> i32 {
 "#;
     assert_runs_same_at_o0_and_o2("ordinary_generic_input_identity", src, 0);
 }
+
+#[test]
+fn local_type_values_preserve_quoted_identities() {
+    let src = r#"
+struct Packet where quote origin: lift *u32 {
+    value: u32,
+}
+
+fn main() -> i32 {
+    let x = 7u32;
+    let y = 7u32;
+    if Packet<x.ref> == Packet<y.ref> { return 1i32; }
+    if Packet<x.ref> != Packet<x.ref> { return 2i32; }
+    if ?Packet<x.ref> == ?Packet<y.ref> { return 3i32; }
+    if *Packet<x.ref> != *Packet<x.ref> { return 4i32; }
+    0i32
+}
+"#;
+    assert_runs_same_at_o0_and_o2("local_type_value_identity", src, 0);
+}

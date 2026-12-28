@@ -2839,10 +2839,11 @@ fn elaborate_expr_guarded(
         OwnedExprKind::Application(callee, args)
         | OwnedExprKind::ExtendedApplication(callee, args)
         | OwnedExprKind::NFApplication(callee, args) => {
-            let is_nf_app = matches!(expr.kind, OwnedExprKind::NFApplication(..));
-            if is_nf_app {
-                check_type_quote_paths(exec, elab, file, expr_id)?;
-            }
+            let nf_inputs = if matches!(expr.kind, OwnedExprKind::NFApplication(..)) {
+                Some(check_type_quote_paths(exec, elab, file, expr_id)?)
+            } else {
+                None
+            };
             elaborate_call_expr(
                 exec,
                 elab,
@@ -2850,7 +2851,7 @@ fn elaborate_expr_guarded(
                 *callee,
                 args,
                 expected,
-                is_nf_app,
+                nf_inputs.as_deref(),
                 matches!(expr.kind, OwnedExprKind::ExtendedApplication(..)),
                 span,
             )
@@ -4303,10 +4304,10 @@ fn elaborate_expr_guarded(
         OwnedExprKind::TyPtr(inner) | OwnedExprKind::TyOptional(inner) => {
             let scope = current_type_scope(elab);
             let ty_ty = TypeRef::from_closed(TermId::TYPE);
-            let static_ty = eval_type_expr(exec, elab.pt, file, expr_id, &scope).ok();
+            let static_ty = eval_scoped_type_inputs(exec, elab, file, expr_id, &scope).ok();
             let needs_dynamic = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && static_ty
-                    .is_none_or(|t| crate::sigs::term_contains_any_marker(elab.pool(), t, 0));
+                    .is_none_or(|t| crate::sigs::term_contains_any_marker(elab.pool(), t.core, 0));
             if needs_dynamic {
                 let (inner_e, _) = elaborate_expr(exec, elab, file, *inner, Some(ty_ty))?;
                 let op = if matches!(expr.kind, OwnedExprKind::TyPtr(_)) {
@@ -4319,11 +4320,9 @@ fn elaborate_expr_guarded(
             } else {
                 let t = match static_ty {
                     Some(t) => t,
-                    None => eval_type_expr(exec, elab.pt, file, expr_id, &scope)?,
+                    None => eval_scoped_type_inputs(exec, elab, file, expr_id, &scope)?,
                 };
-                let e = elab
-                    .body
-                    .emit_type_value(TypeRef::from_closed(t), ty_ty, range);
+                let e = elab.body.emit_type_value(t, ty_ty, range);
                 Ok((e, ty_ty))
             }
         }
@@ -4346,11 +4345,9 @@ fn elaborate_expr_guarded(
         | OwnedExprKind::TySelf
         | OwnedExprKind::Builtin(_) => {
             let scope = current_type_scope(elab);
-            let t = eval_type_expr(exec, elab.pt, file, expr_id, &scope)?;
+            let t = eval_scoped_type_inputs(exec, elab, file, expr_id, &scope)?;
             let ty_ty = TypeRef::from_closed(TermId::TYPE);
-            let e = elab
-                .body
-                .emit_type_value(TypeRef::from_closed(t), ty_ty, range);
+            let e = elab.body.emit_type_value(t, ty_ty, range);
             Ok((e, ty_ty))
         }
         OwnedExprKind::Attributed(attr_expr, target_expr) => {
@@ -12079,10 +12076,11 @@ fn elaborate_call_expr(
     callee_id: OwnedExprId,
     args: &[OwnedArg],
     expected: Option<TypeRef>,
-    is_nf_app: bool,
+    nf_inputs: Option<&[OwnedExprId]>,
     is_extended: bool,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    let is_nf_app = nf_inputs.is_some();
     let range = UnitElab::to_range(span);
 
     // Extended call chained onto a positional call (`StaticLink("m") { sin: fn(f64) -> f64 }`,
@@ -12152,7 +12150,7 @@ fn elaborate_call_expr(
                 *inner_callee,
                 &combined_args,
                 expected,
-                false,
+                None,
                 false,
                 span,
             );
@@ -15163,7 +15161,16 @@ fn elaborate_call_expr(
                         .emit_normal_form_type(decl, &nf_inputs, None, ty_ty, range);
                     return Ok((e, ty_ty));
                 }
-                let scope = current_type_scope(elab);
+                // Bind explicit quotes before resolving the cores. The
+                // environment belongs to this type value, even when the
+                // value occurs as an operand rather than an annotation.
+                let mut scope = current_type_scope(elab);
+                let runtime_inputs = nf_inputs.unwrap_or_default();
+                let env = if runtime_inputs.is_empty() {
+                    fcu::RuntimeEnvId::EMPTY
+                } else {
+                    runtime_env_for_type_inputs(elab, file, runtime_inputs, None, Some(&mut scope))?
+                };
                 let mut raw_args =
                     SmallVec::<[crate::sigs::RawTypeArg; 8]>::with_capacity(args.len());
                 for a in args {
@@ -15210,9 +15217,15 @@ fn elaborate_call_expr(
                     elab.file,
                     span,
                 )?;
-                let e = elab
-                    .body
-                    .emit_type_value(TypeRef::from_closed(term), ty_ty, range);
+                let value = if term_contains_hole(elab.pool(), term, 0) {
+                    TypeRef::new(term, env)
+                } else {
+                    TypeRef::from_closed(term)
+                };
+                if !runtime_inputs.is_empty() {
+                    check_local_carriers(exec, elab, file, runtime_inputs, value)?;
+                }
+                let e = elab.body.emit_type_value(value, ty_ty, range);
                 return Ok((e, ty_ty));
             }
         }
@@ -36030,13 +36043,13 @@ fn check_type_quote_paths(
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     ty: OwnedExprId,
-) -> ElabResult<()> {
+) -> ElabResult<SmallVec<[OwnedExprId; 4]>> {
     let mut deps = SmallVec::new();
     collect_type_expr_runtime_args(exec, elab, file, ty, &mut deps);
-    for dep in deps {
+    for &dep in &deps {
         checked_quote_local(elab, file, dep)?;
     }
-    Ok(())
+    Ok(deps)
 }
 
 fn extract_runtime_identity_of_expr(
