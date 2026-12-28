@@ -3740,7 +3740,12 @@ fn projected_owned_buffers(
             or not direct_owned_buffer(fc, body, direct, left.ref, dt);
     }
     return false while left.elems.len() != 1usize;
-    return true while direct.root == .stack and owned_element_chain(fc, body, nested, dt, scope);
+    -- The other owner can itself be a local aggregate. Its allocation
+    -- chain must be independent of this stack slot at the root and own
+    -- each successive payload, including the last projected buffer.
+    let distinct_local = nested.root == .stack and nested.ordinal != direct.ordinal;
+    return true while direct.root == .stack
+        and owned_element_chain(fc, body, nested, dt, scope, .allow_stack = distinct_local);
     var right = PlaceStorage {}
     return false while not projected_owned_storage(fc, body, nested, dt, scope, right.ref);
     -- This compares two complete allocation descriptors, not an arbitrary
@@ -4984,6 +4989,22 @@ fn check_payload_projection(direct: bool) {
                 )
                 .unwrap();
     }
+    let locals = [owner, level, pool.alloc_term(.pointer, level.raw_u32())];
+    for i in 0usize..locals.len() {
+        let _ =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: luna_base.SymId.empty,
+                        ty: TypeRef.pure_core(locals[i].*),
+                        is_param: false,
+                        is_mutable: true,
+                        is_comptime: false,
+                        is_env_param: false,
+                    }
+                )
+                .unwrap();
+    }
     let root = b.push_expr(.unit, 0u64, TypeRef.pure_core(TermId.ty_void));
     let body = b.finish(root).unwrap();
     let target = payload.project(1u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
@@ -4999,6 +5020,16 @@ fn check_payload_projection(direct: bool) {
     std.panic.assert(fc.decls.set_contract(allocation, whole.as_slice()));
     std.panic.assert_eq(owned_element_chain(fc, body.ref, target, drop, null), direct);
     std.panic.assert_eq(owned_element_chain(fc, body.ref, chain, drop, null), direct);
+    let single = receiver_addr.rebase(Place { root: .stack, ordinal: 4u32 }, site).unwrap();
+    let local = chain.rebase(Place { root: .stack, ordinal: 5u32 }, site).unwrap();
+    let pointer = chain.rebase(Place { root: .stack, ordinal: 6u32 }, site).unwrap();
+    std
+        .panic
+        .assert_eq(distinct_stack_owning_buffers(fc, body.ref, single, local, .drop_trait = drop), direct);
+    std
+        .panic
+        .assert_eq(distinct_stack_owning_buffers(fc, body.ref, local, single, .drop_trait = drop), direct);
+    std.panic.assert(not distinct_stack_owning_buffers(fc, body.ref, single, pointer, .drop_trait = drop));
     std.panic.assert(not owned_element_chain(fc, body.ref, chain, destructor, null));
     std.panic.assert(projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
     std.panic.assert(storage.traversed_non_owning);

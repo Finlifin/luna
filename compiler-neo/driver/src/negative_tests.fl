@@ -144,6 +144,23 @@ test stored_record_effects_select_the_original_operand_and_preserve_its_address 
     );
 }
 
+test a_local_owner_is_separate_from_another_locals_owned_payload {
+    let prefix =
+        "use std.prelude.*; struct Entry { bytes: Vec<u8> } "
+        "struct Directory { entries: Vec<Entry> } impl Directory { "
+        "spec fn storage(*self) -> MemoryView { self.entries.elements().bytes.buffer() } "
+        "fn first(*self) -> &self.storage() Slice<u8> { self.entries[0usize].bytes.as_slice() } } "
+        "fn consume(data: Slice<u8>, dir: *Directory) -> usize "
+        "where requires separated(data, dir.storage()) { "
+        "let n = data.len(); dir.entries[0usize].bytes.push(1u8); n } "
+        "fn run() -> usize { var dir = Directory { entries: Vec<Entry>.new() } "
+        "dir.entries.push(Entry { bytes: Vec<u8>.new() }); "
+        "var input = Vec<u8>.new(); input.push(42u8); consume(";
+    let invalid = std.fmt.format("{}{}", prefix, "dir.first(), dir.ref) }");
+    let valid = std.fmt.format("{}{}", prefix, "input.as_slice(), dir.ref) }");
+    repair(7307u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test a_captured_descriptor_distinguishes_storage_from_its_generic_argument {
     let prefix = "use std.prelude.*; struct Counter where T { address: usize, len: usize } ";
     let body =
