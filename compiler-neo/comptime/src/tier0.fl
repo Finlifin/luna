@@ -379,7 +379,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
     }
 
-    -- A scalar query can observe type identities, never their runtime
+    -- A scoped query can observe type identities, never their runtime
     -- carriers. Alpha-rename every operand into one namespace for this
     -- evaluation. No slot number escapes into bytecode or the result.
     fn project(*self, id: ExprId) -> !ComptimeErr lower.Step {

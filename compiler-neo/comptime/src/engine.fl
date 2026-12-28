@@ -193,8 +193,10 @@ pub fn scoped_scalar(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
 pub fn scoped_result(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
     return true while scoped_scalar(pool, ty);
     return false while ty.has_runtime_env();
-    return false while ty.core != TermId.ty_object
-        and not (pool.tag_of(ty.core) matches .record or .nominal);
+    if ty.core != TermId.ty_object {
+        let tag = pool.tag_of(ty.core);
+        return false while not (tag matches .record or .nominal_nullary or .nominal or .normal_form_type);
+    }
     luna_pool.all_closed(pool, [ty.core].as_slice())
 }
 

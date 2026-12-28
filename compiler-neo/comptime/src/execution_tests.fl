@@ -1419,8 +1419,23 @@ test scoped_queries_compare_types_without_exporting_local_origins {
     let opened = [BodyOperand.symbol(key), .expr(a)];
     let valid = b.packet_expr(.object, .word(1u32), closed.as_slice(), object).unwrap();
     let invalid = b.packet_expr(.object, .word(1u32), opened.as_slice(), object).unwrap();
+    -- A non-generic nominal and a sequence with a normal-form head
+    -- follow the same closed-result rule as anonymous records.
+    let marker = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, 17u32);
+    let tag = b.push_expr(.variant_unit, pack2(17u32, 2u32), ty(marker));
+    let head = DeclId.new(18u32).unwrap();
+    let batch = pool.application(.normal_form_type, head, [TermId.ty_type].as_slice());
+    let item = b.push_expr(.type_value, TermId.ty_bool.raw_u32().as(u64), t);
+    let ok =
+        b.packet_expr(.type_list, .word(1u32), [BodyOperand.expr(item)].as_slice(), ty(batch)).unwrap();
+    let bad = b.packet_expr(.type_list, .word(1u32), [BodyOperand.expr(a)].as_slice(), ty(batch)).unwrap();
     let body = b.finish(same).unwrap();
     let scope = [a, b0, b1];
+    let _ = evaluate_query(pool.ref, body.ref, tag, scope.as_slice()).unwrap();
+    let _ = evaluate_query(pool.ref, body.ref, ok, scope.as_slice()).unwrap();
+    std
+        .panic
+        .assert(evaluate_query(pool.ref, body.ref, bad, scope.as_slice()) matches error .EscapingReference);
     let record = evaluate_query(pool.ref, body.ref, valid, scope.as_slice()).unwrap();
     std.panic.assert_eq(pool.extra_word(record, 2usize), TermId.val_true.raw_u32());
     std

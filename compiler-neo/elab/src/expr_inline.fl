@@ -633,7 +633,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     mark,
                     bindings.ref,
                     .selector = true,
-                    .scope = if luna_comptime.scoped_scalar(fc.pool, expr_ty) { types.ref } else { null },
+                    .scope = if luna_comptime.scoped_result(fc.pool, expr_ty) { types.ref } else { null },
                     .normalized = self.unit.*.normalized_instance.*,
                 )
         {
@@ -1975,6 +1975,26 @@ test scoped_type_queries_freeze_text_before_the_selector_frame_ends {
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.residual_comptime));
+}
+
+test scoped_nominal_selectors_compare_distinct_local_addresses {
+    var code = 0u16;
+    let source =
+        "struct Token where quote p: lift *u32 {} "
+        "struct Policy { same: bool } "
+        "pure comptime fn policy(a:Type, b:Type) -> Policy { Policy { same: a == b } } "
+        "fn run() -> u32 { let x = 0u32; let y = 0u32; "
+        "inline if policy(Token<x.ref>, Token<y.ref>) is Policy { same: true } do { "
+        "1u32 } else { 2u32 } }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+    var selected = false;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.lit_u64 and body.data_slice()[i].* == 2u64 {
+            selected = true;
+        }
+    }
+    std.panic.assert(selected);
 }
 
 test open_nominal_is_byte_packed_folds_in_inline_if {
