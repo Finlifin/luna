@@ -130,6 +130,9 @@ impl Slot {
         edge: cfg.EdgeKind,
     ) -> Tuple<State, ?EdgeConsume> {
         let base = self.incoming(id, outgoing, edge);
+        -- Specification matches observe a payload. Keep the initialization
+        -- and guard state above, but acquire no ownership on the arm edge.
+        return (base, null) while self.observational;
         if base != State.absent {
             if program.consumes_on_edge(graph, self.local, self.field, id, to_id, edge) is consumed? do {
                 return (State.absent, consumed);

@@ -2062,6 +2062,16 @@ test immediate_reload_retains_the_selected_payload_origin {
     repair(7304u16, bad.as_str(), ok.as_str());
 }
 
+test spec_matches_observe_while_runtime_matches_consume {
+    let head = "struct Item { ptr: *u32 } enum Choice { a(Item), b(Item), } ";
+    let body =
+        "fn inspect(c: Choice) -> u32 { let p = c match { .a(x) => x.ptr, .b(x) => x.ptr, } "
+        "let q = c match { .a(y) => y.ptr, .b(y) => y.ptr, } p.* + q.* }";
+    let invalid = assemble(head, "", body);
+    let valid = assemble(head, "spec ", body);
+    repair(7401u16, invalid.as_str(), valid.as_str());
+}
+
 test a_match_arm_may_forward_another_view_of_the_selected_field {
     let api =
         "struct Desc { data:*u32, other:*u32, } struct Item { desc:*Desc, } "
