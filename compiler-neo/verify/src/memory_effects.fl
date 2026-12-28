@@ -3851,15 +3851,36 @@ impl InstanceBindings {
             if atom.is_global() {
                 return p.rebase(Place { root: .global, ordinal: atom.payload_a }, id);
             }
-            return p while atom.kind != .rigid_param
-                or atom.payload_a != body.owner.*.raw_u32()
-                or atom.payload_b.as(usize) >= body.env_params_slice().len();
-            return p.rebase(Place { root: .env_param, ordinal: atom.payload_b }, id);
+            return self.representative(pool, body, p, id, atom);
         }
         return p while p.root != .env_param or self.runtime.is_empty();
         let atom? = pool.env_atom(self.runtime.*, p.ordinal.as(usize)) else { return p; }
-        return p while not atom.is_global();
-        p.rebase(Place { root: .global, ordinal: atom.payload_a }, id)
+        if atom.is_global() {
+            return p.rebase(Place { root: .global, ordinal: atom.payload_a }, id);
+        }
+        self.representative(pool, body, p, id, atom)
+    }
+
+    -- The runtime substitution numbers carriers, while a body keeps
+    -- global and repeated quotes in its lexical list. Mirror the first
+    -- occurrence chosen by elaboration for each rigid identity.
+    fn representative(
+        *self,
+        pool: *SemanticPool,
+        body: *BodyIr,
+        p: Place,
+        id: ExprId,
+        atom: luna_pool.RuntimeAtom,
+    ) -> !VerifyErr Place {
+        return p while atom.kind != .rigid_param or atom.payload_a != body.owner.*.raw_u32();
+        for i in 0usize..pool.env_len(self.runtime.*) {
+            continue while pool.env_atom(self.runtime.*, i) != atom;
+            if p.root == .env_param and p.ordinal == i.as(u32) {
+                return p;
+            }
+            return p.rebase(Place { root: .env_param, ordinal: i.as(u32) }, id);
+        }
+        p
     }
 
     fn append(

@@ -1,0 +1,31 @@
+use std.mem.{AllocErr, Allocator, ArenaAllocator}
+use std.prelude.*;
+
+struct Source where A :- Allocator, quote storage: lift *A {
+    bytes: Vec<u8, .A = A, .allocator = storage>,
+}
+
+impl Source<A, storage> where A :- Allocator, quote storage: lift *A {
+    pub fn reserve(*self, dst: *Vec<u8, .A = B, .allocator = output>) -> !AllocErr void
+    where
+        B :- Allocator,
+        quote output: lift *B,
+        outcomes dst.grow_effect(output) and read(self),
+    {
+        dst.try_reserve(self.bytes.len())!;
+    }
+}
+
+test inherited_and_method_quotes_can_share_a_carrier {
+    var first = ArenaAllocator.new();
+    var second = ArenaAllocator.new();
+    var bytes = Vec<u8, .A = ArenaAllocator, .allocator = first.ref>.new();
+    bytes.try_push(7u8).unwrap();
+    var source = Source<ArenaAllocator, first.ref> { bytes: bytes }
+    var same = Vec<u8, .A = ArenaAllocator, .allocator = first.ref>.new();
+    var other = Vec<u8, .A = ArenaAllocator, .allocator = second.ref>.new();
+    source.reserve<.B = ArenaAllocator, .output = first.ref>(same.ref).unwrap();
+    source.reserve<.B = ArenaAllocator, .output = second.ref>(other.ref).unwrap();
+    std.panic.assert(same.capacity() >= 1usize);
+    std.panic.assert(other.capacity() >= 1usize);
+}
