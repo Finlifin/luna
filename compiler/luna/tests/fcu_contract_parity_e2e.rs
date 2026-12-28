@@ -6065,6 +6065,71 @@ fn main() -> i32 {{
 }
 
 #[test]
+fn let_else_linear_coverage_preserves_drop_and_rearms_replacement() {
+    let out = build_and_run_ok(
+        "linear_else_drop",
+        r#"
+use std.os.linux;
+
+struct Token { id: i32, }
+impl Linear for Token {}
+fn consume(t: Token) -> i32 { let Token { id } = t; id }
+
+struct Guard { id: i32, }
+impl Drop for Guard {
+    fn drop(*self) {
+        let _ = linux.write_str(2, "released\n", 0);
+    }
+}
+
+enum Choice { item(Token), other(Guard), }
+
+fn choose(x: Choice) -> i32 {
+    let Choice.item(t) = x else { return 0; };
+    consume(t)
+}
+
+pub fn main() -> i32 {
+    let a = choose(Choice.item(Token { id: 4 }));
+    let b = choose(Choice.other(Guard { id: 7 }));
+    a + b - 4
+}
+"#,
+    );
+    assert_eq!(
+        out.stderr.as_slice(),
+        b"released\n",
+        "drop only the unmatched guard"
+    );
+
+    let source = r#"
+struct Token { id: i32, }
+impl Linear for Token {}
+fn consume(t: Token) -> i32 { let Token { id } = t; id }
+enum Choice { item(Token), empty, }
+
+fn check(x: Choice) -> i32 {
+    var owner = x;
+    let Choice.item(t) = owner else {
+        owner = Choice.item(Token { id: 4 });
+        return 0;
+    };
+    consume(t)
+}
+pub fn main() -> i32 { check(Choice.empty) }
+"#;
+    let tag = "linear_else_replacement";
+    let case = TempCase::new(tag);
+    let err = collect_check_err(tag, &case.write("main.fl", source), source);
+    assert!(
+        err.contains("E7409")
+            && err.contains("before returning")
+            && !err.contains("before overwriting"),
+        "only the replacement carries an outstanding linear obligation: {err}"
+    );
+}
+
+#[test]
 fn issue_0345_terminal_recovery_values_and_guards_are_checked() {
     let defs = r#"
 enum ReadErr { Missing, }

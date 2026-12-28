@@ -234,6 +234,9 @@ struct LocalTrack {
     is_proven_repeatable_closure: bool,
     /// True if this local holds a closure that captures a `Linear` value (must be called once).
     is_linear_closure: bool,
+    /// All alternatives still possible for this value lack a linear payload.
+    /// This refines the obligation, not ownership or readability of the local.
+    linear_payload_absent: bool,
     /// True iff this local is statically proven to hold an owned by-value `dyn Trait` constructed
     /// via `ExprView::DynCast { by_pointer: false }` (and NOT a borrowed `x.ref.dyn(Trait)` view
     /// or non-owning parameter/field/return; Issue 0152).
@@ -260,6 +263,7 @@ impl Default for LocalTrack {
             is_oneshot_closure: false,
             is_proven_repeatable_closure: false,
             is_linear_closure: false,
+            linear_payload_absent: false,
             is_owned_dyn: false,
             callable_invocations: 0,
             callable_origin_param: None,
@@ -269,6 +273,16 @@ impl Default for LocalTrack {
 }
 
 impl LocalTrack {
+    fn initialize(&mut self, site: ExprId) {
+        self.state = InitState::Live;
+        self.init_expr = Some(site);
+        self.linear_payload_absent = false;
+    }
+
+    fn requires_linear_use(&self, linear_type: bool) -> bool {
+        self.is_linear_closure || (linear_type && !self.linear_payload_absent)
+    }
+
     #[inline]
     fn extra_mut(&mut self) -> &mut LocalTrackExtra {
         self.extra
@@ -949,6 +963,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             {
                 continue;
             }
+            if header_state.locals[i].linear_payload_absent {
+                header_state.locals[i].linear_payload_absent = back_edges
+                    .iter()
+                    .all(|edge| edge.get(i).is_some_and(|t| t.linear_payload_absent));
+            }
             let needs_drop = self.local_needs_drop[i];
             let local_ty = self.body.locals[i].ty.core;
             match header_state.locals[i].state.clone() {
@@ -1346,8 +1365,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         .contains(body_ir::LocalFlags::LEXICAL_STORAGE),
                 );
                 if let Some(track) = state.locals.get_mut(binding.index()) {
-                    track.state = InitState::Live;
-                    track.init_expr = Some(expr);
+                    track.initialize(expr);
                     track.clear_pending_moves();
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
@@ -1668,6 +1686,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             diag_code::LINEAR_NOT_CONSUMED,
                             "`let ... else` discards an unmatched `Linear` payload in its `else` branch; linear values must be consumed exactly once",
                         );
+                    } else if let Some(local) = deferred_affine_scrut
+                        && self
+                            .local_is_linear
+                            .get(local.index())
+                            .copied()
+                            .unwrap_or(false)
+                        && self.body.locals[local.index()].ty.core == vty
+                        && let Some(track) = otherwise_state.locals.get_mut(local.index())
+                        && matches!(track.state, InitState::Live)
+                    {
+                        // Coverage excluded every resource-bearing alternative. The
+                        // original value is still usable on failure (Issue 0256).
+                        track.linear_payload_absent = true;
                     }
                     self.check_expr(&mut otherwise_state, otherwise);
                     // Issue 0256: per `docs/control-flow/pattern-matching/index.md:62-64`, the
@@ -1760,13 +1791,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 state.release_borrow_held_by(root);
 
                 if let Some(track) = state.locals.get(root.index()) {
-                    let is_lin = self
-                        .local_is_linear
-                        .get(root.index())
-                        .copied()
-                        .unwrap_or(false)
-                        || track.is_linear_closure;
-                    if is_lin {
+                    if track.requires_linear_use(
+                        self.local_is_linear
+                            .get(root.index())
+                            .copied()
+                            .unwrap_or(false),
+                    ) {
                         self.check_linear_local_consumed(
                             root,
                             root_ty,
@@ -1827,8 +1857,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
 
                 if let Some(track) = state.locals.get_mut(root.index()) {
-                    track.state = InitState::Live;
-                    track.init_expr = Some(expr);
+                    track.initialize(expr);
                     track.clear_pending_moves();
                     track.holds_borrow = new_borrow;
                     track.is_oneshot_closure = is_oneshot;
@@ -2013,6 +2042,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             format!("cannot mutate place rooted at {name} while actively borrowed"),
                             "borrow occurs here",
                         );
+                    }
+                    if track.linear_payload_absent
+                        && self.pt.fcu.requires_exact_use(
+                            self.body.ty(value).core,
+                            &self.proven_linear_rigids,
+                        )
+                    {
+                        track.linear_payload_absent = false;
                     }
                     if place.field_count() == 1
                         && let Some(fidx) = first_field
@@ -3698,9 +3735,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                     continue;
                                 }
                                 let ty = self.body.locals[idx].ty.core;
-                                let is_lin = self.local_is_linear[idx]
-                                    || state.locals[idx].is_linear_closure;
-                                if is_lin {
+                                if state.locals[idx].requires_linear_use(self.local_is_linear[idx])
+                                {
                                     let st_clone = state.locals[idx].state.clone();
                                     self.check_linear_local_consumed(
                                         local,
@@ -4180,14 +4216,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     for p in parameters.iter() {
                         cs.declare_in_scope(p);
                         if let Some(t) = cs.locals.get_mut(p.index()) {
-                            t.state = InitState::Live;
-                            t.init_expr = Some(expr);
+                            t.initialize(expr);
                         }
                     }
                     for cap in captures.iter() {
                         if let Some(t) = cs.locals.get_mut(cap.binding.index()) {
-                            t.state = InitState::Live;
-                            t.init_expr = Some(expr);
+                            t.initialize(expr);
                         }
                     }
                     cs
@@ -5448,8 +5482,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 state.declare_in_scope(local);
                 if let Some(track) = state.locals.get_mut(local.index()) {
-                    track.state = InitState::Live;
-                    track.init_expr = Some(site);
+                    track.initialize(site);
                 }
                 self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
@@ -5463,8 +5496,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // guard-false, and return without emitting drop or linear consumption checks.
                 state.declare_observe_in_scope(local);
                 if let Some(track) = state.locals.get_mut(local.index()) {
-                    track.state = InitState::Live;
-                    track.init_expr = Some(site);
+                    track.initialize(site);
                 }
                 self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
@@ -5539,8 +5571,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for (local, _) in outputs.iter() {
                     state.declare_in_scope(local);
                     if let Some(track) = state.locals.get_mut(local.index()) {
-                        track.state = InitState::Live;
-                        track.init_expr = Some(site);
+                        track.initialize(site);
                     }
                 }
             }
@@ -5576,6 +5607,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             let needs_drop = self.local_needs_drop[i];
             let local_ty = self.body.locals[i].ty.core;
 
+            acc.locals[i].linear_payload_absent &= other.locals[i].linear_payload_absent;
             let a = acc.locals[i].state.clone();
             let b = other.locals[i].state.clone();
             let joined = match (a, b) {
@@ -5622,8 +5654,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     // Issue 0026 (D26-A): fields moved on BOTH paths stay in `moved_fields`;
                     // fields moved on ONLY ONE path (or already maybe-moved) enter
                     // `maybe_moved_fields` with per-field dynamic drop flags!
-                    let is_lin = self.local_is_linear.get(i).copied().unwrap_or(false)
-                        || acc.locals[i].is_linear_closure;
+                    let is_lin = acc.locals[i].requires_linear_use(self.local_is_linear[i]);
                     let mut both_moved: SmallVec<[u32; 4]> = SmallVec::new();
                     let mut maybe_moved: SmallVec<[(u32, ExprId); 4]> = SmallVec::new();
                     let lookup_move = |track: &LocalTrack, fi: u32, fallback: ExprId| {
@@ -6189,8 +6220,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 continue;
             }
             let ty = self.body.locals[idx].ty.core;
-            let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
-            if is_lin {
+            if state.locals[idx].requires_linear_use(self.local_is_linear[idx]) {
                 let st_clone = state.locals[idx].state.clone();
                 self.check_linear_local_consumed(
                     local,
@@ -6407,8 +6437,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     continue;
                 }
                 let ty = self.body.locals[idx].ty.core;
-                let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
-                if is_lin {
+                if state.locals[idx].requires_linear_use(self.local_is_linear[idx]) {
                     let st_clone = state.locals[idx].state.clone();
                     self.check_linear_local_consumed(
                         local,
@@ -6431,8 +6460,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     continue;
                 }
                 let ty = self.body.locals[idx].ty.core;
-                let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
-                if is_lin {
+                if state.locals[idx].requires_linear_use(self.local_is_linear[idx]) {
                     let st_clone = state.locals[idx].state.clone();
                     self.check_linear_local_consumed(
                         local,
@@ -6603,8 +6631,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let idx = local.index();
                 if idx < state.locals.len() {
                     let ty = self.body.locals[idx].ty.core;
-                    let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
-                    if is_lin {
+                    if state.locals[idx].requires_linear_use(self.local_is_linear[idx]) {
                         let st_clone = state.locals[idx].state.clone();
                         self.check_linear_local_consumed(local, ty, &st_clone, exit_expr, reason);
                     }
@@ -7333,7 +7360,10 @@ pub fn verify_affine_and_cleanup(
                 ));
         local_is_copy.push(is_cp);
         local_is_linear.push(is_lin);
-        local_needs_drop.push(!is_cp && !is_lin && provider.needs_drop_type(pt, ty));
+        // Exact-use and structural cleanup are independent. An enum may
+        // carry a linear token in one variant and an affine owner requiring
+        // Drop in another. Coverage can rule out the former, not the latter.
+        local_needs_drop.push(!is_cp && provider.needs_drop_type(pt, ty));
     }
 
     let mut param_dispositions = Vec::with_capacity(param_count);
@@ -7404,8 +7434,7 @@ pub fn verify_affine_and_cleanup(
         {
             let l = LocalIdx::new(i as u32);
             state.declare_in_scope(l);
-            state.locals[i].state = InitState::Live;
-            state.locals[i].init_expr = Some(body.root);
+            state.locals[i].initialize(body.root);
             if i < param_count {
                 state.locals[i].callable_origin_param = Some(i as u32);
             }
