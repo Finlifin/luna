@@ -438,6 +438,33 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let id = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
                 return RuntimeAtom.from_global_term(tag, id).ok_or(ElabErr.InvalidType);
             }
+            -- A replayed function quote already denotes the original caller's
+            -- checked delivery. Its lexical ordinal belongs to the spec, not
+            -- the caller's physical parameter list. Forward the identity and
+            -- the expression together, including field and address origins.
+            if tag == .hole {
+                if self.spec_call.* is active? do {
+                    if active.binds_impl and active.func == self.source_owner() and not active.quotes.is_empty() {
+                        var binder = sigs.Binder.open(fc, self.input.*, active.func)!;
+                        let binding = binder.ref.resolve(source)!;
+                        if fc.pool.tag_of(binding) == RawTermTag.hole {
+                            let index = fc.pool.data_of(binding)'bitvec[0..16].as(usize);
+                            let atom = fc.pool.env_atom(active.quotes, index).ok_or(ElabErr.InvalidCall)!;
+                            return atom while atom.is_global();
+                            if atom.delivery_source() is route? do {
+                                let delivery = RuntimeDelivery { target_hole: hole, source: route }
+                                let _ = self.unit.*.body.push_delivery(delivery)! {
+                                    _ => return error ElabErr.InvalidCall,
+                                }
+                            } else {
+                                return error ElabErr.InvalidCall while atom.inherited_slot().is_none();
+                            }
+                            clauses.values.push(value);
+                            return atom;
+                        }
+                    }
+                }
+            }
             -- A specialized enclosing impl supplies its runtime quote
             -- through a hidden parameter, just like an ordinary lexical
             -- quote. Use the checked local to recover both the identity

@@ -173,3 +173,26 @@ test spec_replay_preserves_the_selected_field {
     std.panic.assert_eq(input, 12u32);
     std.panic.assert_eq(output, 21u32);
 }
+
+spec fn forward_copy() -> MemoryEffect
+where
+    quote output: lift *u32,
+    quote input: lift *u32,
+{
+    copy_effects<input, increment.ref, output>()
+}
+
+fn copy_via_spec(dst: *u32, src: *u32)
+where
+    outcomes forward_copy<dst, src>(),
+{
+    dst.* = src.* +% increment;
+}
+
+test a_nested_spec_forwards_the_original_quote_delivery {
+    var input = 12u32;
+    var output = 0u32;
+    copy_via_spec(output.ref, input.ref);
+    std.panic.assert_eq(input, 12u32);
+    std.panic.assert_eq(output, 21u32);
+}
