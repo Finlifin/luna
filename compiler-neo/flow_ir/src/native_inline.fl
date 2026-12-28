@@ -30,12 +30,14 @@ use luna_pool.{
 }
 use mem2reg.{promote_stack_slots_to_ssa}
 use ops.{
+    EarlyExitKind,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowCmpKind,
     FlowNodeFlags,
     FlowOpKind,
+    FlowPacket,
 }
 use sccp.{SccpConfig, run_flow_sccp_and_copy_prop}
 use std.prelude.*;
@@ -1241,6 +1243,24 @@ where
     let root_exit_opt = clone_res.root_exit;
     let last_val_opt = clone_res.last_val;
 
+    -- Preserve region purity monotonicity when an inlined callee has a lower
+    -- purity bound (e.g. local stack-slot stores) than `target_region` or its ancestors.
+    var p_cur: ?FlowRegionId = target_region;
+    var p_hops: usize = 0usize;
+    let p_limit = caller.region_count() + 1usize;
+    while p_cur is prid? do {
+        break while p_hops >= p_limit;
+        let prow? = caller.region_row(prid) else { break; }
+        let merged_p = ops.purity_min(prow.purity_bound, src_root_row.purity_bound);
+        if merged_p != prow.purity_bound {
+            var upd_p = prow;
+            upd_p.purity_bound = merged_p;
+            let _ = caller.try_update_region_row(prid, upd_p);
+        }
+        p_cur = prow.parent;
+        p_hops += 1usize;
+    }
+
     -- Prepend any hoisted callee `stack_slot`s into `caller_root.nodes` (distinct from `target_region`).
     if not hoisted_root_nids.is_empty() and target_region != caller_root {
         if caller.region_row(caller_root) is cr_row? do {
@@ -1416,6 +1436,64 @@ fn value_tail(graph: *FlowGraph, start: FlowRegionId, root: FlowRegionId, exit: 
 }
 
 pure fn is_void_or_unit_ty(ty: TypeId) -> bool = ty.term() matches .ty_void or .ty_unit;
+
+struct ReturnExitSpec {
+    abi: u32,
+    size_bytes: u32,
+    aux_len: u8,
+    aux_words: Array<u32, 4usize>,
+}
+
+derive Clone, Copy for ReturnExitSpec;
+
+impl ReturnExitSpec {
+    fn decode(graph: *FlowGraph, pkt: FlowPacket) -> ?Self {
+        let kind = graph.early_exit_kind(pkt)?;
+        return null while kind != .ret_val;
+        let n = pkt.aux.len_usize();
+        return null while n > 4usize;
+        let abi = if n == 0usize { FLOW_RET_ABI_SCALAR } else { graph.packet_aux(pkt, 0usize)? }
+        let size_bytes = if abi == FLOW_RET_ABI_PAIR16 or abi == FLOW_RET_ABI_SRET {
+            graph.packet_aux(pkt, 1usize)?
+        } else {
+            0u32
+        }
+        if n == 0usize or (abi == FLOW_RET_ABI_SCALAR and n == 1usize) {
+            return Self {
+                abi: FLOW_RET_ABI_SCALAR,
+                size_bytes: 0u32,
+                aux_len: 4u8,
+                aux_words: EarlyExitKind.ret_val.control_header(),
+            };
+        }
+        var words: Array<u32, 4usize> = [0u32, 0u32, 0u32, 0u32];
+        for i in 0usize..n {
+            words[i].* = graph.packet_aux(pkt, i)?;
+        }
+        Self { abi: abi, size_bytes: size_bytes, aux_len: n.as(u8), aux_words: words }
+    }
+
+    fn compatible_with(self, other: Self) -> bool =
+        self.abi == other.abi and self.size_bytes == other.size_bytes;
+
+    fn encode_packet(
+        self,
+        graph: *FlowGraph,
+        operands: Slice<FlowValId>,
+        states: Slice<StateChainId>,
+    ) -> u64 {
+        let aux = self.aux_words.as_slice().slice(0usize, self.aux_len.as(usize)).unwrap();
+        graph.encode_packet(operands, states, Slice<TypeId>.empty(), states, aux)
+    }
+}
+
+fn state_inputs_equal(graph: *FlowGraph, a: FlowPacket, b: FlowPacket) -> bool {
+    return false while a.state_in.len_usize() != b.state_in.len_usize();
+    for i in 0usize..a.state_in.len_usize() {
+        return false while graph.packet_state_in(a, i) != graph.packet_state_in(b, i);
+    }
+    true
+}
 
 fn exit_types_compatible(a: TypeId, b: TypeId, no_result: bool) -> bool {
     a == b or (no_result and is_void_or_unit_ty(a) and is_void_or_unit_ty(b))
@@ -1604,12 +1682,15 @@ fn fold_theta_void_exit(
                         valid = false;
                         break;
                     }
+                    let ep_spec? = ReturnExitSpec.decode(graph, ep) else {
+                        valid = false;
+                        break;
+                    }
                     if
                         not exit_types_compatible(thot.result_ty, exit.result_ty, true)
                             or thot.flags.is_volatile
                             or not ep.val_in.is_empty()
-                            or ep.aux.len() != 1u32
-                            or graph.packet_aux(ep, 0usize) != FLOW_RET_ABI_SCALAR
+                            or ep_spec.abi != FLOW_RET_ABI_SCALAR
                             or not ep.state_in.is_empty()
                             or not ep.state_out.is_empty()
                     {
@@ -1850,6 +1931,7 @@ fn fold_theta_void_exit(
             }
         }
         rest.nodes = graph.push_extra_words(suffix.as_slice());
+        rest.purity_bound = ops.purity_min(rest.purity_bound, cur_loop_row.purity_bound);
         graph.try_update_region_row(cont_rid, rest)! {
             _ => return error LoweringErr.InvalidLowering,
         }
@@ -2427,12 +2509,15 @@ fn fold_nested_gamma_void_exit_in_theta(
                                 valid = false;
                                 break;
                             }
+                            let ep_spec? = ReturnExitSpec.decode(graph, ep) else {
+                                valid = false;
+                                break;
+                            }
                             if
                                 thot.result_ty != exit.result_ty
                                     or thot.flags.is_volatile
                                     or not ep.val_in.is_empty()
-                                    or ep.aux.len() != 1u32
-                                    or graph.packet_aux(ep, 0usize) != FLOW_RET_ABI_SCALAR
+                                    or ep_spec.abi != FLOW_RET_ABI_SCALAR
                                     or not ep.state_in.is_empty()
                                     or not ep.state_out.is_empty()
                             {
@@ -2679,6 +2764,7 @@ fn fold_nested_gamma_void_exit_in_theta(
                             }
                         }
                         iarm.nodes = graph.push_extra_words(cnodes.as_slice());
+                        iarm.purity_bound = ops.purity_min(iarm.purity_bound, cur_arm_row.purity_bound);
                         iarm.results = if outer_has_res {
                             graph.push_extra_words([arm_tail_word].as_slice())
                         } else {
@@ -2905,6 +2991,7 @@ fn fold_nested_gamma_void_exit_in_theta(
                                 nodes: ExtraSlice.EMPTY,
                             },
                         );
+                let ee_header = EarlyExitKind.ret_val.control_header();
                 let ee_data =
                     graph
                         .encode_packet(
@@ -2912,7 +2999,7 @@ fn fold_nested_gamma_void_exit_in_theta(
                             Slice<StateChainId>.empty(),
                             Slice<TypeId>.empty(),
                             Slice<StateChainId>.empty(),
-                            [FLOW_RET_ABI_SCALAR].as_slice(),
+                            ee_header.as_slice(),
                         );
                 let ee_nid =
                     graph
@@ -3081,6 +3168,7 @@ fn move_guard_suffix(
         }
     }
     rest.nodes = graph.push_extra_words(suffix.as_slice());
+    rest.purity_bound = ops.purity_min(rest.purity_bound, row.purity_bound);
     graph.try_update_region_row(next, rest)! {
         _ => return error LoweringErr.InvalidLowering,
     }
@@ -3115,9 +3203,8 @@ fn fold_switch_guard(
     end: usize,
     no_result: bool,
     sret: bool,
-    abi: u32,
+    ret_spec: ReturnExitSpec,
     arity: usize,
-    layout_words: usize,
 ) -> !LoweringErr bool {
     var branch = graph.hot_row(guard).unwrap();
     let packet? = graph.decode_packet(guard) else { return false; }
@@ -3169,17 +3256,18 @@ fn fold_switch_guard(
             return false while hot.region != id;
             if hot.op == .early_exit {
                 let ep? = graph.decode_packet(node) else { return false; }
+                let ep_spec? = ReturnExitSpec.decode(graph, ep) else { return false; }
                 return false while not exit_types_compatible(hot.result_ty, exit.result_ty, no_result)
                     or hot.flags.is_volatile
                     or ep.val_in.len_usize() != arity
-                    or ep.aux.len_usize() != layout_words
-                    or graph.packet_aux(ep, 0usize) != abi;
+                    or not ep_spec.compatible_with(ret_spec);
                 if sret {
                     return false while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
-                        or graph.packet_aux(ep, 1usize) != graph.packet_aux(ret, 1usize)
                         or ep.state_in.len_usize() != 1usize
                         or ret.state_in.len_usize() != 1usize
                         or graph.packet_state_in(ep, 0usize) != graph.packet_state_in(ret, 0usize);
+                } else if ret_spec.abi == FLOW_RET_ABI_PAIR16 {
+                    return false while not state_inputs_equal(graph, ep, ret);
                 }
                 return false while no_result
                     and (not ep.state_in.is_empty() or not ep.state_out.is_empty());
@@ -3239,16 +3327,12 @@ fn fold_switch_guard(
                 returned.push(graph.packet_state_in(cur_ret, k).unwrap());
             }
             let operands = [joined, graph.packet_val_in(cur_ret, 1usize).unwrap_or(joined)];
-            let layout = [abi, graph.packet_aux(cur_ret, 1usize).unwrap_or(0u32)];
             exit.data =
-                graph
-                    .encode_packet(
-                        operands.as_slice().slice(0usize, arity).unwrap(),
-                        returned.as_slice(),
-                        Slice<TypeId>.empty(),
-                        returned.as_slice(),
-                        layout.as_slice().slice(0usize, layout_words).unwrap(),
-                    );
+                ret_spec.encode_packet(
+                    graph,
+                    operands.as_slice().slice(0usize, arity).unwrap(),
+                    returned.as_slice(),
+                );
             graph.try_update_hot_row(last, exit)! {
                 _ => return error LoweringErr.InvalidLowering,
             }
@@ -3328,8 +3412,11 @@ fn fold_region_guard(
     var exit = graph.hot_row(last).unwrap();
     return false while exit.op != .early_exit or exit.flags.is_volatile;
     let ret? = graph.decode_packet(last) else { return false; }
-    let abi? = graph.packet_aux(ret, 0usize) else { return false; }
+    let ret_spec? = ReturnExitSpec.decode(graph, ret) else { return false; }
+    let abi = ret_spec.abi;
     let sret = abi == FLOW_RET_ABI_SRET;
+    let pair16 = abi == FLOW_RET_ABI_PAIR16;
+    return false while abi != FLOW_RET_ABI_SCALAR and not sret and not pair16;
     let no_result = row.results.is_empty();
     if no_result {
         let ty = exit.result_ty.term();
@@ -3338,16 +3425,14 @@ fn fold_region_guard(
             or not ret.state_in.is_empty()
             or not ret.state_out.is_empty();
     }
-    let pair16 = abi == FLOW_RET_ABI_PAIR16;
-    let layout_words = if sret or pair16 { 2usize } else { 1usize }
     let arity = if no_result { 0usize } else if sret { 2usize } else { 1usize }
-    return false while ret.val_in.len_usize() != arity or ret.aux.len_usize() != layout_words;
+    return false while ret.val_in.len_usize() != arity;
 
     -- Both arms produce the address of the value to be copied. Keep the
     -- hidden destination separate from that address and copy exactly once
     -- after the join. Short error payloads cannot share this exit.
     if sret {
-        return false while graph.packet_aux(ret, 1usize).unwrap() <= 8u32
+        return false while ret_spec.size_bytes <= 8u32
             or not graph.packet_val_in(ret, 1usize).unwrap().is_region_arg();
     }
     if at_root and not no_result {
@@ -3375,9 +3460,8 @@ fn fold_region_guard(
                     end,
                     no_result,
                     sret,
-                    abi,
+                    ret_spec,
                     arity,
-                    layout_words,
                 )!)
             {
                 return true;
@@ -3428,22 +3512,23 @@ fn fold_region_guard(
                 or not exit_types_compatible(rearly.result_ty, exit.result_ty, no_result);
             let lep? = graph.decode_packet(lstop) else { continue; }
             let rep? = graph.decode_packet(rstop) else { continue; }
+            let lep_spec? = ReturnExitSpec.decode(graph, lep) else { continue; }
+            let rep_spec? = ReturnExitSpec.decode(graph, rep) else { continue; }
             continue while lep.val_in.len_usize() != arity
                 or rep.val_in.len_usize() != arity
-                or lep.aux.len_usize() != layout_words
-                or rep.aux.len_usize() != layout_words
-                or graph.packet_aux(lep, 0usize) != abi
-                or graph.packet_aux(rep, 0usize) != abi;
+                or not lep_spec.compatible_with(ret_spec)
+                or not rep_spec.compatible_with(ret_spec);
             if sret {
                 continue while graph.packet_val_in(lep, 1usize) != graph.packet_val_in(ret, 1usize)
                     or graph.packet_val_in(rep, 1usize) != graph.packet_val_in(ret, 1usize)
-                    or graph.packet_aux(lep, 1usize) != graph.packet_aux(ret, 1usize)
-                    or graph.packet_aux(rep, 1usize) != graph.packet_aux(ret, 1usize)
                     or lep.state_in.len_usize() != 1usize
                     or rep.state_in.len_usize() != 1usize
                     or ret.state_in.len_usize() != 1usize
                     or graph.packet_state_in(lep, 0usize) != graph.packet_state_in(ret, 0usize)
                     or graph.packet_state_in(rep, 0usize) != graph.packet_state_in(ret, 0usize);
+            } else if pair16 {
+                continue while not state_inputs_equal(graph, lep, ret)
+                    or not state_inputs_equal(graph, rep, ret);
             }
             continue while no_result
                 and (not lep.state_in.is_empty()
@@ -3473,16 +3558,12 @@ fn fold_region_guard(
                         returned.push(graph.packet_state_in(cur_ret, k).unwrap());
                     }
                     let operands = [joined, graph.packet_val_in(cur_ret, 1usize).unwrap_or(joined)];
-                    let layout = [abi, graph.packet_aux(cur_ret, 1usize).unwrap_or(0u32)];
                     exit.data =
-                        graph
-                            .encode_packet(
-                                operands.as_slice().slice(0usize, arity).unwrap(),
-                                returned.as_slice(),
-                                Slice<TypeId>.empty(),
-                                returned.as_slice(),
-                                layout.as_slice().slice(0usize, layout_words).unwrap(),
-                            );
+                        ret_spec.encode_packet(
+                            graph,
+                            operands.as_slice().slice(0usize, arity).unwrap(),
+                            returned.as_slice(),
+                        );
                     graph.try_update_hot_row(last, exit)! {
                         _ => return error LoweringErr.InvalidLowering,
                     }
@@ -3556,15 +3637,15 @@ fn fold_region_guard(
             or early.flags.is_volatile
             or not exit_types_compatible(early.result_ty, exit.result_ty, no_result);
         let ep? = graph.decode_packet(stop) else { continue; }
-        continue while ep.val_in.len_usize() != arity
-            or ep.aux.len_usize() != layout_words
-            or graph.packet_aux(ep, 0usize) != abi;
+        let ep_spec? = ReturnExitSpec.decode(graph, ep) else { continue; }
+        continue while ep.val_in.len_usize() != arity or not ep_spec.compatible_with(ret_spec);
         if sret {
             continue while graph.packet_val_in(ep, 1usize) != graph.packet_val_in(ret, 1usize)
-                or graph.packet_aux(ep, 1usize) != graph.packet_aux(ret, 1usize)
                 or ep.state_in.len_usize() != 1usize
                 or ret.state_in.len_usize() != 1usize
                 or graph.packet_state_in(ep, 0usize) != graph.packet_state_in(ret, 0usize);
+        } else if pair16 {
+            continue while not state_inputs_equal(graph, ep, ret);
         }
         continue while no_result and (not ep.state_in.is_empty() or not ep.state_out.is_empty());
         let cond = graph.packet_val_in(pkt, 0usize).unwrap();
@@ -3601,16 +3682,12 @@ fn fold_region_guard(
                     returned.push(graph.packet_state_in(cur_ret, k).unwrap());
                 }
                 let operands = [joined, graph.packet_val_in(cur_ret, 1usize).unwrap_or(joined)];
-                let layout = [abi, graph.packet_aux(cur_ret, 1usize).unwrap_or(0u32)];
                 exit.data =
-                    graph
-                        .encode_packet(
-                            operands.as_slice().slice(0usize, arity).unwrap(),
-                            returned.as_slice(),
-                            Slice<TypeId>.empty(),
-                            returned.as_slice(),
-                            layout.as_slice().slice(0usize, layout_words).unwrap(),
-                        );
+                    ret_spec.encode_packet(
+                        graph,
+                        operands.as_slice().slice(0usize, arity).unwrap(),
+                        returned.as_slice(),
+                    );
                 graph.try_update_hot_row(last, exit)! {
                     _ => return error LoweringErr.InvalidLowering,
                 }
@@ -3676,7 +3753,12 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
     let last? = trailing_return(callee, rrow) else { return false; }
     let lhot? = callee.hot_row(last) else { return false; }
     let lpkt? = callee.decode_packet(last) else { return false; }
-    return false while callee.packet_aux(lpkt, 0usize) != FLOW_RET_ABI_PAIR16;
+    let ret_spec? = ReturnExitSpec.decode(callee, lpkt) else { return false; }
+    return false while ret_spec.abi != FLOW_RET_ABI_PAIR16;
+    var ret_states = Vec<StateChainId>.new();
+    for rsi in 0usize..lpkt.state_in.len_usize() {
+        ret_states.push(callee.packet_state_in(lpkt, rsi).unwrap());
+    }
 
     let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(LoweringErr.InvalidLowering)!;
     let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(LoweringErr.InvalidLowering)!;
@@ -3783,7 +3865,24 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
                 );
         let is_err_v = FlowValId.out_at(cmp_nid.raw_u32()).unwrap();
 
-        -- 3. `err_arm`: early_exit(src, FLOW_RET_ABI_PAIR16)
+        -- 3. `err_arm`: canonical PAIR16 `early_exit(src, [FLOW_RET_ABI_PAIR16, 16u32])`
+        --    carrying the exact memory state chains expected by `last` (`lpkt`).
+        var ret_states_available = true;
+        for rsi in 0usize..ret_states.len() {
+            let need = ret_states.get(rsi).unwrap();
+            var found_st = false;
+            for si in 0usize..states.len() {
+                if states.get(si).unwrap() == need {
+                    found_st = true;
+                    break;
+                }
+            }
+            if not found_st {
+                ret_states_available = false;
+                break;
+            }
+        }
+        continue while not ret_states_available;
         let st_words = Vec<u32>.with_capacity(states.len());
         var st_buf = st_words;
         for si in 0usize..states.len() {
@@ -3805,21 +3904,15 @@ fn lower_pair_err_elim_for_splice(pool: *SemanticPool, callee: *FlowGraph) -> !L
                         nodes: ExtraSlice.EMPTY,
                     },
                 );
-        let exit_data =
-            callee
-                .encode_packet(
-                    [src].as_slice(),
-                    Slice<StateChainId>.empty(),
-                    Slice<TypeId>.empty(),
-                    Slice<StateChainId>.empty(),
-                    [FLOW_RET_ABI_PAIR16].as_slice(),
-                );
+        let exit_data = ret_spec.encode_packet(callee, [src].as_slice(), ret_states.as_slice());
+        let exit_flags =
+            if ret_states.is_empty() { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
         let exit_nid =
             callee
                 .append_node(
                     FlowNodeHotRow {
                         op: .early_exit,
-                        flags: FlowNodeFlags.PURE_PACKET,
+                        flags: exit_flags,
                         region: err_arm,
                         result_ty: lhot.result_ty,
                         data: exit_data,
