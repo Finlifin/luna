@@ -848,6 +848,14 @@ where
         }
     }
 
+    -- A reduction can invalidate the worker's temporary storage. Spend
+    -- the search budget first, then keep only the resulting term ID.
+    fn reduce_closed_call(*self, term: TermId) -> !TrialErr ?TermId {
+        let norm? = self.normalizer.* else { return null; }
+        self.spend()!;
+        norm.as(TermNormalizer).normalize_comptime_call(term)
+    }
+
     fn normalize_comptime_calls(*self, term: TermId, depth: u32) -> !TrialErr TermId {
         return error TrialErr.Budget while depth >= 64u32;
         let pool = self.unit.*.pool;
@@ -903,11 +911,7 @@ where
                     }
                 }
                 if closed and luna_pool.all_closed(pool, args.as_slice()) {
-                    -- requirement_term gates the traversal. Borrow the callback
-                    -- only for a closed call, after interning its children.
-                    let norm? = self.normalizer.* else { return current; }
-                    self.spend()!;
-                    if norm.as(TermNormalizer).normalize_comptime_call(current) is reduced? do {
+                    if self.reduce_closed_call(current)! is reduced? do {
                         if reduced != current {
                             return self.normalize_comptime_calls(reduced, depth + 1u32);
                         }
