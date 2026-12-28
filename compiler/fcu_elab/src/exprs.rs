@@ -29787,11 +29787,19 @@ fn scoped_type_comparison(
         collect_type_expr_runtime_args(exec, elab, file, expr, &mut inputs);
     }
     let has_local_quote = inputs.iter().any(|&arg| {
-        let (target, _) = quote_path(file, arg);
+        let (target, by_address) = quote_path(file, arg);
         lookup_local_from_expr(elab, file, target)
             .or_else(|| projected_quote_local(elab, file, arg).map(|(_, loc, _)| loc))
             .and_then(|loc| elab.locals.get(loc))
-            .is_some_and(is_lexical)
+            .is_some_and(|slot| {
+                // The address of a by-value parameter names its own
+                // local storage, distinct from the value it received.
+                is_lexical(slot)
+                    || (by_address
+                        && !slot.is_comptime()
+                        && slot.flags.contains(LocalSlotFlags::PARAM)
+                        && !slot.flags.contains(LocalSlotFlags::ENV_PARAM))
+            })
     });
     if !has_local_quote && !has_local_type {
         return None;

@@ -1393,6 +1393,10 @@ struct Packet where quote origin: lift *u32 {
     value: u32,
 }
 
+fn same_parameter_storage(a: u32, b: u32) -> bool {
+    inline if Packet<a.ref> == Packet<b.ref> { true } else { false }
+}
+
 fn main() -> i32 {
     let x = 7u32;
     let y = 7u32;
@@ -1400,6 +1404,11 @@ fn main() -> i32 {
     inline if Packet<x.ref> != Packet<x.ref> { return 2i32; }
     inline if ?Packet<x.ref> == ?Packet<y.ref> { return 3i32; }
     inline if *Packet<x.ref> != *Packet<x.ref> { return 4i32; }
+    let a = Packet<x.ref> { value: 0u32 }
+    let b = Packet<y.ref> { value: 0u32 }
+    inline if a'type == b'type { return 5i32; }
+    inline if Packet<x.ref> != a'type { return 6i32; }
+    if same_parameter_storage(x, y) { return 7i32; }
     0i32
 }
 "#;
