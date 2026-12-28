@@ -3028,3 +3028,55 @@ test long_chunked_escaped_string_and_wrapped_flat_dom_roundtrip {
         std.panic.assert(oi.get("escaped").as_str().unwrap() == payload.as_str());
     }
 }
+
+struct WideRecord24 {
+    f00_alpha: u64,
+    f01_bravo: u64,
+    f02_charlie: u64,
+    f03_delta: u64,
+    f04_echo: u64,
+    f05_foxtrot: u64,
+    f06_golf: u64,
+    f07_hotel: u64,
+    f08_india: u64,
+    f09_juliet: u64,
+    f10_kilo: u64,
+    f11_lima: u64,
+    f12_mike: i64,
+    f13_november: i64,
+    f14_oscar: i64,
+    f15_papa: i64,
+    f16_quebec: i64,
+    f17_romeo: i64,
+    f18_sierra: bool,
+    f19_tango: bool,
+    f20_uniform: f64,
+    f21_victor: f64,
+    f22_whiskey: String,
+    f23_xray: ?String,
+}
+
+derive Serialize<.json>.use(without_allocation) for WideRecord24;
+derive Deserialize<.json>.use(from_json) for WideRecord24;
+
+test wide_struct_24_fields_pext_perfect_hash_dispatch {
+    -- Shuffled order + unknown key + escaped key to exercise both try_wide_field and read_field_index
+    let wire = "{\"f23_xray\":\"ok\",\"f22_whiskey\":\"hello\",\"unknown_skip\":[1,2,3],\"f21_victor\":2.5,\"f20_uniform\":1.25,\"f19_tango\":false,\"f18_sierra\":true,\"f17_romeo\":-17,\"f16_quebec\":-16,\"f15_papa\":-15,\"f14_oscar\":-14,\"f13_november\":-13,\"f12_mike\":-12,\"f11_lima\":11,\"f10_kilo\":10,\"f09_juliet\":9,\"f08_india\":8,\"f07_hotel\":7,\"f06_golf\":6,\"f05_foxtrot\":5,\"f04_echo\":4,\"f03_delta\":3,\"f02_charlie\":2,\"f01_bravo\":1,\"\\u006600_alpha\":99}";
+    let rec = from_json_str(WideRecord24, wire).unwrap();
+    std.panic.assert_eq(rec.f00_alpha, 99u64);
+    std.panic.assert_eq(rec.f01_bravo, 1u64);
+    std.panic.assert_eq(rec.f11_lima, 11u64);
+    std.panic.assert_eq(rec.f12_mike, -12i64);
+    std.panic.assert_eq(rec.f17_romeo, -17i64);
+    std.panic.assert(rec.f18_sierra);
+    std.panic.assert(not rec.f19_tango);
+    std.panic.assert(rec.f20_uniform == 1.25f64);
+    std.panic.assert(rec.f21_victor == 2.5f64);
+    std.panic.assert(rec.f22_whiskey.as_str() == "hello");
+    let xray? = rec.f23_xray else { std.panic.panic("expected xray"); }
+    std.panic.assert(xray.as_str() == "ok");
+
+    -- Duplicate key rejection still enforced on >16 field structs
+    let dup = "{\"f00_alpha\":1,\"f00_alpha\":2}";
+    std.panic.assert(from_json_str(WideRecord24, dup).contains_err(DeserializeErr.DuplicateField));
+}

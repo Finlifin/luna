@@ -160,7 +160,7 @@ pub pure comptime fn key_hash_mask(
     .max_key_len: u64 = 64u64,
     .max_bits: u64 = 5u64,
 ) -> u64 {
-    return 0u64 while keys.len() < 2 or max_bits == 0u64 or max_bits > 6u64;
+    return 0u64 while keys.len() < 2 or max_bits == 0u64 or max_bits > 8u64;
     var words: meta.List<u64> = [];
     var masks: meta.List<u64> = [];
     var diffs: meta.List<u64> = [];
