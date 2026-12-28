@@ -2525,10 +2525,13 @@ fn closed_scalar_storage(
     root: TermId,
     .clone_trait: ?DeclId = null,
     .drop_trait: ?DeclId = null,
+    .check_owner: bool = false,
 ) -> bool {
     let pool = fc.pool;
     var pending = Vec<Tuple<TermId, bool>>.new();
-    pending.push((root, false));
+    -- Standalone loads need the same ownership and address checks
+    -- as a payload, including on the outermost nominal record.
+    pending.push((root, check_owner));
     var remaining = 128usize;
     while pending.pop() is item? do {
         let (ty, payload) = item;

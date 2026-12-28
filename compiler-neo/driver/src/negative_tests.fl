@@ -220,6 +220,25 @@ test an_empty_element_is_disjoint_only_if_it_cannot_implement_the_bound {
     );
 }
 
+test generic_load_connections_track_the_payload_and_distinguish_its_address {
+    let defs =
+        "use std.prelude.*; struct Source where T { value:T } struct Dest where T { field:?T } "
+        "fn store(dst:*?T, src:*T) where T :- Copy { dst.* = src.*; } ";
+    let good =
+        "pub fn run(s:Source<u32>) -> Dest<u32> { var out = Dest<u32> { field:null } "
+        "let p = s.value.ref; store(out.field.ref,p); out }";
+    let borrowed =
+        "pub fn run() -> Dest<*u32> { var local = 3u32; let s = Source<*u32> { value:local.ref } "
+        "var out = Dest<*u32> { field:null } store(out.field.ref,s.value.ref); out }";
+    let address =
+        "fn save(dst:*?*T, src:*T) where T { dst.* = src; } "
+        "pub fn run(s:Source<u32>) -> Dest<*u32> { var out = Dest<*u32> { field:null } "
+        "save(out.field.ref,s.value.ref); out }";
+    let valid = assemble(defs, "", good);
+    repair(7306u16, assemble(defs, "", borrowed).as_str(), valid.as_str(), .sysroot = "library");
+    repair(7306u16, assemble(defs, "", address).as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test copied_optionals_keep_exactly_the_dependencies_of_their_payload {
     repair(
         7304u16,

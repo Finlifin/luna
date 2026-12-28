@@ -2154,6 +2154,34 @@ impl Analysis {
         true
     }
 
+    -- A load through an open pointer can carry a view in the generic
+    -- body. After substitution its value may have no dependencies. Check
+    -- the callee path against the actual type before rebasing loses the
+    -- distinction between the supplied address and the loaded value.
+    fn empty_loaded_value(*self, site: Call, path: Place) -> !VerifyErr bool {
+        return false while path.root != .param
+            or path.depth == 0u32
+            or path.projection.is_some()
+            or path.carried
+            or builtin.math.bit_and(path.indirect, 1u32) == 0u32
+            or path.field_from_end(0u32) != 0u32;
+        let body = self.body.*;
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+        let fc = self.fc.*;
+        let loaded? = signatures.project_place_type(fc, ty, path) else { return false; }
+        return false while not loaded.env.is_empty();
+        return true while element_origins.scalar(fc.pool, loaded.core);
+        alias_domain
+            .closed_scalar_storage(
+                fc,
+                loaded.core,
+                .clone_trait = self.output.resources.clone_trait.*,
+                .drop_trait = self.output.resources.drop_trait.*,
+                .check_owner = true,
+            )
+    }
+
     -- A connection of a loaded pointer retains the value held by the
     -- field. It does not take the address of its enclosing local. Only
     -- actual pointer fields qualify: an integer-backed allocation still
@@ -2278,6 +2306,13 @@ impl Analysis {
             return while self.empty_carried(site, f.place)!;
         }
         var to = self.origins(graph, site, id, f.target, .widen_budget = f.action != .sub_view)!;
+
+        -- Both origin sets have been validated. Only the inferred
+        -- connection is empty. The read, write and any explicit
+        -- connection or view obligations are independent facts.
+        if inferred_connection and f.action == .connect {
+            return while self.empty_loaded_value(site, f.place)!;
+        }
         if f.action == .separated {
             if f.place.carried {
                 self.include_array_elements(graph, id, from.ref)!;
