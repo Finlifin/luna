@@ -1,0 +1,26 @@
+use std.prelude.*;
+
+pure comptime fn Row() -> Type {
+    var b = meta.StructBuilder.new(.name = .GeneratedItem);
+    b.add_field(.value, u32);
+    b.add_field(.name, str);
+    b.Build()
+}
+
+const Generated = Row();
+
+fn check_fields(comptime T: Type) -> bool {
+    const fields = T.fields();
+    const spans = meta.reflection.struct_field_spans(T);
+    const valid = fields.len() == 2 and spans.len() == fields.len()
+        and fields[0].name() == .value and fields[1].name() == .name
+        and fields[0].Type() == u32 and fields[1].Type() == str
+        and fields[0].span().is_empty() and spans[1].is_empty()
+        and fields[0].span().file() == spans[0].file()
+        and spans[1].file() == meta.reflection.declaration_span(T).file();
+    valid
+}
+
+test generated_fields_have_one_declaration_fallback_span_per_member {
+    std.panic.assert(check_fields(Generated));
+}

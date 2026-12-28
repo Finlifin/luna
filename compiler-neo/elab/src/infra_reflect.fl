@@ -1885,19 +1885,34 @@ fn query(
             let sp = if raw_span is (_, found)? do { found } else { fallback }
             return .ready(ComptimeVal.from_term_id(make_span_tuple(fc, sp)));
         }
+        -- Published generated structures have a checked field table,
+        -- but no member nodes in the source HIR. Align one synthetic span
+        -- with each field, just as for anonymous records. A missing source
+        -- for a source declaration is still a failed observation.
+        var synthetic: ?usize = null;
         if is_record_spans {
             return failed() while fc.pool.tag_of(t) != RawTermTag.record;
-            let count = fc.pool.extra_word(t, 0usize).unwrap_or(0u32).as(usize);
-            let fallback = luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+            let count? = fc.pool.extra_word(t, 0usize) else { return failed(); }
+            synthetic = count.as(usize);
+        } else if is_struct_spans {
+            let owner? = d else { return failed(); }
+            if fc.decls.generated_names(owner) is names? do {
+                let count = fc.field_count(owner);
+                return failed() while fc.pool.extra_word(names, 2usize) != count.as(u32);
+                synthetic = count;
+            }
+        }
+        if synthetic is count? do {
             var out = Vec<ComptimeVal>.with_capacity(count);
+            return .items(out) while count == 0usize;
+            let span = if span_ty_opt is span_ty? do {
+                let built? = make_synthetic_span(fc, span_ty) else { return failed(); }
+                built
+            } else {
+                make_span_tuple(fc, luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32))
+            }
             for _ in 0usize..count {
-                let s = if span_ty_opt is span_ty? do {
-                    let built? = make_synthetic_span(fc, span_ty) else { return failed(); }
-                    built
-                } else {
-                    make_span_tuple(fc, fallback)
-                }
-                out.push(ComptimeVal.from_term_id(s));
+                out.push(ComptimeVal.from_term_id(span));
             }
             return .items(out);
         }
