@@ -3702,6 +3702,69 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn issue_0008_pattern_enum_borrowed_literals_read_one_layer() {
+    build_and_run_ok(
+        "borrowed_field_literal",
+        r#"
+enum Flag {
+    enabled(bool),
+    level { value: i32 },
+}
+
+fn score(flag: *Flag) -> i32 {
+    flag match {
+        .enabled(true) => 1,
+        .enabled(false) => 0,
+        .level { value: -2i32 } => 2,
+        .level { value } => value.*,
+    }
+}
+
+pub fn main() -> i32 {
+    var a = Flag.enabled(false);
+    var b = Flag.enabled(true);
+    var c = Flag.level { value: -2i32 };
+    var d = Flag.level { value: 4i32 };
+    score(a.ref) + score(b.ref) + score(c.ref) + score(d.ref) - 7
+}
+"#,
+    );
+
+    with_reject_batch("borrowed_field_literal_rejections", || {
+        assert_rejects_semantic(
+            "borrowed_nested_address",
+            r#"
+enum Flag { enabled(*bool), }
+pub fn score(flag: *Flag) -> i32 {
+    flag match { .enabled(true) => 1, _ => 0 }
+}
+"#,
+            &["E2202"],
+        );
+        assert_rejects_semantic(
+            "borrowed_wrong_literal",
+            r#"
+enum Flag { enabled(bool), }
+pub fn score(flag: *Flag) -> i32 {
+    flag match { .enabled(1i32) => 1, _ => 0 }
+}
+"#,
+            &["E2202"],
+        );
+        assert_rejects_semantic(
+            "borrowed_incomplete_bool",
+            r#"
+enum Flag { enabled(bool), }
+pub fn score(flag: *Flag) -> i32 {
+    flag match { .enabled(true) => 1 }
+}
+"#,
+            &["E2301"],
+        );
+    });
+}
+
+#[test]
 fn issue_0009_dual_variadic_and_c_abi_struct_e2e() {
     let positive_source = r#"
 use std.prelude.*;

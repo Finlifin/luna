@@ -669,6 +669,37 @@ fn check_pattern_owner(
     Ok(())
 }
 
+fn observe_pointee(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inner_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    mutable: bool,
+    source: SourceSpan,
+) -> ElabResult<ElabPattern> {
+    let span = UnitElab::to_range(source);
+    let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, source)?;
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        let place = coll.cur_place();
+        coll.ref_inputs.insert((place, scrutinee_ty.core));
+    }
+    // Observe the pointer once. Only the loaded value reaches the inner pattern.
+    let local = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let observe = elab.body.pat_observe(local, wild, span);
+    let ptr = elab.body.emit_local(local, scrutinee_ty, span);
+    let read = elab.body.emit_read_ptr(ptr, pointee, span);
+    let inner = elaborate_pattern(exec, elab, file, inner_id, pointee, mutable)?;
+    let pat = elab.body.pat_then(observe, read, inner.pat_id, span);
+    Ok(ElabPattern::approx(pat, inner.pa_pat))
+}
+
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
 pub fn elaborate_pattern(
     exec: &FcuElabExecutor,
@@ -678,6 +709,21 @@ pub fn elaborate_pattern(
     scrutinee_ty: TypeRef,
     mutable: bool,
 ) -> ElabResult<ElabPattern> {
+    elaborate_pattern_input(exec, elab, file, pat_id, scrutinee_ty, mutable, false)
+}
+
+// Borrowed projections supply the address of the field, not the declared
+// field type. Bindings receive that address. A literal observes the field
+// value once, with the same Copy and coverage checks as an explicit ref.
+fn elaborate_pattern_input(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    mutable: bool,
+    projected_address: bool,
+) -> ElabResult<ElabPattern> {
     if pat_id.is_none() {
         let p = elab.body.pat_wild(SourceRange::DUMMY);
         return Ok(ElabPattern::exact(p, PaPattern::Wild));
@@ -686,6 +732,21 @@ pub fn elaborate_pattern(
     let span = UnitElab::to_range(pat.span);
 
     check_pattern_owner(exec, elab, file, pat_id, scrutinee_ty)?;
+    let same_input = |elab: &mut UnitElab<'_, '_, '_>, id, mutable| {
+        elaborate_pattern_input(
+            exec,
+            elab,
+            file,
+            id,
+            scrutinee_ty,
+            mutable,
+            projected_address,
+        )
+    };
+    let projection = |elab: &mut UnitElab<'_, '_, '_>, id, ty| {
+        let indirect = matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_));
+        elaborate_pattern_input(exec, elab, file, id, ty, mutable, indirect)
+    };
     match &pat.kind {
         OwnedPatternKind::Wild => Ok(ElabPattern::exact(
             elab.body.pat_wild(span),
@@ -695,7 +756,7 @@ pub fn elaborate_pattern(
             let inner = match sub {
                 Some(sp) => {
                     elab.pattern_whole_binding_depth += 1;
-                    let res = elaborate_pattern(exec, elab, file, *sp, scrutinee_ty, mutable);
+                    let res = same_input(elab, *sp, mutable);
                     elab.pattern_whole_binding_depth -= 1;
                     res?
                 }
@@ -747,7 +808,7 @@ pub fn elaborate_pattern(
             };
             let inner_ty = TypeRef::new(inner_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::OptionalInner, |elab| {
-                elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
+                projection(elab, *inner_id, inner_ty)
             })?;
             Ok(ElabPattern {
                 pat_id: elab.body.pat_optional_present(inner.pat_id, span),
@@ -780,7 +841,7 @@ pub fn elaborate_pattern(
             };
             let ok_ty = TypeRef::new(ok_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
-                elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
+                projection(elab, *inner_id, ok_ty)
             })?;
             Ok(ElabPattern {
                 pat_id: elab
@@ -859,7 +920,7 @@ pub fn elaborate_pattern(
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
             };
             let inner = with_place_step(elab, PaPlaceStep::ErrorErrInner, |elab| {
-                elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
+                projection(elab, *inner_id, inner_ty)
             })?;
             // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
             // error row (`label: ANY_TYPE`, `tag: None`), whereas `error FooErr.Bar` narrows to
@@ -913,6 +974,19 @@ pub fn elaborate_pattern(
                 OwnedExprKind::Lit(_)
                 | OwnedExprKind::LiteralConversion { .. }
                 | OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, _) => {
+                    if projected_address
+                        && matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_))
+                    {
+                        return observe_pointee(
+                            exec,
+                            elab,
+                            file,
+                            pat_id,
+                            scrutinee_ty,
+                            mutable,
+                            pat.span,
+                        );
+                    }
                     let (_, literal_ty) =
                         elaborate_expr(exec, elab, file, *expr_id, Some(scrutinee_ty))?;
                     crate::exprs::unify_binding_type(elab, literal_ty, scrutinee_ty, pat.span)?;
@@ -1753,7 +1827,7 @@ pub fn elaborate_pattern(
                         tag: VariantTag::named(tag_name.clone()),
                         index: i,
                     },
-                    |elab| elaborate_pattern(exec, elab, file, ap, fty, mutable),
+                    |elab| projection(elab, ap, fty),
                 )?;
                 all_exact &= el.structural_exact;
                 body_fields.push(el.pat_id);
@@ -1948,7 +2022,7 @@ pub fn elaborate_pattern(
                                 tag: VariantTag::named(tag_name.clone()),
                                 field: fp.name.clone(),
                             },
-                            |elab| elaborate_pattern(exec, elab, file, fp.pat, fty, mutable),
+                            |elab| projection(elab, fp.pat, fty),
                         )?;
                         all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
@@ -1966,7 +2040,7 @@ pub fn elaborate_pattern(
                             tag: VariantTag::named(tag_name.clone()),
                             field: fp.name.clone(),
                         },
-                        |elab| elaborate_pattern(exec, elab, file, fp.pat, fty, mutable),
+                        |elab| projection(elab, fp.pat, fty),
                     )?;
                     all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
@@ -2211,9 +2285,7 @@ pub fn elaborate_pattern(
                         } else {
                             PaPlaceStep::RecordField(fp.name.clone())
                         };
-                        let el = with_place_step(elab, step, |elab| {
-                            elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)
-                        })?;
+                        let el = with_place_step(elab, step, |elab| projection(elab, fp.pat, fty))?;
                         all_exact &= el.structural_exact;
                         body_fields.push(el.pat_id);
                         pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -2232,9 +2304,7 @@ pub fn elaborate_pattern(
                     } else {
                         PaPlaceStep::RecordField(fp.name.clone())
                     };
-                    let el = with_place_step(elab, step, |elab| {
-                        elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)
-                    })?;
+                    let el = with_place_step(elab, step, |elab| projection(elab, fp.pat, fty))?;
                     all_exact &= el.structural_exact;
                     body_fields.push(el.pat_id);
                     pa_fields.insert(fp.name.clone(), el.pa_pat);
@@ -2636,7 +2706,7 @@ pub fn elaborate_pattern(
             crate::exprs::unify_binding_type(elab, scrutinee_ty, annotated, pat.span)?;
             // The annotation constrains the existing input. Preserve its
             // runtime identities and representation in nested bindings.
-            elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)
+            same_input(elab, *inner_id, mutable)
         }
         OwnedPatternKind::HandlerBind(inner_id, cap_expr) => {
             verify_handler_bind_capabilities(
@@ -2647,10 +2717,10 @@ pub fn elaborate_pattern(
                 scrutinee_ty,
                 file.pat(pat_id).span,
             )?;
-            elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)
+            same_input(elab, *inner_id, mutable)
         }
         OwnedPatternKind::Then(p1, expr_id, p2) => {
-            let e1 = elaborate_pattern(exec, elab, file, *p1, scrutinee_ty, mutable)?;
+            let e1 = same_input(elab, *p1, mutable)?;
             // The computed expression and subsequent sub-pattern operate on a fresh value,
             // never on an outer `as whole` observational scrutinee (DR-0020).
             let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
@@ -2704,7 +2774,7 @@ pub fn elaborate_pattern(
             elab.locals.push_scope();
             let outer = elab.or_pat_bindings.take();
             elab.pattern_whole_binding_depth += 1;
-            let inner_res = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, false);
+            let inner_res = same_input(elab, *inner_id, false);
             elab.pattern_whole_binding_depth -= 1;
             elab.or_pat_bindings = outer;
             elab.locals.pop_scope();
@@ -3067,10 +3137,10 @@ pub fn elaborate_pattern(
             }
         }
         OwnedPatternKind::Or(alts) => elaborate_alternatives(elab, alts, pat.span, |elab, alt| {
-            elaborate_pattern(exec, elab, file, alt, scrutinee_ty, mutable)
+            same_input(elab, alt, mutable)
         }),
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
+            let inner = same_input(elab, *inner_id, mutable)?;
             let boolean = TypeRef::from_closed(TermId::BOOL);
             let prev_whole = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
             let guard_res = (|| -> ElabResult<ElabPattern> {
@@ -3105,25 +3175,7 @@ pub fn elaborate_pattern(
             guard_res
         }
         OwnedPatternKind::Ref(inner_id) => {
-            let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, pat.span)?;
-            if let Some(coll) = elab.match_view_collector.as_mut() {
-                let place = coll.cur_place();
-                coll.ref_inputs.insert((place, scrutinee_ty.core));
-            }
-            // Observe the pointer once. Only the loaded value reaches the inner pattern.
-            let local = elab.alloc_local(
-                scrutinee_ty,
-                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-                crate::locals::NO_HIR_LOCAL,
-                OptSymId::NONE,
-            );
-            let wild = elab.body.pat_wild(span);
-            let observe = elab.body.pat_observe(local, wild, span);
-            let ptr = elab.body.emit_local(local, scrutinee_ty, span);
-            let read = elab.body.emit_read_ptr(ptr, pointee, span);
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
-            let pat = elab.body.pat_then(observe, read, inner.pat_id, span);
-            Ok(ElabPattern::approx(pat, inner.pa_pat))
+            observe_pointee(exec, elab, file, *inner_id, scrutinee_ty, mutable, pat.span)
         }
         OwnedPatternKind::Async(_) => {
             let diag = elab.emit_error(pat.span, Some(2228), "async patterns are not supported");
