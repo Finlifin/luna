@@ -3712,6 +3712,13 @@ fn issue_0060_and_0061_trait_method_effect_abi_and_vtable_ownership_key() {
         "direct_passing trait method must not take exec_ctx"
     );
 
+    // A continuation payload alone does not authorize capture. Elaboration
+    // publishes the declared catch slot separately from the signature.
+    let (plain_slots, plain_ctx) = fcu_iir::unit::trait_method_effect_abi(&fcu, m_cap, &[]);
+    assert_eq!(plain_slots.len(), 1);
+    assert_eq!(plain_slots[0].op_decl, cap_eff);
+    assert!(!plain_ctx);
+    fcu.decls.effect_catch_slots.publish(cap_eff.0, 1);
     let (cap_slots, cap_ctx) = fcu_iir::unit::trait_method_effect_abi(&fcu, m_cap, &[]);
     assert!(
         cap_slots.is_empty(),
