@@ -1,80 +1,174 @@
-# 闭包环境、调用与清理
+# Closure Environments, Invocation, and Cleanup
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/closure-environments.md)
 
-环境保存闭包以后还需要的值。它可以含普通数值，也可以含承担清理责任的对象或依赖外部存储的指针。
+## Introduction
 
-调用可能只读取环境，也可能改变它、取走其中的值。因此，判断能否再调用，要看调用后的实际状态。
+A closure environment stores the values that a closure still requires after the point where it is constructed. Those captured entries may be plain scalar values, owned objects carrying cleanup responsibilities (`Drop`), or pointers that depend on external storage.
 
-## 语法
+Invoking a closure can have very different effects on its environment: a call may merely read captured values, mutate external objects reachable through captured pointers, or move non-`Copy` values out of the environment. Consequently, whether a closure may be invoked again depends on the actual post-call state of its environment and contracts rather than on a fixed nominal tag assigned to the lambda expression.
 
-~~~text
+This specification defines the complete lifecycle of a closure environment—how the environment binds to its callable body, how invocations transform environment state, how remaining responsibilities are cleaned up on scope exit, and what obligations apply when a closure escapes its defining scope.
+
+## Syntax
+
+```text
 closure_type -> %closure_context expr
 closure_context -> expr | { environment_binding* }
 environment_binding -> id : expr (= expr)?
 lambda -> |anchored_parameter*| (-> expr)? expr
 application -> expr(argument*)
-~~~
+```
 
-环境绑定可以写成 `%{name: T = value} F`。它描述 F 所需的绑定及其来源；环境的类型关系见[闭包限定](../type/qualified-types/closure-type.md)。
+An explicit environment binding has the form `%{name: T = value} F`. It specifies each binding required by the callable body `F`, its type `T`, and optionally the source expression `value` from which that binding is supplied. The full typing and subtyping relations of closure contexts are specified in [Closure Qualification](../type/qualified-types/closure-type.md).
 
-## 正式定义
+### Syntactic Forms at a Glance
 
-### 环境与主体
-
-%c F 保留主体 F 与上下文 c。空环境限定消去；非空环境不能仅因当前优化恰能删除存储，就被当作源语言中的无环境值。
-
-上下文按依赖有效的声明次序比较。局部绑定可一致改名，外部对象 identity 不能跟着任意替换。环境类型等价不等于环境值相同。
-
-闭包环境和 CMTT 的代码上下文各自约束自己的对象。运行时闭包携带可用值与责任；quoted code 的上下文描述生成代码需要的绑定，不能把后者当作提前存在的 runtime 存储。
-
-### 调用后的状态
-
-Once 限制一次责任至多消耗一次，不禁止消耗前重复读取。闭包是否还能调用，取决于主体操作和已经交付的契约能否在当前环境状态下再次成立。
-
-若主体把非 Copy 捕获按值交出，该位置在调用后已移出。若只是通过有效指针观察对象，相应责任不因这次读取而消失；对象仍须在下一次访问时有效。
-
-构造、调用和销毁分别具有内存效果与纯度。创建一个只保存指针的环境可能很简单，调用却可以修改指向对象；不能由构造行为推断整个回调只读。
-
-| 主体行为 | 一次调用后的环境 | 后续调用的依据 |
+| Form | Meaning | Typical Role |
 |---|---|---|
-| 读取 Copy 捕获 | 原捕获仍可用 | 相同入口条件仍成立 |
-| 通过指针修改外部对象 | 指针捕获仍在，对象状态改变 | 按新状态重新检查访问与操作前提 |
-| 交出非 Copy 捕获 | 相应字段已移出 | 不能再次要求同一份责任 |
-| 不调用即离开作用域 | 环境保持构造后的责任 | 直接清理，不执行主体 |
+| `%{a: T1, b: T2} fn(P) -> R` | Concrete closure type with named environment fields | Explicit closure type annotation or return signature |
+| `%{a: T1 = src} fn(P) -> R` | Concrete closure type recording binding origin | Preserving dependency between environment fields and outer inputs |
+| `%c fn(P) -> R` | Environment-parameterized closure type (`c: Type.vars.Closure`) | Higher-order function accepting both capturing and non-capturing callbacks |
+| `fn(P) -> R` | Environment-free callable type (equivalent to `%{} fn(P) -> R`) | Plain functions and non-capturing lambdas |
 
-Once、Clone、Copy 是值的资源能力；不能把 Once 解释为“这个闭包至多可读取一次”。也不能因为每个捕获的类型有 Clone 就在重复调用前隐式克隆环境。重复执行与复制一个可调用值是两个不同操作。
+## Formal Definition
 
-### 清理
+### Environment and Body
 
-捕获去重后按首次出现的词法次序形成语义字段，逆序清理尚留在环境中的责任。已经移出的字段不再清理。闭包未被调用，也按相同规则处理环境。
+The qualified type `%c F` preserves both the callable body signature `F` and its environment context `c`.
 
-物理布局、环境共享及去虚化都不改变可观察清理次序。捕获之间的真实依赖必须保持有效；不能先结束被其他尚活捕获需要的对象。
+1. **Empty-environment elimination**: When `c` is empty (`%{}`), the qualification is eliminated, so `%{} F` is equivalent to `F`.
+2. **No optimization-driven erasure**: A non-empty environment MUST NOT be treated as an environment-free value in the source language merely because a particular optimizer pass happens to eliminate or constant-fold its physical storage. Type legality and contract checking are governed strictly by source-level semantic captures.
+3. **Order-sensitive structural comparison**: Contexts are compared according to a dependency-valid declaration order. Local environment binding names may be consistently alpha-renamed without changing type identity, whereas external object identities referenced by dependencies MUST NOT be arbitrarily substituted.
+4. **Type equivalence vs. value equality**: Two closures having equivalent environment types do NOT necessarily hold the same runtime environment values. For example, two closures of type `%{offset: u32} fn(u32) -> u32` may store different offsets, and two closures capturing pointers of type `*u32` may point to distinct objects with different lifetimes and content versions.
 
-### 逃逸
+#### Separation from CMTT Code Contexts
 
-闭包返回、进入更长寿命的存储或被交给会保留它的接口时，需要交付整个环境及其依赖。按值移入自己的数值可以随闭包离开；捕获指向局部值的指针不使该局部值延寿。
+Closure environments and Contextual Modal Type Theory (CMTT) code contexts govern completely different stages and objects:
 
-返回了闭包，并不证明其捕获中的所有指针有效。访问、世代、内容版本和终结责任按[可达依赖](../resource-management/reachability.md)及契约检查。
+| Dimension | Closure Environment (`%c F`) | CMTT Code Context (`< ctx \|- T >`) |
+|---|---|---|
+| Stage | Runtime callable carrying live values and resource responsibilities | Comptime code value describing bindings required when code is spliced |
+| Storage | Holds actual values, moved resources, or pointers acquired at closure creation | Holds no preexisting runtime storage; describes symbolic ports to be bound at splice time |
+| Substitution | Alpha-renaming of local field names preserves external object identities | Explicit or implicit substitution maps context ports to target runtime bindings |
+| Interchangeability | Cannot be treated as quoted code | Cannot be treated as preexisting runtime closure storage |
 
-## 常见示例
+#### Context Equivalence, Alpha-Renaming, and Identity Rules
 
-### 只读调用保留环境
+When checking whether two closure types `%c1 F1` and `%c2 F2` are equivalent, the compiler applies four deterministic rules:
 
-~~~flurry
+| Comparison Case | Equivalent? | Normative Basis |
+|---|---|---|
+| `%{} fn(u32) -> u32` vs. `fn(u32) -> u32` | Yes | Empty-environment elimination |
+| `%{a: u32} fn(u32) -> u32` vs. `%{b: u32} fn(u32) -> u32` | Yes | Consistent alpha-renaming of local environment bindings |
+| `%{p: *u32 = x.ref} fn() -> u32` vs. `%{p: *u32 = y.ref} fn() -> u32` (distinct `x`, `y`) | No (distinct dependency origins) | External object identities MUST NOT be arbitrarily substituted |
+| `%{x: u32} fn() -> u32` optimized to constant vs. `fn() -> u32` | No | Source-level non-empty environment cannot be erased by backend optimization |
+
+These rules ensure that type equivalence remains purely structural for local field names while remaining sound for reachability and pointer provenance. For full subtyping and qualification rules, see [Closure Qualification](../type/qualified-types/closure-type.md) and [Type Identity](../type/type-identity.md).
+
+### Post-Call State
+
+In Flurry, `Once` restricts any single resource responsibility to being consumed at most once; it does NOT forbid repeated reads before consumption. Whether a closure can be invoked again is determined by checking whether the body's operations and delivered contracts can still be satisfied under the environment state produced by the previous call.
+
+- **Reading `Copy` captures**: Copying a `Copy` value out of the environment leaves the environment slot intact. If no other precondition changes, the closure remains callable under the same entry conditions.
+- **Mutating through a captured pointer**: The pointer capture itself remains in the environment, while the pointed-to object transitions to a new state and content version. Any subsequent call must re-establish its access permissions and operational preconditions against that updated state.
+- **Moving out a non-`Copy` capture**: If the body transfers a non-`Copy` capture by value, that environment field enters the moved-out state upon call completion. A subsequent call cannot demand the same responsibility again unless that slot is somehow re-established by a valid contract (which an unparameterized re-invocation does not do).
+- **Observing through a valid pointer**: Reading an object through a captured pointer does not consume the target's ownership responsibility; however, the target object must remain alive and accessible at the next invocation.
+
+#### Distinct Effects for Construction, Invocation, and Destruction
+
+Construction, invocation, and destruction are three separate operations, each with its own memory effects, purity, and resource contracts:
+
+- **Construction** acquires each captured place (copying `Copy` values, moving non-`Copy` values, recording pointer dependencies). Constructing a closure that captures only a pointer may be cheap and free of side effects on the pointee.
+- **Invocation** executes the closure body against the current environment state and explicit call arguments. Even if construction was read-only, invocation may write through a captured pointer or consume an owned field. One MUST NOT infer from read-only construction that the callback itself is read-only.
+- **Destruction** runs cleanup on whichever owned responsibilities still remain in the environment at scope exit.
+
+#### Post-Call State Summary
+
+| Body Behavior | Environment State After One Call | Basis for Subsequent Calls |
+|---|---|---|
+| Reads `Copy` capture(s) | Original captures remain available and unchanged | Same entry conditions remain satisfied |
+| Mutates external object through captured pointer | Pointer capture remains valid; target object state and content version change | Re-check access permissions and preconditions against the new target state |
+| Moves out a non-`Copy` capture | Corresponding environment field is marked moved-out | Cannot demand the same responsibility again |
+| Moves out a capture only on one control-flow branch (or only on an error return) | Post-call join records the field as possibly moved-out | Subsequent call is rejected unless proven to execute only on paths where the field remained live |
+| Leaves scope without ever being invoked | Environment retains all responsibilities acquired at construction | Cleaned up directly without executing the body |
+
+#### Resource Capabilities vs. Call Repeatability
+
+`Once`, `Clone`, and `Copy` are resource capabilities of values (see [Once, Clone, and Copy](../resource-management/once-clone-copy.md)):
+
+- `Once` MUST NOT be interpreted as "this closure may be read at most once." A closure whose environment holds a `Once` value can be called repeatedly if the body only observes it without consuming it.
+- Even when every captured field implements `Clone`, the compiler MUST NOT implicitly clone the environment before a repeated invocation. Re-executing an existing callable and cloning a callable value into an independent duplicate are two distinct operations; any cloning must be requested explicitly.
+
+#### Error-Path Consumption and Effect-Exit Interaction
+
+A closure body may exit not only through a normal return value, but also through an error return (`!E T`), an optional propagation (`?T`), or an algebraic effect suspension/abort:
+
+- **Per-exit state transitions**: Every exit path records its own post-call environment state. If a closure moves out a non-`Copy` capture on an error path (`error ...`) while keeping it live on the normal path, the merged post-call state after catching the error reflects that the field is no longer held.
+- **Repeatability requires all exits**: A closure satisfies `repeatable(f)` only if **every** normal return and **every** error return preserves all capture responsibilities required by the next call (see [Higher-Order Interfaces](higher-order-functions.md#contract-preservation)).
+- **Cleanup on error exit**: When a closure fails with an error and its caller subsequently drops the closure, cleanup inspects the post-error environment state—dropping only fields that were NOT already consumed along that error path.
+
+### Cleanup
+
+Environment cleanup obeys deterministic, source-observable rules (see [Drop Elaboration](../resource-management/drop-elaboration.md)):
+
+1. **Semantic field order**: Deduplicated captures form the environment's semantic fields in lexical order of their first occurrence in the lambda body.
+2. **Reverse-order destruction**: When the environment exits scope, responsibilities still remaining in the environment are cleaned up in **reverse** semantic field order (last captured, first dropped).
+3. **No double destruction**: Environment fields that were already moved out during an invocation are NOT cleaned up again when the environment is destroyed.
+4. **Uninvoked closures**: A closure that is constructed and dropped without ever being called runs the exact same reverse-order cleanup over all responsibilities acquired at construction. The body is never executed as part of cleanup.
+5. **Invariance under optimization**: Physical struct field reordering, environment sharing, scalar replacement, and devirtualization MUST NOT alter observable cleanup order.
+6. **Dependency preservation**: Real dependencies among captures must remain valid during cleanup. An object still needed by another live capture (for instance, a resource referenced by another captured handle) MUST NOT be finalized before the dependent capture is cleaned up.
+
+#### Worked Cleanup Trace with Partial Consumption
+
+Consider a closure whose body first references `a`, then `b`, then `c` (all owning `Drop` resources), and whose single invocation moves `b` out while only observing `a` and `c`:
+
+| Phase | Field `a` (1st) | Field `b` (2nd) | Field `c` (3rd) | Observable Events |
+|---|---|---|---|---|
+| Before lambda creation | Owned by caller | Owned by caller | Owned by caller | — |
+| After lambda creation | `holding` | `holding` | `holding` | Ownership moved into environment |
+| During single invocation | `holding` (read) | `moved_out` (consumed) | `holding` (read) | `b` finalized by its consumer |
+| Environment scope exit | `finalized` (2nd) | `moved_out` (skipped) | `finalized` (1st) | Drop `c`, skip `b`, drop `a` |
+
+Even if the compiler lays out the environment struct in memory as `{ b, c, a }` for alignment, the observable destruction sequence remains strictly `c` followed by `a`.
+
+### Escape
+
+When a closure is returned from a block or function, stored in a longer-lived variable or container, or passed to an interface that retains it beyond the current scope, the closure must deliver its entire environment together with all transitive dependencies.
+
+- **Owned value captures**: Values moved or copied by value into the environment are owned by the environment itself and can safely leave the creating scope with the closure (provided any dependencies embedded inside them also remain valid).
+- **Pointer captures**: Capturing a pointer to a local variable does NOT extend the lifetime of that local variable. Once the defining block exits, the local storage ends and the captured pointer becomes invalid.
+- **Type validity is not lifetime proof**: Successfully forming a closure type `%c F` and returning a value of that type does NOT prove that all pointers inside `c` remain valid at the call site. Access validity, generations, content versions, and finalization responsibilities are verified according to [Reachability](../resource-management/reachability.md) and explicit contracts.
+
+#### Escape Boundary Checklist
+
+| Captured Item | Can Escape Defining Block? | Reason |
+|---|---|---|
+| `Copy` scalar captured by value | Yes | Environment owns an independent value copy |
+| Owned non-`Copy` resource with no local pointers | Yes | Responsibility moves cleanly into the escaping environment |
+| Pointer (`local.ref`) to a block-local variable | No | Local storage ends at block exit; pointer becomes dangling |
+| Pointer to caller-supplied storage | Only within caller's proven validity region | Valid only while the caller's object stays live and accessible under reachability contracts |
+
+## Common Examples
+
+### Read-Only Invocation Preserves the Environment
+
+```flurry
 test {
     let offset: u32 = 4;
     let add_offset = |value: u32| value + offset;
     println("{}", add_offset(1));
     println("{}", add_offset(2));
 }
-~~~
+```
 
-输出 `5`、`6`。读取 Copy 捕获没有消耗掉环境。
+**Output:** `5`, then `6`.
 
-### 回调通过指针修改状态并再次调用
+Because `offset` is a `u32` (`Copy`), reading it inside `add_offset` copies the value without consuming the environment field. After the first call, the environment remains in the exact same state, so the second call satisfies the same entry conditions.
 
-~~~flurry
+### Callback Mutating State Through a Pointer Across Repeated Calls
+
+```flurry
 test {
     let quota: u32 = 2;
     let remaining = quota.ref;
@@ -91,13 +185,21 @@ test {
     println("{}", take_one());
     println("remaining {}", quota);
 }
-~~~
+```
 
-输出 `true`、`true`、`false`、`remaining 0`。闭包没有交出 remaining；每次都使用同一个仍有效的对象。条件保护了减法，前一次写入更新后一次读取的内容版本。允许再次调用不意味着可以合并三次结果。
+**Output:** `true`, `true`, `false`, `remaining 0`.
 
-### 消耗捕获不能再交付一次
+Here `take_one` captures `remaining` (a pointer to `quota`) without moving it out. Each call accesses the same live object `quota`:
 
-~~~flurry
+1. Call 1 observes `quota == 2`, decrements it to `1`, updates the content version, and returns `true`.
+2. Call 2 observes `quota == 1`, decrements it to `0`, updates the content version, and returns `true`.
+3. Call 3 observes `quota == 0`—guarded by the conditional so subtraction cannot underflow—and returns `false`.
+
+Allowing repeated invocations does NOT imply that the three calls are pure or that their results can be merged or deduplicated; each write advances the content version observed by the next read.
+
+### Consuming a Capture Prevents Re-Delivery
+
+```flurry
 struct Ticket {
     number: u32,
 }
@@ -110,28 +212,52 @@ test {
     let ticket = Ticket { number: 7 }
     let submit = || finish(ticket);
     println("{}", submit());
-    -- 此后再次 submit() 会重复交付已移出的 ticket。
+    -- Calling submit() again here would re-deliver the already moved-out ticket.
 }
-~~~
+```
 
-submit 的第一次调用交付 7，第二次调用缺少它原先需要的责任。环境状态必须参与检查，不能仅看两次调用的参数表都为空。
+The first call to `submit()` moves `ticket` into `finish` and returns `7`. Afterward, the `ticket` field in `submit`'s environment is in the moved-out state. Environment state participates directly in call checking; the fact that the parameter list `()` is empty on both calls does not make the second call valid.
 
-以下接续 Ticket 和 finish，是独立的拒绝例：
+Continuing with `Ticket` and `finish`, the following is a standalone rejected example:
 
-~~~flurry
+```flurry
+-- Rejected: second call attempts to consume an already moved-out capture.
 fn repeated_consumption() {
     let ticket = Ticket { number: 8 }
     let submit = || finish(ticket);
     println("{}", submit());
     println("{}", submit());
 }
-~~~
+```
 
-不能用第二次调用的空实参表，推导第一次移出的环境字段已经重新初始化。
+An empty argument list on the second call cannot be used to infer that the environment field moved out by the first call has been re-initialized.
 
-### 未调用环境的逆序清理
+### Conditional Consumption Invalidates Unconditional Re-Invocation
 
-~~~flurry
+Continuing with `Ticket` and `finish`, the following standalone example demonstrates why branch-sensitive post-call tracking matters:
+
+```flurry
+-- Rejected: after the first call, ticket is moved out on the `consume_now == true` path.
+fn conditional_consumption(consume_now: bool) -> u32 {
+    let ticket = Ticket { number: 9 }
+    let maybe_submit = |flag: bool| -> u32 {
+        if flag {
+            finish(ticket)
+        } else {
+            0
+        }
+    }
+    let first = maybe_submit(consume_now);
+    let second = maybe_submit(true);
+    first + second
+}
+```
+
+Because `consume_now` is unknown statically, the post-call join after `first` cannot prove that `ticket` is still held. The compiler therefore rejects `second`, and when `maybe_submit` exits scope after only a single call, cleanup conditionally drops `ticket` only if `consume_now` was `false`.
+
+### Reverse-Order Cleanup of an Uninvoked Environment
+
+```flurry
 struct Trace {
     id: u32,
 
@@ -158,15 +284,17 @@ fn leave_closure() {
 test {
     leave_closure();
 }
-~~~
+```
 
-主体没有执行。捕获的语义次序为 second、first，因此退出时输出 `drop 1`、`drop 2`。原来的局部位置已交出责任，不再重复清理。
+**Output:** `drop 1`, then `drop 2`.
 
-### 调用消费一个捕获，环境清理另一个
+Notice that `action` is never invoked, yet both resources were moved into its environment at creation time. The lexical order of first occurrence inside the body is `second`, then `first`, so reverse-order cleanup drops `first` (`drop 1`) followed by `second` (`drop 2`). The original local slots `first` and `second` already transferred ownership to `action` and are not dropped again.
 
-接续 Trace 的定义：
+### Consuming One Capture During Invocation While Cleanup Handles Another
 
-~~~flurry
+Continuing with the `Trace` definition above:
+
+```flurry
 fn consume(resource: Trace) -> u32 {
     resource.id
 }
@@ -185,14 +313,20 @@ fn run_once() {
 test {
     run_once();
 }
-~~~
+```
 
-输出 `drop 1`、`still 2`、`result 1`、`drop 2`。first 在 consume 的退出处结束责任；second 仍留在闭包环境中，随环境退出清理。不能把整个环境在调用后标为“全部已销毁”，也不能在环境析构时再次 Drop first。
+**Output:**
+1. `drop 1` — `first` is moved into `consume` and dropped when `consume` returns.
+2. `still 2` — `second` is still live inside `action`'s environment and is inspected by pointer.
+3. `result 1` — `run_once` prints the returned `u32`.
+4. `drop 2` — when `action` exits `run_once`, cleanup drops only the remaining live field `second`.
 
-### 有类型的闭包仍可能逃逸非法
+The compiler must neither mark the entire environment as "fully destroyed" after `action()` returns (which would leak `second`) nor drop `first` a second time during environment teardown.
 
-~~~flurry
--- 拒绝：action 跨出了 local 的存活范围。
+### A Well-Typed Closure Can Still Escape Illegally
+
+```flurry
+-- Rejected: action outlives the storage of local.
 test {
     let action = do {
         let local: u32 = 7;
@@ -201,13 +335,13 @@ test {
     }
     println("{}", action());
 }
-~~~
+```
 
-环境类型可以正确记录 source，仍无法让 local 在块退出后继续存活。问题是目标存储已经结束，不是函数参数表缺少信息。
+Even though the closure's environment type accurately records `source: *u32`, typing alone does not keep `local` alive past the end of the `do` block. The failure occurs because the target storage has ended before `action()` dereferences `source`, not because the function signature lacked information.
 
-相同场景可以显式保存内容副本：
+When the intent is to preserve the value itself, capture a value copy instead:
 
-~~~flurry
+```flurry
 test {
     let action = do {
         let local: u32 = 7;
@@ -215,33 +349,169 @@ test {
     }
     println("{}", action());
 }
-~~~
+```
 
-输出 `7`。环境拥有 u32 的副本，未保存指向 local 槽位的地址。这是两种不同的依赖关系；不是对原来悬空指针例子的优化放行。
+**Output:** `7`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Here the environment owns a `u32` copy and holds no address pointing to `local`'s stack slot. These two examples have fundamentally different dependency graphs; the valid version is not an optimizer relaxation of the dangling-pointer example.
 
-Rust 的闭包调用接口区分 Fn、FnMut、FnOnce；Flurry 使用主体、环境和资源契约描述可调用状态，不引入这组接口作为默认模型。Rust 闭包捕获的析构行为也不能替代这里明确的首次捕获与逆序清理规则。[Rust closure traits and drop order](https://doc.rust-lang.org/reference/types/closure.html)
+### `Clone` Does Not Authorize Implicit Cloning Before Re-Invocation
 
-C++ lambda 的捕获存储属于闭包对象；C 的手写上下文与 Zig 的状态结构体也需要管理所引用对象的有效期。Flurry 将这些环境依赖纳入语言的资源检查。[C++ lambda](https://eel.is/c++draft/expr.prim.lambda)、[Zig structs](https://ziglang.org/documentation/master/#struct)
+```flurry
+struct Badge {
+    code: u32,
+}
 
-## 运行时实现设计引导
+impl Clone for Badge {
+    fn clone(*self) -> Self {
+        Self { code: self.code.* }
+    }
+}
 
-环境实现至少保持字段来源、当前初始化状态与清理所需依赖。状态可以完全静态消去；只有控制流确实需要时才留下运行时标志，不要求所有闭包带一组动态标签。
+fn redeem(badge: Badge) -> u32 {
+    badge.code
+}
 
-对调用出口应用主体契约的状态变换，再生成剩余环境的清理。析构只针对实际存活字段；通过指针捕获的外部对象由原来的责任管理，除非接口明确转移了责任。
+-- Rejected: Badge implements Clone, but invoking use_badge consumes its capture by move.
+fn no_implicit_env_clone() -> u32 {
+    let badge = Badge { code: 42 }
+    let use_badge = || redeem(badge);
+    let a = use_badge();
+    let b = use_badge();
+    a + b
+}
+```
 
-可以将单个环境字段的状态表示为：未取得、持有有效值、已移出、已终结。环境构造只把实际完成取得的字段推进到持有；调用可能读取、修改或移出；环境清理逆序处理仍持有的责任。分支汇合时保存路径条件，不能把一条路径上的持有状态覆盖到所有路径。
+If repeated redemption is intended, the closure body must explicitly call `badge.clone()` (preserving `badge` in the environment), or the caller must explicitly create a separate cloned value before constructing a second closure.
 
-在捕获中共享外部存储可以减少复制，不能改变终结条件。环境地址是否稳定，依赖真实的存储与移动规则，不能由“这是一个闭包”自动取得保证。
+### Error-Path Consumption Prevents Re-Invocation After Catching an Error
 
-## 编译器实现引导
+```flurry
+enum SubmitErr {
+    Rejected,
+}
 
-1. 从捕获分析接收有语义次序的环境字段及依赖图。
-2. 为构造建立取得责任后的状态，为调用建立前提和各出口状态，为销毁建立剩余责任序列。
-3. 在调用点把环境 identity 与真实实参、返回依赖统一交付给程序验证层。
-4. 对分支汇合保留确切可知的字段状态；未知状态不能恢复为“全部有效”。
-5. 对逃逸边界验证环境及可达对象有效期；失败指明具体来源和结束位置。
-6. 最后选择布局与调用约定，保留先前的清理和依赖证据。
+struct Voucher {
+    id: u32,
+}
 
-资源安全检查在 `fcu_verify`（基于 `BodyIr` 与 `FnVerificationSummary`）完成；`verified` 的更强证明与 IIR 接口分别处理。高阶关系不能仅凭闭包类型结构自动证明，复杂要求依赖显式契约及受检 assumption。
+fn archive(voucher: Voucher) {
+    println("archived {}", voucher.id);
+}
+
+-- Rejected: the error branch moves `voucher` into `archive`, so calling `attempt`
+-- a second time after catching SubmitErr.Rejected is invalid.
+fn error_path_consumes_capture(fail_first: bool) -> u32 {
+    let voucher = Voucher { id: 11 }
+    let attempt = |should_fail: bool| -> !SubmitErr u32 {
+        if should_fail {
+            archive(voucher);
+            error SubmitErr.Rejected
+        } else {
+            voucher.id
+        }
+    }
+
+    let first = attempt(fail_first)! {
+        SubmitErr.Rejected => 0,
+    };
+    let second = attempt(false)! {
+        SubmitErr.Rejected => 0,
+    };
+    first + second
+}
+```
+
+Even though the normal return path only reads `voucher.id`, the error path moves `voucher` into `archive`. Because `fail_first` is a runtime boolean, the post-call state after `first` cannot guarantee that `voucher` is still held, so `second` is rejected.
+
+### Combining Owned Captures and Valid External Pointers
+
+Continuing with `Trace`:
+
+```flurry
+test {
+    let external: u32 = 50;
+    let ext_ptr = external.ref;
+    let owned = Trace { id: 9 }
+    let read_both = || {
+        owned.inspect() + ext_ptr.*
+    }
+    println("{}", read_both());
+}
+```
+
+**Output:** `59`, then `drop 9`.
+
+Here `read_both` owns `owned` (which drops when `read_both` exits scope) and borrows `external` via `ext_ptr` (which remains alive for the entire enclosing `test` block and is cleaned up by `test`, not by `read_both`).
+
+By contrast, capturing both an owned non-`Copy` variable and a pointer pointing to that same variable in the same closure is rejected because moving `owned` invalidates any pointer to its former stack slot:
+
+```flurry
+-- Rejected: moving `owned` into the closure invalidates `alias` pointing to `owned`'s local slot.
+fn invalid_self_referencing_capture() -> u32 {
+    let owned = Trace { id: 10 }
+    let alias = owned.ref;
+    let broken = || {
+        let a = alias.inspect();
+        let b = owned.inspect();
+        a + b
+    }
+    broken()
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust classifies closure callability through the `Fn`, `FnMut`, and `FnOnce` trait hierarchy and follows its own field-capture and drop-order rules ([Rust closure traits and drop order](https://doc.rust-lang.org/reference/types/closure.html)). Flurry instead models callability directly through the body, the environment context, and resource contracts, and specifies lexical first-capture order with deterministic reverse cleanup.
+- **C++**: C++ lambdas store captured members inside an unnamed closure object whose lifetime is tied to that object ([C++ lambda](https://eel.is/c++draft/expr.prim.lambda)). Flurry lifts environment dependencies directly into the language's reachability and resource checking.
+- **C and Zig**: In C, callbacks pair a function pointer with a manual context pointer; in Zig, stateful callbacks are commonly modeled with explicit structs ([Zig structs](https://ziglang.org/documentation/master/#struct)). In both cases, target lifetimes are managed outside a dedicated closure-environment model, whereas Flurry tracks captured dependencies and cleanup responsibilities within the language's resource checker.
+
+## Runtime Implementation Guide
+
+A conforming runtime representation of a closure environment must maintain, either statically or dynamically:
+
+1. Each field's origin and value representation.
+2. Each field's current initialization/ownership state.
+3. Any dependencies required to perform cleanup cleanly.
+
+State tracking should be eliminated statically whenever control flow is statically known; runtime drop flags are emitted only when dynamic control flow genuinely leaves a field's live status path-dependent. There is no requirement that every closure carry a runtime tag bitset.
+
+### Per-Field Lifecycle State Machine
+
+Each semantic environment field transitions through four well-defined states:
+
+| State | Meaning | Action on Scope Exit |
+|---|---|---|
+| `unacquired` | Capture has not yet been initialized (e.g., an earlier capture failed during construction) | No cleanup |
+| `holding` | Environment holds a valid value/responsibility | Run cleanup (reverse semantic order) |
+| `moved_out` | Value/responsibility was transferred out by a call | No cleanup |
+| `finalized` | Cleanup has already completed | No cleanup |
+
+- **Construction** advances each field from `unacquired` to `holding` in capture order. If construction aborts partway through, only fields already in `holding` are cleaned up in reverse order.
+- **Invocation** applies the body contract's state transitions to each call exit (normal return, error exit, or effect-induced exit), updating any consumed fields from `holding` to `moved_out` and updating target content versions for pointer writes.
+- **Branch joins** preserve path conditions. A join MUST NOT overwrite all paths with a `holding` status derived from only one branch; if one branch leaves a field `holding` and another leaves it `moved_out`, the join records the path condition (emitting a drop flag if necessary for cleanup, and rejecting unconditional re-consumption).
+- **Destruction** walks the semantic fields in reverse order and finalizes every field still in `holding`, transitioning it to `finalized`. External objects referenced through captured pointers remain governed by their original owners unless an interface explicitly transferred ownership.
+
+Sharing external storage across captures can reduce copying, but it MUST NOT alter finalization conditions. Whether a closure environment itself has a stable memory address depends on standard storage and move rules—merely "being a closure" grants no automatic pinning or address stability.
+
+## Compiler Implementation Guide
+
+1. **Ingest capture plan**: Receive the semantically ordered environment fields and dependency graph from lambda capture analysis.
+2. **Build lifecycle summaries**: Establish the post-construction ownership state, the invocation preconditions and per-exit post-states, and the destruction sequence for remaining responsibilities.
+3. **Deliver call-site obligations**: At every invocation site, pass the environment identity together with actual arguments and return dependencies uniformly to the program verification layer.
+4. **Preserve join precision**: Across control-flow joins, retain the exact provable state of each field; an unknown or path-dependent state MUST NEVER be promoted back to "all fields valid."
+5. **Verify escape boundaries**: At every return, store, or retaining call boundary, check the validity of the environment and all reachable objects; diagnostics must pinpoint both the concrete capture origin and the location where the referenced storage ends.
+6. **Select representation last**: Choose physical layout, environment-passing convention, and devirtualization only after verification, preserving all established cleanup orders and dependency proofs.
+
+Resource safety verification is performed in `fcu_verify` (operating on `BodyIr` and `FnVerificationSummary`). Stronger functional proofs for `verified` definitions and the IIR interface are handled separately. Higher-order behavioral relationships cannot be inferred automatically from closure type structure alone; complex requirements rely on explicit contracts and checked assumptions.
+
+### Diagnostic Requirements
+
+Diagnostics reported for environment lifecycle violations should identify concrete provenance rather than emitting generic type mismatches:
+
+| Violation Class | Required Diagnostic Information |
+|---|---|
+| Re-invoking a closure after capture consumption | Capture field name, site of the earlier consuming call, and the rejected second call site |
+| Ambiguous post-branch re-invocation | The branch or error path where the field moved out and the control-flow join point |
+| Dangling pointer capture escaping scope | Pointer capture origin, target local variable, and the block boundary where target storage ends |
+| Cleanup dependency violation | Dependent capture, referenced resource, and why reverse semantic order cannot finalize safely |

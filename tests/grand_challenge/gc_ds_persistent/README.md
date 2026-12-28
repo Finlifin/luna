@@ -204,3 +204,14 @@ Xoshiro256++。单元素连续自拼接 63 次的测试覆盖逻辑长度 2⁶³
 写入值为 i+1，第二批中 i 为 13、16、19 时改为删除。
 独立字典在第 12 和第 20 次操作后按以上键序各读取一遍，缺失时记 0。
 从 0 开始，每次乘 23 加入读数，按模 2⁶⁴ 回绕，得到 `7055517861037259322`。
+
+## 参考来源
+
+- **DS-16**：Haim Kaplan & Robert Endre Tarjan, *Purely Functional, Real-Time Deques with Catenation* (*JACM* 1999)；Laurent Viennot 等对 Kaplan–Tarjan 双端队列的形式化分析 (*LMCS*)。
+- **DS-17**：Ralf Hinze & Ross Paterson, *Finger Trees: A Simple General-Purpose Data Structure* (*JFP* 2006)。
+- **DS-18**：Bernard Chazelle & Leonidas J. Guibas, *Fractional Cascading: I. A Data Structuring Technique* (*Algorithmica* 1986)；Jon Louis Bentley, *Decomposable Searching Problems* (*IPL* 1979)；James R. Driscoll et al., *Making Data Structures Persistent* (*JCSS* 1989)。
+- **DS-19**：Erik D. Demaine, John Iacono & Stefan Langerman, *Retroactive Data Structures* (SODA 2004 / *ACM TALG* 2007)。
+- **DS-20**：Cecilia R. Aragon & Raimund G. Seidel, *Randomized Search Trees* (FOCS 1989 / *Algorithmica* 1996)；James R. Driscoll et al. (*JCSS* 1989)。
+- **DS-21**：James R. Driscoll, Neil Sarnak, Daniel D. Sleator & Robert Endre Tarjan, *Making Data Structures Persistent* (*JCSS* 1989)。
+- **DS-22**：Michael J. Steindorfer & Jurgen J. Vinju, *Optimizing Hash-Array Mapped Tries for Fast and Lean Immutable JVM Collections* (OOPSLA 2015)；Phil Bagwell, *Ideal Hash Trees* (EPFL, 2001)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

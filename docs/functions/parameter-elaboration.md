@@ -1,12 +1,16 @@
-# 参数 elaboration
+# Parameter Elaboration
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/parameter-elaboration.md)
 
-有些参数还规定调用处的代码怎样解释。lambda 标记为简写闭包划出边界，implicit 参数说明一个省略的输入应当由协议供应。
+## Introduction
 
-这些规则负责把源码接到参数接口上。接入之后的计算仍遵守普通的类型、阶段和资源要求。
+Beyond declaring parameter types and evaluation stages, Flurry parameters can also specify **how call-site source syntax is interpreted** before ordinary type checking and call preparation finish. A `lambda` parameter marker carves out a clear syntactic boundary for shorthand closures (`tactic lambda` and trailing `post do` routing), while an `implicit` parameter declares that an omitted input must be supplied by an elaboration protocol rather than written manually at every call site.
 
-## 语法
+Parameter elaboration bridges surface call syntax and the callee's formal parameter interface. Once elaboration attaches each syntactic argument, shorthand closure, attribute bag, or protocol-supplied expression to its parameter slot, the resulting computation remains governed by Flurry's ordinary type, stage, ownership, and contract rules—elaboration never grants an exemption from static safety.
+
+## Syntax
+
+The surface grammar for parameter roles and call-site shorthand forms is:
 
 ~~~text
 lambda_param -> lambda parameter
@@ -18,36 +22,69 @@ named_arg -> .id = expr
 lambda -> |anchored_parameter*| (-> expr)? expr
 ~~~
 
-`tactic lambda` 在带 lambda 标记的实参位置使用 `_0`、`_1` 等下标占位符。下标从 0 起；它们引用该位置对应闭包的参数。
+A **`tactic lambda`** uses indexed placeholders `_0`, `_1`, `_2`, ... directly inside an argument position whose target parameter carries the `lambda` marker. Placeholder indices are zero-based and refer to the positional parameters of the closure expected by that slot.
 
-## 正式定义
+### Parameter Role Overview
 
-### Lambda 标记与 post do
+| Parameter Role | Surface Syntax | Primary Responsibility | Stage Interaction |
+|---|---|---|---|
+| `lambda` | `lambda f: fn(...) -> R` | Designates preferred `post do` target and enables `tactic lambda` placeholders (`_0`, `_1`, ...) | Syntactic role only; not a new stage |
+| `implicit` | `implicit x: T` | Supplies omitted inputs via elaboration protocol; bypassable via explicit `.x = expr` | Combines with `comptime` or `quote` while preserving slot stage |
+| `quote` | `quote body: ...` | Receives unevaluated/contextual code rather than an already-evaluated runtime value | Code-level stage; see [Inline and Quote Functions](inline-and-quote.md) |
+| `catch` | `catch k: builtin.Continuation` | Binds a delimited continuation in an effect-handling entry | Governed by handler/effect contracts, not ordinary closure rules |
+| Trailing `post do` | `call(args) do ...` | Routes a trailing lambda, block, or expression to `lambda`-marked or final anchored slot | Routing only; target type dictates closure vs. code semantics |
 
-post do 优先接入签名中 lambda 标记的参数；没有此标记时，接入最后一个锚定参数。不存在合法目标、存在多个可行目标或目标已经被供应时，拒绝该调用，而不任意覆盖。
+## Formal Definition
 
-路由只决定正文交给哪个位置。实际参数类型仍决定这个正文应形成怎样的闭包或代码值。一个位置能由 post do 接入，不意味着它因此取得 tactic lambda 标记。
+### Lambda Markers and `post do`
 
-lambda 是形参的语法角色，不是一个新的调用阶段。带标记的参数仍可以接收普通函数值或显式 lambda。调用者提供闭包时，创建环境发生在实参准备期间，执行闭包主体发生在接收者实际调用它时。
+A trailing `post do` clause attaches an additional argument outside the main argument list using a deterministic two-step routing rule:
 
-| 输入写法 | 如何找到边界 | 主体何时执行 |
+1. **Marked target first**: If the callee signature declares a parameter with the `lambda` marker, `post do` routes to that marked parameter (even if other parameters follow it in the signature).
+2. **Final anchored fallback**: If no parameter carries the `lambda` marker, `post do` routes to the **last anchored parameter** of the signature.
+
+Routing is strictly unambiguous and non-destructive. The compiler rejects a `post do` call whenever:
+- No eligible target parameter exists;
+- Multiple viable targets exist (ambiguity); or
+- The resolved target parameter has already been supplied positionally or by name (duplicate supply)—`post do` never silently overwrites an earlier argument.
+
+Crucially, **routing only decides slot assignment**. The target parameter's actual type still determines whether the trailing body elaborates into a runtime closure, a generic callback, or a code value. Furthermore, merely being reachable by `post do` as the last anchored parameter does **not** grant a parameter the `lambda` marker required for `tactic lambda` placeholders.
+
+The `lambda` keyword denotes a **syntactic parameter role**, not a new execution stage:
+- A `lambda`-marked parameter continues to accept ordinary function values and explicit `|...|` lambdas alongside `tactic lambda` expressions and `post do`.
+- When a call supplies a closure to a `lambda`-marked slot, **creating the closure environment** happens during argument preparation, whereas **executing the closure body** happens only when the callee actually invokes the callback.
+
+| Call-Site Form | How Boundary Is Determined | When Closure/Code Body Executes |
 |---|---|---|
-| 普通函数值 | 已有值直接交付目标 | 接收者调用它时 |
-| 显式 lambda | 竖线给出参数及主体 | 接收者调用它时 |
-| post do | lambda 标记优先，否则最后锚定参数 | 依据目标是闭包还是代码接口 |
-| tactic lambda | 当前 lambda 标记建立占位符边界 | 形成闭包后，接收者调用它时 |
+| Ordinary function value | Existing callable value delivered directly to the target slot | When the receiver invokes it |
+| Explicit lambda (`\|x\| ...`) | Pipe parameter list defines parameters and body boundary explicitly | When the receiver invokes it |
+| `post do` | Routes to `lambda`-marked parameter first, otherwise last anchored parameter | Determined by whether target slot is a closure or code interface |
+| `tactic lambda` (`_0 + 1`) | Active `lambda`-marked argument slot establishes the placeholder boundary | Closure is formed during prep; body runs when the receiver invokes it |
 
-### Tactic lambda
+#### Complete Routing Decision Matrix for `post do` and `tactic lambda`
 
-带 lambda 标记的位置可以把包含占位符的表达式解释为闭包主体。完整参数表由目标签名决定，表达式中出现的最大下标不决定参数个数。未引用某个参数只是未使用它，不使形参数目缩短。
+| Signature Shape | `post do \|x\| ...` | `post do { _0 + 1 }` | Inline `_0 + 1` in Slot | Normative Outcome |
+|---|---|---|---|---|
+| Single `lambda` param at end | Routes to `lambda` param | Routes & enables `_0` | Enables `_0` | Valid |
+| Single `lambda` param before other anchored params | Routes to `lambda` param; remaining positional args bind other anchors | Routes & enables `_0` | Enables `_0` | Valid |
+| No `lambda` param; last anchored param is `fn(T) -> R` | Routes to last anchored param | **Rejected** (no `lambda` marker) | **Rejected** (no `lambda` marker) | Routing does not synthesize `lambda` marker |
+| Two `lambda`-marked params | **Rejected** (ambiguous `post do` target) | **Rejected** (ambiguous) | Valid when passed positionally or by name | `post do` requires a unique target |
+| Target already supplied positionally or by `.name = ...` | **Rejected** (duplicate supply) | **Rejected** (duplicate supply) | N/A | `post do` never silently overwrites |
+| Single `lambda` param + computed spread packet `...do { ... }` | Anchors `lambda` param first, then computes packet span | Anchors `lambda` param first, then checks `_0` | Enables `_0` | Anchor-first routing |
 
-同一下标多次出现，引用同一个已经取得的参数。若重复使用会重复消耗非 Copy 值，则按资源规则拒绝；不能重新执行外部实参来制造第二份值。
+### Tactic Lambda
 
-普通子表达式继承当前占位符边界。嵌套的 lambda 标记实参以及显式 lambda 建立新边界；占位符不隐式跨过它们引用外层参数。需要跨层捕获时使用具名的普通 lambda。
+Inside an argument position targeting a `lambda`-marked parameter, any expression containing indexed placeholders (`_0`, `_1`, ...) elaborates into a closure body according to five strict rules:
 
-没有 lambda 标记的参数，可以接收显式闭包构造，但不能独立启用 tactic lambda。越界占位符或无法确定的目标参数表不能猜成某个可调用类型。
+1. **Signature-determined arity**: The closure's complete parameter list is determined solely by the target parameter's callable signature. The highest placeholder index referenced inside the expression never determines parameter count. Leaving a parameter unreferenced simply leaves it unused without shortening the closure's parameter list.
+2. **Single-binding reuse (no argument duplication)**: Multiple occurrences of the same placeholder index (such as `_0 + _0`) refer to the **same already-acquired parameter** of the closure. If reusing that parameter would double-consume a non-`Copy` (`Once`) value, resource checking rejects it—elaboration never re-evaluates an external call argument to synthesize a second copy.
+3. **Lexical boundary nesting**: Ordinary subexpressions (operators, `if`, blocks, plain calls) inherit the active placeholder boundary. However, **nested `lambda`-marked argument positions** and **explicit `|...|` lambdas** establish fresh inner boundaries: placeholders never implicitly reach across a nested boundary to capture outer placeholder parameters. Whenever inner code must refer to both outer and inner parameters simultaneously, write explicit named lambdas (`|outer| ... |inner| ...`).
+4. **Explicit marker requirement**: A parameter without the `lambda` marker may accept explicit closures (`|x| x + 1` or `do |x| x + 1`), yet cannot independently enable `tactic lambda` placeholders.
+5. **No guessing on unknown or out-of-bounds signatures**: An out-of-bounds placeholder (such as `_2` against a two-parameter callback) or an undetermined target callable signature is rejected rather than guessed into a fresh function type.
 
-开放签名中的 lambda 标记也使用这套边界。调用处先形成 callback 的可调用类型，再按完整参数表检查 tactic lambda：
+#### Tactic Lambdas in Open Signatures
+
+Open signatures—whose parameter or return types depend on `comptime` arguments or `defer` computations—follow the exact same boundary rules. At the call site, the compiler forms the callback's callable type first and then checks the `tactic lambda` against the resulting complete parameter list:
 
 ~~~flurry
 comptime fn Select(flag: bool, T: Type) -> Type {
@@ -66,28 +103,43 @@ fn run() -> bool {
 }
 ~~~
 
-value 为本次调用提供 T 的依据，action 的类型形成后才检查 `_0`。同一位置仍可接收普通函数值或显式 lambda；嵌套标记建立各自占位符边界。runtime 实参仍只求值一次，并在被调用函数执行前完成准备。目标不明、占位符越界、重复供应和 post do 歧义均拒绝。当前接通的是直接 open 调用的 lambda 路由；implicit 的开放签名缺省协议供应仍未实现。
+Step-by-step elaboration of `apply(true, false) do { not _0 }`:
+1. `value` (`false`) provides type evidence establishing `T = bool`.
+2. `action`'s deferred callable domain resolves to `fn(bool) -> bool`.
+3. Only after `action`'s callable type is formed does `_0` check against parameter 0 (`bool`), yielding `not _0 : bool`.
+4. The same slot still accepts ordinary function values or explicit lambdas; nested `lambda` markers still create independent placeholder scopes; runtime arguments still evaluate once before entering `apply`.
+5. Undetermined targets, out-of-bounds placeholders, duplicate supplies, and `post do` ambiguities are all rejected.
+6. *Current wiring boundary*: Direct open-call `lambda` routing is connected; automatic default `implicit` protocol supply for open signatures is not yet implemented.
 
-计算型位置参数包与 post do 可以组合，且 lambda 入口不必在签名末尾：
+#### Combining Computed Positional Packets with `post do`
 
-```flurry
+Computed positional argument packets (`...expr`) compose cleanly with `post do`, even when the `lambda`-marked parameter appears in the middle of the signature rather than at the end:
+
+~~~flurry
 fn apply_packet(comptime flag: bool, lambda action: fn(bool) -> bool, value: bool) -> bool {
     inline if flag { action(value) } else { false }
 }
+
 fn forward(comptime flag: bool) -> bool {
     apply_packet(...(flag,), ...do { (false,) }) do { not _0 }
 }
-```
+~~~
 
-路由先锚定 action，再确定位置包的范围，因此这里只展开一个 runtime bool。这也适用于显式或推断类型子句的开放调用。包提前退出时不调用 callback，但 callback 的类型、占位符范围和阶段仍须合法；尾随语法不取消 lambda 标记对 tactic lambda 的要求。
+Here, `post do` routing anchors `action` **first**, before determining the positional span of the remaining arguments. Consequently, `...do { (false,) }` unpacks exactly one runtime `bool` into `value`. This anchor-first routing applies identically to open calls with explicit or inferred type clauses. If a packet producer exits early, the callback is not invoked, yet the callback's type, placeholder bounds, and stage are still statically checked. Trailing `do` syntax does not lift the `lambda`-marker requirement for `tactic lambda`.
 
-### Implicit 与显式供应
+### Implicit Parameters and Explicit Supply
 
-implicit 输入在 elaboration 时由协议供应，可以带 comptime 或 quote。编译时确定供应方式，不代表生成的 runtime 输入计算在编译时执行。
+An `implicit` parameter indicates that when a caller omits that argument, elaboration supplies it via a deterministic protocol. `implicit` composes orthogonally with stage modifiers:
 
-显式 `.name = expr` 直接供应该位置，绕过缺省供应协议，并正常检查输入。`implicit quote` 将输入作为 contextual 绑定处理，见[quote fn](inline-and-quote.md)；不能因为写了 implicit 就自动读取 runtime 对象的内容。
+- `implicit x: T` — elaboration selects a supply protocol at compile time; if the protocol generates a runtime computation, that computation executes at runtime during missing-input preparation (not at compile time).
+- `implicit comptime x: T` — elaboration supplies a compile-time value satisfying `comptime` stage rules.
+- `implicit quote x: ...` — treats the input as a contextual `quote` binding (see [Inline and Quote Functions](inline-and-quote.md)). Marking a parameter `implicit` never authorizes automatically reading runtime object contents at compile time.
 
-开放签名也支持 explicit named supply，包括显式提供 comptime 输入以形成依赖域：
+#### Direct Explicit Override (`.name = expr`)
+
+Writing an explicit named argument `.name = expr` supplies the `implicit` parameter directly, bypassing the default supply protocol while subjecting `expr` to full stage, type, ownership, and contract checking.
+
+Open signatures support explicit named supply as well, including explicitly providing a `comptime` implicit input to establish dependent parameter and return domains:
 
 ~~~flurry
 fn identity(implicit comptime T: Type, value: defer T) -> defer T {
@@ -99,91 +151,282 @@ fn use_identity() -> bool {
 }
 ~~~
 
-计算型 tuple 包同样不占用 implicit 槽位，包括尚待调用时供应的 comptime implicit 输入：
+#### Interaction with Computed Tuple Packets and Defaults
 
-```flurry
+Computed tuple spreads never consume `implicit` slots—including `comptime implicit` parameters awaiting call-site supply:
+
+~~~flurry
 fn choose_packet(implicit comptime flag: bool, value: bool, implicit bias: bool) -> bool {
     inline if flag { value and not bias } else { false }
 }
+
 fn forward_packet(comptime flag: bool) -> bool {
     choose_packet(.flag = flag, ...do { (true,) }, .bias = false)
 }
-```
+~~~
 
-显式供应可以写在包前或包后，实际求值按源码顺序。它与 post do 和依赖前序输入的默认值共用调用准备计划；默认值在显式输入之后准备，显式覆盖跳过默认计算。缺少供应仍报告缺少 implicit 输入，不以包中的位置元素或同名局部变量补位。
+Key normative rules for explicit `implicit` supply in packet calls:
+1. **Placement vs. evaluation order**: Explicit named supplies may appear before or after spread packets; runtime evaluation strictly follows source order.
+2. **Unified preparation plan**: Explicit `implicit` supplies share the same call preparation plan as `post do` and defaults depending on earlier inputs. Defaults evaluate after explicit inputs; an explicit override skips default evaluation.
+3. **No fallback to positional packets or local variables**: Omitting a required `implicit` argument reports a missing `implicit` input. Elaboration never steals a positional element from a spread packet and never degrades to looking up a same-named local variable in lexical scope.
+4. **Reuse by later defaults**: Subsequent parameter defaults may read an explicitly supplied `implicit` input, subject to default stability and resource rules.
+5. **Strict rejection boundaries**: Missing supply, duplicate supply, type mismatches, and supplying a runtime expression to an `implicit comptime` parameter are all rejected.
 
-显式的 runtime implicit 输入按源码实参顺序准备，固定位置输入和元组展开不会占用其命名槽位。后续默认值可以复用已供应输入，但仍须满足默认值的稳定性和资源要求。漏供、重复供应、错误类型以及用 runtime 输入供应 comptime 位置都会拒绝；当前未实现的缺省协议不会退化成同名局部变量查找。
+~~~flurry
+-- Valid: explicit `.bias` appears AFTER the spread packet, yet runtime evaluation
+-- still strictly follows source order; dependent default `.total` reads both `value` and `bias`.
+fn make_offset(value: u32) -> u32 {
+    println("value {}", value);
+    value
+}
 
-这条显式供应路径也支持开放函数返回 runtime 闭包，再立即调用该闭包的组合。若工厂的参数与结果域已完整建立，定义检查保留工厂的普通调用及阶段信息，不为了取得 callee 而提前完成其 comptime 实参。外层 inline 选择可以继续转发未知的 comptime 输入，同时按名交付 runtime implicit 输入；实际实例化才选择工厂主体。runtime 中仍先执行显式供应表达式，再执行所选工厂，最后准备闭包调用的输入。显式类型子句与计算型参数包也可组合，例如 `factory<T>(flag, ...packet(value))`：T 已完成时直接复用该类型实参，flag 仍可等待调用方供应，packet 在 runtime 执行一次。固定输入和 tuple 变参入口都保留这一规则；连续调用采用不同类型实参时，各次替换独立。尚未建立的依赖签名不被当作已完成签名，自动 implicit 供应协议仍未实现。
+fn make_bias() -> u32 {
+    println("bias");
+    5
+}
 
+fn add_with_default(value: u32, implicit bias: u32, .total: u32 = value + bias) -> u32 {
+    total
+}
 
-implicit 不表示“在词法作用域任取一个同类型值”。供应需要所选协议或代码接口提供确定的来源；候选缺失、来源歧义和供应结果不满足契约都是失败。显式供应可以消除来源选择，但不能绕过阶段或类型错误。
+test {
+    let out = add_with_default(...do { (make_offset(10),) }, .bias = make_bias());
+    println("total {}", out);
+}
+~~~
 
-### 协议的局部边界
+Observable output: `value 10`, `bias`, `total 15`. Even though `bias` is an `implicit` slot, supplying `.bias = make_bias()` enters the unified preparation plan in source order, and `.total`'s default evaluates strictly afterward using both acquired values.
 
-同一次调用中，callee 签名、外围期望与各实参的合法类型信息可以共同约束本次推断变量，包括后面的参数帮助前面的 lambda。分支前提、phase 和候选状态仍限制事实的可见范围；这种检查顺序不改变 runtime 实参求值次序。算法见[Elaboration 与上下文检查](../compilation/elaboration.md)。
+~~~flurry
+-- Rejected: omitting `implicit bias: u32` NEVER falls back to picking a same-named
+-- local variable `bias` from lexical scope, nor steals an element from a tuple packet.
+fn bad_no_lexical_fallback() -> u32 {
+    let bias: u32 = 5;
+    add_with_default(10)
+}
+~~~
 
-implicit、变参和拓展变参可以通过 trait 定制 elaboration。每个协议负责自己的参数入口；外层调用统一拥有实参绑定与求值次序。
+~~~flurry
+-- Rejected: duplicate explicit supply to the same `implicit` slot.
+fn bad_duplicate_implicit() -> u32 {
+    add_with_default(10, .bias = 1, .bias = 2)
+}
+~~~
 
-当前默认属性收集协议也可用于开放签名。多个变参入口同时存在时，已知 tuple 域与 record 属性域分别路由；尚未形成的域保留为候选，不为了选择入口而提前求值。不能唯一确定属性入口时报告歧义。冒号属性 `flag: value` 构成属性包，不等同于 `.flag = value` 的命名实参，也不能借此供应 implicit 槽位。属性、位置输入、展开输入与尾随 lambda 共同使用源码顺序的调用准备计划。
+#### Open Closure Factories with Immediate Invocation
 
-开放结果类型不会抹去已知输入域。展开 `do { (1, 2) }` 或条件表达式产生的 tuple 时，已确定的位置参数类型可向包内提供上下文，使目标为 `u8` 的数字按 `u8` 检查，而非先默认成 `i32`。属性入口已由显式类型子句确定时，其余 tuple 入口也复用这份上下文。尚未求解的子句参数或依赖输入不作为已确定类型施加给包表达式；准备阶段不因此提前执行延迟类型计算。越界、类型和元素数量仍正常检查。
+Explicit `implicit` supply also composes with open functions that return a runtime closure which the caller immediately invokes:
 
-定义检查也区分“转发尚未供应的 comptime 输入”和“检查 runtime 参数包”。下面不需要为了检查 middle 的函数体先取得 flag 的值；包的两个元素按目标的 bool 域检查，实际实例化时再选择 select 的分支。outer 经由 middle 传递阶段依赖，不因中间函数使用普通 bool 返回签名而丢失依赖。
+- When the factory's parameter and return domains are completely established, definition checking preserves the factory's ordinary call and stage metadata without prematurely resolving its `comptime` arguments solely to obtain the callee.
+- Enclosing `inline` selection can continue forwarding unknown `comptime` inputs while delivering runtime `implicit` inputs by name; concrete instantiation selects the factory body.
+- At runtime, explicit supply expressions evaluate first, then the selected factory executes to produce the closure, and finally the returned closure's call arguments prepare and execute.
+- Explicit type clauses combine cleanly with computed argument packets—for example `factory<T>(flag, ...packet(value))`: once `T` is resolved, it is reused directly, `flag` may still await caller supply, and `packet` executes once at runtime. Both fixed slots and tuple variadic slots preserve this rule, and consecutive calls with different type arguments keep their substitutions isolated.
+- Incomplete dependent signatures are never treated as completed signatures, and automatic `implicit` supply protocols remain unimplemented in the current wiring.
 
-```flurry
+~~~flurry
+fn make_filter(comptime invert: bool, implicit threshold: u32) -> %{ threshold: u32 } fn(u32) -> bool {
+    inline if invert {
+        |x: u32| x < threshold
+    } else {
+        |x: u32| x >= threshold
+    }
+}
+
+fn check_sample(comptime invert: bool, limit: u32, sample: u32) -> bool {
+    make_filter(invert, .threshold = limit)(sample)
+}
+~~~
+
+In `check_sample`:
+1. Definition checking sees that `make_filter`'s parameter and result domains are completely established (`%{ threshold: u32 } fn(u32) -> bool`), so it preserves `invert` as an unresolved `comptime` dependency without forcing instantiation early.
+2. At runtime (after instantiation picks the branch for `invert`), `limit` is evaluated and bound to `.threshold`, `make_filter` executes to construct the closure capturing `threshold`, and finally `sample` is evaluated and passed to the returned closure.
+
+#### Deterministic Supply (Not Ad-Hoc Same-Type Lookup)
+
+`implicit` **never** means "grab any value of matching type from the enclosing lexical scope." Every automatic supply must come from a deterministic source specified by the selected protocol or code interface:
+- Missing candidates fail;
+- Ambiguous multiple candidates fail;
+- A supplied value failing to satisfy the slot's contract fails.
+
+Explicit `.name = expr` eliminates source-selection ambiguity, yet never bypasses stage or type checking.
+
+### Local Boundaries of Parameter Protocols
+
+#### Bidirectional Constraint Sharing Within a Single Call
+
+Within a single call expression, the callee's signature, the surrounding expected type, and valid type evidence from sibling arguments jointly constrain the call's inference variables—including later arguments providing parameter types for earlier lambdas. Branch assumptions, stage boundaries, and candidate transaction state continue to limit which facts are visible; critically, **the order in which type inference resolves constraints never alters runtime argument evaluation order**. See [Elaboration and Contextual Checking](../compilation/elaboration.md) for the solver protocol.
+
+#### Protocol Ownership and Separation of Concerns
+
+`implicit`, variadic collection, and extended variadics may be customized through trait protocols. Each protocol owns strictly its own parameter entry; the enclosing call retains unified ownership over argument binding and runtime source-order evaluation.
+
+No protocol may:
+- Implicitly reorder, duplicate, or swallow sibling arguments;
+- Convert ordinary runtime argument evaluation into repeatable source-level macro substitution (unevaluated code requires an explicit `quote` or `lambda` parameter role);
+- Bypass slot stage, type, resource, or contract checks. Name resolution and syntax analysis may run at compile time, while any generated runtime effects still execute once according to the call plan.
+
+#### Default Attribute-Collection Protocol in Open Signatures
+
+The default attribute-collection protocol operates on open signatures as well:
+- When multiple variadic entries coexist, known tuple domains and record attribute domains route separately.
+- Unformed domains remain candidates rather than forcing premature compile-time evaluation to pick an entry; if no unique attribute entry can be identified, ambiguity is reported.
+- **Colon attributes vs. named arguments**: Colon attributes (`flag: value`) populate an attribute bag—they are **not** equivalent to named arguments (`.flag = value`) and cannot be used to supply `implicit` slots.
+- Attribute bags, positional inputs, spread inputs, and trailing lambdas all enter the single source-order call preparation plan.
+
+#### Open Result Types Preserve Known Input Domains
+
+Having an open or deferred return type never erases already-known input parameter types:
+- Spreading `do { (1, 2) }` or a conditional tuple propagates known positional parameter types into the packet as contextual expectations, so numeric literals targeting `u8` check as `u8` rather than defaulting prematurely to `i32`.
+- Once an attribute entry is determined by explicit type clauses, remaining tuple entries likewise reuse that context.
+- Unsolved clause parameters or dependent inputs are not forced onto packet expressions as resolved types, and call preparation never prematurely runs deferred type computations. Arity, bounds, and types continue to be checked normally.
+
+#### Definition Checking: Forwarding Unknown `comptime` Inputs vs. Checking Runtime Packets
+
+Definition checking cleanly separates forwarding an unresolved `comptime` input from type-checking runtime argument packets:
+
+~~~flurry
 fn select(comptime flag: bool, first: bool, second: bool) -> bool {
     inline if flag { first } else { second }
 }
+
 fn middle(comptime flag: bool) -> bool {
     select(flag, ...do { (true, false) })
 }
-fn outer(comptime flag: bool) -> bool { middle(flag) }
-```
 
-当前这条定义检查路径支持已知参数域、固定位置、optional 及已知 tuple 域变参入口中的 runtime 包；未知 comptime 输入仍作为调用依赖保留，不构造代替它的常量。包 producer 与其他实参按源码顺序执行，包只求值一次；包中的提前 return 会阻止后续 producer 与 callee 执行。返回域仍为 defer 时，定义检查允许 return 并检查其值的操作与阶段，实际实例化后再按完成的返回域检查；这不是从某个 return 提前推导或固定整个函数的返回类型。嵌套闭包仍自行推导返回域，参数默认值仍不允许 return。包本身供应未知 staged 输入，以及完成参数包检查后泛型证据仍不足的组合，尚未由这条路径完整支持。 参数包 producer 确定为 Never 时，整个调用也为 Never：尚未执行的 callee 结果无需匹配外层表达式的结果域。此规则不放宽输入检查，后续实参、展开宽度和字段类型仍须合法；仅部分路径提前返回时，仍检查正常调用结果。固定域调用、函数值、显式泛型调用、属性收集和枚举构造共用这一准备规则。
+fn outer(comptime flag: bool) -> bool {
+    middle(flag)
+}
+~~~
 
-显式类型子句及其默认值确定后，也可在上述定义检查中使用，不要求先完成转发的 comptime 实参：
+Checking `middle`'s body does not require knowing `flag`'s value: the two elements inside `do { (true, false) }` check against `select`'s known `bool` parameter domains, and `select`'s `inline if` branch is chosen later at instantiation. Meanwhile, `outer` preserves its compile-time stage dependency through `middle`—having an ordinary `bool` return type on `middle` does not lose that dependency.
 
-```flurry
+Normative scope and boundaries of this definition-checking path:
+- **Supported entries**: Known parameter domains, fixed positional slots, `optional` slots, and known tuple-domain variadic entries receiving runtime packets. Unknown `comptime` inputs remain tracked as call dependencies without synthesizing placeholder constants.
+- **Packet execution & early `return`**: Packet producers execute once in source order alongside other arguments; an early `return` inside a packet prevents subsequent producers and the callee from executing.
+- **Deferred return domain (`defer`)**: When the enclosing function's return domain is still `defer`, definition checking permits `return` statements and verifies their operations and stages, postponing final return-domain conformance until instantiation (rather than prematurely inferring or fixing the entire function's return type from one `return`). Nested closures continue inferring their own return domains, and parameter defaults continue disallowing `return`.
+- **Current path limits**: Combinations where a packet itself supplies unknown staged inputs, or where generic evidence remains insufficient after packet checking completes, are not yet fully supported by this path.
+- **`Never`-typed packet producers**: If a packet producer definitely diverges (`Never`), the entire call evaluates to `Never`, so the unexecuted callee result does not need to match the outer expression's expected type. Input checking is **not** relaxed: subsequent arguments, spread widths, and field types must still pass static checking. If only some paths inside the producer exit early, the normal call result is still checked. Fixed-domain calls, function values, explicit generic calls, attribute collection, and enum construction all share this rule.
+
+~~~flurry
+-- Valid: the packet producer definitely returns early (`Never`), so the entire call
+-- has type `Never` and satisfies `u32` even though `select` returns `bool`.
+fn early_packet(comptime flag: bool) -> u32 {
+    select(flag, ...do { return 42; })
+}
+~~~
+
+~~~flurry
+-- Rejected: even though the first packet diverges (`Never`), static checking still
+-- validates the type and stage of every subsequent argument.
+fn bad_after_never(comptime flag: bool) -> u32 {
+    select(flag, ...do { return 42; }, 99u32)
+}
+~~~
+
+#### Explicit Type Clauses and Mixed Literal/Computed Packets
+
+Explicit type clauses (together with their defaults) can be resolved and used during definition checking without waiting to resolve forwarded `comptime` arguments:
+
+~~~flurry
 fn select(comptime flag: bool, first: T, second: T) -> T where T {
     inline if flag { first } else { second }
 }
+
 fn choose(comptime flag: bool) -> u8 {
     select<u8>(...(flag,), ...do { (7, 9) })
 }
-```
+~~~
 
-这里数字按 u8 检查，flag 仍待调用时供应。 字面包逐元素路由，因此 `(flag,)` 不会先被物化成 runtime tuple；它可与计算型 runtime 包、空包及普通实参混用。只有计算型包的 producer 才需要整体阶段检查，不能借混合展开把 runtime 输入提升为 comptime。显式子句中的类型也可以来自调用方自己的类型变量，trait 约束仍须由调用方提供证据；不同调用的类型替换不互相泄漏。空字面包可以与计算型包混合，包内 inline 选择使用同一元素上下文，仍检查所有分支的操作。
+Here `7` and `9` check directly as `u8` while `flag` remains deferred until instantiation:
+- **Element-by-element routing for literal packets**: `...(flag,)` routes element-by-element rather than materializing `(flag,)` into a runtime tuple, allowing it to mix freely with computed runtime packets, empty literal packets (`...()`), and ordinary arguments.
+- **Stage boundary**: Only computed packet producers undergo whole-packet stage checking; mixing spreads can never promote a runtime value to `comptime`.
+- **Caller type variables & isolation**: Explicit clauses may mention the caller's own type variables, with trait bounds discharged from caller evidence; type substitutions across distinct calls never leak into one another.
+- **Inline selection inside packets**: Empty literal packets mix freely with computed packets, and `inline` selection inside a packet inherits the same element context while checking operations across all branches.
 
-省略显式类型子句时，已知结果上下文可先为包内元素提供类型，随后用准备好的包字段和其它实参完成子句推断。定义检查与实际实例化共用这份上下文推导，避免定义端把数字按 u8 检查、实例化端却重新默认成 i32：
+~~~flurry
+-- Rejected: a computed runtime packet cannot supply a `comptime` parameter,
+-- even when mixed with other valid spreads.
+fn runtime_flag() -> bool { true }
 
-```flurry
+fn bad_mixed_stage() -> u8 {
+    select<u8>(...do { (runtime_flag(),) }, ...do { (7, 9) })
+}
+~~~
+
+#### Contextual Inference When Explicit Type Clauses Are Omitted
+
+When a call omits explicit type clauses, two independent sources of static evidence guide packet element checking before finalizing clause inference:
+
+1. **Known expected result context**: Definition checking and concrete instantiation share the exact same contextual derivation so that definition checking does not check `7, 9` as `u8` while instantiation silently defaults them to `i32`:
+
+~~~flurry
 fn choose_inferred(comptime flag: bool) -> u8 {
     select(...(flag,), ...do { (7, 9) })
 }
-```
+~~~
 
-已知类型的同级 runtime 实参也能提供上下文，无需 callee 的结果类型提到该泛型变量：
+2. **Typed sibling runtime arguments** (even when the callee's return type never mentions the generic variable `T`):
 
-```flurry
+~~~flurry
 fn seed() -> u8 { 3 }
+
 fn accept(comptime flag: bool, value: T, callback: fn(T) -> T) -> bool where T {
     inline if flag {
         let ignored = callback(value);
         true
-    } else { false }
+    } else {
+        false
+    }
 }
+
 fn with_peer(comptime flag: bool) -> bool {
     accept(flag, seed(), ...do { (|value| value,) })
 }
-```
+~~~
 
-这里 seed 的 u8 结果为包内闭包提供参数与返回域。同级实参也可以写在包之后；推断先后不改变 runtime 求值顺序。预检查产生的实参代码进入统一准备计划，实际调用时只执行一次；包提前返回时不执行后续 producer。阶段实参不参与这轮 runtime 预检查，仍按原阶段规则检查与交付。 若输入域是 `T.as(Source).Element`，相关等式可以等待后续实参确定 T；取得主体类型后，参数与返回域使用同普通调用一致的关联类型视图检查。候选完成时仍须解决这些义务，不能仅凭某个 Element 类型反推一个不唯一的主体 T。拥有型同级实参进入准备计划后仍遵循普通移动和清理规则：在包提前退出前已初始化的值清理一次，尚未执行的 producer 不创建资源。
+Step-by-step rules for sibling-guided contextual inference:
+- `seed()`'s `u8` return type supplies both parameter and return context for `|value| value` inside the packet.
+- The sibling argument may appear **after** the packet as well as before it; inference order never changes runtime source evaluation order.
+- Pre-checked argument code enters the unified preparation plan and executes **once** at runtime; early return in a packet prevents later producers from running.
+- Staged arguments do not participate in this runtime pre-check pass and continue following their stage rules.
+- **Associated-type parameter domains (`T.as(Source).Element`)**: Equations involving associated types may wait for later arguments to determine `T`; once `T` is established, parameter and return domains check through the same associated-type view as ordinary calls. Candidates must still solve these obligations upon completion—an ambiguous subject `T` cannot be invented backward from an `Element` type alone.
 
-当 callee 返回域仍为 defer 时，返回域不参与这一步上下文推导；包内已有的 bool 等类型仍可用于推断。此过程不调用依赖未知实参的类型计算，也不将 callee 的值绑定索引当作 caller 的类型证据。默认子句、trait 约束及各实参的阶段在子句完成后继续检查。 初步参数上下文推导若与预期结果冲突，可以在不执行源码的情况下去掉结果提示重建候选；这不是接受类型不匹配。参数包完成性确定后，可正常完成的调用仍必须满足结果要求；必然退出的包则不要求交付 callee 的结果。后续实参的类型及 trait 义务仍检查，不能用不可达性绕过声明契约。
+~~~flurry
+trait Source {
+    assoc Element: Type;
+    fn read(*self) -> Self.Element;
+}
 
-显式类型子句也会先为普通开放调用的计算型展开包建立上下文：
+fn map_first(
+    comptime flag: bool,
+    transform: fn(T.as(Source).Element) -> bool,
+    source: T
+) -> bool
+where T, requires T :- Source
+{
+    inline if flag { transform(source.read()) } else { false }
+}
+~~~
+
+In a call `map_first(flag, |elem| elem == 0, my_source)`, `my_source` determines `T`, the trait implementation for `Source` reduces `T.as(Source).Element` to a concrete type, and `|elem| elem == 0` is then checked against that reduced element type. Conversely, calling with an unannotated `source` while passing `|elem: u8| elem == 0` cannot guess `T` backward if multiple types implement `Source` with `Element = u8`.
+
+- **Owning sibling arguments**: Non-`Copy` sibling arguments entering the preparation plan retain ordinary move and cleanup rules: values initialized prior to an early exit drop once, and unexecuted producers never construct resources.
+- **Interaction with `defer` return domains & conflict recovery**: When the callee's return domain is still `defer`, it is excluded from this contextual hint step while concrete types inside packets (such as `bool`) still drive inference. No deferred type computation depending on unknown arguments is invoked, and callee value-binding indices are never treated as caller type evidence. Default clauses, trait bounds, and argument stages check after clauses finish. If a preliminary parameter context hint conflicts with the expected result type, candidates may rebuild without the result hint (without running source code)—this is candidate refinement, never acceptance of a type mismatch. Once packet completion is established, normally completing calls must satisfy result requirements, whereas definitely diverging packets need not deliver the callee result; later arguments' types and trait obligations still check unconditionally.
+
+#### Summary: Contextual Evidence Sources for Open-Call Packets
+
+| Evidence Source | When Available | Propagates Into Packet? | Constraints / Boundaries |
+|---|---|---|---|
+| Explicit type clauses (`f<u8>(...)`) | Before packet checking | Yes (including dependent default clauses) | Caller type vars allowed; trait bounds still checked |
+| Expected outer return type | When return domain is non-`defer` | Yes (shared between def-check & instantiation) | Dropped and candidate rebuilt if preliminary hint conflicts |
+| Sibling runtime arguments | Before or after the packet | Yes (reuses checked code once in source order) | Never reorders runtime execution; staged args skip runtime pre-check |
+| Associated-type views (`T.as(Source).Element`) | After subject `T` is resolved | Yes, once reduced via established trait impl | Never guesses ambiguous `T` backward from `Element` |
+| `defer` return domain | Only after instantiation | No (deferred) | Does not invoke unevaluated type computations |
+| `Never` packet producer | Producer definitely diverges | Callee result unchecked as `Never` | All subsequent arguments, widths, and field types still checked |
+
+#### Explicit Type Clauses on Ordinary Open Calls with Computed Spreads
+
+Explicit type clauses (and any default type clauses that depend on them) also establish packet element context for ordinary open calls:
 
 ~~~flurry
 typealias Byte = u8;
@@ -200,57 +443,109 @@ fn use_packet() -> Byte {
 }
 ~~~
 
-这里默认子句 U 也取 Byte，包内两个数字都按 Byte 检查。包中的 runtime producer 仍按源码顺序执行一次；若包提前返回，callee 不执行。一个 comptime 包供应多个 staged 输入时，类型形成从同一份已冻结包值读取各元素，不单独求值临时绑定。包含 runtime 调用的包不能借由混合展开供应 comptime 参数。 即使后面的输入域尚待形成，也保留固定参数的阶段标记；类型未知不等于 runtime。例如下面第一个包供应阶段依赖，第二个包仍可执行 runtime 计算：
+Here `.U: Type = T` resolves to `Byte`, so both `1` and `2` inside `do { (1, 2) }` check as `Byte`. The packet's runtime producer still runs once in source order, and an early return inside the packet prevents `first` from executing.
+
+Two additional stage invariants hold for multi-packet open calls:
+1. **Single frozen `comptime` packet**: When a single `comptime` packet supplies multiple staged inputs, dependent type formation reads each element directly from that single frozen packet value without re-evaluating temporary bindings. A packet containing runtime calls cannot supply `comptime` parameters via mixed spreads.
+2. **Stage markers survive unformed dependent domains**: Unknown type does **not** mean runtime. Fixed parameters retain their `comptime` stage markers even while later dependent domains are still awaiting formation:
 
 ~~~flurry
 comptime fn Select(flag: bool, T: Type) -> Type { T }
 fn produce() -> bool { true }
-fn identity(comptime flag: bool, comptime T: Type,
-            value: defer Select(flag, T)) -> defer Select(flag, T) {
+
+fn identity(
+    comptime flag: bool,
+    comptime T: Type,
+    value: defer Select(flag, T)
+) -> defer Select(flag, T) {
     value
 }
+
 fn separate_packets() -> bool {
     identity(...do { (true, bool) }, ...do { (produce(),) })
 }
 ~~~
 
-阶段检查与包内部分结构上下文分别传递：尚未确定的元素域不会抹去同一个包内其他元素、或同次调用中其他包的已知上下文。已知 `u8` 字段仍按 `u8` 检查，未知字段继续推断；`do` 和条件分支沿用这份上下文。绑定语言定义的 Tuple 时，准备依赖按其协议描述识别字段和生产者，保留原 normal-form 类型身份，不能因为另一个不透明类型形似 tuple 就解构它。收集域尚待推导时，如果只有一个未确定的收集入口、所有展开包都有宽度证据，则扣除固定锚点及其他已知入口后，剩余位置唯一属于该入口。宽度证据只确定路由，实际包字段仍须参与泛型类型推导及最终域检查；不能用猜测的分区代替正式路由。多个未确定入口或缺少包宽度证据的情况仍需进一步协议支持。
+Here the first packet supplies both compile-time inputs `(true, bool)` to form `Select(true, bool) == bool`, while the second packet executes `produce()` at runtime.
 
-```flurry
+#### Partial Structural Context, `Tuple` Identity, and Variadic Collector Routing
+
+Stage checking and partial structural context propagate independently across packet elements:
+- An unformed element domain never erases known context for sibling elements inside the same packet or for other packets in the same call. Known `u8` fields still check as `u8`, unknown fields continue inferring, and `do` / conditional branches inherit that partial context.
+- For language-defined `Tuple`, call preparation identifies fields and producers via its protocol description while preserving the original normal-form `Tuple` type identity. An opaque user type that merely resembles a tuple in layout is never destructured as a tuple packet.
+
+**Single undetermined collector routing**: When a signature contains a collector whose domain is not yet resolved, if **exactly one** collector entry is undetermined and **every** spread packet has static width evidence, subtracting fixed anchors and other known entries uniquely assigns the remaining positions to that collector:
+
+~~~flurry
 fn collect(comptime flag: bool, ...items: Args, tail: bool) -> Args where Args {
     items
 }
+
 fn forward(comptime flag: bool) -> Tuple<bool, bool> {
     collect(flag, ...do { (true, false) }, true)
 }
-```
+~~~
 
-这里 `flag` 和 `tail` 是固定锚点，包中两个字段构成 `Args` 的收集值。即使被调函数返回 `bool` 而非 `Args`，正常完成的包仍可独立提供整个收集域的类型证据。必定提前退出的 producer 为 `Never`，没有完成字段类型；此时必须从其他输入或结果上下文取得域证据，不能通过不可达的尾部表达式虚构类型。后续实参提供静态证据并不意味着提前执行它。
+In `forward`:
+- `flag` and `tail` are fixed anchors; the two elements from `do { (true, false) }` uniquely route to `items` (`Args = Tuple<bool, bool>`).
+- Width evidence determines **routing only**; actual packet fields still participate in generic type inference and final domain checking—guessed partitioning is never allowed.
+- Even if the callee returns `bool` rather than `Args`, a normally completing packet independently supplies complete type evidence for `Args`.
+- Conversely, a definitely diverging (`Never`) producer yields no completion field types, so domain evidence must come from other inputs or expected result context rather than being fabricated from unreachable tail code. Harvesting static type evidence from a later argument never causes it to execute early.
+- Signatures with multiple undetermined collectors or spread packets lacking width evidence require additional protocol support and are not guessed.
 
-已知 tuple 域的收集入口与普通锚点共用这条展开路径。收集到同一个参数的元素可以被具名实参隔开；求值次序仍按源码排列，不按最终参数归组：
+- **Multiple undetermined collectors vs. single undetermined collector**:
 
-```flurry
+| Collector Configuration | Packet Width Evidence | Routing Outcome |
+|---|---|---|
+| Single undetermined collector + fixed anchors | Present on every spread packet | Uniquely routes remaining positions to that collector; fields still drive generic inference |
+| Single undetermined collector + fixed anchors | Missing on any spread packet | Rejected / awaits protocol support (never guessed) |
+| Two or more undetermined collectors | Even if width evidence is present | Rejected / ambiguous (never partitioned by heuristic) |
+| Known tuple collector + known record attribute collector | Positional spreads vs. colon attributes | Cleanly separated: positional -> tuple collector, colon attrs -> record collector |
+| Two record-domain attribute collectors | Colon attributes supplied | Rejected as ambiguous by default attribute protocol |
+
+#### Interleaving Named Arguments with Tuple Collectors
+
+Known tuple-domain collectors share the same spread path with ordinary anchors. Elements collected into the same variadic parameter may be separated in source by named arguments—runtime evaluation still strictly follows **source order**, never grouping by target parameter:
+
+~~~flurry
 fn first() -> bool { true }
 fn last() -> bool { false }
 fn bias() -> bool { true }
+
 fn choose(comptime flag: bool, ...items: Tuple<bool, bool>, .bias: bool = false) -> bool {
     let (a, b) = items;
     inline if flag { a and bias } else { b }
 }
+
 fn forward(comptime flag: bool) -> bool {
     choose(flag, ...do { (first(),) }, .bias = bias(), ...do { (last(),) })
 }
-```
+~~~
 
-这里依次调用 `first`、`bias`、`last`，再调用 `choose`，每个 producer 只执行一次。若第二个包提前返回，已完成的输入保持原有资源清理责任，后续输入与 `choose` 不执行；字段数量、类型和阶段要求仍然检查。通过 `.items = value` 供应完整收集值时，先保留整个入口，再将位置包分配给其余锚点。尾随 `do` 的 callback 锚点也先行保留，不占收集包的字段。
+Execution trace:
+1. Runtime calls execute in exact source order: `first()`, then `bias()`, then `last()`, each exactly once, before entering `choose`.
+2. If the second packet (`...do { (last(),) }`) returns early, already completed inputs (`first()` and `bias()`) retain their normal cleanup obligations, and subsequent inputs plus `choose` do not run; arity, type, and stage requirements still check statically.
+3. Supplying the entire collected value directly via `.items = value` reserves the entire collector entry first, leaving positional packets to bind remaining anchors.
+4. Trailing `post do` callback anchors likewise reserve their slot first and never consume collector fields.
 
+~~~flurry
+-- Valid: `.items = pair` reserves the entire tuple collector first, so the remaining
+-- positional argument `true` binds `flag` (or other remaining fixed anchors) cleanly.
+fn supply_collector_directly(comptime flag: bool) -> bool {
+    let pair: Tuple<bool, bool> = (first(), last());
+    choose(flag, .items = pair, .bias = true)
+}
+~~~
 
-属性包的目标域可以依赖同次调用显式供应的 comptime 输入：
+#### Dependent Attribute-Bag Target Domains
+
+An attribute bag's target record domain may depend on a `comptime` input supplied in the very same call:
 
 ~~~flurry
 comptime fn schema(...properties: T) -> T where T {
     properties
 }
+
 const SAMPLE = schema { flag: true };
 typealias Options = SAMPLE'type;
 
@@ -264,17 +559,37 @@ fn use_properties() -> bool {
 }
 ~~~
 
-这里先形成 properties 的域，再检查属性包的字段；`flag` 的错误类型、缺失字段或不接受 record 的目标域都会拒绝。显式子句实例化的开放调用同样支持属性包及 post do，仍检查子句约束和各输入的阶段，不要求先把开放函数转换成普通函数值。 属性入口选择使用显式子句及其默认值完成后的域；例如两个入口分别声明为 T、U，而调用指定 T 为 tuple、U 为 record 时，属性包进入 U。实例化结果贯穿展开准备和最终调用，不重算类型子句；两者都为 record 或都为 tuple 时，默认属性协议不能选出唯一入口。
+Elaboration first evaluates `Options` to form `properties`'s domain, then checks the attribute bag `{ flag: true }` against `Options`. Wrong field types, missing required fields, or a non-record target domain are all rejected.
 
-协议不能隐式重排、重复或吞掉其他实参，不能把普通输入的求值改成可任意重复的源码替换。需要保留未执行代码时，使用明确的 quote 或 lambda 角色。
+~~~flurry
+-- Rejected: two record-domain attribute collectors make colon-attribute routing
+-- ambiguous under the default attribute protocol (never resolved by declaration order).
+fn bad_ambiguous_records(...first: Options, ...second: Options) -> bool {
+    first.flag and second.flag
+}
 
-生成结果必须满足该位置的阶段、类型、责任与契约。名字查找和源码分析可以发生在编译时；实际生成的 runtime 效果仍按调用计划执行一次。
+fn call_ambiguous_records() -> bool {
+    bad_ambiguous_records { flag: true }
+}
+~~~
 
-### Catch
+Open calls instantiated with explicit type clauses likewise support attribute bags and `post do`, checking clause constraints and input stages without converting the open function into an ordinary function value. Attribute entry selection runs against the domains finalized after explicit clauses and their defaults: for example, if two variadic entries have domains `T` and `U`, and the call specifies `T` as a tuple and `U` as a record, the attribute bag unambiguously routes to `U`. The instantiation result flows cleanly through spread preparation and the final call without recomputing type clauses; if both entries resolve to records or both resolve to tuples, the default attribute protocol reports ambiguity rather than picking arbitrarily.
 
-catch 参数用于绑定 continuation，使用 builtin.Continuation。它与普通 lambda 参数不是同一种角色。continuation 操作的合法性依赖相应内建操作和效应契约，不能仅凭普通闭包规则推断任意复制、恢复或销毁都安全。
+#### Summary: Protocol Authority vs. Enclosing Call Authority
 
-其绑定角色可以在接口中直接看到：
+| Responsibility | Owned By | Prohibited Protocol Behavior |
+|---|---|---|
+| Slot-local parsing/collection (`implicit`, variadic, attribute bag) | Parameter protocol (trait implementation) | Cannot touch or swallow sibling argument slots |
+| Source-order runtime evaluation of explicit expressions | Enclosing call preparation plan | Cannot reorder or duplicate ordinary runtime arguments |
+| Stage conformance (`comptime` / runtime / `quote`) | Enclosing call stage checker | Cannot promote runtime values to `comptime` or confuse code with values |
+| Resource ownership, moves, and partial-failure cleanup | Enclosing call resource checker | Cannot waive drop obligations on early exit |
+| Unevaluated code deferral | Explicit `quote` or `lambda` parameter role | Ordinary runtime parameters cannot be rewritten into repeatable source substitution |
+
+### `catch` Parameters
+
+A `catch` parameter binds a delimited continuation using `builtin.Continuation`. It is a distinct parameter role from `lambda`—the legality of copying, resuming (zero, one, or multiple times), or destroying a continuation depends on built-in primitives and effect handler contracts, never on ordinary closure capture rules.
+
+The binding role is directly visible in trait interfaces:
 
 ~~~flurry
 trait OperationHandler {
@@ -282,13 +597,34 @@ trait OperationHandler {
 }
 ~~~
 
-当前实现已在 HIR 保留 catch 参数的独立角色；函数签名的 continuation 绑定尚未接通，因此在 elaboration 明确拒绝，不将其降为可用普通实参调用的参数。
+In this interface declaration:
+- `value` is an ordinary runtime argument.
+- `continuation` is bound by the corresponding effect-handling entry rather than passed as a normal call argument.
+- Declaring `catch continuation: builtin.Continuation` defines neither a user-callable constructor for continuations, nor an ordinary call method on continuations, nor permission for arbitrary multi-shot resumption.
+- Error and effect handling capabilities are connected through trait protocols cooperating with elaboration; complete resumption contracts are specified in [Handler Contracts](../type/handlers.md).
+- *Current implementation boundary*: HIR preserves `catch` as an independent parameter role, while continuation binding in function signatures is not yet connected; elaboration therefore explicitly rejects calls/definitions attempting to bind `catch` rather than silently degrading it into an ordinary callable parameter.
 
-这是一个接口声明：value 是普通输入，continuation 由对应效应处理入口绑定。它没有定义 continuation 的构造器、普通调用方法或任意多次恢复许可。错误／效应的处理能力由 trait 协议配合 elaboration 接入；完整恢复关系见[handler 契约](../type/handlers.md)。
+#### Contrasting `lambda`, `quote`, and `catch` Parameter Roles
 
-## 常见示例
+| Parameter Role | Bound Artifact | Who Supplies It | Calling / Resuming Rules |
+|---|---|---|---|
+| `lambda` | Callable / closure value | Call site (inline expression, `tactic lambda`, or `post do`) | Ordinary closure invocation & environment rules |
+| `quote` | Unevaluated / contextual code | Call site (contextual code argument) | Deterministic code splicing (`quote fn`) |
+| `catch` | `builtin.Continuation` | Effect-handling entry point (not ordinary caller argument) | Built-in primitives and handler/effect contracts only |
 
-### 一个标记，同时服务两种调用写法
+~~~flurry
+-- Rejected: a `catch` parameter cannot be treated as an ordinary callable slot
+-- or satisfied by passing a regular user lambda at an ordinary call site.
+fn bad_catch_call(handler: *OperationHandler) -> u32 {
+    handler.handle(42, |x: u32| x + 1)
+}
+~~~
+
+## Common Examples
+
+### One Marker Serving Both Call Syntaxes
+
+A single `lambda` marker enables both inline `tactic lambda` placeholders and trailing `post do` routing:
 
 ~~~flurry
 fn compare_pair(first: u32, second: u32, lambda compare: fn(u32, u32) -> bool) -> bool {
@@ -303,9 +639,15 @@ test {
 }
 ~~~
 
-三个结果都是 true。第二个仍是二元闭包，只是没有使用第二参数。第三个由 lambda 标记找到 compare。
+Observable output: `true true true`.
 
-### 标记可以位于最后一个锚定参数之前
+1. `_0 < _1` elaborates to `|p0: u32, p1: u32| p0 < p1`.
+2. `_0 == _0` still elaborates to a **binary** closure `|p0: u32, _p1: u32| p0 == p0`; omitting `_1` leaves the second parameter unused without shortening the signature.
+3. `post do |first, second| ...` routes directly to the `lambda`-marked parameter `compare`.
+
+### Placing a `lambda` Marker Before the Last Anchored Parameter
+
+Because `post do` checks for a `lambda` marker before falling back to the final anchored parameter, interfaces can place the callback first while keeping ergonomic trailing block syntax:
 
 ~~~flurry
 fn inspect_with(lambda inspect: fn(u32) -> bool, value: u32, .fallback: bool = false) -> bool {
@@ -323,9 +665,13 @@ test {
 }
 ~~~
 
-输出 `true true`。post do 为 inspect 提供输入，位置实参供应 value，命名实参供应 fallback。第二次调用没有执行 inspect 的主体；lambda 的构造与调用仍是两件事。
+Observable output: `true true`.
 
-### 没有标记时仍可使用显式 lambda
+In both calls, `post do` binds `inspect`, the positional argument binds `value`, and `.fallback` supplies or defaults `fallback`. In the second call, `inspect` is still constructed during argument preparation, yet its body never executes because `value == 0` returns `fallback` directly.
+
+### Explicit Lambdas Without a Marker (and Rejected `tactic lambda`)
+
+Without a `lambda` marker, explicit closures and `post do` (targeting the last anchored parameter) remain valid, while `tactic lambda` placeholders are rejected:
 
 ~~~flurry
 fn apply_plain(value: u32, action: fn(u32) -> u32) -> u32 {
@@ -339,16 +685,17 @@ test {
 }
 ~~~
 
-输出 `6 7`。post do 在这里接到最后一个锚定参数 action。
+Observable output: `6 7`.
 
 ~~~flurry
--- 拒绝：apply_plain 的 action 没有 lambda 标记。
+-- Rejected: `action` in `apply_plain` does not carry the `lambda` marker,
+-- so `_0` cannot trigger tactic lambda elaboration.
 fn invalid_tactic() -> u32 {
     apply_plain(5, _0 + 1)
 }
 ~~~
 
-### 显式覆盖 implicit 供应
+### Explicitly Overriding `implicit` Supply
 
 ~~~flurry
 fn shifted(value: u32, implicit bias: u32) -> u32 {
@@ -360,9 +707,9 @@ test {
 }
 ~~~
 
-输出 `8`。此调用已经提供 bias，无需为 u32 寻找自动供应来源。省略 bias 的调用必须另有合法、可确定的供应依据。
+Observable output: `8`. Because `.bias = 3` explicitly supplies `bias`, elaboration skips searching for an automatic protocol source for `u32`. Any call omitting `bias` must have a valid, unambiguous supply protocol in scope.
 
-### 转发隐式输入与规定输入阶段
+### Forwarding `implicit` Inputs While Enforcing Stage
 
 ~~~flurry
 fn choose_mode(first: u32, second: u32, implicit comptime use_first: bool) -> u32 {
@@ -382,9 +729,16 @@ test {
 }
 ~~~
 
-输出 `9`。selected 已取得的输入被显式转发给 choose_mode；这一层没有再次运行缺省供应。use_first 在编译时确定实例，不能把一个未来才知道的 runtime bool 传入这一位置。自动供应会改变来源，不会改变所需阶段。
+Observable output: `9`. `selected` forwards its already-acquired `comptime` parameter explicitly to `choose_mode`, bypassing default supply at the inner layer. Automatic supply changes *where* an argument comes from, never its required *stage*—passing a runtime `bool` to `.use_first` is rejected:
 
-### 重复占位符不重复外部计算
+~~~flurry
+-- Rejected: runtime `flag` cannot supply `implicit comptime use_first: bool`.
+fn bad_stage_forward(flag: bool) -> u32 {
+    selected(4, 9, .use_first = flag)
+}
+~~~
+
+### Repeated Placeholders Do Not Re-Evaluate External Arguments
 
 ~~~flurry
 fn produce() -> u32 {
@@ -401,11 +755,37 @@ test {
 }
 ~~~
 
-只输出一次 `produce`，然后输出 `12`。闭包主体读取自己的参数两次。
+Observable output:
+~~~text
+produce
+12
+~~~
 
-### 嵌套 tactic lambda 各有自己的参数
+`produce()` executes exactly once during argument preparation; inside the closure body, `_0 + _0` reads the single bound `u32` parameter twice. For a non-`Copy` (`Once`) parameter, referencing `_0` twice in consuming positions is rejected by ownership checking rather than re-evaluating the producer:
 
-接续上面的 apply：
+~~~flurry
+-- Rejected: `Token` is non-Copy (`Once`); consuming `_0` twice inside the tactic lambda
+-- violates single-move ownership rules.
+struct Token {
+    id: u32,
+}
+
+fn consume_pair(a: Token, b: Token) -> u32 {
+    a.id + b.id
+}
+
+fn with_token(tok: Token, lambda f: fn(Token) -> u32) -> u32 {
+    f(tok)
+}
+
+fn bad_double_use(tok: Token) -> u32 {
+    with_token(tok, consume_pair(_0, _0))
+}
+~~~
+
+### Nested Tactic Lambdas Have Independent Parameter Scopes
+
+Continuing `apply` above:
 
 ~~~flurry
 test {
@@ -414,7 +794,13 @@ test {
 }
 ~~~
 
-输出 `6`。内层 apply 的第一个实参 `_0` 属于外层闭包；第二个实参位于另一个 lambda 标记位置，其中两次 `_0` 都属于内层闭包。其绑定意义与下面的独立测试相同：
+Observable output: `6`.
+
+Boundary scoping breakdown:
+- The first argument to the inner `apply` (`_0`) is an ordinary non-`lambda` slot, so it inherits the **outer** placeholder boundary.
+- The second argument to the inner `apply` (`_0 + _0`) sits inside a **new** `lambda`-marked slot, establishing a fresh inner placeholder boundary where both `_0` occurrences refer to the inner closure's parameter.
+
+This expression has the exact same binding semantics as the standalone explicit version:
 
 ~~~flurry
 test {
@@ -423,81 +809,210 @@ test {
 }
 ~~~
 
-需要在内层主体同时引用外层参数时，写出 outer、inner 这类具名绑定，并让完整回调类型保留实际环境。占位符下标不承担跨边界查找的工作。
+Whenever an inner closure must reference both `outer` and `inner`, use explicit named lambdas (`|outer| ... |inner| ...`) and ensure the inner callback's complete type retains its capture environment (`%c fn(...) -> ...`). Placeholder indices never perform cross-boundary lookup.
 
-### 目标参数表决定合法下标
+### Target Parameter List Determines Valid Placeholder Indices
 
-接续 compare_pair，以下是独立拒绝例：
+Continuing `compare_pair` above, the following standalone snippet is rejected:
 
 ~~~flurry
+-- Rejected: `compare` takes 2 parameters (valid indices: `_0`, `_1`).
+-- `_2` is out of bounds and cannot expand `compare` into a 3-argument function.
 fn invalid_index() -> bool {
     compare_pair(2, 3, _2 == 0)
 }
 ~~~
 
-compare 只有两个参数，合法下标是 0、1。不能因为出现 `_2` 就把目标扩成三元函数，也不能把未引用的前两个参数从参数表移除。
+`compare` expects exactly two parameters (`_0` and `_1`). Mentioning `_2` neither widens the closure to arity 3 nor drops unreferenced lower indices.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Additional Rejected Elaboration Boundaries
 
-Rust 与 C++ 的 lambda 都有明确的闭包构造语法；这里的 lambda 参数标记进一步提供调用位置上的占位符边界。C 可显式传函数指针，Zig 可显式传函数或由 comptime 组织接口；这些都不是 Flurry 参数协议的同名机制。[Rust closure](https://doc.rust-lang.org/reference/types/closure.html)、[C++ lambda](https://eel.is/c++draft/expr.prim.lambda)、[Zig functions](https://ziglang.org/documentation/master/#Functions)
+~~~flurry
+-- Rejected: duplicate supply — `compare` is already given positionally,
+-- so trailing `post do` cannot overwrite it.
+fn bad_duplicate_post_do() -> bool {
+    compare_pair(2, 3, _0 < _1) do |a, b| a > b
+}
+~~~
 
-## 运行时实现设计引导
+~~~flurry
+-- Rejected: colon attribute `bias: 3` belongs to attribute-bag collection,
+-- NOT named supply `.bias = 3`, so it cannot fill `implicit bias: u32`.
+fn bad_attr_for_implicit() -> u32 {
+    shifted { 5, bias: 3 }
+}
+~~~
 
-elaboration 产物应是普通调用、闭包构造或受检代码接入。运行时不遍历参数 trait 的候选列表来决定源表达式怎样解析。
+## Key Differences from Rust, Zig, C, and C++
 
-当 implicit 供应生成 runtime 表达式时，把它放进缺省输入计划。它与 optional 按参数依赖次序执行；显式输入在前。供应失败或资源交付失败沿普通调用准备路径清理。
+| Feature | Flurry | Rust | C++ | Zig / C |
+|---|---|---|---|---|
+| Shorthand callback syntax | `lambda` parameter marker defines call-site `tactic lambda` (`_0`, `_1`) and `post do` routing | Explicit closure syntax `\|args\| body` ([Rust closure](https://doc.rust-lang.org/reference/types/closure.html)) | Explicit lambda syntax `[captures](params) { body }` ([C++ lambda](https://eel.is/c++draft/expr.prim.lambda)) | C passes explicit function pointers; Zig passes functions or organizes interfaces via `comptime` ([Zig functions](https://ziglang.org/documentation/master/#Functions)) |
+| Parameter elaboration protocols | `implicit`, variadic collectors, and attribute bags plug into call elaboration under unified source-order preparation | No `implicit` parameter protocols | Default arguments only (no trait-driven implicit supply protocols) | No equivalent parameter-protocol elaboration roles |
 
-## 编译器实现引导
+In summary: Rust and C++ provide explicit closure/lambda expression syntax ([Rust closure](https://doc.rust-lang.org/reference/types/closure.html), [C++ lambda](https://eel.is/c++draft/expr.prim.lambda)), whereas Flurry's `lambda` parameter marker additionally establishes a call-site placeholder boundary and preferred `post do` target. While C passes function pointers explicitly and Zig composes interfaces with `comptime` ([Zig functions](https://ziglang.org/documentation/master/#Functions)), neither uses Flurry's parameter-elaboration protocol model.
 
-1. 从已定位定义的粗 HIR 签名读取参数角色，不先要求 lambda 主体已经完成类型检查。
-2. 建立实参归属，确定 post do 的唯一目标并检查重复供应。
-3. 对 lambda 标记位置建立占位符作用域，按目标签名建立完整参数表。
-4. 对主体做绑定解析；越界占位符报错，嵌套边界分别处理。
-5. 在候选自己的替换环境中运行参数协议，检查其产物和依赖，失败时回退该候选的暂存信息。
-6. 完成阶段、类型和程序验证检查，形成统一调用计划。
+## Runtime Implementation Guidance
 
-占位符转换只替换绑定引用，不复制外部实参树。一次源码遍历可完成边界和占位符登记，成本 O(s)，s 为该表达式大小；协议执行与推断的成本另计。
+Parameter elaboration is strictly a **compile-time transformation**. Its output consists solely of ordinary function calls, closure constructions, or checked code splices—the runtime never searches trait candidate lists or inspects source ASTs to decide how arguments parse or bind.
 
-协议递归或实例化循环须有资源限制与来源链诊断。预算耗尽不是成功供应，也不能被解释为不存在某个 trait。不得在失败后留下半份参数绑定。
+Whenever an `implicit` supply protocol synthesizes a runtime expression:
+1. Place that expression into the call's missing-input preparation plan alongside `optional` defaults.
+2. Execute missing inputs in **parameter dependency order**, strictly after all explicit arguments have run in source order.
+3. Unwind any preparation or resource-delivery failure along the exact same partial-cleanup edge used for ordinary calls.
 
-供协议与普通调用共同使用的交付记录至少包含：目标参数身份、代码／值类别、输入阶段、runtime 求值位置、结果类型及责任。接收协议产物时重新核对该记录；将一个代码描述错认成已求值实参，或将 runtime 供应提升到 comptime，均为阶段错误。
+The lowered runtime execution sequence therefore reduces cleanly to the standard call-preparation schedule:
 
+~~~text
+1. evaluate callee / acquire receiver
+2. evaluate all explicit runtime inputs (positional, named, spread packets, attribute fields,
+   explicit `.implicit = expr` overrides, and closure environment creation for `tactic lambda` / `post do`)
+   strictly once in written source order
+3. evaluate synthesized runtime expressions for omitted `implicit` and `optional` parameters
+   in parameter declaration dependency order
+4. transfer ownership and enter callee body (closure bodies run only when invoked by callee)
+~~~
 
-收集入口内部的已知元素同样提供推导依据，不必等待整个收集值形成。例如：
+If any step in phases 2 or 3 exits early via `?`, `!`, `return`, `break`, or an effect transfer, only the live non-`Copy` values already initialized prior to that failure are cleaned up; unevaluated slots and uninvoked closure bodies never run.
 
-```flurry
+## Compiler Implementation Guidance
+
+### Core Elaboration Pipeline
+
+Implement parameter elaboration for a call in six deterministic phases:
+
+1. **Read coarse HIR parameter roles**: Inspect the resolved target definition's coarse HIR signature to extract parameter roles (`lambda`, `implicit`, `quote`, `catch`, `optional`, variadic) **without** requiring lambda bodies to be type-checked first.
+2. **Establish argument ownership & routing**: Assign every explicit argument, resolve the unique target of any trailing `post do`, and reject missing targets, ambiguities, or duplicate supplies immediately.
+3. **Construct placeholder scopes**: For every `lambda`-marked slot receiving a `tactic lambda`, allocate a placeholder scope populated with the full parameter list from the target signature.
+4. **Resolve bindings inside bodies**: Walk the body to bind `_0`, `_1`, ...; reject out-of-bounds indices and isolate nested `lambda` / explicit-lambda boundaries cleanly.
+5. **Run protocols in isolated candidate environments**: Execute `implicit`, variadic, and attribute protocols inside the active candidate's own substitution transaction; verify produced artifacts and dependencies, and roll back candidate state completely on failure.
+6. **Finalize checking and execution plan**: Complete stage checking, type checking, and program verification to produce a unified source-order call preparation plan.
+
+### Complexity, Budgets, and Delivery Records
+
+- **Placeholder rewriting complexity**: Placeholder lowering rewrites binding references only and never duplicates external argument ASTs. A single traversal registers boundaries and placeholders in `O(s)` time, where `s` is the expression's AST size; protocol execution and type inference costs are accounted for separately.
+- **Recursion limits and failure atomicity**: Protocol recursion and instantiation cycles must enforce strict resource budgets and report full provenance chains on exhaustion. Exhausting a budget is **never** treated as successful supply nor misinterpreted as proof that a trait implementation does not exist. Failed elaboration must never leave half-bound parameter records behind.
+- **Unified protocol delivery record**: Both custom protocols and ordinary argument lowering communicate through a single delivery record containing:
+
+| Field | Verification Check on Receipt |
+|---|---|
+| `target_param` | Matches an unassigned formal parameter slot |
+| `artifact_kind` (`value` vs. `code`) | Mistaking a code description for an already-evaluated value is a stage error |
+| `input_stage` (`comptime` / `runtime` / `quote`) | Promoting a runtime supply into a `comptime` slot is a stage error |
+| `runtime_eval_slot` | Anchors exact position in the source-order or missing-input preparation plan |
+| `result_type` | Conforms to the parameter's expected domain |
+| `obligations` | Tracks move/cleanup/validity contracts |
+
+Always re-verify this record upon receiving any protocol artifact.
+
+### Element-Wise Contextual Inference in Collectors and Attribute Bags
+
+To avoid forcing callers to bind intermediate expressions into local variables or write redundant annotations, the elaborator propagates type evidence element-by-element across tuple collectors, spread packets, and attribute bags:
+
+#### 1. Incremental Evidence Inside Collector Entries
+
+Known elements inside a collector entry contribute inference evidence immediately without waiting for the entire collected tuple to be formed:
+
+~~~flurry
 typealias Byte = u8;
 fn seed() -> Byte { 9 }
-fn accept(comptime flag: bool, ...items: Tuple<T, T>) -> bool where T { true }
+
+fn accept(comptime flag: bool, ...items: Tuple<T, T>) -> bool where T {
+    true
+}
+
 fn forward(comptime flag: bool) -> bool {
     accept(flag, seed(), ...do { (7,) })
 }
-```
+~~~
 
-`seed()` 的 `Byte` 域约束 `T`，于是包中的 `7` 按 `Byte` 检查；把包写在 `seed()` 前面也能使用这份类型依据。预推导保留已经检查的输入，运行时仍只求值一次，并按源码顺序执行。若前面的包提前返回，后面的 `seed()` 不执行。部分收集域只保存在当前推导候选中，不把未解变量写入完成后的 IR。
+Here `seed()`'s `Byte` domain constrains `T = Byte`, so `7` inside `...do { (7,) }` checks as `Byte`. Reordering the packet before `seed()` yields the same type inference while preserving source evaluation order:
+- Pre-inferred inputs are retained inside the preparation plan so each runtime producer still executes **once** in source order.
+- If an earlier packet returns early, a trailing `seed()` never executes.
+- Partial collector domains exist strictly inside the active inference candidate and never leak unsolved inference variables into finalized IR.
 
+#### 2. Propagating Field Evidence to Unannotated Closures and Associated Types
 
-这份证据还会传到最终泛型调用推导：展开包形成的字段绑定，以及显式局部绑定，均可约束同一收集值中的未标注闭包。例如 `...items: Tuple<T, fn(T) -> U>` 中，第一个字段已知为 `bool`、调用结果要求 `U = bool` 时，第二个字段 `|value| not value` 按 `fn(bool) -> bool` 检查。开放定义检查与实际调用采用相同的字段证据规则；改成返回整数的闭包仍被拒绝。 如果 `U` 不受外层结果约束，也可由已获得参数上下文的闭包体推导。若闭包参数域是 `T.as(Source).Element`，收集元素确定 `T` 后先按已成立的 trait 实现化简关联类型，再检查闭包体；缺少实现或化简后的参数域不满足闭包操作时仍拒绝。
+Field bindings formed from spread packets and explicit local bindings both constrain unannotated closures within the same collector entry:
+- For `...items: Tuple<T, fn(T) -> U>`, if the first field establishes `T = bool` and the expected return type constrains `U = bool`, the second field `|value| not value` checks as `fn(bool) -> bool` (and a closure returning an integer is rejected). Open-definition checking and concrete calls apply identical field-evidence rules.
+- If `U` is unconstrained by the outer return expectation, `U` can be inferred from the closure body once `T` supplies the closure's parameter context.
+- If the closure parameter domain is an associated type `T.as(Source).Element`, once collected elements establish `T`, the elaborator reduces the associated type using established trait implementations before checking the closure body; missing implementations or invalid operations on the reduced parameter domain are rejected.
 
+#### 3. Element-Wise Inference in Ordinary Generic Calls
 
-普通泛型调用也逐元素推导收集值，不要求调用者先把生产表达式写成局部变量：
+Ordinary generic calls apply the same element-by-element refinement without requiring callers to hoist producers into temporary locals:
 
-```flurry
+~~~flurry
 fn seed() -> bool { false }
+
 fn apply(...items: Tuple<T, fn(T) -> U>) -> U where T, U {
     let (value, action) = items;
     action(value)
 }
-fn run() -> bool { apply(seed(), |value| not value) }
-```
 
-检查 `seed()` 后，其结果域约束闭包参数域。每项成功检查后保留结果，再重新推导其他元素；数字默认类型只在独立证据已用尽时选择，所以 `(7, seed_byte())` 中 `seed_byte()` 返回 `u8` 时，`7` 按 `u8` 检查。预推导、依赖参数准备及最终调用之间传递这些结果，不能重复执行生产表达式。具名实参穿插在收集元素之间时仍按源码顺序求值；提前退出只阻止后续运行，不免除其他字段的静态检查。
+fn run() -> bool {
+    apply(seed(), |value| not value)
+}
+~~~
 
+After checking `seed()`, its result domain constrains the closure parameter domain; each successfully checked item retains its checked result and re-drives inference on remaining elements. Default numeric literal typing (`i32`) triggers **only after independent evidence is exhausted**, so `(7, seed_byte())` checks `7` as `u8` when `seed_byte()` returns `u8`. Checked results pass cleanly across pre-inference, dependent parameter preparation, and final call lowering without ever re-evaluating producers. Interleaved named arguments preserve source evaluation order, and early exits skip subsequent execution without waiving static checks on remaining fields.
 
-属性收集也逐字段保留推导结果。记录域中的 `value: T` 可以从 `value: seed()` 得到 `T`，再为 `callback: fn(T) -> U` 的未标注闭包提供上下文；字段名字仍按记录域校验，不能把属性包当作位置元组。检查可以先取得后面字段的类型证据，但生产表达式仍按调用源码顺序执行，提前退出阻止后续生产表达式及被调函数运行。此路径同时适用于 runtime 调用和 comptime invocation。
+#### 4. Field-by-Field Evidence in Attribute Collection
 
+Attribute collection preserves inference results field-by-field in both runtime calls and `comptime` invocations:
+- Within a record domain containing `value: T` and `callback: fn(T) -> U`, checking `value: seed()` determines `T` and supplies parameter context for an unannotated `callback: |v| ...`.
+- Field names still validate strictly against the record domain—an attribute bag is never treated as a positional tuple.
+- Type checking may harvest type evidence from later fields first, while runtime producer expressions still execute strictly in source order with early-exit short-circuiting.
 
-开放函数的冒号属性先按收集入口路由，再参与定义侧调用检查。依赖扫描区分属性名与具名形参，登记转发到 comptime 参数的绑定依赖；单个属性入口，或可由已形成的 tuple/record 域唯一确定的属性入口，都不需要执行 producer 才能确定这份路由。位置收集与属性收集并存时，前置依赖扫描采用同一入口选择规则；多个仍可能接收属性的入口保持歧义，不能按声明先后任意选择。返回域仍依赖未知 comptime 输入时，保留该依赖，不为推导属性中闭包的类型而提前调用返回域计算。runtime 属性字段仍逐项提供候选证据，实际实例化才取得完成的签名。
+~~~flurry
+struct PipelineSpec where T, U {
+    value: T,
+    callback: fn(T) -> U,
+}
 
+fn run_pipeline(...spec: PipelineSpec<T, U>) -> U where T, U {
+    (spec.callback)(spec.value)
+}
 
-混合收集域若由显式泛型实参确定，先应用该组实参再选择属性入口。例如位置入口的域为 `T`、属性入口为 `U` 时，`apply<Tuple<bool, bool>, Options> { ... }` 在本次类型替换范围内区分 tuple 与 record。前置依赖扫描不为此执行类型实参；即使入口尚未分类，收集区前后的固定锚点仍可提供确定的 comptime 转发依赖。显式调用的阶段检查不变，runtime 绑定不能供应 comptime 锚点。
+fn sample_attr_inference() -> bool {
+    -- `value: seed()` establishes `T = bool`, guiding `|v| not v` as `fn(bool) -> bool`.
+    -- Even if `callback:` were written before `value:`, type inference still resolves `T`,
+    -- while runtime evaluation still strictly follows written source order.
+    run_pipeline { value: seed(), callback: |v| not v }
+}
+~~~
+
+#### 5. Colon Attributes and Mixed Collectors on Open Functions
+
+- **Pre-routing colon attributes on open functions**: Colon attributes route to collector entries first before definition-side call checking. Dependency scanning distinguishes attribute names from named parameters and registers forwarded `comptime` dependencies. A single attribute entry—or an attribute entry uniquely distinguished by formed tuple vs. record domains—routes without executing producers.
+- **Coexisting positional and attribute collectors**: Pre-dependency scanning applies the exact same entry-selection rule when both kinds of collectors coexist. Multiple entries that could still receive attributes remain ambiguous (never resolved by declaration order). Deferred return domains depending on unknown `comptime` inputs remain preserved rather than being prematurely evaluated to type closures inside attributes. Runtime attribute fields still contribute candidate evidence field-by-field while concrete instantiation produces the finalized signature.
+- **Mixed collector domains disambiguated by explicit generic arguments**: When explicit generic arguments determine mixed collector domains—for example, positional entry `T` and attribute entry `U` invoked as `apply<Tuple<bool, bool>, Options> { ... }`—apply that substitution scope first to classify tuple vs. record entries. Pre-dependency scanning does not execute type arguments for this step; even while collector entries remain unclassified, fixed anchors before and after the collection region still deliver deterministic `comptime` forwarding dependencies. Explicit call stage checking remains unchanged: runtime bindings can never supply `comptime` anchors.
+
+~~~flurry
+fn dispatch_mixed(
+    comptime flag: bool,
+    ...positional: P,
+    ...attrs: A
+) -> bool
+where P, A
+{
+    inline if flag { true } else { false }
+}
+
+fn use_disambiguated(comptime flag: bool) -> bool {
+    -- Explicit generic arguments classify `P` as Tuple and `A` as Options (record),
+    -- so positional inputs route to `positional` and `flag: true` routes to `attrs`.
+    dispatch_mixed<Tuple<bool, bool>, Options> { flag, true, false, flag: true }
+}
+~~~
+
+### Candidate Transaction and Rollback Invariants
+
+Whenever parameter elaboration explores candidate implementations, protocol instances, or contextual-inference hints, every mutable compiler state change must stay confined inside a candidate transaction:
+
+| Compiler State | Inside Active Candidate | On Candidate Failure | On Candidate Commit |
+|---|---|---|---|
+| Placeholder scopes & synthetic bindings | Candidate-local map | Discarded completely | Finalized into elaborated HIR/IIR |
+| Partial collector / attribute element domains | Candidate-local inference vars | Discarded; never leaks to finalized IR | Unified and frozen into concrete call plan |
+| Protocol artifacts & substitution tables | Isolated transaction snapshot | Rolled back atomically | Re-verified via delivery record and committed |
+| Budget / recursion counters | Tracked with provenance chain | Reports budget-exhaustion diagnostic (never "missing trait") | Released |

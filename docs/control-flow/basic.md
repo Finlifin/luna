@@ -1,12 +1,20 @@
-# 基本控制流
+# Basic Control Flow
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/control-flow/basic.md)
 
-控制流决定语句与表达式如何分支、重复与退出。Flurry 里 **`if` 与 `when` 是表达式**（分支结果可以赋给绑定）；**`while` 与 `for` 是语句**。提前退出用 `return` / `break` / `continue`；需要「带条件才退出」时，在其后写 **`while cond`**（不用 `if`，以免与作表达式前缀的 `if`/`when` 在出错时缠成歧义）。
+## Introduction
 
-与模式相关的形态（`if … is … do`、后缀 `match`、`while … is … do`）表面语法见下文；模式本身见 [模式匹配](./pattern-matching/index.md)。`inline` 控制流见 comptime 章。
+Control flow determines how expressions and statements branch, iterate, and exit early. Flurry draws a crisp distinction between value-producing conditional constructs and effectful loop constructs:
 
-## 语法
+- **`if` and `when` are expressions**: their branch results unify to a common type and can be bound directly to variables or returned from functions.
+- **`while` and `for` are statements**: they control repetition and do not yield values through `break`.
+- **Early exits** use `return`, `break`, and `continue`. When an early exit should execute only conditionally, append **`while cond`** (for example, `return x while ready`) rather than `if cond`, preventing syntactic ambiguity with expression-initial `if` and `when`.
+
+This chapter specifies the surface syntax and control-flow semantics of `if`, `when`, `for`, `while`, labeled exits, and the control-flow forms of pattern matching (`if ... is ... do`, postfix `match`, `while ... is ... do`). Complete pattern syntax, custom `PatternView`s, and exhaustiveness rules are specified in [Pattern Matching](./pattern-matching/index.md). Compile-time `inline` control flow (`inline if`, `inline when`, `inline for`) is specified in [Comptime Blocks and `inline` Control Flow](../comptime/inlining-comptime-code.md).
+
+---
+
+## Grammar
 
 ```text
 if_expr       -> if expr block (else (block | if_expr))?
@@ -32,45 +40,112 @@ break_stmt    -> break id? (while expr)?
 continue_stmt -> continue id? (while expr)?
 ```
 
-列表分隔符见 [语法风格：分隔符](../grammar/index.md)：臂与臂之间为逗号；块内语句之间为分号（**仅当该项最后一个 token 为 `}` 时**省略其后分号）。
+List separators follow [Grammar Style: Separators](../grammar/index.md#separators-attributes-and-semicolon-elision): arms (`when_arm`, `case_arm`) are separated by commas `,`; statements within a block are separated by semicolons `;`, with the trailing `;` **omitted when and only when the statement's last token is `}`**.
 
-## 正式定义
+---
+
+## Formal Specification
 
 ### `if` / `else`
 
-- 条件为布尔表达式；为真执行 then 块，否则走 `else`（若有）。
-- 作为表达式时，各写出的分支结果类型须一致（可统一）。
-- **无 `else` 的 `if` 表达式**：合法，正常完成时类型为 `void`（值 `()`）；静态确定所选分支不正常完成时为 `never`。
-- `else if` 即 `else` 后接另一个 `if`。
+- **Condition:** Must have type `bool`. If `true`, the `then` block executes; otherwise the `else` branch executes (if present).
+- **Branch unification:** When `if` is used as a value-producing expression, all written branches must unify to a compatible result type.
+- **`if` without `else`:** Valid both as a statement and as an expression.
+  - When it can complete normally, its type is `void` (yielding `()`).
+  - When static analysis proves that the selected branch never completes normally (for instance, `if true { return true; }`), its type is `never`.
+- **`else if` chains:** `else if cond { ... }` is simply `else` followed directly by another `if` expression.
 
-常量布尔条件可以保留确定退出的信息。例如 `if true { return true; }` 不产生正常完成值，后面不需要补返回表达式。布尔 `and` / `or` 遵循短路规则：`true and do { return true; }` 确定退出，`false and do { return true; }` 则正常完成为 false；未知左值不能据此推断确定退出。BitVec 的按位 `and` / `or` 求值两侧，不采用布尔短路规则。未选中的分支仍需通过类型检查。
+#### Constant Boolean Conditions and Definite Divergence
+
+Constant boolean conditions propagate definite-exit information through control-flow analysis:
+
+- `if true { return true; }` does not complete normally; its type is `never`, so no trailing fallback return expression is required afterward.
+- Boolean `and` and `or` obey short-circuit semantics:
+  - `true and do { return true; }` definitely diverges (`never`).
+  - `false and do { return true; }` short-circuits and completes normally with value `false`.
+  - An unknown left-hand operand cannot establish definite exit on the right-hand side.
+- By contrast, bitwise `and` and `or` on `BitVec` **always evaluate both operands** and do **not** use boolean short-circuiting.
+- **Untaken branches are still type-checked:** Even when a condition is statically constant (`if false { ... }`), the untaken branch is still checked for type, name, and resource validity (use `inline if` when static branch elimination before type-checking is desired).
+
+#### Truth Table for Definite Divergence (`never`)
+
+| Expression | Evaluates RHS / Body? | Resulting Type | Explanation |
+|------------|-----------------------|----------------|-------------|
+| `if true { return 1; }` | Always enters `then` | `never` | Selected branch diverges; no `else` needed |
+| `if false { return 1; }` | Never enters `then` | `void` | Completes normally with `()`; `then` still type-checked |
+| `if flag { return 1; }` | Runtime dependent | `void` | May fall through when `flag == false` |
+| `true and do { return true; }` | Always evaluates RHS | `never` | Short-circuit does not trigger |
+| `false and do { return true; }` | Skips RHS | `bool` (`false`) | Short-circuits immediately to `false` |
+| `false or do { return true; }` | Always evaluates RHS | `never` | Short-circuit does not trigger |
+| `true or do { return true; }` | Skips RHS | `bool` (`true`) | Short-circuits immediately to `true` |
+| `flag and do { return true; }` | Runtime dependent | `bool` | Unknown LHS prevents static divergence proof |
+| `when { false => false, true => return true }` | Reaches second arm | `never` | All reachable arms diverge |
+| `when { flag => (), true => return true }` | May complete at arm 1 | `void` | Earlier reachable normal arm is not overridden |
+
+---
 
 ### `when`
 
-- 按书写顺序求值各臂左侧的布尔表达式；执行**第一个**为真的臂。
-- 兜底臂写作 `else => …`。
-- 作为表达式时，各臂结果类型须一致。
-- **无 `else` 的 `when` 表达式**：合法，正常完成时类型为 `void`（与无 `else` 的 `if` 相同）。按条件顺序可以确定所有可达路径都退出时，其类型为 `never`；例如 `when { false => false, true => return true }`。前面的可达且正常完成的 arm 不会被后面的退出 arm 覆盖。
+`when` is a flat, expression-oriented multi-way conditional that eliminates deep `else if` nesting:
 
-### `for` / `while`
+- **Evaluation order:** The boolean condition on the left side of each arm is evaluated sequentially in source order; the **first** arm whose condition evaluates to `true` executes, and no subsequent conditions are evaluated.
+- **Fallback arm:** Written `else => ...`, matching unconditionally if no earlier arm matched.
+- **Result typing:** All arms must unify to a consistent result type when `when` produces a value.
+- **`when` without `else`:** Valid and follows the same rule as `if` without `else`:
+  - Normally completes with type `void` (`()`).
+  - Has type `never` when the condition sequence statically guarantees that every reachable path exits—for example, `when { false => false, true => return true }`.
+  - An earlier arm that is reachable and completes normally is **never** overridden by a later diverging arm.
 
-- `for pattern in expr block`：迭代 `expr`；每次将当前元素匹配到 `pattern`。容器可实现 `IntoIterator` 以提供默认迭代方式；迭代器实现 `Iterator`。
-- `while expr block`：条件为真则重复执行块。
-- 二者为**语句**。
-- **标签**：`for:name` / `while:name`。`break name` / `continue name` 作用到该标签；无标签则作用到最内层循环。label 与普通名称共用[命名空间](../code-organization/scope-and-paths.md)，同名局部绑定可以遮蔽它；选中非标签绑定时静态拒绝，不跳过该绑定重新寻找标签。
+---
 
-普通 `for` 已接通源码绑定的 `Iterator`：iterable 在元素作用域与交付 handler
-之外求值一次，随后通过普通 trait evidence 调用 `iterate(self)`。生成的 handler
-与生产者可以联合展开；不生成 `__next__` 调用或可选值拉取 ABI。元素模式和 guard
-沿用普通 handler 的观察、匹配提交与失败清理规则。匹配失败跳过该元素；成功后
-进入本轮独立作用域。`continue` 结束本轮，`break` 终止生产者，`return` 返回词法
-所在函数；嵌套标签仍指向源码中的循环。提前退出时，当前元素与生产者尚未交付的
-资源仍须按资源协议清理。
+### `for` and `while` Loops
+
+- **`for label? pattern in expr block`:** Iterates over `expr`, matching each yielded element against `pattern`. Containers implement `IntoIterator` to provide default iteration; iterators implement `Iterator`.
+- **`while label? expr block`:** Repeatedly evaluates `expr` (must be `bool`) and executes `block` while `true`.
+- Both `for` and `while` are **statements** (not value-returning expressions).
+
+#### Loop Labels and Unified Namespace Resolution
+
+Loops may carry an explicit label prefixed with `:`: `for:outer ...` or `while:scan ...`.
+
+- `break name` and `continue name` target the enclosing loop labeled `:name`.
+- Unlabeled `break` and `continue` target the innermost enclosing loop.
+- **Unified namespace:** Loop labels share the **same namespace** as ordinary lexical names (see [Paths and Shadowing](../code-organization/scope-and-paths.md)).
+  - An inner local binding with the same name **shadows** an outer loop label.
+  - If `break name` or `continue name` resolves to a non-label binding (such as a local variable), the compiler **statically rejects** it; name resolution never skips over a shadowing binding to hunt for an outer label.
 
 ```flurry
-fn contains_true()->bool {
-    let first:?bool=false;
-    let second:?bool=true;
+-- Rejected: local binding `row` shadows loop label `:row`
+fn shadowed_label_rejected() {
+    for:row r in 0..4 {
+        let row = r;
+        -- break row; -- static error: `row` resolves to local variable, not a loop label
+    }
+}
+```
+
+#### Push-Based `Iterator` Protocol for `for` Loops
+
+Ordinary `for` loops are wired directly to source-defined `Iterator` implementations rather than a hardcoded pull-based `__next__` ABI:
+
+1. **Single evaluation:** The iterable expression is evaluated **once**, outside the element scope and outside the generated delivery handler.
+2. **Evidence-based dispatch:** The loop invokes `iterate(self)` using ordinary `Iterator` trait evidence. Generic loops require explicit `Iterator` (or `IntoIterator`) trait evidence; having a method coincidentally named `iterate` does not confer iteration capability.
+3. **Zero-overhead fusion:** The generated delivery handler and the iterator producer can be inlined and fused jointly; no `__next__` call or optional-pull ABI is generated.
+4. **Pattern matching, guards, and per-iteration scope:**
+   - Element patterns and guards follow standard handler observation, match commitment, and failure cleanup rules.
+   - If the element pattern (or its guard) fails to match, that element is skipped and iteration advances to the next element.
+   - When matching succeeds, execution enters a fresh scope for that iteration's loop body.
+5. **Control transfers and resource cleanup:**
+   - `continue` ends the current iteration and resumes delivery of the next element.
+   - `break` terminates the producer and exits the target loop.
+   - `return` returns from the lexically enclosing function.
+   - Nested loop labels always refer to the source-level loops.
+   - On any early exit (`break`, `return`, error/effect exit), both the currently bound element and any undelivered resources held by the producer are deterministically cleaned up according to Flurry's drop protocol.
+
+```flurry
+fn contains_true() -> bool {
+    let first: ?bool = false;
+    let second: ?bool = true;
     for true in first.as(Iterator).chain(second) {
         return true;
     }
@@ -78,66 +153,127 @@ fn contains_true()->bool {
 }
 ```
 
-这里 `Iterator` 来自 builtin prelude。驱动通过
-`--iterator-protocol package.module.Trait` 或 sysroot 的 `iterator-protocol`
-配置项绑定声明；随库提供的默认绑定是 `builtin.iterator.Iterator`。协议具有
-`Item: Type` 和按值接收 `self` 的 runtime `iterate` 方法；后者返回交付元素的
-computation，其唯一操作是接收一个 `Item`、返回 `void` 的 direct inline effect，
-computation 本身也返回 `void`。操作身份从方法签名取得，不要求命名为
-`emit_item`。泛型循环需要对应 trait evidence，不能仅凭同名方法获得迭代能力。
+#### Driver Configuration and Trait Shape of `Iterator` and `IntoIterator`
 
-容器通过 `IntoIterator` 提供默认转换：
+- **`Iterator` protocol:**
+  - Brought into scope by `builtin.prelude`.
+  - The driver binds the protocol declaration via `--iterator-protocol package.module.Trait` or the sysroot `iterator-protocol` configuration entry; the built-in default is `builtin.iterator.Iterator`.
+  - Required shape: an associated type `Item: Type` and a runtime method `iterate(self)` taking `self` by value and returning a computation whose sole effect operation is a direct inline effect taking one `Item` and returning `void`, with the computation itself returning `void`.
+  - The effect operation identity is obtained from the `iterate` method signature; it is **not** required to be named `emit_item`.
+- **`IntoIterator` protocol:**
+  - Containers provide default conversion to an iterator by implementing `IntoIterator`:
+
+    ```flurry
+    struct Container { value: ?bool }
+
+    impl IntoIterator for Container {
+        assoc Iter: Type = ?bool;
+
+        fn into_iter(self) -> ?bool { self.value }
+    }
+
+    fn visit(container: Container) {
+        for value in container {
+            assumes value;
+        }
+    }
+    ```
+
+  - The driver selects this protocol via `--into-iterator-protocol` or `into-iterator-protocol`, defaulting to `builtin.iterator.IntoIterator`.
+  - Required shape: an associated type `Iter: Type` and a runtime method `into_iter(self) -> Iter` taking `self` by value, where `Iter` must itself possess `Iterator` evidence at the loop site.
+  - Consequently, iterating over a generic container type `I` requires **both** constraints: `I :- IntoIterator` and `I.as(IntoIterator).Iter :- Iterator`.
+
+#### Resolution Priority Between `Iterator` and `IntoIterator`
+
+| Context | Resolution Rule |
+|---------|-----------------|
+| **Generic body** | Uses declared `Iterator` evidence first. If only `IntoIterator` evidence is declared, uses `into_iter`—this choice stays fixed and does **not** change later if a concrete instantiation type happens to implement both `Iterator` and `IntoIterator`. |
+| **Concrete type (no declared generic evidence)** | Queries `Iterator` first. Queries `IntoIterator` **only** when no `Iterator` implementation exists. A pending or conflicting concrete `Iterator` query reports an error immediately and is **never** masked by falling back to `IntoIterator`. |
+
+Additional conversion invariants:
+- Both the source expression and `into_iter` execute **exactly once**, before the loop target and delivery handler are installed.
+- Resources transferred or consumed during `into_iter` follow normal function-call move and drop rules.
+- The resulting iterator installs its delivery handler **once**; the compiler never recursively chains multiple `IntoIterator` conversions.
+
+#### Lifecycle Timeline of a Push-Based `for` Loop
+
+Every `for pattern in source { body }` executes through five strictly ordered phases:
+
+1. **Source evaluation:** `source` evaluates once in the enclosing scope (outside any per-element scope or delivery handler).
+2. **Optional conversion:** If `IntoIterator` was selected, `into_iter(source)` runs once, consuming `source` and yielding the `Iterator` value `iter`.
+3. **Delivery handler installation:** A direct inline delivery handler is installed for the single `(Item) -> void` effect operation declared by `iter`'s `Iterator.iterate` signature, and `iter.iterate()` begins pushing elements.
+4. **Per-element match and body execution:** For each pushed `Item`:
+   - Match `Item` against `pattern` (including any pattern guard under observation-phase restrictions).
+   - If the pattern fails, drop the unmatched `Item` cleanly and return `()` to the producer to request the next element.
+   - If the pattern succeeds, enter a fresh lexical scope for `body`. `continue` exits this iteration's scope (running drops in reverse order) and yields control back to the producer; `break` unwinds the producer cleanly and jumps to the target loop exit; `return` unwinds both the iteration scope and the producer before returning from the function.
+5. **Normal exhaustion:** When `iterate(self)` returns `void`, the delivery handler tears down and execution continues after the `for` statement.
+
+#### Generic Iteration Example
 
 ```flurry
-struct Container { value: ?bool }
-impl IntoIterator for Container {
-    assoc Iter: Type = ?bool;
-    fn into_iter(self) -> ?bool { self.value }
-}
-
-fn visit(container: Container) {
-    for value in container { assumes value; }
+-- Generic function over any container implementing IntoIterator
+fn count_matching(container: C) -> usize
+where
+    C :- IntoIterator,
+    requires C.as(IntoIterator).Iter :- Iterator,
+    requires C.as(IntoIterator).Iter.as(Iterator).Item == bool,
+{
+    var count: usize = 0;
+    for true in container {
+        count += 1;
+    }
+    count
 }
 ```
 
-驱动以 `--into-iterator-protocol` 或 `into-iterator-protocol` 配置项选择这个
-接口，默认身份为 `builtin.iterator.IntoIterator`。接口声明 `Iter: Type` 和按值
-接收 `self`、返回 `Iter` 的 runtime `into_iter`；返回类型还须在循环处具有
-Iterator evidence。泛型容器循环因此需要 `I :- IntoIterator` 以及
-`I.as(IntoIterator).Iter :- Iterator` 两项约束。
+Note how both `C :- IntoIterator` and `C.as(IntoIterator).Iter :- Iterator` are stated explicitly in the `where` clause so normalization verifies the generic body completely at its definition site.
 
-泛型定义先使用已声明的 Iterator evidence；只有 IntoIterator evidence 时使用转换，
-不因未来实参又实现 Iterator 而改变该泛型正文的选择。没有这些已声明的证据时，
-具体类型先查询 Iterator，实现不存在时才查询 IntoIterator。
-未决或冲突的具体 Iterator 查询仍报错，不通过转换掩盖它。源表达式与转换各执行一次，
-均发生在循环目标和交付 handler 安装之前；转换中的资源按普通调用规则转移或清理。
-转换返回的迭代器只安装一次 handler，不递归尝试更多转换。
+#### Guard, Comptime, and `resume` Boundaries in `for` Loops
 
-普通 `for` 不因此成为 comptime effect 执行入口；有界 `Integer` 范围
-的 `inline for` 及 comptime invocation 循环见[inline 控制流](../comptime/inlining-comptime-code.md)。
-Guard 保留模式观察阶段的限制，不能把外部状态修改或未证明的失败清理偷偷移入
-成功后的循环主体。需要记录交付次数时，可在生产者的 `inspect` adapter 或循环
-主体中进行；恒假 guard 也不能隐藏主体中的类型或阶段错误。
+- **Not a comptime effect entry:** Ordinary `for` is not a compile-time effect execution entry point. For bounded `Integer` ranges or compile-time unrolling/iteration, see [Comptime Blocks and `inline` Control Flow](../comptime/inlining-comptime-code.md).
+- **Guard observation discipline:** Guards on a `for` element pattern retain pattern-observation restrictions—they may not smuggle external state mutations or unproven failure cleanup into the post-match loop body. To count or trace deliveries, use a producer `inspect` adapter or logic inside the loop body. An always-false guard never suppresses type or stage errors in the loop body.
+- **`resume` boundary across generated delivery handler:** Because current IR `resume` does not carry an explicit lexical handler target, a `for` loop body cannot `resume` an **enclosing outer handler** across the generated iterator delivery handler; such a path is rejected to prevent resuming the wrong handler. An explicit handler installed *inside* the `for` loop body may still use its own `resume` freely.
 
-当前 IR 的 `resume` 尚未携带显式词法目标，因此循环主体不能跨过生成的交付
-handler 去 `resume` 外层 handler；这种路径暂时拒绝，避免恢复到错误的 handler。
-在循环主体内显式安装的 handler 仍可使用自己的 `resume`。
+---
 
-当循环没有可达的正常出口时，其内部类型为 `never`；这不为 `while` 增加结果值或带值 `break`。例如，下面两个函数都不需要在循环之后补一个 `bool` 值：前者不终止，后者通过 `return` 返回。
+#### Diverging Loops and Conservative Exit Analysis
+
+When a loop has **no reachable normal exit**, its internal control-flow type is `never`. This does **not** give `while` a value-producing result or allow `break` to carry a value; rather, it informs downstream type-checking that code following the loop is unreachable, so enclosing functions need not supply a dummy trailing return expression:
 
 ```flurry
-fn spin()->bool {
+fn spin() -> bool {
     while true {}
 }
 
-fn ready()->bool {
+fn ready() -> bool {
     while true {
         return true;
     }
 }
 ```
 
-编译器保守判断出口：字面量布尔条件及其 `not` / `and` / `or` 组合可以排除不可达分支；未知条件下的 `break` 仍视为可能出口。嵌套循环的 `break` 按目标标签区分，handler 中跳出安装者循环的 `break` 也属于该循环的出口。已知字面量及元组、结构体、枚举构造值的 `match` 也按 arm 顺序排除不匹配的纯模式；例如 `true match { true => continue, false => break }` 不为所在循环提供出口。模式中的可执行计算、未知主语或无法静态判定的模式保持保守处理，不能遗漏其中的控制转移。此分析不证明任意程序的终止性，也不免除循环内部的类型与资源检查。
+The compiler applies a **sound, conservative exit analysis**:
+
+- Literal boolean conditions and their `not` / `and` / `or` combinations eliminate unreachable branches.
+- Any `break` guarded by an unknown condition is treated as a possible normal exit.
+- `break` inside nested loops is matched precisely against its target loop label; a `break` inside an effect handler that jumps out of the installer's loop counts as a normal exit of that loop.
+- A `match` on a known literal or constructed tuple, struct, or enum value eliminates unmatched **pure** patterns in arm order—for example, `true match { true => continue, false => break }` does **not** create a normal exit for its enclosing loop.
+- Any executable computation inside a pattern, an unknown scrutinee, or a pattern that cannot be statically decided is handled conservatively so no potential exit is missed.
+- Scrutinee evaluation and guard checking are **never** skipped even when the selected arm is statically known.
+- Unnormalized numeric spellings and structures exceeding the analysis budget are treated conservatively as unknown.
+- This analysis does **not** attempt to prove general program termination, nor does it waive type checking or resource checking inside the loop body.
+
+| Loop Construct | Static Exit Analysis Result | Requires Trailing Return? |
+|----------------|-----------------------------|---------------------------|
+| `while true {}` | No normal exit (`never`) | No |
+| `while true { return true; }` | No normal exit (`never`) | No |
+| `while true { break while cond; }` (unknown `cond`) | Possible normal exit (`void`) | Yes |
+| `while true { true match { true => continue, false => break } }` | No normal exit (`never`) | No |
+| `while true { Signal.ready((true, false)) match { .ready((true, false)) => continue, _ => break } }` | No normal exit (`never`) | No |
+| `while true { Signal.ready(pair) match { .ready((true, false)) => continue, _ => break } }` (unknown `pair`) | Possible normal exit (`void`) | Yes |
+| `while:outer true { while true { break; } }` (inner unlabeled `break`) | Outer has no normal exit (`never`) | No |
+| `while:outer true { while true { break outer; } }` (labeled `break outer`) | Outer has normal exit (`void`) | Yes |
+| `while true { comp.use(handler_with_break); }` (handler breaks installer loop) | Possible normal exit (`void`) | Yes |
 
 ```flurry
 enum Signal { idle, ready(Tuple<bool, bool>) }
@@ -152,31 +288,133 @@ fn wait_forever() -> bool {
 }
 ```
 
-这里可以确定每次均选中第一个 arm，循环没有正常出口，因此函数不需要补一个 bool 结果。若载荷改为未知输入，则保留退出的可能性。主语构造本身仍须求值，guard 中的控制转移也仍须检查；不能因为最终模式已知就跳过这两部分。当前实现仅判定有直接表示的字面量，未规范化的数值拼写和超出分析预算的结构仍按未知处理。
+In `wait_forever`, the compiler proves that the first arm always matches, so the loop has no reachable normal exit and the function requires no trailing `bool` value. If the payload is replaced by a runtime parameter, exit remains possible and a trailing return value is required.
 
-### `while … is … do`
+---
 
-- `while expr is pattern do block`：每次先对 `expr` 匹配；成功则执行 `block`，失败则结束循环。
-- `while expr is do { case_arm* }`：多臂形式。
+### `while ... is ... do`
 
-### `if … is … do` 与 `match`
+Pattern-driven loops evaluate and match on every iteration before executing the loop body:
 
-- `if expr is pattern do block`：单模式；可接 `else`。
-- `if expr is do { case_arm* }`：多臂；其前可加 `inline`（见 comptime 章）。也可退化成在 `do` 前只写一个 `pattern`。
-- `expr match { case_arm* }`：同一套多臂匹配的后缀写法，方便链式书写。
-- 穷尽性与其它模式规则见 [模式匹配](./pattern-matching/index.md)。
-
-### `return` / `break` / `continue`
-
-- `return` / `return expr`：从当前函数返回。
-- `break` / `break label`：退出循环；**不带值**。
-- `continue` / `continue label`：进入下一轮；**不带值**。
-- 均可后缀 **`while cond`**：仅当 `cond` 为真时执行该转移（例：`return x while ready`）。
-
-## 常见示例
+- **`while label? expr is pattern do block`:** Evaluates `expr` and matches against `pattern` at the start of each iteration; if matching succeeds, enters `block` with the pattern bindings in scope; if matching fails, exits the loop normally.
+- **`while label? expr is do { case_arm* }`:** Multi-arm pattern loop; repeats as long as any arm matches, exiting when no arm matches (or on `break`).
 
 ```flurry
--- if 作表达式：分支值参与后续计算
+-- Multi-arm `while ... is do`: processes distinct events until `null`
+fn pump_events(stream: *EventStream) {
+    while:pump stream.poll() is do {
+        .data(chunk)? => handle_chunk(chunk),
+        .flush? => flush_output(),
+        .shutdown? => break pump,
+    }
+}
+```
+
+Notice that `while ... is do { ... }` is **not** required to be exhaustive: any value that matches none of the listed arms (such as `null` when all arms use `...?`) simply terminates the loop cleanly.
+
+---
+
+### `if ... is ... do` and Postfix `match`
+
+Pattern-driven branching is available in three unified forms:
+
+- **`if expr is pattern do block (else ...)?`:** Single-pattern branch with optional `else` (or `else if ... is ...`).
+- **`if expr is do { case_arm* }`:** Prefix multi-arm match form. Accepts the `inline` modifier (`inline if expr is do { ... }`, see comptime chapter) and degenerates cleanly to the single-pattern form when a single `pattern` appears before `do`.
+- **`expr match { case_arm* }`:** Postfix multi-arm match form designed for left-to-right chaining.
+
+All three share the same `case_arm` semantics, occurrence typing, and exhaustiveness rules specified in [Pattern Matching](./pattern-matching/index.md).
+
+#### Choosing Between `if`, `when`, `if ... is ... do`, and `match`
+
+| Construct | Best Used When | Exhaustive? | Value-Producing? |
+|-----------|----------------|-------------|------------------|
+| `if cond { ... } else { ... }` | Binary boolean condition | Yes (with `else`); `void` without `else` | Yes |
+| `when { c1 => ..., else => ... }` | Three or more independent boolean predicates | `void` without `else`, or `never` if all reachable arms diverge | Yes |
+| `if expr is pat do { ... }` | Single refutable pattern extraction with optional fallback | Not required | Yes (with `else`) / `void` |
+| `if expr is do { ... }` | Multi-arm pattern dispatch, or `inline if expr is do` | **Required** | Yes |
+| `expr match { ... }` | Postfix/chained multi-arm pattern dispatch | **Required** | Yes |
+
+---
+
+### `return`, `break`, and `continue`
+
+| Statement | Behavior | Carries Value? | Optional Condition |
+|-----------|----------|----------------|--------------------|
+| `return expr?` | Returns from the lexically enclosing function | Yes (`expr`, or implicit `()`) | `while cond` |
+| `break label?` | Exits the target (or innermost) loop | **No** | `while cond` |
+| `continue label?` | Proceeds to the next iteration of the target (or innermost) loop | **No** | `while cond` |
+
+Appending **`while cond`** makes any of these transfers conditional—the transfer executes **only when `cond` evaluates to `true`**:
+
+```flurry
+return x while ready;
+break outer while done;
+continue while item.is_empty();
+```
+
+When `while cond` is present on `return expr while cond`, the condition controls whether the return transfer occurs. Using `while` rather than `if` as the guard keyword avoids syntactic collisions with prefix `if` expressions when a statement is malformed or edited incrementally.
+
+#### Common Rejected Control-Flow Forms
+
+Understanding what Flurry statically rejects clarifies the exact boundaries between expressions, statements, labels, and guards:
+
+```flurry
+-- Rejected 1: `while` and `for` are statements, not value-producing expressions
+-- let bad = while true { break 42; }; -- static error: `break` carries no value and `while` is a statement
+
+-- Rejected 2: conditional exit guard uses `while`, NOT `if`
+-- fn bad_guard(x: i32) -> i32 {
+--     return x if x > 0; -- syntax error: write `return x while x > 0;`
+--     0
+-- }
+
+-- Rejected 3: `if` branches in expression position have incompatible types
+-- fn bad_if(flag: bool) -> i32 {
+--     if flag { 1 } else { "two" } -- static error: branch type mismatch (i32 vs str)
+-- }
+
+-- Rejected 4: `if` without `else` used where a non-void value is expected
+-- fn missing_else(flag: bool) -> i32 {
+--     if flag { 1 } -- static error: `if` without `else` has type `void`, expected `i32`
+-- }
+
+-- Rejected 5: `break` or `continue` outside any enclosing loop
+-- fn stray_break() {
+--     break; -- static error: no enclosing loop target
+-- }
+
+-- Rejected 6: missing `do` in `if ... is` or `while ... is`
+-- fn missing_do(opt: ?i32) {
+--     if opt is n? { println("{}", n); } -- syntax error: write `if opt is n? do { ... }`
+-- }
+```
+
+#### Cleanup Order on Early Exits
+
+When `return`, `break`, or `continue` executes (either unconditionally or after its `while cond` guard evaluates to `true`), Flurry runs deterministic drop elaboration for every initialized live local binding belonging to scopes exited by the transfer, strictly in reverse declaration order:
+
+```flurry
+fn early_exit_cleanup(flag: bool) {
+    let outer_guard = acquire("outer");
+    for:scan i in 0..10 {
+        let iter_guard = acquire("iter");
+        if flag and i == 3 {
+            -- Drops `iter_guard`, unwinds the `for` producer, then exits `:scan`;
+            -- `outer_guard` remains live until `early_exit_cleanup` returns.
+            break scan;
+        }
+        -- Normal iteration end drops `iter_guard` here.
+    }
+    -- Function exit drops `outer_guard` here.
+}
+```
+
+---
+
+## Common Examples
+
+```flurry
+-- `if` as an expression: branch results feed directly into the return value
 fn letter_grade(score: i32) -> str {
     if score >= 90 {
         "A"
@@ -189,14 +427,14 @@ fn letter_grade(score: i32) -> str {
     }
 }
 
--- 无 else：整个 if 表达式类型为 void，只做副作用
+-- `if` without `else`: type is `void` when completing normally
 fn maybe_log(ready: bool) {
     if ready {
         println("ready");
     }
 }
 
--- when：多条件并列，先匹配先执行；else 兜底
+-- `when`: flat multi-condition expression, first matching arm wins, `else` fallback
 fn http_class(code: i32) -> str {
     when {
         code >= 200 and code < 300 => "success",
@@ -207,13 +445,13 @@ fn http_class(code: i32) -> str {
     }
 }
 
--- for / while：语句；标签精确 break / continue
+-- `for` / `while` as statements with labeled `break` / `continue`
 fn find_cell(grid: List<List<i32>>, target: i32) -> ?Tuple<i32, i32> {
     for:row r in 0..grid.len() {
         for:col c in 0..grid.get(r).len() {
             continue col while grid.get(r).get(c) < 0;
             if grid.get(r).get(c) == target {
-                return (r, c);  -- 返回类型为 ?Tuple 时，由类型侧接收非 null 载荷
+                return (r, c); -- non-null payload lifted into ?Tuple<i32, i32>
             }
         }
     }
@@ -227,7 +465,7 @@ fn drain_queue(q: *Queue<Event>) {
     }
 }
 
--- 语句守卫：条件为真才转移（关键字是 while，不是 if）
+-- Conditional early exits using `while` (not `if`)
 fn first_even(nums: List<i32>) -> ?i32 {
     for n in nums {
         return n while n % 2 == 0;
@@ -242,16 +480,16 @@ fn skip_noise(lines: List<str>) {
     }
 }
 
--- while is：匹配失败即结束循环（须 do）
+-- `while is`: exits loop as soon as pattern match fails (`do` is required)
 fn sum_available(iter: *Iter<?i32>) -> i32 {
-    let total = 0;
+    var total = 0;
     while iter.next() is n? do {
         total = total + n;
     }
     total
 }
 
--- if is / match：控制流形态；模式细节见模式匹配章
+-- `if is` and postfix `match` control-flow forms
 fn describe_shape(shape: Shape) -> str {
     shape match {
         .circle(r) => "circle",
@@ -277,31 +515,126 @@ fn dispatch(shape: Shape) {
 }
 ```
 
-（`List` / `Queue` / `Shape` / `log` 等为示意宿主；以标准库为准。）
+*(Host container types such as `List`, `Queue`, `Iter`, and `Shape` above are illustrative; refer to `std` for concrete standard library definitions.)*
 
-## 与 Rust / Zig / C / C++ 的关键差异
+---
 
-| 点 | Flurry |
-|----|--------|
-| 分支 | `if` / `when` 为表达式；循环为语句 |
-| 多条件 | `when { expr => …, else => … }`（臂之间逗号） |
-| 条件退出 | `return` / `break` / `continue` 后接 `while cond` |
-| 模式分支 | `if … is … do`（可 `inline`）与后缀 `match` 并存 |
-| 无限循环 | `while true`；无 `loop` |
-| `break` | 不带值 |
+## Summary of Design Choices
 
-## 运行时实现设计引导
+| Aspect | Flurry Rule |
+|--------|-------------|
+| Expressions vs. statements | `if` and `when` are expressions; `for` and `while` are statements |
+| Multi-way branching | `when { expr => ..., else => ... }` with comma-separated arms |
+| Conditional exits | `return` / `break` / `continue` guarded with trailing `while cond` |
+| Pattern branching | Prefix `if ... is ... do` (supports `inline`) and postfix `expr match { ... }` coexist |
+| Infinite loops | `while true { ... }` (no separate `loop` keyword) |
+| Loop exits | `break` and `continue` carry no value |
 
-1. `if` / `when`：求条件（`when` 顺序短接），进入对应块；表达式形式将块结果写入目标；无 `else` 且作表达式时结果为 `()`。
-2. `while` / `for`：条件或迭代与块组成循环；标签对应可跳转的出口与继续点。
-3. `while is`：每轮先匹配；失败则离开。
-4. `return` / `break` / `continue`：先求可选 `while` 条件，再转移；`break` / `continue` 无值通道。
-5. 静态错误：表达式分支类型不一、无效标签、非循环上下文中的 `break` / `continue`。
+---
 
-## 编译器实现引导
+## Runtime Implementation Guidance
 
-1. 按上节产生式解析；`when` 臂为 `expr =>`；守卫为 `while`；`is` 后须有 `do`；列表按项类插入 `,` 或 `;`。
-2. `if` / `when` 走表达式类型检查；`while` / `for` 走语句。
-3. 对具名 `break` / `continue` 按统一名称规则解析，再检查选中项是可用的包围循环标签；无标签时选择最内层循环。
-4. `if is do` 与 `match` 共享 case 臂与穷尽性检查入口（与模式匹配章衔接）。
-5. 与 [`docs/grammar/syntax`](../grammar/syntax) 不一致处，以本章已确认规则为准并回灌 grammar。
+1. **`if` and `when`:** Evaluate conditions sequentially (`when` short-circuits on the first `true` arm) and enter the selected block. In expression position, write the selected branch result to the destination; an `if` or `when` without `else` that completes normally yields `()`.
+2. **`while` and `for`:** Construct loop headers and exits for conditions or push-based `Iterator` delivery handlers; bind labels to their corresponding exit and continuation targets.
+3. **`while is`:** Evaluate the scrutinee and run pattern matching at each iteration; leave the loop cleanly when matching fails.
+4. **`return`, `break`, and `continue`:** Evaluate any optional `while cond` guard before performing the jump, running deterministic drop elaboration for all live bindings along the exited scopes. `break` and `continue` carry no value channel.
+5. **Static rejections:** Incompatible branch result types in expression position, invalid or shadowed non-label jump targets, and `break` / `continue` outside any enclosing loop are compile-time errors.
+
+### Interaction with Occurrence Typing, Effects, and Verification
+
+Basic control flow integrates directly with three adjacent Flurry subsystems:
+
+- **Occurrence typing (PTC):** Inside the `then` branch of `if x != null { ... }`, an `if x is pat do { ... }` body, or a `when` arm, PTC records the proved path condition (and the negated conditions of all prior `when` arms) to refine type-level propositions and narrow qualified types. See [Occurrence Typing](../type/propositional-constraints/occurrence-typing.md).
+- **Algebraic effects and handlers:** A `break` or `return` executed inside a handler installed within a loop or function unwinds active frames cleanly according to the [Effect ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md), running drop elaboration on every exited scope. As noted in the `for` specification above, `resume` inside a `for` body cannot currently cross the synthesized iterator delivery handler to resume an enclosing outer handler, while explicit inner handlers installed inside the loop body may resume themselves normally.
+- **Verification and loop invariants:** In `verified` functions, `while` and `for` loops may carry `invariant` and `decreases` specifications to prove functional correctness and termination statically; see [Function Contracts and Effects](../functions/contracts-and-effects.md) and [Safety Tiers](../program-verification/safety.md).
+
+### Summary of `for` Loop Protocol Binding Configuration
+
+| Protocol | Default Identity | Sysroot Config Key | CLI Override Flag | Required Members |
+|----------|------------------|--------------------|-------------------|------------------|
+| `Iterator` | `builtin.iterator.Iterator` | `iterator-protocol` | `--iterator-protocol` | `assoc Item: Type`, runtime `fn iterate(self)` returning computation with single `(Item) -> void` direct inline effect and `void` result |
+| `IntoIterator` | `builtin.iterator.IntoIterator` | `into-iterator-protocol` | `--into-iterator-protocol` | `assoc Iter: Type`, runtime `fn into_iter(self) -> Iter` with `Iter :- Iterator` at loop site |
+
+### Guarded Exit Evaluation Order
+
+For `return expr while cond`, `break label while cond`, and `continue label while cond`:
+
+```flurry
+-- Idiomatic flat guard returns (avoids nested `if` blocks)
+fn validate_and_scale(input: i32, limit: i32) -> i32 {
+    return 0 while input <= 0;
+    return limit while input >= limit;
+    input * 2
+}
+```
+
+When `cond` evaluates to `false`, the transfer does not execute and control proceeds immediately to the next statement. When `cond` evaluates to `true`, the control transfer executes immediately after running reverse-order drops for every live local binding exited by the jump.
+
+### Nested Loop Labels and `while` / `for` Interaction Patterns
+
+Labels attach directly to `for` and `while` (including `while ... is ... do`) via `:name` and can target any enclosing loop regardless of whether inner loops are `for`, `while`, or `while ... is ... do`:
+
+```flurry
+fn find_first_matching_token(batches: List<Batch>, needle: u32) -> ?u32 {
+    for:outer batch in batches {
+        var cursor = batch.cursor();
+        while:inner cursor.next() is tok? do {
+            -- Skip blank padding inside the inner `while is` loop
+            continue inner while tok == 0u32;
+            -- Abort the outer `for` loop immediately on an end-of-stream sentinel
+            break outer while tok == 0xFFFF_FFFFu32;
+            -- Return directly from the function when the target is found
+            return tok while tok == needle;
+        }
+    }
+    null
+}
+```
+
+In this example:
+- `continue inner` advances only the inner `while:inner` loop, preserving the current `batch`.
+- `break outer` drops `cursor` and any live per-iteration bindings, cleanly unwinds the `for:outer` producer handler, and exits straight to `null`.
+- `return tok` drops `cursor`, unwinds the `for:outer` producer handler, and delivers `tok` as the `?u32` return value.
+
+### Expression-Block vs. Statement-Block Semicolon Interaction
+
+Because `if`, `when`, and postfix `match` end with a closing brace `}` while `return`, `break`, and `continue` typically end with an identifier or expression, remember the single lexical rule from [Lexical Structure](../basics/lexical.md):
+
+```flurry
+fn dispatch_code(code: i32) -> str {
+    let category = when {
+        code < 0 => "negative",
+        code == 0 => "zero",
+        else => "positive",
+    } -- ends with '}': no trailing semicolon
+
+    if code == 0 {
+        return "exact_zero"; -- ends with literal: semicolon required
+    } -- ends with '}': no trailing semicolon
+
+    category -- final block expression: no trailing semicolon
+}
+```
+
+### Summary of `for` Element Pattern vs. Loop Body Restrictions
+
+| Position in `for pat in iter { body }` | Allowed Operations | Rejected Operations |
+|----------------------------------------|--------------------|---------------------|
+| `iter` (source expression) | Evaluated once before handler installation; may move/convert via `into_iter` | Recursive `IntoIterator` chaining |
+| `pat` and its guard `if cond` | Pure/observation pattern checks; failed match skips element cleanly | Smuggling external state mutation or unproven failure cleanup into body; hiding body type/stage errors behind always-false guard |
+| `body` | Arbitrary statements, `continue`, `break`, `return`, inner effect handlers using their own `resume` | Crossing the synthesized delivery handler to `resume` an enclosing outer handler |
+
+---
+
+## Compiler Implementation Guidance
+
+1. **Parsing:** Follow the productions in this chapter strictly: `when` arms use `expr =>`, exit guards use `while`, `is` requires `do`, and list separators follow `,` (arms) vs. `;` (statements with `}` elision).
+2. **Type checking:** Check `if` and `when` as expressions (including `never` propagation for statically diverging conditions/arms) and `while` / `for` as statements (with conservative exit analysis for `never` loops).
+3. **Label resolution:** Resolve named `break` / `continue` targets through the unified lexical name lookup, then verify the resolved symbol is an enclosing loop label; unlabeled jumps select the innermost enclosing loop.
+4. **Shared pattern pipeline:** `if is do`, `while is do`, and postfix `match` share the same `case_arm` checking and exhaustiveness entry points defined in [Pattern Matching](./pattern-matching/index.md).
+5. **Grammar alignment:** Wherever [docs/grammar/syntax](../grammar/syntax) diverges from the confirmed rules in this chapter, this chapter is authoritative and the draft grammar file should be updated to match.
+6. **Protocol lowering for `for` loops:**
+   - Resolve `Iterator` and `IntoIterator` declaration identities strictly from driver configuration (`--iterator-protocol` / `iterator-protocol` and `--into-iterator-protocol` / `into-iterator-protocol`) rather than hardcoding trait names.
+   - Extract the delivery effect operation identity directly from `Iterator.iterate`'s signature without assuming the name `emit_item`.
+   - Enforce the current `resume` boundary check rejecting `resume` targeting an outer handler across the synthesized delivery handler while still allowing explicit inner handlers inside the loop body to `resume` themselves.
+   - Preserve exact source evaluation order: iterable expression once, optional `into_iter` once, delivery handler installation once, and full drop elaboration for both current elements and undelivered producer state along every `continue`, `break`, `return`, and error exit path.

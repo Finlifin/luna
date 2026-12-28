@@ -1,89 +1,159 @@
-# 效应 ABI 与可替换控制后端
+# Effect ABI and Replaceable Control Backends
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/effect-abi.md)
 
-一次效应请求需要找到处理入口，并按该入口的约定传递控制和结果。只有需要保存剩余计算时，才涉及 continuation 的存储与恢复。
+## Overview
 
-ABI 把这些交接规定清楚，使独立编译的主体、库提供的控制后端和调度器可以配合。栈池只负责执行存储的管理，同步使用不需要附带异步运行时。
+Every algebraic effect request must solve two distinct problems at runtime: *finding* the right handler entry (routing), and *transferring* arguments, control, and results according to that entry's contract (control transfer). Only operations that can capture a remaining computation require storing and restoring continuations.
 
-## 语法
+Flurry's Effect ABI specifies these handoffs precisely so that separately compiled effectful functions, library-provided control backends, stack pools, and asynchronous schedulers interoperate without hidden global state. Stack pools manage execution storage independently—synchronous code using delimited continuations can install a stack pool without pulling in an asynchronous runtime.
 
-~~~text
+## Syntax
+
+```text
 algebraic_effect -> async? inline? effect id(parameter*) (-> result)? clauses?
 catch_param -> catch parameter
 handler_application -> expr.use(expr)
 attribute -> ^expr
-~~~
+```
 
-函数的外部 ABI 通过属性指定，例如 ^attrs.abi(.c)。控制后端通过处理协议供应，不为函数签名增加另一个能力段。
+External calling conventions on functions are specified via typed attributes such as `^attrs.abi(.c)`. Control backends and stack pools are supplied through the standard handling protocol (`.use(pool)` or `.use(runtime)`) rather than adding a separate capability section to function signatures.
 
-## 正式定义
+## Formal Specification
 
-### 线性资源跨越效应边界
+### Linear Resources Across Effect Boundaries
 
-检查请求或调用时，先按求值顺序交付实参，再检查仍然存活、必须显式消费的资源。自动展开只能执行已登记的清理动作，不能代替用户选择提交、回滚等线性消费操作。
+At every effect request or effectful function call, the compiler enforces a strict two-step order:
 
-| 控制转移 | 持有未消费的线性值 |
-| --- | --- |
-| 只读取 `direct_passing` 槽 | 允许。值已在进入计算前交付，读取不会挂起或中止 |
-| `direct` 且没有必返回保证 | 拒绝，处理器可以中止计算 |
-| `capturing`、`async` | 拒绝，挂起的续体可能被放弃 |
-| 未约束的开放效应行 | 拒绝，不能证明所有请求都必返回 |
+1. **Argument evaluation and delivery**: Evaluate all call arguments in left-to-right order and deliver them to the callee/request (so passing a linear resource *into* the operation as an argument consumes it cleanly before the boundary is crossed).
+2. **Live linear resource check**: Inspect all remaining live bindings in the caller. If any **unconsumed linear resource** (a value that requires explicit domain consumption—such as committing or rolling back a transaction—rather than automatic `Drop`) remains alive across a potentially non-returning effect boundary, the compiler rejects the call.
 
-拒绝时报告 `E7409`。进程终止的 `runtime_abort()` 和 `runtime_panic()` 没有返回到调用者或处理器的路径，不产生这一效应展开义务。
+Automatic unwinding can only execute registered `Drop` actions; it cannot synthesize a user domain decision such as whether to commit or roll back a linear guard.
 
-
-### ABI 类别
-
-| 类别 | 输入与交付 | 不变量 |
+| Control transfer across boundary | Holding unconsumed linear values | Rationale |
 |---|---|---|
-| 错误结果 | 普通返回的成功／错误标签与载荷 | 不含恢复权；按错误行嵌入 |
-| 普通直接处理 | 操作实参、环境，返回 Y | 分支使用外层处理上下文 |
-| Direct passing | 安装时取得值，之后传递值 | 不重复执行提供分支 |
-| 捕获处理 | 操作实参、环境及 continuation | 单次消费，保留恢复与清理契约 |
-| Async 处理 | 请求登记子工作，返回 Future | 子工作与等待由协议接入 |
+| Reading a `^attrs.effects.direct_passing` slot only | **Allowed** | Value was already evaluated and installed before entering the body; reading cannot suspend or abort |
+| `direct` effect without a guaranteed-return proof | **Rejected (`E7409`)** | The handler arm may exit early (`return`/`break`/`continue`) or abort the computation |
+| `capturing` or `async` effect | **Rejected (`E7409`)** | The suspended continuation may be dropped/abandoned without resuming |
+| Unconstrained open effect row | **Rejected (`E7409`)** | The compiler cannot statically prove that every request in the row is guaranteed to return |
 
-内联可以把某些交接消除为局部控制流，但 inline 意向不改变可观察语义。错误结果有独立 ABI；中止控制不能编码为一个可被用户错误 arm 截获的普通错误。
+Violations report diagnostic **`E7409`**. Process-terminating primitives `runtime_abort()` and `runtime_panic()` have no return path back to callers or handlers and therefore do not create an effect-unwinding obligation for this rule.
 
-### 路由与控制分离
+Example illustrating why direct passing is allowed while a capturing/direct effect is rejected with `E7409`:
 
-Evidence 保存选定 operation occurrence 的入口依据。它可以在运行时指向具体 handler，不意味着所有 handler 对象在编译时就是常量。直接入口不必搜索整个动态链。
+```flurry
+^attrs.effects.direct_passing
+effect max_retries() -> u32;
 
-动态路由则从当前有效处理上下文查找入口。它必须维持相同的操作身份、同名层次和分支外层环境规则；不能只按名称取得任意一个最近对象。
+effect pause(catch k: builtin.Continuation);
 
-动态分派本身不意味着丢失操作签名。没有合法处理入口的静态程序不能自动退化为未检查的动态搜索；动态入口也必须满足其明确的供应和失败契约。
+-- Conceptual linear resource requiring explicit consumption (no automatic Drop).
+-- Holding an unconsumed linear `tx` across `max_retries()#` is ALLOWED:
+--   let limit = max_retries()#;   -- reads pre-installed slot; cannot abort or suspend.
+-- Holding an unconsumed linear `tx` across `pause()#` is REJECTED with E7409:
+--   pause()#;                     -- handler might abandon `k`, bypassing explicit consumption of `tx`.
+```
 
-路由结果不指定 continuation 必须用栈复制、状态机还是某种上下文交换。首版使用地址稳定的有栈后端；兼容同一有栈调用约定的后端可共享一份主体代码，每次安装分别选择。
+### ABI Categories
 
-### 控制后端与存储
+Each effect and error mechanism has its own distinct ABI category and invariants:
 
-标准库提供池化后端实现，具体栈池实例通过处理协议供应。后端须支持限定边界、捕获、单次恢复、尾恢复、放弃与正常完成；栈存储策略另负责分配、容量、地址稳定性及回收。
+| Category | Inputs and delivery | Core invariants |
+|---|---|---|
+| Error-qualified result (`!E T`) | Ordinary return value carrying success/error tag and payload | Carries no resumption right; composes via error-row embedding |
+| Direct handling | Operation arguments `X`, handler environment; returns `Y` | Arm executes in the installation's outer handler context |
+| Direct passing (`^attrs.effects.direct_passing`) | Provider runs once at installation; call chain passes installed value | Provider arm is never re-executed on subsequent requests |
+| Capturing handling (`catch`) | Operation arguments `X`, handler environment, and single-shot `builtin.Continuation` | Single-shot consumption; preserves deep resumption and abandonment cleanup |
+| Asynchronous handling (`async`) | Request spawns child task and returns `Future` | Child task scheduling and `.await` suspension wired via runtime protocol |
 
-### 显式栈池实例
+Inlining (`inline effect`) may fuse specific handoffs into local control flow, but inlining intent never changes observable semantics. Error results maintain an independent return ABI, and internal abandonment/abort unwinding must never be encoded as an ordinary error variant catchable by user `! { ... }` or `catch` arms.
 
-独立使用池化控制时，通过 .use(pool) 显式接入所选栈池实例。pool 按处理协议提供该实例的执行存储；范围内的调用通过协议取得供应，不要求每层函数重复声明一个普通 pool 参数。不同安装可以使用同一实例，也可以选择不同实例，各自仍须满足实际后端的 ABI 与访问契约。
+### Complete Entry-Descriptor Fields by ABI Category
 
-runtime 可以封装 stack pool，并通过自己的处理协议供应执行存储。使用者安装 .use(runtime) 即可取得调度和栈存储服务，无需再显式指定 pool，也不必知道内部栈池的构造方式。runtime 承担所封装栈池的供应与存活契约。
+Because Flurry avoids forcing every effect category into one bloated runtime struct, the table below summarizes which logical descriptor fields each category actually materializes:
 
-栈池负责分配、保留与回收，runtime 还负责工作调度、等待和唤醒。这些职责允许组合封装；同步 continuation 独立使用栈池时则只需 .use(pool)。
+| Logical field | Error result (`!E T`) | Direct passing | Direct handling | Capturing (`catch`) | Async (`async`) |
+|---|---|---|---|---|---|
+| Operation identity & occurrence | Not applicable (error tag in row) | Compile-time / slot index | Compile-time evidence / dynamic tag | Compile-time evidence / dynamic tag + prompt ID | Compile-time evidence + scope ID |
+| Handler environment pointer | Passed only on error branch if `.use(h)` | Consumed once at install time | Passed per request | Passed on capture; lifetime tracked across escape | Captured per spawned child task (concurrency-checked) |
+| Outer routing link | Not applicable | Used only at install time | Switched on arm entry | Refreshed from **resumption site** on every resume | Inherited snapshot at child spawn time |
+| Control backend & stack pool | None | None | None (unless arm invokes outer capturing op) | Pool callback triple `{ acquire, release, ctx }` | Encapsulated in `runtime`; origin pool per segment |
+| Unwind / abandonment hook | Ordinary scope drops on `!` | Ordinary scope drops on exit | OSDCU `DropNode` if arm can exit non-locally | Hidden abort unwind + `CBarrierNode` trap check | Structured scope cancellation + OSDCU unwind |
 
-continuation 持有的每段栈保留其分配来源。恢复点重新供应外层效应入口，不改变已经分配的栈所属的 pool；以后新建控制边界使用其选定实例，已有栈在完成清理后归还原实例。捕获跨过多个池化边界时，各段分别保留来源。
+### Dynamic Routing vs. Static Evidence Passing
 
-栈池的有效期必须覆盖所有尚未归还的栈及其关联依赖。continuation 逃逸时，这份存储依赖也随之保留；不能只让恢复权逃逸而先销毁它使用的 pool。
+Although static evidence passing is the primary fast path whenever the caller's effect row and handler installations are statically connected, dynamic routing remains part of the ABI specification for open or dynamically dispatched boundaries:
 
-保存在 continuation 中的内部处理关系随恢复重新安装。外层 evidence 在恢复点重新供应，主体不得跨可挂起调用继续使用已经失效的外层入口缓存。此前保存的普通值、固定对象依赖和已分配栈的来源保持各自身份。
+| Property | Static evidence passing | Dynamic routing |
+|---|---|---|
+| Entry discovery | Passed directly as function parameter / closure env field ($O(1)$) | Searches active handler chain (`ev_head` in `%flurry.ctx`) |
+| Identity matching | Matched at elaboration/lowering time by full operation identity + occurrence | Must match identical full operation identity + occurrence layer at runtime (never unqualified name alone) |
+| Outer context on arm entry | Bound statically to installation's outer evidence | Switches active chain to installation's outer link so arm requests never self-recurse |
+| Missing entry behavior | Rejected statically at compile time | Must obey explicit declared failure/provision contract; never silently masks a statically invalid program |
 
-### 跨语言边界
+### Separation of Routing from Control Transfer
 
-C ABI 入口的效应行为空。需要处理效应时，由 Flurry 包装层在边界内安装处理器，再向 C 交付符合其 ABI 的结果。目标 pipeline 还检查其他目标相关限制；空行不是全部合规条件。
+1. **Static evidence passing**: *Evidence* records the entry descriptor for a selected operation occurrence. Passing evidence as a parameter allows the concrete handler pointer to be chosen dynamically at runtime without requiring every handler object to be a compile-time constant, while avoiding dynamic chain traversal on every request.
+2. **Dynamic routing**: When dynamic routing searches the active handler context, it must enforce the exact same full operation identity, shadowed occurrence order, and outer-environment rules as static evidence—never picking an arbitrary nearest object by unqualified name alone.
+3. **No silent degradation to untyped search**: Dynamic dispatch never erases operation signatures. A statically invalid program missing a required handler entry never silently degrades into an unchecked dynamic search; any dynamically routed entry must still satisfy explicit provision and failure contracts.
+4. **Backend-neutral routing**: Routing resolves *which* handler entry applies without hardcoding *how* continuations are represented (stack copying, segmented/pooled stacks, state machines, or context-switch primitives). The initial reference backend uses address-stable stackful execution; any alternative backend conforming to the same stackful calling convention can share compiled effectful function bodies and be chosen per installation.
 
-挂起区域中的 C 帧允许保留后再恢复，但禁止放弃。编译器不能静态排除这种放弃时，必须保留运行时检查；实际放弃越过 C 帧屏障才触发 trap。不能静默跳过外部帧及其未知资源责任。
+### Control Backends and Storage
 
-## 常见示例
+The standard library provides pooled stackful control backends, with concrete pool instances supplied via the handling protocol:
 
-### 三个相同结果类型，不同交接方式
+- **Control backend responsibilities**: Delimited prompt boundaries, continuation capture, single-shot resumption, frame-free tail resumption, abandonment unwinding, and normal completion.
+- **Stack storage policy responsibilities**: Allocation, capacity sizing, address stability, overflow protection, and reclamation.
 
-~~~flurry
+### Explicit Stack Pool Instances
+
+1. **Standalone synchronous pools (`.use(pool)`)**: Synchronous code using explicit continuation capture selects its stack pool instance explicitly via `.use(pool)`. Functions inside that scope obtain stack storage through the handling protocol without threading an explicit `pool` parameter through every intermediate signature. Different installations may share one pool instance or select distinct instances, provided each satisfies the backend's ABI and access contracts.
+2. **Runtime-encapsulated pools (`.use(runtime)`)**: An asynchronous runtime may encapsulate a stack pool internally and supply execution storage via its own handling protocol. Callers install `.use(runtime)` once to obtain both task scheduling and stack storage without manually constructing or passing a pool. The runtime assumes full responsibility for the encapsulated pool's supply and lifetime invariants.
+3. **Clean separation of roles**: Stack pools own allocation, retention, and reclamation; runtimes additionally own scheduling, waiting, and wakeups. Combining them inside one object is an ergonomic convenience—synchronous delimited continuations remain usable with `.use(pool)` alone.
+4. **Origin-pool provenance per stack segment**: Every stack segment held by a continuation records the pool instance that allocated it. Resuming a continuation inside a different `.use(other_pool)` scope updates outer effect entries and supplies `other_pool` for *newly created* control boundaries, but already-allocated segments always return to their original pool after cleanup completes. If a single capture spans multiple pooled boundaries, each segment independently retains its own origin pool.
+5. **Pool lifetime covers all live segments**: A stack pool's lifetime must outlast every unreturned stack segment and associated dependency. When a continuation escapes its installation scope, its pool-storage dependency escapes with it—a pool may never be destroyed while an escaped continuation still owns segments allocated from it.
+6. **Re-binding outer evidence across suspension**: Inner handler relationships saved inside a continuation are reinstalled automatically on resumption. Outer evidence is re-supplied from the resumption site; compiled bodies must never cache stale outer handler entries across a suspendable call point. Already-read ordinary local values, pinned object dependencies, and origin-pool tags retain their original identities.
+
+### Multi-Pool Provenance and Escape Verification
+
+When a computation nests installations backed by two different pool instances (`pool_outer` and `pool_inner`), or when a continuation escapes its installation scope and is resumed under a third pool `pool_resume`:
+
+| Event | Stack segment origin pool | Outer effect evidence | Where segment returns on cleanup |
+|---|---|---|---|
+| Capture on segment `S1` (from `pool_outer`) + `S2` (from `pool_inner`) | `S1 -> pool_outer`, `S2 -> pool_inner` | Saved inner links (`H_inner`) preserved inside `K` | Not returned yet; both pools must stay alive |
+| Resume `K` inside `.use(pool_resume)` | Unchanged for `S1` and `S2`; any *newly* created boundary inside resumed code acquires from `pool_resume` | Outer entries refreshed from the `.use(pool_resume)` resumption site | `S1 -> pool_outer`, `S2 -> pool_inner`, newly acquired `S3 -> pool_resume` |
+| Abandon `K` (drop without resuming) | Unchanged for `S1` and `S2` | Hidden abort unwind runs `Drop` chains on `S0` | `S1 -> pool_outer`, `S2 -> pool_inner` after all destructors finish |
+
+### Cross-Language (FFI) Boundaries
+
+- **Empty effect row on C ABI exports**: Any function exported with `^attrs.abi(.c)` must have an empty effect row. To expose effectful Flurry logic to C callers, write a Flurry wrapper function that installs all required handlers internally and returns a plain C-ABI-compatible result. Target pipelines perform additional target-specific ABI validation beyond checking for an empty effect row.
+- **C frames inside captured segments**: If a suspended continuation segment crosses foreign C stack frames:
+  - Capturing and later **resuming** through those C frames is permitted because the foreign frames unwind normally once execution resumes and returns.
+  - **Abandoning** across C frames is **forbidden**, because the Flurry unwinder cannot know what external locks, allocations, or invariants foreign C frames hold.
+  - Whenever static analysis cannot prove that abandonment will never cross a C frame, the compiler preserves a runtime `CBarrierNode` check that triggers a deterministic trap if abandonment actually reaches the C-frame barrier.
+
+### Rejected Cross-Language & ABI Cases
+
+```flurry
+effect ask_seed() -> u32;
+
+-- Rejected 1: C ABI export cannot expose a non-empty effect row to C callers.
+^attrs.abi(.c)
+pub fn bad_c_export() -> #[ask_seed] u32 {
+    ask_seed()#
+}
+
+-- Rejected 2: discarding an escaped continuation's origin pool while the continuation
+-- can still outlive the pool (caught statically by StackPool.acquire_stack's `&self` reachability).
+```
+
+To fix `bad_c_export`, install a handler inside the `^attrs.abi(.c)` wrapper so its exported signature has an empty effect row (`-> u32`), as shown in `exported_limit` below.
+
+## Common Examples
+
+### Three Identical Surface Return Types, Three Distinct ABI Handoffs
+
+```flurry
 effect read_number() -> u32;
 
 ^attrs.effects.direct_passing
@@ -91,16 +161,24 @@ effect installed_number() -> u32;
 
 effect captured_number(catch continuation: builtin.Continuation) -> u32;
 
-fn direct() -> #[read_number] u32 { read_number()# }
-fn installed() -> #[installed_number] u32 { installed_number()# }
-fn captured() -> #[captured_number] u32 { captured_number()# }
-~~~
+fn direct() -> #[read_number] u32 {
+    read_number()#
+}
 
-三个请求的最终结果都是 u32。direct 每次执行入口，installed 取得安装值，captured 许可控制后端交出剩余计算。把三个入口简单转换成同一种裸函数指针会丢失必要契约。
+fn installed() -> #[installed_number] u32 {
+    installed_number()#
+}
 
-### C ABI 包装
+fn captured() -> #[captured_number] u32 {
+    captured_number()#
+}
+```
 
-~~~flurry
+All three functions return `u32`, yet their ABI contracts are fundamentally incompatible: `direct` invokes an evidence function on every call, `installed` reads a pre-evaluated install-time slot, and `captured` permits the control backend to suspend and hand out a `builtin.Continuation`. Casting their entries to a single raw function-pointer type would erase required control contracts and is invalid.
+
+### Wrapping Effectful Code Behind a C ABI Boundary
+
+```flurry
 effect configured_limit() -> u32;
 
 fn limit_times_two() -> #[configured_limit] u32 {
@@ -114,15 +192,49 @@ pub fn exported_limit() -> u32 {
         configured_limit() => 8u32,
     }
 }
-~~~
+```
 
-exported_limit 的接口没有效应行，返回 16。处理发生在 Flurry 包装层内；C 调用者不需要供应 handler evidence。
+`exported_limit` has an empty effect row and returns `16u32` directly under the C calling convention. All effect handling stays inside the Flurry wrapper, so C callers never pass handler evidence.
 
-### 显式选择同步栈池
+### Explicit Pool Switching Across Nested Capturing Boundaries
 
-下面的 pool 是使用者已经创建、按池化控制协议接入的栈池实例。示例展示使用端，构造和容量配置由所选库提供。
+Two nested computations may explicitly bind different stack pool instances—for instance, a guarded outer pool for general control flow and a specialized pool for a bounded inner pass:
 
-~~~flurry
+```flurry
+effect outer_step(catch k: builtin.Continuation) -> u32;
+effect inner_step(catch k: builtin.Continuation) -> u32;
+
+fn inner_work() -> #[outer_step, inner_step] u32 {
+    let a = inner_step()#;
+    let b = outer_step()#;
+    a + b
+}
+
+fn outer_work() -> #[outer_step] u32 {
+    (inner_work()# {
+        inner_step(k) => {
+            resume 10u32;
+        },
+    }).use(pool_inner)
+}
+
+test multi_pool_provenance {
+    let total = (outer_work()# {
+        outer_step(k) => {
+            resume 32u32;
+        },
+    }).use(pool_outer);
+    println("{}", total);
+}
+```
+
+This prints `42`. When `outer_step()#` captures across both `inner_work`'s segment (allocated from `pool_inner`) and `outer_work`'s segment (allocated from `pool_outer`), each segment keeps its own recorded origin pool triple `{ acquire, release, ctx }`. Upon completion—or upon abandonment if the `outer_step` arm dropped `k` instead of calling `resume`—each segment returns exclusively to its own allocator pool.
+
+### Explicit Synchronous Stack Pool Selection
+
+Here `pool` is a pre-constructed stack pool instance implementing the pooled control protocol (pool construction and capacity tuning belong to the chosen pool library):
+
+```flurry
 effect pause(catch continuation: builtin.Continuation);
 
 fn work() -> #[pause] u32 {
@@ -130,96 +242,216 @@ fn work() -> #[pause] u32 {
     42u32
 }
 
-let result = (work()# {
-    pause(continuation) => { resume; },
-}).use(pool);
+test sync_pool_use {
+    let result = (work()# {
+        pause(continuation) => {
+            resume;
+        },
+    }).use(pool);
 
-println("{}", result);
-~~~
+    println("{}", result);
+}
+```
 
-输出 42。主体使用显式供应的 pool，处理分支立即恢复计算，完成后归还不再使用的栈。这个过程不要求安装 runtime。
+This prints `42`. `work` runs on a segment acquired from `pool`, the handler arm immediately tail-resumes, and the segment returns to `pool` upon completion—all without installing an async runtime.
 
-### 同步栈池的工作关系
+### Structural Relationship of Pooled Multi-Prompt Stacks
 
-以下是内部表示示意，不是公开结构体或库 API：
+The diagram below shows the internal relationship between stacked pools and prompt boundaries (conceptual runtime layout, not a public struct API):
 
-~~~text
-调用栈 S0：安装 H_outer
-    │
-栈槽 S1，来自 pool_outer：H_outer 的主体，安装 H_inner
-    │
-栈槽 S2，来自 pool_inner：H_inner 的主体，请求 H_outer
+```text
+Caller stack S0: installs H_outer
+    |
+Stack slot S1 (origin: pool_outer): body of H_outer, installs H_inner
+    |
+Stack slot S2 (origin: pool_inner): body of H_inner, performs H_outer request
 
-捕获：K 持有 S1…S2 的执行链和内部处理关系
-处理：在选定边界外执行 H_outer 的分支
-恢复：连接本次返回位置，恢复内部关系，向请求交付 Y
-完成：向本次恢复位置交付 B，兑现清理后将 S1、S2 分别归还原实例
-~~~
+Capture:  K owns chain S1..S2 and inner handler links (including H_inner)
+Handle:   Execute H_outer's arm outside the S1 prompt boundary
+Resume:   Connect current caller's return destination, reinstall inner links, deliver Y
+Complete: Deliver B to current resumer, run cleanups, return S1 -> pool_outer and S2 -> pool_inner
+```
 
-pool_outer 与 pool_inner 可以指向同一栈池，也可以是两个兼容实例。这个驱动过程不要求创建 task 或访问事件循环。调度器只是在此基础上决定哪一份恢复权何时执行。
+`pool_outer` and `pool_inner` may refer to the same pool instance or to two distinct compatible pools. This entire capture/resume cycle requires neither tasks nor an event loop; an async scheduler simply layers scheduling decisions on top of these continuation handles.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```mermaid
+flowchart TD
+    S0["Host Stack S0 (Installs H_outer, runs OSDCU unwind)"] --> S1["Stack Slot S1 (origin: pool_outer, body of H_outer, installs H_inner)"]
+    S1 --> S2["Stack Slot S2 (origin: pool_inner, body of H_inner, requests H_outer)"]
+    S2 -->|"Capture up to H_outer"| K["Continuation K (owns S1..S2 + inner links + pool callback triples)"]
+    K -->|"Resume(Y)"| S0
+    K -->|"Abandon (Drop)"| Unwind["Walk drop_chain_head on S0 -> coldcc thunks -> release S2 & S1 to origin pools"]
+```
 
-这些语言可以用显式回调或协程库提供控制后端，ABI 的兼容性仍需另外约定。C++ 的异常展开与本篇隐藏中止通道都可能触发清理，但它们不是同一用户控制机制；Rust、Zig 的错误结果则更接近本篇独立的错误返回侧。[C++ 异常](https://eel.is/c++draft/except)、[Rust Result](https://doc.rust-lang.org/std/result/)
+### Selecting Between `GuardedStackPool` and `BoundedStackPool`
 
-## 运行时实现设计引导
+| Pool implementation | Overflow protection | Safe construction condition | Failure mode |
+|---|---|---|---|
+| `GuardedStackPool` | OS-mapped `PROT_NONE` hardware guard page | Safe whenever OS/allocator supports guard pages | Returns `StackPoolErr.GuardPageSetupFailed` (never silently degrades to unguarded heap) |
+| `BoundedStackPool<slot_bytes>` | Static machine-level stack bound check (`machine_stack_bound(comp) <= slot_bytes`) | `unsafe fn` until backend machine-level stack-bound proof lands; `safe` once proof + `.use(pool)` bound check are verified | Rejected at compile time if bound exceeds `slot_bytes` or recursion/indirect calls are unbounded |
+| Custom `unsafe impl StackPool` | Implementer-upheld safety invariant | `unsafe impl StackPool` contract | Implementer guarantees exclusivity, alignment, lifetime until release, and overflow safety |
 
-### 入口描述
+## Key Differences from Rust, Zig, C, and C++
 
-内部入口应能区分操作身份、occurrence、分支环境、外层路由、限定边界、控制后端及协议供应的存储实例。存储可以由独立 pool 或已安装的 runtime 提供。每段栈另保存其分配来源和归还依据。某种入口不使用的字段可以消去；这张逻辑描述不规定所有 ABI 都分配一个统一大结构。
+- **Backend ABI compatibility**: Rust, Zig, C, and C++ can implement custom continuation or coroutine backends via library primitives, but ABI compatibility across separately compiled modules must be specified manually per library.
+- **Unwinding vs. error return**: C++ exception unwinding and Flurry's hidden abandonment channel both invoke destructors across frames, yet they serve different user-level semantics—C++ exceptions are catchable user control flow, whereas Flurry's hidden abort channel is strictly internal to continuation abandonment and never enters user error matching. Conversely, Rust's `Result` and Zig's error unions correspond to Flurry's independent error-qualified result ABI. See [C++ Exceptions](https://eel.is/c++draft/except) and [Rust Result](https://doc.rust-lang.org/std/result/).
 
-直接路径把 perform 降为经入口调用，返回 Y。可捕获路径的入口桩保存该机器约定要求的状态，并把控制交给边界外的分支；恢复后，该入口向主体表现为取得 Y 并继续。
+## Runtime Implementation Design Guide
 
-调用约定还要允许内部中止沿正在退出的调用链传递。它可以采用独立控制状态或约定结果通道，但不能让它成为用户 Y 的一个未经声明分支。
+### Entry Descriptors
 
-### 池化执行算法
+Logically, an internal entry descriptor distinguishes operation identity, occurrence layer, handler environment, outer routing link, prompt boundary, control backend, and protocol-supplied storage instance (standalone `pool` or encapsulated inside `runtime`), while each stack segment records its origin pool and release callback. Any field unused by a given ABI category is omitted—this logical model does **not** mandate allocating one monolithic struct for every entry:
 
-1. 安装需要捕获的边界时，从协议供应的池实例领取地址稳定的执行栈，记录分配来源，建立完成与清理入口。
-2. 在该栈执行主体；直接处理边界可以只维护逻辑入口，不单独领取栈。
-3. 捕获时取得目标边界，保存机器状态，并把对应执行链转交给新的恢复权。
-4. 在边界外执行分支；恢复时接入调用这次恢复的位置，并更新外层供应槽。
-5. 尾恢复完成分支清理后直接切入；非尾恢复保留等待 B 的后继。
-6. 主体正常完成时经过正常结果转换，再交付 B。
-7. 放弃时切入隐藏中止路径，逐帧执行清理；检查 C 帧屏障，到边界停止。
-8. 确认所有恢复权、借用和环境依赖均已结束后，把不再存活的栈槽归还各自的来源实例，再结束相关存储依赖。
+- **Direct path**: Lowers `perform` to a direct call through the entry descriptor returning `Y`.
+- **Capturing path**: The entry stub saves required callee-saved machine state and transfers control outside the prompt boundary to the arm; upon resumption, it returns `Y` to the body as if the call completed normally.
+- **Internal abort channel**: The calling convention propagates internal abandonment along exiting frames via dedicated control state or a reserved control channel—never masquerading as an undeclared variant of `Y`.
 
-逃逸的 continuation 不能继续保存一个已经退出的安装者栈地址作为返回位置。恢复必须重建本次接收位置，而被保留的 handler 环境必须有合法的实际 owner。
+### Pooled Execution Algorithm
 
-### 状态与开销
+1. **Install prompt**: When installing a capturing boundary, acquire an address-stable stack segment from the protocol-supplied pool, record its origin pool, and initialize completion and cleanup entries. (Direct boundaries maintain only logical handler context and need not acquire a fresh stack.)
+2. **Run body**: Execute the handled computation on the acquired stack segment.
+3. **Capture**: Locate the target prompt boundary, save machine state, and transfer ownership of the delimited segment chain into a new single-shot continuation handle.
+4. **Execute arm and resume**: Run the handler arm outside the boundary; upon resumption, attach the active resumer's return destination and refresh outer supply slots.
+5. **Tail vs. non-tail switch**: For tail resumption (`resume`), complete arm-local cleanup before switching directly into the captured stack; for non-tail resumption, preserve a return continuation awaiting `B`.
+6. **Normal completion**: Run any `A -> B` completion adapter and deliver `B` to the active resumer.
+7. **Abandonment**: Enter the hidden abort path, run frame-by-frame cleanup, check C-frame barriers, and halt cleanly at the prompt boundary.
+8. **Segment reclamation**: Once every continuation handle, borrow, and captured environment dependency is finished, return each idle stack segment to its own recorded origin pool, then release storage dependencies.
 
-每份恢复权只能在持有、运行、转交、清理与完成之间按协议转换。恢复与放弃争用同一个消费权；后端不得让同一执行栈同时运行两次。
+An escaped continuation must never hold a stale pointer to an installer stack frame that has already returned. Resumption always re-establishes the active return destination, and retained handler environments must have valid live owners.
 
-已知栈链端点时，链的拆接可以保持常数次指针操作。完整开销仍包括查找、上下文供应、协议工作与清理：动态搜索可能与链长相关，清理与尚存责任相关，池扩容也可能调用操作系统。
+### State Transitions, Cost Model, and Overflow Protection
 
-栈槽耗尽或溢出必须走后端已经声明的失败路径，不能覆盖相邻槽。保留虚拟地址、按需提交物理页和批量回收是可选存储策略，不是用户程序需要依赖的固定页数。
+- **Exclusive execution**: Each handle transitions strictly across **Held -> Transferred/Running -> Completed** (or **Abandoning -> Cleaned**). Resumption and abandonment contend for the same exclusive ownership token; a backend must never execute the same stack segment concurrently twice.
+- **Complexity breakdown**: With known chain endpoints, splicing/unsplicing stack chains takes $O(1)$ pointer operations. Total end-to-end cost still accounts for lookup (dynamic search scales with chain depth), context supply, protocol overhead, resource cleanup (proportional to live destructors), and occasional OS allocation when pools grow.
+- **Overflow and exhaustion**: Stack exhaustion or overflow must take the backend's declared failure path and must never silently corrupt adjacent slots. Virtual address reservation, demand-paged physical commit, and batched reclamation are internal storage optimizations rather than fixed page-count guarantees user code may assume.
 
-### `StackPool` 安全与栈界契约（DR-0018 选项 1）
+### `StackPool` Protocol Signature Sketch and Safety Checklist
 
-为同时保证显式栈池 `.use(pool)` 的零额外运行期开销与内存安全，栈池协议遵循四项强制契约：
+The conceptual core interface enforced by DR-0018 Option 1 highlights how `&self` reachability and explicit error rows lock down stack lifetime safety without runtime reference counting:
 
-1. **`pub unsafe trait StackPool`**：`StackPool` 是 `unsafe trait`（与 `Allocator`、`Send`/`Sync` 一致），实现者须在 `unsafe impl StackPool` 处承诺交付的 `StackSlot` 独占、对齐、在归还前保持有效，并满足溢出保护或契约栈界。
-2. **`&self` 存活可达性**：`acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot` 必须声明 `&self` 可达性依赖，由验证器静态阻止 `.use(pool)` 产生的栈槽或逃逸 continuation 活过其来源池（若需脱离当前作用域存活，须使用 `'static` 或共享所有权池句柄）。
-3. **`BoundedStackPool<slot_bytes>` 栈界证明与过渡门禁**：无硬件保护页的密集堆 Slab 栈池仅在后端可给出机器级保守栈帧上界证明（计入寄存器溢出、ABI 保存区与对齐裕量，并排除无界递归与未绑定间接调用）且 `.use(pool)` 核验 `machine_stack_bound(comp) <= slot_bytes` 时方可在安全区构造；在后端机器级栈界证明落地前，无保护页 `BoundedStackPool` 构造函数保持为 `unsafe fn`。
-4. **`GuardedStackPool` 保护页硬保证**：`GuardedStackPool` 必须通过操作系统页映射建立 `PROT_NONE` 硬件保护页；在目标平台或自定义 `Allocator` 无法建立真实保护页时，必须返回 `StackPoolErr.GuardPageSetupFailed`，绝不静默降级为无保护页堆分配。
+```flurry
+enum StackPoolErr {
+    Exhausted,
+    InvalidAlignment,
+    GuardPageSetupFailed,
+}
 
-## 编译器实现引导
+pub unsafe trait StackPool {
+    fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot;
+    unsafe fn release_stack(*self, slot: StackSlot);
+}
+```
 
-1. 保存操作类别、属性和完整 ABI 描述，不在类型擦除时丢失。
-2. 根据允许行与处理 occurrence 建立 evidence；取得所选控制后端与栈池实例，检查供应及存活关系。动态入口另保留检查与查找契约。
-3. 在可挂起调用点保留恢复所需状态；不得缓存已要求重绑定的外层入口。
-4. 建立正常完成、显式非局部退出和内部中止的独立控制边；复用资源清理图时保留各自目标。
-5. 验证尾恢复确实没有遗留等待当前恢复的分支帧。
-6. 对不同后端检查共同调用约定；不兼容时要求显式适配或拒绝，不自动重解释机器状态。
-7. 保留外部帧屏障及目标 pipeline 所需元数据，交给后端完成机器级合规检查。
-8. 在生成代码中验证结果槽、恢复位置、栈的来源实例和环境存活关系，未完成交付的代码不得进入链接。
+Verification checklist for every `StackPool` implementation and caller:
 
-### LLVM host 的 Zero-TLS 执行上下文与 OSDCU 展开
+1. **Trait implementation proof (`unsafe impl StackPool`)**:
+   - Each returned `StackSlot` is uniquely owned (never aliased by another active execution).
+   - Stack pointer alignment satisfies target ABI requirements (e.g., 16-byte alignment on x86_64/AArch64).
+   - Backing storage remains mapped and address-stable until `release_stack` is called.
+   - Overflow safety is guaranteed either via OS `PROT_NONE` guard pages (`GuardedStackPool`) or via verified machine-level stack-frame bounds (`BoundedStackPool<slot_bytes>`).
+2. **Caller reachability proof (`&self`)**:
+   - Because `acquire_stack` returns `&self !StackPoolErr StackSlot`, any continuation owning that `StackSlot` carries a static reachability edge back to `pool`.
+   - Returning a continuation outside the lexical lifetime of a stack-local `pool` is rejected at compile time unless `pool` is `'static` or held via shared ownership.
+3. **Zero silent guard-page fallback**:
+   - If `GuardedStackPool` cannot map real `PROT_NONE` pages on the current target or custom allocator, it must fail explicitly with `StackPoolErr.GuardPageSetupFailed`.
 
-当前 LLVM host 后端已全面采用 **Zero-TLS 参数化 Evidence Passing** 与 **OSDCU（Out-of-Stack Drop-Chain Unwinding，跨栈直链冷态展开）**（详见 [Proposal 0004](../proposal/0004-zero-tls-effect-abi-and-osdc-unwinding.md)）：
+### `StackPool` Safety and Stack-Bound Contracts (DR-0018 Option 1)
 
-- **零 TLS 约束**：编译器与 `flurry_cont_rt` 不发射任何效应或续体相关的 ELF TLS 全局变量（0 个 `_FL_eff_*`、0 个 `__flurry_direct_abort_flag`、0 个 `flurry_*` TLS）。全 4 类效应（`DirectPassing`、`Direct`、`Capturing`、`Async`）均通过函数参数或闭包/捕获体环境结构传递。
-- **隐式执行上下文 `%flurry.ctx`**：对含 `Capturing`/`Async` 效应、存在跨可中止调用点的活跃 `Drop` 或可能触发 Abort 的函数，后端通过尾随隐式参数 `ptr %ctx` 传递栈宿主/任务宿主的 `%flurry.ctx`（内含 `drop_chain_head`、`active_cont`、`stack_pool`、原子 `state_flags`、`abort_payload`、`ev_head` 等字段）；纯叶子/`NO_TRAP_OR_UNWIND` 且效应行为空的函数保持原生极简 ABI，不传递 `%ctx`。
-- **OSDCU 零热路径污染**：所有 Flurry 函数均标注 LLVM `nounwind` 且调用点后无控制字轮询或展开分支。仅静态存在跨可挂起/可中止调用点的活跃 `Drop` 的函数在栈帧上分配 32B 侵入式 `DropNode` 与紧凑 `DropFrame`（仅含 `Drop` 局部量、活跃标志与运行时 allocator 环境指针），其析构逻辑外提至 `.text.unlikely` 中的 `coldcc` 冷态 thunk；跨 C ABI 外部调用压入 `CBarrierNode`。
-- **统一外层栈 `S0` 展开**：放弃/取消挂起的 continuation（`flurry_cont_abort`）与 `New Abort`（`flurry_abort_enter`）统一在外层栈 `S0` 上沿 `drop_chain_head` 跳帧执行冷 thunk（零上下文切换跳过一切无 `Drop` 中间帧），并在 `STATE_UNWINDING_CANCEL` 下屏蔽重复取消以支持异步清理；遇到 `CBarrierNode` 或 `STATE_UNWINDING_ABORT` 重入时触发确定性 trap。
-- **逃逸池来源保活**：`.use(pool)` 通过当前 `%flurry.ctx` 传递栈池 vtable，分配出的 `%flurry.cont` 在对象内部按值拷贝 `{ acquire, release, ctx }` 池回调三元组，确保逃逸出 `.use(pool)` 词法作用域的 continuation 在归还栈槽时仍持有有效的来源池句柄。
-- **C ABI 边界**：跨 C 边界的包装函数在自身栈上初始化局部 `%flurry.ctx` 并在外部调用处压入 `CBarrierNode`，正常返回 C ABI 结果。目前 host 支持空效应行、无隐式环境的具体 C 函数，以及已接通的整数、布尔、浮点、数据指针和 void 表示；聚合的目标 C ABI 分类仍待接入。
+To deliver zero extra runtime overhead for explicit `.use(pool)` alongside full memory safety, the stack pool protocol enforces four mandatory contracts:
+
+1. **`pub unsafe trait StackPool`**: `StackPool` is an `unsafe trait` (matching `Allocator` and `Send`/`Sync`). Every implementer must uphold in `unsafe impl StackPool` that each delivered `StackSlot` is exclusively owned, properly aligned, remains valid until returned, and satisfies either hardware overflow protection or the contracted stack bound.
+2. **`&self` lifetime reachability**: `acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot` must declare a `&self` reachability dependency so the static verifier prevents any stack slot or escaped continuation created by `.use(pool)` from outliving its origin pool. Escaping beyond the current scope requires a static or shared-ownership pool handle.
+3. **`BoundedStackPool<slot_bytes>` stack-bound proof and transitional gate**: Dense heap-slab pools without hardware guard pages may be constructed in `safe` code only when the backend can produce a conservative machine-level stack-frame upper-bound proof (accounting for register spills, ABI save areas, and alignment padding, and ruling out unbounded recursion and unanalyzed indirect calls) and `.use(pool)` verifies `machine_stack_bound(comp) <= slot_bytes`. Until machine-level stack-bound proofs land in the backend, constructors for unguarded `BoundedStackPool` remain `unsafe fn`.
+4. **`GuardedStackPool` hard guard-page guarantee**: `GuardedStackPool` must establish genuine OS-mapped `PROT_NONE` hardware guard pages. Whenever the target platform or a custom `Allocator` cannot establish real hardware guard pages, construction must return `StackPoolErr.GuardPageSetupFailed`—never silently falling back to unguarded heap allocation.
+
+## Compiler Implementation Guide
+
+1. **Preserve complete ABI metadata**: Retain operation categories, attributes, and full ABI descriptors across all IR stages; never strip them during type erasure.
+2. **Build evidence and verify pool liveness**: Construct evidence from permitted rows and occurrence indices; resolve the control backend and stack pool instance, verifying provision and lifetime reachability. Preserve explicit lookup/failure contracts for dynamic entries.
+3. **Prevent stale caching across suspensions**: Spill/save required state at suspendable call sites and never cache outer handler entries that must re-bind on resumption.
+4. **Separate exit edges**: Emit distinct control edges for normal completion, explicit lexical non-local exits, and internal abandonment; share cleanup graphs while preserving each edge's target.
+5. **Verify tail resumption**: Statically guarantee that `resume` leaves no waiting arm frame behind.
+6. **Validate backend calling conventions**: Check calling-convention compatibility across backends; require explicit adaptation or reject mismatches instead of reinterpreting raw machine state.
+7. **Retain FFI and target metadata**: Preserve C-frame barrier metadata and target pipeline constraints for machine-level compliance checks.
+8. **Verify final codegen invariants**: Confirm result slots, dynamic return destinations, segment origin pools, and environment lifetimes before linking—incomplete lowering must never proceed to link.
+
+### LLVM Host Backend: Zero-TLS Execution Context and OSDCU Unwinding
+
+The LLVM host backend implements **Zero-TLS Parameterized Evidence Passing** together with **OSDCU (Out-of-Stack Drop-Chain Unwinding)** (see [Proposal 0004](../proposal/0004-zero-tls-effect-abi-and-osdc-unwinding.md)):
+
+#### 1. Zero-TLS Invariant
+
+Neither the compiler nor `flurry_cont_rt` emits any effect- or continuation-related ELF TLS globals (`0` `_FL_eff_*`, `0` `__flurry_direct_abort_flag`, `0` `flurry_*` TLS symbols). All four effect categories (`DirectPassing`, `Direct`, `Capturing`, `Async`) travel strictly via function parameters or closure/capture environment structs.
+
+#### 2. Implicit Execution Context (`%flurry.ctx`)
+
+| Function classification | Receives trailing `ptr %ctx`? | Context contents & usage |
+|---|---|---|
+| Pure leaf or `NO_TRAP_OR_UNWIND` with empty effect row | **No** | Minimal native ABI with zero hidden parameters |
+| Functions with `Capturing`/`Async` effects, live `Drop` across abortable call points, or potential Abort | **Yes** | Points to stack/task host's `%flurry.ctx` carrying `drop_chain_head`, `active_cont`, `stack_pool`, atomic `state_flags`, `abort_payload`, and `ev_head` |
+| `^attrs.abi(.c)` export wrapper | **Internal local only** | Initializes a local `%flurry.ctx` on its own stack frame; C callers pass no `%ctx` |
+
+#### 3. OSDCU Zero Hot-Path Overhead
+
+- Every Flurry function is marked LLVM `nounwind` with **zero** post-call control-word polling and **zero** inline unwind branches on the normal execution hot path.
+- Only functions that statically hold at least one live `Drop` value across a suspendable or abortable call site allocate an intrusive 32-byte `DropNode` and a compact `DropFrame` on their stack frame.
+- `DropFrame` stores solely the live `Drop` locals, their liveness flags, and any runtime allocator environment pointers needed for destruction.
+- All destruction logic is outlined into `coldcc` thunks placed in `.text.unlikely` so hot instruction caches remain unpolluted.
+- Every foreign C ABI call site pushes a `CBarrierNode` onto the drop chain for the duration of the external call.
+
+#### 4. Unified Outer-Stack `S0` Unwinding
+
+- Both abandoning/cancelling a suspended continuation (`flurry_cont_abort`) and `New Abort` (`flurry_abort_enter`) unwind uniformly on the outer host stack `S0` by walking `drop_chain_head` and invoking each frame's cold thunk.
+- Intermediate frames without live `Drop` values are skipped completely with **zero** context switches.
+- Under `STATE_UNWINDING_CANCEL`, duplicate cancellation signals are masked so asynchronous cleanup routines can finish cleanly.
+- Encountering a `CBarrierNode` or re-entering `STATE_UNWINDING_ABORT` during an active abort triggers a deterministic trap.
+
+#### 5. Escaping Origin-Pool Preservation
+
+- `.use(pool)` threads the active stack pool vtable through `%flurry.ctx`.
+- Every allocated `%flurry.cont` copies the `{ acquire, release, ctx }` pool callback triple **by value** into the continuation object itself.
+- Consequently, even if a continuation escapes the lexical scope of `.use(pool)` (while its pool remains alive per reachability), releasing its stack slot always invokes the exact origin pool's callback triple.
+
+#### 6. C ABI Boundary Status on LLVM Host
+
+- Cross-C wrapper functions initialize a local `%flurry.ctx` on their own stack frame, push a `CBarrierNode` across external C calls, and return standard C ABI results.
+- Current LLVM host support covers concrete C functions with empty effect rows and no implicit environment for integer, boolean, floating-point, data pointer, and `void` representations; target-specific aggregate C ABI classification remains pending.
+
+### Verification Checklist for Effect ABI Lowering
+
+Before handing lowered IR or machine objects to the linker, backend verification checks eight invariants across every compilation unit:
+
+| Check | Failure condition caught |
+|---|---|
+| Zero-TLS audit | Any emission of `_FL_eff_*`, `__flurry_direct_abort_flag`, or `flurry_*` ELF TLS symbols on LLVM host |
+| ABI category preservation | Any implicit cast coercing a direct, direct-passing, capturing, or async entry into an undifferentiated function pointer |
+| Stale outer-evidence spill check | Any cached outer handler pointer reused across a suspendable call site without refreshing from resumption context |
+| Linear boundary check (`E7409`) | Any unconsumed linear binding live across a non-guaranteed-return direct, capturing, async, or open-row effect call |
+| Tail-resume frame check | Any capturing `resume` leaving behind a waiting arm frame |
+| Origin-pool triple check | Any allocated `%flurry.cont` missing its copied `{ acquire, release, ctx }` release triple |
+| C ABI boundary check | Any `^attrs.abi(.c)` export retaining a non-empty effect row or missing `CBarrierNode` wrapping around external calls |
+| StackPool safety check | Any `GuardedStackPool` falling back to unguarded allocation instead of returning `StackPoolErr.GuardPageSetupFailed`, or any unguarded `BoundedStackPool` constructor exposed as safe without machine stack-bound proofs |
+
+### OSDCU Unwind Step-by-Step Trace
+
+When a handler drops an unresumed continuation `K` (or a non-local abort exits across active `Drop` frames):
+
+1. **Enter unwinder on host stack `S0`**: `flurry_cont_abort` (or `flurry_abort_enter`) transitions `state_flags` in `%flurry.ctx` to `STATE_UNWINDING_CANCEL` or `STATE_UNWINDING_ABORT` without switching back onto the dying continuation stack.
+2. **Walk `drop_chain_head`**: Load the head node pointer from `%flurry.ctx`.
+   - If the node is a **`DropNode`**, invoke its `coldcc` thunk in `.text.unlikely` with a pointer to its compact `DropFrame` (which checks per-local liveness flags and runs `Drop.drop` using any recorded runtime allocator environment pointer), then advance to `node.prev`.
+   - If the node is a **`CBarrierNode`**, immediately execute a deterministic trap—never unwinding across foreign C frames.
+   - Stop cleanly upon reaching the prompt boundary sentinel for `K`.
+3. **Reclaim segments to origin pools**: Invoke each segment's copied `{ release, ctx }` callback to return every stack slot in `K` to its exact origin pool.
+4. **Restore state flags and continue on `S0`**: Return control to the host caller on `S0` with zero leaked resources and zero TLS mutations.
+
+### OSDCU Drop-Chain Unwinding Diagram
+
+```mermaid
+flowchart LR
+    Ctx["%flurry.ctx (on host S0)"] -->|"drop_chain_head"| N3["DropNode (Frame 3: live Drop)"]
+    N3 -->|"prev (skips Drop-free Frame 2)"| CBar["CBarrierNode (if C FFI active -> trap on unwind)"]
+    CBar -->|"prev"| N1["DropNode (Frame 1: live Drop)"]
+    N1 -->|"prev"| Prompt["Prompt Boundary (stop unwind)"]
+    N3 -.->|"coldcc thunk (.text.unlikely)"| T3["Destroy Frame 3 DropFrame"]
+    N1 -.->|"coldcc thunk (.text.unlikely)"| T1["Destroy Frame 1 DropFrame"]
+```

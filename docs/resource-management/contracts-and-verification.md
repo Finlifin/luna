@@ -1,14 +1,16 @@
-# 契约、推导与验证
+# Contracts, Inference, and Verification
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/contracts-and-verification.md)
 
-一个安全调用需要知道入口条件、调用会做什么，以及各条返回路径留下什么。调用方使用这份契约，不必每次展开实现。
+## Overview
 
-常见下标、字段分离和资源交付可以自动检查。复杂关系由显式规格和证明补足；能够合法运行检查的条件，也可以在使用之前受检兑现。
+A safe call requires knowing three things up front: what entry conditions must hold before the call begins, what memory and external behavior the call may perform, and what state, resource responsibilities, and preservation guarantees each exit path leaves behind. Callers verify themselves against this contract directly without repeatedly unfolding or re-analyzing the callee's implementation.
 
-## 语法
+Everyday bounds checks, struct field separation, and affine resource delivery are checked automatically by the `safe` verifier. More intricate algebraic or structural invariants are supplied through explicit contracts and `verified` proofs, while properties that can be legally decided at runtime can be established ahead of use through checked `assumes` statements.
 
-~~~text
+## Syntax
+
+```text
 verification_clause -> requires (':' id)? expr
     | ensures (':' id)? expr
     | invariant (':' id)? expr
@@ -20,39 +22,131 @@ asserts_statement -> asserts (':' id)? expr
 spec_function -> spec fn id(parameter*) (-> expr)? clauses? (block | '=' expr)
 program_predicate -> predicate id(parameter*) (-> expr)? clauses? block
 verified_function -> verified fn id(parameter*) (-> result)? clauses? block
-~~~
+```
 
-`parameter`、`result`、`clauses` 同全局语法；`spec fn` 与程序 `predicate` 均处于规格层，不标 `comptime`。为提升诊断精度，`requires`、`ensures`、`case`、`asserts`、`assumes`、`invariant`、`decreases` 均支持附加 `:label`（如 `requires:non_empty`、`case:need_realloc`、`invariant:sorted_prefix`）。在 `verified` 主体中，抽象分离谓词的展开与折叠复用全局 take view 语法（`expr'unfold` / `expr'fold`）。
+### Syntactic Rules and Clause Roles
 
-## 正式定义
+- **Shared productions**: `parameter`, `result`, and `clauses` follow the global function grammar.
+- **Specification-layer declarations**: Both `spec fn` and program `predicate` live strictly in the specification layer and are **never** annotated with `comptime`.
+- **Diagnostic labels (`:label`)**: To make failed obligations pinpointable in diagnostics, `requires`, `ensures`, `case`, `asserts`, `assumes`, `invariant`, and `decreases` all accept an optional `:label` suffix—for example, `requires:non_empty`, `case:need_realloc`, or `invariant:sorted_prefix`.
+- **Predicate folding/unfolding in `verified` bodies**: Inside a `verified fn` body, unfolding and folding abstract separation-logic predicates reuse the global postfix take-view syntax (`expr'unfold` and `expr'fold`).
 
-### 契约的四个部分
+| Construct | Layer / Tier | Evaluation Context | Primary Role |
+|---|---|---|---|
+| `requires (:label)? P` | Contract clause | Entry snapshot $\sigma_0$ | Precondition that every caller must discharge before invocation |
+| `ensures (:label)? P` | Contract clause | Exit state $\sigma_1$ (with `'old` for $\sigma_0$) | Postcondition guaranteed by the callee on the corresponding exit |
+| `invariant (:label)? P` | Loop clause | Loop header across iterations | Inductive invariant maintained by every loop iteration |
+| `decreases (:label)? e` | Loop / recursion clause | Well-founded measure | Termination measure proving finite completion |
+| `outcomes ...` | Contract clause | Entry snapshot $\sigma_0$ | Upper bound on memory effects (`read`, `write`, `kill`, `system`) and conditional `case` branches |
+| `asserts (:label)? P` | Statement | Current program point | Static proof obligation that `P` already holds on all incoming paths |
+| `assumes (:label)? P` | Statement | Current program point | Checked precondition: verified statically if already proved, otherwise checked synchronously at runtime |
+| `spec fn` | Specification layer | Logical / view / effect abstraction | Pure specification helper (e.g., `MemoryView`, `MemoryEffect`, `reach_subset`) |
+| `predicate` | Specification layer | Program-state predicate | Named boolean predicate over program values and observable state |
+| `verified fn` | `verified` tier | Host pipeline IIR (instantiated) | Function whose full functional and OSL specification is formally proved per concrete instantiation |
 
-| 部分 | 调用方需要取得的内容 |
+## Formal Definition
+
+### The Four Parts of a Contract
+
+A complete call contract consists of four orthogonal components:
+
+| Component | What the Caller Must Know or Obtain |
 |---|---|
-| 入口要求 | 本次访问、运算、环境及责任转移的前提 |
-| 行为上界 | 读取、修改、终结和外部可观察的范围 |
-| 出口关系 | 正常及其他出口中仍成立的状态、资源与保持关系 |
-| 结果交付 | 返回值及外部保留值携带的依赖、初始化和责任 |
+| **Entry requirements** | Preconditions for memory access, arithmetic legality, runtime environment, and responsibility transfer |
+| **Behavior upper bound** | Upper bound on regions read, modified, or killed, plus externally observable effects |
+| **Exit relations** | State facts, resource statuses, and region-preservation guarantees holding on normal and alternative exits |
+| **Result delivery** | External reachability dependencies, initialization status, and affine responsibilities carried by return values and externally written outputs |
 
-效果上界不能代替其余三项。两个未知回调的函数类型相同，也不意味着它们对旧缓冲区具有同样的保持保证。
+**Effect upper bounds never substitute for the other three components.** Knowing only what regions a function might touch does not establish its preconditions, postconditions, or preservation guarantees. In particular, two unknown callbacks sharing the exact same function type signature do not automatically share the same guarantees about preserving an outer buffer or maintaining an invariant.
 
-### 默认推导与三次多项式约束
+#### Anatomy of a Complete Four-Part Contract
 
-包内私有函数与局部闭包按实际状态变化自动推导摘要；`pub fn`、`case def`、`trait` 接口不做基于函数体的自动推导，须在签名中给出自包含契约（见[内存效果](memory-effects.md#接口边界默认规则与写法优化)与[可达依赖与有效性](reachability.md#接口边界与推导边界)）。
+```flurry
+pub fn replace_at(buf: *Slice<i32>, index: usize, next: i32) -> i32
+where
+    -- 1. Entry requirements: index must be in bounds at entry snapshot σ0.
+    requires:in_bounds index < buf.len.*,
+    -- 2. Behavior upper bound: reads descriptor and slot `index`, writes only slot `index`.
+    outcomes read(buf) and read(buf.data.*'refcell(index)) and write(buf.data.*'refcell(index)),
+    -- 3. Exit relations: target slot holds `next`, and return value equals the entry value.
+    ensures:updated buf.*[index] == next
+{
+    -- 4. Return delivery: returns an independent i32 (no external reachability dependency).
+    let prev = buf.*[index];
+    buf.*[index] = next;
+    prev
+}
+```
 
-`safe` 自动算术限定在**总次数不超过三次的多元多项式确定性代数片段**，并受展开项数和推理步骤硬预算约束：
+Each part serves a distinct verification consumer:
+- Callers check **entry requirements** against their pre-call state before issuing the call.
+- Callers intersect **behavior upper bounds** against their own live views to decide which unrelated variables and facts survive across the call.
+- Callers import **exit relations** into their post-call fact base $\mathcal{F}$ for downstream proofs.
+- Callers attach **result delivery** obligations (reachability edges in $G_D$ and affine ownership in $G_R$) to the returned value.
 
-- **定位为确定性受限片段，而非完备判定器**：在整数 $\mathbb{Z}$ 上，允许多个二次方程联立即可编码任意高次丢番图方程，因而是不可判定的；实数柱形代数分解（CAD）最坏复杂度为双指数级且丢失整除性质，不适合进入 `safe` 前端。因此 `safe` 不接入黑盒 SMT 求解器，而是采用确定性、多项式时间的分层代数流水线：
-  1. **规范化与硬门禁**：将多项式展开为规范单项式和（编译期已知常量如 `sizeof(T)` 仅作系数，不增加次数；运行期维度算 1 次）。任一项总次数超过 3 或展开项数超上限时立即截断为不透明符号项并返回 `Unknown`，防止通过中间等式链把高次非线性问题偷渡给分析器。
-  2. **机器溢出前置门禁**：普通机器运算须在执行前于数学整数 $\mathbb{Z}$ 上证出溢出、除零与范围前提，不得先执行可能溢出的乘法再事后比较结果。
-  3. **线性层（1 次）**：差分约束 / Octagon / 轻量线性求解，快速覆盖日常下标、切片分割与容量关系。
-  4. **受限 2–3 次代数规则**：结合**商余还原**（由 `h <= n / w` 且 `w > 0` 推出 `h * w <= n`）与**非负单调乘积 / 因式配凑**（直接处理二维矩阵与三维张量寻址）。
-- 该限制针对 `safe` 的自动证明，不限制程序本身能计算什么。超次或超预算统一返回 `Unknown`，并在诊断中给出化简后的残余不等式，引导用户补充前置条件、`assumes` 检查或转交 `verified`。
+### Default Inference and the Cubic Polynomial Fragment
 
-### asserts 与程序点事实
+#### Visibility and Inference Boundaries
 
-`asserts P` 要求每条到达此程序点的可达路径都已满足 `P`。证明依据来自到达该点时的状态和已建立的事实。谓词只能观察该状态，不能通过写入外部状态使自身成立，也不能用后续语句的结果证明先前的要求。证明成功后，后续步骤可以在相关状态未改变的范围内使用该事实。
+Contract inference follows the uniform visibility boundary shared with [Memory Effects](memory-effects.md) and [Reachability Dependencies and Validity](reachability.md#interface-boundaries-and-inference-boundaries):
+
+- **Package-private functions and local closures**: The compiler automatically infers precise summaries directly from the body's state transitions, memory effects, and return dependencies.
+- **Public and dispatch interfaces (`pub fn`, `case def`, `trait` interfaces)**: The compiler performs **no body-based inference**. Every entry requirement, memory-effect upper bound, and return reachability dependency must be self-contained in the interface signature.
+
+#### The Cubic Multivariate Polynomial Algebraic Fragment in `safe`
+
+Automatic arithmetic reasoning in `safe` is deliberately restricted to a **deterministic multivariate polynomial algebraic fragment of total degree at most 3**, bounded by hard limits on expanded monomial count and inference steps.
+
+**Why a deterministic bounded fragment rather than a general SMT solver**:
+
+- Over the mathematical integers $\mathbb{Z}$, permitting simultaneous quadratic equations already suffices to encode arbitrary higher-degree Diophantine equations, which is undecidable.
+- Over the reals $\mathbb{R}$, Cylindrical Algebraic Decomposition (CAD) has doubly exponential worst-case complexity and discards integer divisibility properties needed for bounds and stride proofs.
+
+Accordingly, `safe` does **not** invoke a black-box SMT solver in the compiler frontend. Instead, it runs a deterministic, polynomial-time layered algebraic pipeline:
+
+1. **Canonical Normalization and Hard Gate**:
+   - Expressions are expanded into canonical sums of monomials.
+   - Compile-time known constants (such as `sizeof(T)` or literal strides) contribute only to monomial coefficients and do **not** increase polynomial degree. Each runtime dimension variable contributes degree 1.
+   - Whenever any term reaches total degree $> 3$ or the expanded term count exceeds the fixed budget, the solver immediately truncates the subexpression to an opaque symbolic atom and returns `Unknown`. This hard gate prevents higher-degree nonlinear problems from being smuggled into the analyzer via chains of intermediate equalities.
+2. **Machine-Overflow Pre-Gate**:
+   - Every ordinary machine arithmetic operation must discharge its no-overflow, non-zero divisor, and target range preconditions over mathematical integers $\mathbb{Z}$ **before** executing.
+   - A program may never execute a potentially overflowing multiplication first and then compare the wrapped machine result afterward to argue safety.
+3. **Linear Layer (Degree 1)**:
+   - Difference constraints, Octagon domains, and lightweight linear reasoning handle routine array indexing, slice splitting, loop offsets, and capacity invariants with minimal overhead.
+4. **Restricted Degree 2–3 Algebraic Rules**:
+   - **Quotient-remainder recovery**: From `h <= n / w` and `w > 0`, directly deduces `h * w <= n`.
+   - **Non-negative monotone products and algebraic factoring**: Directly handles 2D matrix indexing (`y * width + x < height * width <= n`) and 3D tensor addressing (`(z * height + y) * width + x < depth * height * width <= n`).
+
+| Degree / Property | Handled Automatically by `safe`? | Behavior on Exceeding Fragment or Budget |
+|---|---|---|
+| Degree 0 (compile-time constants, `sizeof(T)`) | Yes (coefficients only; adds 0 to degree) | N/A |
+| Degree 1 (linear offsets, slice splits, capacities) | Yes (Difference / Octagon / linear layer) | Returns `Unknown` if budget exceeded |
+| Degree 2 (2D grid/matrix addressing, `h <= n / w`) | Yes (quotient-remainder + monotone product rules) | Returns `Unknown` with simplified residual inequality |
+| Degree 3 (3D tensor addressing `d * h * w <= n`) | Yes (chained quotient-remainder + factoring) | Returns `Unknown` with simplified residual inequality |
+| Degree $\ge 4$ (4D products, general nonlinear) | No (truncated immediately to opaque atom) | Uniformly returns `Unknown`; never guesses or invokes SMT |
+
+This restriction governs **only `safe`'s automatic prover**—it imposes no restriction on what computations a Flurry program can express or execute. Whenever a query exceeds degree 3 or exhausts its budget, the verifier uniformly reports `Unknown` and prints the simplified residual inequality in the diagnostic, guiding the author to add an intermediate precondition, insert a checked `assumes`, or prove the property in `verified`.
+
+#### Step-by-Step Pipeline Trace on 3D Indexing
+
+To see how the four pipeline stages cooperate deterministically on `offset = (z * height + y) * width + x < n`:
+
+1. **Stage 1 (Normalization & Hard Gate)**: Expands `(z * height + y) * width + x` into `z * height * width + y * width + x`. Maximum monomial degree is `deg(z * height * width) = 3 <= 3`, and monomial count is `3` (within budget). Any `sizeof(i32) = 4` stride multiplier is a degree-0 coefficient and does not raise degree.
+2. **Stage 2 (Machine-Overflow Pre-Gate)**: Before executing `plane = width * height`, checks `height <= n / width` and `width > 0` to prove `0 <= width * height <= n <= usize.MAX`. Before `row = z * height + y`, proves `z < depth` and `y < height` imply `row <= (depth - 1) * height + (height - 1) < depth * height`.
+3. **Stage 3 (Linear Layer)**: Discharges `0 <= x < width`, `0 <= y < height`, `0 <= z < depth`, and strict positivity of dimensions.
+4. **Stage 4 (Degree 2–3 Rules)**:
+   - Quotient-remainder recovery on `height <= n / width` ($w > 0$) yields `plane = width * height <= n`.
+   - Quotient-remainder recovery on `depth <= n / plane` ($\text{plane} > 0$) yields `depth * plane = depth * height * width <= n`.
+   - Non-negative monotone product combines `row < depth * height` with `x < width` to yield `row * width + x < depth * height * width <= n`, discharging `offset < n`.
+5. **Contrast at Degree 4**: Attempting to prove `a * b * c * d <= n` directly in a single `safe` query hits Stage 1's degree-3 hard gate immediately, truncating the monomial to an opaque atom and returning `Unknown` without exponential search.
+
+### `asserts` and Program-Point Facts
+
+An `asserts P` statement asserts a **static proof obligation**: every reachable control-flow path arriving at that program point must already satisfy `P`.
+
+- **Forward-only justification**: Proof evidence comes strictly from the state and facts established prior to that point. A subsequent statement can never retroactively justify an earlier `asserts`.
+- **Observation-only predicate**: `P` may only observe the current state; it may not mutate external state to make itself true.
+- **Fact publication**: Once `asserts P` is proved, subsequent statements may rely on `P` as long as none of the storage locations or state versions supporting `P` are invalidated.
 
 ```flurry
 var x = 0i32;
@@ -61,37 +155,66 @@ x = x + 1i32;
 asserts x == 1i32;
 ```
 
-### assumes 与运行检查
+If a later write mutates `x` (or mutates a region that cannot be proven separated from `P`'s dependencies), the earlier fact `x == 1i32` is immediately invalidated and cannot justify subsequent `asserts` without re-establishing it.
 
-`assumes P` 在当前位置建立受检前提。所有构建模式都检查 P 是否为合法、无副作用的程序谓词。只有在到达该语句之前已经独立证明 P 时，才能消除冗余检查。静态未知时，编译器须在受保护动作前同步判定 P。若缺少合法判定器，就不能交付依赖该前提的代码。
+### `assumes` and Runtime Checks
 
-`--build-mode`、`--package-build-mode` 和 `-O0` 至 `-O3` 均不改变这条规则。例如，若 `assumes index < n` 是下标访问安全的唯一依据，即使在 release 中也须保留这次检查。成功后可以消除相同状态下的重复检查。
+An `assumes P` statement establishes a **checked precondition** at the current program point. Its semantics are strictly specified across all compiler configurations:
 
-仅供调试的断言不得向安全证明提供事实。未经证明且不执行检查的信任假设必须有显式 `unsafe` 边界。这两种操作都不能通过改变普通 `assumes` 的构建模式获得。
+1. **Universal predicate legality**: Every build mode checks that `P` is a legal, side-effect-free program predicate over currently valid observable state.
+2. **Static elimination only when independently proved**: The compiler may eliminate the runtime check for `assumes P` **only** if `P` has already been independently proved on all incoming paths *before* reaching the `assumes` statement.
+3. **Mandatory synchronous runtime check when unknown**: Whenever `P` is statically `Unknown`, the compiler **must** emit a synchronous runtime evaluation of `P` immediately before any operation relying on `P`. If `P` lacks a legal executable decider, code depending on `P` cannot be delivered.
+4. **Build-mode and optimization-level invariance**: `--build-mode`, `--package-build-mode`, and `-O0` through `-O3` **never** weaken this rule. If `assumes index < n` is the sole proof basis for a safe array index, the runtime check must remain intact even in release builds at `-O3`. Once an `assumes` check succeeds, redundant identical checks under the exact same unchanged state version may be eliminated.
+5. **Strict separation from debug assertions and `unsafe` trust**:
+   - Debug-only assertions may **never** supply facts to safety proofs.
+   - Unchecked, unproved trust assumptions require an explicit `unsafe` boundary.
+   - Neither behavior can ever be obtained by changing build flags on ordinary `assumes`.
+6. **Exact scope of published facts**:
+   - A passing check publishes **only** the mathematical/program fact it actually verified.
+   - It can never create ownership, restore a moved-out value, or resurrect a pointer bound to an invalidated generation (`GenId`).
+   - The failure path may never rely on the success fact, and a failing runtime check is **not** equivalent to evaluating the predicate to an ordinary boolean `false` return value.
+7. **State-version binding and concurrency**:
+   - Facts published by `assumes` are tagged with their target `MemoryView` origins and content versions. Any subsequent write, kill, or environment change that may overlap those origins invalidates the fact.
+   - Under concurrency or reentrancy, a single point-in-time observation is insufficient without an ongoing preservation protocol (such as a lock, lease, or exclusive ownership).
 
-检查只能发布实际建立的事实。它不能创造所有权、恢复已移出的值，或使旧世代指针复活。失败路径不得继续使用成功事实；检查失败也不等于数学谓词为 false 的普通返回值。
+| Mechanism | Checked at Runtime if Unknown? | Supplies Facts to `safe` Proofs? | Stripped by Release / `-O3`? | Requires `unsafe`? |
+|---|---|---|---|---|
+| `asserts P` | No (compile-time rejection if unproved) | Yes (re-affirms already proved fact) | N/A (static only) | No |
+| `assumes P` | **Yes, mandatory** (must have legal decider) | **Yes** (on success path, version-bound) | **Never** (only eliminated if statically proved) | No |
+| Debug-only assertion | Debug builds only | **Never** | Yes (in release) | No |
+| Unchecked trust assumption | No | Yes (within trusted boundary) | N/A | **Yes (`unsafe`)** |
 
-状态事实绑定其来源和版本。检查后若目标被修改、终结或环境改变，事实须按实际依赖失效。并发或可重入环境中，一次瞬时观察还需持续保持协议。
+### `verified` and Call Boundaries
 
-### verified 与调用边界
+Flurry cleanly separates routine modular checking (`safe`) from full formal verification (`verified`) across call boundaries (see [Safety Tiers](../program-verification/safety.md)):
 
-`safe` 按被调用函数的声明契约检查自己的操作，不因调用 `verified` 而改换模式。`verified` 以 **Outcome Logic + Separation Logic（OSL）** 为形式化基底，在 **host pipeline IIR（具体实例）** 上完成实现证明；泛型 `verified fn` 按具体实例检查，库作者自行添加 test case 触发实例化验证；依赖 `verified` 的程序只有在依赖闭包内相关实例证明全部成立后才能交付。
+- **Caller isolation**: A `safe` function checks its own body strictly against the declared contract (`requires`, `outcomes`, `ensures`, return reachability) of any `verified fn` it calls. Calling a `verified fn` does not switch the caller into `verified` mode or require unfolding the callee's proof.
+- **Formal foundation and IR carrier**: `verified` is grounded in **Outcome Logic + Separation Logic (OSL)** and discharges implementation proofs on **host pipeline IIR (concrete instantiated IR)**.
+- **Per-instance checking of generics**: Generic `verified fn` declarations are verified at each concrete instantiation. Library authors write `test` cases to trigger instantiation verification for supported types. Any deliverable program that depends on `verified` functions can be produced **only** after every required instance proof in its dependency closure succeeds.
+- **Effect boundary in `verified`**: `verified` supports **direct passing** algebraic effects exclusively; it does **not** support general resumable (non-direct-passing) algebraic effects. Code bridging `verified` components and general resumable effect handlers communicates via `assumes` (combining gradual verification with runtime verification). See [Program Verification and Structured Program Observation Vision](../program-verification/design-vision.md) for the complete architecture.
+- **Higher-order callbacks**: Complex higher-order relationships are expressed through explicit contracts and user-supplied `assumes`. `safe` is not expected to synthesize a maximally strong global contract automatically for arbitrary callbacks.
 
-`verified` 仅支持 **direct passing** 风格的代数效应，不支持非 direct passing（一般可恢复）的代数效应；两者边界通过 `assumes`（配合渐进验证与运行时验证）沟通。完整构想见[程序验证与结构化程序观测构想](../program-verification/design-vision.md)。
+### Boundaries of Dynamic Evidence
 
-复杂高阶关系优先通过用户给出的 `assumes` 和显式契约表达。`safe` 不负责把任意回调的全局行为自动提升成一套最强接口。
+Dynamic verification is powerful for properties with concrete decision or enforcement mechanisms—such as bounds checks, generation tag comparisons, dynamic borrow leases, and state monitors. However, dynamic evidence has strict logical boundaries:
 
-### 动态证据的边界
+- Observing that a memory location holds the same value before and after a call does **not** prove that no write occurred during the call (ABA / silent write-restore).
+- A wall-clock timeout does **not** constitute a proof that an arbitrary callback always terminates.
+- Properties that lack a sound runtime decider or ongoing preservation protocol must be established via static contracts, `verified` proofs, or an explicitly audited `unsafe` boundary. Bare source declarations never become unconditional assumptions that the optimizer may exploit without proof.
 
-运行时验证可以判定范围、世代，或通过租约和监控保持某种关系。然而，前后内容相同不能证明期间从未写入；超时不能证明任意回调总会终止。
+| Claimed Property | Can a Point-in-Time Runtime Check Prove It? | Required Sound Mechanism |
+|---|---|---|
+| `index < len` at current snapshot | Yes (`assumes index < len`) | Synchronous runtime check or static proof |
+| Handle generation matches live arena | Yes (generation tag check) | Concrete generation counter protocol |
+| No intervening write occurred during an opaque callback | **No** (equal before/after values allow ABA write-restore) | Static `outcomes` contract or active write-blocking lease |
+| Arbitrary callback always terminates | **No** (timeout does not prove total termination) | `decreases` measure, `verified` termination proof, or P5 contract |
+| Unchecked safety assumption in performance-critical inner loop | **No** (never via stripping `assumes`) | Static proof, `verified` contract, or explicit audited `unsafe` boundary |
 
-没有实际判定或保持设施的性质，需要静态契约、verified 证明或明确的可信实现边界。裸声明不成为优化器无条件相信的事实。
+## Common Examples
 
-## 常见示例
+### 1. Routine Bounds Checking via `predicate` and `assumes`
 
-### 普通下标检查
-
-~~~flurry
+```flurry
 predicate valid_index(index: usize, length: usize) {
     index < length
 }
@@ -102,13 +225,13 @@ where n: usize
     assumes valid_index(index, n);
     values[index]
 }
-~~~
+```
 
-调用中 n 已知不意味着 index 已知。需要运行检查时，检查发生在元素访问之前。
+Knowing the compile-time length `n` does not imply that runtime parameter `index` is in bounds. When `index < n` cannot be proved statically from caller context, the compiler emits the `valid_index` check synchronously before indexing `values[index]`—in every build mode including release.
 
-### 三维寻址先证明机器运算合法
+### 2. 3D Tensor Addressing: Proving Machine Arithmetic Legality First
 
-~~~flurry
+```flurry
 fn read_3d(
     values: Array<i32, n>,
     width: usize,
@@ -120,24 +243,28 @@ fn read_3d(
 ) -> i32
 where n: usize
 {
-    assumes width > 0usize and height > 0usize and depth > 0usize;
-    assumes x < width and y < height and z < depth;
-    assumes height <= n / width;
+    assumes:dims_pos width > 0usize and height > 0usize and depth > 0usize;
+    assumes:coords_in_bounds x < width and y < height and z < depth;
+    assumes:plane_fits height <= n / width;
     let plane = width * height;
-    assumes depth <= n / plane;
+    assumes:volume_fits depth <= n / plane;
     let row = z * height + y;
     let offset = row * width + x;
     values[offset]
 }
-~~~
+```
 
-在数学整数中，目标关系是 `((z * height + y) * width + x) < depth * height * width <= n`，总次数最高三次。程序先检查正维度和容量，再执行各步运算，从而使中间值也处于可表示范围。
+Over mathematical integers $\mathbb{Z}$, the target inequality is:
 
-如果预算内未能完成某个组合证明，编译器应报告尚缺的具体前提，不能因为整体式子为三次就声称必然可解。
+$$((z \cdot \text{height} + y) \cdot \text{width} + x) < \text{depth} \cdot \text{height} \cdot \text{width} \le n$$
 
-### 高次判定可以有安全的执行算法
+which has total degree 3. By checking positive dimensions and quotient bounds (`height <= n / width`, `depth <= n / plane`) *before* multiplying, every intermediate product (`plane`, `row`, `offset`) is also proved non-overflowing in machine `usize` arithmetic before execution.
 
-~~~flurry
+If a particular degree-3 combination exceeds the step or term budget, the compiler reports the exact missing residual premise—it never claims that every degree-3 formula is guaranteed to solve automatically.
+
+### 3. Higher-Degree Checks Can Still Have Safe, Overflow-Free Deciders
+
+```flurry
 predicate four_dimensions_fit(a: usize, b: usize, c: usize, d: usize, limit: usize) {
     if a == 0usize or b == 0usize or c == 0usize or d == 0usize {
         true
@@ -159,18 +286,19 @@ predicate four_dimensions_fit(a: usize, b: usize, c: usize, d: usize, limit: usi
 fn check_dimensions(a: usize, b: usize, c: usize, d: usize, limit: usize) {
     assumes four_dimensions_fit(a, b, c, d, limit);
 }
-~~~
+```
 
-这个算法判定数学乘积是否不大于 limit，但不先计算可能溢出的四连乘。判定算法与整体数学规格的对应关系须由合法证明支撑；调用 safe 不需要重新展开全部高次推理。
+This decider tests whether the mathematical product $a \cdot b \cdot c \cdot d \le \text{limit}$ without ever executing an unguarded four-way machine multiplication that could overflow. Notice two subtle soundness points:
 
-零维路径判定为 true，也不意味着任意重排的机器连乘都安全；某些顺序会在乘到零之前溢出。
+1. Relating the executable decider to the full mathematical 4D specification requires a valid proof (for instance, inside `verified`), so `safe` callers do not need to re-derive degree-4 reasoning.
+2. Even when the zero-dimension branch returns `true`, arbitrary reorderings of machine multiplications remain unsafe because multiplying non-zero factors before reaching the zero factor can still overflow.
 
-### safe 使用 verified 的结果契约
+### 4. `safe` Consuming a `verified` Result Contract
 
-~~~flurry
+```flurry
 verified fn checked_increment(value: u32) -> result: u32
-where requires value < 4294967295u32,
-    ensures result == value + 1
+where requires:no_overflow value < 4294967295u32,
+    ensures:exact result == value + 1
 {
     value + 1
 }
@@ -179,48 +307,152 @@ fn increment_checked(value: u32) -> u32 {
     assumes value < 4294967295u32;
     checked_increment(value)
 }
-~~~
+```
 
-调用方兑现入口界限；被调方证明结果关系。runtime 参数并不因为 verified 实例化就成为已知常量。
+The `safe` caller discharges the entry bound via `assumes`, while the `verified` callee proves the exact postcondition `result == value + 1`. Concrete instantiation of `verified` generics fixes type arguments, never turning runtime parameters like `value` into compile-time constants.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### 5. Labeled Clauses and Fact Invalidation on Mutation
 
-C/C++ 的运行时断言和库契约、Rust 的受检 API 与 unsafe 封装、Zig 的运行时安全检查，都是处理部分前提的实际手段；它们不与这里按状态版本交付事实、在 safe 与 verified 间传递证明依赖的完整协议一一对应。
+```flurry
+pub fn clamp_and_verify(target: *u32, limit: u32) -> u32
+where requires:positive_limit limit > 0u32,
+    outcomes read(target) and write(target)
+{
+    if target.* > limit {
+        target.* = limit;
+    }
+    asserts:bounded target.* <= limit;
+    let saved = target.*;
+    -- Modifying target.* invalidates the content fact `target.* <= limit` unless re-proved:
+    target.* = 0u32;
+    asserts:zeroed target.* == 0u32;
+    saved
+}
+```
 
-Flurry 的 `assumes` 在静态未知时依赖合法运行检查，不能照搬后端的无条件假设指令来实现它。[LLVM assume intrinsic](https://llvm.org/docs/LangRef.html#llvm-assume-intrinsic)
+Each `:label` (`:positive_limit`, `:bounded`, `:zeroed`) identifies the exact obligation in compiler diagnostics. Writing `target.* = 0u32` advances the content version of `target'refcell`, revoking prior value facts about `target.*` and establishing the new fact `target.* == 0u32` (while leaving `saved`'s independent scalar value facts intact).
 
-## 运行时实现设计引导
+### 6. Rejected Pattern: Retroactive Justification and Unchecked Overflow
 
-一次受检条件按以下次序执行：先建立合法观察资格，再运行判定器，随后仅在成功路径发布事实并执行受保护动作。失败路径按真实控制流处理已有临时与清理责任。
+```flurry
+-- Rejected: `assumes` cannot be placed *after* the operation that relies on it.
+fn bad_order(values: Array<i32, n>, index: usize) -> i32
+where n: usize
+{
+    let item = values[index]; -- Rejected: index < n is Unknown here
+    assumes index < n;
+    item
+}
 
-带状态的动态协议应同时说明取得、保持和释放：租约何时阻止冲突动作，取消或错误出口怎样撤销登记，外部终结是否能与使用并发。单个 bool 结果不代替这些协议。
+-- Rejected: executing `a * b` before proving `a * b <= usize.MAX` violates the overflow pre-gate.
+fn bad_overflow_check(a: usize, b: usize, limit: usize) -> bool {
+    let prod = a * b; -- Rejected: machine multiplication overflow not proved absent prior to execution
+    prod <= limit
+}
+```
 
-## 编译器实现引导
+### 7. Predicate Folding/Unfolding in `verified` and the Resumable-Effect Bridge
 
-### 两种检查载体
+Inside a `verified fn`, abstract separation-logic predicates are opened and closed explicitly via `'unfold` and `'fold`:
 
-safe 的全部检查位于 normalized IR；verified 检查位于 instantiated IR。前者必须保留责任、语义清理、调用契约和环境，不能把未解决的 safe 义务推迟到以后某个实例恰好可证。
+```flurry
+struct Counter {
+    value: u32,
+}
 
-PTC 提供类型、布局和已选实现依据。程序验证层独立维护内存状态、路径条件、算术、证明预算和运行检查，不把这些嵌入层规格改造成类型原子。
+predicate counter_inv(c: *Counter) {
+    c.value.* < 1000u32
+}
 
-### 有预算的传播
+verified fn reset_counter(c: *Counter)
+where requires counter_inv(c),
+    outcomes write(c.value),
+    ensures counter_inv(c) and c.value.* == 0u32
+{
+    counter_inv(c)'unfold;
+    c.value.* = 0u32;
+    counter_inv(c)'fold;
+}
+```
 
-~~~text
-对每个控制流块：
-  合并前驱中的可能效果与共同保证
-  顺序应用操作及清理契约
-  维护区域身份、内容版本、责任与依赖
-  尝试预算内的区间、分离及三次以内算术推导
-  对未知前提选择显式受检依据、已证明契约或报告缺口
-  把各出口状态交给后继
-~~~
+When a program invokes a general resumable (non-direct-passing) algebraic effect—which sits outside `verified`'s direct-passing effect boundary—the caller bridges back into `verified` preconditions by establishing the required post-effect fact through a checked `assumes`:
 
-循环和递归采用有上限的不动点与保守汇总。Proved、Refuted、Unknown 必须区分；预算耗尽不是真，也不是具体反例。
+```flurry
+effect next_sample() -> u32;
 
-### 证明依赖与失效
+fn sample_and_increment() -> #next_sample u32 {
+    let raw = next_sample()#;
+    -- General resumable effect result is checked via `assumes` before calling `verified fn`.
+    assumes:fits_u32 raw < 4294967295u32;
+    checked_increment(raw)
+}
+```
 
-使用 verified 契约时，编译器记录实例证明依赖；只有入口已兑现且依赖证明成立，才能交付程序。事实还记录生成它的检查、状态版本和有效范围。
+## Key Differences from Rust, Zig, C, and C++
 
-优化不得先借一次检查建立依据，再删除仍是该依据唯一来源的检查路径。调用或写入可能破坏的事实须在后续使用前失效或重新建立。
+- **C and C++**: Runtime `assert` macros and library contract checks provide practical validation, though standard `assert` is commonly compiled out in release builds (`NDEBUG`) and is not integrated into a versioned state-fact verifier.
+- **Rust**: Checked APIs (`checked_mul`, slice indexing) and `unsafe` abstraction boundaries enforce safety in library and language layers, while formal postcondition contracts and proof dependencies across `safe`/`verified` tiers are external to the core compiler.
+- **Zig**: Built-in runtime safety checks protect operations in debug and ReleaseSafe modes and can be disabled in ReleaseFast/ReleaseSmall modes, whereas Flurry's `assumes` never disables a required safety check based on optimization level or build mode.
+- **LLVM `assume`**: Flurry's `assumes` requires a real runtime check whenever statically unknown, and therefore must **never** be lowered directly to an unconditional backend assumption intrinsic when static proof is absent. See [LLVM assume intrinsic](https://llvm.org/docs/LangRef.html#llvm-assume-intrinsic).
 
-高阶接口缺少必要关系时，编译器诊断指出具体的逃逸、旧区域保持或重复责任义务。对复杂回调优先要求显式契约，不无限制地生成并求解高阶条件网络。
+## Runtime Implementation Guide
+
+### Execution Sequence for Checked Conditions
+
+Every runtime-checked `assumes P` must execute in a strict four-stage sequence:
+
+1. **Establish observation eligibility**: All memory views and bindings read by `P` must already be proven `Alive`, initialized, and legally readable before `P` runs.
+2. **Evaluate the decider synchronously**: Execute the side-effect-free decider for `P`.
+3. **Branch on outcome**:
+   - **Success path**: Publish the versioned fact `P` and proceed to the protected operation.
+   - **Failure path**: Follow the real control flow for check failure, running cleanup (`Drop`) for all live temporaries and locals in reverse declaration order without ever executing the protected operation or assuming `P`.
+
+### Stateful Dynamic Protocols
+
+When a runtime invariant cannot be expressed as a stateless point-in-time check, the dynamic protocol must specify all three lifecycle phases explicitly:
+
+- **Acquisition**: How the lease, lock, or generation token is obtained and what property it witnesses.
+- **Preservation**: How the lease blocks conflicting mutations or detects concurrent external termination while held.
+- **Release**: How normal exits, error exits, and cancellation paths deregister the lease cleanly.
+
+A single transient `bool` check never substitutes for a stateful preservation protocol.
+
+## Compiler Implementation Guide
+
+### Two Verification Carriers
+
+Flurry cleanly partitions verification across two IR stages and separates type-level proofs from program-state proofs:
+
+- **`safe` verification on normalized IR (NIR)**: All `safe` checks run on normalized IR, which preserves affine responsibilities, semantic cleanup (`Drop`), call contracts, and runtime-dependent environments. Unresolved `safe` obligations are **never** deferred in the hope that some downstream concrete instantiation happens to make them provable.
+- **`verified` verification on instantiated IR (IIR)**: Full OSL proofs run on host pipeline instantiated IR for concrete instantiations.
+- **PTC vs. Program Verification Layer**: PTC (Propositional Type Constraints) supplies type equalities, layouts, and resolved trait/implementation evidence. The program verification layer independently tracks memory state, path conditions, bounded arithmetic, proof budgets, and runtime checks; program-state predicates are never encoded back into PTC type atoms.
+
+### Budgeted Dataflow Propagation
+
+Within each function body, the `safe` analyzer executes budgeted forward dataflow propagation:
+
+```text
+For each control-flow block:
+  Join predecessor states: union possible effects, intersect guaranteed facts
+  Apply operations and cleanup contracts sequentially
+  Maintain view identities, content versions, affine responsibilities, and dependencies
+  Attempt bounded interval, separation, and degree <= 3 polynomial deductions
+  For each unknown precondition: discharge via explicit checked `assumes`, proved contract, or report gap
+  Propagate exit states to each successor edge
+```
+
+- **Loops and recursion**: Analyzed via bounded fixpoint iteration and conservative summarization.
+- **Three-valued proof outcomes**: The verifier strictly distinguishes `Proved`, `Refuted`, and `Unknown`. Exhausting the step or term budget yields `Unknown`—never `Proved`, and never a fabricated counterexample (`Refuted`).
+
+| Outcome | Meaning | Compiler Action on `asserts P` | Compiler Action on `assumes P` |
+|---|---|---|---|
+| `Proved` | `P` holds on every reachable incoming state | Accepted; `P` stays in $\mathcal{F}$ | Redundant runtime check may be eliminated |
+| `Refuted` | `not P` holds on incoming state (contradiction proved) | Compile-time error with counterexample/label | Compile-time warning/error or unconditional failure path |
+| `Unknown` | Insufficient premises, degree $> 3$, or budget exhausted | Compile-time error reporting simplified residual inequality | Emits mandatory synchronous runtime check (if legal decider exists); rejected if no decider |
+
+### Proof Dependencies and Fact Invalidation
+
+- **Instance proof closure**: Whenever a `safe` or `verified` function relies on a `verified` callee's contract, the compiler records an instance proof dependency edge. Final artifact delivery succeeds only if every caller precondition is discharged and every depended-on instance proof in the closure holds.
+- **Fact provenance and invalidation**: Each fact in $\mathcal{F}$ records its producing check or premise, the content versions of its dependent `MemoryView`s, and its valid scope.
+- **Optimizer constraints**: An optimization pass may **never** rely on a fact established by an `assumes` check and subsequently delete that check while it remains the sole proof source for the fact. Any call or write that cannot be proven separated from a fact's dependencies invalidates that fact prior to subsequent uses.
+- **Higher-order diagnostics**: When a higher-order call lacks required preservation or separation contracts, diagnostics pinpoint the concrete escaping view, invalidated old region, or duplicate responsibility obligation rather than attempting unbounded synthesis of higher-order conditional constraint networks.

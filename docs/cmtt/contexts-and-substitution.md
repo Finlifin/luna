@@ -1,14 +1,19 @@
-# 上下文、绑定身份与替换
+# Contexts, Binding Identity, and Substitution
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/cmtt/contexts-and-substitution.md)
 
-开放代码需要的输入是一组绑定。替换把这些接口绑定接到当前位置已有的对象，并同时更新主体和依赖类型。
+## Introduction
 
-默认对应让模板正文直接使用模板提供的名字；显式替换则用于改名、重定向或消歧。
+An open piece of quoted code cannot run in isolation: it depends on a set of runtime bindings supplied by its enclosing program. In Contextual Modal Type Theory (CMTT), **substitution** connects those declared interface ports to concrete runtime objects available at the splice site while simultaneously updating both the quoted body and any dependent types that mention those bindings.
 
-## 语法
+Flurry provides two complementary mechanisms for wiring contexts:
 
-~~~text
+- **Default correspondence** lets a template body or lexically captured quote refer directly to names already established in its interface without repeating boilerplate mappings.
+- **Explicit substitution** (`'[port = src](...)` and `~[port = target]<code>`) exposes ports, renames bindings, redirects inputs, swaps names simultaneously, and disambiguates shadowed scopes.
+
+## Grammar
+
+```text
 contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 contextual_pattern_type -> < expr -| runtime_binding* >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
@@ -17,52 +22,117 @@ splice_expr -> ~<expr> | ~[ substitution* ] <expr>
 splice_pattern -> ~<expr> | ~[ substitution* ] <expr>
 substitution -> id = id
 runtime_binding -> id : expr
-~~~
+```
 
-## 正式定义
+Substitution entries inside `[ ... ]` are comma-separated. Every entry has the strict form `id = id`: both the interface port on the left and the binding target on the right are plain identifiers.
 
-### 有顺序的上下文
+## Formal Specification
 
-Ψ 是按依赖次序排列的 runtime 绑定，不是错误行或效应行。后项的类型可以依赖前项允许携带的 runtime identity；这种依赖不意味着生成器能够读取对象的运行时内容。
+### Ordered Dependent Contexts (`Ψ`)
 
-一致的局部改名不改变接口含义。但两个外部对象同型或同名，不意味着它们是同一个对象。替换必须保持接口声明的依赖，不能只逐项比较类型形状。
+A runtime context `Ψ` is an **ordered sequence** of runtime bindings `x_1: T_1, x_2: T_2, ...`, not an unordered error row (`!E`) or algebraic effect row (`#Eff`):
 
-### 映射方向
+- **Left-to-right dependency**: A later binding's type `T_k` may depend on the runtime identity carried by an earlier binding `x_j` (`j < k`)—for example, a handle or allocator-indexed container whose type depends on an earlier runtime allocator binding (see [Runtime-Dependent Types](../type/runtime-dependent-type.md)). Carrying a runtime-identity dependency in `Ψ` does **not** grant a compile-time generator permission to read the object's runtime contents.
+- **Alpha-equivalence of ports**: Consistently renaming local interface ports throughout `Ψ` and the quoted body preserves the meaning of the contextual interface.
+- **Identity is stronger than type or name**: Two distinct external objects that share the same type—or even the same source identifier in different scopes—are **not** the same object. Substitution must preserve every runtime-identity dependency declared in `Ψ`; checking only structural type shape entry by entry is unsound and rejected.
 
-替换表的左侧指代码接口名，右侧指该次构造或接入使用的名字：
+### Substitution Mapping Direction
 
-| 位置 | 例子 | 含义 |
+In every substitution list `[ left = right ]`, the **left-hand side** names the code interface port, and the **right-hand side** names the source or target identifier used at that quotation or splice site:
+
+| Site | Syntax Example | Meaning |
 |---|---|---|
-| expr quote | '[c = a](a + b) | 将源码绑定 a 暴露为接口 c |
-| expr splice | ~[c = w]<code> | 用当前 w 供应接口 c |
-| pattern quote | '[out = inner]<inner> | 将模式导出 inner 暴露为 out |
-| pattern splice | ~[out = found]<pattern> | 匹配成功时引入 found |
+| Expression quotation | `'[c = a](a + b)` | Exposes the source binding `a` as open interface port `c` (while `b` keeps its captured identity). |
+| Expression splice | `~[c = w]<code>` | Supplies the local runtime binding `w` for interface port `c` of `code`. |
+| Pattern quotation | `'[out = inner]<inner>` | Exposes the pattern's internal success binding `inner` under the public output port name `out`. |
+| Pattern splice | `~[out = found]<pattern>` | Introduces a fresh runtime binding named `found` when `pattern` matches. |
 
-映射同时发生，交换两个名字不按文本顺序覆盖。右侧仅为标识符，不接收任意有副作用的表达式；需要先计算实参时，先建立普通 runtime 绑定。
+Normative rules governing substitution lists:
 
-pattern splice 引入新绑定，不对同名旧变量赋值。表达式的两个接口可以映射到同一对象，但随后必须按真实别名、访问和消费关系检查；pattern 的两个独立导出不能无依据合并。
+1. **Simultaneous evaluation**: All entries in `[ ... ]` are interpreted simultaneously, never sequentially from left to right. Swapping two names (`~[left = right, right = left]<code>`) exchanges their bindings cleanly without overwriting `left` before reading it for `right`.
+2. **Identifiers only on the right-hand side**: The right-hand side of `port = target` must be a plain identifier—never an arbitrary expression with computation or side effects. When an expression must be evaluated first, bind it to an ordinary runtime local (`let tmp = compute();`) and then pass `~[port = tmp]<code>`.
+3. **Fresh bindings on pattern splices**: A pattern splice introduces **new** runtime bindings in the success scope; it never assigns into or mutates an existing outer variable that happens to share the same name.
+4. **Aliasing vs. merging**:
+   - In an **expression splice**, two distinct input ports may be mapped to the same runtime identifier (`~[a = x, b = x]<code>`), after which the expanded runtime program is verified against all real aliasing, read/write, and affine consumption rules.
+   - In a **pattern splice**, two distinct output ports must **not** be merged onto the same target identifier without basis; duplicate target names are rejected.
 
-### 默认对应
+### Default Correspondence and Hygiene
 
-默认接入按已经建立的绑定关联进行：引用保留的原绑定、模板授予的接口、pattern 成功上下文，以及 implicit quote 参数提供的对应。
+When an explicit substitution entry is omitted for a port, the compiler resolves it strictly through **established binding correspondences**:
 
-名字在相应接口作用域内用于解析。一旦身份确定，后来出现的同名变量不会自动替换它；相同类型也不提供这种替换依据。对应缺失或有歧义时必须补充显式映射，不能任选一个同型变量。
+1. **Preserved lexical bindings**: Identifiers captured when a quotation is formed retain their original lexical binding identity.
+2. **Template-granted interfaces**: Bindings explicitly granted to a template body via a `quote lambda` contextual interface.
+3. **Pattern success contexts**: Bindings freshly exported on the success path of a matched pattern or paired `< T -| Ψ >` / `< Ψ |- U >` interface.
+4. **`implicit quote` parameters**: Contextual runtime inputs explicitly wired through `implicit quote` parameter declarations.
 
-显式表可以覆盖可替换的接口项，其他项继续使用合法默认对应。固定外部依赖不能凭一个改名伪装成自由端口。
+Hygiene rules for default correspondence:
 
-### 控制与资源
+- **No capture by later shadowing**: Once a binding's identity is fixed in a quotation, declaring a newer local variable with the same name before the splice site never silently redirects the quotation to the newer variable.
+- **No type-directed guessing**: Having a local variable in scope with the same type as an open port never authorizes an implicit connection.
+- **Explicit disambiguation**: If a required port lacks a valid default correspondence or is ambiguous, the user must supply an explicit `~[port = var]` mapping; the compiler never guesses among identically typed locals.
+- **Partial overrides**: An explicit substitution list may override any subset of substitutable open ports while leaving the remaining ports to resolve via their valid default correspondences.
+- **Fixed dependencies stay fixed**: A fixed external dependency captured by lexical provenance cannot be converted into a freely substitutable open port merely by renaming or re-annotating the interface.
 
-替换同时作用于上下文、主体、结果类型和相关控制接口。return、break、continue 的目标不能因接入处恰好有一个同名边界而被重解释。普通表达式 quote（`'(...)`）与模式 quote（`'<...>`）建立封闭控制边界：禁止在 quote 中使用未在 quote 内部闭合的 `return`、`break`、`continue`、`resume` 或指向外层函数的错误／可选传播；quote 内部自行声明的函数、闭包与循环保留各自的控制目标，而未处理的错误行 `!E` 与代数效应行 `#Eff` 必须完整体现在代码结果类型 `R` 中并由接入处检查。
+### Control Boundaries, `unsafe` Propagation (DR-0019), and Resources
 
-**Quote 内的 `unsafe` 边界（DR-0019）**：若 quote 主体内部包含 `unsafe { ... }` 或其他需要不安全上下文的操作，其 `unsafe` 能力必须传播至代码类型（记作 `unsafe < Ψ |- R >`），且在接入点（`~<code_expr>`）必须处于 `unsafe` 函数或 `unsafe { ... }` 块内；普通安全 `comptime fn` 不得借 quote 将 `unsafe` 操作静默注入安全 runtime 函数。
+Substitution acts uniformly across the entire code witness: the runtime context `Ψ`, the quoted body, the result type, dependent type indices, and the control interface.
 
-复制代码值不复制其运行时资源。接入后的别名、移动、读写及清理检查仍以实际绑定为准。默认接入的方便程度不降低这些要求。
+#### Closed Control Boundaries
 
-## 常见示例
+- Control targets for `return`, `break`, and `continue` are never reinterpreted merely because the splice site happens to sit inside a function or loop of the same shape or label.
+- Ordinary expression quotations `'(...)` and pattern quotations `'<...>` establish a **closed control boundary**:
+  - **Forbidden**: Any `return`, `break`, `continue`, or `resume` that is not closed inside the quotation itself, as well as error (`!`) or optional (`?`) propagation targeting an enclosing function outside the quotation.
+  - **Permitted internally**: Functions, closures, and loops declared *inside* the quotation retain their own internal control targets.
+  - **Propagated via result type**: Unhandled error rows `!E` and algebraic effect rows `#Eff` must appear explicitly in the quoted result type `R` (e.g., `< Ψ |- !E #Eff R >`) and are verified normally at the splice site.
 
-### 引用保留原绑定
+#### `unsafe` Boundary Inside Quotations (DR-0019)
 
-~~~flurry
+If a quotation body contains `unsafe { ... }` or any operation requiring an `unsafe` capability, that capability propagates automatically into the contextual code type as `unsafe < Ψ |- R >`:
+
+- Every splice site `~<code_expr>` for an `unsafe < Ψ |- R >` value must itself appear inside an `unsafe` function or an `unsafe { ... }` block.
+- A safe `comptime fn` cannot use quotation to smuggle `unsafe` operations silently into a safe runtime function.
+
+#### Resource Semantics Under Substitution
+
+- Copying or aliasing a quoted code value at compile time never duplicates the runtime resources referenced by its body.
+- After substitution, every runtime binding supplied to the spliced body undergoes full aliasing, move (`Once`), read/write, reachability, and drop-elaboration checking based on actual post-splice control flow (see [Bindings](../resource-management/bindings.md) and [Drop Elaboration](../resource-management/drop-elaboration.md)).
+- The syntactic convenience of default correspondence never relaxes affine ownership or cleanup obligations.
+
+### Interaction Matrix: Ports, Fixed Dependencies, and Substitution Forms
+
+| Binding Origin Inside Quoted Body | Overridable via `~[port = target]`? | Resolved by Default Correspondence? | Behavior Under Outer Shadowing |
+|---|---|---|---|
+| Explicitly declared port in `< port: T \|- R >` | Yes | Only if valid template/pattern/`implicit quote` correspondence exists | Never captured by an unrelated shadowing local |
+| Port exposed via `'[port = src](...)` | Yes | Only if `src` or established correspondence applies | `port` decouples from later shadowing of `src` |
+| Unexported lexical capture in `'(a + b)` | **No** (fixed lexical dependency) | Always binds to original captured identity | Unaffected by later `let b = ...;` |
+| Internal local declared inside `'(do { let tmp = ...; ... })` | **No** (freshened per splice) | Internal scope only | Freshly allocated per splice; never collides with caller's `tmp` |
+| Pattern export in `< T -\| out: U >` | Yes (`~[out = target]<pat>`) | Yes (`~<pat>` introduces fresh `out`) | Always introduces a fresh binding; never assigns to outer `out` |
+
+### Partial Substitution and Disambiguation Rules
+
+When a contextual interface exposes multiple ports—for example `< first: i32, second: i32 |- i32 >`—a splice site may combine explicit overrides with valid default correspondences:
+
+1. Every port explicitly named on the left-hand side of `~[ ... ]` is bound to its named right-hand identifier.
+2. Every remaining substitutable port must have a unique, already-established default correspondence (such as an original lexical binding captured at quotation time, a template-granted binding, or a pattern success binding).
+3. If an explicit substitution list names the same left-hand port twice (e.g., `~[x = a, x = b]<code>`), compilation fails with a duplicate-port error.
+4. If an explicit substitution names a port that does not exist in the code's open interface—or attempts to override a fixed external dependency that was never exposed as a port—compilation fails rather than silently ignoring the entry.
+5. In pattern splices `~[left = target, right = target]<pat>`, assigning two distinct pattern exports to the same target identifier is rejected because pattern outputs cannot be silently merged.
+
+### Algebraic Effects and Error Rows Across Substitution
+
+Substitution never erases or alters the effect or error rows of a quoted body:
+
+- If a quoted expression invokes an algebraic effect `log(x)#` inside `'(...)`, its contextual type is `< x: i32 |- #log i32 >` (or `< x: i32 |- #log void >`), and the splice site must either reside in a function declaring `#log` or enclose the splice in a handler `(~[x = v]<code>)# { log(msg) => ... }`.
+- Similarly, if a quoted expression may fail with `error DecodeErr.Truncated`, its contextual type carries `!DecodeErr`, and the splice site must either propagate `!DecodeErr` or handle it with `(~[...]<code_expr>)! { ... }`.
+- Effect and error rows are checked **after** substitution has instantiated any dependent types mentioned inside the effect or error signatures.
+
+## Common Examples
+
+### Quotation Preserves Original Lexical Binding Identity
+
+Later shadowing does not hijack a binding already captured when the quotation was created:
+
+```flurry
 fn read_original(value: i32) -> i32 {
     const code = '(value + 1i32);
     let value = 100i32;
@@ -70,39 +140,45 @@ fn read_original(value: i32) -> i32 {
 }
 
 test { println("{}", read_original(41i32)); }
-~~~
+```
 
-输出 42。后来的 value 不改变 code 已经记录的形参身份。
+Output: `42`. The shadowing `let value = 100i32` creates a distinct binding identity and does not alter the parameter identity recorded inside `code`.
 
-### 构造时暴露端口，接入时重定向
+### Exposing a Port at Quote Time and Redirecting at Splice Time
 
-~~~flurry
+Use `'[port = src](...)` to turn a lexical reference into an explicitly substitutable interface port, while leaving other captured bindings fixed:
+
+```flurry
 fn redirected(a: i32, b: i32, replacement: i32) -> i32 {
     const code = '[port = a](a + b);
     ~[port = replacement]<code>
 }
 
 test { println("{}", redirected(1i32, 2i32, 40i32)); }
-~~~
+```
 
-输出 42。显式开放的 port 改用 replacement；b 仍使用引用保存的原绑定。
+Output: `42`. The explicitly opened port `port` is redirected to `replacement` (`40i32`), while `b` (`2i32`) continues to refer to its originally captured parameter binding.
 
-### 同时交换接口
+### Simultaneous Port Swapping
 
-~~~flurry
+All mappings in a substitution list take effect at the same time:
+
+```flurry
 fn swapped(left: i32, right: i32) -> i32 {
     const code: < left: i32, right: i32 |- i32 > = '(left - right);
     ~[left = right, right = left]<code>
 }
 
 test { println("{}", swapped(3i32, 10i32)); }
-~~~
+```
 
-输出 7。两个映射同时解释，不会先覆盖 left 再把同一个值赋给 right。
+Output: `7` (`10 - 3`). Because substitution is simultaneous rather than sequential, `left = right` does not overwrite `left` before `right = left` reads it.
 
-### 模板提供默认绑定
+### Default Correspondence Granted by a Template
 
-~~~flurry
+A `template fn` grants an explicit contextual interface to its `quote lambda` body so callers can write clean bodies without manual substitution boilerplate:
+
+```flurry
 template fn with_adjusted(
     value: i32,
     quote lambda body: < adjusted: i32 |- i32 >,
@@ -114,38 +190,143 @@ template fn with_adjusted(
 fn doubled use with_adjusted { adjusted * 2i32 }
 
 test { println("{}", doubled(20i32)); }
-~~~
+```
 
-输出 42。模板明确授予 adjusted，因此正文和 splice 之间已有合法对应，无需重复写同名映射。
+Output: `42`. Because `with_adjusted` explicitly grants `adjusted: i32` to `body`, the template body and `~<body>` share a valid default correspondence.
 
-### 缺失上下文被拒绝
+### Preserving Dependent Context Order During Substitution
 
-~~~flurry
+When a later port's type depends on an earlier binding's runtime identity, substitution updates both the binding and the dependent type together:
+
+```flurry
+struct Handle where quote owner: lift *u32 {
+    tag: u32,
+}
+
+fn verify_pair(
+    owner: *u32,
+    handle: Handle<owner>,
+) -> u32 {
+    const read_tag: < ctx_owner: *u32, item: Handle<ctx_owner> |- u32 > = '(item.tag);
+    ~[ctx_owner = owner, item = handle]<read_tag>
+}
+```
+
+Substituting `ctx_owner = owner` transforms `Handle<ctx_owner>` into `Handle<owner>`, which matches `handle`'s exact runtime-dependent type. Supplying a `Handle<other_owner>` associated with a different `*u32` would be rejected even though both owners have type `*u32`.
+
+### Rejected: Missing Context Supply
+
+The following standalone example is rejected:
+
+```flurry
 fn missing() -> i32 {
     const code: < needed: i32 |- i32 > = '(needed);
     ~<code>
 }
-~~~
+```
 
-接口中的虚拟 needed 不会自己成为 runtime 值。接入处没有供应，程序被拒绝。
+The virtual port `needed: i32` in the contextual interface does not materialize a runtime value on its own. Because the splice site supplies no binding for `needed`, compilation fails.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected: Arbitrary Expression on Substitution Right-Hand Side
 
-C 预处理宏按 token 替换，Rust 声明宏有其卫生规则；它们都不直接提供本篇带类型的 runtime 上下文替换接口。C++ 模板和 Zig comptime 可以显式传递生成所需信息，但不能据此省略 Flurry 对对象身份的检查。[Rust 宏卫生](https://doc.rust-lang.org/reference/macros-by-example.html#hygiene)
+The following standalone example is rejected:
 
-## 运行时实现设计引导
+```flurry
+fn bad_rhs(x: i32) -> i32 {
+    const code: < port: i32 |- i32 > = '(port * 2i32);
+    ~[port = x + 1i32]<code>
+}
+```
 
-替换在编译时完成，目标程序操作实际供应的对象。普通形参可以建立新鲜绑定，但指针目标和依赖对象不能随形参改名而变成新对象。
+The right-hand side of a substitution entry must be an identifier, not an expression (`x + 1i32`). Bind the expression first (`let next = x + 1i32;`) and then splice with `~[port = next]<code>`.
 
-代码接入后若需要清理，仍按实际路径执行。某个接口项未被正文使用，不足以证明与之关联的资源责任可以消失。
+### Rejected: Splicing `unsafe` Code in a Safe Function (DR-0019)
 
-## 编译器实现引导
+The following standalone example is rejected:
 
-1. 以稳定身份区分接口端口、局部绑定、固定外部依赖与全局声明。
-2. 从默认关系和显式表建立一次同时替换，诊断重复或歧义目标。
-3. 沿上下文依赖次序检查各项，不对多个未知片段做无依据的自由排列。
-4. 为接入代码的内部局部变量分配新鲜身份；固定声明保持原来源。
-5. 将同一替换作用于主体、结果、依赖及控制接口。
-6. 以生成后的实际访问关系重新检查资源和效果。
+```flurry
+fn safe_entry(ptr: *i32) -> i32 {
+    const read_ptr: unsafe < p: *i32 |- i32 > = '(unsafe { p.* });
+    ~[p = ptr]<read_ptr>
+}
+```
 
-上下文替换的程序状态义务由程序验证与资源规则处理。PTC 只处理其中属于类型命题的部分，不能充当任意绑定、内存有效性或控制流的求解器。
+Because `read_ptr` carries the `unsafe` capability prefix, splicing it inside `safe_entry` without an enclosing `unsafe { ... }` block or `unsafe fn` declaration is rejected.
+
+### Rejected: Aliasing Two Affine Ports to the Same Resource
+
+Mapping two expression ports to the same runtime identifier is syntactically valid at substitution time, but post-splice affine move checking still enforces `Once`:
+
+```flurry
+struct Token { id: u32 }
+
+fn consume(t: Token) -> u32 { t.id }
+
+fn double_move(tok: Token) -> u32 {
+    const both: < a: Token, b: Token |- u32 > = '(consume(a) + consume(b));
+    ~[a = tok, b = tok]<both>
+}
+```
+
+Here `Token` is move-by-default (`Once`, not `Copy`). Mapping both `a` and `b` to `tok` produces `consume(tok) + consume(tok)`, which is rejected by post-splice move analysis because `tok` is consumed twice.
+
+### Rejected: Turning a Fixed Lexical Capture into an Open Port by Re-Annotation
+
+```flurry
+fn fixed_not_free(a: i32, b: i32) -> i32 {
+    const captured = '(a + b);
+    const widened: < port: i32 |- i32 > = captured;
+    ~[port = b]<widened>
+}
+```
+
+`captured` bound both `a` and `b` as fixed lexical dependencies rather than exposing `a` via `'[port = a](a + b)`. Re-annotating `captured` cannot disguise a fixed dependency as a freely substitutable port.
+
+### Rejected: Duplicate Pattern Export Targets
+
+```flurry
+fn merge_outputs(pair: Tuple<i32, i32>) -> i32 {
+    const pat: < Tuple<i32, i32> -| left: i32, right: i32 > = '<(left, right)>;
+    let ~[left = same, right = same]<pat> = pair;
+    same
+}
+```
+
+Pattern splices introduce fresh independent bindings for every exported port. Mapping both `left` and `right` onto `same` is rejected rather than silently dropping one output or merging them.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **C**: Preprocessor macros perform textual token replacement without lexical scope, binding identity, or typed contexts.
+- **Rust**: Declarative macros provide syntactic hygiene rules over token trees, rather than first-class typed runtime contexts `< Ψ |- R >` with simultaneous dependent substitution ([Rust Macro Hygiene](https://doc.rust-lang.org/reference/macros-by-example.html#hygiene)).
+- **C++ and Zig**: C++ templates and Zig `comptime` can pass compile-time values and types explicitly into generated code, but do not model ordered runtime-dependent binding contexts `Ψ` with explicit object-identity preservation across quote and splice boundaries.
+
+## Runtime Implementation Guidance
+
+All context substitution resolves completely at compile time; the compiled runtime program operates directly on the actual objects supplied at each splice site:
+
+- Ordinary parameters and local variables inside a spliced body receive fresh runtime storage identities upon each instantiation.
+- Pointer targets and runtime-identity-dependent objects never become "new" objects merely because a port was renamed during substitution.
+- Cleanup obligations follow actual post-splice execution paths. The mere fact that a quoted body never reads an interface port does not prove that an affine resource associated with that port can skip cleanup.
+
+## Compiler Implementation Guidance
+
+The compiler processes contexts and substitutions in six structured steps:
+
+1. **Identity Classification**: Assign distinct, stable internal identities to substitutable interface ports, internal local bindings, fixed external runtime dependencies, and global declarations.
+2. **Simultaneous Map Construction**: Combine valid default correspondences with explicit `[ port = target ]` entries into a single simultaneous substitution map, diagnosing duplicate entries, missing ports, and ambiguous targets.
+3. **Order-Respecting Context Check**: Check each entry of `Ψ` in dependency order from left to right. Never freely reorder multiple unknown context fragments without formal basis.
+4. **Freshening Internal Locals**: Allocate fresh internal identities for every local variable declared inside the spliced body while preserving the original provenance of fixed outer declarations.
+5. **Uniform Application**: Apply the same simultaneous substitution across the body, the result type, dependent type arguments, and the control interface (while preserving closed control boundaries and `unsafe` marks).
+6. **Post-Splice Re-Verification**: Re-run aliasing, move/initialization, reachability, drop-elaboration, error-row, and effect-row verification on the concrete post-splice access graph.
+
+Program-state obligations arising from context substitution belong to the program verification and resource-management layers. Propositional Type Constraints (PTC) handle only the type-level propositions involved and must never act as a general solver for arbitrary bindings, memory validity, or control flow.
+
+## Related Specifications
+
+- [CMTT Overview](index.md)
+- [Quotation and Generation Stages](quotation-and-stages.md)
+- [Pattern Code and Quoted Arms](patterns-and-arms.md)
+- [`Any`, `any`, and Evidence for Code Splicing](any-and-code-evidence.md)
+- [Parameterized Code, Templates, and Rule Splicing](quote-functions-and-templates.md)
+- [Runtime-Dependent Types](../type/runtime-dependent-type.md)
+- [Bindings](../resource-management/bindings.md)

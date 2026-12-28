@@ -1,65 +1,109 @@
-# 类型身份与类型关系
+# Type Identity and Type Relations
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/type-identity.md)
 
-两个值在内存里长得一样，不代表它们属于同一个类型。Flurry 采用名义类型系统（nominal type system），以声明而非结构决定身份。类型身份使程序能够区分位置与速度、句柄与计数，以及碰巧具有相同字段的两个声明。
+## Overview
 
-Flurry 同时允许计算类型。比较计算结果时，需要知道结果本身的身份，也需要知道哪些计算仍以可观察的范式保留。
+Two values having identical bit layouts in memory does not mean they belong to the same type. Flurry uses a **nominal type system**: type identity is determined by declarations and their semantic arguments, not by accidental structural resemblance. Nominal identity allows programs to keep domain concepts strictly separated—distinguishing positions from velocities, file handles from raw integer counts, and two independently declared structs that happen to have the same fields.
 
-## 语法
+At the same time, Flurry supports first-class compile-time type computation. Comparing computed types therefore requires answering two questions cleanly: what is the identity of an evaluated type result, and which type applications remain preserved as observable **normal-form heads** rather than being unfolded?
 
-~~~text
-typealias_def -> typealias id (<parameter*>)? = expr
-newtype_def -> newtype id (<parameter*>)? = expr
+## Syntax
+
+The primary declarations and type-forming expressions that establish or reference type identity are:
+
+```text
+typealias_def                -> typealias id (<parameter*>)? = expr
+newtype_def                  -> newtype id (<parameter*>)? = expr
 normal_form_head_application -> expr<argument*>
-application -> expr(argument*)
-for_type -> for<parameter*> expr
-~~~
+application                  -> expr(argument*)
+for_type                     -> for<parameter*> expr
+```
 
-尖括号应用与普通调用的完整约定见[纯性与范式](../comptime/purity-and-normal-form.md)。
+The complete semantics governing angle-bracket normal-form applications (`expr<...>`) versus ordinary compile-time calls (`expr(...)`) are specified in [Purity and Normal Form](../comptime/purity-and-normal-form.md).
 
-## 正式定义
+## Formal Definition
 
-### 身份来源
+### Sources of Type Identity
 
-| 类型来源 | 身份规则 |
+Every type term in Flurry derives its identity from one of six well-defined sources:
+
+| Type Source | Identity Rule |
 |---|---|
-| 独立 struct、enum、union 声明 | 各有声明身份；字段或变体相同不自动相等 |
-| 同一参数化声明的应用 | 按同一声明及其语义参数比较；参数中的运行时依赖遵循对象 identity |
-| typealias | 目标类型的另一个名字；不增加身份 |
-| newtype | 独立身份；保持底层类型本体的大小、对齐及合法值编码 |
-| 普通纯类型工厂调用 | 按普通编译时执行与缓存模型取得结果；复用同一调用的结果 |
-| 保留的范式应用 | 保留可观察的头与实参；不展开头的函数体来化简应用 |
+| Independent `struct`, `enum`, or `union` declaration | Each declaration introduces a distinct nominal identity; identical fields or variants never make two declarations equal. |
+| Applications of the same parameterized declaration | Compared by declaration identity together with semantic equality of their arguments; runtime-dependent arguments are compared by runtime object identity (`quote` / `lift`). |
+| `typealias` | A transparent name for the target type; introduces **no** new identity. |
+| `newtype` | Introduces a **distinct nominal identity** while preserving the underlying type's direct size, alignment, and valid value encoding. |
+| Ordinary pure type-factory call (`F(args)`) | Evaluated under the standard compile-time execution and memoization model; identical semantic calls reuse the same result. |
+| Preserved normal-form application (`H<args>`) | Retains its observable head `H` and arguments `args`; the compiler **never** unfolds the body of `H` to simplify or equate the application with another type. |
 
-参数比较必须采用参数所属语义域的等式。两个运行时对象当前内容一样，不足以替换对象 identity；两个形状表达式拼写不同，也不必因此不等。
+#### Semantic Domain Equality for Arguments
 
-范式应用不因函数体返回某个参数，就与该参数建立类型关系。别名指向该应用时也遵守这一规则；alias 的透明性只消除别名本身。
+When comparing arguments of parameterized declarations or normal-form heads, the compiler uses the equality relation of each argument's own semantic domain—not raw source spelling and not transient runtime contents:
 
-元组也遵循这条规则。`Tuple` 通过 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;` 集中绑定：例如 `Tuple<u32, bool>` 将两个元素类型收集为一个 `meta.List<Type>` 输入，并保留 `Tuple` 的范式头。用于字段访问、解构和布局的元素结构视图不能替代这个类型身份，也不能通过展开头或虚构函数体方程建立类型相等关系。
+- **Runtime-dependent arguments:** Two distinct runtime objects that currently happen to hold equal numeric values do **not** share identity and cannot be substituted for one another in type equality.
+- **Compile-time value arguments:** Two compile-time shape expressions with different source spellings (for example, `2 + 2` and `4`, or two expressions proven equal by PTC) denote the same semantic argument and compare equal.
 
-括号不会因目标域是 Type 就构造类型：`(u32, bool)` 是包含两个 Type 值的 tuple，不能代替 `Tuple<u32, bool>`。单元素类型写作 `Tuple<u32>`，空 tuple 类型写作 `Tuple<>`；`(u32)` 只是分组，`(u32,)` 和 `()` 是值。tuple 值的构造与模式解构继续使用括号。
+#### Normal-Form Heads Never Unfold
 
-普通类型工厂按执行结果比较：不同工厂或不同输入可能得到同一个类型。因此不能仅凭普通调用的函数名不同断言结果不等，也不能从结果相等反推输入相等。普通执行的这些性质不构成展开范式应用的依据。
+A preserved normal-form application never acquires type equality with one of its arguments merely because its head's body returns that argument. For instance, if `Identity<T>` is a normal-form head whose body returns `T`, `Identity<u32>` is **not** equal to `u32`.
 
-for<parameter*> expr 是纯编译时函数的简写。它描述参数到结果的计算，调用和类型关系仍遵循相应纯函数与范式规则；不能由这个简写引入另一套运行时多态交付机制。
+This rule holds transparently through `typealias`: if `typealias MyId = Identity<u32>;`, resolving `MyId` removes only the alias layer and yields `Identity<u32>`, never `u32`. Alias transparency eliminates only the alias itself.
 
-### 五种不同的问题
+#### Tuples Follow the General Normal-Form Rule
 
-| 关系 | 它回答什么 | 不会自动给出什么 |
+Tuple types have no special-case language rule for identity; they obey the exact same normal-form head mechanism as user-defined heads. `Tuple` is bound centrally in the built-in layer as:
+
+```flurry
+pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;
+```
+
+Accordingly:
+
+- `Tuple<u32, bool>` collects its element types into a normal compile-time `meta.List<Type>` argument and retains `Tuple` as its normal-form head.
+- Internal compiler views used for field projection (`.0`, `.1`), pattern destructuring, and memory layout do **not** replace `Tuple`'s nominal/normal-form identity, nor may the compiler establish type equalities by unfolding `Tuple` or inventing synthetic body equations.
+- **Parentheses do not construct tuple types**, even when the surrounding context expects a `Type`:
+  - `(u32, bool)` is a **tuple value** containing two `Type` values, **not** a substitute for `Tuple<u32, bool>`.
+  - A single-element tuple type is written `Tuple<u32>`; the empty tuple type is written `Tuple<>`.
+  - `(u32)` is parenthesized grouping; `(u32,)` and `()` are tuple values.
+  - Constructing and pattern-matching tuple *values* continues to use parentheses (`(1, true)`).
+
+#### Ordinary Type Factories Are Compared by Result, Not by Call Syntax
+
+Ordinary compile-time type factories (`F(x)`) are compared by their evaluated result:
+
+- Two different factories (or the same factory called with different inputs) may evaluate to the exact same type.
+- Therefore, the compiler must **never** conclude `F(A) != G(B)` merely because `F` and `G` have different names, nor conclude `A == B` merely because `F(A) == F(B)` (non-injective factories are legal).
+- Because ordinary calls evaluate to their results, their result-based equality never justifies unfolding a normal-form head application (`H<x>`).
+
+#### `for<parameter*> expr` Type Shorthand
+
+`for<parameter*> expr` is syntactic shorthand for a pure compile-time function type/expression mapping parameters to a result. Its application and type relations strictly follow the corresponding pure compile-time function and normal-form rules; this shorthand does **not** introduce a separate runtime polymorphism or dynamic dispatch delivery mechanism.
+
+### Five Distinct Type Relations
+
+Flurry separates five relations that are frequently conflated in informal discussions. Satisfying one relation never automatically grants the consequences of another:
+
+| Relation | What It Answers | What It Does **Not** Automatically Grant |
 |---|---|---|
-| 相等 | 是否同一个语义类型 | 一段任意转换程序 |
-| 匹配 | 受检项是否满足此模式，并产生哪些绑定 | 工厂的通用逆函数 |
-| 相容 | 当前检查能否接受这一描述 | 相等、传递闭包或表示相同 |
-| 子类型 | 是否满足已定义的方向性接纳关系 | 对所有类型构造子的协变规则 |
-| 转换 | 怎样把源值交给目标要求 | 源与目标相等、原存储身份保留 |
+| **Equality (`==`)** | Do these two terms denote the exact same semantic type? | An arbitrary user-defined conversion routine between unrelated types |
+| **Matching** | Does a scrutinee type satisfy a type pattern, and what bindings does it produce? | A general inverse function for arbitrary type factories |
+| **Compatibility** | Can the current check accept this type description (e.g., involving `Any`)? | Type equality, transitivity across distinct concrete types, or identical layout |
+| **Subtyping (`<:`)** | Does the source satisfy a formally defined directional acceptance relation toward the target? | Automatic covariance across every type constructor or container |
+| **Conversion** | How is a value of the source type transformed or re-tagged to meet the target requirement? | Source/target equality, or preservation of original storage identity |
 
-Any 与两个不同类型分别相容，不能借助传递性把那两个类型合并。字段集合包含、错误行包含以及成员能力满足也不能相互代替。
+Two concrete non-implications illustrate why this separation is mandatory:
 
-## 常见示例
+1. **Compatibility is not transitive:** `Any` is compatible with `u32`, and `Any` is compatible with `str`, yet `u32` and `str` are neither equal nor compatible with each other.
+2. **Structural inclusion does not substitute across domains:** Having a superset of struct fields, a subset of an error row, or satisfying a trait's member requirements are three separate contracts that cannot be interchanged.
 
-先用调用结果观察 alias 与 newtype 的区别：
+## Common Examples
 
-~~~flurry
+### Nominal Structs, `typealias`, and `newtype`
+
+The following program demonstrates how independent structs, aliases, and newtypes behave across function boundaries:
+
+```flurry
 struct UserId {
     value: u32,
 }
@@ -76,19 +120,25 @@ fn show_user(id: UserId) {
 }
 
 test {
-    let customer = CustomerId { value: 7 }
+    let customer = CustomerId { value: 7 };
     show_user(customer);
 
     let archived = (UserId { value: 8 }).as(ArchivedUserId);
     show_user(archived.as(UserId));
 }
-~~~
+```
 
-输出为 `user 7`、`user 8`。alias 构造的值直接满足参数要求；newtype 值先显式回到目标类型。把 `OrderId { value: 7 }` 直接传给 `show_user` 则是静态错误，即使字段完全相同。
+Output: `user 7`, then `user 8`.
 
-纯工厂的结果还可以用编译时检查直接比较：
+- `CustomerId` is a `typealias` for `UserId`, so a value constructed through `CustomerId` directly satisfies `show_user`.
+- `ArchivedUserId` is a `newtype`, so passing it to `show_user` requires an explicit `.as(UserId)` conversion.
+- Passing `OrderId { value: 7 }` directly to `show_user` is a static type error, despite having the exact same `value: u32` field layout.
 
-~~~flurry
+### Pure Type Factories and Compile-Time Identity Assertions
+
+Pure compile-time factories reuse memoized results for semantically equal inputs, which can be verified directly inside a `comptime` block:
+
+```flurry
 pure comptime fn PairOf(T: Type) -> Type {
     struct Pair {
         first: T,
@@ -110,16 +160,18 @@ comptime {
 }
 
 test {
-    let pair: SecondPair = FirstPair { first: 4, second: 6 }
+    let pair: SecondPair = FirstPair { first: 4, second: 6 };
     println("pair: {}, {}", pair.first, pair.second);
 }
-~~~
+```
 
-相同纯调用复用同一结果，因而跨两个 alias 的赋值成立。`PairOf(f32)` 使用不同字段类型，不能复用该实例。
+Because `PairOf(u32)` is pure and memoized, `FirstPair` and `SecondPair` denote the exact same nominal `Pair` instance, so assigning a `FirstPair` value to a `SecondPair` binding succeeds without conversion. `PairOf(f32)` receives a distinct semantic argument and produces a distinct type.
 
-并非所有类型工厂都对输入保持单射：
+### Non-Injective Type Factories
 
-~~~flurry
+Type factories are not required to be injective with respect to their inputs:
+
+```flurry
 pure comptime fn StorageFor(T: Type) -> Type {
     u32
 }
@@ -127,34 +179,148 @@ pure comptime fn StorageFor(T: Type) -> Type {
 comptime {
     assumes StorageFor(i32) == StorageFor(f32);
 }
-~~~
+```
 
-两个不同输入都得到 `u32`。因此从结果相等逆推出 `i32 == f32` 会产生错误结论。对保留范式的合法观察见[类型模式](type-patterns.md)。
+Both `StorageFor(i32)` and `StorageFor(f32)` evaluate to `u32`. Inverting `StorageFor(i32) == StorageFor(f32)` to deduce `i32 == f32` would be unsound. When a program genuinely needs to observe and extract type arguments from a constructed type, it must use a preserved normal-form head and [Type Patterns](type-patterns.md).
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Tuple Type vs. Tuple Value of Types
 
-Rust 的 type alias 和 C++ alias 都提供已有类型的名称，这可以直接帮助理解 Flurry 的 typealias。建立隔离接口的类型则需要另一种声明；Flurry 的 newtype 还明确保持直接表示关系。[Rust type alias](https://doc.rust-lang.org/reference/items/type-aliases.html)、[C++ alias](https://eel.is/c++draft/temp.alias)
+Parentheses form tuple values; `Tuple<...>` forms tuple types:
 
-C 的 typedef 同样不是独立包装类型；Zig 的类型计算则是理解“执行得到类型”的近邻。两者都不能用来推导 Flurry 保留范式的匹配规律；相关基础对照见[总览](index.md#与-rust--zig--c--c-的关键差异)。
+```flurry
+-- Valid: `Tuple<u32, bool>` is a type (a value of type `Type`).
+typealias FlaggedCount = Tuple<u32, bool>;
 
-## 运行时实现设计引导
+-- Valid: `(u32, bool)` is a runtime/comptime tuple value of type `Tuple<Type, Type>`.
+const TwoTypes: Tuple<Type, Type> = (u32, bool);
 
-名义身份用于编译时区分接口，不要求每个值携带一个类型编号。newtype 的直接表示契约允许表示复用；其调用入口和资源操作仍须独立确定。
+-- Rejected: `(u32, bool)` is a value of type `Tuple<Type, Type>`, not a `Type`.
+-- fn bad(x: (u32, bool)) {} -- Compile error!
+```
 
-跨接口传递一个 newtype 值时，检查的顺序是目标接口要求、允许的转换、目标交付表示。不要先擦除身份，再从比特宽度倒推某个接口可用。
+### Preserved Normal-Form Head Does Not Unfold
 
-当程序需要在编译会话、包或版本边界之外标识具体类型（例如错误限定类型标签或未来稳定的二进制接口）时，Flurry 使用独立的 128 位 Merkle 摘要（见 [Type ID（不稳定）](type_id.md)）。这属于 ABI 级摘要身份，与编译期的语义类型相等判断保持正交。
+```flurry
+pure comptime fn Wrapped<T: Type> -> Type {
+    T
+}
 
-## 编译器实现引导
+typealias WrappedU32 = Wrapped<u32>;
 
-建议把语义身份、头形状来源、表示描述分开保存。身份等式可以交给共享等式层；头形状必须保留其适用对象和来源，不应沿所有语义等式无条件传播。
+comptime {
+    -- `Wrapped<u32>` preserves the normal-form head `Wrapped` and does NOT unfold to `u32`.
+    assumes WrappedU32 == Wrapped<u32>;
+    assumes WrappedU32 != u32;
+}
+```
 
-比较算法：
+Compare ordinary pure type factories (`expr(...)`) against preserved normal-form heads (`expr<...>`) side by side:
 
-1. 消解 alias；目标为范式应用时保留该项，目标为普通纯调用时按执行与有效缓存取得结果。
-2. 对名义项先比较声明身份，再比较适用的参数。
-3. 对具有正式构造规律的类型项应用其等式；只对明确自由且单射的构造子反推参数。
-4. 对剩余项请求 PTC 证明，或对具有执行语义的待求值项在阶段允许时继续计算；不展开范式头的函数体来建立类型等式。
-5. 无法证明相等时保留未决；只有不等证据才能断言不等。
+| Property | Ordinary Pure Factory (`F(x)`) | Preserved Normal-Form Head (`H<x>`) |
+|---|---|---|
+| **Equality strategy** | Compared by evaluated result | Compared by head identity `H` and semantic arguments `x` |
+| **Body unfolding during equality** | Evaluates body (memoized) to obtain result | **Never** unfolds body to establish type equality |
+| **Injectivity** | May be non-injective (`StorageFor(i32) == StorageFor(f32)`) | Head preserves arguments; pattern matching can observe `x` directly |
+| **Transparency through `typealias`** | Alias resolves to evaluated result | Alias resolves to `H<x>`, preserving head `H` |
 
-哈希是索引工具，不是等式证明。含符号参数的项不能因为当前哈希键不同而永久判为不等。递归比较需要成对访问记录；访问过一个项只防止重复工作，不能凭此证明无条件相等。
+### `for<parameter*> expr` Shorthand Follows Pure Comptime Function Rules
+
+`for<parameter*> expr` provides concise notation for a pure compile-time function mapping parameters to a result type without introducing a separate runtime polymorphism mechanism:
+
+```flurry
+typealias PairBuilder = for<T: Type> Tuple<T, T>;
+
+comptime {
+    assumes PairBuilder<u32> == PairBuilder<u32>;
+    assumes PairBuilder<u32> != PairBuilder<i32>;
+}
+```
+
+Applications of `PairBuilder` follow the exact same pure compile-time function and normal-form identity laws as explicitly declared functions.
+
+### Non-Transitivity of `Any` Compatibility
+
+Because compatibility is distinct from equality, two concrete types that are both compatible with `Any` never become equal or compatible with each other:
+
+```flurry
+fn accept_any(value: Any) -> bool {
+    true
+}
+
+fn check_distinct_types() {
+    -- Both `u32` and `bool` are individually compatible with `Any`:
+    let a = accept_any(42u32);
+    let b = accept_any(true);
+
+    -- Rejected: compatibility with `Any` does NOT make `u32` and `bool` equal or interchangeable.
+    -- let bad: u32 = true; -- Compile error!
+}
+```
+
+### Identity Comparison Decision Matrix
+
+The table below summarizes how the equality checker resolves pairs of type terms across all six identity sources:
+
+| Left Term | Right Term | Comparison Rule | Result |
+|---|---|---|---|
+| `typealias A = T` | `T` | Unwrap alias `A` to `T`, then compare `T == T` | Equal (`True`) |
+| `newtype N = T` | `T` | Compare nominal declaration identities (`N` vs. `T`) | Distinct (`False`), despite identical layout |
+| `struct A { x: u32 }` | `struct B { x: u32 }` | Compare nominal declaration identities (`A` vs. `B`) | Distinct (`False`) |
+| `PairOf(2 + 2)` | `PairOf(4)` | Evaluate pure factory with semantically equal compile-time inputs | Equal (`True`) via memoized result |
+| `Identity<u32>` | `u32` | Preserved normal-form head `Identity` never unfolds | Distinct (`False`) |
+| `NodeIndex<a.ref>` | `NodeIndex<b.ref>` | Compare runtime dependency identity (`a.ref` vs. `b.ref`) | Distinct (`False`) unless proven identical runtime object |
+| `StorageFor(i32)` | `StorageFor(f32)` | Evaluate ordinary pure factory (`u32 == u32`) | Equal (`True`), does **not** imply `i32 == f32` |
+| Symbolic `T` | Symbolic `U` | Query PTC; without equality/inequality proof, leave pending | `Unknown` (never assumed distinct from hash mismatch) |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust and C++ aliases:** Rust `type` aliases and C++ `using` aliases create transparent names for existing types, closely matching Flurry's `typealias`. Creating an isolated nominal interface requires a separate declaration; Flurry's `newtype` provides nominal separation while formally guaranteeing direct underlying representation. See [Rust Reference: Type Aliases](https://doc.rust-lang.org/reference/items/type-aliases.html) and [C++ Draft: Alias Declarations](https://eel.is/c++draft/temp.alias).
+- **C `typedef`:** C's `typedef` introduces an alias rather than a distinct wrapper type, matching `typealias` rather than `newtype`.
+- **Zig computed types:** Zig's compile-time type-returning functions resemble Flurry's ordinary pure type factories (`F(args)`). Neither C nor Zig has an equivalent to Flurry's preserved normal-form heads (`H<args>`) and their non-unfolding matching discipline. See [Type System Overview: Key Differences](index.md#key-differences-from-rust-zig-c-and-c).
+
+## Runtime Implementation Guide
+
+Nominal identity is a compile-time interface separation tool; it does **not** require tagging runtime values with runtime type numbers.
+
+Because `newtype` guarantees direct underlying representation, code generation may reuse the exact byte layout, calling-convention register class, and value encoding of the underlying type. However, method entry points, trait implementations, and resource operations (`Drop`, `Clone`, etc.) for the `newtype` remain resolved independently against the `newtype`'s nominal identity.
+
+When lowering a value across an interface boundary involving a `newtype`, follow this strict order:
+
+1. Check the target interface's nominal requirements.
+2. Validate the explicit conversion rule authorizing the transition.
+3. Lower to the target delivery representation.
+
+Never erase nominal identity early and attempt to reconstruct interface compatibility from bit width or field layout.
+
+When a program requires a stable concrete type identifier across compilation sessions, packages, or version boundaries—such as error-qualified type tags or future stable binary interfaces—Flurry provides an orthogonal 128-bit Merkle digest (see [Type ID (Unstable)](type_id.md)). That digest is an ABI-level identity and remains completely separate from compile-time semantic type equality.
+
+## Compiler Implementation Guide
+
+Store **semantic identity**, **head-shape provenance**, and **layout representation** as separate data structures:
+
+- Semantic equality lives in the shared equality/equivalence layer.
+- Head-shape observations (which normal-form head produced a term) must keep track of the exact subject term and provenance; do **not** blindly propagate head shapes across arbitrary semantic equalities.
+
+Implement type equality comparison in five ordered stages:
+
+1. **Resolve aliases:** Unwrap `typealias` definitions. If the target is a normal-form application (`H<args>`), preserve it intact; if the target is an ordinary pure factory call (`F(args)`), evaluate or retrieve its valid memoized result.
+2. **Compare nominal declarations:** For nominal items (`struct`, `enum`, `union`, `newtype`, and nominal normal-form heads), compare declaration identity first, then compare semantic arguments pairwise in their respective domains.
+3. **Apply constructor laws:** For built-in type constructors with formal equational laws (such as error/effect rows or function types), apply their defined equivalences. Invert argument equality **only** for constructors proven free and injective.
+4. **Query PTC or resume evaluation:** For remaining symbolic terms, request a proof from PTC or resume evaluation of reducible ordinary calls when the current stage allows it. Never unfold a normal-form head's body to establish equality.
+5. **Preserve undecidable results:** When equality cannot be proved, leave the goal `Unknown` (pending); assert `!=` **only** when concrete refutation evidence exists (such as distinct nominal declaration identities or disjoint constructors).
+
+**Hashing and recursion safeguards:**
+
+- **Structural hashes are indexing accelerators, never equality proofs:** Terms containing symbolic parameters must never be permanently declared unequal solely because their current hash keys differ.
+- **Visited-pair recursion guards:** Recursive type comparisons must track visited `(left, right)` pairs to guarantee termination on cyclic definitions (for example, comparing two pointer-recursive structs `struct ListA { next: ?*ListA }` and `struct ListB { next: ?*ListB }`). Encountering a previously visited pair prevents infinite recursion; for nominal declarations, declaration identity is still checked up front (`ListA != ListB`), and revisiting a pair is treated coinductively only where the governing type construct's semantics permit—never as an unconditional shortcut to equality.
+- **No synthetic special cases for built-in heads:** Built-in normal-form heads such as `Tuple` and `Array` follow the exact same equality, head-preservation, and argument-domain comparison rules as user-defined `pure comptime fn<...> -> Type` heads. Compiler layout or field-projection views over `Tuple` never bypass normal-form identity or invent synthetic body equalities.
+
+### Summary of Five Separate Relations in Implementation
+
+| Compiler Query | Return Type | Must Never Be Collapsed Into |
+|---|---|---|
+| `types_equal(A, B)` | `True` / `False` / `Unknown` | Compatibility or layout size equality |
+| `match_type_pattern(scrutinee, pat)` | `(Status, Bindings, Provenance, Residuals)` | General factory inversion |
+| `is_compatible(A, B)` | `Compatible` / `Incompatible` / `Unknown` | Transitive equality |
+| `is_subtype(Sub, Super)` | `(SubtypingStatus, CoercionPlan)` | Unconditional constructor covariance |
+| `plan_conversion(Src, Dst)` | Explicit conversion/cast sequence | Equality or storage-identity preservation |

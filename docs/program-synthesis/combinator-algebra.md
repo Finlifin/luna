@@ -1,45 +1,55 @@
-# Combinator 代数与流融合合成
+# Combinator Algebra and Stream Fusion Synthesis
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/program-synthesis/combinator-algebra.md)
 
-迭代与数据流管线常以组合子链表达，例如对数据源连续施加 `map`、`filter`、`filter_map`、`take`、`skip`、`flat_map` 后再经 `fold` 或 `collect` 汇聚结果。若把每个组合子都物化为独立中间集合或堆分配状态机，既会带来额外内存分配，又会破坏数据局部性。
+## Overview
 
-**组合子融合（deforestation）的目标，是在严格保持元素序、副作用轨迹、短路时机与 `Once`/`Drop` 资源守恒的前提下，将多层组合子管线等价归约为单遍无中间分配的执行计划；任何无法证明等价或超出预算的情形，必须无条件保留合法基准执行。**
+Iteration and data-processing pipelines are naturally expressed as chains of composable stream combinators—applying sequences of `map`, `filter`, `filter_map`, `take`, `skip`, and `flat_map` to a data source before consuming the result with `fold` or `collect`. If each stage were materialized naively as an intermediate collection or a heap-allocated state machine, pipelines would suffer redundant heap allocations, extra copy traffic, and degraded cache locality.
 
-本文定义 Flurry 组合子代数的双正交语言机制、流 IR、等价融合重写律、资源清理契约及 `Unknown` 安全回退边界，衔接[运行时纯度](../resource-management/runtime-purity.md)、[代数效应与直接传值](../algebraic-effect-and-delimited-continuation/direct-passing.md)、[自动清理](../resource-management/drop-elaboration.md)与 [CMTT 模式与臂组合](../cmtt/patterns-and-arms.md)。
+**The goal of combinator fusion (deforestation) is to reduce multi-stage combinator pipelines into semantically equivalent, single-pass execution plans with zero intermediate allocations—while strictly preserving element order, observable side-effect traces, short-circuit timing, and `Once`/`Drop` resource conservation. Whenever equivalence cannot be proved or the search budget is exhausted, the compiler unconditionally preserves the legal baseline execution.**
 
----
-
-## Flurry 中的双正交融合机制
-
-Flurry 不引入特设的流上下文子类型系统，而是通过两套正交的通用语言机制实现零开销组合子融合：
-
-1. **机制 A：`inline fn` + 推送式单次效应 `#emit_item<T>`**
-   - 依托 `builtin.protocols.iterator` 中的 `#emit_item<Item>` 与 `inline fn` direct passing：上游通过 `emit_item<T>(val)#` 向内联处理器逐元素推送，下游在 `expr# { emit_item<T>(x) => ... }` 中同帧处理。
-   - 经内联与融合优化后，整条管线压平为单重循环与局部状态变量，无中间 `Vec`、无堆闭包、无虚表分派。
-2. **机制 B：CMTT 配对模式与表达式组合子（`meta.patterns` + `meta.code`）**
-   - 利用模式代码 `< T -| Ψ >` 与表达式代码 `< Ψ |- U >` 在编译期按单洞规则拼装单一内层 `match` 骨架，支撑阶段化过滤-映射及 Tier 2 解析组合子（如 `parser_protocol`）。
+This specification defines Flurry's two orthogonal language mechanisms for fusion, the structured stream combinator IR, verified fusion rewrite laws (`CF-R1` through `CF-R6`), resource-cleanup invariants, and the `Unknown` fallback boundary. It builds directly on [Runtime Purity](../resource-management/runtime-purity.md), [Direct Passing for Algebraic Effects](../algebraic-effect-and-delimited-continuation/direct-passing.md), [Drop Elaboration](../resource-management/drop-elaboration.md), and [CMTT Patterns and Arm Composition](../cmtt/patterns-and-arms.md).
 
 ---
 
-## 流组合子 IR
+## Two Orthogonal Fusion Mechanisms in Flurry
 
-编译器合成层（`bitvec_opt::combinator_fusion`）将静态可分析的流管线表示为纯结构化 DAG / 管线 IR（`CombinatorExpr`），涵盖以下 10 类算子，并统一提供确定性的 Lisp S-expression `Display`：
+Rather than introducing a special-purpose stream-subtyping hierarchy or hard-coded iterator magic in the type system, Flurry achieves zero-overhead combinator fusion through two orthogonal, general-purpose language mechanisms:
 
-| 算子 | 语义角色 | 阶段与结构说明 |
+1. **Mechanism A: `inline fn` + Push-Based One-Shot Algebraic Effect `#emit_item<T>`**
+   - Built on `#emit_item<Item>` from `builtin.protocols.iterator` combined with `inline fn` direct passing: an upstream producer pushes items one by one via `emit_item<T>(val)#`, and each downstream stage intercepts them in the same stack frame via `expr# { emit_item<T>(x) => ... }`.
+   - Because the effect handler is guaranteed one-shot and statically known at the inline site, inlining and fusion flatten the entire multi-stage pipeline into a single tight loop with local scalar/register state—requiring **no intermediate `Vec`**, **no heap-allocated closure environments**, and **no dynamic vtable dispatch**.
+2. **Mechanism B: CMTT Paired Pattern and Expression Combinators (`meta.patterns` + `meta.code`)**
+   - Combines contextual pattern code `< T -| Ψ >` with contextual expression code `< Ψ |- U >` at compile time under Flurry's single-hole composition discipline to assemble a single fused inner `match` skeleton.
+   - This staged mechanism powers compile-time filter-map pipelines and Tier 2 parser combinator protocols (such as `parser_protocol`) without runtime combinator tree traversal.
+
+| Dimension | Mechanism A (`inline fn` + `#emit_item<T>`) | Mechanism B (CMTT `meta.patterns` + `meta.code`) |
 |---|---|---|
-| `Source(id, elem_ty)` | 有界元素输入源 | 管线起点，产生确定序列 $[x_0, x_1, \dots, x_{n-1}]$ |
-| `Map(f, s)` | 逐元素变换 | 对上游每个元素施加 `f`，按原顺序发射 |
-| `Filter(p, s)` | 条件保留 | 仅当 `p(x) == true` 时向下游发射 `x`；否则丢弃并执行清理 |
-| `FilterMap(fm, s)` | 融合转换与过滤 | 对 `x` 求值 `fm(x): ?Out`；`y?` 发射 `y`，`null` 跳过 |
-| `Take(n, s)` | 前缀截断 | 最多放行前 `n` 个上游元素，达到 `n` 后立即短路终止上游 |
-| `Skip(n, s)` | 前缀跳过 | 丢弃前 `n` 个上游元素（含必要的 `Once`/`Drop` 清理），后续元素原样透传 |
-| `Zip(a, b)` | 同步配对 | 逐对拉取 `(a_i, b_i)`，任一侧耗尽即停并清理未消费侧 |
-| `FlatMap(f, s)` | 嵌套展平 | 对每个上游元素展开内层流 `f(x)` 并按序拼接 |
-| `Fold(init, step, s)` | 终端单遍折叠 | 从初始状态 `init` 开始逐元素更新累加器并返回终值 |
-| `Collect(s)` | 终端收集 | 将流中全部输出元素按序收集为目标序列 |
+| **Primary domain** | Runtime push-stream pipelines (`map`, `filter`, `take`, `fold`, `collect`) | Compile-time staged pattern/parser combinators and fused `match` synthesis |
+| **Fusion mechanism** | Direct-passing one-shot effect inlining + combinator rewrite laws | Staged code/pattern splicing into a unified residual `match` |
+| **Runtime overhead** | Single stack frame, local loop registers, zero heap allocation | Zero combinator objects at runtime; residual code is plain Flurry control flow |
+| **Safety boundary** | One-shot direct passing + `Once`/`Drop` reverse-order cleanup | Hygienic CMTT context typing (`Ψ`) and exhaustiveness checking |
 
-典型 S-expression 输出格式：
+---
+
+## Stream Combinator IR
+
+Within the compiler's synthesis layer (`bitvec_opt::combinator_fusion`), statically analyzable stream pipelines are represented as a structured DAG / pipeline IR (`CombinatorExpr`) covering ten canonical operators. Every `CombinatorExpr` has a deterministic Lisp-style S-expression `Display` representation for inspection, differential testing, and regression snapshots:
+
+| Operator | Semantic Role | Stage, Pull/Push, and Resource Contract |
+|---|---|---|
+| `Source(id, elem_ty)` | Bounded element input source | Pipeline origin producing a deterministic element sequence $[x_0, x_1, \dots, x_{n-1}]$ of type `elem_ty`. |
+| `Map(f, s)` | Element-wise transformation | Applies `f` to every element emitted by `s` and forwards `f(x)` downstream in exact source order. |
+| `Filter(p, s)` | Conditional retention | Evaluates predicate `p(x)`; forwards `x` downstream iff `p(x) == true`, otherwise drops `x` and executes its full `Drop` cleanup. |
+| `FilterMap(fm, s)` | Fused transform-and-filter | Evaluates `fm(x): ?Out`; forwards `y` on `y?`, skips and cleans up intermediates on `null`. |
+| `Take(n, s)` | Prefix truncation | Forwards at most the first `n` elements emitted by `s`; upon reaching `n`, immediately short-circuits and terminates `s` without pulling further elements. |
+| `Skip(n, s)` | Prefix discarding | Consumes and discards the first `n` elements of `s` (running full `Once`/`Drop` cleanup on every discarded item), then forwards all remaining elements verbatim. |
+| `Zip(a, b)` | Lockstep pairing | Pulls pairs `(a_i, b_i)` in lockstep; terminates as soon as either stream is exhausted and cleans up any unconsumed buffered element or live stream state on the other side. |
+| `FlatMap(f, s)` | Nested stream flattening | For each upstream element `x`, expands the inner stream `f(x)` and emits its elements in exact sequential order before advancing `s`. |
+| `Fold(init, step, s)` | Terminal single-pass fold | Initializes an accumulator with `init`, applies `step(acc, x)` to each surviving element in order, and returns the final accumulator. |
+| `Collect(s)` | Terminal materialization | Collects all surviving output elements in order into the target destination container. |
+
+### Canonical S-Expression Format
 
 ```text
 (combinator-pipeline
@@ -50,50 +60,88 @@ Flurry 不引入特设的流上下文子类型系统，而是通过两套正交�
     (fold (init 0) (op sum))))
 ```
 
+Keeping the S-expression textual form canonical and deterministic allows rewrite traces, fusion certificates, and regression fixtures to be compared cleanly across compiler builds.
+
 ---
 
-## 已验证的融合重写律（CF-R1 .. CF-R6）
+## Verified Fusion Rewrite Laws (`CF-R1` – `CF-R6`)
 
-每一条融合律均附带显式证明证书（`CombinatorJustification`），并严格守卫**副作用顺序、短路语义与 `Once`/`Drop` 清理**：
+Every fusion rewrite applied by the synthesizer must carry an explicit proof certificate (`CombinatorJustification`). Each law strictly preserves **side-effect ordering**, **short-circuit behavior**, and **`Once`/`Drop` resource conservation**:
 
-| 法则编号 | 融合变换 | 必须满足的形式化前提与资源边界 |
+| Law ID | Rewrite Transformation | Formal Preconditions and Resource Boundaries |
 |---|---|---|
-| **CF-R1**（`map-map` 融合） | `Map(g, Map(f, s))` $\to$ `Map(g ∘ f, s)` | 在推送式单次直接恢复（one-shot direct passing）下恒成立：逐元素执行 `let t = f(x); g(t)` 与未融合的推送轨迹完全一致，严格保留每步 `f` 紧跟 `g` 的副作用顺序与中间值 `t` 的所有权移交 |
-| **CF-R2**（`filter-filter` 融合） | `Filter(q, Filter(p, s))` $\to$ `Filter(p && q, s)` | 依赖短路合取 `p(x) and q(x)`：当 `p(x)` 为 `false` 时绝不求值 `q(x)`，确保 `q` 的副作用与前置条件只在 `p(x)` 成立时触发 |
-| **CF-R3**（`map-filter` / `filter-map` 融合） | `Filter(p, Map(f, s))` $\to$ `FilterMap(x => let y = f(x); if p(y) { y? } else { null }, s)`；`Map(g, FilterMap(fm, s))` $\to$ `FilterMap(x => fm(x) match { y? => g(y)?, null => null }, s)`；`Filter(p, FilterMap(fm, s))` $\to$ `FilterMap(x => fm(x) match { y? if p(y) => y?, _ => null }, s)` | 当 `y = f(x)` 被 `p(y)` 拒绝且 `y` 含 `Once`/`Drop` 资源时，融合后的 `null` 分支**必须插入完整 `Drop` 析构**，不得泄漏或重复释放 |
-| **CF-R4**（`take` / `skip` 融合与交换） | `Take(n, Map(f, s))` $\to$ `Map(f, Take(n, s))`；`Take(m, Take(n, s))` $\to$ `Take(min(m, n), s)`；`Skip(0, s)` $\to$ `s`；`Skip(m, Skip(n, s))` $\to$ `Skip(m + n, s)`；`Take(0, s)` 满足无须拉取副作用源时直接返回空流 | **关键边界**：`Take(n, Map(f, s))` 仅在 `Map` 之后无滤除操作且 `Take` 置于 `Map` 外侧时才可内推为 `Map(f, Take(n, s))`——因为原语义最多只对前 `n` 个元素求值 `f`！相反，**绝不可**将 `Take(n, Filter(p, s))` 错推为 `Filter(p, Take(n, s))`（二者语义不等价） |
-| **CF-R5**（单遍 `Fold` / `Collect` 去森林化） | `Fold(init, step, stages(Source))` $\to$ `FusedLoop(Source, stages, Fold(init, step))`（`Collect` 同理） | 将多层 `Map`/`Filter`/`FilterMap`/`Take`/`Skip`/`FlatMap` 折叠进单一状态机循环，零中间集合；`Take(n)` 与 `Skip(k)` 维护精确计数寄存器并在达到上限时立即 `break` |
-| **CF-R6**（短路退出与 `Once` 清理守恒） | 下游在 `#emit_item` 处理臂中 `break`、`return`、`!` 传播错误或 `Take(n)` 提前结束 | 上游生产者与被跳过/过滤的中间值在每条正常与提前退出路径上，按逆构造次序执行精确清理；含 `Once` 元素的流禁止复制或二次消费同一项 |
+| **CF-R1** (`map-map` fusion) | `Map(g, Map(f, s))` $\to$ `Map(g ∘ f, s)` | Always sound under one-shot push direct passing: evaluating `let t = f(x); g(t)` per element produces the exact same interleaved side-effect trace (`f(x_0), g(t_0), f(x_1), g(t_1), ...`) as the unfused push pipeline while transferring ownership of each intermediate `t` directly to `g`. |
+| **CF-R2** (`filter-filter` fusion) | `Filter(q, Filter(p, s))` $\to$ `Filter(p and q, s)` | Relies strictly on short-circuit conjunction `p(x) and q(x)`: whenever `p(x)` returns `false`, `q(x)` is **never** evaluated, preserving both `q`'s observable side effects and any preconditions on `x` established by `p(x)`. |
+| **CF-R3** (`map-filter` / `filter-map` fusion) | `Filter(p, Map(f, s))` $\to$ `FilterMap(x => let y = f(x); if p(y) { y? } else { null }, s)` <br> `Map(g, FilterMap(fm, s))` $\to$ `FilterMap(x => fm(x) match { y? => g(y)?, null => null }, s)` <br> `Filter(p, FilterMap(fm, s))` $\to$ `FilterMap(x => fm(x) match { y? if p(y) => y?, _ => null }, s)` | Whenever a mapped value `y = f(x)` or extracted value `y` is rejected by `p(y)` and holds `Once`/`Drop` resources, the fused `null` branch **must execute complete `Drop` destruction** on `y`—neither leaking resources nor double-dropping them. |
+| **CF-R4** (`take` / `skip` fusion and commutation) | `Take(n, Map(f, s))` $\to$ `Map(f, Take(n, s))` <br> `Take(m, Take(n, s))` $\to$ `Take(min(m, n), s)` <br> `Skip(0, s)` $\to$ `s` <br> `Skip(m, Skip(n, s))` $\to$ `Skip(m + n, s)` <br> `Take(0, s)` $\to$ empty stream (only when `s` requires no observable initialization side effects) | **Critical boundary:** `Take(n, Map(f, s))` may push `Take` inside `Map` **only** because `Map` never drops elements—so the original pipeline evaluates `f` on at most the first `n` elements of `s`. By contrast, `Take(n, Filter(p, s))` must **never** be rewritten to `Filter(p, Take(n, s))`, as the two are semantically inequivalent. |
+| **CF-R5** (single-pass `Fold` / `Collect` deforestation) | `Fold(init, step, stages(Source))` $\to$ `FusedLoop(Source, stages, Fold(init, step))` (and analogously for `Collect`) | Collapses arbitrary chains of `Map`, `Filter`, `FilterMap`, `Take`, `Skip`, and `FlatMap` into one single-pass state-machine loop with zero intermediate collections. `Take(n)` and `Skip(k)` maintain exact counter registers and execute an immediate `break` upon reaching the limit `n`. |
+| **CF-R6** (short-circuit exit and `Once` cleanup conservation) | Downstream `#emit_item` handler exits early via `break`, `return`, `!` error propagation, or `Take(n)` saturation | On every normal and early-exit path, the upstream producer state and any skipped, filtered, or in-flight intermediate values are cleaned up in **strict reverse construction order**. Streams carrying `Once` elements forbid duplicating or consuming any element more than once. |
 
-### 禁止的非法变换（反例清单）
+### Step-by-Step Walkthrough of a Fused Pipeline
 
-- **禁止 `Take` 越过 `Filter`**：`Take(2, Filter(is_even, [1, 2, 3, 4]))` 产出 `[2, 4]`，而 `Filter(is_even, Take(2, [1, 2, 3, 4]))` 仅产出 `[2]`。
-- **禁止 `Skip` 越过 `Filter`**：`Skip(1, Filter(is_even, [1, 2, 4]))` 产出 `[4]`，而 `Filter(is_even, Skip(1, [1, 2, 4]))` 产出 `[2, 4]`。
-- **禁止改变 `Map` 副作用与 `Take(0)` 的求值语义**：当源产生器本身具有可见初始化副作用时，融合不得静默删除源头建立步骤。
-- **禁止对含不可证明纯度/多发恢复（multi-shot）的效应处理器执行线性直通合并**：一旦处理器不满足单次 direct-passing 或纯度前提，必须退出融合。
+Consider the pipeline `Take(8, Filter(gt_zero, Map(add_one, Source("xs"))))` consumed by `Fold(0, sum)`:
+
+1. **Apply `CF-R3` (`map-filter`):** Combine `Filter(gt_zero, Map(add_one, ...))` into a single `FilterMap` stage that computes `let y = x + 1; if y > 0 { y? } else { null }`, eliminating intermediate emission between `map` and `filter`.
+2. **Check `CF-R4` boundary:** Notice `Take(8, FilterMap(...))` sits *outside* a filtering stage. The optimizer **refuses** to push `Take(8)` past `FilterMap` because filtered-out elements must not count toward the 8-element limit.
+3. **Apply `CF-R5` (`Fold` deforestation):** Fuse `Source("xs")`, `FilterMap`, `Take(8)`, and `Fold(0, sum)` into one loop maintaining `var remaining: usize = 8` and `var acc: i64 = 0`.
+4. **Apply `CF-R6` (exit cleanup):** When `remaining == 0`, the loop immediately executes `break`, running reverse-order cleanup on the source cursor without pulling element `i + 1`.
+
+### Side-Effect and Resource Trace Equivalence Table
+
+The table below traces concrete invocation sequences and `Drop` events on input `[1, 2, 3, 4]` to illustrate why valid laws preserve exact traces while illegal commutes diverge:
+
+| Pipeline Expression | Unfused Push Event Trace | Fused Plan Event Trace | Valid? |
+|---|---|---|---|
+| `Map(g, Map(f, [1, 2]))` | `f(1), g(f(1)), f(2), g(f(2))` | `f(1), g(f(1)), f(2), g(f(2))` (`CF-R1`) | Yes — identical interleaved order |
+| `Filter(q, Filter(p, [1, 2]))` (`p(1)=false, p(2)=true`) | `p(1), drop(1), p(2), q(2), emit(2)` | `p(1), drop(1), p(2), q(2), emit(2)` (`CF-R2`) | Yes — `q(1)` skipped via short-circuit `and` |
+| `Filter(p, Map(f, [1, 2]))` (`p(f(1))=false`) | `f(1), p(y1), drop(y1), f(2), p(y2), emit(y2)` | `f(1), p(y1), drop(y1), f(2), p(y2), emit(y2)` (`CF-R3`) | Yes — `drop(y1)` mandatory on `null` branch |
+| `Take(2, Map(f, [1, 2, 3]))` | `f(1), emit, f(2), emit, break` | `f(1), emit, f(2), emit, break` (`CF-R4`) | Yes — `3` is never pulled or mapped |
+| `Take(2, Filter(is_even, [1, 2, 3, 4]))` | `is_even(1), is_even(2), emit(2), is_even(3), is_even(4), emit(4), break` | Pushing `Take` inside yields only `[2]` (`is_even(1), is_even(2), emit(2), break`) | **No** — forbidden illegal rewrite |
+
+### Prohibited Illegal Transformations (Counterexample Checklist)
+
+The synthesizer explicitly forbids the following unsound rewrites:
+
+1. **Never push `Take` past `Filter`:**
+   - `Take(2, Filter(is_even, [1, 2, 3, 4]))` produces `[2, 4]`.
+   - `Filter(is_even, Take(2, [1, 2, 3, 4]))` produces only `[2]`.
+2. **Never push `Skip` past `Filter`:**
+   - `Skip(1, Filter(is_even, [1, 2, 4]))` produces `[4]`.
+   - `Filter(is_even, Skip(1, [1, 2, 4]))` produces `[2, 4]`.
+3. **Never drop observable source initialization in `Take(0)` or reorder `Map` side effects:**
+   - If constructing or opening `Source` performs an observable side effect (such as logging, acquiring a handle, or mutating shared state), `Take(0, s)` must not silently erase the source setup step.
+   - Transforming a push-stream `Map(g, Map(f, s))` into two sequential batch passes (`all f`, then `all g`) would change side-effect interleaving from `[f0, g0, f1, g1]` to `[f0, f1, g0, g1]` and is strictly prohibited when `f` or `g` has observable effects.
+4. **Never perform linear direct-passing fusion across unproved-purity or multi-shot effect handlers:**
+   - If a handler can resume its continuation zero, two, or more times (multi-shot delimited continuation), collapsing stages into a single linear frame violates continuation capture semantics and must abort fusion.
 
 ---
 
-## 等价验证与 `Unknown` 安全回退
+## Equivalence Verification and `Unknown` Safe Fallback
 
-组合子融合器对每个候选融合计划验证四项不变量：
+Before committing any fused plan, the combinator synthesizer verifies four mandatory invariants:
 
-1. **输出值等价**：融合计划与未融合参考求值器产出的元素序列或折叠终值逐项相等；
-2. **可观察事件轨迹等价**：对每个谓词/变换函数记录的副作用事件序列（调用对象、次数与先后顺序）严格逐事件一致；
-3. **截断与跳过精确性**：`Take(n)`、`Skip(k)` 与 `Zip` 在空流、越界长度、长度不等及提前终止时触发完全相同的拉取次数；
-4. **资源守恒**：每个 `Once` 元素恰好被转移给下游或析构一次，净泄漏与二次消费计数恒为 0。
+1. **Output value equivalence:** The fused execution plan and the unfused reference evaluator produce element-by-element identical output sequences (for `Collect`) or identical final values (for `Fold`).
+2. **Observable event trace equivalence:** The ordered log of side-effecting events triggered by every predicate, transform, and source step—recording callee identity, invocation count, and chronological order—matches event for event.
+3. **Truncation and skip pull-count exactness:** `Take(n)`, `Skip(k)`, and `Zip(a, b)` execute the exact same number of upstream pulls across empty streams, out-of-range counts (`n > len`), unequal-length `Zip` inputs, and early short-circuit exits.
+4. **Resource conservation:** Every `Once` item produced by the source is either transferred to the downstream consumer exactly once or destructed via `Drop` exactly once; both net leak count and double-consumption count are identically `0`.
 
-当满足以下任意条件时，融合器返回 `CombinatorFusionOutcome::FallbackBaseline(reason)` 并保留未融合的合法基准计划：
+### Safe Fallback (`CombinatorFusionOutcome::FallbackBaseline`)
 
-- 超过 `CombinatorBudget`（重写步数或管线深度上限）；
-- 含非单次恢复处理器、不透明外部效应或未证明终止的 `FlatMap` 嵌套边界；
-- 差分或结构证明检查未通过（报告反例输入并拒绝候选）。
+Whenever any of the following conditions occurs, the synthesizer returns `CombinatorFusionOutcome::FallbackBaseline(reason)` and retains the unmodified, legal baseline execution plan:
+
+| Fallback Reason | Triggering Condition | Preserved Baseline Guarantee |
+|---|---|---|
+| **Budget exhausted** | Rewrite steps or nested combinator depth exceeds `CombinatorBudget`. | Unfused pipeline executes with deterministic compile time. |
+| **Non-one-shot handler** | Downstream handler captures a multi-shot continuation (`resume` invoked `!= 1` time). | Full delimited continuation cloning/resumption semantics preserved. |
+| **Opaque external effect** | Stage invokes an unanalyzed external effect or FFI call outside direct-passing purity bounds. | Exact inter-stage effect ordering and barriers preserved. |
+| **Unbounded `FlatMap` boundary** | Inner stream generator has unproved resource or termination boundary incompatible with frame flattening. | Inner stream lifecycle and cleanup execute per baseline protocol. |
+| **Verification counterexample** | Structural proof or bounded differential checker finds an input where value, trace, pull count, or `Once` drop count diverges. | Candidate rejected with counterexample record; baseline emitted unconditionally. |
 
 ---
 
-## Flurry 语言接口与正反例
+## Flurry Language Interface and Valid / Rejected Examples
 
-### 正例：推送式 `#emit_item` 单遍融合管线
+### Valid Example: Push-Based `#emit_item` Single-Pass Fusion Stage
 
 ```flurry
 use builtin.Type;
@@ -112,7 +160,7 @@ where
     producer()# {
         emit_item<In>(item) => {
             transform(item) match {
-                out? => emit_item<Out>(out)#;,
+                out? => emit_item<Out>(out)#,
                 null => {},
             }
         },
@@ -120,9 +168,98 @@ where
 }
 ```
 
-内联展开后，上游 `producer` 的元素循环与 `transform` 的过滤映射合并为单一栈帧内的单遍循环；若 `item` 或中间值携带 `Once`/`Drop` 资源，在 `null` 分支自动触发析构。
+When `push_filter_map` is composed with a terminal `fold` consumer:
 
-### 负例：违反 `Once` 单次消费契约（编译期拒绝）
+```flurry
+pub inline fn fold_stream(
+    init: Acc,
+    producer: %c1 fn() -> #emit_item<T> void,
+    step: %c2 fn(Acc, T) -> Acc,
+) -> Acc
+where
+    T: Type,
+    Acc: Type,
+    c1: Type.vars.Closure,
+    c2: Type.vars.Closure,
+{
+    var acc = init;
+    producer()# {
+        emit_item<T>(item) => {
+            acc = step(acc, item);
+        },
+    }
+    acc
+}
+```
+
+After direct-passing inlining and fusion:
+
+- The upstream `producer` loop, `transform` filter-map, and `fold_stream` accumulator update collapse into a single loop in one stack frame with zero heap allocation.
+- If `item` (or any intermediate created inside `transform`) carries `Once`/`Drop` resources, the `null => {}` arm automatically executes full drop elaboration before the next iteration begins.
+
+### Valid Example: Short-Circuit `push_take` with Exact `Once`/`Drop` Cleanup (`CF-R6`)
+
+```flurry
+use builtin.Type;
+use builtin.iterator.emit_item;
+
+pub inline fn push_take(
+    limit: usize,
+    producer: %c fn() -> #emit_item<T> void,
+) -> #emit_item<T> void
+where
+    T: Type,
+    c: Type.vars.Closure,
+{
+    if limit == 0usize {
+        return;
+    }
+    var remaining = limit;
+    producer()# {
+        emit_item<T>(item) => {
+            emit_item<T>(item)#;
+            remaining = remaining - 1usize;
+            if remaining == 0usize {
+                -- Early exit unwinds the upstream producer frame in reverse
+                -- construction order without pulling any further elements.
+                return;
+            }
+        },
+    }
+}
+```
+
+When `remaining` hits `0usize`, `return` aborts the one-shot handler immediately: the already-forwarded `item` has been transferred cleanly downstream, any live local handles inside `producer` are destructed in reverse construction order, and element `limit + 1` is never pulled.
+
+### Valid Example: Mechanism B — Staged CMTT Pattern-Expression Arm Fusion
+
+In Mechanism B, a compile-time combinator pairs a contextual pattern `< In -| x: Mid >` with a contextual expression `< x: Mid |- Out >` to synthesize a single residual `match` arm with zero runtime combinator wrappers:
+
+```flurry
+use meta.code;
+use meta.patterns;
+
+-- Conceptually splices a pattern stage `< In -| x: Mid >` and a pure mapping
+-- expression `< x: Mid |- Out >` into a single staged matcher at compile time.
+pub pure comptime fn fuse_match_stage(
+    pat: < In -| x: Mid >,
+    body: < x: Mid |- Out >,
+) -> < scrutinee: In |- ?Out >
+where
+    In: Type,
+    Mid: Type,
+    Out: Type,
+{
+    '(scrutinee match {
+        ~<pat> => ~<body>,
+        _ => null,
+    })
+}
+```
+
+Because `fuse_match_stage` operates entirely at compile time using typed CMTT quotation `'(...)` and splices `~<...>`, the generated runtime code contains only a flat `match` expression—no heap closures, no trait objects, and no intermediate combinator structs.
+
+### Rejected Example 1: Violating the `Once` Single-Consumption Contract
 
 ```flurry
 use std.string.String;
@@ -136,9 +273,16 @@ where
     producer()# {
         emit_item<String>(owned) => {
             emit_item<String>(owned)#;
-            -- 编译错误：`owned` 具有仿射 `Once` 契约，移出后禁止再次消费
+            -- Compile error: `owned` obeys the affine `Once` contract
+            -- and cannot be consumed a second time after moving out.
             emit_item<String>(owned)#;
         },
     }
 }
 ```
+
+Because `String` is affine (`Once`) rather than `Copy`, forwarding `owned` to `emit_item<String>(owned)#` moves it out on the first line; the second emission is statically rejected at compile time.
+
+### Rejected Example 2: Unsound Fusion Across a Multi-Shot Effect Boundary
+
+If a pipeline stage invokes a non-inline, multi-shot effect capable of resuming its continuation multiple times, the compiler does **not** reject valid Flurry source code—instead, the fusion pass rejects the **fusion candidate** and returns `FallbackBaseline`, preserving the exact multi-shot continuation semantics without corrupting `Once` linearity or handler state.

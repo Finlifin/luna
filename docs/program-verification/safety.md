@@ -1,17 +1,27 @@
-# 安全等级
+# Safety Tiers
 
-系统编程语言需要在安全保证与底层控制之间取得平衡。传统的二分法——要么全部安全、要么允许一切——无法同时满足应用层的可靠性需求和内核层的精确控制需求。因此，Flurry 为函数和代码块提供三个安全等级，每个等级对应不同的静态检查强度和使用场景。等级之间有明确的边界规则，从而在同一代码库中共存。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/program-verification/safety.md)
 
-## safe（默认）
+Systems programming demands both strong compile-time safety guarantees and exact low-level hardware control. A rigid binary choice—either restricting the entire codebase to a single safe subset or abandoning static enforcement everywhere—cannot simultaneously satisfy high-reliability application logic and kernel or driver internals. Flurry resolves this tension by providing **three explicit safety tiers** for functions and code blocks (`safe`, `unsafe`, and `verified`), each with well-defined static checking strength, clear boundary rules, and seamless coexistence inside a single codebase.
 
-不加任何关键字标注的函数和块处于 safe 等级，这是日常编程的默认选择。
+| Safety Tier | Keyword | Static Checking Carrier | Primary Guarantees | Typical Use Cases |
+| --- | --- | --- | --- | --- |
+| **`safe`** (default) | *(none)* | Normalized IR | Affine ownership (`Once`), pointer reachability, explicit algebraic effect checking, contract-checked calls | Everyday application logic, standard libraries, parsers, compiler passes |
+| **`unsafe`** | `unsafe` | Explicit opt-out boundary | Programmer-maintained invariants; audited opt-in gates (`unsafe { ... }`, `unsafe impl`) | Syscalls, drivers, FFI, allocators, lock-free containers, low-level hot loops |
+| **`verified`** | `verified` | Concrete host pipeline IIR | Full OSL + SMT behavioral and heap proofs (`requires`/`ensures`/`outcomes`/`invariant`/`decreases`) | Cryptography, kernel critical paths, allocator proofs, financial state machines |
 
-safe 代码受到以下静态保证：
+---
 
-- **仿射类型**：源自线性逻辑，仿射类型通过限制值的使用次数来防止资源泄漏和重复释放。非 `Copy` 值至多消耗一次；满足契约的观察可以重复，清理兑现剩余责任。
-- **可达性分析**：指针必须在其指向数据的生命周期内使用，防止悬垂指针。
-- **副作用追踪**：通过效应系统显式标注函数的副作用，编译器对效应传播进行静态检查。
-- **检查位置**：safe 的全部检查在 normalized IR 上完成，包含隐式清理和调用契约。
+## `safe` (Default)
+
+Functions and blocks written without a safety modifier belong to the `safe` tier. It is the default tier for everyday application, library, and compiler development.
+
+`safe` code enforces the following static guarantees:
+
+- **Affine types (`Once`)**: Grounded in linear logic, affine ownership prevents resource leaks and double-frees by ensuring that every non-`Copy` value is consumed at most once. Observations that satisfy memory-view contracts may repeat safely, while deterministic cleanup fulfills all remaining drop obligations on every exit path.
+- **Reachability analysis**: Pointers and borrowed views may be dereferenced only while their target storage remains live and reachable, ruling out dangling pointers and use-after-free bugs.
+- **Side-effect tracking**: The algebraic effect system makes computational effects explicit in function signatures, and the compiler statically verifies effect propagation and handling.
+- **Checking carrier**: Every `safe` obligation is verified on **normalized IR**, covering implicit drop/cleanup paths as well as call-site and callee memory contracts.
 
 ```flurry
 fn process(data: *Config) -> String {
@@ -19,72 +29,175 @@ fn process(data: *Config) -> String {
 }
 ```
 
+In this `safe` function, the compiler statically checks that `data` is readable for the duration of the call, that `data.name.clone()` respects its memory-effect and allocator contracts, and that the returned `String` transfers clean ownership to the caller.
+
+```flurry
+-- Rejected in `safe`: consuming an affine (non-Copy) handle twice
+fn double_close(handle: FileHandle) {
+    close_file(handle);
+    -- Compile error: `handle` has already been moved
+    close_file(handle);
+}
+```
+
+---
+
 ## `unsafe`
 
-在函数或代码块上标注 `unsafe`，显式 opt-out 编译器的部分静态检查：
+Annotating a function or block with `unsafe` explicitly opts out of specific compiler-enforced static checks so low-level operations can be expressed directly:
 
 ```flurry
 unsafe fn raw_memcpy(dst: *u8, src: *u8, len: usize) {
-    -- 指针算术、无边界检查的访问等底层操作
+    -- Pointer arithmetic, unchecked memory copies, and other low-level operations
 }
 
 fn safe_wrapper(dst: *u8, src: *u8, len: usize) {
-    -- 调用 unsafe 函数需要在 unsafe 块内
+    -- Calling an unsafe function requires an explicit unsafe block
     unsafe {
         raw_memcpy(dst, src, len);
     }
 }
 ```
 
-`unsafe` 的合理使用场景：
+### Appropriate Uses of `unsafe`
 
-- 系统调用和驱动接口
-- FFI（与 C 库交互）
-- 特定数据结构的底层实现（如锁无关的并发容器）
-- 性能敏感的内部路径
+- System calls, memory-mapped I/O, and hardware driver interfaces
+- Foreign Function Interface (FFI) boundaries with C or platform ABIs
+- Low-level data structure internals (for example, slab allocators or lock-free concurrent containers)
+- Tight, performance-critical internal kernels where bounds or layout invariants are upheld manually
 
-**原则**：`unsafe` 不意味着"无规则"。开发者有责任在 `unsafe` 边界处手动维护那些编译器不再强制执行的不变量，并通过文档说明。`verified` 等级可以通过相应证明交付这些不变量。
+### Core Discipline
 
-接口也可以把不变量交给实现者。[unsafe trait](../traits/declarations.md#实现者承担的不变量) 要求实现者通过 `unsafe impl` 或 `unsafe derive` 明确承担义务。方法主体中的不安全操作仍须遵守函数与块的边界。
+**`unsafe` does not mean "no rules."** Opting out of automatic enforcement shifts responsibility from the compiler to the author: developers must manually uphold every memory, aliasing, alignment, and lifetime invariant at the `unsafe` boundary and document those invariants clearly for auditors and callers. When stronger assurance is required, the `verified` tier provides a formal path to prove and deliver those same invariants.
 
-除直接的裸指针解引用、FFI 与 `unsafe fn` 外，以下语言与标准库边界同样受 `unsafe` 门禁保护：
+### `unsafe trait` Boundaries
 
-- **目标指令集特性（`^attrs.compilation.target_feature`，DR-0017）**：启用目标基线之外 ISA 特性的函数可声明为安全 `fn`，但调用点若未静态满足 `callee.features ⊆ caller.features ∪ target.baseline_features`，必须放入 `unsafe { ... }` 块中（由调用方承担硬件特性探测责任）；禁止将该类函数安全转换为普通安全函数指针，禁止与 `^attrs.compilation.inline_always` 混用，且编译器按目标架构白名单在编译期校验特性名。
-- **显式栈池契约（`std.runtime.StackPool`，DR-0018）**：`StackPool` 为 `pub unsafe trait`，实现者须保证 `acquire_stack(*self, min_bytes) -> &self !StackPoolErr StackSlot` 交付独占、对齐、未释放且带溢出保护或已证明栈界的执行栈，并通过 `&self` 可达性防止栈槽或逃逸续体活过池本身；无保护页 `BoundedStackPool` 在后端机器级栈界证明尚未落地前须以 `unsafe fn` 构造，而 `GuardedStackPool` 在无法建立硬件 `PROT_NONE` 保护页时必须返回 `StackPoolErr.GuardPageSetupFailed`，绝不静默降级为无保护页堆内存。
+Interfaces can also delegate invariants to implementers rather than callers. An [`unsafe trait`](../traits/declarations.md#implementer-assumed-invariants) declares obligations that the compiler cannot verify from method signatures alone; implementers explicitly assume those obligations by writing `unsafe impl` or `unsafe derive`. Declaring an `unsafe impl` does **not** turn its method bodies into implicit `unsafe` blocks—any unsafe operation inside a method body still requires an explicit `unsafe { ... }` block or `unsafe fn` modifier.
+
+```flurry
+pub unsafe trait AlignedBlock {
+    fn base_addr(*self) -> usize;
+    fn alignment(*self) -> usize;
+}
+
+pub struct PageBuffer {
+    addr: usize,
+}
+
+-- Implementer explicitly assumes the alignment invariant via `unsafe impl`
+unsafe impl AlignedBlock for PageBuffer {
+    fn base_addr(*self) -> usize {
+        self.addr.*
+    }
+
+    fn alignment(*self) -> usize {
+        4096usize
+    }
+}
+```
+
+### Additional Language and Standard Library `unsafe` Gates
+
+Beyond direct raw pointer manipulation, FFI calls, and `unsafe fn` invocations, Flurry protects two critical hardware and runtime boundaries with `unsafe` gates:
+
+- **Target ISA feature attributes (`^attrs.compilation.target_feature`, DR-0017)**:
+  - A function annotated with ISA features beyond the compilation target's baseline may itself be declared as a safe `fn`.
+  - However, any call site whose static feature set does not satisfy `callee.features ⊆ caller.features ∪ target.baseline_features` **must** be wrapped in an `unsafe { ... }` block, placing runtime CPU feature-detection responsibility squarely on the caller.
+  - Functions carrying extra target features cannot be safely coerced to ordinary safe function pointers, cannot be combined with `^attrs.compilation.inline_always`, and have their feature names validated at compile time against the target architecture's whitelist.
+
+  ```flurry
+  ^attrs.compilation.target_feature("avx2")
+  fn dot_product_avx2(a: Slice<f32>, b: Slice<f32>) -> f32 {
+      -- Uses AVX2 vector operations directly
+      ...
+  }
+
+  fn dot_product(a: Slice<f32>, b: Slice<f32>) -> f32 {
+      if cpu_supports_avx2() {
+          -- Caller accepts hardware-capability responsibility at this boundary
+          unsafe { dot_product_avx2(a, b) }
+      } else {
+          dot_product_scalar(a, b)
+      }
+  }
+  ```
+
+- **Explicit stack pool contracts (`std.runtime.StackPool`, DR-0018)**:
+  - `std.runtime.StackPool` is a `pub unsafe trait`. Implementers must guarantee that `acquire_stack(*self, min_bytes) -> &self !StackPoolErr StackSlot` returns an exclusive, properly aligned, live execution stack equipped with either hardware overflow protection or proven stack bounds.
+  - The `&self` reachability annotation statically prevents any acquired `StackSlot` or escaping continuation from outliving the pool that owns its backing memory.
+  - Until backend machine-level stack-bound proofs are available, the unguarded `BoundedStackPool` must be constructed through an `unsafe fn`. Conversely, `GuardedStackPool` must return `StackPoolErr.GuardPageSetupFailed` whenever it cannot install a hardware `PROT_NONE` guard page—it must **never** silently degrade to unguarded heap memory.
+
+  ```flurry
+  -- GuardedStackPool fails explicitly rather than degrading silently
+  fn init_guarded_pool(slot_bytes: usize) -> !StackPoolErr GuardedStackPool {
+      GuardedStackPool.new(slot_bytes)!
+  }
+  ```
+
+---
 
 ## `verified`
 
-在函数上标注 `verified`，要求编译器对函数的行为进行更强的形式化验证：
+Annotating a function with `verified` requires the compiler to formally verify the function's behavior against an explicit logical specification:
 
 ```flurry
 verified fn checked_increment(value: u32) -> result: u32
-where requires value < 4294967295u32,
-    ensures result == value + 1
+where
+    requires:no_overflow value < 4294967295u32,
+    ensures:incremented result == value + 1,
 {
     value + 1
 }
 ```
 
-`verified` 函数通过 `requires`（前置条件）、`ensures`（后置条件）、`outcomes`、`invariant`、`decreases` 等子句以及 `asserts` 与 `'unfold`/`'fold` 视图提示声明逻辑规范（各验证子句与语句均支持附加 `:label` 便于诊断定位）。实现证明在 **host pipeline IIR（具体实例）** 上兑现；泛型 `verified fn` 按具体实例检查，由库作者自行编写 test case 触发实例化验证。调用方依照声明契约检查入口及后续操作；相关实现证明失败时，不得交付依赖它的程序。
+### Specification and Proof Mechanics
 
-形式化基底为 **Outcome Logic + Separation Logic（OSL）**；代数组合方面仅支持 **direct passing** 风格的代数效应，非 direct passing 代数效应与 `verified` 的边界通过 `assumes`（渐进验证 / 运行时验证）沟通。
+- **Surface specification clauses**: `verified` functions state behavioral and memory contracts using `requires` (preconditions), `ensures` (postconditions), `outcomes` (multi-exit guarantees), `invariant` (loop invariants), and `decreases` (termination measures), alongside body-level `asserts` statements and `'unfold` / `'fold` view hints. Every clause and verification statement supports an optional `:label` suffix for precise failure diagnostics.
+- **Checking carrier (Host Pipeline IIR)**: Implementation proofs are discharged on concrete **host pipeline IIR** instances once comptime evaluation, generics, and target layout are resolved. Generic `verified fn` definitions are checked at their concrete instantiations, with library authors writing test cases to drive verification of key concrete instances.
+- **Contract enforcement and delivery gate**: Callers verify entry preconditions and rely on declared postconditions for downstream reasoning. If any required implementation proof in a program's dependency closure fails, the compiler refuses to deliver the resulting program artifact.
+- **Formal foundation and effect boundary**: `verified` is grounded in **Outcome Logic + Separation Logic (OSL)**. For algebraic effects, `verified` supports **direct-passing** effects only; interaction with non-direct-passing (general resumable delimited continuation) effects crosses an explicit `assumes` boundary checked by gradual / runtime verification.
+- **Target domains and roadmap**: `verified` targets high-assurance core components such as cryptographic primitives, kernel critical paths, allocator internals, and financial state machines. Full general program verification, gradual verification, and Structural Program Observation (SPO) are scheduled post-self-hosting; see [Program Verification and Structural Program Observation Vision](design-vision.md) and [Lean Semantics and OSL Verification Design](lean-osl.md).
 
-`verified` 主要面向需要高可信度的核心组件：密码学原语、内核关键路径、金融逻辑等。完整的一般程序验证、渐进验证与结构化程序观测（SPO）规划留待自举后实施，见[程序验证与结构化程序观测构想](design-vision.md)。
+Calling a `verified` function from `safe` code does not change the `safe` caller's checking carrier (which remains normalized IR). For details on how call contracts and proof dependencies hand off across tiers, see [Contracts, Derivation, and Verification](../resource-management/contracts-and-verification.md).
 
-safe 调用 verified 不改变自己的检查载体；契约与证明依赖的交接见[契约、推导与验证](../resource-management/contracts-and-verification.md)。
+---
 
-## 等级之间的调用规则
+## Cross-Tier Call Rules
 
-| 调用方 → 被调方 | safe | `unsafe` | `verified` |
-|----------------|----------|----------|------------|
-| safe       | ✓        | 需要 `unsafe { }` 块 | ✓（兑现入口契约并保留实现证明依赖） |
-| `unsafe`       | ✓        | ✓        | ✓ |
-| `verified`     | ✓（需证明调用满足前置条件） | 需要 `unsafe { }` 块并提供证明 | ✓ |
+The following matrix defines what each safety tier must satisfy when calling a function in another tier:
 
-## 安全哲学
+| Caller → Callee | `safe` | `unsafe` | `verified` |
+| --- | --- | --- | --- |
+| **`safe`** | Allowed directly | Requires an `unsafe { ... }` block | Allowed directly (caller discharges entry contract and inherits proof dependency) |
+| **`unsafe`** | Allowed directly | Allowed directly | Allowed directly |
+| **`verified`** | Allowed directly (must prove call satisfies callee preconditions) | Requires an `unsafe { ... }` block and proof of boundary invariants | Allowed directly |
 
-Flurry 的安全等级体系体现了以下设计理念：
+### Practical Consequences of the Call Matrix
 
-1. **分层控制**：不同场景需要不同程度的保证。一刀切的"全部 safe"无法满足系统编程需求；一刀切的"允许一切"则丢失了工程价值。
-2. **显式边界**：`unsafe` 必须明确标注，不能无声地在代码中扩散。这使代码审查和安全审计有明确的聚焦点。
-3. **可验证的 `unsafe`**：`verified` 等级提供了一条将 `unsafe` 代码纳入形式化保证的路径，使"先写 unsafe，后验证"成为可行的工程流程。
+- **Containing `unsafe` inside safe abstractions**: A `safe` wrapper validates inputs, establishes invariants, invokes the `unsafe` primitive inside a narrow `unsafe { ... }` block, and exposes a clean `safe` API to the rest of the codebase.
+- **Upgrading `unsafe` to `verified`**: A `verified` function may encapsulate `unsafe` low-level operations inside an `unsafe { ... }` block while proving that its declared `requires`/`ensures`/`outcomes` specification holds—turning manually audited invariants into machine-checked contracts.
+- **No silent proof bypass**: A `safe` caller invoking a `verified` function cannot ship a binary if the callee's implementation proof fails; the dependency closure preserves proof integrity across tier boundaries.
+
+```flurry
+-- Rejected: calling an `unsafe fn` directly from `safe` code without an `unsafe` block
+fn missing_unsafe_gate(dst: *u8, src: *u8, len: usize) {
+    -- Compile error: call to `unsafe fn raw_memcpy` requires an `unsafe` block
+    raw_memcpy(dst, src, len);
+}
+
+-- Rejected: coercing a target-feature-gated function into an ordinary safe fn pointer
+fn bad_fn_ptr_coercion() -> fn(Slice<f32>, Slice<f32>) -> f32 {
+    -- Compile error (DR-0017): cannot safely coerce target_feature function
+    dot_product_avx2
+}
+```
+
+---
+
+## Safety Philosophy
+
+Flurry's three-tier model reflects three guiding engineering principles:
+
+1. **Layered control**: Different components require different levels of static assurance. A uniform "everything safe" rule cannot express hardware and allocator primitives, while an unchecked "anything goes" model sacrifices large-scale engineering reliability.
+2. **Explicit boundaries**: `unsafe` must always be marked explicitly and can never propagate silently across functions or blocks. This gives code review, security audits, and tooling exact, localized boundaries to inspect.
+3. **Verifiable `unsafe`**: The `verified` tier provides a direct path for bringing low-level `unsafe` implementations under formal guarantees, making "write working `unsafe` internals first, then formally verify them" a practical systems-engineering workflow.

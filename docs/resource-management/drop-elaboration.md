@@ -1,61 +1,120 @@
-# 自动清理
+# Drop Elaboration and Automatic Cleanup
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/drop-elaboration.md)
 
-一个值离开清理范围时，程序会结束它仍持有的责任。若责任已经交给别处，源位置就不再清理；若只交出部分字段，程序就只清理剩余部分。
+## Overview
 
-清理可以输出、释放分配或读取其他对象。因此，程序需要知道清理的确切次序，也要让清理使用的环境活到清理完成。
+When a value leaves its cleanup scope, the program automatically discharges any resource obligations that value still owns. If ownership was transferred elsewhere before scope exit, the source place is no longer dropped; if only some fields of an aggregate were moved out, automatic cleanup drops strictly the remaining initialized fields.
 
-## 语法
+Because a destructor (`Drop.drop`) can produce observable output, release external allocations, update shared state, or read other objects, Flurry defines a deterministic, strictly ordered cleanup semantics and verifies that every environment and memory region needed by a future destructor remains valid until that destructor completes.
 
-~~~text
+This chapter specifies local scope drop ordering, aggregate and partial-construction cleanup rules, `newtype` drop-bypass restrictions (DR-0021), access-precondition checking on destructors, environment binding across moves and algebraic effect handlers, and runtime/compiler elaboration guidance.
+
+## Syntax
+
+```text
 drop_implementation -> impl Drop for expr clauses? { definition* }
 drop_method -> fn drop(*self) block
-~~~
+```
 
-Drop 的接口结果是 void；实现不能私自增加接口未允许的错误或效应要求。
+The return type of `Drop.drop` is fixed to `void`. A `Drop` implementation may not add error rows or effect requirements beyond what the `Drop` trait interface permits.
 
-## 正式定义
+## Formal Definition
 
-### 局部责任
+### 1. Local Scope Cleanup Order
 
-退出词法作用域时，程序按局部绑定的声明逆序清理仍持有的值。赋值不改变绑定次序；编译器跳过未初始化和已移出位置。
+When control exits a lexical scope, automatic cleanup discharges every live local obligation belonging to that scope in **strict reverse order of binding declaration**:
 
-return、错误传播、break 和 continue 按实际离开的作用域，由内向外执行清理。最后一次显式读取本身不定义析构时机，因此提前释放只能作为保持可观察行为的优化。
+- **Declaration order is immutable**: Overwriting a `var` binding changes the value stored in the slot, never its position in the scope's cleanup sequence (see [Bindings and Assignment](bindings.md#5-fixed-cleanup-slot-ordering)).
+- **Uninitialized and moved-out slots are skipped**: Places that are uninitialized or have been moved out along the active control-flow path execute no cleanup.
+- **Unwinding across nested scopes**: Control transfers via `return`, error propagation (`!`), `break`, and `continue` walk every lexical scope actually being exited from **innermost to outermost**, running each scope's remaining cleanups in reverse declaration order.
+- **Last explicit read does not define drop timing**: Dropping is anchored to lexical scope exit (or explicit move/overwrite), not to the last explicit read of a binding. Releasing storage earlier than scope exit is permissible solely as a semantics-preserving optimization when no observable behavior, memory dependency, or destructor interaction can distinguish the earlier release.
 
-### 聚合责任
+#### Control-Flow Exit Cleanup Matrix
 
-一个完整对象的清理顺序如下：
+| Exit Mechanism | Scopes Unwound | Cleanup Order | Result Validity Check |
+|---|---|---|---|
+| **Normal block fallthrough** | Current block scope | Reverse declaration order of live bindings | Block tail value checked **after** block locals drop |
+| **`return expr`** | All scopes inside enclosing function | Innermost scope to outermost scope; reverse declaration order per scope | Returned `expr` checked **after** all function locals drop |
+| **Error propagation (`!`)** | All scopes up to enclosing function / error boundary | Innermost to outermost, skipping unconstructed temporaries | Propagated error payload checked **after** exited scopes drop |
+| **`break` / labeled `break`** | All scopes up to target loop/block boundary | Innermost to outermost | Any broken value checked **after** exited scopes drop |
+| **`continue` / labeled `continue`** | All scopes inside current loop iteration body | Innermost to outermost before next iteration starts | Loop-carried outer bindings stay live across iterations |
+| **Aborting algebraic effect** | All scopes up to enclosing handler boundary | Innermost to outermost while handler environment remains live | Handler result checked **after** aborted scopes clean up |
 
-1. 若该对象有用户 Drop，先执行它。
-2. 再自动清理仍已初始化的字段。
-3. 结构字段按声明逆序，元组按元素位置逆序，数组按下标逆序；enum 只处理当前实际变体。
+### 2. Aggregate Cleanup Order
 
-用户 Drop 可以执行额外动作，但不隐式取消字段清理。它若合法移走字段，后续自动清理跳过该字段。
+Dropping a complete aggregate object executes in three fixed phases:
 
-部分初始化失败只清理已成功建立的责任；由于没有构造完成的整个对象，编译器不调用其完整对象 Drop。即使直接在目标存储中构造，实现也须保持分步构造的可观察行为。
+1. **User `Drop` first**: If the object's type implements `Drop`, invoke `Drop.drop(*self)` first.
+2. **Remaining initialized sub-places next**: After `Drop.drop` finishes, automatically drop every sub-place that remains initialized.
+3. **Deterministic reverse sub-place order**:
+   - **Struct fields**: reverse order of field declaration.
+   - **Tuple elements**: reverse index order (from last element down to index `0`).
+   - **Fixed-size arrays**: reverse index order (from `len - 1` down to `0`).
+   - **Enums**: drop only the currently active variant's payload (in reverse field order if the variant has multiple fields).
 
-对实现 `Drop` 的 `newtype`（DR-0021），安全代码禁止通过 `value.as(Underlying)` 直接拆包回底层类型以静默跳过 `Drop.drop`（编译期拒绝）；需要放弃析构并提取底层表示时，须在具备表示可见性的定义模块内按显式受检清理契约或通过 `unsafe` / 显式 `forget` 处理。
+| Aggregate Form | User `Drop` Timing | Sub-Element Cleanup Order |
+|---|---|---|
+| `struct` | Runs first, before field drops | Reverse field declaration order |
+| `Tuple<...>` | N/A (built-in structural type) | Reverse positional order (`n - 1` down to `0`) |
+| `Array<T, N>` | N/A (built-in structural type) | Reverse index order (`N - 1` down to `0`) |
+| `enum` | Runs first, before active variant payload drop | Active variant only (reverse field order within variant) |
+| `?T` | N/A | Payload dropped if present; no-op if `null` |
+| `!E T` | N/A | Active branch payload (`T` on success, `E` on error) |
 
-### 清理也要满足访问前提
+#### Interaction Between User `Drop` and Field Cleanup
 
-清理前，编译器检查清理动作实际读取或修改的区域。仅因为一个原始指针目标已失效，不必禁止丢弃该指针表示；然而若用户 Drop 会解引用它，则该清理必须仍有合法目标。
+- Implementing `Drop` performs custom teardown logic and does **not** implicitly suppress automatic cleanup of the struct's fields.
+- If `Drop.drop(*self)` legally moves a field out of `self` (for example, returning or handing off an owned handle), subsequent automatic field cleanup recognizes that field as moved-out and skips it—preventing double cleanup.
 
-固定清理顺序不能满足依赖时，编译器拒绝该程序。编译器不能为了通过检查而自动交换两个有可观察行为的析构。
+#### Partial Construction Failures
 
-### 清理环境与控制流
+If constructing an aggregate fails partway through (for example, evaluating the second field initializer propagates an error):
 
-Drop 所需的实现和环境证据在责任建立时固定，并随移动传递。销毁现场不会重新按名称搜索另一个 allocator 或操作环境；调用视角转换也不改变已经建立的清理责任。
+- Cleanup drops **only** the sub-expressions and local bindings whose initialization already succeeded before the failure.
+- Because the enclosing aggregate never finished constructing, the compiler **never** calls the enclosing aggregate's whole-object `Drop.drop`.
+- Even when an optimization constructs fields directly into the destination memory slot, the implementation must preserve this exact step-by-step observable cleanup behavior on failure.
 
-自动 Drop 不新增可恢复错误返回。它可以执行接口允许、且清理位置能够兑现的效应；void 不表示纯性或必然正常完成。
+#### `newtype` Drop Protection (DR-0021)
 
-内部资源必须在所需 handler 环境仍有效时清理，再结束 handler 自身责任。挂起清理、取消或丢弃续延，还需能够保持环境并兑现剩余责任的协议。开始执行 Drop 不等于全部责任已经完成。
+For a `newtype` that implements `Drop` (per DR-0021), `safe` code is **forbidden** from unwrapping it back to its underlying representation via `value.as(Underlying)` because doing so would silently discard the `newtype`'s `Drop.drop` obligation. Such an unwrap is rejected at compile time. When code genuinely needs to relinquish destruction and extract the raw underlying representation, it must do so inside the defining module (where the underlying representation is visible) via an explicitly checked cleanup contract, `unsafe`, or explicit `forget`.
 
-## 常见示例
+### 3. Access Preconditions Apply to Future Cleanups
 
-### 局部与字段的顺序
+Automatic cleanup is a real operation on program state, not an unchecked magic step. Before accepting a program, the compiler checks every memory read and write performed by every scheduled cleanup action:
 
-~~~flurry
+- **Trivial pointer drop vs. dereferencing `Drop`**: Simply discarding a raw pointer `*T` whose target has already ended does **not** read the pointee and is therefore harmless. By contrast, if a user-defined `Drop.drop(*self)` dereferences a stored pointer or reads a stored `str` view, the target storage **must still be alive and valid** at the exact point where that `Drop.drop` executes.
+- **No silent reordering to satisfy dependencies**: If the fixed reverse-declaration cleanup order violates a destructor's access preconditions (for example, the target allocation drops before an observer whose `Drop` reads it, or an intervening mutation invalidates the target before exit), the compiler **rejects the program**. The compiler must **never** silently swap two destructors with observable behavior merely to make a failing lifetime check pass.
+
+### 4. Captured Cleanup Environments and Control Flow
+
+#### Environment Binding at Obligation Creation
+
+The trait implementation and runtime environment evidence required by a value's cleanup (such as a runtime-dependent allocator parameter or direct-passing context captured by the value's type) are **fixed when the obligation is created** and travel with the value across moves:
+
+- Cleanup at the eventual destruction site does **not** re-resolve a different allocator or environment by lexical name lookup.
+- Changing views or interface perspectives (for example, via `.as(...)` or passing across module boundaries) does not alter an already-established cleanup obligation.
+
+#### Errors, Effects, and Effect Handlers
+
+- **No new recoverable error returns**: Automatic `Drop` cannot introduce new recoverable error returns into an enclosing scope's error row.
+- **Permitted effects and non-termination**: `Drop.drop` may perform effects allowed by the `Drop` interface and satisfiable by the cleanup site's active environment. Its `void` return type does **not** imply runtime purity (`pure fn`) or guarantee normal termination.
+- **Handler lifetime strictly encloses inner resource drops**: Resources created inside an effect-handler scope must complete their cleanup **while the handler environment they rely on is still active**, before the handler itself tears down its own resources.
+- **Suspended, cancelled, or discarded continuations**: Suspending a computation mid-cleanup, cancelling a task, or discarding a captured continuation requires a control protocol that preserves every required environment and guarantees all remaining cleanup obligations are eventually discharged. Entering `Drop.drop` is not equivalent to completing the entire cleanup obligation.
+
+#### Three-State Runtime Cleanup Lifecycle
+
+| Cleanup State | Meaning | Permitted Transitions & Guarantees |
+|---|---|---|
+| **`NotStarted`** | Obligation is live; `Drop.drop` has not begun | Moves transfer obligation away; scope exit transitions to `InProgress` |
+| **`InProgress`** | `Drop.drop` (or sub-field drop sequence) is currently executing | Cannot be re-entered or marked dropped early; suspension must preserve remaining sub-obligations and environments |
+| **`Completed`** | User `Drop` and all remaining field drops have finished | No further cleanup actions run on this slot |
+
+## Common Examples
+
+### 1. Local Binding and Struct Field Cleanup Order
+
+```flurry
 struct Trace {
     id: u32,
 }
@@ -77,20 +136,25 @@ impl Drop for Bundle {
     }
 }
 
-test {
-    let outside = Trace { id: 0 }
+test local_and_field_drop_order {
+    let outside = Trace { id: 0 };
     let bundle = Bundle {
         first: Trace { id: 1 },
         second: Trace { id: 2 },
-    }
+    };
 }
-~~~
+```
 
-输出顺序是 `bundle`、`drop 2`、`drop 1`、`drop 0`。
+Output order:
 
-### Drop 的未来读取也要保活
+1. `bundle` (`bundle` was declared after `outside`, and `Bundle.drop` runs before its fields),
+2. `drop 2` (`bundle.second` drops before `bundle.first` in reverse field order),
+3. `drop 1` (`bundle.first` drops next),
+4. `drop 0` (`outside` drops last).
 
-~~~flurry
+### 2. Future Reads Inside `Drop` Keep Dependencies Checked
+
+```flurry
 struct PrintOnDrop {
     text: str,
 }
@@ -103,22 +167,23 @@ impl Drop for PrintOnDrop {
 
 fn valid_cleanup() {
     let text = "hello".to_string();
-    let observer = PrintOnDrop { text: text.as_str() }
+    let observer = PrintOnDrop { text: text.as_str() };
 }
 
--- 拒绝：退出时 observer.drop 会读取可能已失效的字符。
+-- Rejected: `text.push_str` may reallocate `text`'s buffer,
+-- invalidating the `str` that `observer.drop` will read at scope exit.
 fn invalid_cleanup() {
     let text = "hello".to_string();
-    let observer = PrintOnDrop { text: text.as_str() }
+    let observer = PrintOnDrop { text: text.as_str() };
     text.push_str(" more");
 }
-~~~
+```
 
-valid_cleanup 先执行 observer 的 Drop，再释放 text。而 invalid_cleanup 若没有保持原字符分配的契约，扩容就会破坏后续清理前提；即使没有显式读取 observer，编译器也不能省略这项检查。
+In `valid_cleanup`, reverse declaration order drops `observer` first (printing `"hello"` while `text`'s buffer is still live) and drops `text` second. In `invalid_cleanup`, `text.push_str(" more")` has no contract preserving the old character buffer across reallocation; even though the function body never explicitly reads `observer` after constructing it, the compiler must verify `observer.drop`'s future read and reject `invalid_cleanup`.
 
-### 部分移出依实际 Drop 判断
+### 3. Partial Moves Checked Against Actual `Drop` Reads
 
-~~~flurry
+```flurry
 struct LabeledText {
     text: String,
     label: u32,
@@ -133,15 +198,15 @@ impl Drop for LabeledText {
 fn take_text(value: LabeledText) -> String {
     value.text
 }
-~~~
+```
 
-用户 Drop 只读取仍在的 label，text 的责任交给返回值。编译器不能仅因为 LabeledText 有 Drop 就拒绝这次移出；但若 Drop 改为读取 text，编译器则必须重新检查。
+Here `LabeledText.drop` reads only `self.label.*`, which remains initialized after `value.text` is moved into the return value. Because `value.text`'s ownership transferred to the caller, automatic field cleanup skips `value.text` and runs `LabeledText.drop` safely. If `LabeledText.drop` were later edited to read `self.text`, the compiler would immediately re-check and reject `take_text`.
 
-### 失败只清理已构造部分
+### 4. Partial Initialization Failure Drops Only Constructed Parts
 
-继续使用 Trace 与 Bundle。
+Continuing with `Trace` and `Bundle`:
 
-~~~flurry
+```flurry
 enum BuildErr {
     Refused,
 }
@@ -164,40 +229,181 @@ fn attempt_bundle(fail: bool) -> !BuildErr void {
     let bundle = make_bundle(fail)!;
 }
 
-test {
+test partial_construction_failure {
     attempt_bundle(true)! {
-        .Refused => println("failed"),
+        BuildErr.Refused => println("failed"),
     }
 }
-~~~
+```
 
-错误路径输出 `drop 1` 后输出 `failed`，不会输出 `bundle` 或 `drop 2`。
+On the failing path, `make_trace(1, false)` succeeds and binds `first`, then `make_trace(2, true)!` propagates `BuildErr.Refused`. Leaving `make_bundle` drops `first` (printing `drop 1`), and the error elimination arm in `test` prints `failed`. Neither `bundle` nor `drop 2` ever prints because `second` and `Bundle` were never constructed.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### 5. Rejecting `Drop` Bypass on `newtype` (DR-0021)
 
-Rust 的局部变量也按声明逆序清理，但结构字段按声明顺序、数组按下标正序清理；而 Flurry 的聚合清理采用逆序。[Rust 析构规则](https://doc.rust-lang.org/reference/destructors.html)
+```flurry
+newtype GuardedFd = i32;
 
-C++ 析构函数之后继续清理成员，成员采用逆序，是相近的对应物。[C++ 析构规则](https://eel.is/c++draft/class.dtor)
+impl Drop for GuardedFd {
+    fn drop(*self) {
+        -- Releases the underlying descriptor without moving out of `*self` or unwrapping in safe code.
+        println("closing guarded fd");
+    }
+}
 
-C 依靠显式清理路径；Zig 用 defer/errdefer 安排作用域或错误出口动作。Flurry 的自动清理由实际剩余责任决定。[Zig defer](https://ziglang.org/documentation/master/#defer)
+-- Rejected (DR-0021): safe code cannot unwrap a `Drop` newtype via `.as(i32)`
+-- and silently skip `GuardedFd.drop`.
+fn leak_fd(fd: GuardedFd) -> i32 {
+    fd.as(i32)
+}
+```
 
-## 运行时实现设计引导
+Because `GuardedFd` implements `Drop`, `.as(i32)` in `safe` code is rejected at compile time so the file-descriptor teardown obligation cannot be silently discarded.
 
-实现为每条退出路径生成有序清理序列。静态确定的初始化状态直接选择动作；条件初始化需要路径选择或初始化标记。标记只在成功交付或责任转移完成后更新。
+### 6. Inner Cleanup Runs Before Outer Handler Teardown
 
-清理状态至少区分未开始、正在执行和已完成。发生挂起时，运行时保存尚未兑现的责任及所需环境。没有相应控制协议时，实现不能将这条清理放到会挂起或丢弃其剩余动作的位置。
+```flurry
+effect log(msg: str) -> void;
 
-不同退出路径可共享相同清理后缀以减少代码量，前提是共享入口的责任集合、初始化状态、环境和可观察次序一致。
+struct AuditScope {
+    tag: str,
+}
 
-## 编译器实现引导
+impl Drop for AuditScope {
+    fn drop(*self) {
+        -- If `AuditScope.drop` reads or interacts with an enclosing environment,
+        -- that environment must still be active when `AuditScope` exits.
+        println("end {}", self.tag.*);
+    }
+}
 
-1. 给绑定、临时值和聚合子位置建立清理范围与责任记录。
-2. 在移动、覆盖和部分初始化后更新责任状态。
-3. 为每个控制出口列出实际离开的范围，生成逆序清理。
-4. 先应用用户 Drop 契约，再处理它执行后仍初始化的字段。
-5. 检查每条清理动作的访问、效应和环境条件。
-6. 清理完成后检查结果及所有外部保留值的有效性。
+test handler_encloses_cleanup {
+    do {
+        let scope = AuditScope { tag: "request" };
+        log("processing")#;
+    }# {
+        log(msg) => {
+            println("log: {}", msg);
+            resume ();
+        },
+    }
+}
+```
 
-清理动作在 normalized IR 上参与 safe 检查，不等到低层代码生成时才作为"实现细节"补入。若内部实现尚未展开，编译器使用已交付的操作契约。
+`scope` exits inside the `do` block while the enclosing `# { ... }` handler is still active, and only after `scope` finishes dropping does the handler scope itself conclude.
 
-诊断应给出导致未来清理无法成立的操作、实际 Drop 读取及要求的来源，而不只指向作用域右花括号。
+### 7. Tuple, Array, and Active Enum Variant Cleanup Order
+
+```flurry
+enum Entry {
+    pair(Trace, Trace),
+    single(Trace),
+}
+
+test aggregate_reverse_drop_order {
+    let pair: Tuple<Trace, Trace> = (Trace { id: 10 }, Trace { id: 11 });
+    let items: Array<Trace, 3> = [Trace { id: 20 }, Trace { id: 21 }, Trace { id: 22 }];
+    let active = Entry.pair(Trace { id: 30 }, Trace { id: 31 });
+}
+```
+
+Output order on exit:
+1. `drop 31`, `drop 30` (`active` drops first; only the active `Entry.pair` variant runs, in reverse field order),
+2. `drop 22`, `drop 21`, `drop 20` (`items` drops in reverse index order `2 -> 1 -> 0`),
+3. `drop 11`, `drop 10` (`pair` drops in reverse tuple element order `1 -> 0`).
+
+### 8. User `Drop` Observes Fields Before Automatic Field Teardown
+
+```flurry
+struct Handoff {
+    payload: Trace,
+    tag: u32,
+}
+
+fn inspect_before_release(item: *Trace) {
+    println("handoff payload {}", item.id.*);
+}
+
+impl Drop for Handoff {
+    fn drop(*self) {
+        println("handoff {}", self.tag.*);
+        -- Observes `self.payload` via pointer without moving a non-Copy field out of `*self`.
+        -- Automatic field cleanup drops `self.payload` once after `Handoff.drop` finishes.
+        inspect_before_release(self.payload);
+    }
+}
+
+test drop_observes_then_cleans_field_once {
+    let h = Handoff { payload: Trace { id: 99 }, tag: 1 };
+}
+```
+
+Output order: `handoff 1`, `handoff payload 99`, `drop 99` (executed once during `Handoff`'s post-`Drop` field teardown after `Handoff.drop` completes).
+
+### 9. Captured Cleanup Environment Travels Across Moves
+
+```flurry
+fn move_to_other_scope(
+    item: std.collections.Vec<u8, .A = A, .allocator = allocator>
+) -> usize
+where
+    A: Type,
+    requires A :- std.mem.Allocator,
+    quote allocator: lift *A
+{
+    -- Even if this function has a different local lexical scope,
+    -- `item` drops using the exact `allocator` bound when `item` was created.
+    item.len()
+}
+```
+
+Cleanup never performs ad-hoc lexical name lookup at the drop point: the allocator identity and `Drop` implementation fixed at construction travel with the value through moves, returns, and view conversions.
+
+### 10. Fixed Drop Order Refuses Silent Reordering
+
+```flurry
+-- Rejected: `observer` is declared BEFORE `text`, so at scope exit
+-- `text` drops first and frees the character buffer before `observer.drop`
+-- runs and reads `self.text.*`.
+fn bad_declaration_order() {
+    var observer: ?PrintOnDrop = null;
+    let text = "hello".to_string();
+    observer = PrintOnDrop { text: text.as_str() };
+}
+```
+
+Even though swapping the drop order of `text` and `observer` would make `observer.drop` observe valid characters, both types have observable cleanup behavior. Flurry therefore rejects `bad_declaration_order` rather than silently reordering destructors; the fix is to declare `text` before `observer` so lexical reverse declaration order matches the dependency direction.
+
+## Key Differences from Rust, Zig, C, and C++
+
+| Language | Comparison with Flurry |
+|---|---|
+| **Rust** | Rust drops local variables in reverse declaration order, **but** drops struct fields in forward declaration order and array elements in ascending index order (`0` to `N - 1`). Flurry consistently drops both locals and aggregate sub-elements (struct fields, tuple elements, array elements) in **reverse order**, ensuring later fields that depend on earlier fields drop first. Reference: [Rust Destructors](https://doc.rust-lang.org/reference/destructors.html). |
+| **C++** | C++ runs the class destructor body first and then destroys base classes and non-static data members in reverse declaration order, closely matching Flurry's aggregate cleanup order. Reference: [C++ Destructors](https://eel.is/c++draft/class.dtor). |
+| **C** | C has no automatic scope-based destructors; all teardown is written along explicit cleanup paths (such as `goto cleanup` labels). |
+| **Zig** | Zig schedules lexical and error-path cleanups explicitly via `defer` and `errdefer`. Flurry derives automatic cleanup sequences from tracked ownership obligations and partial-initialization states. Reference: [Zig defer](https://ziglang.org/documentation/master/#defer). |
+
+## Runtime Implementation Guidance
+
+- **Ordered cleanup sequences per exit edge**: Emit deterministic reverse-order cleanup sequences for every normal and abnormal exit path. When initialization is statically known, call drop routines directly; when initialization depends on runtime control flow, consult path-specific drop blocks or boolean drop flags. Update a drop flag **only after** delivery or ownership transfer has completed.
+- **Three-state cleanup lifecycle**: Runtime cleanup tracking must distinguish at least three states: **not started**, **in progress**, and **completed**. If a computation suspends during cleanup, the runtime saves all remaining undischarged obligations along with their required environments. Without a continuation-safe cleanup protocol, codegen must never place a cleanup action in a region that can suspend or discard its remaining steps.
+- **Cleanup suffix sharing**: Multiple exit edges may branch to a shared cleanup landing pad to reduce code size, **only when** every shared entry has the exact same set of live obligations, initialization states, captured environments, and observable drop order. For example:
+  - **Eligible**: two early `return` paths inside the same inner block that leave the exact same live bindings `a`, `b`, `c` initialized under the same handler scope may jump to one shared landing pad dropping `c`, `b`, `a`.
+  - **Ineligible**: a path where `b` was already moved out cannot share a static landing pad with a path where `b` is still live unless a runtime drop flag explicitly guards `b`'s destructor.
+
+## Compiler Implementation Guidance
+
+Drop elaboration runs as a first-class pass on normalized IR **before** low-level code generation, participating directly in `safe` verification rather than being patched in as a backend detail:
+
+1. **Register scopes and obligations**: Assign every local binding, temporary, and aggregate sub-place a lexical cleanup scope and obligation record.
+2. **Track flow-sensitive transitions**: Update obligation states on every move, overwriting assignment, re-initialization, and partial-construction step.
+3. **Elaborate exit edges**: For each control-flow exit (fallthrough, `return`, `!`, `break`, `continue`, aborting effect), enumerate the exact scopes exited from innermost to outermost and emit reverse-order drop actions.
+4. **Expand aggregate drops**: Emit the user `Drop.drop` contract first, then emit drops only for fields that remain initialized after `Drop.drop` completes (using the delivered operation contract whenever a callee's body is opaque).
+5. **Verify cleanup preconditions**: Check memory reads/writes, liveness, aliasing, permitted effects, and active environments for every elaborated drop action.
+6. **Verify post-cleanup outputs**: After all exit cleanups are elaborated, check that the return value and every externally retained value remain valid.
+
+**Diagnostic quality**: When a future destructor's preconditions fail (as in `invalid_cleanup`), diagnostics must identify (a) the exact intervening operation that invalidated the target, (b) the specific field read or access inside `Drop.drop` that requires it, and (c) where the dependency originated—never merely pointing at the closing brace `}` of the enclosing block.
+
+For example, rejecting `invalid_cleanup` above should report:
+1. Where `observer.text` acquired its dependency on `text`'s character buffer (`let observer = PrintOnDrop { text: text.as_str() };`),
+2. The intervening invalidating operation (`text.push_str(" more");`), and
+3. The scheduled exit cleanup (`observer.drop`) that reads `self.text.*` after the invalidation.

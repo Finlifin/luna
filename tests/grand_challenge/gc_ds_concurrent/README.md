@@ -200,3 +200,14 @@ seq_cst 栅栏配对，排除读者错过新发布且写者同时错过该读者
 load/fetch_add 并重放见证，另测篡改记录、读者跨越发布和版本回绕。
 这里的并发运行证据限 x86-64。显式传递分配器的回调类型诊断见
 [独立复现](../../../issues/gc-left-right-allocator-callback/README.md)。
+
+## 参考来源
+
+- **DS-38**：Keir Fraser, *Practical Lock-Freedom* (PhD thesis, University of Cambridge, 2004)；Maged M. Michael, *Hazard Pointers: Safe Memory Reclamation for Lock-Free Objects* (*IEEE TPDS* 2004)。
+- **DS-39**：William Pugh, *Skip Lists: A Probabilistic Alternative to Balanced Trees* (*CACM* 1990)；Keir Fraser (2004)；Maurice Herlihy & Nir Shavit, *The Art of Multiprocessor Programming* (2008)。
+- **DS-40**：Justin J. Levandoski, David B. Lomet & Sudipta Sengupta, *The Bw-Tree: A B-Tree for New Hardware Platforms* (ICDE 2013)。
+- **DS-41**：Alex Kogan & Erez Petrank, *A Methodology for Creating Fast Wait-Free Data Structures* (PPoPP 2012) / *Wait-Free Queues with Multiple Enqueuers and Dequeuers* (PPoPP 2011)；Maged M. Michael & Michael L. Scott (PODC 1996)。
+- **DS-42**：David Chase & Yossi Lev, *Dynamic Circular Work-Stealing Deque* (SPAA 2005)；Nhat Minh Lê et al., *Correct and Efficient Work-Stealing for Weak Memory Models* (PPoPP 2013)；Adam Morrison & Yehuda Afek, *Fast Concurrent Queues for x86 Processors* (PPoPP 2013)。
+- **DS-43**：Ori Shalev & Nir Shavit, *Split-Ordered Lists: Lock-Free Extensible Hash Tables* (PODC 2003 / *JACM* 2006)。
+- **DS-44**：Linux 内核 `seqlock`；Pedro Ramalhete & Andreia Correia, *Left-Right: A Concurrency Control Technique with Wait-Free Population Oblivious Reads* (2013/2015)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

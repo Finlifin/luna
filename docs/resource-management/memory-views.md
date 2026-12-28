@@ -1,16 +1,18 @@
-# 内存视图
+# Memory Views
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/memory-views.md)
 
-容器描述符、它指向的缓冲区和其中一个元素，是三个不同的访问目标。给它们分别命名，才能说明"更新这个字段不会影响那个视图"。
+## Overview
 
-内存视图描述区域，不执行一次内存读取，也不会单凭一个名字授予访问资格。
+A container's descriptor struct, the heap buffer it points to, and a single element inside that buffer are three distinct memory targets. Only by naming them separately can a contract state that updating a descriptor field does not disturb a borrowed buffer view, or that modifying element `i` preserves element `j`.
 
-## 语法
+A **memory view** (`verification.MemoryView`) describes a region of storage at the specification layer. Constructing or composing a memory view performs zero memory reads at runtime, and naming a region never by itself grants permission to dereference, mutate, or deallocate that memory. Memory views serve as the uniform region vocabulary shared across [Memory Effects](memory-effects.md) (`read`, `write`, `kill`), [Reachability Dependencies and Validity](reachability.md) (`&r T`, `sub_view`, `separated`), and [Contracts, Inference, and Verification](contracts-and-verification.md).
 
-区域描述处于规格层，由统一后缀 take-view 原语、`AsCell` 协议以及 `spec fn` 统一构成：
+## Syntax
 
-~~~text
+Region descriptions live exclusively in the specification layer and are built uniformly from postfix take-view primitives, the `AsCell` protocol, and named `spec fn` accessors:
+
+```text
 cell_view -> expr'cell
 refcell_view -> expr'refcell ( '(' expr ')' )?
 reach_view -> expr'reach
@@ -20,21 +22,33 @@ index_application -> expr[expr]
 dereference -> expr.*
 read_footprint -> read(expr*)
 write_footprint -> write(expr*)
-~~~
+```
 
-- `place'cell`：取可寻址位置（变量、静态量、字段等）自身的单个存储槽位，类型为 `verification.MemoryView`。纯右值临时表达式不可取 `'cell`。
-- `ptr'refcell` / `ptr'refcell(index)` / `ptr'refcell(begin..end)`：从原始指针出发，描述其所指分配中的单个或多个连续元素区域，类型为 `verification.MemoryView`。`'refcell` 与 `'cell` 的核心差异在于 `'refcell` 可以描述不止一个元素。
-- `value'reach`：投影值 `value` 携带的外部可达性依赖视图并集（不含 `value` 自身的存储槽位），类型为 `verification.MemoryView`。已证不含外部依赖的标量/纯值化简为 `empty_view()`；未知来源的不透明泛型、指针或回调保持抽象 `Reach(value)`，绝不静默当空集。
-- `f(a1, ...)'call_view`：在规格上下文中投影调用表达式 `f(a1, ...)` 返回值的外部可达性视图，类型为 `verification.MemoryView`。内部调用走正常调用类型检查，不执行运行时调用，也不消耗仿射实参。
-- 自定义容器通过 `spec fn` 暴露具名视图（例如 `header`、`buffer`、`at_view`、`sub_view`），并可按需实现 `AsCell` 协议决定该类型在规格上下文中的默认视图。
+### Take-View Primitives and Specification Expressions
 
-## 正式定义
+| Form | Operand Requirement | Resulting Type | Semantics |
+|---|---|---|---|
+| `place'cell` | Addressable place (local variable, static, struct field, array element) | `verification.MemoryView` | Names the single storage slot of `place` itself. Pure rvalue temporaries cannot take `'cell`. |
+| `ptr'refcell` | Raw pointer expression `*T` | `verification.MemoryView` | Names the single element slot pointed to by `ptr` within its allocation. |
+| `ptr'refcell(index)` | Raw pointer `*T` and index `usize` | `verification.MemoryView` | Names the element at offset `index` from `ptr` within the same allocation. |
+| `ptr'refcell(begin..end)` | Raw pointer `*T` and half-open range `begin..end` | `verification.MemoryView` | Names the contiguous half-open element interval `[begin..end)` starting from `ptr`. |
+| `value'reach` | Any typed expression | `verification.MemoryView` | Projects the union of external reachability dependency views carried by `value` (excluding `value`'s own storage slot). |
+| `f(a1, ...)'call_view` | Function/closure call application | `verification.MemoryView` | Projects the external reachability view of `f(a1, ...)`'s return value without executing `f` or consuming affine arguments. |
 
-### `AsCell` 协议与默认目标
+Key semantic rules for these primitives:
 
-`verification`（由默认 `verification.prelude` 导出）定义 `AsCell` 协议，将“某类型作为内存效果操作数或可达性限定时默认指向哪一块区域”的选择权交给类型本身：
+1. **Slot vs. multi-element regions (`'cell` vs. `'refcell`)**: `place'cell` always identifies exactly one addressable storage slot (never a pure rvalue temporary). By contrast, `ptr'refcell` starts from a raw pointer and may describe either a single element (`ptr'refcell`, `ptr'refcell(i)`) or a contiguous multi-element interval (`ptr'refcell(begin..end)`).
+2. **External reachability projection (`value'reach`)**: Excludes `value`'s own slot. Scalars and pure values proven free of external dependencies simplify to `empty_view()`. Opaque generics, unknown pointers, and unannotated callbacks remain abstract `Reach(value)`—they are never silently approximated as empty.
+3. **Call return reachability projection (`f(a1, ...)'call_view`)**: Type-checks the inner call normally in specification context, emits zero runtime execution, and does not consume affine arguments.
+4. **Custom container views**: User-defined and standard containers expose named regions via `spec fn` (such as `header`, `buffer`, `at_view`, and `sub_view`) and optionally implement `AsCell` when a single unambiguous default target region exists.
 
-~~~flurry
+## Formal Definition
+
+### The `AsCell` Protocol and Default Targets
+
+The `verification` package (re-exported via the default `verification.prelude`) defines the `AsCell` trait, delegating the choice of "which memory region a type denotes by default in a memory-effect or reachability position" to the type itself:
+
+```flurry
 pub trait AsCell {
     spec fn as_cell(self) -> verification.MemoryView;
 }
@@ -50,67 +64,158 @@ impl AsCell for *T where T {
 impl AsCell for Slice<T> where T {
     spec fn as_cell(self) -> verification.MemoryView = self.data'refcell(0..self.len)
 }
-~~~
+```
 
-- `spec fn` 属于规格层，不产生 runtime 执行，也不受仿射资源消耗限制。
-- 在明确目标类型为 `verification.MemoryView` 的规格上下文中（例如 `read(e)`、`write(e)`、`&e T`），编译器按[接收者适配与隐式转换](../type/receiver-adaptation.md#ascell-目标引导适配)执行单步最浅层 `AsCell` 适配。
-- **未实现 `AsCell` 的类型不默认退化为 `'cell`**，必须显式写作 `e'cell` 或调用具名 `spec fn` 视图。
-  - 例如 `static var counter: u32 = 0` 的类型 `u32` 未实现 `AsCell`，不能写 `write(counter)`，必须显式写 `write(counter'cell)`（且对 `static var` 的实际读写须在 `unsafe` 中完成）。
-  - `static var global_ptr: *i32` 的类型 `*i32` 实现了 `AsCell`，因此 `write(global_ptr)` 指写入目标 `i32`（`global_ptr'refcell`）；若要修改该静态指针变量槽位本身，必须显式写 `write(global_ptr'cell)`。
-  - `Vec<T>`、`String` 等同时包含描述符与独立堆分配的拥有型容器刻意不实现 `AsCell`，从而防止将描述符槽位与堆缓冲区混淆；而在 `*Vec<T>` 方法上，`self` 命中 `*T` 的 `AsCell` 自然指向描述符本身（`self'refcell`），堆缓冲区则通过 `self.buffer()` 等具名 `spec fn` 显式指代。
+#### Rules Governing `AsCell` Adaptation
 
-### 目标身份与两层表示
+- **Specification-layer execution**: `spec fn` belongs strictly to the specification layer. It produces no runtime code and is exempt from affine resource consumption.
+- **Shallowest-layer target-guided adaptation**: Whenever an expression `e` appears in a specification position whose expected type is `verification.MemoryView`—such as `read(e)`, `write(e)`, `kill(e)`, or `&e T`—the compiler applies single-step, shallowest-layer `AsCell` adaptation as specified in [Receiver Adaptation and Implicit Conversions](../type/receiver-adaptation.md#5-ascell-target-guided-adaptation-for-builtinmemoryview).
+- **No silent fallback to `'cell`**: Types that do **not** implement `AsCell` never implicitly degrade to `e'cell`. Authors must write `e'cell` explicitly or invoke a named `spec fn` view:
+  - **Plain scalar statics**: Given `static var counter: u32 = 0`, `u32` does not implement `AsCell`. Writing `write(counter)` is rejected; the contract must explicitly write `write(counter'cell)` (and the actual read/write of a `static var` must occur inside `unsafe`).
+  - **Pointer statics (slot vs. pointee)**: Given `static var global_ptr: *i32`, `*i32` implements `AsCell`, so `write(global_ptr)` refers to the pointed-to `i32` (`global_ptr'refcell`). Updating the static pointer variable slot itself requires writing `write(global_ptr'cell)` explicitly.
+  - **Owning containers**: Containers such as `Vec<T>` and `String` contain both a descriptor struct and an independent heap allocation, so they **deliberately omit** `AsCell` to prevent conflating descriptor slots with heap buffers. Inside `*Vec<T>` methods, `self` has type `*Vec<T>` and matches `*T`'s `AsCell`, naturally naming the descriptor slot (`self'refcell`), while the heap buffer is named explicitly through `self.buffer()` or `self.at_view(i)`.
 
-`MemoryView` 是连接资源图与依赖图的区域地址标签。**状态与内容事实（`alive`、`initialized`、`valid_type`、当前存储值等）附着在视图身份之上，而不揉入视图身份本身**——普通标量写入改变内容事实，但不改变同一存储槽位的 `MemoryView` 身份。
+| Expression `e` | Type of `e` | Implements `AsCell`? | Result of `write(e)` | How to Name the Alternative Region |
+|---|---|---|---|---|
+| `v` | `verification.MemoryView` | Yes (identity) | `v` | N/A |
+| `p` | `*i32` | Yes (`*T`) | `p'refcell` (pointee `i32`) | `p'cell` (the pointer variable slot itself) |
+| `s` | `Slice<u8>` | Yes (`Slice<T>`) | `s.data'refcell(0..s.len)` (elements) | `s'cell` (the slice descriptor slot) |
+| `counter` | `u32` | No | **Rejected** (missing `AsCell`) | `counter'cell` |
+| `vec` | `Vec<i32>` | No (by design) | **Rejected** (ambiguous descriptor vs. buffer) | `vec'cell` (descriptor) or `vec.buffer()` (heap storage) |
+| `self` in `Vec.push(*self, ...)` | `*Vec<i32>` | Yes (`*T`) | `self'refcell` (descriptor) | `self.buffer()` (heap storage) |
 
-视图身份在分析中具有两层形态，共享同一套集合代数（相等 `=`、包含 `⊆`、分离 `⊥`、并集 `∪`、空集 `∅`）：
+### Target Identity and Two-Layer Representation
 
-1. **具体基底（Grounded Region）**：三元组 $R = (\rho,\ g,\ \pi)$，其中：
-   - $\rho$（`InstanceId` / `AllocId`）：具体存储或分配实例（静态槽、某次作用域进入的栈槽、某次堆分配实例或调用方传入的符号分配）；
-   - $g$（`GenId`）：生命周期世代，用于区分 `kill` 后的同址复用（如 `realloc`、释放再分配、循环重入）；
-   - $\pi$（`Path` / `Interval`）：该 $(\rho, g)$ 内的字段/变体布局路径或元素区间 `[a..b)`，其中的动态索引取建立时刻的符号快照值。
-   - 在具体基底上，身份是**外延的**：只要覆盖同一块 $(\rho, g, \pi)$，不论通过哪个别名指针或辅助 `spec fn` 构造，均表示同一区域。
-2. **抽象符号视图（Abstract View）**：跨过私有字段封装或泛型 trait 边界时，视图停止展开，保持为带快照的符号项 $\text{ViewTerm}(\text{spec\_fn},\ \text{recv}@\sigma_0,\ \text{args}@\sigma_0)$（如 `vec.buffer()`、`map.node_value(key)`），其 `⊆`、`⊥` 与包含层级由接口公开的 `lemma` 或编译该类型时验证导出的关系摘要提供。
-   - 粗粒度来源根（`.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external`）是各自来源分类上的顶元上界，其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`（`.immortal` 表示独立于当前栈帧、程序生命期存活的根上界；禁止使用关键字 `.static`）。
-   - 验证器以统一的多项式时间关系闭包求解 `sub_view(a, b)`（$a \subseteq b$，自反、传递、并集与根格闭包）与 `separated(a, b)`（$a \perp b$，对称、空视图律及向下单调律 $a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$）。
+`MemoryView` is the region address tag linking the Resource Graph ($G_R$) and the Dependency Graph ($G_D$). A core invariant of Flurry's model is that **state and content facts (`alive`, `initialized`, `valid_type`, currently stored values) are attached *to* a view identity rather than baked *into* the identity itself**. Consequently, an ordinary scalar write updates content facts and advances the content version without altering the `MemoryView` identity of that storage slot.
 
-每个视图身份还携带**基数标记**与**源码出处**：
-- **Singleton vs Summary**：`Singleton` 表示确定对应运行时恰好一个具体实例，允许强更新与精确所有权转移；`Summary` 表示可能汇总多个动态实例（如循环历史分配或全元素集合），写入只能弱更新（合并依赖）。
-- **Provenance（源码出处）**：记录该视图在源码中的构造表达式与位置，仅服务于错误诊断，不参与外延等价判定。
+During analysis, view identities take two forms that share a single unified set algebra—equality (`=`), inclusion (`⊆`), separation (`⊥`), union (`∪`), and empty view (`∅`):
 
-编译器严格区分存放指针的槽位、指针所指分配及分配中的子区间。读取描述符字段不等于读取全部元素；修改索引结构也不必然搬动独立节点。
+#### 1. Grounded Region
 
-### 分离性与封装边界
+A grounded region is a triple $R = (\rho,\ g,\ \pi)$:
 
-区域分离必须有对象身份、布局或区间证据。可使用的依据包括：
+- $\rho$ (**`InstanceId` / `AllocId`**): Identifies the concrete storage or allocation instance—a static slot, a stack slot belonging to a specific scope activation, a specific heap allocation instance, or a symbolic allocation passed in by a caller.
+- $g$ (**`GenId`**): Identifies the lifetime generation, separating post-`kill` reuse at the same physical address (such as `realloc`, free-followed-by-alloc, or loop re-entry).
+- $\pi$ (**`Path` / `Interval`**): Identifies a field/variant layout path or half-open element interval `[a..b)` within $(\rho, g)$. Dynamic indices appearing inside $\pi$ are frozen to their symbolic snapshot values at the point the view is formed.
 
-- 已证明互不重叠的结构字段；
-- 同一有效数组中的不相交元素或区间；
-- 已核验契约交付的独立分配或稳定节点。
+On grounded regions, identity is **extensional**: any two views covering the same $(\rho, g, \pi)$ denote the identical region regardless of which alias pointer or helper `spec fn` constructed them.
 
-不同字段名不保证 union 成员分离；不同 key 不自动证明两个查找结果位于不同存储。零大小布局、共享位域或重叠表示也不能只用数值地址不等来判断。
+#### 2. Abstract Symbolic View
 
-区间采用半开边界时，分割点可以位于任一端；空区间不包含可解引用元素。逻辑元素区间到字节区间的映射，还须保证尺寸、对齐和地址运算合法。
+Whenever analysis crosses a private-field encapsulation boundary or a generic `trait` boundary, unfolding halts and the view remains a snapshot-anchored symbolic term:
 
-`spec fn` 的展开遵循**可见性/封装边界**：在结构体私有字段可见的模块内，`spec fn` 自动展开为具体 `'cell` / `'refcell` 基底以核验实现与导出关系；跨过封装边界或泛型 trait 边界时停止展开，避免内部布局调整破坏下游验证稳定性。
+$$\text{ViewTerm}(\text{spec\_fn},\ \text{recv}@\sigma_0,\ \text{args}@\sigma_0)$$
 
-### 快照位置
+Examples include `vec.buffer()` and `map.node_value(key)`. Inclusion (`⊆`), separation (`⊥`), and containment hierarchies among abstract views are supplied by public `lemma` declarations or verified relational summaries exported when the defining type was compiled.
 
-`requires` 与 `outcomes` 效果足迹中的选择器按调用入口快照 $\sigma_0$ 解释。`ensures` 使用对应出口状态 $\sigma_1$，`'old` 显式指向入口值。结果区域在实际返回分支交付时绑定；没有结果的分支不凭空求值结果选择器。
+#### Coarse Origin Root Lattice and Polynomial-Time Closure
 
-因此，追加元素的写入位置可以是入口长度处（如 `self.at_view(self.length())`），而不是把调用后的长度重新代入同一个表达式。已返回视图也不因下一次调用改变容器而重新解释——例如在 `vec.push` 扩容前后两次调用 `vec.at(0)`，分别绑定旧世代 `g0` 与新世代 `g1`，互不混淆。
+Seven coarse origin roots serve as top-element upper bounds for their respective storage classes:
 
-### 自定义视图的保证
+- `.constant`, `.global`, `.immortal`, `.heap`, `.local`, `.tls`, `.external`
+- Lattice relations: `.constant ⊆ .immortal` and `.global ⊆ .immortal`, where `.immortal` denotes the stack-frame-independent, program-lifetime root upper bound. (The keyword `.static` is forbidden as a root name.)
 
-视图接口可以隐藏物理偏移，公开用户需要的字段、元素或区间关系。实现必须证明这些关系成立；声明一个名为 `buffer` 的 `spec fn`，不足以证明地址稳定或不与其他视图重叠。
+The verifier solves both core view relations via a unified polynomial-time relational closure:
 
-构造描述本身处于规格层，动态索引作为符号参与。为实际执行生成的寻址、读取或检查仍按运行时行为核验，不借视图构造隐藏任意副作用。
+- **`sub_view(a, b)` ($a \subseteq b$)**: Reflexive, transitive, union decomposition/introduction, and root-lattice closure.
+- **`separated(a, b)` ($a \perp b$)**: Symmetric ($a \perp b \Rightarrow b \perp a$), empty-view laws ($\emptyset \perp a$), and downward monotonicity:
+  $$a \subseteq a' \;\land\; b \subseteq b' \;\land\; a' \perp b' \;\Longrightarrow\; a \perp b$$
 
-## 常见示例
+| Algebra Rule | Formal Statement | Engineering Role |
+|---|---|---|
+| Reflexivity of inclusion | $a \subseteq a$ | Any view trivially covers itself |
+| Transitivity of inclusion | $a \subseteq b \land b \subseteq c \Rightarrow a \subseteq c$ | Chains sub-regions through container views and root bounds |
+| Union elimination | $(a \cup b) \subseteq c \iff (a \subseteq c) \land (b \subseteq c)$ | Checks branch-merged reachability against an upper bound |
+| Empty identity | $\emptyset \subseteq a \;\land\; \emptyset \perp a$ | Empty intervals and scalar reachability never conflict with any region |
+| Root lattice | `.constant ⊆ .immortal` and `.global ⊆ .immortal` | Unifies compile-time constants and immortal global storage |
+| Symmetry of separation | $a \perp b \iff b \perp a$ | Disjointness between caller and callee regions is order-independent |
+| Downward monotonicity | $a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$ | Disjointness of parent structs/buffers automatically separates all nested fields/elements |
 
-### 精确字段足迹跨过调用边界
+#### Cardinality and Diagnostic Provenance
 
-~~~flurry
+Every view record additionally carries two orthogonal annotations:
+
+- **Cardinality (`Singleton` vs. `Summary`)**:
+  - `Singleton`: Guaranteed to denote at most one concrete runtime storage instance, enabling strong updates and precise ownership transfer.
+  - `Summary`: May aggregate multiple runtime instances (such as prior loop-iteration allocations or an entire collection's elements); writes must perform conservative weak updates (merging dependencies and preserving potential overlap).
+- **Provenance**: Records the source expression and source span that constructed the view. Provenance exists solely for clear diagnostics and never participates in extensional equality or separation proofs.
+
+The compiler strictly separates the slot holding a pointer, the allocation pointed to by that pointer, and sub-intervals inside that allocation. Reading a container's descriptor fields (`len`, `cap`) does not count as reading its elements, and mutating an index table does not necessarily move independently allocated nodes.
+
+### Separation and Encapsulation Boundaries
+
+Proving that two regions are disjoint (`separated(a, b)`) requires concrete structural, identity, or arithmetic evidence. Valid sources of separation evidence include:
+
+1. **Disjoint struct fields**: Distinct non-overlapping fields of the same struct layout.
+2. **Disjoint array/slice elements or intervals**: Non-overlapping indices (`i != j`) or disjoint half-open sub-intervals (`[a..b)` and `[c..d)` with `b <= c` or `d <= a`) within the same valid array or buffer.
+3. **Contract-guaranteed independent allocations**: Distinct allocations or stable nodes delivered by verified constructor or container contracts.
+
+#### Non-Evidence That Never Proves Separation
+
+The verifier explicitly rejects superficial heuristics that are unsound under low-level memory layouts:
+
+- Distinct field names in a `union` do **not** imply disjoint storage.
+- Distinct lookup keys (`k1 != k2`) in an arbitrary container do **not** automatically prove that two lookups return disjoint locations (for example, hash collisions, interned values, or aliased storage) unless the container's contract proves injectivity/separation.
+- Zero-sized types (ZSTs), shared bitfields, or overlapping representations cannot be proven separated solely from numeric address inequality.
+
+#### Half-Open Intervals and Byte Mapping
+
+Element intervals use half-open bounds `[begin..end)`:
+
+- A split point `mid` with `begin <= mid <= end` may lie at either endpoint (`mid == begin` or `mid == end`), yielding a valid empty interval on one side.
+- An empty interval `[k..k)` contains no dereferenceable elements and is trivially separated from every region ($\emptyset \perp v$).
+- Mapping a logical element interval to a physical byte range additionally requires valid element size, alignment, and non-overflowing address arithmetic.
+
+#### Encapsulation Boundary for `spec fn` Unfolding
+
+Expansion of `spec fn` views respects module visibility and encapsulation:
+
+- **Inside the defining visibility boundary** (where the struct's private fields are accessible): the compiler automatically unfolds `spec fn` bodies into grounded `'cell` / `'refcell` regions to verify the implementation and export relational summaries.
+- **Across encapsulation or generic `trait` boundaries**: unfolding stops, keeping the view as an abstract `ViewTerm`. This shields downstream callers from breaking whenever a library refactors private field layouts while preserving its public view relationships.
+
+### Snapshot Positions
+
+Specification clauses evaluate view selectors against well-defined state snapshots:
+
+- **`requires` and `outcomes` footprints**: Evaluated in the **entry snapshot $\sigma_0$** before the call executes.
+- **`ensures` postconditions**: Evaluated in the **exit state $\sigma_1$** of the corresponding return path, with `'old` explicitly referring back to entry values in $\sigma_0$.
+- **Result regions**: Bound only on branches that actually return a result; diverging or error branches that do not yield that return value do not vacuously evaluate result selectors.
+
+Two important consequences follow:
+
+1. An append method such as `Vec.push` can describe its written element position using the entry length—`self.at_view(self.length())`—meaning the slot at the pre-call length in $\sigma_0$, without having the post-call incremented length substituted back into the footprint.
+2. A previously returned view never re-evaluates its selector when the container mutates later. Calling `vec.at(0)` before and after a reallocating `vec.push` yields two views anchored to distinct generations `g0` and `g1`, which never alias or resurrect one another.
+
+| Clause / Position | Evaluation Snapshot | Special Rules |
+|---|---|---|
+| `requires` | Entry snapshot $\sigma_0$ | Must hold before any callee effect runs |
+| `outcomes` (`read`, `write`, `kill`, `case` guards) | Entry snapshot $\sigma_0$ | Evaluates container lengths, indices, and pointer targets as they exist on entry |
+| `ensures` | Exit snapshot $\sigma_1$ | `'old` explicitly references values from $\sigma_0$ |
+| Return-value reachability (`&r T`) | Entry snapshot $\sigma_0$ (for input parameters) and return binding on exit | Bound only on returning branches; diverging or error exits do not vacuously evaluate result selectors |
+
+#### Worked Trace: Snapshot Evaluation During Container Append
+
+Consider appending an element to a vector `v` whose length at entry $\sigma_0$ is $L_0$ and whose capacity is $C_0$, backed by allocation $(\rho_0, g_0)$:
+
+| Program Event | Active Snapshot / Generation | Meaning of `v.at_view(v.length())` / Existing Views |
+|---|---|---|
+| Before call (`let old0 = v.at(0)`) | $(\rho_0, g_0)$ | `old0` binds to grounded region $(\rho_0, g_0, [0..1))$ |
+| Entry to `v.push(x)` (`L0 < C0`, fast path) | $\sigma_0$: length $= L_0$, gen $= g_0$ | `outcomes write(v.at_view(v.length()))` writes slot $L_0$ in $(\rho_0, g_0)$; disjoint from `[0..1)` when $L_0 > 0$, so `old0` stays valid |
+| Entry to `v.push(x)` (`L0 == C0`, realloc path) | $\sigma_0 \to \sigma_1$: `kill` $(\rho_0, g_0)$, fresh $(\rho_1, g_1)$ | `old0` remains anchored to killed generation $g_0$ and is immediately invalidated (`E7302` on subsequent use) |
+| Postcondition `ensures` of `v.push(x)` | $\sigma_1$ (with `'old` in $\sigma_0$) | `v.length() == v.length()'old + 1` compares exit length against entry length |
+| After call (`let new0 = v.at(0)`) | $(\rho_1, g_1)$ | `new0` binds to $(\rho_1, g_1, [0..1))$; distinct from `old0` even if physical address $\rho_1 = \rho_0$ |
+
+### Guarantees for Custom Views
+
+Custom `spec fn` views allow a data structure to hide raw pointer offsets and internal indirection while publishing clean field, element, or interval relationships (e.g., `separated(self'refcell, self.buffer())` or `sub_view(self.at_view(i), self.buffer())`).
+
+However, the implementation must **prove** every relationship it claims: merely naming a `spec fn` `buffer` or `node_view` grants zero automatic proof of address stability, non-aliasing, or disjointness. Likewise, while view construction itself is purely specification-layer (with dynamic indices represented symbolically), the runtime addressing, dereferencing, and bounds checking emitted for actual execution remain subject to full runtime verification—view syntax never smuggles unchecked side effects.
+
+## Common Examples
+
+### 1. Precise Field Footprints Across Call Boundaries
+
+```flurry
 struct Counters {
     left: i32,
     right: i32,
@@ -127,13 +232,13 @@ fn preserve_left(counters: *Counters) -> i32 {
     counters.clear_right();
     left.*
 }
-~~~
+```
 
-`self.right` 类型为 `*i32`，经 `*T` 的 `AsCell` 目标引导适配得到 `self.right'refcell`。调用方根据字段布局及 `clear_right` 的足迹保留 `left`，不需要展开方法实现。把声明扩大为整个对象的任意修改，会失去这份精度。
+In `clear_right`, `self.right` has type `*i32`, which undergoes `*T`'s `AsCell` target-guided adaptation to `self.right'refcell`. At the call site in `preserve_left`, the caller proves `separated(counters.left'refcell, counters.right'refcell)` from `Counters`'s struct layout and preserves `left` without inspecting `clear_right`'s body. Widening `clear_right`'s footprint to `write(self)` (the entire `Counters` struct) would discard this precision.
 
-### 指针槽位与容器视图的精确区分
+### 2. Distinguishing Pointer Slots from Pointees
 
-~~~flurry
+```flurry
 static var total: i32 = 0;
 static var target_ptr: *i32 = total.ref;
 
@@ -148,13 +253,14 @@ where outcomes read(target_ptr'cell) and write(target_ptr)
 {
     target_ptr.* = 9;
 }
-~~~
+```
 
-`i32` 未实现 `AsCell`，因此 `total` 必须显式写 `total'cell`；`target_ptr` 类型为 `*i32`，`write(target_ptr)` 走 `AsCell` 指代其目标 `i32`（`target_ptr'refcell`），而读取全局指针变量槽位本身须显式写 `read(target_ptr'cell)`。
+- `total` has type `i32`, which does not implement `AsCell`, so its slot must be written explicitly as `total'cell`.
+- `target_ptr` has type `*i32`, which implements `AsCell`, so `write(target_ptr)` targets the pointed-to `i32` (`target_ptr'refcell`), while reading the global pointer slot itself must be written explicitly as `read(target_ptr'cell)`.
 
-### 动态下标需要明确的关系
+### 3. Dynamic Indices Require Explicit Separation Relations
 
-~~~flurry
+```flurry
 pub fn write_distinct(values: *Array<i32, n>, first: usize, second: usize) -> i32
 where n: usize,
     requires first < n and second < n and first != second,
@@ -165,13 +271,13 @@ where n: usize,
     values.*[second] = 22;
     values.*[first]
 }
-~~~
+```
 
-由 `i32` 布局、合法下标和不等条件，最终读取为 `11`。如果不要求下标不同，顺序执行仍可合法，但编译器不能保证结果总是 `11`。
+Combining `i32`'s layout, valid bounds (`first < n`, `second < n`), and index inequality (`first != second`), the verifier establishes `separated(values.*[first]'cell, values.*[second]'cell)` and proves that the final read returns `11`. Without `first != second`, sequential execution remains memory-safe, but the second write may alias the first slot, invalidating the content fact that `values.*[first] == 11`.
 
-### 已取得的指针不跟随索引变量
+### 4. Obtained Pointers Do Not Track Subsequent Index Variable Mutations
 
-~~~flurry
+```flurry
 test {
     var values: Array<i32, 2> = [3, 5];
     var index = 0usize;
@@ -180,27 +286,134 @@ test {
     values[index] = 9;
     println("{}", selected.*);
 }
-~~~
+```
 
-输出 `3`。`selected` 已绑定第一个元素，而非一个以后反复读取 `index` 的延迟选择器。
+This test prints `3`. When `selected` is created, its grounded view freezes the symbolic snapshot value of `index` (`0usize`), binding `selected` permanently to element `0` rather than acting as a deferred selector that re-reads `index`. Updating `values[1]` is therefore proven separated from `selected`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### 5. Custom Container Views and Rejected Implicit `'cell` Degradation
 
-Rust 有字段分离和切片分割 API，可用实际接口取得不重叠区域；Flurry 用区域足迹将相应保持关系带过一般调用边界。[Rust 字段与切片分离](https://doc.rust-lang.org/nomicon/borrow-splitting.html)
+```flurry
+struct Buffer {
+    data: *u8,
+    len: usize,
 
-C 的 `restrict` 是另一种访问约束承诺，不能从两个普通指针或两个字段名自动得到。C++ 的 span 与 Zig 的 slice 描述连续范围，但一个范围描述本身不等于它与另一范围不重叠的证据。
+    pub spec fn storage(*self) -> verification.MemoryView {
+        self.data.*'refcell(0..self.len.*)
+    }
 
-## 运行时实现设计引导
+    pub spec fn byte_at(*self, idx: usize) -> verification.MemoryView {
+        self.data.*'refcell(idx)
+    }
+}
 
-编译期区域描述可以降为普通偏移和长度计算。需要运行检查时，实现先验证索引、容量、溢出和目标有效性，再形成可使用地址。
+-- Accepted: explicitly separates descriptor read from buffer element write.
+pub unsafe fn write_byte(buf: *Buffer, idx: usize, byte: u8)
+where requires idx < buf.len.*,
+    outcomes read(buf) and write(buf.byte_at(idx))
+{
+    -- Implementation writes through buf.data at offset idx
+}
 
-范围检查不能先执行可能溢出的地址加法，再把溢出后的数值拿来证明安全。空区间允许作为描述存在，但不得通过首元素解引用来构造它。
+-- Rejected: u32 does not implement AsCell, so `write(counter)` is ill-typed.
+-- static var counter: u32 = 0;
+-- pub unsafe fn bad_bump() where outcomes write(counter) { counter += 1; }
+```
 
-## 编译器实现引导
+Here `buf` has type `*Buffer`, so `read(buf)` adapts via `*T`'s `AsCell` to `buf'refcell` (reading the descriptor fields), while `write(buf.byte_at(idx))` names only the single element at `idx` inside `buf.storage()`. Outside `Buffer`'s module, `buf.storage()` and `buf.byte_at(idx)` remain abstract `ViewTerm`s governed by `Buffer`'s exported lemmas rather than exposing `data` and `len`.
 
-编译器将视图规范化为分析记录：
+### 6. Half-Open Interval Splitting
 
-~~~text
+```flurry
+pub spec fn left_half(s: Slice<u32>, mid: usize) -> verification.MemoryView {
+    s.data'refcell(0..mid)
+}
+
+pub spec fn right_half(s: Slice<u32>, mid: usize) -> verification.MemoryView {
+    s.data'refcell(mid..s.len)
+}
+
+pub fn check_split_boundary(s: Slice<u32>, mid: usize) -> bool
+where requires mid <= s.len,
+    requires separated(left_half(s, mid), right_half(s, mid)),
+    outcomes read(left_half(s, mid)) and read(right_half(s, mid))
+{
+    mid == 0 or mid == s.len
+}
+```
+
+When `mid == 0`, `left_half(s, mid)` is the empty interval `[0..0)`; when `mid == s.len`, `right_half(s, mid)` is `[s.len..s.len)`. Because `'refcell` lives strictly in the specification layer (`spec fn`, `requires`, `outcomes`), splitting views never executes runtime memory operations, and empty boundary intervals remain disjoint from their counterpart.
+
+### 7. Non-Separation Counter-Examples: Unions and Unproven Lookups
+
+```flurry
+union RawWord {
+    as_u32: u32,
+    as_f32: f32,
+}
+
+-- Rejected if treated as separated: distinct union member names share the exact same underlying storage.
+pub unsafe fn overwrite_union(word: *RawWord) -> u32
+where outcomes write(word.as_u32) and write(word.as_f32) and read(word.as_u32)
+{
+    word.as_u32.* = 1u32;
+    word.as_f32.* = 2.0f32; -- Overlaps word.as_u32; prior content fact (word.as_u32.* == 1u32) is invalidated
+    word.as_u32.*
+}
+```
+
+Even though `as_u32` and `as_f32` have distinct field names, `RawWord` is a `union` whose members occupy overlapping byte ranges. Consequently, the verifier never deduces `separated(word.as_u32, word.as_f32)`, and writing `word.as_f32.*` invalidates any prior content fact about `word.as_u32.*`. The same discipline applies to map lookups `map.get(k1)` and `map.get(k2)`: inequality of keys `k1 != k2` does not establish disjoint storage unless the container exports a verified separation lemma.
+
+### 8. Encapsulation Boundary and Abstract Symbolic Views
+
+```flurry
+-- Inside module `ring`: private fields `ptr`, `cap`, `head` are visible, so `spec fn` unfolds to `'refcell`.
+-- Outside module `ring`: callers reason solely via abstract ViewTerms `q.slots()` and `q.slot(i)`
+-- together with exported lemmas such as `sub_view(q.slot(i), q.slots())` and `separated(q'refcell, q.slots())`.
+pub fn inspect_and_write(q: *RingBuffer, i: usize, j: usize)
+where requires i != j and i < q.len() and j < q.len(),
+    outcomes read(q) and read(q.slot(i)) and write(q.slot(j))
+{
+    -- Downstream callers do not depend on whether RingBuffer stores a flat array or segmented chunks.
+}
+```
+
+Stopping `spec fn` expansion at module visibility boundaries ensures that internal representation changes (for example, changing how `RingBuffer` indexes its backing buffer) never break callers whose proofs rely only on the published view algebra and lemmas.
+
+### 9. Pure Rvalue Temporaries Cannot Take `'cell`
+
+```flurry
+-- Rejected: `(a + b)` is a pure rvalue temporary, not an addressable place, so `(a + b)'cell` is ill-formed.
+-- fn invalid_rvalue_cell(a: i32, b: i32) -> verification.MemoryView { (a + b)'cell }
+
+-- Valid: a named local binding has an addressable slot and may take `'cell` in specification contexts.
+fn valid_local_slot(a: i32, b: i32) -> i32 {
+    let sum = a + b;
+    -- `sum'cell` is a well-formed MemoryView referring to `sum`'s stack slot.
+    sum
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust provides field borrow splitting and slice splitting APIs (`split_at_mut`) to obtain non-overlapping mutable references within a function or through dedicated APIs. Flurry's memory views carry region footprints and preservation relations across general function call boundaries without requiring specialized split wrappers for every combination of fields or slices. See [Rust Borrow Splitting](https://doc.rust-lang.org/nomicon/borrow-splitting.html).
+- **C**: C's `restrict` qualifier states a caller-side non-aliasing assumption on pointer parameters, which is not automatically derived from arbitrary pointer pairs or struct field accesses and carries undefined behavior if violated.
+- **C++ and Zig**: C++'s `std::span` and Zig's slices describe contiguous element ranges at runtime, whereas a range descriptor alone does not constitute formal evidence that one range is disjoint from another across calls.
+
+## Runtime Implementation Guide
+
+Compile-time region descriptions lower to ordinary address offset and length calculations when runtime operations require them (and erase completely when used only in specifications).
+
+Whenever runtime validation is needed, implementations must follow strict check-before-address ordering:
+
+1. Verify index bounds, container capacity, arithmetic non-overflow, and target validity **before** forming a usable element address.
+2. Never perform a potentially overflowing pointer addition first and then attempt to use the wrapped result to prove bounds safety.
+3. Empty intervals (`[k..k)`) are valid region descriptions, but runtime code must never construct an empty slice or interval by dereferencing a hypothetical first element at index `k`.
+
+## Compiler Implementation Guide
+
+The compiler canonicalizes every memory view into a structured analysis record:
+
+```text
 ViewIdentity =
   Grounded(instance_id, gen_id, path_or_interval)
   | Reach(value)
@@ -209,11 +422,26 @@ ViewIdentity =
   | Union(ViewIdentity*) | Empty | RootTop(root_kind)
 
 ViewRecord = (ViewIdentity, cardinality: Singleton | Summary, provenance)
-~~~
+```
 
-1. 在规格上下文目标类型为 `verification.MemoryView` 时，执行单步最浅层 `AsCell` 适配，拒绝缺少 `AsCell` 实现且未显式标注 `'cell` 的表达式。
-2. 按可见性/封装边界决定将 `spec fn` 展开为具体基底，还是保留为抽象符号视图。
-3. 在正确的入口或出口快照中固定相关实例身份、世代和符号索引值，避免后续重新绑定；不把内容事实揉入身份。
-4. 用外延身份区分、布局路径、区间关系及已交付 `lemma` 证明包含或分离。
-5. 对 `Summary` 与未知重叠保守合并影响；仅对 `Singleton` 精确位置执行强更新。
-6. 报诊断时沿 `provenance` 回溯源码表达式与构造行号，不直接向用户暴露内部编号。
+Canonicalization and verification proceed in six steps:
+
+1. **Target-guided `AsCell` adaptation**: In every specification context expecting `verification.MemoryView`, apply single-step shallowest-layer `AsCell` adaptation; reject any expression whose type lacks an `AsCell` implementation and lacks an explicit `'cell` or named `spec fn` projection.
+2. **Encapsulation-aware unfolding**: Decide by module visibility and generic trait boundaries whether to unfold a `spec fn` into a `Grounded` region or preserve it as a `Symbolic` `ViewTerm`.
+3. **Snapshot anchoring**: Freeze the relevant `instance_id`, `gen_id`, and symbolic index expressions in the exact entry ($\sigma_0$) or exit ($\sigma_1$) snapshot so subsequent mutations never rebind the view; keep content facts strictly separate from view identity.
+4. **Relational proof**: Prove inclusion (`sub_view`) and disjointness (`separated`) using extensional identity, struct/array layout paths, half-open interval arithmetic, root-lattice rules, and exported `lemma`s.
+5. **Cardinality-aware updates**: Conservatively merge effects and dependencies for `Summary` views and potentially overlapping targets; perform strong updates exclusively on proven `Singleton` exact locations.
+6. **Provenance-backed diagnostics**: Trace diagnostic messages back along `provenance` to source expressions and construction spans rather than exposing internal instance or generation numbers directly to users.
+
+#### Canonicalization Examples
+
+| Source Specification Expression | `AsCell` Triggered? | Canonical `ViewIdentity` | Default Cardinality |
+|---|---|---|---|
+| `x'cell` (local `x: i32`) | No (already `MemoryView`) | `Grounded(slot_x, g0, Root)` | `Singleton` |
+| `p` (param `p: *i32`) in `read(p)` | Yes (`*T` $\to$ `p'refcell`) | `Grounded(alloc_p, gp, [0..1))` | `Singleton` (or `Summary` if aliased) |
+| `p'cell` (param `p: *i32`) | No | `Grounded(slot_p, g0, Root)` | `Singleton` |
+| `s` (`s: Slice<u8>`) in `read(s)` | Yes (`Slice<T>` $\to$ `s.data'refcell(0..s.len)`) | `Grounded(alloc_s, gs, [0..len_0))` | `Summary` (multi-element interval) |
+| `vec.buffer()` outside `vec` module | No (already `MemoryView`) | `Symbolic(Vec.buffer, vec@σ0, [])` | `Summary` |
+| `x'reach` (opaque `x: T`) | No | `Reach(x)` | `Summary` (conservative) |
+| `f(a)'call_view` | No | `CallView(call_f_a)` | Per callee summary |
+| `.constant` | No | `RootTop(.constant)` | `Summary` |

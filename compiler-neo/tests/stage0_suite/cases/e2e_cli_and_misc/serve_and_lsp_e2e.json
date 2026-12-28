@@ -199,7 +199,7 @@
         "ir_contains": [],
         "ir_absent": []
       },
-      "notes": "Original Rust test navigated px/pct literal suffixes in tmp/demos/{calculator,csv_editor} to packages/silver_layout/src/geometry.fl."
+      "notes": "Original Rust test navigated px/pct literal suffixes in demos/silver/{calculator,csv_editor} to packages/silver_layout/src/geometry.fl."
     },
     {
       "id": "serve_and_lsp_e2e::serve_check_overlays_preserve_monorepo_dependencies",

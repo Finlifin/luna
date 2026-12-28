@@ -1,25 +1,29 @@
-# 运算符与后缀协议
+# Operators and Suffix Protocols
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/basics/operators.md)
 
-系统级代码与数值计算往往同时需要多种算术与位级变体：普通算术、回绕算术、饱和算术、广播算术、拼接以及移位与旋转。为每种变体不断引入孤立的词法 token 与互不相通的协议 trait，会让语法膨胀、扩展困难。
+## Introduction
 
-Flurry 利用已有的**空白分隔中缀算符（separated op）**词法机制，为 `<`、`>`、`+`、`-`、`*`、`/`、`%` 这 7 个基础二元算符引入**算符后缀（operator postfix）**设计：后缀作为编译期字符串参数 `.postfix: str` 传入统一的运算符协议 trait。这样既能将拼接（`++`）、回绕算术（`+%` 等）、饱和算术（`+|` 等）、广播算术（`+.` 等）与位移/循环移位（`<<`、`<<<`、`>>`、`>>>`）收敛到同一套机制中，也为库与用户保留了受控、无词法歧义的后缀扩展能力。
+Systems programming and numerical computing routinely require several distinct families of arithmetic and bit-level operations: checked/standard arithmetic, wrapping (modular) arithmetic, saturating arithmetic, broadcasting arithmetic for tensors and vectors, concatenation, shifts, and cyclic rotations. Introducing an isolated lexical token and an unrelated protocol trait for every variant inflates the grammar and blocks uniform generic programming.
 
-## 语法
+Flurry builds directly on its **whitespace-separated infix operator (`separated op`)** lexical rule to endow the seven base binary operators—`<`, `>`, `+`, `-`, `*`, `/`, and `%`—with a unified **operator postfix** mechanism. The postfix string is passed as a compile-time `.postfix: str` parameter to the standard operator protocol traits. This single mechanism unifies concatenation (`++`), wrapping arithmetic (`+%`, `-%`, `*%`, `/%`), saturating arithmetic (`+|`, `-|`, `*|`, `/|`), broadcast arithmetic (`+.`, `-.`, `*.`, `/.`, `%.`), and shifts/rotations (`<<`, `<<<`, `>>`, `>>>`), while also giving libraries and users controlled, lexically unambiguous extensibility.
+
+---
+
+## Grammar
 
 ```text
-separated_op_head -> < | > | + | - | * | / | %
+separated_op_head         -> < | > | + | - | * | / | %
 separated_op_postfix_char -> < | > | - | + | / | * | % | ^ | & | ! | # | . | |
-separated_op -> <ws> separated_op_head separated_op_postfix_char{0,4} <ws>
+separated_op              -> <ws> separated_op_head separated_op_postfix_char{0,4} <ws>
 ```
 
-其中 `<ws>` 表示前后必须存在空白字符（空格、制表、换行等；词法上不消费空白，仅检查邻接边界）。后缀长度为 `0` 到 `4` 个字符，因此完整 separated op 的字符总长度为 `1` 到 `5`。
+Here `<ws>` denotes a mandatory adjacent whitespace boundary (space, tab, newline, etc.); the lexer inspects these boundaries without consuming the surrounding whitespace as part of the operator token. A postfix contains `0` to `4` characters, so the total length of a `separated_op` token is `1` to `5` characters.
 
-中缀与复合赋值产生式见[全局语法](../grammar/syntax)：
+Infix expressions, compound assignments, and concatenation patterns in [grammar/syntax](../grammar/syntax) follow:
 
 ```text
--- 算术与后缀中缀算符（均要求两侧空白）
+-- Arithmetic and suffixed infix operators (all require whitespace on both sides)
 infix -> ...
     | expr separated_plus_op expr
     | expr separated_minus_op expr
@@ -30,76 +34,132 @@ infix -> ...
     | expr separated_gt_op expr
     ...
 
--- 复合赋值（仅保留基础形式，无后缀变体）
+-- Compound assignments (base forms only; no suffixed variants)
 add_assignment -> expr += expr
 sub_assignment -> expr -= expr
 mul_assignment -> expr *= expr
 div_assignment -> expr /= expr
 rem_assignment -> expr %= expr
 
--- 拼接模式（++ 同样作为 separated op，要求两侧空白）
+-- Concatenation pattern (++ is also a separated op requiring whitespace on both sides)
 concat_pattern -> pattern ++ pattern
 ```
 
-## 正式定义
+---
 
-### 词法规则与例外
+## Formal Specification
 
-1. **空白边界**：仅当首字符之前与末后缀字符之后均紧邻空白字符时，词法器才将该字符序列识别为带后缀载荷的 separated op（对应 7 类 token，各自携带 `0..=4` 字符的后缀字符串）。只要至少一侧紧贴非空白字符，就不作为 separated op，按原有紧贴 token 规则切分。
-   - 例如 `Vec<Vec<i32>>` 中 `>>` 左侧紧贴 `i32`，不会误识别为右移算符；
-   - `-23` 中 `-` 右侧紧贴 `23`，仍为一元负号；
-   - `a + -b` 中 `+` 两侧为空白、`-` 右侧紧贴 `b`，切分为 `SeparatedPlus("")` 与一元 `Minus`；
-   - `a +- b` 中 `+-` 两侧均为空白，切分为 `SeparatedPlus("-")`；
-   - `*%{ ... }` 中 `%` 后紧贴 `{` 而非空白，不构成 separated op。
-2. **后缀字符集与长度上限**：后缀字符只能选自以下 13 个字符：`<>-+/*%^&!#.|`。后缀最多 4 个字符（完整算符最多 5 个字符）。超过 4 个后缀字符或包含集合外字符的连续符号序列不会作为合法 separated op 接纳。注意 `=` 不在后缀字符集中，因此 `<=`、`>=`、`+=`、`-=`、`*=`、`/=`、`%=` 与 separated op 完全正交。
-3. **保留词法优先项**：以下两类符号始终优先于 separated op，不解释为 `-` 的后缀算符：
-   - `--`（及以 `--` 开头的序列）：始终作为行注释起始；
-   - `->`：始终作为箭头 token（`Arrow`，用于函数返回类型、lambda 返回类型与函数类型表达式）。
-4. **CMTT 上下文模式类型的 `-|`**：由于 `|` 位于后缀字符集中，`< S -| x: T >` 中的 `-|`（以及紧接空白的 `< S -|> `）在词法层可能落入 `SeparatedMinus("|")` 或 `SeparatedMinus("|>")`。解析器在上下文模式类型 `< ... >` 语法边界内按 CMTT 分隔符解释 `-|`；在普通表达式中 `a -| b` 为饱和减法，二者由外层语法位置确定区分。
-5. **模式中的 `++`**：拼接模式 `p ++ q` 中的 `++` 同步采用 separated op（`SeparatedPlus("+")`），书写时两侧必须留有空白。
-6. **移除回绕复合赋值**：语言不再提供 `+%=`、`-%=`、`*%=`、`/%=` 系列算符；需要回绕/饱和更新时显式写成 `x = x +% y` 或 `x = x +| y`。普通复合赋值 `+=`、`-=`、`*=`、`/=`、`%=` 保持不变，不引入后缀机制。
+### Lexical Rules and Exceptions
 
-### 运算符优先级与结合性
+1. **Whitespace boundary rule:** The lexer recognizes a sequence as a `separated op` carrying its `0..=4`-character postfix payload (yielding one of 7 token kinds) **only when** both the character immediately before the leading operator character and the character immediately after the last postfix character are whitespace. If either side touches a non-whitespace character, the sequence is **not** a `separated op` and falls back to tight token scanning:
+   - In `Vec<Vec<i32>>`, `>>` touches `i32` on the left, so it lexes as two closing angle brackets rather than right shift.
+   - In `-23`, `-` touches `23` on the right, so it lexes as unary minus.
+   - In `a + -b`, `+` has whitespace on both sides while `-` touches `b` on the right, so this lexes as `SeparatedPlus("")` followed by unary `Minus`.
+   - In `a +- b`, `+-` has whitespace on both sides, so it lexes as `SeparatedPlus("-")`.
+   - In `*%{ ... }`, `%` is immediately followed by `{` rather than whitespace, so it does not form a `separated op`.
+2. **Postfix alphabet and length limit:** Postfix characters must belong to the 13-character set `<>-+/*%^&!#.|`. At most 4 postfix characters are allowed (maximum 5 characters total). Any contiguous operator sequence with more than 4 postfix characters or containing characters outside this set is rejected as a `separated op`. Because `=` is **not** in the postfix character set, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, and `%=` remain completely orthogonal to `separated op`.
+3. **Reserved lexical priority exceptions:** Two token prefixes **always** take strict precedence over `separated op` and are never interpreted as `-` with a postfix:
+   - `--` (and any sequence starting with `--`): always starts a line comment.
+   - `->`: always lexes as the `Arrow` token (used for function return types, lambda return types, and function type expressions).
+4. **CMTT contextual pattern separator `-|`:** Because `|` is in the postfix alphabet, `-|` inside a CMTT contextual pattern type `< S -| x: T >` (and `< S -|>` when immediately closed) may lex as `SeparatedMinus("|")` or `SeparatedMinus("|>")`. Within `< ... >` contextual pattern type boundaries, the parser interprets `-|` as the CMTT context separator (and splits the trailing `>` to close `< ... >`). In ordinary expressions, `a -| b` is saturating subtraction; outer syntactic position disambiguates the two unambiguously.
+5. **`++` in patterns:** Concatenation patterns `p ++ q` use the exact same `SeparatedPlus("+")` token and therefore require whitespace on both sides.
+6. **Removal of wrapping compound assignments:** Flurry does **not** provide `+%=`, `-%=`, `*%=`, or `/%=`. Write wrapping or saturating updates explicitly as `x = x +% y` or `x = x +| y`. Standard compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) remain unchanged and do not accept postfixes.
 
-带后缀的 separated op 按首字符确定默认优先级；为避免移位与比较结合错乱，**非空后缀的 `<...` 与 `>...`** 拥有独立的优先级层级 `55`（高于比较 `40`、低于加减 `60`）。所有中缀算术、移位与后缀算符均为**左结合**。
+#### Whitespace Disambiguation Matrix
 
-| 优先级 | 类别 | 运算符 | 结合性 |
-|---|---|---|---|
-| 10 | 逻辑蕴含 | `==>` | 左 |
-| 20 | 逻辑/逐位或 | `or` | 左 |
-| 30 | 逻辑/逐位与 | `and` | 左 |
-| 35 | 管道 | `\|>` | 左 |
-| 40 | 比较与类型关系 | `==`、`!=`、`<`（空后缀）、`>`（空后缀）、`<=`、`>=`、`:`、`:-`、`matches` | 左 |
-| 50 | 函数箭头 | `->` | 右/按箭头规则 |
-| 55 | 非空后缀尖括号算符 | `<<`、`<<<`、`>>`、`>>>` 及其他 `<...`、`>...`（非空后缀） | 左 |
-| 60 | 加减族（含后缀） | `+`、`-`、`++`、`+%`、`-%`、`+\|`、`-\|`、`+.`、`-.` 及其他 `+...`、`-...` | 左 |
-| 70 | 乘除模族（含后缀） | `*`、`/`、`%`、`*%`、`/%`、`*\|`、`/\|`、`*.`、`/.`、`%.` 及其他 `*...`、`/...`、`%...` | 左 |
-| 80 | 并集类型 | `\|` | 左 |
-| 90 | 前缀 | `-expr`、`not expr` 等 | 前缀 |
-| 100 | 调用与后缀控制 | `()`、`[]`、`{}`、`<>`、`#`、`!`、`?`、`match`、`do` | 后缀 |
-| 110 | 投影与视图 | `.`、`'` | 后缀 |
+The table below illustrates how the lexer classifies operator-like character sequences depending on immediate left/right adjacency and priority exceptions:
 
-说明：
-- 由于非空后缀 `<...` / `>...` 位于 `55`，`a == b << 1` 解析为 `a == (b << 1)`，`a + 1 << 2` 解析为 `(a + 1) << 2`。
-- `++` 作为首字符为 `+` 的后缀算符，统一归入加减族优先级 `60`（不再单独占据 `70`）。
+| Source Snippet | Left Boundary | Right Boundary | Lexical Classification |
+|----------------|---------------|----------------|------------------------|
+| `a + b` | Whitespace | Whitespace | `SeparatedPlus("")` — binary addition |
+| `a +% b` | Whitespace | Whitespace | `SeparatedPlus("%")` — wrapping addition |
+| `a +\| b` | Whitespace | Whitespace | `SeparatedPlus("\|")` — saturating addition |
+| `a ++ b` | Whitespace | Whitespace | `SeparatedPlus("+")` — concatenation |
+| `a +- b` | Whitespace | Whitespace | `SeparatedPlus("-")` — custom `-`-postfixed `+` |
+| `a << 2u32` | Whitespace | Whitespace | `SeparatedLt("<")` — left shift |
+| `a >>> 1u32` | Whitespace | Whitespace | `SeparatedGt(">>")` — rotate right |
+| `Vec<Vec<i32>>` | Tight (`i32`) | Whitespace / delimiter | Two tight `>` tokens — generic close |
+| `-23` | Delimiter / ws | Tight (`23`) | Unary `Minus`, then integer `23` |
+| `a + -b` | `+` ws/ws; `-` ws/tight | `-` tight (`b`) | `SeparatedPlus("")`, then unary `Minus`, then `b` |
+| `*self` | Delimiter / ws | Tight (`self`) | Prefix pointer `*`, then `self` |
+| `*%{ ... }` | Tight / ws | Tight (`{`) | Non-separated `*` and `%`, then `{` |
+| `a -- comment` | Whitespace | Whitespace | Line comment starting at `--` (priority exception) |
+| `fn() -> u32` | Whitespace | Whitespace | `Arrow` token `->` (priority exception) |
+| `< S -\| x: T >` | Whitespace | Whitespace | Lexes as `SeparatedMinus("\|")`; parsed as CMTT separator inside `< ... >` |
+| `x += 1` | Whitespace | Whitespace | Compound assignment `+=` (`=` is outside postfix alphabet) |
+| `a <= b` | Whitespace | Whitespace | Relational `<=` (`=` is outside postfix alphabet) |
+| `a+b` | Tight (`a`) | Tight (`b`) | Not a `separated op` (syntax error for infix addition) |
 
-### 协议 Trait 映射
+---
 
-7 个 separated op 按首字符与后缀是否为空映射到 `builtin.protocols.ops`（runtime）与 `meta.ops`（comptime）中的协议 trait：
+### Operator Precedence and Associativity
 
-| 首字符 | 后缀 | Runtime 协议 | Comptime 协议 | 方法名 |
-|---|---|---|---|---|
-| `+` | 任意（默认 `""`） | `builtin.Add<.Rhs = R, .postfix = P>` | `meta.ComptimeAdd<.Rhs = R, .postfix = P>` | `add` |
-| `-` | 任意（默认 `""`） | `builtin.Sub<.Rhs = R, .postfix = P>` | `meta.ComptimeSub<.Rhs = R, .postfix = P>` | `sub` |
-| `*` | 任意（默认 `""`） | `builtin.Mul<.Rhs = R, .postfix = P>` | `meta.ComptimeMul<.Rhs = R, .postfix = P>` | `mul` |
-| `/` | 任意（默认 `""`） | `builtin.Div<.Rhs = R, .postfix = P>` | `meta.ComptimeDiv<.Rhs = R, .postfix = P>` | `div` |
-| `%` | 任意（默认 `""`） | `builtin.Rem<.Rhs = R, .postfix = P>` | `meta.ComptimeRem<.Rhs = R, .postfix = P>` | `rem` |
-| `<` | 空（`""`） | `builtin.Ord` | `meta.ComptimeOrd` | `lt` |
-| `>` | 空（`""`） | `builtin.Ord` | `meta.ComptimeOrd` | `gt` |
-| `<` | 非空 `P` | `builtin.Lt<.Rhs = R, .postfix = P>` | `meta.ComptimeLt<.Rhs = R, .postfix = P>` | `lt` |
-| `>` | 非空 `P` | `builtin.Gt<.Rhs = R, .postfix = P>` | `meta.ComptimeGt<.Rhs = R, .postfix = P>` | `gt` |
+A suffixed `separated op` inherits precedence from its leading character, with one critical refinement: **non-empty-postfix `<...` and `>...` operators** occupy their own precedence tier **`55`**—strictly higher than comparisons (`40`) and strictly lower than addition/subtraction (`60`). All infix arithmetic, shift, and suffixed operators are **left-associative**.
 
-核心声明形态：
+| Precedence | Category | Operators | Associativity |
+|------------|----------|-----------|---------------|
+| `10` | Logical implication | `==>` | Left |
+| `20` | Logical / bitwise OR | `or` | Left |
+| `30` | Logical / bitwise AND | `and` | Left |
+| `35` | Pipeline | `\|>` | Left |
+| `40` | Comparison & type relations | `==`, `!=`, `<` (empty postfix), `>` (empty postfix), `<=`, `>=`, `:`, `:-`, `matches` | Left |
+| `50` | Function arrow | `->` | Right / arrow rules |
+| `55` | Non-empty-postfix angle ops | `<<`, `<<<`, `>>`, `>>>`, and any other `<...`, `>...` with non-empty postfix | Left |
+| `60` | Additive family (with postfixes) | `+`, `-`, `++`, `+%`, `-%`, `+\|`, `-\|`, `+.`, `-.`, and any other `+...`, `-...` | Left |
+| `70` | Multiplicative family (with postfixes) | `*`, `/`, `%`, `*%`, `/%`, `*\|`, `/\|`, `*.`, `/.`, `%.`, and any other `*...`, `/...`, `%...` | Left |
+| `80` | Union type | `\|` | Left |
+| `90` | Prefix unary | `-expr`, `not expr`, etc. | Prefix |
+| `100` | Calls & postfix control | `()`, `[]`, `{}`, `<>`, `#`, `!`, `?`, `match`, `do` | Postfix |
+| `110` | Projection & take-view | `.`, `'` | Postfix |
+
+Key consequences of this hierarchy:
+
+- Because non-empty-postfix `<...` / `>...` sits at precedence `55`:
+  - `a == b << 1` parses as `a == (b << 1)`.
+  - `a + 1 << 2` parses as `(a + 1) << 2`.
+- Because `++` begins with `+`, it resides uniformly in the additive family at precedence `60` (it does not occupy a separate tier at `70`).
+
+#### Associativity and Mixed-Precedence Parse Trees
+
+The table below shows exact parenthesization for mixed expressions combining comparisons, shifts, additive/concatenation operators, multiplicative operators, and unary prefixes:
+
+| Source Expression | Canonical Parse Tree | Precedence Levels Involved |
+|-------------------|----------------------|----------------------------|
+| `a + b * c` | `a + (b * c)` | `60` (`+`) vs. `70` (`*`) |
+| `a +% b -\| c` | `(a +% b) -\| c` | Both `60`, left-associative |
+| `a *% b /\| c` | `(a *% b) /\| c` | Both `70`, left-associative |
+| `a == b << 1u32` | `a == (b << 1u32)` | `40` (`==`) vs. `55` (`<<`) |
+| `a + 1u32 << 2u32` | `(a + 1u32) << 2u32` | `60` (`+`) vs. `55` (`<<`) |
+| `a << 1u32 >> 2u32` | `(a << 1u32) >> 2u32` | Both `55`, left-associative |
+| `x ++ y ++ z` | `(x ++ y) ++ z` | Both `60`, left-associative |
+| `-a * b` | `(-a) * b` | `90` (prefix `-`) vs. `70` (`*`) |
+| `a + -b` | `a + (-b)` | `60` (`+`) vs. `90` (prefix `-`) |
+| `not a or b and c` | `(not a) or (b and c)` | `90` (`not`) > `30` (`and`) > `20` (`or`) |
+| `a \|> f \|> g` | `(a \|> f) \|> g` | `35` (`\|>`), left-associative |
+| `p ==> q or r` | `p ==> (q or r)` | `10` (`==>`) vs. `20` (`or`) |
+| `a.b + c'bitvec` | `(a.b) + (c'bitvec)` | `110` (`.` / `'`) vs. `60` (`+`) |
+
+Notice how placing non-empty-postfix `<...` / `>...` at tier `55` eliminates the classic C precedence bug where `flags & mask == 0` or `x == y << 1` binds the comparison tighter than the bit operation—while still keeping `a + 1 << 2` natural for computing bit offsets before shifting.
+
+---
+
+### Protocol Trait Mapping
+
+The seven separated operator families map by leading character and postfix emptiness onto runtime protocols in `builtin.protocols.ops` and compile-time protocols in `meta.ops`:
+
+| Lead Char | Postfix | Runtime Protocol | Comptime Protocol | Method Name |
+|-----------|---------|------------------|-------------------|-------------|
+| `+` | Any (default `""`) | `builtin.Add<.Rhs = R, .postfix = P>` | `meta.ComptimeAdd<.Rhs = R, .postfix = P>` | `add` |
+| `-` | Any (default `""`) | `builtin.Sub<.Rhs = R, .postfix = P>` | `meta.ComptimeSub<.Rhs = R, .postfix = P>` | `sub` |
+| `*` | Any (default `""`) | `builtin.Mul<.Rhs = R, .postfix = P>` | `meta.ComptimeMul<.Rhs = R, .postfix = P>` | `mul` |
+| `/` | Any (default `""`) | `builtin.Div<.Rhs = R, .postfix = P>` | `meta.ComptimeDiv<.Rhs = R, .postfix = P>` | `div` |
+| `%` | Any (default `""`) | `builtin.Rem<.Rhs = R, .postfix = P>` | `meta.ComptimeRem<.Rhs = R, .postfix = P>` | `rem` |
+| `<` | Empty (`""`) | `builtin.Ord` | `meta.ComptimeOrd` | `lt` |
+| `>` | Empty (`""`) | `builtin.Ord` | `meta.ComptimeOrd` | `gt` |
+| `<` | Non-empty `P` | `builtin.Lt<.Rhs = R, .postfix = P>` | `meta.ComptimeLt<.Rhs = R, .postfix = P>` | `lt` |
+| `>` | Non-empty `P` | `builtin.Gt<.Rhs = R, .postfix = P>` | `meta.ComptimeGt<.Rhs = R, .postfix = P>` | `gt` |
+
+#### Runtime Protocol Declarations (`builtin.protocols.ops`)
 
 ```flurry
 -- builtin.protocols.ops
@@ -108,7 +168,7 @@ pub trait Add where .Rhs: Type = Self, .postfix: str = "" {
 
     fn add(self, rhs: Rhs) -> Output;
 }
--- Sub、Mul、Div、Rem 同形
+-- Sub, Mul, Div, and Rem have the identical shape
 
 pub trait Lt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
@@ -123,7 +183,9 @@ pub trait Gt where .Rhs: Type = Self, postfix: str {
 }
 ```
 
-对应的 `meta.ops` 编译期协议使用 `pure comptime trait`（详见[Trait 的 comptime/runtime 两相](../comptime/the-comptime-phases-of-traits.md)）：
+#### Compile-Time Protocol Declarations (`meta.ops`)
+
+Compile-time operator protocols use `pure comptime trait` (see [Two-Phase Traits](../comptime/the-comptime-phases-of-traits.md)):
 
 ```flurry
 -- meta.ops
@@ -132,7 +194,7 @@ pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" 
 
     pure comptime fn add(self, rhs: Rhs) -> Output;
 }
--- ComptimeSub、ComptimeMul、ComptimeDiv、ComptimeRem 同形
+-- ComptimeSub, ComptimeMul, ComptimeDiv, and ComptimeRem have the identical shape
 
 pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
@@ -147,60 +209,135 @@ pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
 }
 ```
 
-协议演进与边界：
-1. **统一 `Concat`**：原有的独立 `builtin.Concat` 与 `meta.ComptimeConcat` trait 予以移除，全部迁移为 `Add<..., .postfix = "+">` 与 `ComptimeAdd<..., .postfix = "+">`。模式匹配协议 `ConcatPatternView` / `StableConcatPatternView` 职责不同，继续保留。
-2. **`Ord` 与 `Lt` / `Gt` 分工**：空后缀 `<`、`>`（以及 `<=`、`>=`）继续由 `Ord` / `ComptimeOrd` 提供，保持 `*self` 借用比较与 `bool` 返回契约；`Lt` / `Gt`（及 `ComptimeLt` / `ComptimeGt`）专用于非空后缀，`.postfix: str` 不设空串默认值，且不接管空后缀 `<`、`>`。
-3. **两相与泛型约束**：`.postfix` 是普通的编译期 `str` 参数，参与完整的 trait 实例身份与 coherence 检查。不同 `.postfix` 值构成不同 trait 实例，因此同一类型可同时实现 `Add`（默认 `""`）、`Add<.postfix = "%">`、`Add<.postfix = "|">`、`Add<.postfix = "+">` 等而不冲突。
-4. **求值顺序与契约**：左右操作数按源码从左到右各求值一次，随后进入选定实现的对应方法；方法的纯度、错误行、效应行、阶段与资源移动契约均照常生效。
+#### Protocol Boundaries and Design Invariants
 
-### 标准算符后缀约定与内置实现
+1. **Unification of `Concat`:** Standalone `builtin.Concat` and `meta.ComptimeConcat` traits are removed; all value concatenation uses `Add<..., .postfix = "+">` and `ComptimeAdd<..., .postfix = "+">`. Pattern-matching protocols (`ConcatPatternView` and `StableConcatPatternView`) serve a distinct structural role and remain intact.
+2. **Division between `Ord` and `Lt` / `Gt`:**
+   - Empty-postfix `<` and `>` (as well as `<=` and `>=`) continue to dispatch through `Ord` / `ComptimeOrd`, preserving `*self` borrowed comparison and `bool` return contracts.
+   - `Lt` / `Gt` (and `ComptimeLt` / `ComptimeGt`) are dedicated exclusively to **non-empty** postfixes. Their `postfix: str` clause parameter has **no empty-string default**, and they never intercept empty-postfix `<` or `>`.
+3. **Coherence and trait identity:** `.postfix` is an ordinary compile-time `str` parameter participating fully in trait instance identity and coherence checking. Distinct `.postfix` strings denote distinct trait instances, so a single type may implement `Add` (default `""`), `Add<.postfix = "%">`, `Add<.postfix = "|">`, and `Add<.postfix = "+">` simultaneously without conflict.
+4. **Evaluation order and contracts:** Left and right operands are evaluated **strictly left-to-right, once each**, before invoking the selected trait method. The method's purity, error row, effect row, stage, and affine move (`Once`) contracts apply identically to an explicit method call.
 
-内置包与标准库为以下常用后缀建立统一语义约定：
+#### Complete Two-Phase Operator Trait Reference
 
-| 后缀 | 含义 | 代表算符 | 对应协议实例 |
-|---|---|---|---|
-| `""` | 标准算术 / 顺序比较 | `+` `-` `*` `/` `%` `<` `>` | `Add`/`Sub`/`Mul`/`Div`/`Rem`（默认 `.postfix = ""`）；`Ord` |
-| `%` | 回绕算术（wrapping arith） | `+%` `-%` `*%` `/%` | `Add`/`Sub`/`Mul`/`Div` 配合 `.postfix = "%"` |
-| `\|` | 饱和算术（saturating arith） | `+\|` `-\|` `*\|` `/\|` | `Add`/`Sub`/`Mul`/`Div` 配合 `.postfix = "\|"` |
-| `.` | 广播算术（broadcast arith） | `+.` `-.` `*.` `/.` `%.`（及 `<.` `>.`） | 对应基础协议配合 `.postfix = "."` |
-| `+` | 拼接（concat） | `++` | `Add<.postfix = "+">` / `ComptimeAdd<.postfix = "+">` |
-| `<` | 标准左移 | `<<` | `Lt<.Rhs = u32, .postfix = "<">` |
-| `>` | 标准右移 | `>>` | `Gt<.Rhs = u32, .postfix = ">">` |
-| `<<` | 循环左移（rotate left） | `<<<` | `Lt<.Rhs = u32, .postfix = "<<">` |
-| `>>` | 循环右移（rotate right） | `>>>` | `Gt<.Rhs = u32, .postfix = ">>">` |
+For quick lookup across `builtin.protocols.ops` and `meta.ops`, all seven families follow two uniform signatures—additive/multiplicative (`Add`, `Sub`, `Mul`, `Div`, `Rem` with default `.postfix = ""`) and non-empty-postfix angle operators (`Lt`, `Gt` with required `postfix: str`):
 
-各内置类别的语义契约：
+| Operator Token | Runtime Trait & Arguments | Comptime Trait & Arguments |
+|----------------|---------------------------|----------------------------|
+| `a + b` | `builtin.Add<.Rhs = B, .postfix = "">` | `meta.ComptimeAdd<.Rhs = B, .postfix = "">` |
+| `a +% b` | `builtin.Add<.Rhs = B, .postfix = "%">` | `meta.ComptimeAdd<.Rhs = B, .postfix = "%">` |
+| `a +\| b` | `builtin.Add<.Rhs = B, .postfix = "\|">` | `meta.ComptimeAdd<.Rhs = B, .postfix = "\|">` |
+| `a +. b` | `builtin.Add<.Rhs = B, .postfix = ".">` | `meta.ComptimeAdd<.Rhs = B, .postfix = ".">` |
+| `a ++ b` | `builtin.Add<.Rhs = B, .postfix = "+">` | `meta.ComptimeAdd<.Rhs = B, .postfix = "+">` |
+| `a - b` | `builtin.Sub<.Rhs = B, .postfix = "">` | `meta.ComptimeSub<.Rhs = B, .postfix = "">` |
+| `a -% b` | `builtin.Sub<.Rhs = B, .postfix = "%">` | `meta.ComptimeSub<.Rhs = B, .postfix = "%">` |
+| `a -\| b` | `builtin.Sub<.Rhs = B, .postfix = "\|">` | `meta.ComptimeSub<.Rhs = B, .postfix = "\|">` |
+| `a * b` | `builtin.Mul<.Rhs = B, .postfix = "">` | `meta.ComptimeMul<.Rhs = B, .postfix = "">` |
+| `a *% b` | `builtin.Mul<.Rhs = B, .postfix = "%">` | `meta.ComptimeMul<.Rhs = B, .postfix = "%">` |
+| `a *\| b` | `builtin.Mul<.Rhs = B, .postfix = "\|">` | `meta.ComptimeMul<.Rhs = B, .postfix = "\|">` |
+| `a / b` | `builtin.Div<.Rhs = B, .postfix = "">` | `meta.ComptimeDiv<.Rhs = B, .postfix = "">` |
+| `a /% b` | `builtin.Div<.Rhs = B, .postfix = "%">` | `meta.ComptimeDiv<.Rhs = B, .postfix = "%">` |
+| `a /\| b` | `builtin.Div<.Rhs = B, .postfix = "\|">` | `meta.ComptimeDiv<.Rhs = B, .postfix = "\|">` |
+| `a % b` | `builtin.Rem<.Rhs = B, .postfix = "">` | `meta.ComptimeRem<.Rhs = B, .postfix = "">` |
+| `a < b` | `builtin.Ord` (`lt(*self, rhs: *Self) -> bool`) | `meta.ComptimeOrd` (`lt(self, rhs: Self) -> bool`) |
+| `a > b` | `builtin.Ord` (`gt(*self, rhs: *Self) -> bool`) | `meta.ComptimeOrd` (`gt(self, rhs: Self) -> bool`) |
+| `a << n` | `builtin.Lt<.Rhs = N, .postfix = "<">` | `meta.ComptimeLt<.Rhs = N, .postfix = "<">` |
+| `a <<< n` | `builtin.Lt<.Rhs = N, .postfix = "<<">` | `meta.ComptimeLt<.Rhs = N, .postfix = "<<">` |
+| `a >> n` | `builtin.Gt<.Rhs = N, .postfix = ">">` | `meta.ComptimeGt<.Rhs = N, .postfix = ">">` |
+| `a >>> n` | `builtin.Gt<.Rhs = N, .postfix = ">>">` | `meta.ComptimeGt<.Rhs = N, .postfix = ">>">` |
 
-1. **回绕算术（`%`）**：
-   - 为全部内置定宽整数（`i8`..`i128`、`u8`..`u128`、`isize`、`usize`）实现 `Add`/`Sub`/`Mul`/`Div` 的 `.postfix = "%"`。
-   - `+%`、`-%`、`*%` 执行二进制补码/无符号模 2^W 回绕，不因溢出中止。
-   - `/%` 对除数为 0 仍按零除错误处理；有符号整数的 `MIN /% -1` 回绕为 `MIN` 而非溢出中止。
-2. **饱和算术（`|`）**：
-   - 为全部内置定宽整数实现 `Add`/`Sub`/`Mul`/`Div` 的 `.postfix = "|"`。
-   - `+|`、`-|`、`*|` 溢出时夹紧至目标类型的 `MAX` 或 `MIN`。
-   - `/|` 对除数为 0 仍按零除错误处理；有符号整数的 `MIN /| -1` 饱和为 `MAX`。
-3. **广播算术（`.`）**：
-   - `.` 作为多维张量、数组、SIMD 等容器与标量或兼容形状间广播运算的统一后缀约定（例如 `matrix +. vec`、`xs *. 2.0`）。
-   - 由具体数据结构按自身形状与维度相容性契约实现对应 `.postfix = "."` 的 trait（不要求标量自身实现无意义的广播变体）。
-4. **拼接（`++`）**：
-   - 统一经由 `Add<.postfix = "+">` 与 `ComptimeAdd<.postfix = "+">` 表达：
-     - `BitVec<W1> ++ BitVec<W2> -> BitVec<W1 + W2>`（高位在左、低位在右）；
-     - `String ++ str` 等标准库文本/容器拼接；
-     - 编译期 `str ++ str -> str` 与 `List<T> ++ List<T> -> List<T>`（经 `ComptimeAdd<.postfix = "+">`）。
-5. **移位与循环移位（`<<`、`>>`、`<<<`、`>>>`）**：
-   - 为全部内置定宽整数及 `BitVec<W>` 实现对应的 `Lt` / `Gt`（`Rhs = u32`，`Output = Self`）：
-     - `x << n`（`Lt<.Rhs = u32, .postfix = "<">`）：标准左移，低位补 0；当 `n >= bit_width(Self)` 时触发运行时检查失败（panic；comptime 报编译错）。
-     - `x >> n`（`Gt<.Rhs = u32, .postfix = ">">`）：标准右移，有符号整数执行算术右移（符号位扩展），无符号整数与 `BitVec<W>` 执行逻辑右移（高位补 0）；当 `n >= bit_width(Self)` 时触发检查失败。
-     - `x <<< n`（`Lt<.Rhs = u32, .postfix = "<<">`）：循环左移（等价于 `rotate_left(n)`），移位量按位宽取模，不因 `n >= bit_width(Self)` 失败。
-     - `x >>> n`（`Gt<.Rhs = u32, .postfix = ">>">`）：循环右移（等价于 `rotate_right(n)`），移位量按位宽取模，不因 `n >= bit_width(Self)` 失败。
-   - 如需移位量按位宽取模的非循环移位（wrapping shift），继续使用显式方法 `wrapping_shl` / `wrapping_shr` 或 `math` 函数。
-6. **用户自定义后缀**：
-   - 用户与第三方库可为自定义类型实现任意合法后缀（如 `+.`、`*^`、`+#`、`<>` 等），只要后缀由 `<>-+/*%^&!#.|` 组成、长度在 `1..=4` 内、且整个算符不是 `--` 或 `->`。
-   - 孤儿规则与 coherence 与普通 trait 实现完全一致。
+#### Left-to-Right Operand Evaluation and Affine Moves
 
-## 常见示例
+Because operator invocations desugar directly to trait method calls taking `self` and `rhs` by value (except `Ord`, which borrows `*self` and `*rhs`):
 
-### 回绕、饱和与移位
+- In `f() +% g()`, `f()` always completes (including any side effects, errors, or early exits) **before** `g()` begins evaluating.
+- If `f()` propagates an error (`!`) or returns early, `g()` never runs.
+- If `a` is an affine (non-`Copy`) type implementing `Add<.postfix = "+">`, `a ++ b` moves `a` and `b` into `add(a, b)` according to standard `Once` semantics; subsequent reads of `a` or `b` are statically rejected unless the type is `Copy`.
+
+---
+
+### Standard Postfix Conventions and Built-in Semantics
+
+The built-in packages and standard library establish uniform conventions for standard postfixes:
+
+| Postfix | Meaning | Representative Operators | Protocol Instance |
+|---------|---------|--------------------------|-------------------|
+| `""` | Standard arithmetic / ordering | `+`, `-`, `*`, `/`, `%`, `<`, `>` | `Add`/`Sub`/`Mul`/`Div`/`Rem` (default `.postfix = ""`); `Ord` |
+| `%` | Wrapping (modular) arithmetic | `+%`, `-%`, `*%`, `/%` | `Add`/`Sub`/`Mul`/`Div` with `.postfix = "%"` |
+| `\|` | Saturating arithmetic | `+\|`, `-\|`, `*\|`, `/\|` | `Add`/`Sub`/`Mul`/`Div` with `.postfix = "\|"` |
+| `.` | Broadcast arithmetic | `+.`, `-.`, `*.`, `/.`, `%.` (and `<.`, `>.`) | Corresponding base protocol with `.postfix = "."` |
+| `+` | Concatenation | `++` | `Add<.postfix = "+">` / `ComptimeAdd<.postfix = "+">` |
+| `<` | Standard left shift | `<<` | `Lt<.Rhs = u32, .postfix = "<">` |
+| `>` | Standard right shift | `>>` | `Gt<.Rhs = u32, .postfix = ">">` |
+| `<<` | Cyclic rotate left | `<<<` | `Lt<.Rhs = u32, .postfix = "<<">` |
+| `>>` | Cyclic rotate right | `>>>` | `Gt<.Rhs = u32, .postfix = ">>">` |
+
+#### Built-in Behavioral Contracts
+
+1. **Wrapping arithmetic (`%`):**
+   - Implemented for all built-in fixed-width integers (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) across `Add`, `Sub`, `Mul`, and `Div` with `.postfix = "%"`.
+   - `+%`, `-%`, and `*%` compute two's-complement / unsigned arithmetic modulo `2^W` and never abort on overflow.
+   - `/%` still triggers a division-by-zero error when the divisor is `0`; for signed integers, `MIN /% -1` wraps to `MIN` instead of aborting on overflow.
+2. **Saturating arithmetic (`|`):**
+   - Implemented for all built-in fixed-width integers across `Add`, `Sub`, `Mul`, and `Div` with `.postfix = "|"`.
+   - `+|`, `-|`, and `*|` clamp out-of-range results to the target type's `MAX` or `MIN`.
+   - `/|` still triggers a division-by-zero error when the divisor is `0`; for signed integers, `MIN /| -1` saturates to `MAX`.
+3. **Broadcast arithmetic (`.`):**
+   - `.` is the standard suffix convention for element-wise broadcasting across multidimensional tensors, arrays, SIMD vectors, and compatible shapes or scalars (e.g., `matrix +. vec`, `xs *. 2.0`).
+   - Individual container types implement `.postfix = "."` according to their own shape and dimensionality contracts; scalar types are not required to implement vacuous broadcast variants.
+4. **Concatenation (`++`):**
+   - Expressed uniformly through `Add<.postfix = "+">` and `ComptimeAdd<.postfix = "+">`:
+     - `BitVec<W1> ++ BitVec<W2> -> BitVec<W1 + W2>` (most-significant bits on the left, least-significant bits on the right);
+     - Standard library text and container concatenation (e.g., `String ++ str`);
+     - Compile-time `str ++ str -> str` and `List<T> ++ List<T> -> List<T>` (via `ComptimeAdd<.postfix = "+">`).
+5. **Shifts and cyclic rotations (`<<`, `>>`, `<<<`, `>>>`):**
+   - Implemented for all built-in fixed-width integers and `BitVec<W>` via `Lt` / `Gt` with `Rhs = u32` and `Output = Self`:
+     - `x << n` (`Lt<.Rhs = u32, .postfix = "<">`): standard left shift filling low bits with `0`. If `n >= bit_width(Self)`, triggers a checked failure (runtime panic; compile-time error in `comptime`).
+     - `x >> n` (`Gt<.Rhs = u32, .postfix = ">">`): standard right shift—**arithmetic right shift** (sign-extending) for signed integers, and **logical right shift** (zero-filling high bits) for unsigned integers and `BitVec<W>`. If `n >= bit_width(Self)`, triggers a checked failure.
+     - `x <<< n` (`Lt<.Rhs = u32, .postfix = "<<">`): cyclic rotate left (equivalent to `rotate_left(n)`). Shift distance is taken modulo `bit_width(Self)` and never fails for `n >= bit_width(Self)`.
+     - `x >>> n` (`Gt<.Rhs = u32, .postfix = ">>">`): cyclic rotate right (equivalent to `rotate_right(n)`). Shift distance is taken modulo `bit_width(Self)` and never fails for `n >= bit_width(Self)`.
+   - For non-cyclic shifts whose shift distance is masked modulo bit width, use explicit methods `wrapping_shl` / `wrapping_shr` or functions in `math`.
+6. **User-defined postfixes:**
+   - User code and third-party libraries may implement any lexically valid postfix (such as `+.`, `*^`, `+#`, `<>`) for custom types, provided the postfix consists of `1..=4` characters from `<>-+/*%^&!#.|` and the full token is neither `--` nor `->`.
+   - Standard orphan rules and coherence rules apply identically to ordinary trait implementations.
+
+#### Edge-Case Behavior Matrix for Built-In Fixed-Width Integers
+
+The matrix below summarizes exact boundary behavior across standard, wrapping (`%`), saturating (`|`), shift (`<<` / `>>`), and rotate (`<<<` / `>>>`) operators on fixed-width signed (`iW`) and unsigned (`uW`) integers of bit width `W`:
+
+| Operation | Unsigned Overflow / Underflow | Signed Overflow (`MAX + 1`, `MIN - 1`, etc.) | Signed `MIN / -1` | Division by `0` | Shift Distance `n >= W` |
+|-----------|-------------------------------|----------------------------------------------|-------------------|-----------------|-------------------------|
+| `+`, `-`, `*`, `/` | Checked failure | Checked failure | Checked failure | Division-by-zero error | N/A |
+| `+%`, `-%`, `*%` | Wraps mod `2^W` | Two's-complement wrap mod `2^W` | N/A | N/A | N/A |
+| `/%` | N/A (cannot overflow) | N/A | Wraps to `MIN` | Division-by-zero error | N/A |
+| `+\|`, `-\|`, `*\|` | Clamps to `0` or `uW.MAX` | Clamps to `iW.MIN` or `iW.MAX` | N/A | N/A | N/A |
+| `/\|` | N/A | N/A | Saturates to `iW.MAX` | Division-by-zero error | N/A |
+| `<<` | Discards high bits, zero-fills low bits | Discards high bits, zero-fills low bits | N/A | N/A | **Panic** (runtime) / **Compile error** (`comptime`) |
+| `>>` | Logical right shift (zero-fill high bits) | Arithmetic right shift (sign-extend) | N/A | N/A | **Panic** (runtime) / **Compile error** (`comptime`) |
+| `<<<` | Cyclic rotate left by `n mod W` | Cyclic rotate left by `n mod W` | N/A | N/A | Valid (reduces `n mod W`) |
+| `>>>` | Cyclic rotate right by `n mod W` | Cyclic rotate right by `n mod W` | N/A | N/A | Valid (reduces `n mod W`) |
+
+#### Step-by-Step Elaboration Walkthrough
+
+Consider evaluating `let r = x +% y;` where `x: u8` and `y: u8`:
+
+1. **Lexing:** Because `+%` is flanked by whitespace, the lexer emits `SeparatedPlus("%")`.
+2. **Parsing:** Leading `+` places the expression at precedence `60`, left-associative.
+3. **Protocol lookup:** The elaborator retrieves the declaration identity of `builtin.Add` (in runtime context) or `meta.ComptimeAdd` (in compile-time context) from `language-items.conf`.
+4. **Trait instantiation:** It forms the obligation `u8 :- Add<.Rhs = u8, .postfix = "%">` and resolves the unique implementation in `builtin`.
+5. **Associated type & call check:** `Add.Output` resolves to `u8`. Left operand `x` evaluates before right operand `y`, each once, respecting purity, move, and error/effect contracts.
+6. **Codegen:** Because resolution confirmed the standard built-in `u8` implementation, the backend lowers directly to an LLVM wrapping `add i8` instruction while erasing `.postfix = "%"` completely.
+
+Now consider `let mask = flags << shift;` where `flags: u32` and `shift: u32`:
+1. `<<` lexes as `SeparatedLt("<")` and parses at precedence `55` (tighter than `==` at `40`, looser than `+` at `60`).
+2. Because the postfix `"<"` is non-empty, elaboration targets `builtin.Lt<.Rhs = u32, .postfix = "<">` (never `Ord`).
+3. Codegen emits a deterministic bounds check `shift < 32` (panicking if violated) unless static range analysis proves `shift < 32`, and then executes `shl i32`.
+
+---
+
+## Common Examples
+
+### Wrapping, Saturating, Shifts, and Generic Constraints
 
 ```flurry
 fn arith_demo(a: u8, b: u8, shift: u32) -> Tuple<u8, u8, u8, u8> {
@@ -220,9 +357,9 @@ where
 }
 ```
 
-内置定宽整数提供对应的 trait `impl`，因此 `generic_sat_add(200u8, 100u8)` 可直接通过泛型约束检查并返回 `255u8`。
+Because built-in fixed-width integers implement `Add<.Rhs = Self, .postfix = "|">`, calling `generic_sat_add(200u8, 100u8)` satisfies the generic constraints directly and returns `255u8`.
 
-### 拼接与自定义后缀（如广播算术）
+### Concatenation and Custom Postfixes (Broadcast Arithmetic)
 
 ```flurry
 struct Vec2 {
@@ -230,7 +367,7 @@ struct Vec2 {
     y: f64,
 }
 
--- 标量广播加法：v +. s
+-- Scalar broadcast addition: v +. s
 impl Add<.Rhs = f64, .postfix = "."> for Vec2 {
     assoc Output: Type = Vec2;
 
@@ -244,39 +381,190 @@ comptime fn greeting(name: str) -> str {
 }
 ```
 
-### 优先级清晰区分移位与比较
+### Precedence Between Shifts, Arithmetic, and Comparisons
 
 ```flurry
 fn bit_mask_matches(flags: u32, bit: u32) -> bool {
-    -- 非空后缀 < / > 优先级为 55，高于 == (40)、低于 + (60)
-    -- 等价于 flags == (1u32 << (bit + 1u32))
+    -- Non-empty-postfix < / > has precedence 55: higher than == (40), lower than + (60)
+    -- Parses unambiguously as: flags == (1u32 << (bit + 1u32))
     flags == 1u32 << bit + 1u32
 }
 ```
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Boundary and Rejected Forms
 
-| 对照语言 | 对应机制与差异 |
-|---|---|
-| Rust | 算术变体通过 `wrapping_add`、`saturating_add`、`rotate_left` 等方法或 `Wrapping<T>`/`Saturating<T>` 包装类型表达，没有通用算符后缀协议；移位 `<<`/`>>` 为独立 trait `Shl`/`Shr`。[Rust operators](https://doc.rust-lang.org/reference/expressions/operator-expr.html) |
-| Zig | 内建 `+%`、`-%`、`*%`（回绕）与 `+|`、`-|`、`*|`（饱和）等固定词法算符，不可由用户类型重载，也没有参数化的后缀 trait 体系。[Zig operators](https://ziglang.org/documentation/master/#Operators) |
-| C / C++ | C++ 允许重载固定集合的内置算符，但不能扩展新后缀组合，且没有内置饱和算术或循环移位算符；C 不支持运算符重载。[C++ operator overloading](https://eel.is/c++draft/over.oper) |
+```flurry
+-- Rejected: wrapping compound assignment does not exist
+-- x +%= 1u32;
 
-## 运行时实现设计引导
+-- Valid: explicit wrapping assignment
+var x: u32 = 42u32;
+x = x +% 1u32;
 
-1. 内置定宽整数与 `BitVec` 的回绕、饱和、移位、旋转和位拼接在提供完整 trait `impl` 的同时，编译器可保留直接降码到目标 LLVM 指令或 intrinsic（如 `add`/`uadd.sat`/`sadd.sat`/`shl`/`lshr`/`ashr`/`fshl`/`fshr`）的快路；快路必须与对应 `builtin` 实现具有完全一致的溢出、零除与移位越界语义。
-2. `.postfix` 属于纯编译期参数，在运行时代码生成中完全擦除，不产生任何运行时字符串比较或分发开销。
-3. 标准 `<<` / `>>` 在移位量 `n >= bit_width` 时必须执行确定的越界检查并触发 panic，不能直接落到 LLVM 未定义行为（poison）；当静态证明 `n < bit_width` 时可消除检查。
+-- Rejected: missing whitespace around infix operator
+-- let bad = a+%b;
 
-## 编译器实现引导
+-- Rejected: postfix length > 4 characters (total > 5)
+-- let too_long = a +%%%%% b;
 
-1. **词法层（`lex`）**：
-   - 7 个 separated op token 改为携带后缀数据（`0..=4` 字节的 ASCII 后缀切片或等价紧凑表示），统一替换原先独立的 `PlusPercent`、`MinusPercent`、`StarPercent`、`SlashPercent`、`PlusPlus` token，并移除 `PlusPercentEq`、`MinusPercentEq`、`StarPercentEq`、`SlashPercentEq`。
-   - 扫描以 `< > + - * / %` 开头且前导为空白的符号串时：先检查 `--`（行注释）与精确 `->`（`Arrow`）；再连续读取至多 4 个属于 `<>-+/*%^&!#.|` 的后缀字符；若紧随其后为空白（或按词法空白定义满足分离边界），产出对应带后缀数据的 separated op；否则回退按非分离 token 规则处理。
-2. **语法层（`parse`）**：
-   - Pratt 优先级表按首字符与后缀是否为空查表：空后缀 `<`/`>` 为 `40`，非空后缀 `<`/`>` 为 `55`，`+`/`-`（无论后缀）为 `60`，`*`/`/`/`%`（无论后缀）为 `70`。
-   - 模式解析中 `ConcatPattern` 匹配后缀为 `"+"` 的 `SeparatedPlus`。
-   - CMTT 上下文模式类型 `< S -| ... >` 识别时，将边界内的 `SeparatedMinus("|")` 与 `SeparatedMinus("|>")` 视为 `-|` 分隔符（后者的 `>` 闭合 `< ... >`）。
-3. **Elaboration 与类型检查**：
-   - 将带后缀的二元算符统一降为通用协议查询：从 `language-items.conf` 取得 `Add`/`Sub`/`Mul`/`Div`/`Rem`/`Lt`/`Gt`（及 comptime 对应协议）的声明身份，代入 `.postfix = <literal str>` 与操作数类型进行普通 trait 解析与替换；空后缀 `<`/`>` 继续走 `Ord`/`ComptimeOrd`。
-   - 不得为 `++`、`+%`、`+|`、`<<` 等在类型检查中硬编码绕过 trait 身份的特判路径；内置数值类型的降码快路仅在确认匹配标准内置实现后生效，并保持与泛型约束下一致的语义。
+-- Rejected: '=' is not in the postfix alphabet
+-- let bad_eq = a +=+ b;
+
+-- Rejected: '--' always starts a line comment, not a custom '-' postfix
+-- let commented = a -- b;
+```
+
+### Custom Domain Postfix Example (Matrix / Vector Algebra)
+
+Libraries can define domain-specific operator families cleanly without colliding with standard arithmetic or introducing global precedence surprises:
+
+```flurry
+struct Mat2 {
+    m00: f64, m01: f64,
+    m10: f64, m11: f64,
+}
+
+-- Element-wise Hadamard product using custom postfix "*."
+impl Mul<.Rhs = Mat2, .postfix = "."> for Mat2 {
+    assoc Output: Type = Mat2;
+
+    fn mul(self, rhs: Mat2) -> Mat2 {
+        Mat2 {
+            m00: self.m00 * rhs.m00,
+            m01: self.m01 * rhs.m01,
+            m10: self.m10 * rhs.m10,
+            m11: self.m11 * rhs.m11,
+        }
+    }
+}
+
+-- Standard matrix product (`*`, default `.postfix = ""`) coexists without conflict
+impl Mul for Mat2 {
+    assoc Output: Type = Mat2;
+
+    fn mul(self, rhs: Mat2) -> Mat2 {
+        Mat2 {
+            m00: self.m00 * rhs.m00 + self.m01 * rhs.m10,
+            m01: self.m00 * rhs.m01 + self.m01 * rhs.m11,
+            m10: self.m10 * rhs.m00 + self.m11 * rhs.m10,
+            m11: self.m10 * rhs.m01 + self.m11 * rhs.m11,
+        }
+    }
+}
+```
+
+Because `Mul<.Rhs = Mat2, .postfix = ".">` and `Mul<.Rhs = Mat2, .postfix = "">` are distinct trait instances, both `a * b` and `a *. b` type-check cleanly at multiplicative precedence `70`, obey coherence, and work uniformly in generic functions constrained by `T :- Mul<.postfix = ".">`.
+
+---
+
+## Key Differences from Rust, Zig, C, and C++
+
+| Language | Counterpart and Key Differences |
+|----------|---------------------------------|
+| **Rust** | Arithmetic variants are expressed via methods (`wrapping_add`, `saturating_add`, `rotate_left`) or wrapper types (`Wrapping<T>`, `Saturating<T>`) without a general postfix operator protocol; shifts use standalone `Shl` / `Shr` traits. ([Rust operators](https://doc.rust-lang.org/reference/expressions/operator-expr.html)) |
+| **Zig** | Provides built-in `+%`, `-%`, `*%` (wrapping) and `+\|`, `-\|`, `*\|` (saturating) as fixed lexical operators that cannot be overloaded for user types and are not backed by a parameterized postfix trait system. ([Zig operators](https://ziglang.org/documentation/master/#Operators)) |
+| **C / C++** | C++ allows overloading a fixed set of built-in operators without extensible postfix combinations and lacks built-in saturating arithmetic or rotate operators; C has no operator overloading. ([C++ operator overloading](https://eel.is/c++draft/over.oper)) |
+
+---
+
+## Runtime Implementation Guidance
+
+1. **Direct lowering fast paths:** While built-in fixed-width integers and `BitVec` provide complete trait implementations for wrapping, saturating, shift, rotate, and concatenation operators, backends may lower confirmed calls directly to target LLVM instructions or intrinsics (`add`, `uadd.sat`, `sadd.sat`, `shl`, `lshr`, `ashr`, `fshl`, `fshr`, etc.). Every fast path **must** preserve the exact overflow, division-by-zero, and shift-out-of-range semantics of the corresponding `builtin` implementation.
+2. **Zero runtime overhead for `.postfix`:** `.postfix` is purely a compile-time parameter and is completely erased before runtime code generation; it never introduces runtime string comparisons or dynamic dispatch.
+3. **Deterministic shift bounds checking:** Standard `<<` and `>>` must perform deterministic bounds checking when `n >= bit_width` and panic rather than emitting undefined/poison LLVM shift values. Bounds checks may be elided only when `n < bit_width` is statically proven.
+
+### Backend Fast-Path Lowering Mapping (Built-In Integers & `BitVec`)
+
+Once trait resolution confirms that an operator resolves to the standard `builtin` implementation for a fixed-width integer or `BitVec<W>`, the LLVM backend may emit the following target instructions directly while maintaining 100% behavioral equivalence:
+
+| Operator | Confirmed Built-In Receiver | Target LLVM Lowering | Required Runtime Checks |
+|----------|-----------------------------|----------------------|-------------------------|
+| `+%`, `-%`, `*%` | `iW`, `uW`, `isize`, `usize` | `add`, `sub`, `mul` (no `nsw`/`nuw`) | None (wraps mod `2^W`) |
+| `/%` | `uW`, `usize` | `udiv` | Divisor `!= 0` |
+| `/%` | `iW`, `isize` | Guard `MIN / -1 => MIN`, else `sdiv` | Divisor `!= 0` |
+| `+\|`, `-\|` | `uW`, `usize` | `llvm.uadd.sat.*`, `llvm.usub.sat.*` | None |
+| `+\|`, `-\|` | `iW`, `isize` | `llvm.sadd.sat.*`, `llvm.ssub.sat.*` | None |
+| `*\|` | `iW`, `uW`, `isize`, `usize` | Overflow-checked multiply + clamp to `MIN`/`MAX` | None (clamps) |
+| `/\|` | `iW`, `isize` | Guard `MIN / -1 => MAX`, else `sdiv` | Divisor `!= 0` |
+| `<<` | `iW`, `uW`, `isize`, `usize`, `BitVec<W>` | `shl` | `n < bit_width(Self)` (panic if violated; elide if statically proven) |
+| `>>` | `uW`, `usize`, `BitVec<W>` | `lshr` | `n < bit_width(Self)` (panic if violated; elide if statically proven) |
+| `>>` | `iW`, `isize` | `ashr` | `n < bit_width(Self)` (panic if violated; elide if statically proven) |
+| `<<<` | `iW`, `uW`, `isize`, `usize`, `BitVec<W>` | `llvm.fshl.*(x, x, n)` (or mod-`W` rotate for non-power-of-2 `BitVec`) | None (reduces `n mod W`) |
+| `>>>` | `iW`, `uW`, `isize`, `usize`, `BitVec<W>` | `llvm.fshr.*(x, x, n)` (or mod-`W` rotate for non-power-of-2 `BitVec`) | None (reduces `n mod W`) |
+| `++` | `BitVec<W1>`, `BitVec<W2>` | Zero-extend + shift + OR into `BitVec<W1 + W2>` | None |
+
+### Generic and Comptime Equivalence Requirement
+
+Whether an operator is invoked concretely (`200u8 +| 100u8`), polymorphically through a generic trait bound (`T :- Add<.Rhs = T, .postfix = "|">`), or inside a `comptime fn` (`ComptimeAdd<.postfix = "|">`), the observable result and failure conditions must match identically:
+
+```flurry
+comptime fn comptime_clamp() -> u8 {
+    200u8 +| 100u8 -- evaluates to 255u8 at compile time
+}
+
+fn runtime_clamp(a: u8, b: u8) -> u8 {
+    a +| b         -- evaluates to 255u8 for (200u8, 100u8) at runtime
+}
+
+test {
+    assumes comptime_clamp() == runtime_clamp(200u8, 100u8);
+}
+```
+
+Any discrepancy between a backend fast path, a `builtin` method body, and the `comptime` evaluator is a compiler bug.
+
+---
+
+## Compiler Implementation Guidance
+
+1. **Lexer (`lex`):**
+   - Represent the 7 separated operator tokens with a compact postfix payload (`0..=4` ASCII bytes), replacing standalone legacy tokens (`PlusPercent`, `MinusPercent`, `StarPercent`, `SlashPercent`, `PlusPlus`) and removing `PlusPercentEq`, `MinusPercentEq`, `StarPercentEq`, and `SlashPercentEq`.
+   - When scanning an operator starting with `<`, `>`, `+`, `-`, `*`, `/`, or `%` immediately preceded by whitespace: first check for `--` (line comment) and exact `->` (`Arrow`); next scan up to 4 contiguous characters from `<>-+/*%^&!#.|`; if immediately followed by whitespace, emit the corresponding separated operator token with its postfix payload; otherwise backtrack and tokenize via non-separated token rules.
+2. **Parser (`parse`):**
+   - Look up Pratt precedence by leading character and postfix emptiness: empty-postfix `<` / `>` = `40`, non-empty-postfix `<` / `>` = `55`, `+` / `-` (any postfix) = `60`, `*` / `/` / `%` (any postfix) = `70`.
+   - Parse `ConcatPattern` in pattern position by matching `SeparatedPlus` with postfix `"+"`.
+   - Inside CMTT contextual pattern types `< S -| ... >`, recognize `SeparatedMinus("|")` and `SeparatedMinus("|>")` as the `-|` separator (with the latter's trailing `>` closing `< ... >`).
+3. **Elaboration and type checking:**
+   - Lower every suffixed binary operator uniformly into a general protocol query: look up the declaration identity of `Add` / `Sub` / `Mul` / `Div` / `Rem` / `Lt` / `Gt` (and their `comptime` counterparts) via `language-items.conf`, substitute `.postfix = <literal str>` and the operand types, and perform standard trait resolution and substitution. Empty-postfix `<` / `>` continue through `Ord` / `ComptimeOrd`.
+   - Do **not** hardcode type-checker shortcuts that bypass trait identity for `++`, `+%`, `+|`, `<<`, or any other suffix. Lowering fast paths for built-in numeric types may activate only after trait resolution confirms the standard built-in implementation, guaranteeing identical semantics in both concrete and generic contexts.
+4. **Diagnostics and coherence checks:**
+   - When no implementation exists for a given `(Self, Rhs, .postfix)` triple, diagnostics should display the exact operator spelling alongside the queried trait instance (for example, `u8 does not implement Add<.Rhs = u8, .postfix = "^">`) so users immediately see whether the mismatch stems from operand types or an unimplemented postfix.
+   - When an infix operator fails whitespace rules (such as `a+b` or `a+%b`), parser diagnostics should point clearly to the missing whitespace boundary around the separated operator rather than reporting a misleading cascade of unexpected-token errors.
+   - When a user attempts to implement `Lt` or `Gt` with `.postfix = ""`, reject or keep empty-postfix `<` / `>` routed strictly through `Ord` / `ComptimeOrd` so ordering semantics remain coherent across the entire program.
+   - During incremental compilation, `.postfix` string literals participate directly in trait-instance identity keys, ensuring that adding a new postfix implementation (e.g., `Add<.postfix = "."> for Vec2`) never invalidates callers using unrelated postfixes (e.g., `Add<.postfix = ""> for Vec2`).
+
+### Summary Checklist for Library Authors Adding Custom Postfixes
+
+When introducing a custom suffixed operator in a library package:
+
+1. **Choose a semantically clear leading character** matching the desired precedence tier (`55` for `<`/`>`, `60` for `+`/`-`, `70` for `*`/`/`/`%`).
+2. **Pick a 1–4 character postfix** from `<>-+/*%^&!#.|` that avoids `--`, `->`, and established built-in conventions (`%` wrapping, `|` saturating, `.` broadcast, `+` concat, `<`/`>` shift, `<<`/`>>` rotate) unless implementing that convention.
+3. **Respect orphan and coherence rules:** Implement the operator trait in the package defining the receiver type (or associated local type) so downstream packages never observe conflicting implementations.
+4. **Provide matching `meta.Comptime*` implementations** whenever the type is also intended for compile-time computation in `U₁`.
+5. **Document overflow, error, and purity contracts** explicitly on the implementation so callers can rely on the operator inside `pure` functions and pattern guards.
+
+### Generic Bounds Over Suffixed Operators
+
+Because `.postfix` is an ordinary compile-time `str` parameter on `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Lt`, and `Gt`, generic algorithms can abstract directly over wrapping, saturating, broadcast, concatenation, or shift operations without special language syntax:
+
+```flurry
+-- Generic cyclic rotate-left helper valid for any built-in integer or BitVec<W>
+fn rotl_twice(x: T, shift: u32) -> T
+where
+    T :- Lt<.Rhs = u32, .postfix = "<<">,
+    requires T.as(Lt<.Rhs = u32, .postfix = "<<">).Output == T,
+{
+    (x <<< shift) <<< shift
+}
+
+-- Generic concatenation helper valid for BitVec, String, or any custom Add<.postfix = "+">
+fn concat_three(a: T, b: T, c: T) -> T
+where
+    T :- Add<.Rhs = T, .postfix = "+">,
+    requires T.as(Add<.Rhs = T, .postfix = "+">).Output == T,
+{
+    a ++ b ++ c
+}
+```
+
+At definition-site normalization, PTC checks each constraint directly against the operator's trait signature and associated `Output` type, catching missing bounds before any caller instantiates the function.

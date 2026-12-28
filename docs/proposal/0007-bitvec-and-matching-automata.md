@@ -1,195 +1,504 @@
-# Proposal 0007 — BitVec 与匹配自动机的优化上限
+# Proposal 0007 — Optimization Upper Bounds of BitVec and Matching Automata
 
-2026-12-13 · 设计分析草案 · 代码基线 `dev` 的 `517d66d5`
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0007-bitvec-and-matching-automata.md)
 
-**目标是让库作者只维护一份可读的语义实现。** 即使关闭所有外部规则包，编译器也应能从普通匹配、切片、拼接和循环得到有竞争力的分类、扫描和定宽装配。遇到实际瓶颈，再让规则包探索跨操作的分解与目标指令组合。浮点舍入、协议错误顺序、资源交付仍需要明确的高层算法与契约。
+2026-12-13 · Design Analysis Draft · Code Baseline: `dev` at `517d66d5`
 
-本提案细化 [0001 的五个热点](0001-posterior-superoptimization-and-rule-packages.md)，采用 [0003 的分层投影](0003-pipeline-projection-ir-and-plugin-architecture.md)和 [0002 的执行边界](0002-meta-runtime-invoke-and-layered-execution.md)。[匹配自动机与位向量合成](../program-synthesis/matching-automata.md)说明通用推导，本文用 [std.text.utf8](../../library/std/text/utf8.fl) 和 [json_kit_neo](../../packages/json_kit_neo/src/lib.fl) 检验它。包名中的 `neo` 与 ARM 的 NEON 指令集无关。
+**The goal is for library authors to maintain a single readable semantic implementation.** Even when all external rule packages are disabled, the compiler should synthesize competitive byte classification, scanning, and fixed-width bit assembly directly from ordinary pattern matching, bit slicing, concatenation, and loops. When real workloads expose further bottlenecks, posterior rule packages can explore cross-operation decompositions and target-specific instruction combinations. At the same time, floating-point rounding accuracy, protocol error precedence, and resource delivery contracts remain explicit high-level algorithms and library specifications rather than targets for blind bit-level rewriting.
 
-## 1. 替代范围
+This proposal refines the [five hotspots identified in Proposal 0001](0001-posterior-superoptimization-and-rule-packages.md), adopting the [layered projection architecture of Proposal 0003](0003-pipeline-projection-ir-and-plugin-architecture.md) and the [execution boundaries of Proposal 0002](0002-meta-runtime-invoke-and-layered-execution.md). While [Matching Automata and BitVector Synthesis](../program-synthesis/matching-automata.md) establishes the general derivation theory, this document stress-tests that theory against two concrete library workloads: [std.text.utf8](../../library/std/text/utf8.fl) and [json_kit_neo](../../packages/json_kit_neo/src/lib.fl). The `neo` suffix in the package name is a generational label and has no connection to the ARM NEON instruction set.
 
-| 库作者保留的表达 | 默认编译即可追求的结果 | 后验规则包值得搜索的内容 |
+---
+
+## 1. Replacement Scope
+
+To decide what library authors can safely stop hand-optimizing, we separate each problem domain into three layers: the semantic specification that belongs in library source code, the machine behavior that default compilation should achieve once general mechanisms mature, and the deeper microarchitectural or algebraic restructurings reserved for posterior rule packages.
+
+| Source Expression Kept by Library Authors | Target Achieved by Default Compilation | Opportunities Explored by Posterior Rule Packages |
 |---|---|---|
-| 模式、分组、合法编码与拒绝边 | 范围、位集、合并判别和载荷取得，消除临时枚举 | 多谓词共享分类、特定目标的分表和分支布局 |
-| UTF-8 单步解码与编码、UTF-16 代理对、四位十六进制 | 长度检查、移位与拼接、按实际长度写回 | 对带端序的装载和多个输出联合选择提取、散布或 shuffle |
-| UTF-8 验证循环 | 消除不用的码点计算，生成 ASCII 跳过和有限窗口验证 | 合成查表电路、跨块调度、异常恢复策略 |
-| JSON 字符串、空白、关键字 | 首事件扫描、按长度判别字面量，遇到事件进入原处理分支 | 短串与长串的切换点、多块并行、引号与转义的跨块前缀运算 |
-| 静态字段集合与字段动作 | 长度分桶、共享前缀与定宽比较，合并相同失败续点 | 字段顺序预测、判别位置组合、热冷拆分和内联预算 |
-| 数字词法与按基数累积 | 共享扫描、4/8 位分块规约、范围与溢出检查 | 打包乘加、去小数点和累积的组合、短数特化与长数回退 |
-| 十进制与浮点的转换准则 | 选择有独立证明的库算法，优化其定宽子图 | 搜索算法内部的乘高位、移位、表尺寸和常见值快路 |
+| Patterns, byte classes, valid encodings, and rejection edges | Range checks, bitsets, merged discriminants, and payload extraction, eliminating temporary enums | Shared classification across multiple predicates, target-specific lookup tables, and branch layout tuning |
+| Single-step UTF-8 decoding and encoding, UTF-16 surrogate pairs, four-digit hex parsing | Length checks, shifts and concatenations, and exact-length write-back without over-writing | Joint selection of extract, deposit, or shuffle sequences across endian-aware loads and multiple outputs |
+| UTF-8 validation loops | Elimination of unused code-point computations, ASCII block skipping, and finite-window validation | Synthesized lookup-table circuits, cross-chunk scheduling, and error recovery strategies |
+| JSON strings, whitespace, and keywords | First-event scanning, length-based literal discrimination, and dispatch into original handler arms upon an event | Short-string vs. long-string thresholds, multi-chunk parallelism, and cross-chunk prefix scans for quotes and escapes |
+| Static field sets and per-field actions | Length bucketing, shared-prefix and fixed-width comparisons, and merging of identical failure continuations | Field-order prediction, discriminating byte-position combinations, hot/cold splitting, and inlining budgets |
+| Numeric lexing and radix accumulation | Shared scanning, 4-digit and 8-digit chunked reductions, and range/overflow checks | Packed multiply-add, decimal-point compaction fused with accumulation, short-number specialization, and long-number fallbacks |
+| Decimal-to-float and float-to-decimal conversion rules | Selection of independently proved library algorithms, optimizing their fixed-width subgraphs | Searching high-multiply, shift, table-size, and common-value fast paths inside those algorithms |
 
-这里的“默认”描述通用机制成熟后可达到的范围。只要候选语言能表达手写内核、前提在原调用点成立、验证器能证明替换、后端能兑现计划，手写实现本身就可以作为候选。此时搜索有机会追平它，并通过跨调用复用、消除中间表示或目标特化超越它。若缺少任一条件，单纯增加搜索时间没有这个保证。
+Here, "default" describes the envelope reachable once the general mechanical pipeline matures—not a claim about every pass currently wired in the compiler. A search-based optimizer can match a hand-written kernel if and only if four conditions hold simultaneously:
 
-### 已有代码能提供什么
+1. **Candidate expressiveness:** The candidate IR and instruction vocabulary can actually represent the operations used by the hand-written kernel (including target-specific saturating arithmetic, byte shuffles, bit-extract/deposit instructions, or wide loads).
+2. **Call-site preconditions:** Every precondition exploited by the hand-written kernel—such as readable tail padding, alignment, ASCII-only prefix invariants, or unobserved intermediate values—is provably satisfied at the original call site.
+3. **Verifier proof power:** The equivalence checker can discharge the refinement obligation between the original source region and the candidate plan across all admissible inputs and observable outputs.
+4. **Backend realization:** Downstream lowering, instruction selection, and register allocation materialize the verified plan without silently degrading it via spills, redundant moves, or unscheduled constants.
 
-1. **匹配链路。** [pattern_automata](../../compiler/pattern_automata/src/decision.rs) 已表示 Switch、Bind、GuardCheck、Leaf、Fail。[elaboration](../../compiler/fcu_elab/src/patterns.rs) 的 `compile_match_plan_opts` 在成功时生成 [CompactMatchPlan](../../compiler/body_ir/src/match_plan.rs)，失败分支可返回 `NONE`。[IIR 降码](../../compiler/fcu_iir/src/lower.rs)复制计划，[LLVM 发射](../../compiler/fcu_iir/src/llvm_emit.rs)的 `IirInstView::Match` 仍遍历 arms，递归生成模式测试。不能据此推断最终汇编仍然逐臂比较，LLVM 还会优化。
-2. **不能直接切换到旧计划。** 这条 elaboration 路径中，普通位模式的 `pa_pat` 使用合成标签 `bitvec:<id>`，内层 guard 在 `pat_id` 保留，`pa_pat` 只取内部模式。`term_to_type_desc` 用变体序号描述名义分支，实际位编码另存于 [PatternEnumLayout](../../compiler/fcu/src/fcu.rs)。必须先接回真实位约束、字段来源、守卫及后继，再证明与逐臂执行一致。仅凭 `EXACT` 标志不足以替换。
-3. **位映射链路。** [bitvec_opt](../../compiler/bitvec_opt/src/synth.rs) 已有基准、重写、有界枚举、反例筛选和 SAT 核验，作为 workspace 成员存在，当前其余 compiler crate 未声明对它的依赖。LLVM 发射仍直接处理 BitConcat、BitSlice 等。[Region](../../compiler/bitvec_opt/src/ir.rs) 只有一个根，纯节点尚不能直接表达十进制乘加和向量分类。[ProofCertificate](../../compiler/bitvec_opt/src/smt.rs) 记录求解统计与摘要，跨边界复用时仍需重新检查或可独立重放的证明。
-4. **已有基础。** [Issue 0008](../../issues/0008-pattern-enum-dst-and-superopt-roadmap.md) 是早期记录。当前已有[布局缓存读写](../../compiler/fcu_elab/src/flimg_codec.rs)、[受检转换及 DST 入口](../../compiler/fcu_elab/src/exprs.rs)和跨元素发射代码。`emit_pattern_enum_match_word` 的指针路径逐元素读，没有接收剩余长度。对外部字节序列仍须在到达每次读取前证明边界。上述判断来自源码检查，未重跑该 issue 的历史用例。
+When all four conditions hold, the hand-written implementation itself lies inside the candidate space. Search then has a real path to match it and potentially surpass it through cross-call reuse, elimination of intermediate abstractions, or target-specific specialization. If any of the four conditions is missing, merely increasing search time or solver budget provides no guarantee of closing the gap.
 
-## 2. 用 UTF-8 分开验证、解码和写回
+### Separating Readable Semantics from Synthesized Plans
 
-[std.text.utf8](../../library/std/text/utf8.fl) 已经用 `Utf8Byte` 做分类，`decode_utf8_step` 逐字节匹配后以 `++` 拼接，`validate_utf8_raw` 还手写了 8 字节 ASCII 掩码。目标源码只需描述合法序列、输出字段和错误。迁移到跨元素模式时保留长度依据，不能假设指针后面总有四个字节。
+In idiomatic Flurry, a library author writes a clear, checked single-step decoder or classifier using native optionals (`?T`), bit slices, and pattern matching, without embedding architecture-specific lookup masks:
 
-### 从码点拼接推回匹配条件
+```flurry
+-- Idiomatic semantic source: describes legal structure and rejection edges directly.
+pub fn decode_hex_digit(b: u8) -> ?u8 {
+    b match {
+        0x30u8..=0x39u8 => b -% 0x30u8,
+        0x41u8..=0x46u8 => (b -% 0x41u8) +% 10u8,
+        0x61u8..=0x66u8 => (b -% 0x61u8) +% 10u8,
+        _ => null,
+    }
+}
+```
 
-对形如 `1110xxxx 10yyyyyy 10zzzzzz` 的输入，解码结果是 `x ++ y ++ z`。当调用方只观察成功与长度，可把对结果的限制求原像。比如 `cp ≥ 0x800` 在首字节为 E0 时等价于次字节至少 A0，排除代理区在首字节为 ED 时等价于次字节至多 9F。其余普通续字节仍须在 80–BF。相同推导给出下表，字节均为十六进制，依据 [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4)。
+From this single definition, the compiler extracts a total map over all 256 byte values producing a validity bit and a 4-bit payload. At a call site that only checks membership, the payload computation is dead and collapses into a single range/bitset test; at a four-digit `\uXXXX` escape site, four independent invocations fuse into a multi-output bit-mapping region whose validity bits combine before the 16-bit code unit is assembled.
 
-| 首字节 | 第二字节 | 再需普通续字节数 |
+### What Existing Code Already Provides
+
+An inspection of the compiler workspace at baseline `517d66d5` clarifies both the usable infrastructure and the gaps that prevent immediate cutover:
+
+1. **The pattern-matching pipeline.** [pattern_automata](../../compiler/pattern_automata/src/decision.rs) already models `Switch`, `Bind`, `GuardCheck`, `Leaf`, and `Fail` decision-tree nodes. In [elaboration](../../compiler/fcu_elab/src/patterns.rs), `compile_match_plan_opts` constructs a [CompactMatchPlan](../../compiler/body_ir/src/match_plan.rs) on success and may return `NONE` on failure branches. [IIR lowering](../../compiler/fcu_iir/src/lower.rs) copies this plan forward, while `IirInstView::Match` in [LLVM emission](../../compiler/fcu_iir/src/llvm_emit.rs) still iterates through match arms and recursively emits pattern tests. Note that iterating arms in LLVM emission does not by itself imply that final assembly performs arm-by-arm branching—LLVM's middle-end and backend still fold simple tests—but it means the compiler is not yet driving codegen from the compiled automaton.
+2. **Why we cannot switch directly to the legacy plan.** Along the current elaboration path, ordinary bit patterns encode their `pa_pat` using a synthetic tag `bitvec:<id>`, inner guards remain attached to `pat_id`, and `pa_pat` inspects only the stripped inner pattern. Meanwhile, `term_to_type_desc` describes nominal branches by variant ordinal, whereas actual bit encodings live separately in [PatternEnumLayout](../../compiler/fcu/src/fcu.rs). Before switching emission to `CompactMatchPlan`, the compiler must reconnect real bit constraints, field extraction sources, guards, and failure continuations, and formally verify equivalence with arm-by-arm evaluation. Relying on an `EXACT` flag alone is insufficient for safe replacement.
+3. **The bit-mapping pipeline.** [bitvec_opt](../../compiler/bitvec_opt/src/synth.rs) already implements baseline lowering, algebraic rewrites, bounded enumeration, counterexample-guided filtering, and SAT verification. However, although it exists as a workspace member, no other compiler crate currently declares a dependency on it, and LLVM emission still lowers `BitConcat`, `BitSlice`, and related instructions directly. Furthermore, [Region](../../compiler/bitvec_opt/src/ir.rs) supports only a single output root, and its pure IR nodes cannot yet directly represent decimal multiply-add reductions or vector classification. [ProofCertificate](../../compiler/bitvec_opt/src/smt.rs) records solver statistics and digests, so reusing a proof across compilation or cache boundaries still requires either re-checking or emitting an independently replayable proof object.
+4. **Existing pattern-enum and DST foundations.** [Issue 0008](../../issues/0008-pattern-enum-dst-and-superopt-roadmap.md) captures earlier roadmap notes. The codebase already contains [layout cache serialization](../../compiler/fcu_elab/src/flimg_codec.rs), [checked conversion and DST entry points](../../compiler/fcu_elab/src/exprs.rs), and cross-element emission code. However, the pointer path in `emit_pattern_enum_match_word` reads element-by-element without receiving a remaining-length parameter. For external byte slices, bounds must still be proved prior to every memory read. These findings come from direct source inspection; the historical test cases from Issue 0008 were not re-executed for this baseline audit.
+
+---
+
+## 2. Separating Validation, Decoding, and Write-Back via UTF-8
+
+In [std.text.utf8](../../library/std/text/utf8.fl), bytes are already classified with `Utf8Byte`, `decode_utf8_step` matches byte-by-byte and concatenates payload slices using `++`, and `validate_utf8_raw` still includes a hand-written 8-byte ASCII bitmask fast path. Under the target design, library source should express only legal byte sequences, decoded payload fields, and error cases. When migrating single-step or multi-byte decoders to cross-element patterns, length evidence must be preserved explicitly: the matcher must never assume that four readable bytes follow an arbitrary pointer.
+
+### Pulling Matching Conditions Back from Code-Point Concatenation
+
+Consider a three-byte UTF-8 sequence matching the bit pattern `1110xxxx 10yyyyyy 10zzzzzz`. The decoded scalar value is formed by bit concatenation:
+
+```text
+cp = x ++ y ++ z
+```
+
+When a caller observes only validity and consumed byte length (discarding `cp` itself), any post-decoding predicate on `cp` can be pulled back into a pre-image predicate directly on the input bytes:
+
+- The non-overlong requirement `cp >= 0x800` forces the top 4 bits `x` and top bit `y[5]` not to be all zero. When the lead byte is `0xE0` (`x = 0000`), this reduces strictly to `y[5] = 1`, meaning the second byte must be at least `0xA0`.
+- The Unicode surrogate exclusion (`cp < 0xD800` or `cp > 0xDFFF`) forces `y[5] = 0` whenever the lead byte is `0xED` (`x = 1101`), meaning the second byte must be at most `0x9F`.
+- Ordinary continuation bytes in all unrestricted positions remain in `0x80..0xBF`.
+
+Applying the same pre-image derivation to every UTF-8 length yields the exact legal byte-range table defined by [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4) (all byte values in hexadecimal):
+
+| Lead Byte | Second Byte | Additional Ordinary Continuation Bytes Required |
 |---|---|---|
-| 00–7F | 无 | 0 |
-| C2–DF | 80–BF | 0 |
-| E0 / ED | A0–BF / 80–9F | 1 |
-| E1–EC、EE–EF | 80–BF | 1 |
-| F0 / F4 | 90–BF / 80–8F | 2 |
-| F1–F3 | 80–BF | 2 |
+| `00–7F` | None | `0` |
+| `C2–DF` | `80–BF` | `0` |
+| `E0` / `ED` | `A0–BF` / `80–9F` | `1` |
+| `E1–EC`, `EE–EF` | `80–BF` | `1` |
+| `F0` / `F4` | `90–BF` / `80–8F` | `2` |
+| `F1–F3` | `80–BF` | `2` |
 
-因此，前缀位型只是结构。C0、C1、F5–F7 也能匹配相应的 `lead` 位型，仍须拒绝。一般算法是将结果谓词沿位来源反向代入，按输入区间或掩码重新分区。这样，无需识别函数名就能从单步解码得到专用于验证的识别器。
+Crucially, prefix bit shapes alone are merely structural. Bytes `0xC0`, `0xC1`, and `0xF5–0xF7` match the binary prefixes `110xxxxx` and `11110xxx` of two-byte and four-byte leads, yet must still be rejected by overlong and `cp <= 0x10FFFF` bounds. The general compiler algorithm substitutes post-decoding predicates backward along bit-slice provenance and repartitions the input byte domain into disjoint intervals or bitmasks:
 
-只判定完整字节串是否合法时，最小完备 DFA 有 **9 个状态、12 类输入**。状态为码点边界、待 1/2/3 个普通续字节、E0/ED/F0/F4 后四种受限状态以及拒绝。各状态均可达，所需最短补全长度不同的状态可以区分，长度相同的活状态则由下一字节允许范围区分。按全部状态的转移列合并字节，续字节分成三类，所有非法首字节中对任何状态都拒绝的字节合并为一类。
+```flurry
+-- Readable single-step specification: validation and decoding share one source of truth.
+pub struct DecodedStep {
+    pub scalar: u32,
+    pub len: u8,
+}
 
-从 8 个存活状态构造[共同后缀的状态对](../program-synthesis/matching-automata.md)，歧义对数量依次为 **28 → 3 → 1 → 0**。两字节不够，`E1 80 80` 已到边界，`F1 80 80` 仍欠一个续字节。三字节足够判断下一个字节。于是可以机械生成并行条件，令 `L₂/L₃/L₄` 分别表示合法的对应长度首字节。
+pub enum Utf8StepErr {
+    InvalidSequence,
+    IncompleteSequence,
+}
+
+-- A caller that discards `step.scalar` and only checks `step.len` / error allows
+-- the compiler to pull `cp >= 0x800` and surrogate checks back onto raw byte ranges.
+pub fn check_three_byte(b0: u8, b1: u8, b2: u8) -> !Utf8StepErr DecodedStep {
+    let v0 = b0'bitvec;
+    let v1 = b1'bitvec;
+    let v2 = b2'bitvec;
+    if v1[6..8] != 0b10 or v2[6..8] != 0b10 {
+        return error Utf8StepErr.InvalidSequence;
+    }
+    let cp: u32 = (v0[0..4] ++ v1[0..6] ++ v2[0..6]).as(u32);
+    if cp < 0x800u32 or (cp >= 0xD800u32 and cp <= 0xDFFFu32) {
+        return error Utf8StepErr.InvalidSequence;
+    }
+    DecodedStep { scalar: cp, len: 3u8 }
+}
+```
+
+Because this backward substitution relies purely on bit-level provenance, the compiler can derive a specialized UTF-8 validator directly from a single-step decoder without recognizing any library or function name.
+
+#### Minimal Complete DFA Structure
+
+When validating only whether a complete byte string is legal UTF-8, the minimal complete DFA has **9 states** and **12 input equivalence classes**.
+
+The 9 states partition cleanly by role:
+
+| State Group | Count | Description |
+|---|---:|---|
+| Accepting boundary | 1 | Code-point boundary (initial and accepting state) |
+| Ordinary continuation countdown | 3 | Expecting 1, 2, or 3 ordinary continuation bytes (`80–BF`) |
+| Restricted second-byte states | 4 | Post-`E0`, post-`ED`, post-`F0`, and post-`F4` states with narrowed second-byte domains |
+| Rejecting sink | 1 | Absorbing error state |
+
+Every state is reachable from the initial state. States with different shortest completion lengths are trivially distinguishable; live states sharing the same shortest completion length are distinguished by the exact set of bytes accepted on the next transition. Merging byte values that have identical transition columns across all 9 states collapses the 256 byte values into exactly **12 equivalence classes**:
+
+| Input Class | Hex Byte Range(s) | Semantic Role Across All 9 States |
+|---|---|---|
+| ASCII | `00–7F` | Complete 1-byte scalar at boundary; rejected mid-sequence |
+| Continuation low | `80–8F` | Legal after ordinary leads, `ED`, and `F4`; rejected after `E0` and `F0` |
+| Continuation mid | `90–9F` | Legal after ordinary leads, `ED`, and `F0`; rejected after `E0` and `F4` |
+| Continuation high | `A0–BF` | Legal after ordinary leads, `E0`, and `F0`; rejected after `ED` and `F4` |
+| Lead 2-byte | `C2–DF` | Starts 2-byte sequence (1 ordinary continuation required) |
+| Lead `E0` | `E0` | Starts 3-byte sequence (next byte restricted to `A0–BF`) |
+| Lead 3-byte ordinary | `E1–EC`, `EE–EF` | Starts 3-byte sequence (2 ordinary continuations required) |
+| Lead `ED` | `ED` | Starts 3-byte sequence (next byte restricted to `80–9F`) |
+| Lead `F0` | `F0` | Starts 4-byte sequence (next byte restricted to `90–BF`) |
+| Lead 4-byte ordinary | `F1–F3` | Starts 4-byte sequence (3 ordinary continuations required) |
+| Lead `F4` | `F4` | Starts 4-byte sequence (next byte restricted to `80–8F`) |
+| Always-illegal bytes | `C0–C1`, `F5–FF` | Rejected unconditionally from every state |
+
+#### Finite Lookbehind and Parallel Validation Conditions
+
+Constructing the [common-suffix ambiguity state-pair graph](../program-synthesis/matching-automata.md) over the 8 live states tracks how many pairs of distinct live states can still remain indistinguishable after observing `k` consecutive bytes. Across successive steps, the number of ambiguous state pairs shrinks as:
+
+```text
+k = 0: 28 pairs  (all C(8, 2) live state pairs)
+k = 1:  3 pairs
+k = 2:  1 pair
+k = 3:  0 pairs  (state is uniquely determined)
+```
+
+Two bytes of lookbehind are strictly insufficient: the two-byte suffix `80 80` is reachable from `E1 80 80` (which has returned to the accepting code-point boundary) and also from `F1 80 80` (which still requires one additional continuation byte). Three bytes of lookbehind eliminate all ambiguity and uniquely determine the required class of the next byte. Consequently, the compiler can mechanically synthesize a fully parallel, loop-carried-free per-position predicate. Letting `L₂`, `L₃`, and `L₄` denote the indicators for legal 2-byte, 3-byte, and 4-byte lead bytes respectively:
 
 ```text
 need(i) = (L₂ ∨ L₃ ∨ L₄)[i−1] ∨ (L₃ ∨ L₄)[i−2] ∨ L₄[i−3]
 bad(i)  = illegal_byte(i) ∨ (continuation(i) ≠ need(i)) ∨ bad_second(i)
 ```
 
-`illegal_byte` 匹配 C0、C1、F5–FF，`bad_second` 检查上表四个特殊首字节之后的范围。开头缺失的首字节标志置零，跨块带上历史，EOF 单独拒绝未完成序列。ASCII 块只有在没有欠续字节时才能整块跳过。后验搜索可以将这些关系分解成半字节查表和邻位比较，参见 [Keiser 与 Lemire 的 lookup 算法](https://arxiv.org/abs/2010.03090)。
+Here:
+- `illegal_byte(i)` matches `C0`, `C1`, and `F5–FF`.
+- `bad_second(i)` checks the four restricted second-byte ranges immediately following `E0`, `ED`, `F0`, and `F4` from the RFC 3629 table above.
+- Out-of-range lead indicators before index 0 are defined as zero; across chunk boundaries, the trailing 3 bytes of lead-byte history are carried forward into the next chunk.
+- At EOF, any pending continuation requirement (`need(len)`) is rejected separately without reading past the end of the buffer.
+- An all-ASCII chunk can be skipped wholesale only when zero continuation bytes are pending on entry to that chunk.
 
-### 输出决定还要算什么
+Once these boolean relations are derived mechanically, posterior search can decompose them into nibble-indexed lookup tables and adjacent-byte comparisons, as demonstrated in the [Keiser and Lemire lookup algorithm](https://arxiv.org/abs/2010.03090) and experimentally analyzed in [Proposal 0008](0008-simd-superoptimization.md).
 
-- **精确报错。** 对 `41 E1 80 41`，检测位置为 3，出错单元从 1 开始。可从最近一个已知合法码点边界恢复标量执行，跨块时从未完成序列起点开始。当前 `validate_utf8_raw` 把单步失败统一映为 `InvalidByte(i, 1)`，[builtin.text.validate_utf8](../../library/builtin/text/utf8.fl) 在这个例子中报告长度 2，并区分截断的 `IncompleteSequence`。分别保留各入口可观察结果。若要统一诊断，应由库另行决定。
-- **解码和编码。** 迭代器消费码点与步长，必须保留载荷。将四字节按逻辑高到低排列为 `b0 ++ b1 ++ b2 ++ b3` 后，提取掩码为 `0x073F3F3F`，散布后补固定前缀 `0xF0808080`。小端直接装载的字节位置不同，需计入换序、验证、常量和访存代价。比较移位组合与 BMI2 等候选，不能把整次操作的代价记成一条指令。编码返回 3 时，哪怕缓冲区可写 4 字节，也不能无依据改动第 4 字节。
-- **十六进制与代理对。** 先为 `decode_hex_digit` 合成 256 输入上的“可接受性和成功值”，四路独立后再拼接。任一无效仍返回空。配对时保留两个 u32 的上界检查、高低代理顺序、20 位拼接和加 0x10000。位宽截断不能替代合法性检查。
+### Outputs Determine What Else Must Be Computed
 
-## 3. 用 JSON 检验按使用点合成
+Whether a transformation is semantics-preserving depends strictly on what the caller observes:
 
-### 先消除非法编码假设
+- **Exact error reporting.** Consider the input `41 E1 80 41`. The parallel validator detects the violation at byte index 3 (`0x41` where a continuation was expected), whereas the malformed UTF-8 unit begins at byte index 1 (`0xE1`). To recover exact error coordinates without slowing down the valid fast path, the compiler or runtime falls back to scalar decoding from the most recent known valid code-point boundary—and across chunk boundaries, from the start of any incomplete sequence carried into the failing chunk. Note that entry points currently differ in observable diagnostics: `validate_utf8_raw` maps every single-step failure uniformly to `InvalidByte(i, 1)`, whereas [builtin.text.validate_utf8](../../library/builtin/text/utf8.fl) reports length `2` on `41 E1 80 41` and distinguishes truncated inputs with `IncompleteSequence`. Optimization must preserve each entry point's existing observable contract; unifying diagnostics across entry points is an explicit library decision, never an incidental optimizer side effect.
+- **Decoding and encoding.** A code-point iterator consumes both the scalar value and the byte stride, so payload extraction cannot be dead-code eliminated. When four bytes are arranged in logical big-endian order `b0 ++ b1 ++ b2 ++ b3`, the payload bits correspond to the extraction mask `0x073F3F3F`, and encoding reverses this by depositing payload bits and OR-ing the fixed prefix `0xF0808080`. On little-endian architectures, loading a `u32` directly reverses byte order, so cost comparisons between shift-and-mask sequences and BMI2 (`PEXT`/`PDEP`) candidates must account for byte swaps, validation, constant materialization, and memory traffic rather than pricing the entire decode as a single instruction. On write-back, an encoder returning length 3 must not speculatively write byte 4 without explicit proof—even if the destination slice happens to have 4 writable bytes—because callers may observe untouched tail memory.
+- **Hexadecimal escapes and UTF-16 surrogate pairs.** For four-digit `\uXXXX` parsing, the optimizer should first synthesize a 256-entry `(valid, value)` map for `decode_hex_digit`, run four independent lanes, and concatenate the four 4-bit nibbles while returning `null` if any lane is invalid. For UTF-16 surrogate pairing, the synthesized plan must preserve both `u32` upper-bound checks, the high-before-low surrogate ordering, the 20-bit concatenation, and the `+ 0x10000` offset. Truncating bit width alone never substitutes for range validation.
 
-[grammar.fl](../../packages/json_kit_neo/src/grammar.fl) 的五个转换助手直接 `transmute` 原始输入。按声明展开常量和位段，`JsonByte`、`JsonStringByte`、`JsonEscapeByte`、`JsonDelimByte` 分别只覆盖 187、162、137、135 个字节值，`JsonKeyword4` 也只覆盖高位为 1 的字和三个常量。普通字母 A（41）不在 `JsonStringByte` 的合法域中。把它转成枚举再走通配臂，缺少[合法构造依据](../program-synthesis/bitvec-algebra.md#转换)。
+---
 
-建议使用受检的 `try_from` 或直接匹配原始位视图。未命中的含义由当前操作决定，例如扫描字符串时继续，识别转义时拒绝。针对每个使用点合并接纳检查和后续分派，让受检入口无需二次分类。关键字应写成逻辑字节序列，当前 `JsonKeyword4` 的小端常量配合原生 u32 读取还需处理跨端序问题。公开的转换函数如需更改返回类型，须连同调用方迁移。
+## 3. Testing Use-Site Synthesis on JSON
 
-### 同一声明会产生不同机器计划
+JSON parsing and serialization expose a second critical dimension: the same lexical declaration is consumed by multiple operations with completely different observational requirements, and unsafe encoding assumptions in library code can silently invalidate compiler synthesis.
 
-比较对象应包括旧版的实际快路。[reader.fl](../../packages/json_kit/src/reader.fl) 的 `scan_string_clean_end` 已有 64 字节扫描和 32/16 字节短路径，[writer.fl](../../packages/json_kit/src/writer.fl) 同时有整字扫描与目标特化写入。只消除 [luts.fl](../../packages/json_kit/src/luts.fl) 的分类表不能证明追平旧版。旧版短串写入的页内地址检查也不能单独证明整个宽读落在已初始化对象内，比较时要对齐可读范围和可写余量。下表中的字节集合按十六进制书写。
+### Eliminating Invalid Encoding Assumptions First
 
-| 消费者 | 精确观察 | 可生成的实现 |
+In [grammar.fl](../../packages/json_kit_neo/src/grammar.fl), five conversion helpers directly `transmute` raw input bytes or words into pattern enums. Expanding all declared constants and bitfields reveals that none of these five types covers the full bit-width domain:
+
+| Pattern Enum | Underlying Width | Distinct Legal Bit Patterns | Total Bit-Width Domain | Example Uncovered Input |
+|---|---:|---:|---:|---|
+| `JsonByte` | 8 bits | 187 | 256 | Unlisted ASCII byte |
+| `JsonStringByte` | 8 bits | 162 | 256 | `'A'` (`0x41`) |
+| `JsonEscapeByte` | 8 bits | 137 | 256 | Non-escape ASCII byte |
+| `JsonDelimByte` | 8 bits | 135 | 256 | Ordinary letter or digit |
+| `JsonKeyword4` | 32 bits | High-bit-1 words + 3 constants | 2³² | Arbitrary ASCII 4-byte word |
+
+For example, the ordinary uppercase letter `'A'` (`0x41`) does not belong to the valid domain of `JsonStringByte`. Transmuting an arbitrary byte into `JsonStringByte` and relying on a wildcard match arm violates the [valid construction requirements of BitVec conversions](../program-synthesis/bitvec-algebra.md#type-conversions-as): an optimizer assuming enum inhabitants always satisfy their declared domain is legally entitled to treat the wildcard arm as unreachable.
+
+Instead, library code should either perform a checked `try_from` conversion or match directly on a raw byte/bit view, letting each consumer define the meaning of a non-match (continue scanning in a string vs. reject in an escape):
+
+```flurry
+-- Rejected pattern (unsound domain assumption):
+-- Transmuting an arbitrary u8 into a partial pattern enum violates inhabitant invariants
+-- even if a later `match` expression includes a `_` fallback arm.
+
+-- Valid pattern: checked raw byte classification at the consumer boundary,
+-- letting the compiler fuse acceptance checking and dispatch per use site.
+pub enum StringEvent {
+    content,
+    control,
+    quote,
+    backslash,
+}
+
+pub fn classify_string_byte(b: u8) -> StringEvent {
+    b match {
+        0x00u8..=0x1Fu8 => StringEvent.control,
+        0x22u8 => StringEvent.quote,
+        0x5Cu8 => StringEvent.backslash,
+        _ => StringEvent.content,
+    }
+}
+```
+
+When acceptance checking and subsequent dispatch are fused per use site, the checked entry point incurs zero double classification. Keyword matching should likewise be expressed as logical byte sequences rather than raw little-endian `u32` constants paired with host-endian loads, eliminating endianness bugs in `JsonKeyword4`. Whenever changing a public helper's return type from an unchecked value to `?T` or `!E T`, callers must be migrated together with the signature.
+
+### The Same Declaration Produces Different Machine Plans
+
+Benchmark comparisons must include the real fast paths already present in legacy libraries. In [json_kit/src/reader.fl](../../packages/json_kit/src/reader.fl), `scan_string_clean_end` already deploys a 64-byte SIMD scan alongside 32-byte and 16-byte short paths; [json_kit/src/writer.fl](../../packages/json_kit/src/writer.fl) combines whole-word scans with target-specialized write routines. Merely eliminating the lookup tables in [json_kit/src/luts.fl](../../packages/json_kit/src/luts.fl) does not prove parity with the legacy package. Furthermore, the legacy short-string writer's same-page address check does not by itself prove that an entire wide read falls inside an initialized object; fair comparisons must align exact readable ranges and writable headroom.
+
+Even when consumers share the same underlying JSON grammar definitions, their distinct observational requirements produce completely different optimal machine plans (all byte sets in hexadecimal):
+
+| Consumer | Exact Observable Requirement | Synthesizable Implementation |
 |---|---|---|
-| `skip_ws` | 首个不属于 09、0A、0D、20 的位置 | 短路判断 `b > 32`，其余按位集测试。直写 `0x100002600 >> b` 须先保证移位合法，或同时限域并掩蔽移位量，见 [LLVM 移位语义](https://llvm.org/docs/LangRef.html#lshr-instruction) |
-| `is_json_digit` | 单字节属于 30–39 | 以 u8 模减 0x30 后无符号比较是否 ≤ 9。只接受非零数字时相应改成减 0x31、比较 ≤ 8 |
-| [read_json_str](../../packages/json_kit_neo/src/reader.fl) | 首个引号、反斜杠或小于 0x20 的字节及其类别 | 生成无符号比较与相等测试，压缩掩码后取首位。高位字节和普通 ASCII 都继续，不能用有符号小于 32 误判 |
-| [write_json_str](../../packages/json_kit_neo/src/writer.fl) | 按顺序写出普通片段和每个转义 | 可重用相同谓词。一次遍历多个命中就需要完整事件集合。控制字节还需保留低位载荷和输出拼写 |
-| `from_slice` | 整段 UTF-8 验证，成功后才解析 | 可共用只读分类计算。若头部 JSON 错误、尾部 UTF-8 非法，仍先交付 InvalidUtf8，不能提前分配或提交 JSON 错误 |
+| `skip_ws` | First index whose byte is not in `{09, 0A, 0D, 20}` | Short-circuit check `b > 32`, followed by bitset membership on the remaining range. Writing `0x100002600 >> b` directly requires proving the shift amount is in bounds (or bounding and masking the shift count); see [LLVM `lshr` semantics](https://llvm.org/docs/LangRef.html#lshr-instruction) |
+| `is_json_digit` | Whether a single byte lies in `30–39` | Unsigned wrap-around subtraction `b -% 0x30 <= 9`. For nonzero digits (`31–39`), substitute `b -% 0x31 <= 8` |
+| [read_json_str](../../packages/json_kit_neo/src/reader.fl) | First byte that is `"` (`22`), `\` (`5C`), or `< 20`, plus its event category | Unsigned range comparison and equality tests compressed into a bitmask, extracting the lowest set bit. Both high bytes (`>= 80`) and ordinary ASCII continue; signed `< 32` comparisons are illegal because they misclassify high UTF-8 bytes as control characters |
+| [write_json_str](../../packages/json_kit_neo/src/writer.fl) | Emit plain slices and each escape sequence in exact source order | Reuses the same stop predicate; processing multiple hits per chunk requires the full event mask rather than only the first set bit. Control bytes also retain their low-bit payload for `\u00XX` or short-escape formatting |
+| `from_slice` | Validate full-slice UTF-8 before parsing any JSON | May share read-only byte classification work, but if invalid JSON appears near the start and invalid UTF-8 appears near the end, the entry point must still deliver `InvalidUtf8` first without committing earlier allocations or JSON errors |
 
-对读取中的无转义路径，保持借用原区间和零分配。遇到反斜杠从原位置转交解码。对输出可先加速寻找下一事件，保留原 `reserve`、追加、失败时已写前缀及清理。改变分配次数、调用外部 writer 的次数或部分失败可见性，需要额外契约。不能仅凭效应行批量提交。
+#### Preserving Borrowing, Allocation, and Failure Observability
 
-### 一个能证明最优的局部问题
+On the unescaped read path, synthesis must preserve zero-allocation borrowing of the original input slice; encountering a backslash transfers control to escape decoding at that exact byte offset. On the write path, the optimizer may accelerate finding the next escape event, but it must preserve `reserve` calls, append order, already-written prefix bytes on error, and resource cleanup. Altering allocation counts, external writer invocation counts, or partial-failure visibility requires an explicit library-level contract—an algebraic effect row alone does not authorize batching or reordering side effects.
 
-设目标支持两张 16 项表，字节的高、低半字节分别索引 H、L，判定 `(H[hi] & L[lo]) ≠ 0`。每个标志位在 16×16 字节矩阵上恰好覆盖一个行集与列集的笛卡尔积。于是求最少标志位可化成只覆盖真格子的矩形覆盖问题。
+### A Local Problem with a Provable Optimum
 
-字符串停止集合可用三个矩形精确表示，分别为高位 0 或 1 的整行、单点 22、单点 5C。三个真格子 00、22、5C 中，任意两个若共用一个矩形，都会引入至少一个假格子。因此这个模板**恰需 3 位**。相同方法可得 JSON 空白恰需 2 位，数字恰需 1 位。机械生成器可按相同行或列构造候选，后验搜索再探索共享分类、取补或额外算术。这里的下界只约束这一表模板，比较指令可能更便宜。
+Consider a target template providing two 16-entry nibble lookup tables `H` (indexed by high nibble `b >> 4`) and `L` (indexed by low nibble `b & 0x0F`), testing membership by:
 
-[0008 的 SIMD 超优化实验](0008-simd-superoptimization.md)给出了另一种解。加入无符号最大值和相等比较后，字符串停止集合只需一次查表。对 UTF-8 则可用三表合成相邻字节分类，再对照原 DFA 检查任意长度的输入。
+```text
+hit(b) = (H[b >> 4] & L[b & 0x0F]) ≠ 0
+```
 
-### 从首事件到整段结构索引
+Each bit position `k` in the 8-bit table entries activates a subset of rows `R_k ⊆ {0..15}` in `H` and a subset of columns `C_k ⊆ {0..15}` in `L`. On the `16 × 16` byte matrix, bit `k` covers exactly the Cartesian rectangle `R_k × C_k`. Finding the minimum number of flag bits therefore reduces cleanly to the **minimum rectangle cover** (biclique cover) of the predicate's true cells using rectangles that contain zero false cells.
 
-只加速某一字符串内部时，当前模式足够。若后验目标是类似 [simdjson](https://arxiv.org/abs/1902.08318) 的结构索引，需跨字符串保留反斜杠串的奇偶性、转义后的引号、字符串内外状态及块首词元边界。块转移可用前缀运算实现。原解析器仍负责转义合法性、嵌套、深度、类型、错误以及按序构造。额外的索引存储和第一遍扫描也有成本，流式只读一个值时尤其如此。
+Applying this reduction to JSON byte classes gives exact provable bounds:
 
-固定 schema 的 key 分派另有机会。让派生代码交付有限的“字段名 → 动作”，机械地按长度、共享前缀和最有区分度的字节拆分，最后确认完整相等。转义 key 如 `"\u0061"` 必须与 `"a"` 落入同一字段。可为常见顺序生成快路，未命中应从未提交点恢复通用分派，保留重复、未知、缺失和已初始化字段清理策略。
+| JSON Byte Class | True Cells (Hex) | Minimal Rectangle Decomposition | Fooling Set Witness | Exact Minimum Bits |
+|---|---|---|---|---:|
+| String stop set | `00–1F`, `22`, `5C` | Rows `{0,1} × {0..F}`, `{2} × {2}`, `{5} × {C}` | `{00, 22, 5C}` (all cross-corners false) | **3** |
+| Whitespace | `09`, `0A`, `0D`, `20` | `{0} × {9,A,D}`, `{2} × {0}` | `{09, 20}` (`00` and `29` false) | **2** |
+| ASCII digits | `30–39` | `{3} × {0..9}` | `{30}` | **1** |
 
-[旧版 deriving](../../packages/json_kit/src/deriving.fl) 有成组定宽 key 助手，[neo 的 codec](../../packages/json_kit_neo/src/codec.fl) 主要提供标量、字符串、可选和 Vec 的协议实现。[0005 §4.2](0005-cooperative-async-control-chain-and-1m-concurrency.md) 所列的结构体派生需要先补齐。动态 DOM 没有静态字段集合，不能用它证明固定 schema 分派已达标。
+Specifically, for the string stop set, take the three true cells `00`, `22`, and `5C`. Any single rectangle containing two of them must also contain their cross-corners (`02`/`20`, `0C`/`50`, or `2C`/`52`), every one of which is a false cell. Hence these three cells form an independent fooling set of size 3, proving that this template requires **exact minimum 3 bits**.
 
-## 4. 以 fast_num 检验哪里还需要算法
+A mechanical generator can construct candidate covers by grouping identical rows or columns, while posterior search can explore sharing flag bits across multiple predicates, complementing outputs, or adding arithmetic preprocessing. Importantly, this lower bound applies strictly to the two-table `H & L != 0` template: direct comparison instructions may still be cheaper on a given CPU.
 
-### 优先去掉重复扫描
+As shown in [Proposal 0008's SIMD superoptimization experiments](0008-simd-superoptimization.md), enriching the template with unsigned maximum and equality comparison breaks the two-table model and solves the JSON string stop set with a **single** lookup table. Likewise, UTF-8 validation admits a three-table adjacent-byte classification that can be verified against the scalar DFA for arbitrary-length inputs.
 
-[neo 的 DOM](../../packages/json_kit_neo/src/dom.fl) 先用 `scan_number_span` 决定类型，`read_int` 或 `read_f64` 又调用一次它，然后 [fast_num](../../packages/fast_num/src/lib.fl) 从起点解析。整数转换失败后还可能尝试浮点。优化单个乘法无法消掉这些遍历。
+### From First-Event Scanning to Full Structural Indexing
 
-建议在库中共享一次高层扫描结果，提供起止、符号、整数与小数区间、指数以及必要的截断信息。只跳过值时不计算数值，读取数字时让词法状态与数值累积共享输入。保留原始范围供困难案例精确回读。编译器可以在已知稳定的输入上复用等价扫描，不能猜测两个未知调用的指针内容相同。
+Accelerating scans inside individual strings is well served by first-event matching. However, reaching a [simdjson-style structural index](https://arxiv.org/abs/1902.08318) across an entire JSON document requires carrying cross-string state across chunk boundaries:
 
-词法以 [RFC 8259 §6](https://www.rfc-editor.org/rfc/rfc8259.html#section-6) 为准，错误优先级取决于库入口。例如先看到超大整数前缀，再读到残缺指数，`scan_number_span` 应先拒绝语法。快路可以暂存溢出标志，等语法和目标类型确定后再交付，游标只在原提交点更新。
+- Backslash-run parity (distinguishing an escaped quote from a real closing quote),
+- Escaped-quote cancellation,
+- In-string vs. outside-string mode bit, and
+- Structural token boundary detection at chunk starts.
 
-### 从逐位累积推导分块乘加
+Chunk transfer functions for these states can be implemented with carryless/prefix operations. Even with a structural index, the original parser still owns escape sequence validation, nesting limits, depth tracking, type conversion, error precedence, and ordered object construction. Structural indexing also introduces index buffer memory overhead and a mandatory first scan pass, which can hurt latency when streaming a single value from a large buffer.
 
-对已验证的十进制数字，用 `(n, v)` 表示长度和值，保留前导零的长度。连接满足
+#### Fixed-Schema Key Dispatch
+
+Static struct deserialization exposes a separate high-value opportunity. When derived codecs supply a finite mapping `field_name -> action`, the compiler can mechanically synthesize a decision tree partitioned by:
+
+1. Byte length,
+2. Shared prefix elimination, and
+3. Most discriminating byte positions,
+
+followed by a final full-equality check on the remaining bytes. Escaped JSON keys such as `"\u0061"` must normalize and land on the exact same field action as `"a"`. The compiler may also generate a speculative fast path for the common field order; on mismatch, execution must resume general dispatch from an uncommitted point, preserving duplicate-key, unknown-key, missing-field, and partially-initialized-field cleanup policies.
+
+Currently, [legacy deriving](../../packages/json_kit/src/deriving.fl) provides grouped fixed-width key helpers, whereas [json_kit_neo/src/codec.fl](../../packages/json_kit_neo/src/codec.fl) primarily implements protocols for scalars, strings, optionals, and `Vec`. The struct deriving capabilities outlined in [Proposal 0005 §4.2](0005-cooperative-async-control-chain-and-1m-concurrency.md) must be completed first. Dynamic DOM parsing lacks a static field set and cannot be used as evidence that fixed-schema key dispatch meets its target.
+
+---
+
+## 4. Testing Where Algorithms Are Still Required with `fast_num`
+
+Numeric parsing and formatting draw a sharp boundary between transformations that bit-level synthesis can discover automatically and mathematical algorithms that must remain explicit library code.
+
+### Eliminate Redundant Scans First
+
+In [json_kit_neo/src/dom.fl](../../packages/json_kit_neo/src/dom.fl), parsing a JSON number currently scans the same bytes repeatedly: `scan_number_span` runs first to determine the JSON value kind, then `read_int` or `read_f64` calls `scan_number_span` a second time, and finally [fast_num](../../packages/fast_num/src/lib.fl) parses the digits again from the start. If integer parsing overflows, the code may fall back to floating-point parsing and scan yet again. Optimizing an individual multiply instruction cannot erase redundant full-token passes.
+
+The library should instead share a single high-level scan summary recording:
+- Start and end offsets of the full numeric token,
+- Sign indicator,
+- Integer and fractional digit sub-spans,
+- Exponent sign and digit sub-span, and
+- Necessary truncation flags for oversized significands.
+
+Skip-only paths compute no numeric value at all; numeric-read paths fuse lexical state tracking with digit accumulation over the same single pass while retaining the raw byte span for exact re-reads on hard floating-point cases. The compiler may deduplicate equivalent scans only when the underlying input slice is provably immutable and unaliased between calls; it must never speculate that two arbitrary pointer-based calls read identical bytes.
+
+Lexical legality follows [RFC 8259 §6](https://www.rfc-editor.org/rfc/rfc8259.html#section-6), while error priority is fixed by the library entry point. For example, if an input begins with an overflowing integer prefix followed by a malformed exponent (`999999999999999999999999e+`), `scan_number_span` must still reject the syntax error first. A fast path may latch an overflow flag internally and defer reporting it until syntax and target type are resolved, updating the reader cursor only at the original semantic commit point.
+
+### Deriving Chunked Multiply-Add from Digit-by-Digit Accumulation
+
+For validated decimal digit strings, represent each chunk as a pair `(n, v)` where `n` is the digit count (explicitly preserving leading zeros) and `v` is the exact integer value. Concatenation forms an associative monoid:
 
 ```text
 (n, a) ⊗ (m, b) = (n + m, a × 10^m + b)
 ```
 
-精确整数上两种结合顺序展开为同一个多项式。对 8 个数字可用三层树并行得到四个两位数、两个四位数和一个八位数，上界依次为 99、9999、99999999。基数、段长和范围已知后，即可机械生成标量或整字并行候选。对受检累积 `a × B + b ≤ limit`，先保证 `b ≤ limit`，再检查 `a ≤ floor((limit − b) / B)`，中间宽度要能表示 B。负数幅值上界要允许最小有符号整数。若接口报告首个溢出位置，应恢复到失败块逐位定位。
+Over exact mathematical integers, left-associative digit-by-digit accumulation and balanced tree reduction expand to the exact same base-10 polynomial. For an 8-digit chunk, a three-level parallel reduction tree computes:
 
-后验可尝试向量乘加、压去小数点、并行处理独立数字。0001 中的两级打包乘加若分别按 10 和 100 合并，仍剩两个四位数，需要再合并。必须验证数字前提、通道顺序、符号扩展、饱和和中间宽度。整数格式化可反向使用定长商余分解，机械生成两位数字表，保留最高组去零、负号、零值和实际写入范围。
+1. Four 2-digit values (each bounded in `[0, 99]`),
+2. Two 4-digit values (each bounded in `[0, 9999]`), and
+3. One 8-digit value (bounded in `[0, 99999999]`).
 
-### 用一次反例界定规则的适用域
+Once the radix, chunk width, and digit value ranges are known, the compiler can mechanically generate scalar or SWAR (whole-word parallel) chunked reduction candidates.
 
-按地址低字节放在低位，取 [swar_non_digit_mask8](../../packages/fast_num/src/lib.fl) 的 64 位计算，所有加法按宽度回绕。
+#### Checked Overflow and Formatting Inversion
+
+For checked accumulation testing `a × B + b <= limit` (where `B = 10^m`):
+
+1. First verify `b <= limit`, and
+2. Verify `a <= floor((limit - b) / B)`, ensuring the intermediate integer width can represent `B` without wrap-around.
+
+When parsing signed integers via unsigned magnitude accumulation, the negative magnitude bound must admit the minimum signed integer (`|MIN| = MAX + 1`). If an API contract specifies reporting the exact byte offset of the first overflowing digit, an overflowing chunk falls back to digit-by-digit execution over that single chunk to pinpoint the exact index.
+
+Posterior search can explore SIMD vector multiply-add, decimal-point compaction, and parallel processing of independent numbers. Note that the two-stage packed multiply-add sketched in Proposal 0001—combining adjacent digits by factors of `10` and `100`—still leaves two 4-digit halves requiring a final `10000` merge. Every such candidate must verify digit preconditions, lane ordering, sign extension, saturation behavior, and intermediate bit widths.
+
+In the reverse direction, integer formatting can invert chunked accumulation using fixed-width quotient-remainder decomposition and mechanically generated two-digit lookup tables, while strictly preserving leading-zero suppression on the most significant group, negative sign placement, the zero value `"0"`, and exact destination write bounds.
+
+### Bounding a Rule's Applicability Domain with a Counterexample
+
+Consider the 64-bit SWAR helper [swar_non_digit_mask8](../../packages/fast_num/src/lib.fl), where the lowest-address byte occupies the least significant 8 bits of `w` and all additions wrap modulo 64 bits:
 
 ```text
 x = w xor 0x3030303030303030
 m = ((x + 0x7676767676767676) or x) and 0x8080808080808080
 ```
 
-令 r 是逐字节判断非数字得到的准确高位掩码。对全部 64 位输入做 Z3 反例查询，结果如下。
+Let `r` be the exact byte-by-byte specification mask whose high bit in each byte is `0x80` if and only if that byte is not an ASCII digit (`0x30..0x39`), and `0x00` otherwise. Querying Z3 (`QF_BV`) across all 2⁶⁴ possible 64-bit words produces the following exact truth table:
 
-| 待证结论 | 结果 |
+| Candidate Theorem | Z3 Verdict & Counterexample |
 |---|---|
-| 最低置位相同，包含二者都为零 | 成立 |
-| 所有置位相同 | 不成立。输入 `FF 39 30 30 30 30 30 30` 得到 `m=0x8080`、`r=0x80` |
-| 清除最低置位后，下一置位总相同 | 不成立，同一反例即可区分 |
-| 首个非数字已确认为小数点，下一置位相同 | 成立 |
-| 整块均为 ASCII，所有置位相同 | 成立 |
+| Lowest set bit of `m` equals lowest set bit of `r` (including both zero) | **Holds** (`unsat`) |
+| All set bits of `m` equal all set bits of `r` (`m == r`) | **Fails** (`sat`). Input bytes `FF 39 30 30 30 30 30 30` yield `m = 0x8080`, `r = 0x80` |
+| After clearing the lowest set bit, the second set bit always matches | **Fails** (`sat`). The same counterexample `FF 39 30 30 30 30 30 30` distinguishes them |
+| Given that the first non-digit is `.` (`0x2E`), the second set bit matches | **Holds** (`unsat`) |
+| Given that every byte in `w` is ASCII (`(w & 0x8080808080808080) == 0`), `m == r` | **Holds** (`unsat`) |
 
-原因是跨字节进位。数字和小数点经异或后加 0x76 都不向下一字节进位。任意首个非数字仍会置位，但之后可能污染下一个 9。两个用 `blsr64` 取第二位置的快路先检查了小数点，满足上表的局部前提。这里验证的是位公式，不能据此断言完整浮点解析器已正确。把规则存成“首位相同”或“在指定前提下第二位相同”，方可在任意库复用。
+The failure mechanism is cross-byte carry propagation. After XORing with `0x30`, ASCII digits map to `0x00..0x09` and the decimal point `0x2E` maps to `0x1E`; adding `0x76` produces at most `0x94 < 0x100`, so neither digits nor `.` ever generate a carry into the next higher byte. An arbitrary non-digit such as `0xFF` (`x = 0xCF`) sets its own high bit accurately, yet `0xCF + 0x76 = 0x145` carries `1` into the next lane. If the next byte is `'9'` (`x = 0x09`), `0x09 + 0x76 + 1 = 0x80`, spuriously flagging `'9'` as a non-digit.
 
-### 哪部分不能交给位重写
+The two fast paths in `fast_num` that apply `blsr64` to locate a second non-digit check first that the first non-digit is a decimal point, thereby discharging the local precondition in row 4 of the table. However, proving this bit formula does not prove correctness of the entire floating-point parser. Storing the rewrite rule tagged with its exact domain precondition ("first set bit always matches" or "second set bit matches given first non-digit is `.`") makes it safely reusable across arbitrary libraries.
 
-[现有数值实现方向](../style/performance-patterns.md)包括 Eisel–Lemire 解析和 Schubfach 格式化。可以把平台特化移出库，把数学结构保留为可读的缩放、区间、舍入和十进制输出。快路须证明整个输入可能区间落在同一舍入区间内，跨界时回到能区分原输入的精确算法。输出要分别规定往返、最短、并列选择和最终拼写。参见[十进制解析](https://arxiv.org/abs/2101.11408)与 [Schubfach 的区间推导](https://fmt.dev/papers/Dragonbox.pdf)。
+### What Cannot Be Handed to Bit Rewriting
 
-具体反例是 `1.00000000000000011101` 和 `1.00000000000000011103`。二者保留前 19 位有效数字后完全相同，指数相同，丢弃部分都非零，却分处相邻 binary64 值的中点 `1 + 2⁻⁵³` 两侧。按最近舍入，分别应得 1 与 `1 + 2⁻⁵²`。[builtin.text.parse_f64](../../library/builtin/text/parse.fl) 的 `scan_f64_mantissa` 对这两个输入会丢失区分信息，而 `fast_num.parse_f64_slow` 的末端调用了该入口。因此需要独立的精确参照。仅复制旧实现或要求能往返，均不足以证明正确舍入。这里给出数学反例和源码路径，未执行 Flurry 二进制。
+As outlined in [Performance Patterns](../style/performance-patterns.md), high-throughput decimal floating-point conversion relies on mathematical algorithms such as Eisel–Lemire parsing and Schubfach formatting. While platform-specific intrinsics can be factored out of library source, the mathematical core—power-of-ten scaling, interval enclosure, midpoint tie-breaking, and shortest decimal generation—must remain explicit and readable.
 
-## 5. 哪些优化值得先做
+Any fast path for decimal-to-binary64 parsing must prove that the entire interval of possible real values represented by the input falls strictly within a single IEEE-754 rounding interval; whenever the interval straddles a rounding midpoint, execution must fall back to an exact algorithm capable of inspecting all input digits. Similarly, float formatting must independently specify round-trip validity, shortest length, tie-breaking rules, and final ASCII spelling (see [Number Parsing at a Gigabyte per Second](https://arxiv.org/abs/2101.11408) and the [Schubfach/Dragonbox interval derivation](https://fmt.dev/papers/Dragonbox.pdf)).
 
-对工作区 `tmp/json_bench/data` 中五份 JSON 重新做词法统计。下表为输入分布，不是编译器跑分。文件未纳入仓库，列出 SHA-256 前 12 位便于识别样本。
+#### Concrete Rounding-Boundary Counterexample
 
-| 文件名（省略 .json） | 摘要 | key ≤ 8 B | 字符串前缀 ≥ 32 B | 前缀中完整 32 B 块覆盖率 | 数字段 ≥ 8 位 | 数字段中完整 8 位块覆盖率 |
+Consider the two decimal strings:
+
+```text
+a = "1.00000000000000011101"
+b = "1.00000000000000011103"
+```
+
+After retaining the first 19 significant digits, both inputs produce the identical 19-digit truncated significand, the identical decimal exponent, and a non-zero discarded tail. Yet they lie on opposite sides of the exact binary64 halfway point between `1.0` and `1.0 + 2⁻⁵²`:
+
+```text
+midpoint = 1 + 2⁻⁵³ = 1.00000000000000011102230246251565404236316680908203125
+a < midpoint  ⇒  round-to-nearest-even must return 1.0
+b > midpoint  ⇒  round-to-nearest-even must return 1.0 + 2⁻⁵²
+```
+
+Source inspection shows that `scan_f64_mantissa` in [builtin.text.parse_f64](../../library/builtin/text/parse.fl) discards the distinguishing tail information for `a` and `b`, and the tail of `fast_num.parse_f64_slow` delegates to that same entry point. Therefore, neither cloning a legacy implementation nor checking round-trip conversion on formatted floats is sufficient to establish correctly rounded parsing: an independent high-precision reference oracle is mandatory. (This finding is established by mathematical counterexample and source inspection; no Flurry binary was executed for this check.)
+
+---
+
+## 5. Which Optimizations Are Worth Doing First
+
+Before prioritizing backend engineering effort, lexical shape statistics were recomputed over five JSON corpora located in the local workspace directory `tmp/json_bench/data`. These numbers describe **input distributions**, not compiler benchmark timings. Because the sample files are not committed to the repository, the first 12 hexadecimal digits of each file's SHA-256 digest are listed to identify the exact corpus.
+
+| File (`.json` omitted) | SHA-256 Prefix | Keys `<= 8 B` | String Prefixes `>= 32 B` | Full 32 B Block Coverage in Prefixes | Digit Runs `>= 8` Digits | Full 8-Digit Block Coverage in Runs |
 |---|---|---:|---:|---:|---:|---:|
-| orders | e94eb03f3f28 | 100.0% | 50.0% | 62.6% | 8.3% | 19.3% |
-| complex_api | 879333998ba2 | 85.0% | 29.4% | 54.1% | 26.6% | 40.6% |
-| canada_geo | c8d64063c7e2 | 75.0% | 0.0% | 0.0% | 48.0% | 49.6% |
-| pretty_events | 84a97c53c537 | 74.9% | 0.0% | 0.0% | 27.2% | 38.5% |
-| deep_ast | 8ae5eb49269a | 24.0% | 2.6% | 8.7% | 38.4% | 66.3% |
+| `orders` | `e94eb03f3f28` | 100.0% | 50.0% | 62.6% | 8.3% | 19.3% |
+| `complex_api` | `879333998ba2` | 85.0% | 29.4% | 54.1% | 26.6% | 40.6% |
+| `canada_geo` | `c8d64063c7e2` | 75.0% | 0.0% | 0.0% | 48.0% | 49.6% |
+| `pretty_events` | `84a97c53c537` | 74.9% | 0.0% | 0.0% | 27.2% | 38.5% |
+| `deep_ast` | `8ae5eb49269a` | 24.0% | 2.6% | 8.7% | 38.4% | 66.3% |
 
-按原始字节计数，key 不含引号，非 key 字符串前缀止于首个反斜杠或结束引号。数字段为字符串外的连续数字，整数、小数和指数分开。长度占比按出现次数计算，宽度 W 的块覆盖率为 `Σ floor(len/W) × W / Σ len`。它仅估计能整块跳过或规约的比例。短串也可能在第一次合法宽读内命中，0% 不表示 SIMD 无用。
+Measurement definitions:
+- All lengths are raw byte counts.
+- Object keys exclude their enclosing quotes.
+- Non-key string prefixes extend up to the first backslash or closing quote.
+- Digit runs are maximal contiguous digit sequences outside strings (integer, fractional, and exponent digit runs counted separately).
+- Length-threshold percentages are computed by occurrence count.
+- Block coverage at width `W` is defined as:
 
-这组数据支持同时做短 key 和长串两条路径。在 orders 上应单列短数字延迟，在 canada_geo 上应优先量化去掉重复数值扫描的收益。即使某个内核提速 s 倍，原耗时占比为 f 且其余不变时，整包加速也只有 `1 / (1 − f + f/s)`。0001 的历史剖面、指令数和体积目标应重新测量，不能从字节占比推出周期占比。
+```text
+coverage(W) = (Σ floor(len / W) × W) / (Σ len)
+```
 
-## 6. 推荐的交付顺序
+Block coverage estimates only the fraction of bytes that can be consumed by full `W`-byte loop iterations. A `0.0%` coverage figure does **not** mean SIMD is ineffective: short strings can still terminate on the very first legal wide read when tail headroom permits.
 
-1. **接通受检字节分类。** 在 `decode_hex_digit`、JSON 空白、数字和字符串停止条件上，对照线性匹配验证全部 256 个输入的拒绝、分支和载荷。先消除不完备枚举的无依据构造。把 `CompactMatchPlan` 与真实编码、守卫、失败续点对应起来，未证精确的部分继续执行原模式。在真实 sysroot 上比较冷、热缓存和一组不同名称、不同编码的用户定义。
-2. **接通纯位区域。** 在已验证 IIR 仍保留模式、循环和位操作时提取区域，输出可含成功位及多个载荷，保留求值和写回边界。将已核验的计划送回真实 LLVM 发射，先验收 `parse_hex4_bytes`、代理对、UTF-8 编解码。用 IR 和目标汇编确认替换发生，并强制预算耗尽、禁用目标特性验证回退。
-3. **提升首事件和有限窗口。** 先用同一机制生成字符串读写扫描、空白跨度和 ASCII 跳过，再验收完整 UTF-8 块验证。覆盖块前后每个位置、尾部截断、跨块错序、页面末尾、零长度、长反斜杠串、借用身份及故障分配器。对每个入口比较首错和游标，写出时比较整个可观察缓冲区。
-4. **提升数字规约与静态字段分派。** 先证明语法、值、溢出和游标，再在整型边界、极端指数、舍入中点、负零、次正规数、转义 key、乱序和重复字段上做差分。保留真实 allocator 依赖、错误行和清理。用独立高精度参照验证浮点，分别验收格式化和解析。
-5. **按实测差距增加后验规则。** 离线从热点寻找候选，规则按规范化映射和前提匹配，禁止按库名或函数名替换。用 Tier 0 声明数据即可开展前几步。已有 [FLV1](../../compiler/comptime_runtime/src/flat_value.rs) 与 [invoke_fn](../../compiler/comptime_vm/src/runtime_invoke.rs) 的限步 VM 调用，不能把它等同于已接通 0002 的 WASM 后端或 0003 的插件投影。自定义搜索策略经版本化快照提交候选，由编译器独立复核。
+### Prioritization Implications
 
-规则证明缓存绑定规则内容、规范化区域、IR 版本、观察投影、合法域、内存与行为前提、位宽、端序、指令语义及检查器版本。选优缓存另含 CPU 特性、规则包哈希、代价模型、预算与剖面摘要。规则加载时检查定理，应用时检查前提，最终还须验证组合后的计划及目标降码。搜索失败或超时保留已有合法代码。
+The distribution supports investing in **both** short-key fast paths and long-string block scans:
+- Four of the five datasets have 74.9%–100.0% of keys at `<= 8` bytes, making fixed-width short-key dispatch directly impactful.
+- `orders` and `complex_api` have over half of their unescaped string prefix bytes covered by full 32-byte blocks (`62.6%` and `54.1%`).
+- On `orders`, short-number per-call latency should be tracked explicitly since only `8.3%` of digit runs reach 8 digits.
+- On `canada_geo`, nearly half of digit runs reach 8+ digits (`48.0%`), so eliminating redundant numeric scans should be quantified before micro-optimizing digit folding.
 
-0001 提到将 Reader 压到两个寄存器和缩小栈帧。可在证明 `base` 不被观察的局部区间只保留 `cur/end`，遇到别名可见的调用、返回或错误再按需同步。具体寄存器分配、冷路径外提、跨函数内联和栈槽复用由后续阶段决定。应在寄存器分配后检查代价，避免局部位指令减少却引入更多栈访问。
+Even when a single kernel speeds up by a factor of `s`, if it accounts for fraction `f` of total package runtime and everything else remains unchanged, Amdahl's Law caps whole-package speedup at:
 
-### 怎样判断可以删除手写实现
+```text
+S_total = 1 / (1 − f + f / s)
+```
 
-固定相同的输入契约、目标特性和优化级别，分别测逐步基准、仅机械优化、机械加规则包、旧手写实现。先在同一调用框架替换内核，再分别比较 UTF-8、JSON 的 `str` 与字节切片、typed 与 DOM、读与写。禁止把省略验证、改成借用或删减字段功能的收益计作指令优化。
+Historical profiles, instruction counts, and code-size targets from Proposal 0001 must therefore be re-measured on real builds rather than extrapolated from input byte proportions.
 
-记录周期/字节、短输入每次调用延迟、吞吐、热代码和常量表大小、栈帧与溢出访存、分配次数、冷编译时间和缓存命中成本。按目标与输入族报告多次测量的分布，使用留出的负载验证后验选择。0001 提出的吞吐、体积与栈帧全面胜出仍是验收目标。至少需要在拟替换的入口证明契约一致、显示真实生成路径并量化剩余差距，才能决定删除哪些手写内核。
+---
 
-## 附录 · 复算
+## 6. Recommended Delivery Order
 
-以下三个实验相互独立，在仓库根目录以 Python 3 执行。第二个需要 Z3 的 Python 绑定，第三个需要前述本地样本。实验只检查模型与数据。
+Implementation should proceed in five vertically verifiable stages, each delivering reusable compiler capability rather than library-specific special cases:
+
+1. **Wire checked byte classification.** Verify rejection, branch selection, and extracted payloads across all 256 inputs against linear arm-by-arm matching on `decode_hex_digit`, JSON whitespace, JSON digits, and JSON string stop sets. Eliminate unsound `transmute` construction of partial pattern enums first. Reconnect `CompactMatchPlan` to real bit encodings, guards, and failure continuations, falling back to the original pattern tests wherever exactness is not yet proved. Validate on the real sysroot across cold and warm caches as well as independent user-defined types with different names and bit encodings.
+2. **Wire pure bit-mapping regions.** Extract pure bit regions from validated IIR while patterns, loops, and bit operations are still intact, extending `Region` to carry a validity bit plus multiple payload outputs while preserving evaluation and write-back boundaries. Route verified plans back into real LLVM emission, accepting `parse_hex4_bytes`, UTF-16 surrogate pairs, and UTF-8 decoding/encoding first. Inspect both LLVM IR and target assembly to confirm substitution actually fired, and test fallback behavior under forced budget exhaustion and disabled target features.
+3. **Lift first-event and finite-window scans.** Use the same general lifting mechanism to synthesize string read/write scanning, whitespace skipping, and ASCII block skipping before accepting full chunked UTF-8 validation. Test every byte position before and after chunk boundaries, tail truncation, cross-chunk misordering, page boundaries, zero-length slices, long backslash runs, slice borrow identity, and failing custom allocators. Compare first error and cursor position per entry point, and compare the full observable output buffer on write paths.
+4. **Lift digit reductions and static field dispatch.** Prove lexical syntax, numeric value, overflow behavior, and cursor updates before running differential tests across integer boundaries, extreme exponents, rounding midpoints, negative zero, subnormals, escaped keys, out-of-order keys, and duplicate fields. Preserve real runtime-dependent allocator parameters, error rows, and Drop cleanup. Validate floating-point parsing and formatting independently against a high-precision oracle.
+5. **Add posterior rule packages driven by measured gaps.** Search for candidates offline on real hotspots. Rules must match strictly by normalized semantic mapping and preconditions—never by library or function name. Tier 0 declarative data suffices for the early stages. Note that while [FLV1](../../compiler/comptime_runtime/src/flat_value.rs) and bounded-step VM calls via [invoke_fn](../../compiler/comptime_vm/src/runtime_invoke.rs) already exist, they must not be conflated with a fully wired Proposal 0002 WASM backend or Proposal 0003 plugin projection. Custom search strategies submit candidates via versioned snapshots that the compiler independently re-verifies.
+
+### Proof Caching, Selection Caching, and Register-Pressure Guards
+
+Correctness caching and performance selection caching must remain strictly separate:
+
+| Cache Layer | Required Key Components | Verification / Fallback Policy |
+|---|---|---|
+| **Rule Proof Cache** | Rule content, normalized region, IR version, observational projection, valid domain, memory/behavioral preconditions, bit width, endianness, instruction semantics, verifier version | Theorem checked at rule load; preconditions checked at application; combined plan and target lowering verified again before emission |
+| **Selection Cache** | Proof cache key + target CPU features, rule-package hash, cost model, search budget, profile digest | Search failure, solver timeout, or negative cost delta unconditionally retains the existing legal baseline code |
+
+Proposal 0001 also highlights compressing the JSON `Reader` into two registers and shrinking stack frames. Within local intervals where the `base` pointer is provably unobserved, codegen can keep only `cur` and `end` live in registers, resynchronizing `base` on demand before alias-visible calls, returns, or error paths. Final register allocation, cold-path outlining, cross-function inlining, and stack-slot reuse belong to downstream passes. Cost models must check post-register-allocation impact so that saving one local bit instruction never introduces extra stack spills.
+
+### How to Decide When Hand-Written Implementations Can Be Deleted
+
+Retiring a hand-written library fast path requires controlled, apples-to-apples evidence under identical input contracts, target features, and optimization levels. Benchmark four configurations side by side inside the same call harness:
+
+| Configuration | Purpose in Evaluation Matrix | Required Equivalence Evidence |
+|---|---|---|
+| 1. Readable scalar baseline | Establishes ground-truth functional semantics and unoptimized cost floor | Reference oracle for all observable outputs, errors, and memory accesses |
+| 2. Default mechanical optimization only | Measures what general compiler synthesis achieves with zero external rule packages | Confirmed substitution in emitted IR and target assembly |
+| 3. Mechanical + posterior rule packages | Measures marginal benefit of offline/domain search rules on held-out workloads | Replayable proof verification + non-regressing cost gate |
+| 4. Legacy hand-written implementation | Establishes current peak baseline before any code deletion | Aligned preconditions (same readable bounds, validation, and allocation policy) |
+
+Compare domains separately: UTF-8 validation/decoding, JSON from `str` vs. byte slices, typed deserialization vs. DOM parsing, and reading vs. writing. Gains obtained by omitting validation, switching owned strings to borrowed slices, or removing field-handling features must never be credited to instruction optimization.
+
+Every evaluation report should record:
+- Cycles per byte (sustained throughput),
+- Short-input per-call latency,
+- Whole-package throughput,
+- Hot code size and constant-table footprint,
+- Stack frame size and spill memory accesses,
+- Allocation count, and
+- Cold compile time alongside warm cache-hit cost.
+
+Report multi-run distributions broken down by target architecture and input family, and verify posterior rule selection on held-out workloads that were not used during offline search. The Proposal 0001 objective—winning across throughput, code size, and stack frame footprint—remains the full acceptance bar. At a minimum, no hand-written kernel should be deleted until the replacement proves contract equivalence, demonstrates an active end-to-end codegen path, and quantifies any remaining performance gap.
+
+---
+
+## Appendix: Reproducible Experiments
+
+The following three experiments are independent and run under Python 3 from the repository root. The second requires Z3's Python bindings (`z3-solver`), and the third requires the local sample directory noted in Section 5. These scripts check mathematical models and input distributions only.
 
 <details>
-<summary>枚举 Unicode 标量的标准 UTF-8 编码，将完整码字接回根，自底向上合并相同转移行。输出应为 9 行、12 种列和四轮状态对数。</summary>
+<summary>Enumerate canonical UTF-8 encodings for all Unicode scalar values, loop complete codewords back to the root, and merge identical transition rows bottom-up. Expected output: 9 rows, 12 column classes, and state-pair counts 28, 3, 1, 0 across rounds 0–3.</summary>
 
 ```python
 from itertools import combinations
@@ -227,7 +536,7 @@ for k in range(4):
 </details>
 
 <details>
-<summary>按第 4 节表格顺序查询反例。应依次得到 unsat、sat、sat、unsat、unsat。</summary>
+<summary>Query Z3 counterexamples in the exact row order of Section 4's SWAR table. Expected output: unsat, sat, sat, unsat, unsat.</summary>
 
 ```python
 import z3 as z
@@ -258,7 +567,7 @@ for claim in (first(m) == first(r), m == r, second(m) == second(r),
 </details>
 
 <details>
-<summary>复算第 5 节的词法分布。正则只对已解析通过的样本做计数。</summary>
+<summary>Recompute Section 5's lexical distributions. The regex counts tokens only after json.loads validates each UTF-8 sample.</summary>
 
 ```python
 import hashlib

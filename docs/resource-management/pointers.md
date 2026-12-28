@@ -1,130 +1,285 @@
-# 指针与访问
+# Pointers and Access
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/pointers.md)
 
-指针记录要访问的位置。复制指针后，两份表示仍指向同一个目标；写入目标后，它们可以读到新的内容。
+## Overview
 
-指针类型说明目标类型，但访问是否合法还取决于目标此刻是否存在、是否含合法值，以及操作所需的资格是否成立。
+A pointer records the location of a target place to be accessed. Copying a pointer produces two handles referring to the **same** underlying target: writing through one handle immediately makes the updated value visible through the other.
 
-## 语法
+A pointer type `*T` specifies the expected type of the target, but holding a `*T` value is never by itself sufficient to authorize an access. Every actual read or write is verified against the target's liveness, initialization state, layout/type invariants, and operation permissions at the exact point of access.
 
-~~~text
+This chapter defines pointer representation, address-taking (`.ref`), dereferencing (`.*`), struct field projection, pointer copying and access preconditions, sequential aliasing, stale pointer representations vs. illegal dereferences, and runtime/compiler implementation invariants.
+
+## Syntax
+
+```text
 pointer_type -> *expr
 reference -> expr.ref
 dereference -> expr.*
 projection -> expr.id
-~~~
+```
 
-## 正式定义
+Note that Flurry pointers exist only at **runtime**. Compile-time (`comptime`) evaluation has no pointer types or `.ref`/`.*` operations; `comptime` methods use value-reference `self` semantics instead.
 
-### 表示与投影
+## Formal Definition
 
-普通 `*T` 的位宽与 usize 相同。指针本体布局不要求展开 T 的完整按值布局。
+### 1. Representation and Field Projection
 
-`value.ref` 取得位置的指针，`pointer.*` 访问目标。经结构指针投影字段时，结果为字段指针，相当于解引用、字段投影后再取址。
+- **Machine width and incomplete pointees**: An ordinary pointer `*T` has the same bit width as `usize`. Computing the layout of `*T` itself does **not** require unfolding the full by-value layout of `T` (enabling recursive data structures such as linked lists and trees to store `*Self` or `?*Self`).
+- **Address-taking and dereferencing**: `value.ref` obtains a pointer (`*T`) to the storage location of `value`; `pointer.*` denotes the target place itself for reading, writing, or moving (subject to ownership rules).
+- **Field projection through a pointer**: Projecting a named field through a struct pointer (`pointer.field`) yields a **field pointer** (`*FieldType`), semantically equivalent to dereferencing `pointer`, projecting `.field`, and taking the field's address—without copying the enclosing struct or the field value.
+- **Target-guided `Copy` reads**: When a field pointer (or pointer expression) appears in a position with an explicit known value target type—such as `let x: u32 = pointer.value;`, a typed function argument, or a typed return expression—the compiler may insert a finite sequence of valid built-in pointer reads (`.*`) provided the final type satisfies `Copy`. Without an explicit value target, field projection preserves the pointer type `*FieldType`. See [Field Pointers and Target-Guided `Copy` Reads](../type/receiver-adaptation.md#4-field-pointers-and-target-guided-copy-reads) for the complete specification.
 
-在具有明确值目标的位置，编译器可以按[目标引导读取](../type/receiver-adaptation.md#字段指针与目标引导读取)插入合法 Copy 读取；无目标的字段投影仍保留指针关系。
+| Expression (`pointer: *Cell`, `Cell.value: u32`) | Context | Resulting Type | Semantic Action |
+|---|---|---|---|
+| `pointer.value` | Unconstrained (`let f = pointer.value;`) | `*u32` | Offset projection; no memory read |
+| `pointer.value.*` | Explicit dereference | `u32` | Checked memory read of field `value` |
+| `pointer.value` | Explicit `u32` target (`let n: u32 = pointer.value;`) | `u32` | Target-guided built-in `Copy` read |
+| `pointer.value.* = 9;` | Write through field pointer | `void` | Checked write to `Cell.value` in place |
 
-### 复制与访问
+### 2. Copying Pointers and Access Preconditions
 
-普通指针可 Copy。复制只传播真实目标依赖，不复制 pointee、不取得其终结责任，也不依赖中间指针变量自己的槽位。
+Ordinary pointers `*T` implement `Copy`, with three strict semantic boundaries:
 
-每次实际读取需要目标存活、相应值已初始化、布局和目标类型条件成立。写入还须满足其写入、旧值清理和写后不变量要求。仅有相容位宽或指针类型不能替代这些条件。
+1. **Copies the handle, not the pointee**: Copying a `*T` duplicates the address representation and propagates the real dependency on the **target storage**; it never copies the pointed-to object.
+2. **Grants no ownership or finalization right**: Holding or copying a `*T` never creates a second owner and never acquires the obligation or authority to free or drop the target.
+3. **Independent of intermediate pointer slots**: When `let b = a;` copies a pointer out of a local variable `a`, `b` depends directly on the underlying target storage, **not** on `a`'s local stack slot. When `a`'s scope ends, `b` remains valid as long as the underlying target remains alive.
 
-### 别名
+Every actual memory operation through a pointer must satisfy its full access preconditions at the point of use—having a compatible bit width or matching `*T` type never substitutes for these checks:
 
-多个指针指向同一对象，不自动使顺序访问非法。前一次写入会改变后一次读取的值，并撤销依赖旧内容的事实。
+- **Every read (`pointer.*`) requires**:
+  1. The target storage is currently alive (its generation/lifetime has not ended),
+  2. The target place (or projected sub-place) is in the `Initialized` state,
+  3. Layout alignment and target type invariants hold, and
+  4. The current context holds read permission on the target region.
+- **Every write (`pointer.* = rhs`) additionally requires**:
+  1. Write permission on the target region (for example, immutable `static` `.read_only` pointers cannot be written in `safe` code),
+  2. Legal discharge of any previously held value's `Drop` obligation (see [Bindings and Assignment](bindings.md#3-overwriting-assignment)), and
+  3. Preservation of all post-write object and enclosing aggregate invariants.
 
-若算法要求两个区域分离、某个值在区间内不变，或允许并行访问，就要为这些额外要求提供依据。普通 `*T` 不隐含独占访问或后端 noalias 属性。这一设计与 Rust 的引用系统不同：Rust 通过共享引用/独占引用在类型层面强制执行别名规则，而 Flurry 将分离性作为按需证明的契约，从而允许同一目标上的多个指针在顺序代码中自然共存。
+#### Pointer Operation Precondition Summary
 
-### 保存失效表示与使用失效目标
+| Operation | Target Must Be Alive? | Target Must Be Initialized? | Permission Needed | `Copy` Required? |
+|---|---|---|---|---|
+| `place.ref` | Yes (storage exists) | Depends on downstream use | Addressable place | No |
+| `pointer.field` (projection) | Yes (valid base object) | No (only computes offset) | Valid base address | No |
+| `pointer.*` (read) | Yes | Yes | Read | Yes (for by-value copy read) |
+| `pointer.* = rhs` (write) | Yes | No (if `MovedOut`, re-inits; if `Initialized`, drops old) | Write | No |
+| Copying `*T` handle (`let q = p;`) | No (handle copy only) | Pointer slot `p` must be initialized | Read of pointer slot `p` | `*T` is always `Copy` |
 
-原始指针的表示可以在目标结束后仍留在一个位置中；但程序不能因此继续解引用。清理不读取目标的普通指针表示，与会解引用指针的用户 Drop 有不同要求。
+### 3. Aliasing
 
-替换该表示可以建立新的有效依赖；前提是目标槽位本身仍合法，且旧值的真实清理允许这样做。相同数值地址重新出现，不使旧目标世代复活。
+Having multiple pointers refer to the same object does **not** automatically make sequential accesses illegal in Flurry:
 
-## 常见示例
+- **Sequential aliasing is legal by default**: Two parameters `first: *i32` and `second: *i32` may point to the exact same `i32` slot. Writing through `first.*` updates the value observed by a subsequent read through `second.*`, and invalidates any previously established facts that depended on the old contents of that slot.
+- **No implicit exclusivity or `noalias`**: An ordinary `*T` type does **not** carry an implicit exclusivity guarantee or emit an unconditional LLVM `noalias` attribute.
+- **Separation and immutability are opt-in contracts**: Whenever an algorithm requires two pointers to be disjoint, requires a target's value to remain unchanged across an interval, or requires concurrent/parallel access, those stronger guarantees must be explicitly stated and proven via Flurry's [memory effects](memory-effects.md), [memory views](memory-views.md), and [contracts and verification](contracts-and-verification.md) clauses.
 
-### 字段投影取得字段指针
+This design contrasts intentionally with type-level exclusive/shared reference systems: rather than forbidding multiple mutable pointers to the same object throughout all sequential code, Flurry models disjointness as an on-demand contract so sequential aliasing works naturally while optimization and concurrency boundaries still receive exact proofs where declared.
 
-~~~flurry
+### 4. Holding a Stale Pointer Representation vs. Dereferencing a Dead Target
+
+Flurry distinguishes cleanly between **holding an expired pointer bit-pattern** and **accessing the expired target**:
+
+- **Holding or trivially dropping a stale `*T` is permitted**: A raw pointer value may remain stored in a variable or struct slot after its target's lifetime ends, provided nothing ever dereferences it. Dropping a plain `*T` (or a struct with no dereferencing `Drop`) does not read the pointee and is therefore legal even if the target is dead.
+- **Dereferencing a dead target is rejected**: Any read, write, or user-defined `Drop.drop(*self)` that dereferences a pointer whose target has ended is rejected statically.
+- **Strong update can restore validity**: Overwriting a single known pointer slot with a fresh valid pointer replaces its stale target dependency with the new valid dependency—provided the pointer slot itself is still live and overwriting it does not run a destructor that dereferences the old stale pointer.
+- **Address reuse does not resurrect a dead generation**: Even if a later allocation or stack frame happens to land at the exact same numeric machine address as a previously freed object, the old pointer remains bound to the dead target generation and cannot legally be dereferenced as the new object.
+
+## Common Examples
+
+### 1. Struct Field Projection Produces a Field Pointer
+
+```flurry
 struct Cell {
     value: u32,
 }
 
-test {
-    let cell = Cell { value: 7 }
+test field_pointer_projection {
+    let cell = Cell { value: 7 };
     let pointer: *Cell = cell.ref;
     let field: *u32 = pointer.value;
     field.* = 9;
     println("{}", cell.value);
 }
-~~~
+```
 
-### 顺序别名读取最新内容
+`pointer.value` computes a `*u32` pointing directly into `cell.value` without copying `cell`. Writing `field.* = 9;` mutates `cell.value` in place, printing `9`.
 
-~~~flurry
+### 2. Sequential Aliasing Observes the Latest Write
+
+```flurry
 fn write_then_read(first: *i32, second: *i32) -> i32
-where outcomes write<first> and read<second>
+where outcomes write(first) and read(second)
 {
     first.* = 11;
     second.*
 }
 
-test {
+test sequential_aliasing {
     var number = 3i32;
     let result = write_then_read(number.ref, number.ref);
     println("{}", result);
 }
-~~~
+```
 
-输出 `11`。签名没有承诺参数分离，因此检查和优化都必须考虑它们相同的情况。
+Output: `11`. Because `write_then_read`'s signature does not promise that `first` and `second` are disjoint, both the verifier and the optimizer must account for the aliased case where `first` and `second` refer to the same `i32` storage.
 
-### 中间指针槽位不成为目标
+### 3. Intermediate Pointer Slots Do Not Become Target Dependencies
 
-~~~flurry
-test {
+```flurry
+test intermediate_slot_ends {
     var number = 5i32;
     let second = do {
         let first = number.ref;
         first
-    }
+    };
     number = 8i32;
     println("{}", second.*);
 }
-~~~
+```
 
-输出 `8`。first 的局部存储已经结束，但不影响 second 对 number 的依赖。
+Output: `8`. Although `first`'s local stack slot ends when the `do` block exits, `second` holds a direct dependency on `number`, not on `first`.
 
-### 完整覆盖替换依赖
+### 4. Exact Overwrite Performs a Strong Update on Dependencies
 
-~~~flurry
+```flurry
 fn choose_outer(outer: *i32) -> *i32 {
     let local = 1i32;
     var saved = local.ref;
     saved = outer;
     saved
 }
-~~~
+```
 
-saved 是单个精确槽位；完整覆盖后，它保留 outer 的目标依赖，不继续背负 local 的地址。返回时仍须交付 outer 原有的有效性要求。
+`saved` is a single, unambiguous local slot. Overwriting `saved = outer;` replaces `saved`'s dependency on `local` with `outer`'s dependency (a **strong update**), so `saved` no longer carries any dependency on the soon-to-expire `local`. Returning `saved` succeeds while preserving `outer`'s original validity obligations.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### 5. Holding a Stale Pointer vs. Dereferencing It
 
-Rust 区分共享引用、可变引用与原始指针，原始指针解引用要求 unsafe；不能把其引用独占规则直接套到 Flurry 的 `*T`。[Rust 指针类型](https://doc.rust-lang.org/reference/types/pointer.html)
+```flurry
+test stale_pointer_not_dereferenced {
+    var saved: ?*i32 = null;
+    do {
+        let temp = 42i32;
+        saved = temp.ref;
+        -- Legal here: `temp` is still alive.
+        if saved is ptr? do {
+            println("inside {}", ptr.*);
+        }
+    }
+    -- `temp` is now dead, so `saved` holds a stale representation.
+    -- Letting `saved` drop here is legal because `?*i32` has trivial cleanup
+    -- and does not dereference the stale address.
+    -- Rejected if uncommented:
+    -- if saved is ptr? do { println("{}", ptr.*); }
+}
+```
 
-C/C++ 指针是表示上的直接类比，但普通 C 指针类型不承担这套逐操作有效性检查。Zig 的指针可包含 const、对齐等类型信息；而 Flurry 的本节规则还通过程序契约跟踪具体目标与访问状态。
+Inside the `do` block, `temp` is live and dereferencing succeeds. After the `do` block exits, `saved` may sit unaccessed and drop trivially, or be overwritten with a fresh valid pointer, but attempting to dereference `ptr.*` is rejected statically.
 
-## 运行时实现设计引导
+### 6. Target-Guided Read vs. Pointer Preservation
 
-字段指针由合法基址和布局偏移取得；指针复制保留地址，不复制目标。静态检查的依赖关系无需改变普通指针的机器表示。
+```flurry
+struct Pair {
+    left: u32,
+    right: u32,
+}
 
-需要动态有效性证据的库可以使用代际句柄或访问租约。句柄查验后取得的新指针与旧指针不是同一份资格；运行时监控也须维持检查和使用之间的关系。
+fn sum_pair(p: *Pair) -> u32 {
+    -- Explicit `u32` target inserts a checked `Copy` read on each field pointer.
+    let a: u32 = p.left;
+    let b: u32 = p.right;
+    a + b
+}
 
-## 编译器实现引导
+fn borrow_left(p: *Pair) -> *u32 {
+    -- No value target conversion; returns the `*u32` field pointer directly.
+    let ptr = p.left;
+    ptr
+}
+```
 
-编译器分别记录指针槽位、所指区域和该项操作的前提。字段投影产生字段指针；需要读取字段指针表示或字段值时，编译器分别插入对应 read。
+### 7. Incomplete Pointee Layout Enables Recursive Pointer Structs
 
-调用时先按实际别名关系解释参数契约。参数有可能相同，因此不能分别假设两个独立对象后再应用摘要。
+```flurry
+struct Node {
+    value: i32,
+    next: ?*Node,
+}
 
-精确覆盖执行强更新；目标对应多个槽位时，编译器保守保留所有仍存在的依赖。诊断区分"指针槽位非法""目标世代结束""目标未初始化"和"旧内容事实已失效"。
+fn sum_two_nodes(head: *Node) -> i32 {
+    let first: i32 = head.value;
+    let rest = if head.next.* is next_ptr? do {
+        next_ptr.value.*
+    } else {
+        0i32
+    };
+    first + rest
+}
+```
+
+Because `*Node` has fixed `usize` width and does not unfold the full by-value layout of `Node`, `Node` can legally contain `?*Node`.
+
+### 8. Aliased Write Invalidates Prior Content Facts
+
+```flurry
+fn checked_update(first: *i32, second: *i32) -> i32
+where
+    requires second.* > 0,
+    outcomes write(first) and read(second),
+{
+    -- Before the write, `second.* > 0` holds.
+    first.* = -1i32;
+    -- Because `first` and `second` are NOT proven disjoint,
+    -- the prior fact `second.* > 0` is revoked by `first.* = -1i32`.
+    -- Re-assuming `second.* > 0` here without a disjointness contract is rejected.
+    second.*
+}
+```
+
+If a caller needs `second.* > 0` to survive the write to `first`, the function signature must explicitly establish disjointness between `first` and `second` (see [Memory Views](memory-views.md) and [Memory Effects](memory-effects.md)).
+
+### 9. Weak Update Through an Ambiguous Pointer Target
+
+```flurry
+fn overwrite_selected(flag: bool, a: *i32, b: *i32, replacement: *i32) -> *i32 {
+    var slot_a = a;
+    var slot_b = b;
+    let chosen: **i32 = if flag { slot_a.ref } else { slot_b.ref };
+    -- `chosen` may refer to either `slot_a` or `slot_b`:
+    -- writing `chosen.* = replacement` performs a conservative weak update,
+    -- keeping prior dependencies on whichever slot was not overwritten.
+    chosen.* = replacement;
+    slot_a
+}
+```
+
+Unlike `choose_outer` (where `saved` is a single unambiguous local variable permitting a strong update), writing through an ambiguous `**i32` cannot erase all prior dependencies from `slot_a`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+| Language | Comparison with Flurry |
+|---|---|
+| **Rust** | Rust divides pointers into shared references (`&T`), exclusive mutable references (`&mut T`), and raw pointers (`*const T` / `*mut T`) whose dereference requires `unsafe`. Rust's exclusivity rules on `&mut T` should not be projected onto Flurry's `*T`, which allows sequential aliasing by default and proves disjointness via contracts where needed. Reference: [Rust Pointer Types](https://doc.rust-lang.org/reference/types/pointer.html). |
+| **C / C++** | Machine-level representation of `*T` closely matches C/C++ pointers, but ordinary C/C++ pointer types carry no static per-access liveness, initialization, or post-write invalidation checking. |
+| **Zig** | Zig encodes properties such as `const`, alignment, and sentinel termination directly inside pointer types. Flurry tracks concrete target identities, liveness generations, and read/write permissions through program contracts and reachability analysis. |
+
+## Runtime Implementation Guidance
+
+- **Zero overhead for ordinary pointers**: Field pointers compute directly from a valid base address plus a constant struct layout offset; copying a pointer copies its machine address without touching pointee memory. Static reachability and validity tracking adds **zero** runtime metadata to ordinary `*T` machine representations.
+- **Dynamic validation patterns in libraries**: Libraries that require runtime validity proofs across dynamic object lifecycles (such as ECS arenas or handle tables) can layer generational handles or access leases on top of pointers. A fresh pointer produced by validating a generational handle carries a **new** access qualification distinct from any previously expired pointer; any runtime monitor must preserve the coupling between the validation check and subsequent dereferences.
+
+## Compiler Implementation Guidance
+
+- **Separate slot, target region, and access preconditions**: The analyzer tracks three distinct entities for every pointer expression: (1) the slot holding the pointer value itself, (2) the abstract memory region(s) the pointer targets, and (3) the preconditions required by each dereference or field projection.
+- **Explicit read insertion**: Field projection (`p.field`) always produces a field pointer (`*FieldType`) first; reading the pointer value itself or performing a target-guided `Copy` read of the field inserts explicit checked `read` operations in normalized IR.
+- **Alias-aware call-site summary instantiation**: Before instantiating a callee's `outcomes` / `requires` / `ensures` summary at a call site, resolve the actual aliasing relations among all pointer arguments. Because two pointer arguments may alias unless explicitly proven disjoint, the checker must never assume distinct objects when applying a function summary.
+- **Strong vs. weak dependency updates**: Overwriting a single proven concrete slot performs a **strong update** (replacing its old target set with the new target). When an assignment target may denote multiple slots (via an ambiguous alias or loop-summarized location), perform a **weak update** that conservatively preserves all previously reachable dependencies.
+- **Precise four-way diagnostics**: Pointer-access diagnostics should clearly distinguish among four distinct failure modes:
+
+| Failure Mode | Trigger Condition | Diagnostic Focus |
+|---|---|---|
+| **Invalid pointer slot** | The variable or field holding `*T` itself is uninitialized or expired | Points to the pointer slot's own move/lifetime state |
+| **Expired target generation** | The pointed-to allocation or stack frame has ended | Points to where the target dropped and where the pointer captured it |
+| **Uninitialized target** | Target storage is still alive, but the accessed place/field is `MovedOut` or uninitialized | Points to the partial move or uninitialized `static var` declaration |
+| **Invalidated prior fact** | Target is alive and initialized, but an intervening aliased write revoked a required content invariant | Points to the intervening write and notes the missing disjointness proof |

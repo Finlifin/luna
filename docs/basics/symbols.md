@@ -1,5 +1,7 @@
-# 符号
+# Symbols
 
-符号（`Symbol`）的表面语法、类型归属与正式定义已并入[字面量](./literals.md)（见其中「符号」一节）。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/basics/symbols.md)
 
-本文档仅作入口保留，避免旧链接失效。
+The surface syntax, type classification, and formal definition of symbols (`Symbol`) have been merged into [Literals](./literals.md) (see the "Symbols" section).
+
+This document is retained solely as a redirect entry point to keep existing links valid.

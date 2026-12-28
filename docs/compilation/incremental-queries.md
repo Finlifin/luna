@@ -1,47 +1,66 @@
-# 增量查询与诊断
+# Incremental Queries and Diagnostics
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/incremental-queries.md)
 
-修改一个函数体，不应无条件重做所有调用者的类型检查；修改它的接口，也不能让调用者继续使用失效的结论。
+## Overview
 
-增量查询记录一次结果真正依赖了什么。复用依据是这些输入和前提仍然成立，而不是某个文件名或缓存槽位碰巧没有变化。
+Editing the body of a function should not unconditionally re-typecheck every caller; conversely, editing a function's public interface must never allow callers to keep relying on stale semantic verdicts.
 
-面向推拉混合架构、五级增量漏斗与语言局部性约束（`glob import`、两级孤儿规则与具名 `impl:name` / `derive:name`、`open fn` 及宏边界）的总体设计见[增量编译加速架构与语言局部性约束](incremental-architecture.md)。
+Incremental queries record exactly which semantic inputs and premises a result depended upon. Cache reuse is justified strictly because every recorded input and premise still holds—never merely because a filename or hash slot happened to stay the same.
 
-## 语法
+For the overarching Push-Pull architecture, five-stage incremental filter funnel, and the six language locality constraints (`glob import`, two-tier orphan rules with named `impl:name` / `derive:name`, `open fn`, and macro boundaries), see [Incremental Compilation Architecture and Language Locality Constraints](incremental-architecture.md).
+
+## Syntax
 
 ```text
 function -> pure? comptime? inline? (unsafe | spec | verified | atomic)? fn id(parameter*) (-> result)? clauses? (block | (= expr))?
 const_def -> const id (: expr)? = expr
 ```
 
-源码没有与每个内部 query 对应的声明。编译器划分查询粒度，但必须保持函数、类型、阶段和构建实例的语义。
+Flurry source code contains no dedicated syntax for individual compiler queries. The compiler is free to partition internal query boundaries as needed, provided it preserves the exact semantics of functions, types, stages, and package build instances.
 
-## 正式定义
+## Formal Specification
 
-### 可复用的结果
+### Reusable Results and Invalidation Contracts
 
-缓存复用必须恢复该结果所需的依赖、证据和相关诊断。冻结的结果不能引用旧会话的推断变量、waiter、continuation 或临时 IR handle。
+A cached query result may be reused only when restoration preserves complete semantic fidelity:
 
-类型、属性、实现环境或实际读取的构建输入变化后，依赖它们的结果须重新验证。build 默认指 host pipeline；目标库配置按显式读取关系参与依赖。
+- **Full restoration**: Reusing a cached entry must restore not only the value/IR payload, but also its transitive dependencies, proved trait/contract evidence, and associated diagnostics.
+- **Zero transient state in frozen results**: A frozen query result must never retain references to a prior session's live inference variables, active wait tickets, suspended continuations, or ephemeral local IR handles.
+- **Comprehensive input invalidation**: Any change to a referenced type, attribute, implementation world, or actually read build input forces revalidation of dependent queries. `build` defaults to the host pipeline; target-library configurations participate in dependencies strictly along explicit read edges.
+- **Impure execution cannot be elided by value equality**: If a query encapsulates an impure `comptime` execution explicitly required by the source program, the compiler may never skip re-executing that call merely because it returns a comparable value. Even memoization of `pure` computations must obey exact input-identity and dependency contracts.
 
-一个 query 包含不纯执行时，不能仅凭它有可比较的返回值就跳过源程序要求的调用。纯计算的复用也须符合输入身份和依赖契约。
+### Four Distinct Identity Domains
 
-### 身份与表示
+Correct incremental invalidation requires keeping four identity concepts strictly separate:
 
-声明身份、语言中的 runtime identity、内部节点编号和跨编辑的缓存定位分别承担责任。一个进程中的地址不能用作下次会话的稳定语义身份。
+| Identity Domain | Responsibility | Persistent Across Sessions? |
+|---|---|---|
+| **Declaration identity (`DefId` / `StableDefHash128`)** | Identifies which item in which package/module was defined | Yes (via content/path fingerprint) |
+| **Language runtime identity** | Identifies a runtime value in a `quote` runtime-dependent type | Abstracted as explicit binder/parameter when frozen; never a concrete runtime pointer |
+| **Internal node index** | Compact handle inside one AST/HIR/IR container | Valid only within its immutable image/container |
+| **Cross-edit cache locator** | Locates prior cache entries after source edits | Re-verified on load; never proves semantic equivalence on its own |
 
-缓存定位允许在编辑后重新找到相应工作，但不会自行证明两个不同声明是同一个类型。重命名或文件移动后的复用需要身份与依赖重新核验，不能仅凭文本相似合并声明。
+Two hard safety boundaries follow directly from this table:
 
-### 失败与循环
+- A process-local memory address can never serve as a stable semantic identity in a subsequent compilation session.
+- A cache locator helps find candidate cached work after edits, renames, or file moves, but **never** proves on its own that two distinct declarations represent the same type. Reusing work across renames or moves requires re-verifying full declaration identity and dependencies—never merging declarations based on textual similarity.
 
-未求得的必需结果不能由旧缓存、空值或占位成功替代。失败结果可以参与诊断复用，但不得成为代码生成成功凭据。
+### Failure Propagation and Real Dependency Cycles
 
-合法的普通递归可依赖已经存在的签名。若一项具体计算必须先取得自身尚未产生的结果，则报告实际依赖环；不能把“正在处理”解释成已经证明。
+- **Failures never disguise themselves as valid artifacts**: A missing mandatory result can never be replaced by stale cache data, a synthetic default value, or a placeholder success marker. Cached failures may be reused to replay accurate diagnostics, but must never serve as valid credentials for code generation.
+- **Signature recursion vs. real value cycles**: Ordinary mutually recursive functions check legally against each other's already-established signatures. By contrast, when a concrete computation (such as constant evaluation or `comptime` type calculation) genuinely requires its own not-yet-produced value, the query engine must report the exact concrete dependency cycle—never treating an "in-progress" state as a completed proof.
 
-## 常见示例
+| Situation | Cycle Kind | Required Query Behavior |
+|---|---|---|
+| `is_even` calls `is_odd` and vice versa | Ordinary signature reference | Succeeds via signature contract queries (no cycle) |
+| `FIRST` reads `SECOND` which reads `FIRST` | Concrete value evaluation cycle | Rejects immediately with exact cycle path (`FIRST -> SECOND -> FIRST`) |
+| `TypeA` contains `?*TypeA` | Pointer indirection over recursive struct | Succeeds; pointer layout query does not wait on pointee by-value layout |
+| `struct Bad { next: Bad }` | Infinite by-value layout cycle | Rejects with exact layout dependency cycle |
 
-### 函数体变化与接口变化
+## Common Examples
+
+### Separating Body Edits from Interface Edits
 
 ```flurry
 use std.prelude.*;
@@ -55,11 +74,17 @@ fn show_adjusted(value: i32) {
 }
 ```
 
-将 adjust 的 1 改为 2 后，新的函数体必须进入代码生成。若调用者检查只依赖仍相同的接口，其类型检查结果可以复用；若后端曾内联该主体，相应生成结果仍须按主体依赖重新处理。
+Suppose the literal `1` inside `adjust` is changed to `2`:
 
-因此，“调用者类型检查不变”不等于“最终机器码不变”。若修改了参数、结果、推导契约或被实际读取的其他接口信息，则重新检查相应消费者。
+| Downstream Stage for `show_adjusted` | Affected by `adjust` Body Edit? | Reason |
+|---|---|---|
+| **Elaboration / type checking** | **No** (Early Cutoff) | `show_adjusted` depends only on `adjust`'s unchanged public signature `fn(i32) -> i32` |
+| **Codegen (non-inlined call)** | **No** (re-link only) | Call ABI to `adjust` is unchanged; only `adjust`'s object code rebuilds |
+| **Codegen (if backend inlined `adjust`)** | **Yes** | Inlining recorded a dependency on `adjust`'s body IR, forcing `show_adjusted`'s codegen to rerun |
 
-### 配置是实际输入
+Thus, "caller type checking stayed valid" does **not** automatically imply "final machine code stayed valid." Whenever parameters, return types, memory/reachability contracts, or any other actually observed interface detail changes, dependent consumers re-validate and re-check accordingly.
+
+### Build Configuration Reads Are Tracked Inputs
 
 ```flurry
 const TRACE_ENABLED: bool = build.mode matches .debug;
@@ -69,46 +94,108 @@ fn trace_enabled() -> bool {
 }
 ```
 
-改变所属构建实例的 mode 会影响 TRACE_ENABLED。缓存必须记录这项读取，不能从另一个包或另一个构建实例恢复同名常量。
+Switching the owning build instance between `.debug` and `.release` directly changes `TRACE_ENABLED`. The query engine must record the read of `build.mode` scoped to this package's build instance; it may never restore a same-named constant cached under another package or a different build configuration.
 
-### 值计算的环不能以占位打断
+### Negative-Dependency Invalidation When Adding a New Implementation
 
-以下是独立拒绝例：
+```flurry
+trait Label {
+    fn label(*self) -> str;
+}
+
+struct Item {
+    id: u32,
+}
+
+impl Label for T
+where T
+{
+    fn label(*self) -> str {
+        "generic"
+    }
+}
+
+fn show_item(item: *Item) -> str {
+    item.label()
+}
+```
+
+On the first build, checking `show_item` queries `ImplSlot(Label, Item)` and finds **no specialized implementation**, falling back to the blanket `impl Label for T`. Crucially, the query records a negative dependency on `ImplSlot(Label, Item)`'s version. If a later edit adds `impl Label for Item`, `ImplSlot(Label, Item)` changes, immediately invalidating `show_item` so it re-resolves to the more specific implementation instead of serving a stale cached call to the blanket `impl`.
+
+### Rejected Example: Value Computation Cycles Cannot Be Broken With Placeholders
+
+The following standalone declaration pair is rejected:
 
 ```flurry
 const FIRST: u32 = SECOND + 1;
 const SECOND: u32 = FIRST + 1;
 ```
 
-取得 FIRST 需要 SECOND，取得 SECOND 又需要 FIRST。编译器应说明这条计算依赖，而不是在第二次访问 FIRST 时返回零并宣称两次初始化成功。
+Evaluating `FIRST` demands `SECOND`, which in turn demands `FIRST`. The query engine detects the active cycle and emits a diagnostic explaining the exact dependency path (`FIRST -> SECOND -> FIRST`) rather than returning a placeholder `0u32` on the second visit and falsely reporting both constants initialized.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### File Moves and Declaration Renames Must Re-Verify Semantic Identity
 
-Rust 编译器以 query 组织按需计算，并记录依赖以支持增量处理。本章采用的依赖要求还涵盖 Flurry 可冻结的残余计算与显式 runtime 依赖替换。[Rust queries](https://rustc-dev-guide.rust-lang.org/query.html)
+Suppose a workspace contains two distinct modules `net/token.fl` and `auth/token.fl`, each defining a `struct Token { raw: u64 }`:
 
-C/C++ 工程常以翻译单元和构建依赖安排重编译；Zig 同样需要根据编译输入生成实例。源语言中的函数或文件边界都不等于每个编译器必须采用的最小缓存单位。Flurry 不把某一种物理缓存粒度写成程序合法性的条件。
+1. Even though both structs share identical source text (`struct Token { raw: u64 }`), their `StableDefHash128` identities incorporate their owning package and module paths, so they remain strictly distinct types.
+2. If a refactoring moves `net/token.fl` to `wire/token.fl`, a cache locator may locate prior parse/body artifacts for potential reuse only **after** re-verifying full declaration identity and all downstream import dependencies.
+3. The cache never silently merges `net.token.Token` with `auth.token.Token` based on textual equality or matching layout size.
 
-## 运行时实现设计引导
+### Tracked Semantic Inputs vs. Excluded Environment Noise
 
-最终程序使用本次构建的产物，不能因为调用者检查被复用就链接到不匹配的旧实现。类型接口、代码产物与运行时库版本的关联必须由构建交付保证。
+A deterministic content fingerprint must include every semantic input that can affect compilation while excluding host-specific noise that would defeat cross-build caching:
 
-缓存中的类型或证据描述不能包含上次程序执行的具体对象。共享模板在本次环境重新绑定，实际对象仍由生成程序按参数和捕获关系取得。
+| Input Source | Included in Package Fingerprint? | Reason |
+|---|---|---|
+| Compiler binary / ABI version | **Yes** | Guarantees `.flimg` layout and semantic compatibility |
+| Upstream package dependency topology & direct dep digests | **Yes** | Captures exact closed upstream Merkle closure |
+| Canonicalized module source text | **Yes** | Detects any source modification deterministically |
+| External language-item bindings (`language-items.conf`) | **Yes** | Changes builtin/protocol resolution targets |
+| Target platform (`TargetData`) | **Yes** | Governs pointer width, alignment, ABI, and intrinsics |
+| Package-scoped `build.mode` / `build.target` / `build.package_metadata` | **Yes** | Filtered strictly to the package's semantic identity |
+| File modification timestamps (`mtime`), unrelated shell env vars, absolute workspace path | **No** | Prevents spurious cache misses across clean checkouts or CI machines |
 
-## 编译器实现引导
+## Key Differences from Rust, Zig, C, and C++
 
-### 三类结构
+- **Rust**: `rustc` organizes demand-driven compilation and incremental reuse around typed queries and dependency graphs ([Rust Queries](https://rustc-dev-guide.rust-lang.org/query.html)). Flurry's query contract additionally tracks frozen residual `comptime` computations and explicit runtime-dependent type substitutions across query boundaries.
+- **C, C++, and Zig**: C and C++ builds typically schedule recompilation around translation units and build-system dependency files, while Zig instantiates code per compilation inputs. In Flurry, neither source-file boundaries nor individual functions dictate a single mandatory physical cache unit; the language specification never makes program legality depend on a particular compiler's physical caching granularity.
 
-| 结构 | 责任 |
-|---|---|
-| AST/HIR 包含关系 | 描述源构造及语义结构 |
-| 局部 goal 依赖 | 推动本次推断区域内受阻的工作 |
-| 持久 query 依赖 | 验证稳定结果能否复用 |
+## Runtime Implementation Design Guidance
 
-局部字段读取不必成为全局 query，每个表达式也不必单独持久化。可从定义接口、主体检查、具体实例等有稳定输入输出的边界起步，再根据实际测量细分。
+- **Artifact consistency across cached checks**: The final executable must link only artifacts matching the current build instance. Reusing a caller's type-check result must never cause the linker to bind against a stale object file or mismatched ABI from an earlier build; typed interfaces, compiled code units, and runtime library versions are bound together by build delivery fingerprints.
+- **No captured runtime objects in cache entries**: Cached type descriptions, trait evidence, and verification summaries never embed concrete runtime objects from a previous execution. Shared templates rebind cleanly inside the current build's environment, and concrete runtime values are always acquired by the generated program via its parameter and capture plans.
 
-若一个大结果的某个字段没有变化，要单独复用依赖该字段的消费者，就需要可追踪的投影或独立结果边界。只给整个结果计算一个指纹，不会自动获得逐字段增量。
+## Compiler Implementation Guidance
 
-### 查询协议
+### Three Distinct Dependency Structures
+
+| Structure | Responsibility | Lifetime |
+|---|---|---|
+| **AST / HIR containment tree** | Describes syntactic nesting and semantic program structure | Per parsed file / lowered module |
+| **Local goal dependencies** | Drives blocked work (unannotated lambdas, pending candidates) inside one elaboration region | Ephemeral per-body arena |
+| **Persistent query dependencies** | Validates whether stable cross-declaration artifacts can be reused across edits and sessions | Persisted in incremental graph / `.flimg` |
+
+Not every local field read should become a global query, and not every expression should be persisted individually. Implementations should anchor persistent query boundaries at natural stable-interface checkpoints—declaration headers, bodies, verification summaries, and concrete instances—and refine further only where profiling justifies the bookkeeping cost.
+
+When a large composite result has an unchanged field, reusing consumers that depend only on that field requires a **tracked projection query** or an **independent result boundary**. Hashing the entire composite structure as one blob never yields field-level incremental cutoff automatically.
+
+### Query Execution Flow
+
+```mermaid
+flowchart TD
+    A["Request query(key)"] --> B{"Cached Entry Exists?"}
+    B -->|"Yes"| C["Validate All Recorded Dependencies & Premises"]
+    C -->|"Still Valid"| D["Restore Result, Evidence & Remapped Diagnostics"]
+    C -->|"Stale"| E{"Active Cycle on key?"}
+    B -->|"No"| E
+    E -->|"Yes"| F["Report Concrete Dependency Cycle"]
+    E -->|"No"| G["Compute in Fresh Local Region (Single-Flight)"]
+    G --> H["Enforce Freeze Boundary Gate"]
+    H --> I["Record Observed Deps (Positive + Negative) & Fingerprint"]
+    I --> J["Publish Immutable Success or Failure Entry"]
+```
+
+### Query Execution Protocol
 
 ```text
 query(key):
@@ -125,31 +212,102 @@ query(key):
     publish success or failure with its evidence
 ```
 
-依赖应涵盖实际读取的签名、实现候选世界、phase、类型替换、属性、构建配置与目标输入。索引返回“当前没有候选”时也依赖相应实现集合的版本，不能只记录命中项。
+Three subtle invariants protect query soundness:
 
-相同 key 的并发请求可以共享生产者，但要分别管理消费者取消与整个生产任务的归属。一个消费者退出不能使其他合法消费者得到半份结果。
+1. **Record negative lookups**: Dependencies must cover actually read signatures, implementation candidate worlds, stages (`phase`), type substitutions, attributes, build configurations, and target inputs. When an index lookup returns "no matching candidate," the query **must** record a dependency on the relevant implementation-set version (or `ExportSlot` / `ImplSlot` absence)—not merely on hits—so newly added implementations properly invalidate prior negative conclusions.
+2. **Single-flight sharing with independent consumer cancellation**: Concurrent requests for the same `key` may share one active producer task, but consumer cancellation must be managed separately from producer ownership. One consumer cancelling (for instance, an IDE request superseded by a new keystroke) must never leave another active consumer holding a half-computed or silently truncated result.
+3. **Mandatory freeze gate**: Every value published into the shared query cache passes through the freeze invariant check so zero transient local solver references can escape.
 
-### 诊断及错误恢复
+### Diagnostics and Error Recovery
 
-诊断保留原定义、当前调用、生成代码来源及必要依赖路径。去重依据逻辑错误及其有效上下文，不按输出时序决定是否保留。
+Three invariants guarantee that incremental caching never degrades diagnostic accuracy or allows broken code to reach codegen:
 
-错误占位可以帮助编辑器分析不依赖该错误的其他位置；它必须传播失败标志，不能作为正确类型、实现证据或完整 IIR 输入。恢复缓存诊断时重新对应当前来源，避免把旧文本位置当成本次错误位置。
+1. **Deterministic provenance and deduplication**: Every diagnostic retains its original definition span, current call/instantiation chain, macro/generation provenance, and relevant dependency path. Deduplication keys on the logical error and its effective semantic context—never on non-deterministic arrival or printing order across worker threads.
+2. **Poisoned error placeholders**: Synthesized error placeholders allow IDE features to continue analyzing unrelated declarations after an error, but every placeholder must propagate a failure taint flag so it can never pose as a valid type, trait evidence, or IIR input.
+3. **Span remapping on cached diagnostics**: When replaying a cached diagnostic after unrelated edits shifted line numbers elsewhere in the file, remap relative spans against current source origins so diagnostics never point to stale text coordinates.
 
-### 验收
+| Recovery Artifact | Permitted in IDE Analysis? | Permitted in Codegen / Artifact Delivery? |
+|---|---|---|
+| Poisoned error type / placeholder | Yes (isolates unrelated items) | **Forbidden** (taint blocks IIR and backend) |
+| Cached failure diagnostic | Yes (replayed with remapped spans) | **Forbidden** (halts build wave) |
+| Verified frozen `BodyIr` + `FnVerificationSummary` | Yes | **Yes** |
 
-覆盖无编辑复用、仅改主体、接口变化、实现新增、构建配置变化、失败后修复、产物缺失和取消后重试。记录重新计算的查询及原因，确认缓存命中确实恢复了所需内容。
+### Acceptance Coverage and Complexity Caveat
 
-对固定依赖图，失效传播可以按访问的节点和边计费；重新计算的求解与执行成本另计。源码变更、候选数及实例数会改变图规模，不以固定图复杂度承诺整个增量构建耗时。
+Incremental query test suites must cover all eight behavioral scenarios:
 
-### 包级增量构建、纯 FCU 查询与零拷贝 `.flimg` 持久化
+1. **Zero-edit full cache hit** (verifying all cached artifacts and diagnostics restore intact);
+2. **Function-body-only edit** (verifying interface Early Cutoff + targeted body rebuild);
+3. **Public interface edit** (verifying downstream consumer re-validation);
+4. **Newly added `impl` or declaration** (verifying negative-dependency invalidation);
+5. **Build configuration change** (`build.mode`, target metadata, or package metadata);
+6. **Failure-to-fix recovery** (verifying cached error entries clear cleanly once fixed);
+7. **Missing or deleted artifact recovery** (rebuilding missing outputs without crashing);
+8. **Concurrent cancellation followed by immediate retry** (verifying single-flight safety).
 
-编译器已全面切换至纯 FCU 架构（`semantic_pool`、`body_ir`、`fcu`、`fcu_elab`、`fcu_verify`、`fcu_iir`），取代旧的 `elaboration::Checker`、`nir::Package` 与 `.flpkg` 手写编解码缓存：
+Tests should log exactly which queries recomputed and *why*, confirming that cache hits restore full evidence and diagnostics.
 
-1. **闭上游分区与 Tarjan SCC 波次调度**：
-   - **闭上游分区**（`partition_closed_upstream`）：从入口包 `primary` 出发沿反向依赖边标记下游集合 `D`；其余包构成向上闭合集合 `B`（如 6 个 sysroot 内置包或未改动的第三方/工作区依赖），`B` 中没有任何包依赖 `D`。
-   - **SCC 缩点与波次并行**（`schedule_package_waves`）：使用 Tarjan 强连通分量合并相互可见包环，按无环 DAG 拓扑分层并发执行；同一波次失败即中止，诊断与产物输出始终按规范声明顺序确定性重排。
-2. **内容寻址指纹与零拷贝 `.flimg` 镜像**：
-   - 使用确定性内容指纹汇总编译器版本、上游包拓扑、规范源码文本、外部绑定配置（`language-items.conf`）、目标平台 `TargetData`、过滤至本包语义身份的 `build.mode` / `build.target` / `build.package_metadata` 以及直接依赖摘要。
-   - 上游语义产物以 4KB 页对齐、内容寻址、原子 `rename` 落盘的只读 `.flimg` 镜像（`MappedFlimg`）零拷贝 `mmap` 挂载，支持 `--cache-dir <path>`、`--no-cache`（`LUNA_NO_CACHE`）与 `-j/--jobs <count>`（`LUNA_JOBS`）。
-3. **函数级单飞并发查询与 `DepGraph` 早停**：
-   - 每个 `AnalUnit`（声明签名、结构体布局、函数体 `UnitElab`、单函数 `FnVerify` 验证摘要 `FnVerificationSummary`）由 `UnitSlot` 单飞并发计算；修改函数体不改变其公开签名或验证摘要哈希时在 `DepGraph` 边界早停，跳过下游重算。详细规格见 [FCU 架构总览与实施路线](fcu-architecture/00-overview-and-roadmap.md)。
+For a **fixed** dependency graph, invalidation propagation is proportional to visited dirty nodes and edges; however, recomputation solving and `comptime` execution carry their own costs, and source edits can add/remove candidates and instances that change graph size. Therefore, fixed-graph traversal complexity must never be quoted as a blanket bound for total incremental build latency.
+
+### Package-Level Incremental Builds, Pure FCU Queries, and Zero-Copy `.flimg` Persistence
+
+The compiler operates on a pure FCU (Function/Unit-granular Compilation Unit) architecture (`semantic_pool`, `body_ir`, `fcu`, `fcu_elab`, `fcu_verify`, `fcu_iir`), replacing legacy `elaboration::Checker`, `nir::Package`, and hand-written `.flpkg` serialization caches:
+
+1. **Closed upstream partitioning and Tarjan SCC wave scheduling**:
+   - **Closed upstream partition (`partition_closed_upstream`)**: Starting from the entry package `primary`, walk reverse dependency edges to mark the mutable downstream set `D`; all remaining packages form an upwardly closed set `B` (such as the six sysroot builtin packages or untouched workspace/third-party dependencies) where no package in `B` depends on any package in `D`.
+   - **SCC condensation and wave parallelism (`schedule_package_waves`)**: Tarjan's strongly connected components algorithm condenses mutually visible package cycles into an acyclic DAG scheduled in parallel topological waves. Any failure within a wave halts subsequent waves, and all diagnostics and emitted artifacts are re-sorted deterministically into canonical declaration order.
+2. **Content-addressed fingerprints and zero-copy `.flimg` images**:
+   - A deterministic content fingerprint aggregates:
+     - Compiler version,
+     - Upstream package topology,
+     - Canonicalized source text,
+     - External binding configuration (`language-items.conf`),
+     - Target platform `TargetData`,
+     - Package-scoped `build.mode` / `build.target` / `build.package_metadata`, and
+     - Direct dependency digests.
+   - Upstream semantic artifacts are stored as 4KB page-aligned, content-addressed, atomically `rename`d read-only `.flimg` images (`MappedFlimg`) mounted via zero-copy `mmap`. CLI and environment controls include `--cache-dir <path>`, `--no-cache` (`LUNA_NO_CACHE`), and `-j` / `--jobs <count>` (`LUNA_JOBS`).
+3. **Function-level single-flight queries and `DepGraph` Early Cutoff**:
+   - Every `AnalUnit` (declaration signature, struct layout, function body `UnitElab`, and per-function `FnVerify` producing `FnVerificationSummary`) executes under single-flight concurrency via `UnitSlot`. When editing a function body leaves its public signature and verification summary hash unchanged, `DepGraph` triggers immediate Early Cutoff and skips downstream recomputation. For full implementation-level contracts, see [FCU Architecture Overview and Roadmap](fcu-architecture/00-overview-and-roadmap.md).
+
+#### Pure-FCU Query Unit Reference Table
+
+| `AnalUnit` Kind | Primary Inputs | Output Artifact | Early Cutoff Boundary |
+|---|---|---|---|
+| **Declaration signature** | Parsed item header + resolved `ExportSlot` targets | Frozen typed signature & contracts (`HeaderHirHash`) | Unchanged `HeaderHirHash` shields all callers |
+| **Struct / enum layout** | Field types + `^attrs.packed.*` / layout attributes + `TargetData` | Verified field offsets, size, alignment | Unchanged layout digest shields size/offset consumers |
+| **Function body (`UnitElab`)** | Body HIR + callee signatures + `ImplSlot` / `BlanketList` versions | Immutable SoA `BodyIr` + local diagnostics | Unchanged `BodyIr` hash shields `FnVerify` and codegen |
+| **Function verification (`FnVerify`)** | `BodyIr` + callee `FnVerificationSummary` / public memory contracts | `FnVerificationSummary` (flow / purity / cleanup certificate) | Unchanged summary hash shields upstream/downstream callers |
+| **Concrete instance (`IirUnit`)** | Frozen definition + concrete `comptime` arguments + `TargetData` | Validated high-level IIR ready for host/projection backend | Unchanged IIR fingerprint skips backend lowering |
+
+#### Worked Closed-Upstream Partitioning and Tarjan Wave Schedule
+
+Consider a workspace where `app` (`primary`) depends on `net` and `json`, both depend on `std`, and the six sysroot packages form the closed base:
+
+```mermaid
+flowchart TD
+    subgraph ClosedUpstream["Closed Upstream Set B (Zero-Copy mmap .flimg)"]
+        W0["Wave 0 SCC: builtin, meta, build, attrs, std, verification"]
+    end
+    subgraph ActiveDownstream["Active Downstream Set D (Incremental FCU Units)"]
+        W1A["Wave 1: net"]
+        W1B["Wave 1: json"]
+        W2["Wave 2: app (primary)"]
+    end
+    W0 --> W1A
+    W0 --> W1B
+    W1A --> W2
+    W1B --> W2
+```
+
+1. `partition_closed_upstream` identifies `B` (all sysroot packages plus any unmodified third-party packages) and mounts their read-only `.flimg` images directly via `MappedFlimg` with zero re-elaboration.
+2. `schedule_package_waves` runs `net` and `json` concurrently in Wave 1, halting before Wave 2 if either fails.
+3. Within `app` in Wave 2, each `AnalUnit` executes single-flight via `UnitSlot`; unmodified functions hit `DepGraph` Early Cutoff immediately.
+
+#### Worked Single-Flight & Cancellation Scenario
+
+Suppose an IDE editor and a background `luna check` task concurrently query `UnitElab(fn_parse)` on two worker threads:
+
+1. **Thread A** acquires `UnitSlot(fn_parse)` in state `Computing` and begins elaborating `fn_parse` inside its thread-local Bump Arena.
+2. **Thread B** arrives for the same key, observes `Computing`, and registers as a co-waiter on `UnitSlot(fn_parse)` rather than duplicating elaboration work.
+3. The user types a new character, cancelling **Thread A**'s outer IDE request token. Because **Thread B** still holds an active consumer reference, the producer completes cleanly instead of aborting mid-flight and handing Thread B a truncated result.
+4. Once `UnitSlot(fn_parse)` publishes its frozen immutable `BodyIr`, Thread B receives the complete verified artifact while the superseded IDE session discards its old handle and starts a fresh revision on the new source snapshot.

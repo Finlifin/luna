@@ -1,15 +1,25 @@
-# 模式匹配
+# Pattern Matching
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/control-flow/pattern-matching/index.md)
 
-模式描述如何拆开、识别一个值。
+## Introduction
 
-若干模式与表达式形态成对出现：`pat?` 对偶于 option 的消除/传播，`pat!` 对偶于错误成功值一侧，`error pat` 对偶于 `error expr` 构造。多臂匹配须穷尽（或用 `_`）；单臂 `is` 不强制穷尽。自定义匹配视图通过 **`case`** 声明；控制流形态见 [基本控制流](../basic.md)。
+Patterns describe how to inspect, discriminate, and destructure values across Flurry. Rather than confining patterns to a single branching statement, Flurry treats pattern matching as a core structural mechanism shared across `match` expressions, `if ... is ... do` branches, `while ... is ... do` loops, `let` / `var` bindings, boolean `matches` predicates, and function-level `case` dispatch.
 
-## 语法
+Several core pattern forms are deliberately **dual** to Flurry's expression-level constructors and eliminators:
+
+- `pat?` is dual to optional (`?T`) elimination and propagation (`?`).
+- `pat!` is dual to the success-side elimination and propagation (`!`) of an error-qualified type (`!Errors T`).
+- `error pat` is dual to error-branch construction (`error expr`).
+
+Multi-arm pattern matching (`match` and `if ... is do { ... }`) must be **exhaustive** (covering every possible inhabitant of the scrutinee type, or terminating with a wildcard `_` fallback); single-arm `if ... is pat do ...` and `while ... is pat do ...` are intentionally refutable and do not require exhaustiveness. User-defined custom matching views are declared with **`case`** or through pattern-view protocol traits. For enclosing control-flow syntax and semantics, see [Basic Control Flow](../basic.md).
+
+---
+
+## Grammar
 
 ```text
--- 使用处（与 basic 一致）
+-- Use sites (aligned with Basic Control Flow)
 if_is         -> if expr is pattern do block (else ...)?
 if_is_arms    -> if expr is do { case_arm* }
 post_match    -> expr match { case_arm* }
@@ -20,7 +30,7 @@ case_arm      -> pattern => (block | statement)
 let_decl      -> let pattern (: type_expr)? = expr (else block)?
 var_decl      -> var pattern (: type_expr)? = expr (else block)?
 
--- 模式（局部；与 grammar 对齐的增量以确认后的为准）
+-- Pattern syntax (local summary; confirmed rules in this chapter are authoritative)
 pattern -> ... | (pattern) | pattern? | pattern! | error pattern
          | pattern or pattern
          | pattern and expr is pattern
@@ -30,59 +40,121 @@ pattern -> ... | (pattern) | pattern? | pattern! | error pattern
          | pattern { ... }
          | list / range / bitvec / symbol / literal / id / _
 
--- case 定义（常见于 struct / impl 体内）
+-- Custom `case` view definition (commonly inside a `struct` or `impl` body)
 case_def -> pub? case id (parameter*) -> expr clauses* block
 ```
 
-`parameter` 常见为 `self` 或 `*self`。`clauses` 为 `where` 等子句。`case_arm*` 等列表的分隔符见 [语法风格：分隔符](../../grammar/index.md)（臂用逗号；语句用分号；**仅当项的最后 token 为 `}` 时**省略其后分号）。
+In `case_def`, `parameter` typically begins with `self` or `*self`, and `clauses` includes `where` and contract clauses. List separators for `case_arm*` and block statements follow [Grammar Style: Separators](../../grammar/index.md#separators-attributes-and-semicolon-elision): arms are separated by commas `,`, statements are separated by semicolons `;`, and the trailing semicolon is omitted **if and only if** the item's final token is `}`.
 
-## 正式定义
+---
 
-### 使用位置与穷尽性
+## Formal Specification
 
-| 位置 | 说明 |
-|------|------|
-| `if expr is pattern do block` | 单模式；失败可走 `else`；不强制穷尽 |
-| `if expr is do { case_arm* }` | 多臂；须穷尽或含 `_` |
-| `expr match { case_arm* }` | 同上，后缀写法 |
-| `while … is … do` | 见基本控制流 |
-| `let` / `var` | 左侧为模式（可解构）；可接 `else`（见下） |
+### Use Sites and Exhaustiveness
 
-### `let` / `var` 解构与 `else`
+Each pattern use site defines its own exhaustiveness and fallback contract:
 
-`let` 与 `var` 的左侧都是**模式**，因此可以直接解构：
+| Construct | Arity | Exhaustiveness Requirement | Failure Behavior |
+|-----------|-------|----------------------------|------------------|
+| `if expr is pattern do block` | Single pattern | Not required (refutable) | Executes optional `else` branch, or yields `()` |
+| `if expr is do { case_arm* }` | Multi-arm | **Required** (exhaustive or `_`) | Static error if non-exhaustive |
+| `expr match { case_arm* }` | Multi-arm (postfix) | **Required** (exhaustive or `_`) | Static error if non-exhaustive |
+| `while label? expr is pattern do block` | Single pattern | Not required | Exits loop normally when pattern fails |
+| `while label? expr is do { case_arm* }` | Multi-arm | Not required | Exits loop normally when no arm matches |
+| `let pattern = expr (else block)?` | Single pattern | Irrefutable unless `else` present | Enters diverging `else` block on failure |
+| `var pattern = expr (else block)?` | Single pattern | Irrefutable unless `else` present | Enters diverging `else` block on failure |
+| `expr matches pattern` | Single pattern (predicate) | Not required | Evaluates to `bool` (`true` on match, `false` otherwise; no bindings exported) |
+
+#### Occurrence Typing and Binding Scope Across Use Sites
+
+All pattern use sites share one elaborator and one occurrence-typing discipline:
+
+- **Inside `match` and `if ... is do` arms:** Each arm sees only its own pattern bindings plus the occurrence-typing facts proved by its pattern (and the negated facts of all earlier pure arms). Bindings go out of scope at the end of the arm body and drop in reverse acquisition order.
+- **Inside `if expr is pat do { then_block } else { else_block }`:** `then_block` sees the bindings and positive occurrence facts of `pat`; `else_block` sees the pre-match environment plus the negative fact that `pat` did not match (without any bindings from `pat`).
+- **Inside `while expr is pat do { body }`:** Each iteration evaluates `expr` freshly, binds `pat` for `body`, drops `pat`'s bindings at iteration end, and terminates the loop as soon as `pat` fails.
+- **Inside `expr matches pat`:** Evaluates to a pure `bool`. When used as an `if` or `when` condition—for example, `if (x matches .ready(flag) if flag) { ... }`—the boolean result feeds occurrence typing while respecting outer brace boundaries (see [Grammar Style: Context and Outer Construct Boundaries](../../grammar/index.md#context-and-outer-construct-boundaries)).
+- **Function-level `case` parameters:** Functions may also dispatch directly across multiple pattern clauses via `case` parameters (see [Function-Level Patterns](../../functions/pattern-functions.md)).
+
+---
+
+### Destructuring `let` / `var` and `else` Clauses
+
+The left-hand side of both `let` and `var` is a full **pattern**, enabling direct structural destructuring into immutable or mutable bindings:
 
 ```flurry
 let (x, y) = position;
 var { name, age } = student;
 ```
 
-当模式**可能失败**（可反驳）时，可在末尾接 `else` 块，规则**类比 Rust 的 `let … else`**（此处引用 Rust 仅为锚定行为描述，不构成对 Rust 语义的承诺）：
+When the pattern is **irrefutable** (guaranteed to match every possible value of the initializer's type—such as a plain identifier, an exhaustive tuple unpacking, or a single-constructor struct unpacking), no `else` clause is needed.
 
-- 写法：`let pattern = expr else block` / `var pattern = expr else block`
-- 模式匹配成功：绑定引入后方作用域，继续执行。
-- 匹配失败：进入 `else` 块；该块必须**发散**（如 `return` / `break` / `continue` 等，使控制流不再回到「使用这些绑定」的后方代码）。
+When the pattern is **refutable** (matching may fail at runtime), an `else` block may be attached at the end. Its control-flow behavior is analogous to Rust's `let ... else` (referenced here purely as a descriptive anchor, not as a commitment to Rust-specific rules):
 
-不可反驳的模式（如单纯标识符、穷尽的元组拆开）不必写 `else`。
+- **Syntax:** `let pattern = expr else block` or `var pattern = expr else block` (with an optional `: type_expr` annotation before `=`).
+- **Match succeeds:** Every binding introduced by `pattern` enters the enclosing scope following the declaration, and execution continues normally.
+- **Match fails:** Control enters the `else` block. That block **must diverge** (for example via `return`, `break`, `continue`, or a `never`-typed expression) so execution can never fall through to subsequent code that references the uninitialized bindings.
 
-### 基本模式
+```flurry
+fn extract_port(config: ?Tuple<str, u16>) -> u16 {
+    let (_, port)? = config else {
+        return 8080u16;
+    }
+    port
+}
 
-- **字面量**：与值相等则匹配。 数值字面量可带负号，例如 `-3`、`-3.5`；`(-3) or -4` 与 `-3..= -1` 分别使用普通的替代模式和范围模式规则。负号只接数值字面量，不引入任意表达式模式。字面量扩展仍遵循对应协议。
-- **标识符**：绑定到该值。
-- **`_`**：匹配且不绑定。
-- **符号**：`.ok` 等，见字面量章。
-- **元组 / 列表**：按位置拆开；列表可用 `...rest` 收尾。
-- **结构体 / 记录**：`{ field: pat, … }` 或缩写字段。
-- **应用**：`pat(pat*)`、`.variant(pat*)`、`.variant { … }` 等，匹配变体或可应用头。
-- **范围**：`a..b`、`a..=b`、`..=b`、`a..` 等（与表达式范围形态对应的模式侧）。
-- **`or`**：`p1 or p2`；两侧绑定结构须兼容。
-- **`and is`**：`pat and expr is pat`（可连锁）；先完整匹配左侧，再对 `expr` 继续匹配。
-- **`as`**：`pat as name`，匹配 `pat` 同时把整体绑到 `name`。
-- **守卫**：`pat if cond`；`cond` 为真才成功（模式层用 `if`，与语句守卫 `while` 不同）。
+-- Rejected: `else` block does not diverge, so `port` would be uninitialized afterward
+-- fn bad_extract(config: ?u16) -> u16 {
+--     let port? = config else { log("missing"); }
+--     port
+-- }
+```
 
-范围模式支持 f32 和 f64，并使用与普通比较表达式一致的有序比较。`lower..upper` 要求 `lower <= value and value < upper`，`lower..=upper` 的上界改为 `value <= upper`；单侧范围只检查所写的一侧。主语或被检查的端点为 NaN 时，相应比较失败。右开上界不能实现为 `not (upper <= value)`，因为 NaN 下两者不同。正负零按比较规则相等，无穷值仍受开闭边界约束。
+Note that because the `else block` ends with `}`, no trailing semicolon is written after `let ... else { ... }`.
 
-~~~flurry
+---
+
+### Core Pattern Forms
+
+Flurry provides a rich, orthogonal set of foundational patterns that compose recursively:
+
+| Pattern Form | Syntax | Semantics |
+|--------------|--------|-----------|
+| **Literal** | `42`, `-3`, `-3.5`, `'a'`, `"hi"`, `true` | Matches when the scrutinee equals the literal value. Numeric literals may carry a leading unary `-` (e.g., `-3`, `-3.5`); `(-3) or -4` and `-3..= -1` use ordinary `or` and range rules. Unary `-` attaches **only to numeric literals** and does not allow arbitrary expression patterns. Suffixed literals follow the `LiteralInto` protocol. |
+| **Identifier** | `x` | Irrefutably matches and binds the scrutinee to `x`. |
+| **Wildcard** | `_` | Irrefutably matches any value without creating a binding. |
+| **Symbol** | `.ok`, `.ready` | Matches a `Symbol` value (or a unit enum variant when enum context applies); see [Literals](../../basics/literals.md). |
+| **Tuple / List** | `(p1, p2)`, `[p1, p2, ...rest]` | Destructures positional elements; list patterns support a trailing `...rest` or `..._` tail. |
+| **Struct / Record** | `{ field: pat, other }` | Matches named fields; `{ field }` is shorthand for `{ field: field }`. |
+| **Application** | `pat(pat*)`, `.variant(pat*)`, `.variant { ... }` | Matches an enum variant, custom `case` view, or applicable pattern head with positional or named payloads. |
+| **Range** | `a..b`, `a..=b`, `..=b`, `a..` | Matches values within a bounded or half-bounded ordered interval (mirroring expression range forms). |
+| **Alternative (`or`)** | `p1 or p2` | Tries `p1`, then `p2` on failure; both branches must export compatible binding sets (names and types). |
+| **Sequential (`and is`)** | `pat and expr is pat2` | Chainable; matches `pat` first, then evaluates `expr` (which may observe `pat`'s bindings) and matches the result against `pat2`. |
+| **Whole binding (`as`)** | `pat as name` | Matches `pat` while also binding the entire matched subject to `name`. |
+| **Guard (`if`)** | `pat if cond` | Succeeds only if `pat` matches and boolean expression `cond` evaluates to `true`. Pattern guards always use `if` (unlike exit statement guards, which use `while`). |
+
+---
+
+### Floating-Point Ranges, Pure Guards, and Exhaustiveness Analysis
+
+#### Floating-Point Range Semantics (`f32` and `f64`)
+
+Range patterns support IEEE 754 `f32` and `f64` using the exact same ordered comparison semantics as ordinary comparison expressions:
+
+| Range Pattern | Equivalent Ordered Condition |
+|---------------|------------------------------|
+| `lower..upper` | `lower <= value and value < upper` |
+| `lower..=upper` | `lower <= value and value <= upper` |
+| `..upper` | `value < upper` |
+| `..=upper` | `value <= upper` |
+| `lower..` | `lower <= value` |
+
+Critical IEEE 754 invariants:
+
+1. **NaN always fails ordered comparisons:** Whenever either the scrutinee or a checked endpoint is `NaN`, the corresponding comparison evaluates to `false` and the range pattern fails to match.
+2. **Right-open upper bound cannot be negated:** `value < upper` must **never** be lowered as `not (upper <= value)`, because when `value` or `upper` is `NaN`, `value < upper` is `false` whereas `not (upper <= value)` is `true`.
+3. **Signed zeroes and infinities:** `+0.0` and `-0.0` compare equal under IEEE 754 ordering, while `+Infinity` and `-Infinity` obey open vs. closed interval boundaries normally.
+
+```flurry
 typealias Float = f64;
 
 fn in_unit_interval(value: Float) -> bool {
@@ -91,24 +163,52 @@ fn in_unit_interval(value: Float) -> bool {
         _ => false,
     }
 }
-~~~
+```
 
-`0.0` 与 `-0.0` 匹配，`1.0` 与 `Float.NaN` 不匹配。计算型端点按源码顺序各求值一次；端点中的提前返回仍遵循普通控制流，不执行其后的端点。取反反转完整匹配结果，因此 `not (0.0..1.0)` 会接纳 NaN；嵌套取反逐层执行。仅用 `..0.0` 与 `0.0..` 不能覆盖浮点域，NaN 仍未匹配。NaN 常量的相等模式也不能补上这一缺口，因为 NaN 不等于自身；可使用 `_` 明确覆盖剩余值。对常量端点、纯比较和其布尔组合（包括有完整 else 分支的布尔 if），穷尽性分析保留 NaN 类别，可以证明范围与其取反共同覆盖整个域，也保留元组字段之间的对应关系。函数调用或其他尚不能符号分析的计算不会作为覆盖证据；运行时能够匹配不代表任意计算型端点均能被静态证明。
+In `in_unit_interval`:
+- `0.0` and `-0.0` match `0.0..1.0` and return `true`.
+- `1.0` and `Float.NaN` fail `0.0..1.0` and fall through to `_`, returning `false`.
 
-也可以用纯比较区分有序数值和 NaN，不需要用 NaN 常量做相等匹配：
+#### Computed Endpoints, Negation, and NaN Coverage
 
-~~~flurry
+- **Computed endpoints:** Non-constant endpoints evaluate in source order, **once each**. An early return (or error/effect exit) inside an endpoint follows ordinary control flow and prevents subsequent endpoints from executing.
+- **Negation (`not`):** Pattern negation inverts the **entire** match outcome. Therefore, `not (0.0..1.0)` **accepts `NaN`** (since `0.0..1.0` rejects `NaN`). Nested negations apply layer by layer.
+- **Covering NaN explicitly:** Writing `..0.0` and `0.0..` alone does **not** cover the `f32` / `f64` domain because `NaN` matches neither arm. Adding an equality pattern against a `NaN` constant also fails to close this gap because `NaN == NaN` is always `false`. Cover the remaining domain either with `_` or with a pure self-comparison guard:
+
+```flurry
 fn is_ordered(value: Float) -> bool {
     value match {
         _ as number if number == number => true,
         _ as number if number != number => false,
     }
 }
-~~~
+```
 
-分析只利用比较行为，不把正负零的表示位或不同 NaN 的载荷当作相等；这些表示差异仍可由其他合法操作观察。这里的覆盖证明不执行用户代码，也不交给 PTC。整数、字符、精确 comptime Float 及 f32/f64 的覆盖分析也保留纯守卫中局部布尔 let 的真值证据：别名读取、not、布尔结果之间的 == / != 和条件分支继续使用绑定初始化时的证据，再与当前分支相交；同名遮蔽不会改变先前绑定的含义。未知函数计算仍不能通过先保存到局部变量来变成覆盖证据。整数、字符、精确 Float 和 f32/f64 的纯守卫还可按布尔结果继续 match：每个 arm 只分析此前未匹配的情况，模式绑定保留这个布尔结果的证据；arm 的守卫失败时，相应情况继续交给后续 arm。精确 Float 还可对原数值主语进行这种嵌套决策。数值常量也可作为嵌套 match 的主语；其中的模式绑定代表该常量，不能与外层匹配值混同。f32/f64 的分析也允许短路、if 和顺序 match 跳过未执行的普通布尔函数调用，但可达调用仍保持未知；`x < 0.0 or x >= 0.0` 不能据此跳过 NaN 路径上的调用。这些未知调用的实参还可包含 tuple、结构体、枚举、匿名记录、newtype 和函数声明身份；构造字段递归保留，不能因实参是聚合值就提前否定已经由短路排除的路径。分析不执行或推导被调用函数的正文，NaN 等仍能到达调用的路径保持 Unknown；复制输入结构同样消耗分析预算，其他未支持的调用结构仍保守拒绝。这是覆盖分析的能力；guard 实参的资源交付和失败路径仍须另行检查。临时构造的无指针聚合实参已接入观察区域检查；消费候选主语、外部所有者或可能拒绝的清理仍不因此获得许可。精确 Float 分析允许短路、if 或顺序 match 跳过未执行分支中的未知条件；一旦分析路径实际到达未知条件，就不能据此证明真或假，也不能借取反或自相等绕过。分支按顺序选择，后面的匹配不能覆盖前面已选中的结果；若分析发现嵌套决策没有匹配的 arm，则无法给出证明，不能当作 false 再取反。
+#### Scope and Soundness of Static Coverage Proofs
 
-整数和字符的区间分析也支持顺序计算模式：左侧匹配产生的绑定可用于纯比较，计算得到的布尔值可继续匹配或交给守卫。例如：
+- **What the coverage analyzer proves:** For constant endpoints, pure comparisons, and their boolean combinations (including boolean `if` expressions with a complete `else` branch), the exhaustiveness analyzer explicitly tracks the `NaN` equivalence class alongside ordered intervals. It proves that a range and its `not` negation together cover the full floating-point domain, and it preserves cross-field correlations inside tuples.
+- **Comparison-only abstraction:** Coverage proofs rely solely on comparison semantics; they do **not** treat the bit representations of `+0.0` vs. `-0.0` or distinct `NaN` payloads as identical—those representation differences remain observable through other valid operations (such as `'bitvec`).
+- **No user-code execution or PTC delegation:** Coverage proofs never execute user functions and are not delegated to PTC. Function calls or other computations that cannot be analyzed symbolically yield no coverage evidence; the fact that a computed endpoint happens to cover all values at runtime does not make it statically provable.
+
+#### Local Boolean Bindings, Nested `match`, and Unreachable Calls in Pure Guards
+
+Across integers, `char`, exact compile-time `Float`, and runtime `f32`/`f64`, the coverage analyzer tracks fine-grained symbolic evidence inside pure guards:
+
+1. **Local boolean `let` bindings:** Alias reads, `not`, `==` / `!=` between boolean results, and conditional branches preserve the truth evidence from the binding's initializer, intersected with the active branch condition. Re-binding (shadowing) a name never alters the meaning of an earlier binding. Storing an unknown function call into a local variable never converts it into coverage evidence.
+2. **Nested `match` inside guards:** Pure guards may match further on computed boolean results—and, for exact compile-time `Float`, also on the original numeric scrutinee or a numeric constant.
+   - Each arm of the nested `match` analyzes only the cases not yet matched by earlier arms.
+   - Pattern bindings on a boolean scrutinee preserve that boolean's symbolic evidence; pattern bindings on a numeric constant scrutinee represent that constant and are never conflated with the outer scrutinee.
+   - When an inner arm's guard fails, the remaining cases flow onward to subsequent arms.
+   - If the analyzer determines that a nested decision has no matching arm, it yields **no proof** and must **never** treat that failure as `false` to invert it.
+3. **Skipping unreachable unknown calls via short-circuiting, `if`, or sequential `match`:**
+   - For `f32`/`f64` and exact `Float`, if short-circuiting (`and`/`or`), `if`, or sequential `match` statically bypasses a branch containing an unknown ordinary boolean function call, that skipped call does not invalidate the proof.
+   - Any path that actually **reaches** an unknown call remains `Unknown`—neither `not` nor self-equality (`u == u`) can bypass it. For example, `x < 0.0 or x >= 0.0` does **not** skip a subsequent call on the `NaN` path, because `NaN` makes both comparisons `false`.
+   - Arguments to skipped or inspected unknown calls may contain tuples, structs, enums, anonymous records, newtypes, and function declaration identities; field construction is preserved recursively so aggregate arguments do not prematurely invalidate a path already eliminated by short-circuiting. The analyzer never inspects or executes the callee body, copying input structures consumes analysis budget, and unsupported call shapes revert conservatively to `Unknown`.
+   - Coverage analysis is strictly orthogonal to resource checking: guard argument resource delivery, failure paths, and observation-region checks run independently. Temporarily constructed pointer-free aggregate arguments are supported in observation regions, while consuming the candidate subject, external owners, or potentially rejectable cleanup remains forbidden.
+
+#### Sequential Computation Patterns (`and ... is`) in Coverage Analysis
+
+Integer, `char`, compile-time `Float`, and `f32`/`f64` range analyses all support sequential computation patterns where bindings from the left pattern feed pure comparisons whose boolean results are matched further:
 
 ```flurry
 fn nonnegative(input: i32) -> bool {
@@ -119,9 +219,9 @@ fn nonnegative(input: i32) -> bool {
 }
 ```
 
-两个分支分别覆盖负数与非负数；把第二个比较改成 `value > 0` 会留下零的缺口。分析中的计算结果始终受左侧已匹配范围约束，不能通过取反扩大到当前候选之外。只使用可分析的主语、常量和纯布尔计算；未知调用不能充当覆盖证据，编译器不会为了证明覆盖而调用它。
+In `nonnegative`, the two arms partition `i32` into negatives and non-negatives; changing the second condition to `value > 0` leaves `0` uncovered and triggers a non-exhaustiveness error. Every computed result remains constrained by the domain already matched on the left—negating a downstream boolean cannot widen coverage outside the current candidate's domain.
 
-comptime Float、f32 和 f64 也支持这种顺序计算。机器浮点的比较仍然保留 NaN 路径，不能把“小于零或大于等于零”当作整个浮点域：
+For `f32` / `f64`, sequential computations continue to track the `NaN` path explicitly:
 
 ```flurry
 typealias Number = f64;
@@ -135,9 +235,16 @@ fn nonnegative_float(input: Number) -> bool {
 }
 ```
 
-第三分支覆盖 NaN；正负零进入第二分支。计算结果也可绑定后用于守卫，或把浮点主语继续交给后续数值模式。继续利用先前的数值绑定推导守卫时，即使计算后的模式是 `_`，可达的未知布尔计算也不能被当作无影响的步骤跳过；短路确实跳过的未知分支则不妨碍证明。 同样，守卫中的局部 let 初始化和嵌套 match 主语必须保留求值顺序：`do {let unused=false or decide(x);true}` 与 `(false or decide(x)) match {_=>true}` 都不能通过丢弃结果来隐藏可达的未知调用。将其中的 `false or` 改为 `true or` 才会实际跳过调用。
+Here, `+0.0` and `-0.0` enter the second arm, and `NaN` is covered by the third arm.
 
-精确 Float 的 or-pattern 还可由不同候选计算同名布尔绑定，再交给外层守卫：
+**Strict evaluation-order preservation:** Reachable unknown computations can **never** be ignored merely because their result is discarded by `_` or an unused local binding:
+- `do { let unused = false or decide(x); true }` still reaches `decide(x)` and cannot provide a coverage proof.
+- `(false or decide(x)) match { _ => true }` likewise reaches `decide(x)` and remains `Unknown`.
+- Only when short-circuiting actually eliminates the call (such as `true or decide(x)`) can the proof proceed.
+
+#### Exact `Float` `or`-Patterns with Exported Computed Booleans
+
+For exact compile-time `Float`, distinct `or` candidates may each compute a same-named boolean binding and feed it to an outer guard:
 
 ```flurry
 comptime fn nonnegative_exact(input: Float) -> bool {
@@ -149,13 +256,97 @@ comptime fn nonnegative_exact(input: Float) -> bool {
 }
 ```
 
-分析保留首次成功候选与导出值的对应关系，也支持嵌套 or-pattern。外层守卫失败不会重试下一个候选；若把第一候选的范围条件移除，正数会先得到 `selected=false`，守卫失败后整个匹配并不穷尽。
+The analyzer preserves the exact association between the **first succeeding candidate** and its exported binding value (including across nested `or`-patterns). Crucially, **outer guard failure never backtracks into subsequent `or` candidates**: if the `< 0.0` guard were removed from the first candidate above, positive inputs would match the first candidate with `selected = false`, fail the outer guard, and leave the `match` non-exhaustive.
 
-### 观察模式与整体绑定的所有权
+#### IEEE 754 Floating-Point Pattern Truth Matrix
 
-模式只检查字面量、变体或不绑定的字段时，不会凭空取得字段的第二份所有权。`as` 可以在检查成功后交付整个仿射值：
+To illustrate why Flurry tracks `NaN` as an explicit equivalence class and forbids rewriting `value < upper` as `not (upper <= value)`, the table below compares every key IEEE 754 value against common range, negation, and comparison patterns:
 
-~~~flurry
+| Scrutinee Value | `0.0..1.0` | `0.0..=1.0` | `..0.0` | `0.0..` | `not (0.0..1.0)` | `x if x == x` | `x if x != x` | `_` |
+|-----------------|------------|-------------|---------|---------|------------------|---------------|---------------|-----|
+| `-Infinity` | No | No | **Yes** | No | **Yes** | **Yes** | No | **Yes** |
+| `-0.0` | **Yes** | **Yes** | No | **Yes** | No | **Yes** | No | **Yes** |
+| `+0.0` | **Yes** | **Yes** | No | **Yes** | No | **Yes** | No | **Yes** |
+| `0.5` | **Yes** | **Yes** | No | **Yes** | No | **Yes** | No | **Yes** |
+| `1.0` | No | **Yes** | No | **Yes** | **Yes** | **Yes** | No | **Yes** |
+| `+Infinity` | No | No | No | **Yes** | **Yes** | **Yes** | No | **Yes** |
+| `NaN` | No | No | No | No | **Yes** | No | **Yes** | **Yes** |
+
+Look closely at the bottom row (`NaN`):
+- `..0.0` and `0.0..` both reject `NaN`, leaving `NaN` uncovered unless a third arm (`_`, `not (0.0..1.0)`, or `x if x != x`) handles it.
+- `not (0.0..1.0)` accepts `NaN` because `0.0..1.0` rejected `NaN` and `not` inverts the entire match outcome.
+
+#### Worked Examples: Local Boolean Evidence, Short-Circuit Skipping, and Non-Backtracking
+
+```flurry
+-- Valid: local boolean `let` bindings and shadowing in pure guards
+fn classify_int_via_locals(x: i32) -> bool {
+    x match {
+        n if do {
+            let is_neg = n < 0;
+            let n = is_neg; -- shadowing `n` never alters `is_neg`
+            n
+        } => false,
+        n if n >= 0 => true,
+    }
+}
+
+-- Valid: `true or decide(x)` short-circuits, skipping the unknown call statically
+fn skipped_unknown_call(x: f64) -> bool {
+    x match {
+        _ if do { let unused = true or decide(x); true } => true,
+    }
+}
+
+-- Rejected (non-exhaustive): `false or decide(x)` reaches `decide(x)` even though discarded
+-- fn reachable_unknown_rejected(x: f64) -> bool {
+--     x match {
+--         _ if do { let unused = false or decide(x); true } => true,
+--     }
+-- }
+
+-- Rejected (non-exhaustive): `x < 0.0 or x >= 0.0` is false for NaN, so `decide(x)` is reached on NaN
+-- fn nan_reaches_unknown(x: f64) -> bool {
+--     x match {
+--         v if (v < 0.0 or v >= 0.0) or decide(v) => true,
+--     }
+-- }
+
+-- Rejected (non-exhaustive): removing `if value < 0.0` causes positive inputs to commit
+-- to the first `or` candidate (`selected = false`), fail the outer guard, and NOT retry
+-- the second `or` candidate.
+-- comptime fn non_backtracking_rejected(input: Float) -> bool {
+--     input match {
+--         ((value and false is selected) or
+--          ((value if value >= 0.0) and true is selected))
+--             if selected == (value >= 0.0) => selected,
+--     }
+-- }
+```
+
+#### Summary of Guard Coverage Evidence Rules
+
+| Guard Construct | Contributes Exact Proof? | Key Soundness Condition |
+|-----------------|--------------------------|-------------------------|
+| Constant range (`0..10`, `0.0..1.0`, `'a'..='z'`) | Yes | Float tracks `NaN` separately; signed zeroes merge |
+| Pure comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) | Yes | No user-defined overload execution; comparison-only |
+| Local boolean `let` & `var` updates inside `do { ... }` | Yes | Snapshots before reassignment preserved; no outer writes |
+| Nested `match` on bool / exact `Float` / numeric constant | Yes | Unmatched inner decision never inverted as `false` |
+| Short-circuited unknown call (`true or f(x)`) | Skipped safely | Aggregate args (`Tuple`, struct, enum, record, newtype, fn id) preserved |
+| Reachable unknown call (`false or f(x)`, `f(x)` discarded by `_`) | **No (`Unknown`)** | Cannot be hidden by `_`, `not`, `u == u`, or local reassignment |
+| Computed range endpoints (`lo()..hi()`) | **No (`Unknown`)** | Evaluates left-to-right once at runtime; requires fallback `_` |
+
+---
+
+### Observation Patterns, Whole Bindings (`as`), and Affine Ownership
+
+Flurry's affine resource system (`Once`) interacts precisely with pattern matching so that observing a value never duplicates ownership and failed candidates never corrupt live resources.
+
+#### Pure Observation with `as whole`
+
+A pattern that inspects literals, enum tags, or fields without binding owned payloads does **not** acquire a second ownership of those fields. Attaching `as whole` delivers the intact affine value once the structural check succeeds:
+
+```flurry
 struct Packet where T {
     ready: bool,
     payload: T,
@@ -163,95 +354,169 @@ struct Packet where T {
 
 fn retain(packet: Packet<T>) -> Packet<T> where T {
     packet match {
-        {ready: true} as whole => whole,
+        { ready: true } as whole => whole,
         whole => whole,
     }
 }
-~~~
+```
 
-第一个候选只观察 `ready`，没有绑定 `payload`。成功时移动整个 Packet；失败时下一个候选仍接收完整 Packet。带外层守卫的候选同样只在守卫成功后提交交付。若整个值未交付而需要清理，仍保留父对象及实际载荷的清理责任。由于带 `as whole` 的模式（或针对 `*S` 借用指针的模式）仅作观察而不拆解所有权，它允许仅匹配可见公开字段并省略私有字段；相反，不带 `as whole` 的按值结构体解构要求全部物理字段在当前模块可见，且对 `Linear` 结构体禁止使用 `...` 或静默省略字段（DR-0020）。
+Execution and ownership invariants:
 
-这也适用于没有内部绑定的 `or`，例如 `(.one(true, _) or .two {flag: true}) as whole`。相反，`{payload: item} as whole` 同时要求内部载荷与完整对象，必须另外证明允许重叠交付，不能由 `as` 自动获得 Copy。
+1. The first arm observes only `ready` and does not bind `payload`. On success, the entire `Packet<T>` moves into `whole`; on failure, the next arm receives the intact `Packet<T>`.
+2. If an outer guard is attached, delivery commits **only after the guard succeeds**.
+3. If a whole value is matched without being moved out (for example, discarded), cleanup responsibility for the parent object and its active payload remains intact.
+4. **Field visibility and `Linear` struct rules (DR-0020):**
+   - **Pure observation patterns** (those with an outer `as whole` delivering the whole object, or matching a borrowed pointer `*S`) do not tear apart ownership; they may match only visible public fields and omit private or uninteresting fields (omitted fields behave like wildcards without creating bindings).
+   - **Owned by-value struct destructuring** (without an outer `as whole`, matching an owned value `S`) requires **every physical field** (including omitted fields) to be visible in the current module. Furthermore, for **`Linear` structs**, `...` and silent omission of any field are **strictly forbidden**—every field must be named explicitly so linear obligations are discharged completely.
+5. **Observation `or` vs. overlapping moves:** Pure observation works identically with non-binding `or`-patterns, such as `(.one(true, _) or .two { flag: true }) as whole`. Conversely, `{ payload: item } as whole` simultaneously requests both the owned `payload` and the complete object; `as` does **not** automatically confer `Copy`, so overlapping delivery is rejected unless `Copy` (or another valid sharing rule) is proven.
 
-当额外绑定的字段具有 Copy 能力时，可以复制该字段，同时移动整个仿射对象：
+#### Extracting `Copy` Fields Alongside Moving the Whole Object
 
-~~~flurry
+When an additionally bound inner field implements `Copy`, Flurry copies that field while moving the entire affine container into `whole`:
+
+```flurry
 fn inspect_ready(packet: Packet<T>) -> Tuple<bool, Packet<T>> where T {
-    let {ready} as whole = packet;
+    let { ready } as whole = packet;
     (ready, whole)
 }
-~~~
+```
 
-这里只要求 `ready` 的 bool 值可以复制，不要求 `T` 或整个 Packet 可以复制。Packet 的字段没有被移出，父对象的析构函数仍可读取原来的字段；复制指针也保留对其所指对象的依赖。嵌套 `as` 中，每个额外取得的值分别检查 Copy；仿射载荷不能借多层绑定绕过此要求。当前所有权实现已接通这种额外复制与整体交付，并在外层守卫失败时保留原主语的责任。
+Here, only `ready: bool` must satisfy `Copy`; neither `T` nor `Packet<T>` needs to be `Copy`. Because no field is moved out of `packet`, `Packet<T>`'s destructor can still read all of its fields, and copying a pointer preserves reachability dependencies on its pointee. Under nested `as` bindings, every extra extracted value is checked independently for `Copy`—multi-layer `as` bindings cannot bypass affine checks. If an outer guard fails, ownership of the original scrutinee stays intact.
 
-带绑定的 `or` 在每个候选中分别检查模式，再将成功候选的名字对应到同一组导出绑定。例如：
+#### Affine Bindings Across `or`-Patterns
 
-~~~flurry
-fn unpack(packet: Packet<T>) -> T where T {
-    packet match {
-        {ready: true, payload: item}
-            or {payload: item, ready: false} => item,
-    }
-}
-~~~
+An `or`-pattern checks each candidate independently and maps each succeeding candidate's local bindings onto the shared exported binding set.
 
-两个候选的字段书写次序不同，但 `item` 都来自同一个 `payload` 位置。前一候选失败不会移动该载荷；后一候选成功后只交付一次。外层守卫失败时，同样不提交这组绑定。
+1. **Same field, different textual order:**
 
-当前所有权实现也支持在同一分解布局中选择不同字段的仿射交付，例如：
+   ```flurry
+   fn unpack(packet: Packet<T>) -> T where T {
+       packet match {
+           { ready: true, payload: item }
+               or { payload: item, ready: false } => item,
+       }
+   }
+   ```
 
-~~~flurry
-struct Ticket {}
+   Both candidates draw `item` from `payload`. If the first candidate fails, `payload` is never moved; when the second succeeds, `payload` moves once. Outer guard failure leaves the original `packet` unmoved.
 
-fn take(value: Ticket) {}
+2. **Different fields within the same aggregate layout:**
 
-fn choose(flag: bool) {
-    let pair = (flag, Ticket {}, Ticket {});
-    pair match {
-        (true, item, _) or (false, _, item) => take(item),
-    };
-}
-~~~
+   ```flurry
+   struct Ticket {}
 
-成功候选记录 `item` 实际来自哪个字段，守卫成功后才提交移动。剩余主语按实际初始化状态清理；不会把未选中的 Ticket 一起移走，也不会重复清理交付给 `take` 的 Ticket。具名字段、嵌套结构、嵌套 `or` 和 `let … else` 使用同一机制。失败候选撤销绑定及其字段来源，外层守卫失败时仍可用完整主语尝试下一 arm。
+   fn take(value: Ticket) {}
 
-不同枚举变体也可以交付同一个仿射绑定，即使载荷布局不同：
+   fn choose(flag: bool) {
+       let pair = (flag, Ticket {}, Ticket {});
+       pair match {
+           (true, item, _) or (false, _, item) => take(item),
+       };
+   }
+   ```
 
-~~~flurry
-struct Ticket {}
+   The winning candidate records which slot supplied `item`, committing the move only after any guard succeeds. The residual subject is cleaned up according to its actual post-move initialization state: the unselected `Ticket` is dropped once, and the moved `Ticket` handed to `take` is never double-dropped. Named struct fields, nested aggregates, nested `or`-patterns, and `let ... else` share this exact mechanism. Failed candidates roll back their tentative bindings and field origins so subsequent arms see the intact scrutinee.
 
-enum Packet {
-    pair(Ticket, Ticket),
-    tagged(bool, Ticket, Ticket),
-}
+3. **Different enum variants with distinct payload layouts:**
 
-fn take(value: Ticket) {}
+   ```flurry
+   struct Ticket {}
 
-fn choose(value: Packet) {
-    value match {
-        .pair(item, _) or .tagged(_, _, item) => take(item),
-    };
-}
-~~~
+   enum Packet {
+       pair(Ticket, Ticket),
+       tagged(bool, Ticket, Ticket),
+   }
 
-`.pair` 移走第一个 Ticket，`.tagged` 移走最后一个 Ticket。两种剩余布局分别通过所有权和 Drop 契约检查，执行时按实际标签选中唯一清理计划。父对象先清理，再按该布局清理剩余字段；交付出去的 `item` 由其新所有者负责。嵌套枚举从外层标签开始检查，未选中变体中的字段路径不会被访问。同一标签内部还可以继续使用按初始化状态判断的条件清理。
+   fn take(value: Ticket) {}
 
-`(.one(_) as whole) or (.two {} as whole)` 交付的都是整体，可以继续共享计划。不能由互斥标签区分的不同残余布局，以及一般副作用候选计算和具有独立资源的顺序匹配结果仍需进一步实现；这些是实现边界，不是对 `or` 语言语义的新限制。条件结构分析有候选数量与燃料预算，运行时仍执行原始模式，不重放观察表达式。
+   fn choose(value: Packet) {
+       value match {
+           .pair(item, _) or .tagged(_, _, item) => take(item),
+       };
+   }
+   ```
 
-候选也可以按不同次序引入同一组仿射绑定：
+   `.pair` moves the first `Ticket`, whereas `.tagged` moves the second `Ticket`. Each residual layout is verified independently against ownership and `Drop` contracts; at runtime, the discriminant tag selects the unique cleanup plan:
+   - The parent object runs its own cleanup first, followed by cleanup of the remaining live fields in that variant's layout, while the moved `item` belongs to its new owner.
+   - Nested enums dispatch from the outermost tag inward so fields of inactive variants are never touched.
+   - Within a single tag, conditional initialization-state cleanup can still refine which slots are dropped.
+   - Whole-delivering alternatives such as `(.one(_) as whole) or (.two {} as whole)` share a unified plan directly.
+   - **Implementation boundary note:** Residual layouts that cannot be separated by mutually exclusive tags, general side-effecting candidate computations, and sequential matching results carrying independent owned resources are current implementation boundaries rather than permanent restrictions on `or` semantics. Conditional layout analysis operates under candidate-count and fuel budgets; at runtime, the original pattern executes without replaying observation expressions.
 
-~~~flurry
+#### Candidate-Dependent Binding Order and Reverse-Order Cleanup
+
+Candidates in an `or`-pattern may introduce the same set of affine bindings in **different orders**:
+
+```flurry
 fn inspect(value: Tuple<bool, Ticket, Ticket>) {
     value match {
         (true, first, second) or (false, second, first) => (),
     };
 }
-~~~
+```
 
-第一候选成功时，退出 arm 先清理 `second`，再清理 `first`；第二候选成功时则先清理 `first`，再清理 `second`。名字对应到共同绑定，不会把成功候选的声明次序也改成第一候选的次序。已经移动的绑定跳过，覆盖赋值保留该绑定原有的清理位置；其他词法绑定与残余主语的清理位置不变。
+Cleanup follows the **winning candidate's actual binding acquisition order** in reverse:
+- If the first candidate succeeds, arm exit drops `second`, then `first`.
+- If the second candidate succeeds, arm exit drops `first`, then `second`.
+- Unifying names onto the arm's shared bindings never rewrites the second candidate's declaration order to match the first.
+- Already-moved bindings are skipped; overwriting assignment keeps the binding's original drop slot; surrounding lexical bindings and residual scrutinee cleanup retain their normal positions.
+- **Dependency soundness across all winning orders:** Every possible drop order must satisfy memory-dependency contracts. If `second`'s destructor accesses `first`, and *any* succeeding candidate drops `first` before `second`, the program is rejected—the compiler never swaps drop orders silently to make it pass.
+- Runtime execution records the winning candidate's binding order only upon commit (after guards succeed); failed candidates and failed guards install no record, and nested calls and loop iterations maintain independent active records.
 
-所有可能的清理次序都必须满足内存依赖。若 `second` 的析构要访问 `first`，却存在先清理 `first` 的成功候选，编译器不能靠交换析构来使程序通过。解释执行记录成功候选的绑定次序；失败候选及失败守卫不安装这份记录，调用和循环分别保持各自的有效记录。
+#### DR-0020 Struct Destructuring Visibility and `Linear` Completeness Matrix
 
-守卫可以调用函数来判断尚未提交的绑定中的标量字段：
+Flurry draws a strict boundary between **pure observation** of a struct (which leaves ownership intact) and **owned by-value destructuring** (which disassembles the struct and discharges its resource obligations):
+
+| Match Mode | Example | Private Fields Allowed to Be Omitted? | `...` / Silent Field Omission Allowed? | Ownership Effect |
+|------------|---------|---------------------------------------|----------------------------------------|------------------|
+| Pure observation (`as whole`) | `{ ready: true } as whole` | **Yes** (omitted fields act as `_`) | **Yes** | Moves whole struct on commit; does not split fields |
+| Borrowed pointer observation (`*S`) | `ptr match { { ready: true } => ... }` | **Yes** (omitted fields act as `_`) | **Yes** | Borrows/observes in place; does not move |
+| Owned by-value non-`Linear` struct `S` | `let { ready } = packet;` | **No** — all physical fields (including omitted ones) must be visible in current module | Yes (once all physical fields are visible; omitted fields drop normally) | Moves bound fields; drops residual fields |
+| Owned by-value `Linear` struct `S` | `let { handle, token } = linear_res;` | **No** — all physical fields must be visible | **Strictly forbidden** — every field must be named explicitly to discharge linear obligations | Disassembles linear resource completely |
+
+#### Valid vs. Rejected Ownership & `as whole` Examples
+
+```flurry
+-- Valid: observes `ready` (Copy) while moving the intact affine Packet<T> into `whole`
+fn copy_field_and_move_whole(packet: Packet<T>) -> Tuple<bool, Packet<T>> where T {
+    let { ready } as whole = packet;
+    (ready, whole)
+}
+
+-- Rejected: `payload: T` is affine (not Copy), so binding both `payload` and `whole`
+-- requests overlapping ownership of the same non-Copy resource
+-- fn overlapping_move_rejected(packet: Packet<T>) -> Tuple<T, Packet<T>> where T {
+--     let { payload: item } as whole = packet; -- static error: cannot move both `item` and `whole`
+--     (item, whole)
+-- }
+
+-- Rejected: nested `as` cannot launder Copy for an affine payload
+-- fn nested_as_rejected(packet: Packet<T>) where T {
+--     let { payload: (item as copy_attempt) } as whole = packet;
+-- }
+```
+
+#### Execution and Cleanup Trace for Multi-Variant `or`-Patterns
+
+Consider `choose(value: Packet)` matching `.pair(item, _) or .tagged(_, _, item) => take(item)`:
+
+| Runtime Variant | Matching Step | Move Committed | Cleanup Plan Selected by Tag |
+|-----------------|---------------|----------------|------------------------------|
+| `Packet.pair(t0, t1)` | Candidate 1 succeeds (`item` ← slot `0`) | `t0` moves into `take(item)` | 1. Run `Packet` parent cleanup (if any)<br>2. Skip slot `0` (moved)<br>3. Drop slot `1` (`t1`) |
+| `Packet.tagged(b, t0, t1)` | Candidate 1 fails; Candidate 2 succeeds (`item` ← slot `2`) | `t1` moves into `take(item)` | 1. Run `Packet` parent cleanup (if any)<br>2. Drop slot `1` (`t0`)<br>3. Skip slot `2` (moved) |
+
+And consider candidate-dependent drop order in `(true, first, second) or (false, second, first) => ()`:
+- When `flag == true`, Candidate 1 acquires `(first, second)` in that order; arm exit drops `second`, then `first`.
+- When `flag == false`, Candidate 2 acquires `(second, first)` in that order; arm exit drops `first`, then `second`.
+- If `second` holds a reachability dependency on `first` (so `second` must drop before `first`), Candidate 2's drop order (`first` before `second`) violates the dependency, and the compiler rejects the `match` statically rather than reordering destructors behind the programmer's back.
+
+---
+
+### Guards, Observation Blocks, and Sequential Computation Ownership
+
+#### Function Calls and Pointer Reads in Guards
+
+Guards may invoke functions on scalar fields of uncommitted bindings without consuming the scrutinee:
 
 ```flurry
 fn accept(ready: bool) -> bool { ready }
@@ -264,9 +529,15 @@ fn inspect(packet: Packet<T>) -> bool where T {
 }
 ```
 
-这里沿用前文具有 `ready: bool` 字段的 Packet。`accept` 的实参只复制字段，返回 false 时原 Packet 仍由后续候选接收；调用不会重放，短路表达式仍保持短路。callee 自己创建的资源按正常调用规则清理。当前实现支持直接函数及已实例化函数、标量和具备 Copy 证据的代码实参与结果、合法默认实参、已知代码指针调用及嵌套调用；调用仍经过普通调用检查。指针实参还可用于具有已知来源的只读调用：先检查实参表达式本身，再检查选定 callee 的内存摘要，拒绝写入调用者内存、未验证清理和可能发生规格拒绝的路径。借条件表达式选取地址也不能隐藏写操作。消费外部仿射值、未知回调、带环境闭包以及一般可拒绝调用仍需完整的候选失败路径资源事务，当前明确拒绝。这是实现范围，不是语言对守卫表达式的永久限制。
+- `accept(item.ready)` copies only `item.ready: bool`. If it returns `false`, the intact `packet` passes to `_`.
+- Guard calls are **never replayed**, and short-circuiting expressions preserve short-circuit evaluation.
+- Resources created privately inside the callee follow ordinary call cleanup rules.
+- **Currently supported observation calls:** Direct functions and instantiated generics, scalar and `Copy`-evidenced code arguments/results, valid default arguments, known code-pointer calls, nested calls, and read-only pointer arguments with known provenance (checking both the argument expression and the callee's memory summary to reject writes to caller memory, unverified cleanup, or potential specification rejections—and conditional address selection cannot hide writes).
+- **Currently rejected in rollbackable guards:** Consuming external affine values, unknown callbacks, capturing closures, and general potentially rejectable calls require full candidate failure-path resource transactions and are explicitly rejected (an implementation boundary, not a permanent language ban).
 
-只观察绑定的守卫也可位于 `or` 的内部或单个字段上。括号明确划定候选范围：
+#### Inner Guards Inside `or` and Field-Level Guards
+
+Observation guards may appear inside an individual `or` candidate or directly on a field sub-pattern, using parentheses to delimit scope cleanly:
 
 ```flurry
 fn inspect_packets(value: Tuple<Packet<T>, Packet<T>>) -> bool where T {
@@ -278,40 +549,39 @@ fn inspect_packets(value: Tuple<Packet<T>, Packet<T>>) -> bool where T {
 }
 ```
 
-第一候选的守卫失败后，撤销它的绑定及来源，再按第二候选自己的名字环境求值。这里第二次 `first` 来自原 tuple 的第二个位置；统一候选绑定名字不能改变该读取。成功后仍按实际绑定取得次序逆序清理。字段守卫、`as whole` 内部的 Copy 观察和 `let-else` 复用此规则；守卫中的仿射消费仍不能绕过失败路径检查。
+When the first candidate's guard fails, its tentative bindings and origins roll back completely, and the second candidate evaluates in its own lexical environment—where `first` refers to the **second** tuple element. Upon success, bindings still drop in reverse order of the winning candidate's acquisition. Field guards, `Copy` observations inside `as whole`, and `let ... else` share this exact discipline.
 
-tuple 模式按字段顺序建立候选绑定，后续字段中的守卫和顺序计算可以读取前面字段的绑定。嵌套 tuple 继承外层此前的绑定；前向引用不成立，同一完整模式也不能重复声明同名绑定。
+#### Field Order and Prior-Binding Visibility
 
-枚举的位置载荷模式遵循相同规则：`.pair(first, (second if first == second))` 的第二个字段可以观察 first。嵌套 tuple 与嵌套变体继续使用此前已建立的候选绑定；整段模式失败后，这些名字不会进入下一候选或 let-else 的 else 分支。or-pattern 的每个候选独立建立字段绑定，成功后才统一导出名字。该作用域规则也适用于 comptime 生成器的匹配，不因阶段不同而改用外层同名绑定。
+- **Tuples and positional enum payloads:** Matched strictly from left to right. Subsequent field guards and sequential computations may observe any binding introduced by earlier fields (and nested tuples/variants inherit outer prior bindings). Forward references are rejected, and duplicate binding names within a single complete pattern are forbidden. Bindings never leak to subsequent arms, `let ... else` `else` branches, or the initializer expression itself. This scoping rule holds uniformly in both runtime matching and `comptime` generators.
 
-```flurry
-fn same_pair(value: Tuple<bool, bool>) -> bool {
-    value match {
-        (first, (second if first == second)) => true,
-        _ => false,
-    }
-}
-```
+  ```flurry
+  fn same_pair(value: Tuple<bool, bool>) -> bool {
+      value match {
+          (first, (second if first == second)) => true,
+          _ => false,
+      }
+  }
+  ```
 
-这些名称仍属于当前候选。匹配失败时不泄露到下一 arm 或 let-else 的 else 分支；它们也不遮蔽初始化表达式中的旧绑定。候选观察和仿射资源限制保持不变。
+- **Structs, anonymous records, and named enum payloads:** Fields are looked up by name and matched/executed in the **type's declared field order**:
 
-结构体、匿名记录和枚举命名载荷也可以在后续字段中观察此前绑定：
+  ```flurry
+  struct Pair { first: bool, second: bool }
 
-```flurry
-struct Pair { first: bool, second: bool }
+  fn same_record(value: Pair) -> bool {
+      value match {
+          { first: a, second: (b if a == b) } => true,
+          _ => false,
+      }
+  }
+  ```
 
-fn same_record(value: Pair) -> bool {
-    value match {
-        { first: a, second: (b if a == b) } => true,
-        _ => false,
-    }
-}
-```
+  Because names are lexically visible from left to right in source, any binding referenced in a field guard must also be **already established in actual declaration matching order**—writing a later-declared field earlier in the pattern does not execute it early (so `{ second: b, first: (a if b) }` is rejected). The DR-0020 visibility and `Linear` completeness rules apply here as well, and field guards cannot consume the subject prematurely.
 
-当前实现先按名字定位字段，再按类型的字段顺序检查和执行模式。名字在源码中从前向后可见，因此字段 guard 所引用的绑定还必须在实际匹配顺序中已经建立。仅将字段写到前面不会提前执行它；例如 `{ second: b, first: (a if b) }` 会被拒绝。纯观察模式（外层带 `as whole` 交付整体，或主语为借用指针 `*S`）允许仅匹配可见公开字段并省略其余字段，省略字段相当于通配符且不建立绑定；拥有型按值解构（无外层 `as whole` 且主语为按值结构体 `S`）要求全部物理字段（含被省略字段）均在当前作用域可见，且对 `Linear` 结构体禁止使用 `...` 或静默省略任何字段，必须显式完整列举所有字段以终结线性义务。此处仍保留候选失败时的资源观察约束，不能借字段 guard 提前消费原值。
+#### Sequential Computation (`and ... is`) Ownership and Memory Summaries
 
-
-顺序匹配可以使用前一步的绑定计算新的标量，并继续解构或检验该结果：
+Sequential matching computes derived values from earlier bindings and matches those derived values before committing the arm:
 
 ```flurry
 fn flip(value: bool) -> bool { not value }
@@ -323,208 +593,369 @@ fn inspect_computed(packet: Packet<T>) -> bool where T {
 }
 ```
 
-`item` 接收原 Packet；`inverted`、`restored` 来自各自的计算结果，不是 Packet 中被移出的字段。只有左侧匹配成功后才执行下一段计算；右侧匹配失败时撤销整个候选的绑定，下一个候选仍接收原主语。链式计算、`or` 内的顺序匹配和 `let-else` 已接入资源检查；运行时保持原始模式树与单次求值。当前中间结果支持内建标量及具有 Copy 依据的无捕获环境代码值，计算遵循上述观察表达式规则。带拥有型资源、指针或副作用的中间结果仍需独立的失败路径清理与来源运输，当前明确拒绝。
+- `item` owns the original `packet`; `inverted` and `restored` hold computed values, not fields moved out of `packet`.
+- Each computation executes **only if** everything to its left succeeded; if a right-hand match fails, all tentative bindings of the candidate roll back and the next candidate receives the intact scrutinee.
+- Chained computations, sequential matching inside `or`, and `let ... else` all participate in resource checking with single evaluation on the original pattern tree.
+- Currently supported intermediate values: built-in scalars and capture-free `Copy` code values obeying observation-expression rules. Intermediate results holding owned resources, pointers, or side effects require dedicated failure-path cleanup and provenance transport and are currently rejected.
+- **Boolean scrutinee coverage:** Links prior bindings, computed booleans, and downstream patterns (e.g., `flag and not flag is true` together with `flag and not flag is false` exhausts `bool`). When an outer guard follows an `or`-pattern, it uses the first succeeding candidate's bindings and never backtracks to later `or` candidates on guard failure.
+- **Memory summaries and callable-bearing aggregates:**
+  - Read and call footprints from sequential computation expressions enter the function's memory summary; computed bindings carry their own result type rather than inheriting subject field provenance.
+  - `let ... else` checks the `else` branch in the pre-match environment and merges its returned pointer provenance with the success path.
+  - Aggregates containing callables use a dedicated identity propagation path: enum fields are keyed by `(variant, field_index)`, preserving named code identities and known closure captures across `match`, `or`, and `let ... else`.
+  - Fields absent from inactive variants are tracked distinctly from unknown-provenance live fields (appearing as `(absent-variant)` in summary dumps, grounded strictly in construction or verified tags, never standing in for an unknown callback). Unknown callbacks cannot borrow calling permission from an empty variant branch.
+  - Resource checking exports these variant-qualified paths (including anonymous callback payloads and re-captured enums inside closures) to the memory solver; call sites still verify read/write footprints and return aliases against real owners, and moved owners never become live again by being wrapped in an enum.
+  - Closures may overwrite a captured enum from one variant to another containing a fixed callback definition: summaries preserve initial inactive-payload facts and aggregate all callback identities reachable across calls while runtime executes only the active variant's callback. Dynamic callback replacement from call arguments still requires an explicit environment state-transition contract. For recoverable `Copy` captures, recursive factories returning updatable closures reconstruct code evidence via a fixed-point-checked cross-call candidate set without reverting already-executed closures to their initial state. When a fixed definition captures a pure-data enum, tag and field values abstract as runtime data and all possible read targets remain in the summary.
 
-布尔主语的覆盖分析会关联前项绑定、计算结果和后项模式。例如 `flag and not flag is true` 与 `flag and not flag is false` 共同穷尽 bool。多个候选由 `or` 连接后再附加 guard 时，guard 使用首个成功候选导出的绑定；guard 失败不会回头尝试同一个 `or` 的后续候选。未知调用的计算结果仍不能用于精确覆盖证明。
+#### Observation Blocks (`do { ... }`), Temporaries, Code Values, and Defaults
 
-数据主语的顺序匹配也参与函数内存摘要：计算表达式中的读取与调用足迹保留下来，计算绑定按自身结果类型建立，不继承主语字段的来源。`let-else` 的失败分支使用匹配前的环境，其返回指针来源与成功路径一并汇总。摘要不替代候选观察规则和仿射检查，也不会在运行时重放候选计算；含数据指针的聚合主语仍需独立的来源运输契约。含可调用值的聚合使用另一条身份传播路径：枚举字段以 variant 加字段位置区分，match、or 和 let-else 解构保留具名代码及已知闭包捕获。不同 variant 中不存在的字段与来源未知的实际字段分别处理；未知回调不能借某个空分支获得调用权限。 资源检查向内存求解器导出这些证据时同样保留 variant 路径，包括匿名回调载荷及闭包中再次捕获的枚举。调用点仍以真实所有者核验读写足迹和返回别名，已移动的所有者不会因包装进枚举而恢复可用。
+1. **Observation blocks (`do { ... }`):**
 
-闭包可以把捕获的枚举从一个 variant 替换为另一个包含固定回调定义的 variant。摘要保留初始的不活动载荷事实，并汇总后续调用可能遇到的回调身份；实际运行只调用当前 variant 的回调。不活动载荷的空来源在 dump 中显示为 `(absent-variant)`，它必须来自构造或已经验证的枚举标签，不能用来表示未知回调。来自本次调用输入的动态回调替换仍需要环境状态转移契约，不能被当作可跨调用复用的固定定义。 对可恢复的 Copy 捕获，递归工厂返回可更新闭包时，可以使用经过固定点检查的跨调用候选集合重建代码证据；它不会把已经执行过的闭包恢复为构造时状态。固定定义捕获纯数据枚举时，标签和字段值按运行时数据抽象，所有可能的读取目标仍进入摘要。
+   ```flurry
+   fn inspect_block(packet: Packet<T>) -> bool where T {
+       let item and do {
+           let original = item.ready;
+           var result = not original;
+           result = not result;
+           accept(result)
+       } is true = packet else { return false; };
+       item.ready
+   }
+   ```
 
+   Local scalar declarations, nested blocks, branches, scalar calls, and assignments to variables declared **within that block** are supported. Local bindings live only inside the block, never survive candidate failure, and are never replayed to construct cleanup plans. Observation blocks currently forbid writing outer variables, creating live data-pointer bindings, consuming candidate owners, or returning from the enclosing function. Private pointer-free resources created inside the block may be constructed and delivered when both calls and drops are proven non-rejectable.
 
-候选计算也可以用块组织局部步骤：
+2. **Expression parsing and owned temporaries in guards:**
+   - Struct construction and field/method access inside guards parse as ordinary expressions (e.g., `_ if Probe { flag: value }.flag`) without extra parentheses—across `match`, `let ... else`, `if ... is`, and `inline for` filters—while preserving outer `{` and `do` boundaries.
+   - Direct guard calls may construct and pass owned temporary arguments without wrapping in `do`:
+
+     ```flurry
+     struct Probe { flag: bool }
+
+     fn inspect(probe: Probe) -> bool { probe.flag }
+
+     fn choose(value: bool) -> bool {
+         value match {
+             _ if inspect(Probe { flag: value }) => true,
+             _ => false,
+         }
+     }
+     ```
+
+   - Temporary aggregate projections (`make_probe().flag`, `inspect_bool(make_probe().flag)`, `make_flag().as(bool)`, `make_choice()'tag_name`) retain full temporary ownership and cleanup responsibility: projecting a scalar field, unwrapping a newtype, or reading an enum's `'tag_name` never erases cleanup of the temporary owner.
+   - Compound conditions such as `left().flag and right().flag` treat the whole guard as a single full expression: if `left().flag` is `false`, `right()` is never called; when both evaluate, both observations complete first, temporaries drop in reverse construction order, and control then enters the selected branch (identical both with and without `do`, before and after inlining).
+   - Wrapping and unwrapping an existing non-`Copy` binding cannot launder `Copy` or bypass candidate-failure preservation; moving the candidate subject or an external owner into a guard argument is always rejected, even if the guard returns `true`.
+   - Any factory, callee, or destructor that may reject is rejected under rollbackable observation guards; memory summary construction records call rejection facts but never overrides resource-check rejections.
+
+   **Worked Trace: Full-Expression Temporary Cleanup Order in Guards**
+
+   Consider a compound guard `_ if left().flag and right().flag => enter_arm()`:
+
+   | Case | Step 1 | Step 2 | Step 3 | Step 4 |
+   |------|--------|--------|--------|--------|
+   | `left().flag == false` | Construct `tmp_left = left()`; read `tmp_left.flag` (`false`) | Short-circuit: `right()` is **never called** | Drop `tmp_left` at full-expression boundary | Guard fails; proceed to next arm |
+   | `left().flag == true`, `right().flag == true` | Construct `tmp_left = left()`; read `tmp_left.flag` (`true`) | Construct `tmp_right = right()`; read `tmp_right.flag` (`true`) | Drop `tmp_right`, then drop `tmp_left` (reverse construction order) | Commit arm and execute `enter_arm()` |
+   | `left().flag == true`, `right().flag == false` | Construct `tmp_left = left()`; read `tmp_left.flag` (`true`) | Construct `tmp_right = right()`; read `tmp_right.flag` (`false`) | Drop `tmp_right`, then drop `tmp_left` | Guard fails; proceed to next arm |
+
+   ```flurry
+   newtype Flag = bool;
+   enum Choice { alpha(u32), beta(u32) }
+
+   fn make_flag() -> Flag { true.as(Flag) }
+   fn make_choice() -> Choice { Choice.alpha(1u32) }
+
+   -- Valid: temporary owners from factories are observed via `.as(bool)` and `'tag_name`,
+   -- then dropped deterministically at the guard's full-expression boundary.
+   fn observe_temporaries(input: u32) -> bool {
+       input match {
+           _ if make_flag().as(bool) and make_choice()'tag_name == "alpha" => true,
+           _ => false,
+       }
+   }
+
+   -- Rejected: wrapping an existing affine binding into a temporary cannot launder Copy
+   -- fn bad_launder(packet: Packet<T>) -> bool where T {
+   --     packet match {
+   --         p if inspect(Wrap { inner: p }) => true, -- static error: moves candidate `p`
+   --         _ => false,
+   --     }
+   -- }
+   ```
+
+3. **`Copy` code values, factories, inner `match`, and local patterns in observations:**
+   Observation blocks and guards may store, mutate (locally), and call `Copy` code values whose target identities are statically known (if branches merge multiple targets, every target must satisfy the non-rejectable observation contract):
+
+   ```flurry
+   trait Copy {}
+   typealias Action = fn(bool) -> bool;
+   impl Copy for Action {}
+
+   fn invert(value: bool) -> bool { not value }
+   fn produce() -> Action { invert }
+
+   fn inspect_code() -> bool {
+       false match {
+           _ and produce() is action if action(false) => action(false),
+           _ => false,
+       }
+   }
+   ```
+
+   Code identities may also flow directly from factory calls (`produce()(false)`), higher-order arguments, conditional expressions, inner `match` expressions, or irrefutable local `let` patterns inside `do`:
+
+   ```flurry
+   fn unchanged(value: bool) -> bool { value }
+
+   fn inspect_choice(flag: bool) -> bool {
+       false match {
+           _ and (flag match {
+               true => produce(),
+               false => unchanged,
+           }) is action if action(false) => true,
+           _ => false,
+       }
+   }
+
+   fn inspect_local_pattern() -> bool {
+       false match {
+           _ and do {
+               let _ and produce() is action = false;
+               action
+           } is next => next(false),
+       }
+   }
+   ```
+
+   Both the factory and the returned target are verified for non-rejectability. Temporary callables clean up at the observation expression boundary without re-executing the factory. Ordinary `let ... else` retains already-executed pattern-computation and guard records even when the guard is always `false`.
+
+4. **Default arguments in observation calls:**
+   Observation calls may omit scalar or `Copy` code parameters with valid defaults. Explicit arguments evaluate first in the caller's environment; omitted defaults then evaluate in **parameter declaration order** in an isolated parameter environment with access only to already-prepared parameters:
+
+   ```flurry
+   fn opposite(value: bool) -> bool { not value }
+   fn select(value: bool,
+             .second: bool = opposite(value),
+             .third: bool = opposite(second)) -> bool {
+       third
+   }
+
+   fn inspect_defaults() -> bool {
+       false match {
+           _ if select(true) => true,
+           _ => false,
+       }
+   }
+   ```
+
+   Supplying `.second` explicitly skips its default expression so `.third` observes the supplied argument. Default expressions must pass P3 checks, the target call is checked independently for rejectability, and a skipped default callback's known identity never transfers to an explicitly passed unknown callback.
+
+   | Call in Guard | Evaluation Sequence | Callback / Purity Checking |
+   |---------------|---------------------|----------------------------|
+   | `select(true)` | 1. Prepare `value = true`<br>2. Eval `.second = opposite(true)` (`false`)<br>3. Eval `.third = opposite(false)` (`true`)<br>4. Call `select` | Each default checked for P3; `select` checked separately for rejectability |
+   | `select(true, .second = true)` | 1. Prepare `value = true`, `.second = true` in caller env<br>2. Skip `.second` default<br>3. Eval `.third = opposite(true)` (`false`)<br>4. Call `select` | Skipped default's evidence is never inherited by explicit argument |
+
+5. **Preserving earlier field computations when later fields fail:**
+
+   ```flurry
+   struct Pair { left: bool, right: bool }
+
+   fn inspect_pair(gate: *bool) -> bool {
+       Pair { left: true, right: true } match {
+           { left: _ and gate.* is _, right: false } => false,
+           _ => true,
+       }
+   }
+   ```
+
+   Even though `right: false` fails, `gate.*` has already executed before reaching `right`; the compiler must preserve the memory-safety obligation of that read (likewise across enum tag mismatches, scrutinees saved in locals, and guard failures). Provably dead arm bodies may be pruned, and pure structural matches with no computation steps may prune based on definite later-field mismatches.
+
+   **Comparison: Field Computation Preservation vs. Pure Structural Pruning**
+
+   ```flurry
+   -- Case A (computation present in earlier field): `gate.*` MUST remain checked for
+   -- pointer validity and memory effects even though `right: false` guarantees mismatch.
+   -- The arm body (`false`) may be pruned as unreachable, but the read obligation stays.
+
+   -- Case B (pure structural match with no field computations):
+   fn pure_prunable() -> bool {
+       Pair { left: true, right: true } match {
+           { left: true, right: false } => false, -- provably unreachable with zero side effects
+           _ => true,
+       }
+   }
+   ```
+
+6. **Multi-position `Copy` extraction in `or` without `as`:**
+
+   ```flurry
+   enum Signal where T {
+       left(bool, T),
+       right(T, bool),
+   }
+
+   fn enabled(value: Signal<T>) -> bool where T {
+       value match {
+           .left(flag, _) or .right(_, flag) => flag,
+       }
+   }
+   ```
+
+   When every exported binding is `Copy`, `or` candidates may copy from distinct payload slots without an outer `as`. The compiler checks each candidate independently and merges pointer provenance, callback evidence, and liveness per binding without conflating one candidate's provenance with all others. The intact scrutinee survives to its cleanup boundary without splitting into multiple residual layouts (while affine payloads continue to use the conditional-move residual cleanup plans described above).
+
+#### Observation-Phase Capability Matrix (Guards, `do { ... }` Blocks, and `and ... is`)
+
+The table below summarizes which operations are currently accepted vs. explicitly rejected inside rollbackable candidate observations (guards, observation blocks, and sequential `and ... is` expressions):
+
+| Operation Inside Candidate Observation | Status | Normative / Implementation Reason |
+|----------------------------------------|--------|-----------------------------------|
+| Reading/copying scalar fields of uncommitted bindings | **Allowed** | Leaves scrutinee intact for subsequent candidates |
+| Calling direct / instantiated functions with scalar or `Copy` code args & results | **Allowed** | Must be non-rejectable; evaluated once without replay |
+| Passing read-only pointer args with known provenance | **Allowed** | Checked against callee memory summary (no caller writes, no unverified drop, no spec rejection) |
+| Constructing owned pointer-free temporaries (`Probe { flag: value }`, `make_probe().flag`, `make_flag().as(bool)`, `make_choice()'tag_name`) | **Allowed** | Full temporary ownership & reverse-order drop preserved across `and`/`or` full expressions |
+| Local `let` / `var` scalar or `Copy` code bindings & assignments inside `do { ... }` | **Allowed** | Strictly block-private; discarded cleanly on candidate failure |
+| Default scalar / `Copy` code arguments in observation calls | **Allowed** | Explicit args evaluated first; defaults in parameter declaration order (P3 checked) |
+| Inner `match` and irrefutable local `let` patterns over scalars / `Copy` code | **Allowed** | Evaluated in own binding scope without leaking outer mutations |
+| Moving the candidate scrutinee or an external owner into a guard call | **Rejected** | Would invalidate the scrutinee if the guard returns `false` (rejected even if guard returns `true`) |
+| Writing an external `var` or mutating caller memory via pointer | **Rejected** | Violates rollbackable observation; conditional address selection cannot hide writes |
+| Returning (`return`) from enclosing function inside an observation `do { ... }` block | **Rejected** | Requires full candidate failure-path transaction |
+| Invoking an unknown callback, capturing closure, or potentially rejectable factory/callee/destructor | **Rejected** | Implementation boundary awaiting general candidate failure-path transactions |
+| Wrapping & unwrapping a non-`Copy` outer binding in a temporary | **Rejected** | Temporary wrapper never launders `Copy` |
+| Forward-referencing a later-declared struct field written earlier in source (`{ second: b, first: (a if b) }`) | **Rejected** | Struct fields execute in declaration order, not source order |
+
+#### Callable-Bearing Enum Provenance in Memory Summaries
+
+When aggregates store function pointers or closures inside `enum` variants and are destructured via `match`, `or`, or `let ... else`, the memory solver tracks exact variant-qualified provenance:
+
+| Provenance Case | Representation in Summary | Safety Guarantee |
+|-----------------|---------------------------|------------------|
+| Inactive variant field | `(absent-variant)` | Proven absent by construction or verified enum tag; never masks an unknown callback |
+| Active variant with known named function / fixed closure | Exact callable identity at `(variant, field_index)` | Call site verifies read/write footprint and return aliases against real owners |
+| Closure replacing its captured enum with another fixed-callback variant | Union of initial inactive-payload facts + reachable fixed callback identities | Runtime invokes only the active variant; summary conservatively covers all reachable callbacks |
+| Dynamic callback supplied by a call argument replacing captured variant | Requires explicit environment state-transition contract | Not treated as a reusable fixed definition across calls |
+| Recoverable `Copy` capture in a recursive factory returning an updatable closure | Fixed-point-checked cross-call candidate set | Reconstructs code evidence without reverting an already-executed closure to its initial state |
+| Fixed definition capturing a pure-data enum | Tag and field values abstracted as runtime data | Every possible read target remains accounted for in the summary |
+
+---
+
+### Anonymous Struct Field Patterns
+
+Anonymous structs produced by attribute/property collection (`...properties: T`) can be destructured by field name in any order. Omitted fields are ignored, and field moves plus residual cleanup obey standard ownership rules:
 
 ```flurry
-fn inspect_block(packet: Packet<T>) -> bool where T {
-    let item and do {
-        let original = item.ready;
-        var result = not original;
-        result = not result;
-        accept(result)
-    } is true = packet else { return false; };
-    item.ready
-}
-```
-
-块中的标量绑定只在块内有效；块结束后，中间值由后续模式接收。局部声明、嵌套块、分支、标量调用和当前块局部变量的赋值已接通。失败候选不会留下这些局部变量；后续候选执行自己的计算，不会为了构造清理计划而重放前一候选的步骤。当前不允许这种观察块写入外部变量、建立活动数据指针绑定、消费候选所有者或向外层 return；这些操作需要一般候选事务承担失败路径责任。块内私有的无指针资源可建立并交付，前提是调用与清理均有不拒绝依据。
-
-guard 内的构造和属性调用按普通表达式解析，例如 `_ if Probe { flag: value }.flag`，无需为避免被当作模式而额外加括号。这也适用于 let-else、if-is 的 guard 和 inline for 的过滤条件。解析仍保留外层语句的大括号边界及 if-is 的 `do` 分隔符；确有边界歧义时可用括号明确表达式范围。
-
-guard 的直接调用也可交付本次表达式构造的拥有型实参，不要求额外包一层 `do`：
-
-~~~flurry
-struct Probe { flag: bool }
-
-fn inspect(probe: Probe) -> bool { probe.flag }
-
-fn choose(value: bool) -> bool {
-    value match {
-        _ if inspect(Probe { flag: value }) => true,
-        _ => false,
-    }
-}
-~~~
-
-临时聚合结果的字段也可以直接用于观察，例如 `make_probe().flag` 或 `inspect_bool(make_probe().flag)`。工厂结果仍有完整的 owner 和清理责任，取出标量字段不会删掉 owner。复合条件 `left().flag and right().flag` 按一个完整表达式保留临时责任：左侧为 false 时不调用 right；两侧均求值时，先完成两次观察，再按逆构造顺序清理，最后进入选定分支。直接写法与包在 `do` 中的写法、内联展开前后均保持这个顺序。
-
-相同的临时观察规则也覆盖 `make_flag().as(bool)` 和 `make_choice()'tag_name`。newtype 按既定转换规则交付表示值；读取枚举名称只取得名称，枚举载荷仍按临时 owner 的责任清理。它们嵌入 `and`／`or` 条件时继续保留完整表达式边界。临时包装不会授予外部绑定 Copy：对已有非 Copy 值先包装、再解包，仍不能绕过候选失败后必须保留该值的要求。
-
-实参可以是构造值、工厂结果、默认实参或其 tuple 包装。调用前完成普通实参准备，调用结束后按责任清理；guard 成功与失败都不会重放这些步骤。观察检查保护进入候选时已有的资源，因此不能将候选主语或外部拥有者移动进实参，即使 guard 最终返回 true。工厂、被调用目标及析构若可能拒绝，仍需一般失败路径契约，当前明确拒绝；内联展开前后遵守同一规则。
-
-这些标量调用和局部计算块也可用于 guard 的内存摘要。调用仍取得普通函数契约，参数中的指针读取计入足迹；块内赋值只允许修改该块声明的标量变量。摘要保留调用可能拒绝的事实，是否允许它出现在可回退候选中仍由资源检查决定，不能用摘要成功绕过失败路径检查。
-
-观察块还可建立和改写块内私有的 Copy 代码绑定。guard 可直接调用具有已知具名目标的 Copy 代码值；若分支合并了多个目标，每个目标都必须满足观察契约且不会拒绝。未知目标、带捕获环境的调用，以及尚未取得不拒绝依据的目标仍不能借这一入口绕过失败路径交付。
-
-```flurry
-trait Copy {}
-typealias Action = fn(bool) -> bool;
-impl Copy for Action {}
-
-fn invert(value: bool) -> bool { not value }
-fn produce() -> Action { invert }
-
-fn inspect_code() -> bool {
-    false match {
-        _ and produce() is action if action(false) => action(false),
-        _ => false
-    }
-}
-```
-
-这里先调用一次 `produce`，再在 guard 中调用一次返回的 `action`。守卫成功才执行分支体中的第二次 `action` 调用；失败时保留已经执行的观察及临时清理记录，撤销候选绑定后继续匹配。
-
-代码身份也可以来自工厂调用、条件表达式或局部块的结果。因此 guard 可以直接写 `produce()(false)`，也可以将 `produce()` 作为已知高阶函数的代码实参。检查使用实际结果的身份；工厂本身不拒绝，并不代表它返回的目标不会拒绝，两层都需检查。临时被调用值在本次观察表达式的边界完成清理，工厂不会因契约检查而再次执行。
-
-观察计算内部还可使用 `match` 选择标量或 Copy 代码结果。每个可达分支在自己的模式绑定环境中检查；内层失败候选的计算照常执行，成功分支才交付结果。例如，沿用上面的 `Action`、`produce` 和 `invert`：
-
-```flurry
-fn unchanged(value: bool) -> bool { value }
-
-fn inspect_choice(flag: bool) -> bool {
-    false match {
-        _ and (flag match {
-            true => produce(),
-            false => unchanged
-        }) is action if action(false) => true,
-        _ => false
-    }
-}
-```
-
-`flag` 为 true 时调用一次 `produce`，再调用它返回的 `invert`；为 false 时直接调用 `unchanged` 并进入外层兜底分支。内层 match 不允许借分支隐藏外部写入、拒绝或向外层返回。当前该观察入口的主语和结果限于内建标量及 Copy 代码值；带拥有型资源的主语仍需一般候选事务处理。
-
-观察块内还可使用无 `else` 的局部模式绑定，复用前端已经检查的不可失败性。模式计算的结果可以继续用于下一段计算或作为块结果交付：
-
-```flurry
-fn inspect_local_pattern() -> bool {
-    false match {
-        _ and do {
-            let _ and produce() is action = false;
-            action
-        } is next => next(false)
-    }
-}
-```
-
-这里的 `action` 只在观察块内存在，`next` 接收块交付的 Copy 代码。局部模式计算仍受观察规则约束，不能通过它写外部变量；观察块中的 `let-else` 及其向外层退出仍需一般失败路径契约。普通 `let-else` 已执行的模式计算和 guard 记录则必须保留，即使 guard 恒假，也不能连同成功绑定计划一起丢弃。
-
-观察调用可以省略具有合法默认值的标量或 Copy 代码参数。显式实参先在调用者环境中准备，默认值再按声明顺序在独立的形参环境中求值，只能读取已经准备好的参数：
-
-```flurry
-fn opposite(value: bool) -> bool { not value }
-fn select(value: bool,
-          .second: bool = opposite(value),
-          .third: bool = opposite(second)) -> bool {
-    third
-}
-
-fn inspect_defaults() -> bool {
-    false match {
-        _ if select(true) => true,
-        _ => false
-    }
-}
-```
-
-这里两次 `opposite` 按参数声明顺序各执行一次。显式指定 `.second` 会跳过它自己的默认表达式，`.third` 随后读取实际传入的值。默认值仍须通过 P3 检查；目标调用是否可能拒绝继续单独检查。默认回调的代码身份属于该次默认求值，显式传入未知回调时不能沿用被跳过默认值的依据。
-
-后续字段不匹配不能取消前面已经执行的计算模式。例如：
-
-```flurry
-struct Pair { left: bool, right: bool }
-
-fn inspect_pair(gate: *bool) -> bool {
-    Pair { left: true, right: true } match {
-        { left: _ and gate.* is _, right: false } => false,
-        _ => true,
-    }
-}
-```
-
-第一候选先读取 `gate.*`，随后 `right: false` 不匹配，最终进入第二候选。编译器仍须保留前一次读取的内存安全义务。这个顺序也适用于枚举标签不匹配、主语先保存到局部变量以及 guard 失败。已知不可能执行的分支体可以排除；纯结构匹配本身没有计算步骤时，也可利用后续字段的确定不匹配剪枝。
-
-所有导出绑定均可 Copy 时，普通 `or` 的候选也可以从不同位置复制，不要求外层 `as`：
-
-~~~flurry
-enum Signal where T {
-    left(bool, T),
-    right(T, bool),
-}
-
-fn enabled(value: Signal<T>) -> bool where T {
-    value match {
-        .left(flag, _) or .right(_, flag) => flag,
-    }
-}
-~~~
-
-这里两个 `flag` 的位置不同，但各自都是 bool 副本。当前实现分别检查候选，按对应绑定合并指针来源、回调信息及可用性；不会把一个候选的来源当成所有候选的来源。主语的实际变体及完整载荷保留到对应清理边界，因此不需要把父对象拆成两种残余布局。需要把整个主语另行交付时，仍可在外层加 `as whole`。仿射载荷使用前述条件移动与残余清理计划；不会沿用 Copy 路径来免除移动责任。
-
-### 匿名结构体的字段模式
-
-属性收集产生的匿名结构体也可以按字段名解构。模式中的字段顺序不必与构造顺序相同，省略字段不参与匹配；字段交付与剩余资源清理仍遵循普通移动规则。
-
-~~~flurry
 fn build(...properties: T) -> T where T { properties }
 
 fn read() -> bool {
-    let options = build {enabled: true, nested: build {value: false}};
-    let {nested: {value}, enabled} = options;
+    let options = build { enabled: true, nested: build { value: false } };
+    let { nested: { value }, enabled } = options;
     enabled and not value
 }
-~~~
+```
 
-嵌套字段可以继续使用字面量、绑定或其他模式。未知字段、重复字段以及未覆盖全部可能输入的 match 都会被拒绝。
+Nested fields support literals, bindings, and arbitrary sub-patterns. Referencing an unknown field, duplicating a field name, or leaving a `match` non-exhaustive is statically rejected:
 
-### 模式优先级与括号
+```flurry
+-- Valid: arbitrary field order, omitted fields, and nested literal matching
+fn check_nested_flag() -> bool {
+    let cfg = build { retries: 3u32, mode: .fast, nested: build { active: true } };
+    cfg match {
+        { nested: { active: true }, mode: .fast } => true,
+        _ => false,
+    }
+}
 
-优先级决定模式的组合范围，不决定 match 各个 arm 的尝试顺序。下表由紧到松排列；同一层连续出现时按从左到右接合，括号先建立一个完整子模式。
+-- Rejected 1: unknown field name in anonymous struct pattern
+-- let { nonexistent } = build { enabled: true };
 
-| 结合层次 | 形式 | 组合方式 |
-|---|---|---|
-| 名称投影 | E.variant | 先确定完整模式头 |
-| 应用 | P(...)、P{...}、E<...> | 先组成载荷或类型模式 |
-| 成功包装 | p?、p! | 作用于左侧已形成的模式 |
-| 选择 | p or q | 两侧分别检查，成功绑定须对应 |
-| 整体绑定 | p as name | 绑定左侧整个模式匹配的值 |
-| 守卫与顺序匹配 | p if expr、p and expr is q | 接在已经形成的左侧模式之后 |
+-- Rejected 2: duplicate field name in the same struct pattern
+-- let { enabled: a, enabled: b } = build { enabled: true };
 
-因此 1 or 2 as value 解释为 (1 or 2) as value；n? as whole 中 n 接收内部值，whole 接收整个成功的 option。守卫后面的 expr 按表达式规则解析，不能把其中的 and、or 当成模式选择。
+-- Rejected 3: non-exhaustive match on anonymous struct boolean field
+-- build { enabled: true } match {
+--     { enabled: true } => 1,
+-- }
+```
 
-前缀 not、error、ref、async 取得当前范围内其后的完整模式。范围端点同样按当前语法边界读取；范围与其他组合相接时，用括号明确完整范围，例如 (10..20) as value、(10..20) or 30。前缀或范围不能仅凭“看起来像表达式运算符”套用表达式的结合方式。
+### Summary of `let ... else` / `var ... else` Edge Cases
 
-括号划定模式的范围，与表达式分组作用相同。它不新增解构层：
+When destructuring with `let` or `var` plus an `else` clause:
 
-| 形式 | 含义 |
-|---|---|
-| (p) | 以 p 匹配原值 |
-| (p,) | 单元素元组模式 |
-| (p, q) | 两元素元组模式 |
-| () | unit 模式 |
+1. **Divergence requirement:** The `else` block must have type `never` (via `return`, `break`, `continue`, or a diverging call). Reaching the end of the `else` block normally is a static error.
+2. **Binding scope isolation:** Bindings introduced by `pattern` are visible **only after** the `let ... else` statement—never inside the initializer expression and never inside the `else` block itself.
+3. **Affine preservation on failure:** If the refutable pattern fails, any partial tentative bindings are rolled back and the scrutinee drops cleanly before (or as part of) entering the `else` block; the `else` block observes the pre-match lexical environment.
+4. **Loop integration:** Inside a `for` or `while` loop, `else { continue; }` or `else { break outer; }` provides a concise, zero-nesting filter without creating extra indented blocks:
 
-例如 (1 or 2)? 将选择放在 option 内部；1? or 2? 分别匹配两个存在分支。not (1 or 2) 否定整组选择，而 (not 1) or 2 把否定限制在第一支。
+```flurry
+fn sum_valid_ports(entries: List<?u16>) -> u32 {
+    var total: u32 = 0u32;
+    for entry in entries {
+        let port? = entry else { continue; }
+        total += port.as(u32);
+    }
+    total
+}
+```
 
-`not` 也可观察仅含受支持标量字段的结构体和 enum，包含它们的嵌套组合。例如：
+---
+
+### Pattern Precedence, Grouping Parentheses, and Negation (`not`)
+
+Pattern precedence defines the **syntactic grouping scope** of pattern combinators; it does **not** alter the top-to-bottom evaluation order of `match` arms. The table below lists binding tightness from **tightest (top)** to **loosest (bottom)**. Adjacent operators at the same precedence level associate left-to-right, and parentheses `(...)` always form a complete inner sub-pattern first.
+
+| Tightness Level | Forms | Grouping Rule |
+|-----------------|-------|---------------|
+| 1. Name projection | `E.variant` | Forms the complete pattern head first |
+| 2. Application | `P(...)`, `P{...}`, `E<...>` | Binds payload or type arguments to the head |
+| 3. Success wrappers | `p?`, `p!` | Applies to the already-formed pattern on the left |
+| 4. Alternative choice | `p or q` | Checks each side independently; exported bindings must match |
+| 5. Whole binding | `p as name` | Binds the entire value matched by the left-hand pattern |
+| 6. Guards & sequential match | `p if expr`, `p and expr is q` | Attaches after the complete left-hand pattern |
+
+Concrete grouping consequences:
+
+- `1 or 2 as value` parses as `(1 or 2) as value`.
+- `n? as whole` binds the unwrapped payload to `n` and the entire present optional `?T` to `whole`.
+- Inside `p if expr`, `expr` is parsed under **expression rules**, so boolean `and` / `or` inside `expr` are never parsed as pattern-level `or` or `and ... is`.
+
+#### Prefix Patterns and Ranges
+
+- Prefix pattern operators—`not`, `error`, `ref`, and `async`—capture the complete pattern following them within the current syntactic scope.
+- Range endpoints likewise respect the current grammar boundary. Whenever a range pattern is combined with `as`, `or`, or another combinator, **use parentheses explicitly** to delimit the range: `(10..20) as value`, `(10..20) or 30`.
+- Neither prefix patterns nor range patterns inherit expression-operator precedence merely because they share spellings with expression operators.
+
+#### Grouping Parentheses vs. Tuples and Unit
+
+Parentheses delimit pattern scope just like expression grouping and do **not** introduce an extra destructuring layer:
+
+| Form | Meaning |
+|------|---------|
+| `(p)` | Groups `p` to match the original value directly (no tuple unwrapping) |
+| `(p,)` | 1-element tuple pattern |
+| `(p, q)` | 2-element tuple pattern |
+| `()` | Unit (`void`) pattern |
+
+Grouping contrasts:
+- `(1 or 2)?` places the choice *inside* the optional payload; `1? or 2?` matches two separate present-optional alternatives.
+- `not (1 or 2)` negates the entire alternation; `(not 1) or 2` restricts negation strictly to the first alternative.
+- Grouping parentheses **never legalize** an otherwise invalid pattern—for example, wrapping incompatible `or` bindings in parentheses is still rejected.
+
+#### Precedence and Grouping Disambiguation Table
+
+| Written Pattern | Effective Grouping | Explanation |
+|-----------------|--------------------|-------------|
+| `1 or 2 as value` | `(1 or 2) as value` | `or` binds tighter than `as` |
+| `n? as whole` | `(n?) as whole` | `?` binds tighter than `as`; `n` gets payload, `whole` gets `?T` |
+| `(1 or 2)?` | Choice inside `?` | Matches present optional whose payload is `1` or `2` |
+| `1? or 2?` | `(1?) or (2?)` | Choice between two present-optional patterns |
+| `not (1 or 2)` | Negation of whole choice | Rejects both `1` and `2` |
+| `(not 1) or 2` | Choice of negated `1` and `2` | Matches everything except `1` (note `2` is already accepted by `not 1`) |
+| `p or q if cond` | `(p or q) if cond` | Outer guard attaches after `or`; failing `cond` does NOT retry `q` |
+| `(p if c1) or (q if c2)` | Inner guards per candidate | Failing `c1` rolls back `p` and tries `q` |
+| `(10..20) as n` | Grouped range with `as` | Parentheses explicitly delimit range before `as` |
+| `p if a and b` | `p if (a and b)` | Guard expression uses expression precedence, not pattern `and is` |
+| `(p)` vs. `(p,)` | Direct grouping vs. 1-tuple | Trailing comma creates a 1-element tuple pattern |
+
+#### Negation (`not`) Over Scalar Aggregates and Exhaustiveness Complements
+
+`not` may observe structs and enums whose fields are supported scalars (including nested combinations):
 
 ```flurry
 struct Flag { value: bool }
@@ -538,53 +969,133 @@ fn is_not_ready(state: State) -> bool {
 }
 ```
 
-取反先完成内部候选匹配，包含标签检查和 guard，再反转结果；内部绑定不向成功的外层候选导出。执行仍须为被观察的 State 和 Flag 提供 Copy 依据，并递归检查清理责任；类型结构可观察本身不构成 Copy 证明。含指针字段的聚合仍不属于当前取反实现的支持范围。泛型字段可使用当前作用域中已证明的类型等式，但不会展开 normal-form 头以寻找字段类型。
+Normative rules for `not` and complement proofs:
 
-上例两个互补分支可证明穷尽。覆盖分析支持布尔字段、空载荷以及 tuple、结构体和 enum 的嵌套构造模式，也可对这些模式的 `or` 求补集，保留字段之间的对应关系。该转换只服务于覆盖证明，运行时仍执行原来的候选和 guard。未知 guard、提取器调用及当前不能精确求补的结构不会被当成“不匹配”再取反；分析预算耗尽时返回 Unknown，不因此接纳缺少覆盖的 match。
+1. **Evaluation and binding isolation:** `not pat` executes the complete inner candidate match (including discriminant checks and guards) and then inverts the boolean outcome. Bindings introduced inside `pat` are **never** exported to the enclosing pattern.
+2. **Ownership and `Copy` obligations:** Execution still requires `Copy` evidence for the observed `State` and `Flag` and recursively checks drop obligations; structural observability alone never confers `Copy`. Aggregates containing pointer fields are outside the current `not`-pattern implementation scope. Generic fields may leverage proved type equalities in scope, without unfolding normal-form heads to hunt for field types.
+3. **Exact complement proofs across domains:**
+   - **Booleans, empty payloads, tuples, structs, enums, and `or`:** The coverage analyzer computes exact complements across nested constructors and `or` alternatives while preserving cross-field correlations. This transformation serves static coverage proofs only—runtime still executes the original candidates and guards in source order and stops at the first matching `or` alternative. Unknown guards, extractor calls, and uncomplementable structures are never treated as "non-matching" to invert; budget exhaustion returns `Unknown` and never accepts an incomplete `match`.
+   - **Candidate-local boolean guards and local scalar mutation:** Guards such as `not .ready({ value: flag if flag })` and `.ready({ value: flag if flag })` are proved complementary; on `bool`, `flag if flag` and `flag if not flag` exhaust both values. Guard blocks on `bool`, integers, `char`, exact `Float`, `f32`, and `f64` may declare and update local scalar variables (e.g., `x if do { var selected = x < 10; selected = not selected; selected }`), preserving snapshots saved prior to reassignment while excluding writes to external bindings or projected memory places. Calling an unknown function and subsequently overwriting its local result **never** erases the fact that the unknown call executes, and therefore never produces a coverage proof.
+   - **Integer and `char` intervals:** Patterns such as `not (.number(-5..=5) or .letter('a'..='z'))` complement exact interval regions. Complementing requires an **exact** matched region—conservative positive-only coverage cannot be inverted. Range checks use candidate-local subject observations without exporting internal temporary bindings, so multiple range arms under `or` need not align internal temporaries. Guards reading external variables or calling unknown functions still require a fallback branch.
+   - **Floating-point fields:** Exact compile-time `Float` keeps exact endpoints, while `f32`/`f64` retain the unordered `NaN` class and merge `+0.0`/`-0.0` in comparisons. Consequently, `not .some(0.0..1.0)` accepts `.some(NaN)` and cannot be rewritten into the union of two reversed comparisons. A `NaN` literal pattern matches nothing, so its complement must still include `NaN`. Self-equality, non-self-equality, and unknown guards check the entire floating-point domain identically whether top-level or nested inside an enum.
+   - **Open `Symbol` domain:** The complement of a `Symbol` pattern always includes **all symbols not listed in source**. For instance, `not (.some(.red) or .some(.blue))` matches other enum variants *and* `.some(.green)` and every other symbol name. The analyzer always retains an explicit "other symbols" equivalence class, so listing finitely many symbol literals never exhausts `Symbol`. Self-contained symbol-comparison guards complement accurately; guards depending on external variables or unknown calls do not currently provide aggregate complement evidence.
+   - **Error-qualified results (`!Errors T`):**
 
-布尔字段的候选局部 guard 也可精确分析。例如 `not .ready({ value: flag if flag })` 与 `.ready({ value: flag if flag })` 互补；直接匹配 bool 时，`flag if flag` 与 `flag if not flag` 穷尽两个值。分析支持布尔等值和逻辑组合，但不能用外部变量或未知函数调用代替候选自身的证据。即使覆盖已经证明，运行时仍按源码顺序执行 guard，并在某个 `or` 候选成功后停止尝试后续候选。
+     ```flurry
+     enum Failure { bad(bool) }
+     typealias Outcome = ![Failure] bool;
 
-布尔、整数和字符的 guard 块还可以在块内声明并更新局部标量，例如 `x if do { var selected = x < 10; selected = not selected; selected }`。覆盖分析保留赋值前已保存的值，并按赋值后的状态检查结果；它不把对外部绑定或投影位置的写入视为可证明的局部计算，未知调用也不会因先赋给局部变量而获得证据。
+     fn not_bad(value: Outcome) -> bool {
+         value match {
+             not (error .bad(true)) => true,
+             error .bad(true) => false,
+         }
+     }
+     ```
 
-精确 Float、f32 和 f64 的 guard 块使用相同的局部赋值规则。浮点阈值与布尔判断均可保存后更新；f32/f64 的比较仍保留 NaN 和正负零语义。先调用未知函数再覆盖其结果，不会消除必须执行该调用的事实，因而不能借后续赋值制造精确覆盖证据。
+     Here, `not (error .bad(true))` accepts every success value (`true!`, `false!`) as well as `error Failure.bad(false)`, while `not true!` accepts `false!` and every error branch. Coverage analysis preserves full distinct error type identities (e.g., `Failure<bool>` and `Failure<u8>` are never merged) and supports `void` success payloads. These matching rules leave error and algebraic effect ABIs completely separate. Runtime execution still requires `Copy` evidence for the result aggregate and its non-builtin payloads, and checks drop obligations across **all** branches (never skipping inactive payload checks based on the matched tag).
 
-整数和字符字段也可使用已有区间分析，例如 `not (.number(-5..=5) or .letter('a'..='z'))` 与括号内的原模式共同覆盖对应 enum。求补必须先取得精确的字段匹配区域；仅有保守的正向覆盖估计时，不能反转它。范围检查使用候选局部的主语观察，不导出内部临时绑定，因此多个范围分支的 `or` 不要求这些临时绑定相同。读取外部变量或调用未知函数的 guard 仍需额外的覆盖分支。
+#### Domain-by-Domain Complement (`not`) Coverage Summary
 
-浮点字段沿用各自的分析域：精确 comptime Float 保留精确端点，f32/f64 保留 NaN 的无序类别并将正负零视为同一个相等类。例如 `not .some(0.0..1.0)` 接纳载荷为 NaN 的 `.some`，不能改写成两个反向比较的并集。NaN 字面量模式本身不匹配任何值；对它求补也不能遗漏 NaN。自相等、非自相等或未知 guard 仍按完整浮点域检查，不因嵌在 enum 里就获得额外的覆盖证据。
+| Domain | Complement Behavior (`not pat`) | Exhaustiveness Caveats |
+|--------|----------------------------------|------------------------|
+| `bool` | Exact boolean complement | Supports candidate-local guards (`flag if flag` vs. `flag if not flag`) |
+| Fixed integers / `char` | Exact complement of finite interval unions | Requires exact inner region; conservative positive coverage cannot be inverted |
+| Exact `comptime Float` | Exact interval complement | Preserves exact endpoints; no `NaN` |
+| `f32` / `f64` | Complement over ordered intervals **plus** `NaN` class | `not (0.0..1.0)` includes `NaN`; `NaN` literal matches nothing |
+| `Symbol` | Complement always retains an explicit `"other symbols"` class | Open domain: listing finitely many symbols never exhausts `Symbol` |
+| `BitVec<W>` | Exact bit-region complement (including zero-width & multi-word) | Unknown guards cannot be inverted; `BitVec` `and`/`or` never short-circuit |
+| Scalar-only `Tuple` / `struct` / `enum` | Structural product/sum complement preserving cross-field correlations | Requires `Copy` & recursive drop checks; pointer fields not supported in `not` |
+| `!Errors T` | Preserves success branch (including `void`) + distinct full error type identities | Distinct generic instantiations (`Failure<bool>` vs. `Failure<u8>`) never merge |
 
-Symbol 字段的补集包含未在源码中列出的符号。例如 `not (.some(.red) or .some(.blue))` 不仅匹配其他 enum 变体，也匹配 `.some(.green)` 以及其他名字。分析始终保留“其他符号”的相等类；仅列出几个 Symbol 字面量不会穷尽开放的 Symbol 域。自包含的符号比较 guard 可以精确求补，依赖外部变量或未知调用的字段 guard 当前不提供这种聚合补集证据。
-
-错误结果也保留成功与错误分支的区别：
+#### Concrete Examples of Exact Complement Proofs Across Domains
 
 ```flurry
-enum Failure { bad(bool) }
-typealias Outcome = ![Failure] bool;
+-- 1. Integer and char interval complement inside an enum
+enum Token {
+    number(i32),
+    letter(char),
+}
 
-fn not_bad(value: Outcome) -> bool {
-    value match {
-        not (error .bad(true)) => true,
-        error .bad(true) => false,
+fn outside_small_token(tok: Token) -> bool {
+    tok match {
+        not (.number(-5..=5) or .letter('a'..='z')) => true,
+        .number(-5..=5) or .letter('a'..='z') => false,
+    }
+}
+
+-- 2. Floating-point enum complement: `not .some(0.0..1.0)` accepts `.some(f64.NaN)`
+enum MaybeFloat {
+    none,
+    some(f64),
+}
+
+fn outside_unit_float(v: MaybeFloat) -> bool {
+    v match {
+        not .some(0.0..1.0) => true,
+        .some(0.0..1.0) => false,
+    }
+}
+
+-- 3. Open Symbol domain complement: retains an explicit "other symbols" class
+enum TaggedSym {
+    empty,
+    some(Symbol),
+}
+
+fn not_red_or_blue(v: TaggedSym) -> bool {
+    v match {
+        not (.some(.red) or .some(.blue)) => true, -- matches .empty, .some(.green), etc.
+        .some(.red) or .some(.blue) => false,
+    }
+}
+
+-- 4. Guard block with local scalar reassignment preserving pre-update snapshot
+fn flipped_range_check(x: i32) -> bool {
+    x match {
+        v if do {
+            var selected = v < 10;
+            selected = not selected;
+            selected
+        } => true,
+        v if v < 10 => false,
+    }
+}
+
+-- 5. Error-qualified type with `void` success payload and distinct generic error types
+enum GenericErr where T { Code(T) }
+
+fn classify_void_outcome(res: ![GenericErr<bool>, GenericErr<u8>] void) -> u8 {
+    res match {
+        not ()! => 1u8, -- matches every GenericErr<bool> and GenericErr<u8> branch
+        ()! => 0u8,     -- matches the void success branch
     }
 }
 ```
 
-第一个分支接纳成功结果和 `error Failure.bad(false)`。`not true!` 则接纳成功值 false 以及所有错误分支。覆盖分析逐一保留完整错误类型身份，例如 `Failure<bool>` 与 `Failure<u8>` 不能合并；成功载荷为 void 时同样可以匹配和取反。这些是错误结果的分支规则，不改变错误与代数效应各自的 ABI。执行仍要求结果聚合及其非内建载荷具有 Copy 依据，并检查所有分支的清理责任，不能根据当前选中的标签跳过其他载荷的检查。
+Notice in example 5 that `GenericErr<bool>` and `GenericErr<u8>` retain completely distinct error type identities in coverage analysis—matching `error GenericErr.Code(true)` never covers `GenericErr<u8>`, and `not ()!` cleanly complements the `void` success branch across the entire error row.
 
-括号只改变分组，不能使原本不合法的模式绑定变合法。例如 or 的两支导出不兼容绑定时，加括号仍然拒绝。
+---
 
-### 与表达式对偶的模式
+### Expression-Dual Patterns (`?`, `!`, `error`)
 
-| 模式 | 对偶的表达式侧 |
-|------|----------------|
-| `pat?` | option 的消除 / 传播（`?`） |
-| `pat!` | 错误限定类型成功值一侧的消除 / 传播（`!`） |
-| `error pat` | 错误分支构造 `error expr` |
+Flurry maintains a direct visual and semantic duality between value-level constructors/eliminators and pattern-level destructuring:
 
-### 原位借用错误结果
+| Pattern Form | Dual Expression Form | Meaning in Pattern Position |
+|--------------|----------------------|-----------------------------|
+| `pat?` | Optional elimination / propagation (`expr?`) | Matches a present `?T` and matches its payload against `pat` |
+| `pat!` | Error-result success elimination / propagation (`expr!`) | Matches the success branch of `!Errors T` and matches its payload against `pat` |
+| `error pat` | Error construction (`error expr`) | Matches an error branch of `!Errors T` and matches the error payload against `pat` |
 
-运行时对 `*!E T` 直接使用成功或错误模式时，只观察一层指针所指的结果。
-`value!` 绑定活动成功载荷的地址 `*T`，`error err` 绑定所选错误载荷的地址 `*E`。
-多错误行按选中的具体错误类型确定指针类型。按值匹配的绑定规则保持不变。
+---
+
+### In-Place Borrowing of Error Results (`*!E T`)
+
+When a runtime match applies success (`value!`) or error (`error err`) patterns directly to a pointer to an error-qualified value (`*!E T` or `*![E1, E2, ...] T`), matching inspects **exactly one pointer indirection in place**:
+
+- `value!` binds `value` to `*T`, pointing directly to the active success payload in storage.
+- `error err` binds `err` to `*E` (or the pointer `*Ei` to the specifically matched error type in a multi-error row).
+- By-value matching on `!E T` retains its standard move/ownership binding rules unchanged.
 
 ```flurry
 enum ReadErr { Missing, }
@@ -597,17 +1108,74 @@ fn success(p: *!ReadErr i32) -> &p ?*i32 {
 }
 ```
 
-这两个分支都从原主语继承可达性和存活期。匹配只读取标签，不复制或移出载荷。
-可以经载荷指针更新其内容，替换整个错误结果会使先前取得的内部指针失效。
-不能经该指针移出非 `Copy` 的载荷，也不隐式穿透第二层指针。
+Memory-safety invariants for in-place `*!E T` matching:
 
-### 位向量模式
+1. **Inherited reachability and lifetime:** Both `value` and `err` inherit their reachability set and lifetime directly from `p`.
+2. **Tag-only read:** Matching reads only the discriminant tag; it neither copies nor moves the payload.
+3. **In-place mutation and invalidation:** Callers may mutate the active payload through the bound pointer, but overwriting the entire error result (`p.* = ...`) invalidates any previously obtained inner payload pointer.
+4. **No moving non-`Copy` payloads and no double dereference:** You cannot move a non-`Copy` payload out through the borrowed pointer, and matching never implicitly strips a second pointer layer (`**!E T`).
 
-仅适用于 `BitVec`。见 [位向量模式](bitvec.md)。
+#### Multi-Error Rows and Explicit Rejections for `*!E T`
 
-### `case` 定义的自定义模式
+When matching a pointer to a multi-error row `*![ReadErr, DecodeErr] Buffer`, each error arm binds a pointer to the specifically selected error type:
 
-在类型或 `impl` 体中声明：
+```flurry
+enum DecodeErr { BadChecksum, Truncated }
+
+fn inspect_multi_in_place(p: *![ReadErr, DecodeErr] i32) -> i32 {
+    p match {
+        val! => {
+            -- Valid: in-place mutation through `*i32` without moving out of `p`
+            val.* = val.* + 1;
+            val.*
+        },
+        error ReadErr.Missing as r => -1,       -- `r` has type `*ReadErr`
+        error DecodeErr.BadChecksum as d => -2, -- `d` has type `*DecodeErr`
+        error DecodeErr.Truncated as d => -3,   -- `d` has type `*DecodeErr`
+    }
+}
+```
+
+```flurry
+-- Rejected 1: moving a non-Copy payload out through a borrowed `*T`
+-- fn bad_move_out(p: *!ReadErr Handle) -> ?Handle {
+--     p match {
+--         h! => h.*, -- static error: cannot move affine `Handle` out of `*Handle`
+--         error _ => null,
+--     }
+-- }
+
+-- Rejected 2: overwriting `*p` invalidates the borrowed inner payload pointer
+-- fn bad_invalidate(p: *!ReadErr i32) -> i32 {
+--     p match {
+--         val! => {
+--             p.* = error ReadErr.Missing;
+--             val.* -- static error: `val` invalidated when whole `*!ReadErr i32` was replaced
+--         },
+--         error _ => 0,
+--     }
+-- }
+
+-- Rejected 3: no implicit penetration through a second pointer layer `**!ReadErr i32`
+-- fn bad_double_ptr(pp: **!ReadErr i32) -> i32 {
+--     pp match {
+--         val! => val.*, -- static error: must dereference one layer explicitly (`pp.* match { ... }`)
+--         error _ => 0,
+--     }
+-- }
+```
+
+---
+
+### BitVector Patterns
+
+BitVector patterns (`0b...`, `0o...`, `0x...`) slice contiguous bit ranges from `BitVec` values and cross-element layout enums. See [BitVector Patterns](bitvec.md).
+
+---
+
+### Custom Pattern Views via `case`
+
+Custom active/view patterns are declared inside a type or `impl` block with `case`:
 
 ```text
 case name(self_or_ref_self, ...) -> ReturnType
@@ -615,16 +1183,54 @@ where ...
 { ... }
 ```
 
-- 参数一般含 `self` 或 `*self`。
-- **返回类型写在签名上**；解构类 case 一般为 **option 包一层元组**（如 `?Tuple<...>`）：`null` 表示「本 case 不匹配」，有值则载荷供匹配臂绑定。
-- 匹配侧写作 `.name` 或 `.name(pat*)`，与符号 / 变体风格一致。
-- 未在模式中用到的字段，实现不必强制读取——这是用 `case` 做视图、而不是普通函数强行返回完整元组的原因之一。
-- **纯度**与**可分析性**各有分级，但本章不定义具体分级表（纯度细节见内存管理相关章节；可分析性的分级规则另行制订）。
+Normative rules:
 
-## 常见示例
+- **Receiver:** Typically takes `self` or `*self`.
+- **Explicit return type:** Written directly on the signature. Destructuring `case` views conventionally return an **optional tuple** (`?Tuple<...>`): returning `null` signals that the `case` did **not** match, whereas returning a present tuple supplies the extracted payloads to the arm's sub-patterns.
+- **Match-site syntax:** Invoked as `.name` or `.name(pat*)`, consistent with symbol and enum variant patterns.
+- **Selective field avoidance:** Fields ignored by the caller's pattern need not be materialized or read unconditionally—one of the primary motivations for dedicated `case` views rather than ordinary functions returning eager tuples.
+- **Purity and analyzability tiers:** Both purity and analyzability are stratified; purity details live in [Runtime Purity](../../resource-management/runtime-purity.md), while full analyzability tier tables are specified separately.
+
+#### Designing Pure and Efficient `case` Views
+
+Because `case` views participate in the same `pattern_automata` purity classification as built-in pattern protocols, annotating a read-only `*self` view with `^attrs.purity.p3` (or declaring a pointer-free by-value view `pure case`) allows the compiler to cache its observation across arms in a single `match`:
 
 ```flurry
--- 字面量 / 范围 / or / _
+struct HttpRequest {
+    method: str,
+    path: str,
+    content_length: usize,
+
+    ^attrs.purity.p3
+    pub case post_json(*self) -> ?Tuple<str, usize> {
+        if self.method.* == "POST" and self.content_length.* > 0 {
+            (self.path.*, self.content_length.*)
+        } else {
+            null
+        }
+    }
+}
+
+fn route(req: HttpRequest) -> str {
+    req match {
+        .post_json("/api/items", len) if len <= 4096 => "create_item",
+        .post_json("/api/items", _) => "payload_too_large",
+        .post_json(path, _) => path,
+        _ => "fallback",
+    }
+}
+```
+
+In `route`, because `post_json` is verified `P3`, `CompactViewCall` caches the result of `req.post_json()` once per `match` entry rather than recomputing it three separate times across the three `.post_json(...)` arms. Furthermore, on the second arm where `len` is matched by `_`, the compiler is not forced to materialize unused bindings.
+
+---
+
+## Common Examples
+
+### Literals, Ranges, `or`, Symbols, Enums, Structs, Lists, `as`, and Guards
+
+```flurry
+-- Literals, ranges, `or`, and wildcard `_`
 fn classify_score(score: i32) -> str {
     score match {
         100 => "perfect",
@@ -635,7 +1241,7 @@ fn classify_score(score: i32) -> str {
     }
 }
 
--- 符号与枚举变体
+-- Symbols and enum variants
 fn status_message(status: Status) -> str {
     status match {
         .ok => "ok",
@@ -652,7 +1258,7 @@ fn handle_msg(msg: Msg) {
     }
 }
 
--- 结构体、列表、as、守卫
+-- Structs, lists, `as`, and guards
 fn on_y_axis(point: Point) {
     if point is { x: 0, y } do {
         println("{}", y);
@@ -679,8 +1285,12 @@ fn keep_move(msg: Msg) {
         move_to(x, y);
     }
 }
+```
 
--- and is：链式继续匹配
+### Chained `and ... is`, Dual `?` / `!` / `error`, `let` / `var` Destructuring, and `case`
+
+```flurry
+-- `and ... is`: chained dependent matching with a trailing guard
 fn enroll(student: Student, course: Course) {
     if student is { class_id: id? }
         and get_class(id) is class?
@@ -691,7 +1301,7 @@ fn enroll(student: Student, course: Course) {
     }
 }
 
--- 与表达式对偶：? / ! / error
+-- Expression-dual patterns: `?`, `!`, and `error`
 fn from_option(opt: ?i32) -> i32 {
     if opt is n? do {
         n
@@ -711,7 +1321,7 @@ fn from_result(result: !IoErr i32) -> i32 {
     }
 }
 
--- let / var：解构；可反驳模式可接 else（else 须发散）
+-- `let` / `var` destructuring and refutable `let ... else` (else must diverge)
 fn unpack_pair(pair: Tuple<i32, i32>) -> i32 {
     let (x, y) = pair;
     x + y
@@ -734,7 +1344,7 @@ fn mut_coords(start: Point) {
     save(x, y);
 }
 
--- case：自定义匹配视图（返回 ?Tuple；null 表示本 case 不匹配）
+-- Custom `case` view (returns `?Tuple<...>`; `null` signals non-match)
 struct Student {
     name: str,
     age: usize,
@@ -754,14 +1364,13 @@ fn greet(student: Student) {
         _ => greet_minor(),
     }
 }
-
 ```
 
-（`Status` / `Msg` / `Point` / `Student` 等为示意；`?Tuple<>` 表示无元素载荷的 option，若标准库写法不同以库为准。谓词型 `case` 是否改用 `-> bool` 仍可选待定。）
+*(Host types such as `Status`, `Msg`, `Point`, and `Student` are illustrative; `?Tuple<>` denotes an optional zero-element payload, subject to standard library definitions. Predicate-only `case` views returning `-> bool` are also supported and lowered directly in `pattern_automata`.)*
 
-### 用括号控制匹配范围
+### Controlling Pattern Scope with Grouping Parentheses
 
-~~~flurry
+```flurry
 fn selected(value: ?u32) -> bool {
     value match {
         (1u32 or 2u32)? => true,
@@ -786,50 +1395,91 @@ test {
     println("{} {}", selected_number(15u32), selected_number(25u32));
     println("{}", grouped_value(9u32));
 }
-~~~
+```
 
-依次输出 true false、15 0、9。最后一个 let 对 u32 使用分组，不要求输入是单元素元组。
-
-## 与 Rust / Zig / C / C++ 的关键差异
-
-| 点 | Flurry |
-|----|--------|
-| 多臂入口 | `if … is do { }` 与后缀 `match`；前者可 `inline` |
-| 必须 `do` | 与 `expr { }` 类构式消歧 |
-| `?` / `!` / `error` | 模式与表达式消除/构造对偶 |
-| 自定义匹配 | `case` 声明视图，匹配侧 `.name` |
-| `let` / `var` 解构与 `else` | 模式可反驳时接 `else`；规则类比 Rust `let … else` |
-
-## 运行时实现设计引导
-
-1. 将模式编译为检验与绑定序列；`or` 为选择，`and is` 为顺序依赖。
-2. `?` / `!` / `error` 与对应类型的标签/载荷布局一致。
-3. 多臂：按序尝试，穷尽性由静态检查保证；`_` 为收尾。
-4. `case`：调用（或内联）定义体；`null` 则试下一臂；有值则按元组载荷绑定臂参数。未提及的字段可不上来。
-5. 失败：非穷尽多臂、绑定形状不一致、无效位段 → 静态错误。
-
-## 编译器实现引导
-
-1. 按优先级建立模式树；分组括号先递归解析完整子模式，再参与外层后缀或中缀组合。区分 (p)、(p,) 与 ()，保留 guard 的表达式边界以及前缀和范围的读取范围。
-2. `if is do` / `match` 共享臂类型检查与穷尽性分析。
-3. `case`：解析签名上的返回类型与子句；按 option+元组约定检查体；匹配侧 `.name` 解析到 case 声明。
-4. 与效应 / 纯度 / 可分析性分级的接口预留；**分级表本章不写**（待定）。
-5. `let` / `var`：复用同一模式检查器；可反驳模式的 `else` 须检查发散。
-
-降低 `or` 候选时，绑定对应使用同时重命名：所有来源先从本候选成功导出的绑定中取得，再发布目标。环境中原有的同号局部、前一失败候选撤销后恢复的局部，都不能充当本候选的来源。来源和目标各自唯一，也不能覆盖本候选中未参与重命名的另一个导出绑定。解释执行与编译期折叠遵循同一规则；守卫失败或求值预算耗尽时，撤销候选中新建及改名的绑定。
+This prints `true false`, `15 0`, and `9`. Notice that `let (number) = value;` groups `number` to match `u32` directly rather than requiring a 1-element tuple `(u32,)`.
 
 ---
 
-## 纯度与可分析性（待定）
+## Summary of Distinctive Design Choices
 
-- **纯度**：分级存在；细则见内存管理相关章节。
-- **可分析性**：分级存在；定义待定。
+| Dimension | Flurry Design |
+|-----------|---------------|
+| Multi-arm entry forms | Both prefix `if ... is do { ... }` (supports `inline`) and postfix `expr match { ... }` |
+| Mandatory `do` keyword | Disambiguates `if expr is pat do { ... }` from `expr { ... }` extension/record forms |
+| `?` / `!` / `error` | Pattern forms are direct duals of expression elimination/construction |
+| Custom views | `case` declarations inside types/impls, matched via `.name` / `.name(pat*)` |
+| `let` / `var` with `else` | Refutable bindings attach a diverging `else` block (behaviorally analogous to Rust `let ... else`) |
 
-### ListPatternView 的当前实现入口
+---
 
-有限列表模式 `[p0, p1, ...]` 已接入显式绑定的 ListPatternView。编译器先调用长度方法，长度相等才从索引 0 开始逐项调用元素方法并匹配；前一步失败就跳过余下步骤。下一候选重新进行自己的观察，不缓存前一候选的方法结果。后一个元素模式可以使用前面元素的候选绑定。
+## Runtime Implementation Guidance
 
-以下是用于当前编译器入口的完整协议及实现示例；`Size` 在本例中明确使用 u64：
+1. **Test-and-bind compilation:** Lower patterns into deterministic sequences of tag/value tests and bindings; `or` implements ordered choice, and `and ... is` implements sequential dependency.
+2. **Dual layouts:** `?`, `!`, and `error` patterns inspect the exact tag and payload layout of `?T` and `!Errors T`.
+3. **Exhaustive multi-arm dispatch:** Arms are tested in source order; static exhaustiveness guarantees coverage, with `_` acting as the catch-all.
+4. **`case` execution:** Invoke (or inline) the `case` body; on `null`, advance to the next arm; on a present value, bind the tuple payload to the sub-patterns while allowing unused fields to be elided.
+5. **Static rejections:** Non-exhaustive multi-arm matches, mismatched `or` binding shapes, and invalid bit-vector widths or segments are compile-time errors.
+
+---
+
+## Compiler Implementation Guidance
+
+1. **Precedence and grouping:** Construct pattern AST/HIR trees strictly according to the precedence table above. Grouping parentheses recursively parse a complete inner pattern before participating in outer postfix or infix combinators. Distinguish `(p)`, `(p,)`, and `()` cleanly, and enforce expression boundaries for guards as well as prefix and range extents.
+2. **Shared exhaustiveness pipeline:** `if ... is do`, `while ... is do`, and postfix `match` share a single arm-checking and exhaustiveness analysis entry point.
+3. **`case` elaboration:** Parse explicit return types and clauses on `case` declarations, check bodies against the optional-tuple contract, and resolve match-site `.name` references to the matching `case` declaration.
+4. **Effect, purity, and analyzability hooks:** Keep interfaces open for effect, purity, and analyzability tier integration (the full analyzability tier table is not finalized in this chapter).
+5. **`let` / `var` reuse:** Reuse the same pattern checker for `let` and `var` declarations, enforcing that any `else` block on a refutable binding diverges.
+6. **Simultaneous renaming when lowering `or` candidates:**
+   - When aligning a winning `or` candidate's local bindings onto the shared exported bindings, perform **simultaneous renaming**: read all source values from the current candidate's own successfully exported bindings *before* publishing them to the target binding slots.
+   - Pre-existing environment locals with the same slot index—or locals restored after rolling back an earlier failed candidate—must **never** serve as sources for the current candidate.
+   - Every source and target must be unique, and renaming must never clobber another exported binding of the same candidate that is not participating in the rename.
+   - Both runtime interpretation and compile-time folding obey this exact rule; on guard failure or evaluation-budget exhaustion, all bindings newly created or renamed inside the candidate are rolled back cleanly.
+
+#### Worked Trace: Why Simultaneous Renaming Matters
+
+Consider lowering an `or`-pattern whose two candidates bind the same variables in opposite order:
+
+```flurry
+pair match {
+    (true, first, second) or (false, second, first) => use_both(first, second),
+}
+```
+
+Suppose the shared arm slots are `slot_0` (`first`) and `slot_1` (`second`), while Candidate 2 locally binds `second` in `local_a` and `first` in `local_b` (which could even reuse `slot_0` / `slot_1` indices):
+
+| Step | Naive Sequential Rename (Buggy) | Flurry Simultaneous Rename (Required) |
+|------|---------------------------------|---------------------------------------|
+| 1. Snapshot | *(none)* | Read `tmp_first = candidate2.exported[first]`, `tmp_second = candidate2.exported[second]` strictly from Candidate 2's own exported map |
+| 2. Publish | `slot_0 = slot_1` (clobbers `slot_0` before `slot_1 = slot_0` can read it!) | Publish `slot_0 = tmp_first`, `slot_1 = tmp_second` simultaneously without clobbering any untouched binding |
+| 3. Guard failure / budget exhaustion | May leave half-overwritten slots or leak Candidate 1's restored bindings | Rolls back every newly created and renamed slot of Candidate 2 cleanly; Candidate 1's prior rolled-back locals are never readable as sources |
+
+This invariant is enforced identically in runtime code generation, MIR/BodyIr interpretation, and compile-time `comptime` folding.
+
+---
+
+## Purity and Analyzability Tiers (Status)
+
+- **Purity tiers (`P0`–`P5`):** Defined and enforced; see [Runtime Purity](../../resource-management/runtime-purity.md).
+- **Analyzability tiers:** Stratified in principle; formal tier definitions remain to be finalized.
+
+---
+
+## Pattern View Protocols and `pattern_automata` DAG Compilation
+
+### Runtime `ListPatternView` and `StableListPatternView`
+
+Finite list patterns (`[p0, p1, ...]`, `[p0, ..._]`, `[p0, ...rest]`) are wired to the explicitly bound `ListPatternView` protocol. At runtime, matching follows a strict short-circuiting order:
+
+1. Call the length observer method first.
+2. Only if the length check succeeds (exact length for fixed patterns, or `len >= prefix_len` for rest patterns), invoke the element extractor sequentially from index `0` upward and match each element against its sub-pattern.
+3. If any step fails, skip all remaining extractions in that candidate.
+4. Without a proved stability/purity guarantee, the next candidate performs its own fresh observation rather than reusing cached method results from an earlier candidate.
+5. Later element patterns and guards may observe bindings established by earlier elements in the same list pattern.
+
+#### Protocol Structure and Example
+
+Below is a complete self-contained illustration of the list-view protocol contract (using `u64` explicitly as `Size`):
 
 ```flurry
 typealias Size = u64;
@@ -844,7 +1494,9 @@ struct Repeated { length: Size, value: bool }
 
 impl ListView for Repeated {
     assoc Element: Type = bool;
+
     fn list_pattern_view_get_len(*self) -> Size { self.length.* }
+
     unsafe fn list_pattern_view_get_element(*self, comptime index: Size) -> bool {
         self.value.*
     }
@@ -858,139 +1510,487 @@ fn same_pair(value: Repeated) -> bool {
 }
 ```
 
-驱动通过 `Protocols.list_pattern` 或包限定的 `Selectors.list_pattern` 绑定 trait 身份；sysroot 配置键为 `list-pattern-protocol`。仅将 trait 命名为 ListPatternView 不会自动注册。检查器验证 `Element`、两个方法的引用接收者以及编译期索引参数。完整 sysroot 已提供并默认绑定 `builtin.ListPatternView`，同时经 builtin.prelude 导出；其长度与索引使用 `usize`，主机编译路径提供实际目标宽度。用户只需实现该协议，不必重复声明或传入绑定参数。显式驱动绑定仍可选择替代协议，长度与索引须使用同一个受支持的无符号类型，生成常量时按该类型检查范围；没有目标宽度依据时，不能猜测 `usize` 的布局。
+#### Driver Binding, Safety Preconditions, and Sysroot Defaults
 
-有限列表的运行时 `list_pattern_view_get_element` 为 `unsafe fn`。调用者必须保证 `index < self.list_pattern_view_get_len()` 在取值时成立。列表模式仅在长度测试成功的分支内提取元素。直接调用必须显式承担该前提。无限序列没有长度前提。
+- **Driver registration:** The driver binds the protocol trait identity via `Protocols.list_pattern` or package-qualified `Selectors.list_pattern`; the sysroot configuration key is `list-pattern-protocol`. Merely naming a trait `ListPatternView` never registers it automatically.
+- **Signature validation:** The checker verifies `assoc Element: Type`, `*self` reference receivers on both methods, and the `comptime` index parameter.
+- **Built-in sysroot default:** Full sysroot provides and binds `builtin.ListPatternView` by default (re-exported via `builtin.prelude`) using `usize` for length and index, with actual target pointer width supplied by the host compilation path. User types simply `impl ListPatternView` without redeclaring the protocol or passing driver flags. Explicit driver overrides may select an alternative protocol provided length and index share the same supported unsigned integer type (range-checked against that type; `usize` layout is never guessed when target width evidence is absent).
+- **`unsafe fn list_pattern_view_get_element` precondition:** On finite lists, `list_pattern_view_get_element` is `unsafe fn`. Callers must uphold `index < self.list_pattern_view_get_len()` at extraction time. List pattern lowering guarantees this precondition by extracting elements **only inside the branch where the length test succeeded**; direct manual calls must discharge the precondition inside `unsafe`. Infinite sequences (`ListPatternViewEndless`) have no length precondition.
+- **Seven `unsafe trait` stability markers:** All seven stable-view marker protocols are declared as `unsafe trait`. Writing `unsafe impl` promises that, while relevant state is unchanged, repeated observations return identical results and perform no observable side effects. Views whose required methods all achieve verified purity `>= P3` also qualify for single-observation optimization.
+- **`CompactViewCall` single-observation cache boundary:** Single-observation caching may span only unguarded arms or guards proven to have purity `>= P3`. If a guard that may perform writes fails, subsequent candidates **must** re-observe length and elements (or the compiler falls back to sequential per-candidate evaluation for the entire `match`).
+- **Resource checking and impure fallback:** View methods remain ordinary checked calls. Resource checking verifies known pointer provenance for candidate inputs, forbids caller-memory writes or unverified cleanup in the callee memory summary, and forbids swallowing specification rejections as "pattern mismatch". Subjects remain valid after candidate failure and drop normally upon arm exit. For general impure `ListPatternView` implementations, coverage analysis never assumes cross-candidate idempotence, preserves per-candidate re-observation, and requires a `_` fallback arm.
+- **Default rest slicing and standard library implementations (`builtin.protocols.patterns`):**
+  - `builtin.ListPatternView` declares `assoc Rest: Type = Self;` and a default diverging `fn list_pattern_view_rest(*self, comptime start: usize) -> Rest`. Implementations supporting named `...rest` override this method to return a tail view; implementations used only with wildcard `..._` need not override it.
+  - `std.collections.Slice<T>` (also exported via `std.prelude`) and `std.collections.Vec<T, .A, .allocator>` (for both default and custom allocators) implement `ListPatternView` when `T :- Copy`, setting `assoc Rest = Slice<T>` and returning an immutable slice starting at `start`.
+  - `builtin.StableListPatternView` (`pub unsafe trait StableListPatternView :- ListPatternView {}`, sysroot key `stable-list-pattern-protocol`, CLI flag `--stable-list-pattern-protocol`) certifies side-effect-free cross-arm stability; both `Slice<T>` and `Vec<T, .A, .allocator>` implement it by default.
+  - A full end-to-end example using the default sysroot protocol lives in [sysroot-list-patterns.fl](../../../development/examples/sysroot-list-patterns.fl) (run via `python3 -B development/library_check.py --release --stage sysroot-patterns`), covering exact lengths, `..._` prefixes, prior bindings in subsequent guards, empty lists, failed-candidate retries, and single drop of affine subjects with `Drop`. Implementing `ListPatternView` does not automatically grant `Copy` to the subject or elements, nor does it imply that unimplemented tuple/map/string view protocols are already available.
 
-七个稳定视图标记接口统一采用 `unsafe trait`。通过 `unsafe impl` 声明稳定性时，实现者保证在相关状态不变时，重复观察结果一致且无可观察副作用。必需方法纯度均达到 P3 时也可使用单次观察。
+---
 
-`CompactViewCall` 的单次观察缓存只可跨越无守卫或已证明纯度至少为 P3 的守卫。可能写入的守卫失败后，后续候选必须重新观察长度和元素。编译器可将整个匹配退回按候选顺序求值。
+### Compile-Time `meta.ComptimeListPatternView` and Two-Phase Rules
 
-这些方法仍是普通受检调用。资源检查要求候选中的指针输入具有已知来源，调用的内存摘要不能写入调用者内存，也不能包含尚未验证的清理；规格拒绝不能被吞成“模式不匹配”。主体在候选失败后保持可用，成功或退出后按正常规则清理。对一般不纯（impure）的 `ListPatternView` 实现，覆盖检查不会假设跨候选观察幂等，仍保留每候选重新观察语义，并继续要求 `_` 后备臂。
+Compile-time list patterns use the dedicated `pure comptime trait` **`meta.ComptimeListPatternView`**, imported automatically via `meta.prelude`:
 
-完整 sysroot 在 `builtin.protocols.patterns` 中同时提供了默认尾部切片能力与稳定性标记协议：
-
-- `builtin.ListPatternView` 定义了带默认值的 `assoc Rest: Type = Self;` 与未实现时发散的默认 `fn list_pattern_view_rest(*self, comptime start: usize) -> Rest`；需要具名 `...rest` 的实现通过覆盖该方法返回尾部视图（仅使用通配符 `..._` 时无需覆盖）。
-- `std.collections.Slice<T>`（同时经 `std.prelude` 导出）与 `std.collections.Vec<T, .A, .allocator>`（包括默认和自定义 allocator 实例）在 `T :- Copy` 下实现 `ListPatternView`，并将 `assoc Rest = Slice<T>`，`list_pattern_view_rest(*self, start)` 返回从 `start` 起的不可变切片。
-- `builtin.StableListPatternView`（`pub unsafe trait StableListPatternView :- ListPatternView {}`，sysroot 配置键为 `stable-list-pattern-protocol`，CLI 选项为 `--stable-list-pattern-protocol`）声明该视图的长度观测与元素/尾部提取跨候选臂稳定且无副作用；`Slice<T>` 与 `Vec<T, .A, .allocator>` 默认实现该协议。
-
-使用默认协议的完整示例见 [sysroot-list-patterns.fl](../../../development/examples/sysroot-list-patterns.fl)，
-通过 `python3 -B development/library_check.py --release --stage sysroot-patterns` 执行。
-该用例覆盖精确长度、`..._` 前缀、前项绑定用于后项守卫、空列表、失败候选重试，
-以及带 Drop 的仿射主体只清理一次。协议不自动授予主体或提取结果 Copy，
-也不代表尚未实现的 TuplePatternView、映射或字符串模式协议已经可用。
-
-编译期列表模式使用独立的 `meta.ComptimeListPatternView`，它是
-`pure comptime trait`，通过 meta.prelude 默认导入。驱动使用
-`Protocols.comptime_list_pattern`／`Selectors.comptime_list_pattern`，sysroot
-配置键与 CLI 选项分别是 `comptime-list-pattern-protocol` 和
-`--comptime-list-pattern-protocol`。两阶段协议的方法同名，关联类型均为
-`Element`；阶段与结果域由所选 trait 身份决定，不靠方法名后缀区分。
-comptime 方法的 `self` 遵循值引用语义，索引是普通值参数；runtime 方法仍用
-指针观察主语，并显式接收 comptime 索引。quoted runtime code 选择 runtime 协议。
+- **Driver binding:** `Protocols.comptime_list_pattern` / `Selectors.comptime_list_pattern`; sysroot key `comptime-list-pattern-protocol`; CLI option `--comptime-list-pattern-protocol`.
+- **Two-phase symmetry without name mangling:** Runtime and compile-time protocols share identical method names (`list_pattern_view_get_len`, `list_pattern_view_get_element`) and associated type name (`Element`). Phase and result domain are selected purely by trait identity—never by `_comptime` method suffixes or `ElementComptime`.
+- **Receiver and index differences:**
+  - Compile-time methods use **value-reference `self`** semantics (no compile-time pointers) and an ordinary value `index` parameter; reading elements requires no runtime `Copy` / `Clone` evidence (while still checking input and output domains).
+  - Runtime methods observe the subject via `*self` and receive `comptime index`.
+  - Quoted runtime code selects the **runtime** protocol—constructing a quoted pattern inside a `comptime` function never turns its future runtime extractors into compile-time calls.
 
 ```flurry
 struct PairView { value: bool }
 
 comptime impl ComptimeListPatternView for PairView {
     assoc Element: Type = Integer;
+
     comptime fn list_pattern_view_get_len(self) -> usize { 2 }
+
     comptime fn list_pattern_view_get_element(self, index: usize) -> Integer {
         if self.value { 11 } else { 22 }
     }
 }
 
 comptime fn inspect(value: PairView) -> bool {
-    value match { [11, 11] => true, _ => false }
-}
-```
-
-同一个类型可分别实现两个协议并返回不同的元素类型。只实现一方不授予另一阶段
-的能力；显式绑定的 comptime 协议在模式使用前就会验证方法签名。没有单独绑定
-comptime 协议的驱动仍可使用已支持的单相或混合协议绑定；完整 sysroot 已使用
-两个独立身份，不再提供 `ElementComptime` 或 `_comptime` 后缀方法。
-
-完整 sysroot 在 meta 包内为 `meta.List<T>` 提供该协议的 comptime impl，
-元素类型为 T，长度和索引通过
-`meta.to_usize`／`meta.from_usize` 精确转换。负数或超出目标 usize 范围的
-转换会失败，不发生截断；没有目标依据时不能猜测 usize 宽度。该实现不会
-赋予 comptime 列表 runtime 表示，也不将两个整数类型视为同一类型。
-
-列表模式的内部主体观察名只在本次候选匹配中可见，不是成功分支导出的变量。or-pattern 可以据此独立尝试各分支；成功后只统一导出用户绑定。该规则也适用于嵌套 tuple、`as whole` 和 inline／quote 展开。内部主体地址不得通过提取绑定逃逸，候选失败不清理原主体。
-
-泛型函数可以通过协议约束确定元素类型，并把关联结果交付给调用者；不同实现的 `Element` 分别实例化，不要求所有列表使用同一种元素类型：
-
-```flurry
-fn first_of_pair(value: T, fallback: T.as(ListView).Element)
-    -> T.as(ListView).Element
-where T :- ListView
-{
     value match {
-        [first, _] => first,
-        _ => fallback,
+        [11, 11] => true,
+        _ => false,
     }
 }
 ```
 
-这里借用上一例的 `ListView` 协议名。匹配仍要求元素具有相应的 Copy 依据。
+#### Additional Compile-Time, Generic, Aggregate, and Rest Rules
 
-`pure` 不会跳过模式中的隐式调用。纯度分析检查长度与提取器的行为，并只在内部候选作用域安装观察绑定。当前可接受已有独立 P4 依据的提取器；只读指针访问本身并不构成 P4，跨函数传播私有目标来源仍有保守限制。
+1. **Independent phase implementations:** One type may implement both `ListPatternView` and `ComptimeListPatternView` (even with different `Element` types). Implementing one phase never grants the other. Explicitly bound compile-time protocols have their signatures validated prior to pattern use. Drivers without a separate compile-time binding may continue using supported single-phase or hybrid bindings; full sysroot uses two distinct protocol identities with no `ElementComptime` or `_comptime` suffixes.
+2. **`meta.List<T>` built-in implementation:** Full sysroot implements `ComptimeListPatternView` for `meta.List<T>` inside `meta` with `Element = T`, converting lengths and indices accurately via `meta.to_usize` / `meta.from_usize`. Negative values or values exceeding target `usize` range fail cleanly without truncation, and `usize` width is never guessed without target evidence. This gives `meta.List<T>` no runtime layout and never conflates `Integer` with `usize`.
+3. **Internal subject observation isolation:** The internal subject observation binding created for a list pattern is scoped strictly to that candidate match and is never exported as a user variable. This lets `or`-patterns try branches independently while unifying only user bindings, across nested tuples, `as whole`, and `inline` / `quote` expansions. The internal subject's address may never escape via extracted bindings, and candidate failure never drops the original subject.
+4. **Generic functions over list views:**
 
-编译期列表观察也已接通：将协议及实现的两个方法都声明为 `comptime fn`，即可在 comptime 函数中使用列表模式。长度不匹配、前项模式失败时，后续提取器不会执行；前项绑定可用于后项 guard。提取结果也可以是 Type，并用于后续类型计算。comptime 接收者使用 `self` 值引用，读取元素不要求 runtime Copy／Clone 依据；输入域与结果域仍须检查。
+   ```flurry
+   fn first_of_pair(value: T, fallback: T.as(ListView).Element)
+       -> T.as(ListView).Element
+   where T :- ListView
+   {
+       value match {
+           [first, _] => first,
+           _ => fallback,
+       }
+   }
+   ```
 
-编译期协议的长度与索引还可使用 `Integer`，与 `List.len` 和列表索引的编译期域一致；编译器生成的长度和索引始终非负。runtime 协议仍要求无符号机器大小类型。下面的协议可显式绑定为列表模式入口，并通过普通泛型实现观察 `meta.List<T>`：
+   Distinct implementations instantiate their own `Element` types independently; extraction still requires appropriate `Copy` evidence.
+5. **Interaction with `pure`:** `pure` checking never skips implicit pattern view calls. Purity analysis checks both length and element extractors within candidate scope; currently, extractors carrying independent `P4` evidence are accepted, while read-only pointer access alone does not constitute `P4` and cross-function propagation of private target provenance remains conservatively bounded.
+6. **`Integer`-indexed compile-time list views:** Compile-time list protocols may also use `Integer` for length and index (matching `meta.List.len` and indexing; compiler-generated lengths and indices are always non-negative), whereas runtime protocols require an unsigned machine-sized integer type:
+
+   ```flurry
+   trait ComptimeListView {
+       assoc Element: Type;
+       comptime fn list_pattern_view_get_len(self) -> Integer;
+       comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> Element;
+   }
+
+   impl ComptimeListView for meta.List<T> where T {
+       assoc Element: Type = T;
+
+       comptime fn list_pattern_view_get_len(self) -> Integer { self.len() }
+
+       comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> T {
+           self[index]
+       }
+   }
+
+   comptime fn First(types: meta.List<Type>) -> Type {
+       types match {
+           [first, ..._] => first,
+           _ => bool,
+       }
+   }
+   ```
+
+   `meta.List<T>` derives user-implementation eligibility from its bound built-in `List` contract without unfolding its body and without transferring eligibility to opaque type factories that happen to return `List`. Element observation uses an immutable snapshot (never conferring runtime `Copy` on `List`), and nested lists invoke the protocol recursively layer by layer (length check before element extraction at every layer). Both protocol methods must belong to the same execution phase; when a single trait binding must serve both phases, use the two-phase trait mechanism with `^attrs.comptime_phase` / phase-annotated members.
+
+   **Nested Compile-Time List Matching Example**
+
+   ```flurry
+   -- Nested list matching invokes ComptimeListPatternView recursively layer by layer:
+   -- checks outer length == 2 first, then extracts row 0 and checks inner length == 2,
+   -- and only extracts row 1 if row 0 matched completely.
+   comptime fn diagonal_sum(matrix: meta.List<meta.List<Integer>>) -> Integer {
+       matrix match {
+           [[a, _], [_, d]] => a + d,
+           _ => 0,
+       }
+   }
+
+   -- Quoted runtime code inside a `comptime` function still selects the RUNTIME
+   -- `builtin.ListPatternView` protocol (never turns runtime extractors into comptime calls):
+   comptime fn make_head_matcher() -> < xs: Slice<u32> |- u32 > {
+       '(
+           xs match {
+               [head, ..._] => head,
+               [] => 0u32,
+           }
+       )
+   }
+   ```
+
+   **Step-by-Step Short-Circuit Order for `[p0, p1, ...rest]`:**
+   1. Evaluate subject `s` once into an internal candidate-local observation slot (not exported to user code, address never allowed to escape).
+   2. Invoke `len = s.list_pattern_view_get_len()`. If `len < 2` (or `len != 2` when no `...` is present), fail immediately—neither `get_element(0)` nor `get_element(1)` runs.
+   3. Invoke `e0 = s.list_pattern_view_get_element(0)` (safe because `0 < len` was just established) and match `e0` against `p0`. If `p0` fails, fail immediately—`get_element(1)` and `rest` do not run.
+   4. Invoke `e1 = s.list_pattern_view_get_element(1)` (with `p0`'s bindings already visible to guards inside `p1`) and match `e1` against `p1`.
+   5. Only if `p1` succeeds **and** a named `...rest` binding is present (with overridden `list_pattern_view_rest`), invoke `rest = s.list_pattern_view_rest(2)`.
+   6. Evaluate any arm guard; if the guard fails, roll back tentative bindings and advance to the next arm without dropping the original subject `s`.
+
+7. **Aggregate extracted elements (`Tuple`, structs, enums):**
+   - Extracted elements may be aggregates such as `Tuple<bool, bool>` (matched as `[(a, b), (c, d)]`), scalar-only user structs and enums, or compositions such as `Tuple<Item, bool>` (matched as `[({ value: first }, flag)]`).
+   - `Copy` checking is **recursive** across outer tuples, inner structs, and all enum variants: declaring `Copy` on an outer type never substitutes for missing inner `Copy` evidence, having scalar fields does not automatically confer `Copy` on a tuple, and `Copy` never duplicates `Drop` cleanup obligations. Structs containing pointer fields remain outside this path. Structural inspection uses `Tuple`'s layout view without unfolding its normal-form head.
+8. **Rest patterns (`..._` and `...rest`):**
+   - Supported in both compile-time and runtime list matching.
+   - Lowering checks `len >= prefix_len`, extracts prefix elements in order, and invokes `list_pattern_view_rest` **only** when a named `...rest` binding is present and the implementation overrides `list_pattern_view_rest`.
+   - Implementations that do not override the default rest method continue to work with wildcard `..._`, while attempting a named `...rest` produces the diagnostic `"list rest patterns require a slicing protocol"`.
+   - `...rest` / `..._` must appear **at the end** of the list pattern and **at most once**.
+
+#### Rest Pattern and Aggregate Extraction Examples
 
 ```flurry
-trait ComptimeListView {
-    assoc Element: Type;
-    comptime fn list_pattern_view_get_len(self) -> Integer;
-    comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> Element;
-}
-
-impl ComptimeListView for meta.List<T> where T {
-    assoc Element: Type = T;
-    comptime fn list_pattern_view_get_len(self) -> Integer { self.len() }
-    comptime fn list_pattern_view_get_element(self, comptime index: Integer) -> T {
-        self[index]
+-- Valid: Slice<T> and Vec<T> implement ListPatternView with Rest = Slice<T>
+-- and StableListPatternView (no `_` needed: [], [x], [x, y, ...rest] exhaust all lengths!)
+fn summarize_slice(xs: Slice<u32>) -> u32 {
+    xs match {
+        [] => 0u32,
+        [only] => only,
+        [first, second, ...rest] => first + second + rest.len().as(u32),
     }
 }
 
-comptime fn First(types: meta.List<Type>) -> Type {
-    types match {
-        [first, ..._] => first,
-        _ => bool,
+-- Valid: nested aggregate elements (`Tuple<Item, bool>`) with recursive Copy checks
+struct Item { value: u32 }
+impl Copy for Item {}
+
+fn inspect_nested(rows: Slice<Tuple<Item, bool>>) -> u32 {
+    rows match {
+        [({ value: first }, true), ..._] => first,
+        _ => 0u32,
+    }
+}
+
+-- Rejected 1: `...rest` not at end of list pattern
+-- xs match { [...prefix, last] => last, _ => 0u32 }
+
+-- Rejected 2: multiple rest patterns in one list pattern
+-- xs match { [a, ...r1, ...r2] => a, _ => 0u32 }
+
+-- Rejected 3: named `...rest` on a ListPatternView impl that did not override `list_pattern_view_rest`
+-- triggers diagnostic: "list rest patterns require a slicing protocol"
+-- (Using wildcard `[a, ..._]` on that same type remains valid.)
+```
+
+#### Summary Comparison: Runtime `ListPatternView` vs. Compile-Time `ComptimeListPatternView`
+
+| Property | Runtime (`builtin.ListPatternView`) | Comptime (`meta.ComptimeListPatternView`) |
+|----------|-------------------------------------|-------------------------------------------|
+| Trait kind | `trait` (runtime) | `pure comptime trait` (in `meta.prelude`) |
+| Driver / Sysroot key | `Protocols.list_pattern` / `list-pattern-protocol` | `Protocols.comptime_list_pattern` / `comptime-list-pattern-protocol` |
+| CLI flag | `--list-pattern-protocol` | `--comptime-list-pattern-protocol` |
+| Stability marker | `builtin.StableListPatternView` (`unsafe trait`, `--stable-list-pattern-protocol`) | Inherently `Comptime` tier (pure & deterministic) |
+| Receiver on methods | `*self` (borrowed pointer) | `self` (compile-time value reference; no pointers) |
+| Length / index type | `usize` (or unified unsigned integer type on override) | `usize` (or `Integer` on custom `ComptimeListView`) |
+| `get_element` safety | `unsafe fn` (precondition `index < len`) | Safe `comptime fn` |
+| Element `Copy` requirement | Required for extracted runtime elements | Not required (value-ref snapshot in `U₁`) |
+| Selected inside `'(...)` | **Runtime protocol** (never turned into comptime call) | N/A |
+| Standard sysroot impls | `Slice<T>`, `Vec<T, .A, .allocator>` (`T :- Copy`) | `meta.List<T>` (via `meta.to_usize`/`meta.from_usize`) |
+
+---
+
+### Custom View Purity/Stability Classification and `pattern_automata` Single-Observation DAG Lowering
+
+`fcu_elab` integrates all **six custom pattern view families**—`ListPatternView` / `ListPatternViewEndless`, `case` custom views, `RangePatternView`, `ConcatPatternView`, `StructPatternView`, and `MapPatternView`—into purity/stability tier analysis and `pattern_automata` decision-DAG compilation, while upholding a strict impure fallback boundary.
+
+#### 1. Three Tiers Eligible for Single-Observation, Lazy Caching, and Decision-DAG Compilation
+
+| Tier | Qualification Criteria |
+|------|------------------------|
+| **`Comptime`** | Compile-time pattern matching via a compile-time view protocol (such as `meta.ComptimeListPatternView`, including `meta.List<T>`). |
+| **`PureMethods`** | Every view method actually invoked during matching satisfies compiler-verified purity **`PurityTier >= P3`** (enforced by `fcu_verify`; forged purity annotations trigger diagnostic **`E7501`**):<br>• Methods observing `*self` read-only may carry `^attrs.purity.p3` (`ArgMemRead` only—no writes, global state mutations, I/O, or algebraic effects).<br>• By-value `self` methods with no pointer dereferences may be declared `pure fn` / `pure case` (`P4` / `P5`). |
+| **`StableProtocol`** | Runtime types implementing the corresponding `Stable*PatternView` marker trait (`StableListPatternView`, `StableListPatternViewEndless`, `StableRangePatternView`, `StableConcatPatternView`, `StableMapPatternView`, `StableStructPatternView`—including `Slice<T>`, `Array<T, N>`, `Vec<T>`, `HashMap`, `str`, and user-certified stable views), certifying observation stability even when internal operations use `unsafe` pointers. |
+
+#### 2. Impure (Tainted) Custom Views
+
+If a custom view neither implements its corresponding `Stable*PatternView` marker nor achieves `PurityTier >= P3` across all required methods, that observation site is marked **impure (tainted)**:
+
+- Excluded from single-observation caching and deduplication.
+- Modeled in `pattern_automata` as a unique non-exhaustive branch to enforce a `_` fallback arm (missing `_` triggers **`E2301`**).
+- Preserves sequential per-arm re-evaluation semantics.
+- If a single match path mixes a stable view with an impure view, the compiler conservatively refuses single-observation specialization at that site.
+
+#### Side-by-Side Comparison: Stable/Pure View vs. Impure View
+
+Consider two list views with identical surface patterns:
+
+```flurry
+-- 1. Stable view (Slice<u32> implements StableListPatternView):
+--    - Single `get_len()` call cached across all arms via `CompactViewCall`
+--    - Proved exhaustive WITHOUT `_` via `LenInterval` ({0}, {1}, [2, +inf))
+fn stable_dispatch(xs: Slice<u32>) -> u32 {
+    xs match {
+        [] => 0u32,
+        [a] => a,
+        [a, b, ..._] => a + b,
+    }
+}
+
+-- 2. Impure view (CustomVolatileList implements ListPatternView, NOT StableListPatternView,
+--    and its `get_len` has PurityTier < P3):
+--    - No `CompactViewCall` caching: each arm re-invokes `get_len()` and `get_element()`
+--    - Omitting `_` triggers `E2301` because an impure view's length could change between arms
+fn impure_dispatch(xs: CustomVolatileList) -> u32 {
+    xs match {
+        [] => 0u32,
+        [a] => a,
+        [a, b, ..._] => a + b,
+        _ => 999u32, -- required for impure view!
     }
 }
 ```
 
-这里 `Type`、`Integer` 来自默认 prelude；驱动仍需显式绑定上述协议身份。`List<T>` 的用户实现资格来自已绑定的内置 List 契约，不展开其函数体，也不使其他返回 List 的 opaque factory 自动获得该资格。列表元素观察使用不可变快照，不向 runtime 授予 List 的 Copy 能力。嵌套列表继续逐层调用同一协议，各层都先检查长度再提取元素。
+And if a view method is annotated with `^attrs.purity.p3` while actually mutating state or performing an algebraic effect, `fcu_verify` rejects the forged annotation with **`E7501`**:
 
-两个方法必须属于同一执行阶段。runtime 匹配与 quoted pattern 中的列表模式要求 runtime 协议；在 comptime 中生成 quoted pattern，不会把该模式将来执行的提取器变成 comptime 调用。只含上述基础方法的协议属于一个阶段；需要同一绑定服务两个阶段时，使用前述带 `_comptime` 成员和 phase 属性的双阶段协议。
+```flurry
+-- Rejected with E7501: forged P3 purity annotation on a mutating view method
+-- struct BadView { counter: *u32 }
+-- impl ListPatternView for BadView {
+--     assoc Element: Type = u32;
+--     ^attrs.purity.p3
+--     fn list_pattern_view_get_len(*self) -> usize {
+--         self.counter.*.* += 1u32; -- E7501: violates P3 ArgMemRead-only contract!
+--         1usize
+--     }
+--     unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> u32 { 0u32 }
+-- }
+```
 
-元素也可以是 `Tuple<bool, bool>` 等聚合。此时嵌套模式仍写作 `[(a, b), (c, d)]`；协议的 Element 类型与模式解构的结构视图保持区别。具有 Copy 依据的标量 tuple 可作为提取结果，后项 guard 可以读取前项成功绑定；只有元素为标量，并不自动授予整个 tuple 的 Copy 证据。
+#### 3. Cross-Element Exhaustiveness, Counterexample Witnesses, and `CompactMatchPlan`
 
-仅含标量字段的用户结构体和 enum 也可作为提取结果，支持嵌套模式和 guard 失败后的候选重试。其 Copy 检查递归覆盖内层聚合及 enum 的所有变体：外层声明 Copy 不能代替内层所需的依据，也不能复制带 Drop 的清理责任。含指针字段的结构体仍不在这条路径的支持范围内；Copy 声明不能替代指针来源与候选失败路径上的资源传递检查。
+For stable list views, the compiler proves joint exhaustiveness **without requiring `_`** by combining `LenInterval` reasoning with nested `Tuple`, `Optional`, `ErrorRow`, `Enum`, and `Bool` constructors—for example:
+- `[]`, `[x]`, `[x, y, ...rest]`
+- `(bool, meta.List<bool>)`
+- `?meta.List<T>`
 
-这些结构可以组合。例如提取结果为 `Tuple<Item, bool>` 时，可用 `[({value: first}, flag)]` 匹配；检查会同时要求外层 Tuple 与内层 Item 的 Copy 依据，并递归检查 Item 的字段。结构检查使用 Tuple 的布局视图，不展开其 normal-form 头。
+```flurry
+-- Exhaustive WITHOUT `_`: `LenInterval` + `bool` proves full coverage jointly
+comptime fn classify_pair(input: Tuple<bool, meta.List<bool>>) -> u8 {
+    input match {
+        (true, []) => 1u8,
+        (true, [true, ..._]) => 2u8,
+        (true, [false, ..._]) => 3u8,
+        (false, []) => 4u8,
+        (false, [_, ..._]) => 5u8,
+    }
+}
 
-忽略尾部的 `[first, second, ..._]` 与具名 `...rest` 已在编译期与运行时接通：先检查长度满足最小前缀长度，再依次提取前缀项，仅当存在具名 `...rest` 且实现覆盖了 `list_pattern_view_rest` 时提取尾部；未覆盖默认切片方法的实现使用 `..._` 仍可工作，使用具名 `...rest` 则会报告 `"list rest patterns require a slicing protocol"`。runtime 与 comptime 使用相同的前缀与或分支绑定规则，失败候选仍按前述规则撤销绑定并重试。rest 必须位于列表末尾，且只能出现一次。
+-- Exhaustive WITHOUT `_`: Optional `?meta.List<T>` combined with list length intervals
+comptime fn classify_opt_list(input: ?meta.List<T>) -> u8 where T {
+    input match {
+        null => 0u8,
+        []? => 1u8,
+        [_, ..._]? => 2u8,
+    }
+}
+```
 
-#### 自定义视图纯度/稳定性分级与 `pattern_automata` 的单次观察决策 DAG 降码
+If an arm is omitted from a structurally exact `match`, the analyzer synthesizes concrete Flurry-syntax counterexample witnesses in `E2301`:
 
-`fcu_elab` 已将全部六类自定义模式视图（`ListPatternView` / `ListPatternViewEndless`、`case` 自定义视图、`RangePatternView`、`ConcatPatternView`、`StructPatternView`、`MapPatternView`）接入纯度/稳定性分级分析与 `pattern_automata` 决策 DAG 编译，并保持严格的不纯回退边界：
+| Missing Coverage Scenario | Synthesized Counterexample Witness |
+|---------------------------|------------------------------------|
+| List match covers `[]` and `[x, y, ..._]` on `Slice<u32>` | `missing pattern(s): [0]` |
+| List match covers `[]`, `[true, ..._]` on `meta.List<bool>` | `missing pattern(s): [false]` |
+| Tuple-list match omits `(false, [])` arm above | `missing pattern(s): (false, [])` |
+| Impure custom view omits `_` fallback | `E2301` requiring `_` (impure view modeled as non-exhaustive unique branch) |
 
-1. **三类可进行单次观察、懒缓存去重与决策 DAG 编译的自定义视图**：
-   - `Comptime`：实现编译期视图协议（如 `meta.ComptimeListPatternView`，含 `meta.List<T>`）的编译期匹配。
-   - `PureMethods`：实际参与匹配的视图方法满足编译期可验证的纯度等级 **`PurityTier >= P3`**（由 `fcu_verify` 强制校验，伪造标注将触发 `E7501`）：
-     - 接收 `*self` 只读观察的方法可标注 `^attrs.purity.p3`（只读参数内存 `ArgMemRead`，无写副作用、全局状态写入、I/O 或代数效应）；
-     - 按值接收 `self` 且无指针解引用的方法可声明为 `pure fn` / `pure case`（P4/P5）。
-   - `StableProtocol`：实现了对应 `Stable*PatternView` 标记 trait 的 runtime 类型（`StableListPatternView`、`StableListPatternViewEndless`、`StableRangePatternView`、`StableConcatPatternView`、`StableMapPatternView`、`StableStructPatternView`，含 `Slice<T>`、`Array<T, N>`、`Vec<T>`、`HashMap`、`str` 及用户显式声明的稳定视图），用于为底层含 `unsafe` 指针操作但对外观察稳定的视图提供稳定契约。
-2. **不纯的通用自定义视图**：若既未实现对应 `Stable*PatternView`，又存在纯度低于 `P3` 的必需方法，则该观察位置被标记为不纯（tainted）：不纳入单次观察缓存与去重，在 `pattern_automata` 中以唯一不可穷尽分支建模以强制要求 `_` 后备臂（缺失时触发 `E2301`），并保留按臂顺序重新求值。同一匹配路径上若混用稳定视图与不纯视图，编译器保守拒绝该位置的单次观察特化。
-3. **跨元素分析、反例见证与 `CompactMatchPlan` 导出**：对稳定的列表视图，编译器无需 `_` 即可基于 `LenInterval` 及内层 Tuple/Optional/ErrorRow/Enum/Bool 构造函数完成联合穷尽性证明（例如 `[]`、`[x]`、`[x, y, ...rest]` 或 `(bool, meta.List<bool>)` / `?meta.List<T>`）；当转换精确且缺少分支时，报错会补充 Flurry 语法反例见证（如 `missing pattern(s): [0]`、`missing pattern(s): [false]`、`missing pattern(s): (false, [])`）；冗余死分支则作为元数据记录在 `unreachable_arms`。编译生成的 `CompactMatchPlan`（含 `CompactViewCall` 预求值视图调用表与 Lisp S-expression `Display`）随函数级 `BodyIr` 与 `.flimg` 缓存一致交付至 `fcu_iir`（`IirUnit`）。
+Diagnostics and IR artifacts:
+- **Redundant arms:** Unreachable dead arms are recorded in metadata as `unreachable_arms`.
+- **`CompactMatchPlan` pipeline delivery:** The compiled `CompactMatchPlan`—containing the decision DAG, `MatchPlanFlags` (including `MatchPlanFlags::STRUCTURAL_EXACT`), the `CompactViewCall` pre-evaluated view-call table, `unreachable_arms`, and a deterministic Lisp S-expression `Display` representation for inspection and regression testing—is serialized with function-level `BodyIr` and `.flimg` incremental caches and delivered directly to `fcu_iir` (`IirUnit`).
 
-`fcu_iir`（LLVM 后端）在 `CompactMatchPlan` 标记 `MatchPlanFlags::STRUCTURAL_EXACT` 并通过结构、类型、`Drop` 安全性与绑定路径覆盖校验后，直接消费 `pattern_automata` 决策 DAG 生成 LLVM IR：
-- 将 `Switch`（`Bool`、`Optional` 含 `OptionCase` niche 与 tagged、`Error` 含紧凑 tag 的 `switch` 与开放 128-bit type-id、`Enum` 含 `ZeroSized`/`SingleVariantPayload`/`UnitTag`/`TaggedUnion` 及定宽离散 `pattern_enums` 的点值 `switch`、相邻区间合并比较与同掩码分组 `switch`（含 `PatternEnum.try_from` 受检构造）、`Int` 点值 `switch` 与区间比较、`Char` 点值 `switch` 与区间比较、`BitSlice` 位段提取与合并后的点值 `switch`/区间比较、`ListLen` 长度点值 `switch` 与区间比较、`Case` 谓词 `bool` 与 `?T` 负载存在性判断）、`Bind`（含定宽 `pattern_enums` 位段字段提取、`BitVec` 类型化位段绑定、列表元素/切片、`case` 负载与虚拟结构体/映射字段提取）、`GuardCheck`、`Leaf`（共享单份臂体 `dag_arm` 基本块）与 `Fail` 降码为原生控制流；
-- 对所有通过纯度/稳定性校验的 `CompactViewCall` 分配每 `match` 作用域的懒缓存槽（在每次进入 `match` 时将缓存标志清零，确保循环迭代间不会复用陈旧观察结果），同一位置同一种观察在单次 `match` 内最多调用一次；
-- 在胜出臂体入口（守卫通过后）维持 OSDC 局部存活标记与 `Drop` 资源契约。
+```text
+fcu_elab (pattern checking + purity/stability classification + pattern_automata)
+   │
+   ├─► Exhaustiveness proof (`LenInterval` + constructors) ─► E2301 witnesses / unreachable_arms
+   ├─► Purity verification (`fcu_verify`) ──────────────────► E7501 on forged P3+ annotations
+   └─► CompactMatchPlan (DAG + CompactViewCall + flags)
+          │
+          ▼  (persisted inside function-level BodyIr & .flimg cache)
+fcu_iir (IirUnit -> LLVM IR)
+   ├─► If MatchPlanFlags::STRUCTURAL_EXACT & Drop/type/binding checks pass:
+   │       Direct DAG lowering (Switch / Bind / GuardCheck / shared Leaf / Fail
+   │       + per-match zero-initialized CompactViewCall lazy cache slots)
+   └─► Otherwise (any form in the fallback table below):
+           Lossless fallback to sequential transactional `emit_pattern_match`
+```
 
-尚未进入当前 DAG 降码路径的形式——包括不纯自定义视图（自动回退且不缓存）、返回带 `Drop` 类型的缓存自定义视图、`.dst` 跨元素变宽 `pattern_enums`、位宽超过 128 位或含计算段 `<expr>` 的 `BitVec` 模式、`packed.bit` 位压缩结构体、指针自动解引用与 `by_ref`/`ref` 绑定、部分移动后的通配 `_` 清理（`wild_drop`）、多错误行通配错误子联合体协变、`not`/`and ... is`（`Then`）/内层 `Guard`/`Remap` 以及浮点/字符串/类型常量——会自动无损回退到顺序事务性 `emit_pattern_match` 降码。未经过资源检查的执行结果不能当成可执行承诺。
+#### 4. `fcu_iir` LLVM Backend Direct DAG Lowering
+
+When `CompactMatchPlan` carries `MatchPlanFlags::STRUCTURAL_EXACT` and passes structural, type, `Drop`-safety, and binding-path coverage validation, `fcu_iir` lowers the `pattern_automata` decision DAG directly to LLVM IR:
+
+- **Control-flow nodes lowered directly:**
+  - `Switch`:
+    - `Bool`
+    - `Optional` (both `OptionCase` niche and tagged layouts)
+    - `Error` (both compact-tag `switch` and open 128-bit type-id dispatch)
+    - `Enum` (`ZeroSized`, `SingleVariantPayload`, `UnitTag`, `TaggedUnion`, and fixed-width discrete `pattern_enums` with point-value `switch`, coalesced adjacent-interval comparisons, and same-mask grouped `switch`, including checked `PatternEnum.try_from` construction)
+    - `Int` (point-value `switch` and range comparisons)
+    - `Char` (point-value `switch` and range comparisons)
+    - `BitSlice` (bit-segment extraction with coalesced point-value `switch` and range comparisons)
+    - `ListLen` (length point-value `switch` and range comparisons)
+    - `Case` (predicate `bool` and `?T` payload presence tests)
+  - `Bind`: fixed-width `pattern_enums` bit-field extraction, typed `BitVec` segment bindings, list element/slice extraction, `case` payload bindings, and virtual struct/map field extraction.
+  - `GuardCheck`, `Leaf` (sharing a single `dag_arm` basic block per arm body), and `Fail`.
+- **Per-`match` lazy cache slots:** Every purity/stability-verified `CompactViewCall` receives a `match`-scoped lazy cache slot whose validity flag is **zeroed on every entry to the `match`** (preventing stale observations across loop iterations), guaranteeing each distinct observation at a given position runs at most once per `match` evaluation.
+- **OSDC liveness and `Drop`:** Winning arm entries (after guard commitment) uphold OSDC local liveness flags and `Drop` resource contracts.
+
+#### Complete Six-Family Custom View Protocol Reference
+
+| View Family | Pattern Surface | Stability Marker (`unsafe trait`) | Representative Standard Types |
+|-------------|-----------------|-----------------------------------|-------------------------------|
+| Finite List View | `[p0, p1, ...rest]` | `StableListPatternView` | `Slice<T>`, `Array<T, N>`, `Vec<T, .A, .allocator>` (runtime); `meta.List<T>` (comptime) |
+| Endless Sequence View | `[p0, p1, ...]` (no length bound) | `StableListPatternViewEndless` | Infinite stream / generator views |
+| Custom `case` View | `.case_name(pat*)` | Verified `P3` (`^attrs.purity.p3`) or `pure case` (`P4`/`P5`) | User-defined `case` methods on structs/enums/impls |
+| Range View | `a..b`, `a..=b`, `..=b`, `a..` | `StableRangePatternView` | Ordered numeric, `char`, and custom comparable ranges |
+| Concatenation View | `p ++ q` | `StableConcatPatternView` | `str`, `BitVec`, custom sliceable sequences |
+| Virtual Struct View | `{ field: pat, ... }` | `StableStructPatternView` | Encapsulated / virtual-field structs |
+| Map / Keyed View | Map key-value patterns | `StableMapPatternView` | `HashMap` and custom associative maps |
+
+*(Note: All seven stability marker traits are `unsafe trait`; implementing them via `unsafe impl` certifies observation stability across repeated arms when underlying state is unchanged.)*
+
+#### `CompactViewCall` Lazy Cache Lifecycle Across Loop Iterations
+
+When `fcu_iir` lowers a `match` containing purity/stability-verified `CompactViewCall`s (for example, `xs.list_pattern_view_get_len()` or `req.post_json()`), the generated LLVM IR maintains one slot `{ valid: bool, value: RetTy }` per distinct `(observation_path, view_call)` inside the `match` frame:
+
+```text
+Enter `match` (including every iteration of an enclosing `while` / `for` loop):
+  1. Zero all `valid` flags in this `match`'s lazy cache slots.
+     (Guarantees mutations between loop iterations NEVER read stale cached results.)
+  2. Navigate the decision DAG (`Switch` / `Bind` / `GuardCheck`):
+     - First time a `CompactViewCall` slot is needed:
+       call view method -> store result -> set `valid = true`.
+     - Subsequent arms/nodes needing the same `(observation_path, view_call)`:
+       observe `valid == true` -> reuse cached `value` (0 extra calls).
+     - If an unguarded arm or a guard proven `PurityTier >= P3` fails:
+       cache remains valid across sibling branches.
+     - If a potentially mutating guard (`< P3`) is present:
+       single-observation cache does NOT span across that guard; subsequent candidates re-observe.
+  3. On entering winning `Leaf` (`dag_arm` basic block, after guard passes):
+     commit OSDC local liveness flags and execute shared arm body once.
+```
+
+#### `fcu_iir` Direct Decision-DAG Node Reference
+
+| DAG Node | Supported Kinds in Direct LLVM Lowering | Emitted Control Flow / Behavior |
+|----------|-----------------------------------------|---------------------------------|
+| `Switch` (`Bool`) | `true` / `false` | Conditional branch |
+| `Switch` (`Optional`) | `OptionCase` niche layout & tagged layout | Niche compare or tag branch |
+| `Switch` (`Error`) | Compact tag & open 128-bit type-id | Integer `switch` or 128-bit type-id dispatch |
+| `Switch` (`Enum`) | `ZeroSized`, `SingleVariantPayload`, `UnitTag`, `TaggedUnion`, fixed-width discrete `pattern_enums` | Tag `switch`, coalesced adjacent-interval compares, same-mask grouped `switch` (with `PatternEnum.try_from` checked construction) |
+| `Switch` (`Int` / `Char`) | Point values & intervals | Point-value `switch` and range comparisons |
+| `Switch` (`BitSlice`) | Fixed bit segments (`<= 128` bits) | Bit-segment extraction + coalesced point-value `switch` / range comparisons |
+| `Switch` (`ListLen`) | `LenInterval` point values & bounds | Length `switch` and interval comparisons |
+| `Switch` (`Case`) | Predicate `bool` & `?T` presence | Branch on `bool` result or `?T` discriminant |
+| `Bind` | Fixed-width `pattern_enums` bit fields, typed `BitVec` segments, list elements/slices, `case` payloads, virtual struct/map fields | Direct extraction into arm-local SSA/stack slots |
+| `GuardCheck` | Verified guard predicate | Branch to `Leaf` on `true`, continuation/fail edge on `false` |
+| `Leaf` | Winning arm body | Single shared `dag_arm` basic block per source arm (prevents code duplication) |
+| `Fail` | Unmatched path | Unreachable (when `STRUCTURAL_EXACT` proved exhaustive) or fallthrough |
+
+#### 5. Lossless Fallback to Sequential Transactional Lowering (`emit_pattern_match`)
+
+Forms not yet routed through the direct DAG lowering path fall back **automatically and losslessly** to sequential transactional `emit_pattern_match` lowering, preserving exact source semantics:
+
+| Fallback Category | Why It Routes to `emit_pattern_match` | Observable Semantic Impact |
+|-------------------|---------------------------------------|----------------------------|
+| Impure custom views | Side effects / non-idempotence disallow caching & DAG merging | Re-evaluates per arm in source order; requires `_` (`E2301`) |
+| Cached custom views returning `Drop` types | Cached slot ownership/cleanup requires full transactional drop tracking | Exact per-candidate cleanup preserved |
+| `.dst` cross-element variable-width `pattern_enums` | Variable-length multi-element bitstreams need sequential/DST cursor decoding | Matches logical cross-element layout identically |
+| `BitVec` patterns `> 128` bits or with `<expr>` segments | Exceeds native 128-bit scalar bit-slice fast path or needs computed slice | Exact arbitrary-width semantics preserved |
+| `packed.bit` bit-packed structs | Sub-byte field alignment requires bit-level field extraction | Exact packed-struct reading preserved |
+| Pointer auto-deref and `by_ref` / `ref` bindings | Requires place-address preservation & reachability propagation | Exact borrowed place semantics preserved |
+| Wildcard `_` cleanup after partial moves (`wild_drop`) | Residual partial-move cleanup needs transactional drop elaboration | No double-drop or leak |
+| Multi-error-row wildcard error sub-union covariance | Re-packages remaining unhandled error variants into a narrowed error row | Exact error-row covariance preserved |
+| `not`, `and ... is` (`Then`), inner `Guard`, `Remap` | Require candidate rollback, sequential dependencies, and simultaneous renaming | Exact rollback & simultaneous-rename semantics preserved |
+| Floating-point, string, and `Type` constant patterns | Require IEEE 754 NaN/signed-zero, UTF-8, or compile-time type comparison | Exact domain equality/ordering semantics preserved |
+
+```flurry
+-- Example of multi-error-row error handling (handled via lossless fallback when wildcard
+-- re-packages remaining error variants into a narrowed error row):
+enum NetErr { Timeout, Reset }
+enum ParseErr { BadSyntax }
+
+fn handle_parse_only(res: ![NetErr, ParseErr] u32) -> !NetErr u32 {
+    res match {
+        value! => value,
+        error ParseErr.BadSyntax => 0u32,
+        error other => error other, -- narrows remaining error row cleanly to !NetErr
+    }
+}
+```
+
+Any execution result obtained without passing resource checking is **never** treated as an executable commitment.
+
+---
+
+## Diagnostic Quick Reference
+
+| Diagnostic / Condition | Trigger | Resolution |
+|------------------------|---------|------------|
+| **`E2301`** | Non-exhaustive multi-arm `match` / `if ... is do` (including impure custom views without `_`, or float ranges missing `NaN`) | Cover the reported Flurry counterexample witness(es) (e.g., `missing pattern(s): [0]`, `(false, [])`) or add a `_` arm |
+| **`E7501`** | Forged purity annotation (e.g., `^attrs.purity.p3` on a view method that mutates state or performs effects) | Remove the invalid annotation or eliminate the side effect so `fcu_verify` certifies `PurityTier >= P3` |
+| **`"list rest patterns require a slicing protocol"`** | Named `...rest` used on a `ListPatternView` implementation that did not override `list_pattern_view_rest` | Override `assoc Rest` and `list_pattern_view_rest`, or switch to wildcard `..._` |
+| **Non-diverging `let ... else` / `var ... else`** | The `else` block of a refutable binding can complete normally | End the `else` block with `return`, `break`, `continue`, or a `never`-typed expression |
+| **DR-0020 struct destructuring error** | Owned by-value destructuring omits a private field, or uses `...` / silent omission on a `Linear` struct | Match via `as whole` / `*S` for pure observation, or explicitly bind all visible fields (all fields for `Linear`) |
+| **Incompatible `or` bindings** | Two branches of `p1 or p2` export different binding names or incompatible types | Align binding names and types across all `or` alternatives |
+| **Field guard ordering error** | Struct field guard references a later-declared field written earlier in source (e.g., `{ second: b, first: (a if b) }`) | Move the guard onto the later-declared field or into an outer arm guard |
+| **`unreachable_arms` metadata** | An arm is completely shadowed by earlier exhaustive patterns | Remove or reorder the redundant arm |
+
+---
+
+## Interactions with Adjacent Subsystems
+
+Pattern matching sits at the center of Flurry's type, staging, resource, and synthesis pipelines. Keep the following cross-chapter contracts in mind when combining patterns with other language features:
+
+### 1. Compile-Time `inline` Pattern Matching
+
+Prefix `if expr is do { case_arm* }` accepts the `inline` modifier (`inline if expr is do { ... }`) to select a branch statically at compile time when the scrutinee is known in `U₁`. Unlike runtime `match`, arms of an `inline` match are evaluated statically and may produce values of different types depending on the selected compile-time branch. See [Comptime Blocks and `inline` Control Flow](../../comptime/inlining-comptime-code.md).
+
+### 2. CMTT Contextual Quoted Patterns and Quoted Arms
+
+In Contextual Modal Type Theory (CMTT), patterns and match arms are first-class typed code values parameterized by their input context and the bindings they export upon success (`< S -| x: T >`). As noted in [Operators and Suffix Protocols](../../basics/operators.md), the `-|` turnstile inside `< S -| ... >` is parsed as a CMTT context separator rather than saturating subtraction. When a quoted runtime pattern contains a list pattern `[p0, p1]`, it resolves against the **runtime** `builtin.ListPatternView` protocol rather than `meta.ComptimeListPatternView`. See [Patterns and Quoted Arms](../../cmtt/patterns-and-arms.md).
+
+### 3. Program Synthesis and Matching Automata
+
+Ordered multi-arm matches over `BitVec` slices, fixed-width discrete `pattern_enums`, and stable sequences feed directly into Flurry's matching-automata synthesis pass, which derives first-event, finite-window, and block-scan automata while strictly separating mechanical decision-DAG optimization from verified posterior superoptimization. See [Matching Automata and BitVector Synthesis](../../program-synthesis/matching-automata.md) and [BitVec Algebra and Program Synthesis](../../program-synthesis/bitvec-algebra.md).
+
+### 4. Drop Elaboration, Temporaries, and Move Tracking
+
+Every binding introduced by a pattern (including `let`, `var`, `match`, `if ... is ... do`, `while ... is ... do`, and `for`) participates in Flurry's affine ownership (`Once`) and reverse-order cleanup rules:
+- Wildcard `_` discards matched values according to [Temporaries and Discards](../../resource-management/temporaries.md).
+- Partial moves out of structs, tuples, and enum variants track per-slot initialization states and emit tag-selected residual cleanup plans according to [Moves and Initialization](../../resource-management/moves-and-initialization.md) and [Drop Elaboration](../../resource-management/drop-elaboration.md).
+- `or`-pattern arms record the winning candidate's acquisition order so reverse-order drops respect memory dependencies across every reachable path.
+
+### 5. Exhaustiveness vs. Propositional Type Constraints (PTC)
+
+Pattern exhaustiveness analysis (intervals, IEEE 754 `NaN` classes, open `Symbol` classes, `BitVec` bit-region decomposition, `LenInterval` stable lists, and error rows) runs as a dedicated, bounded static coverage solver—it neither executes user functions nor delegates arbitrary guard expressions to PTC. Once a pattern arm is selected, however, the matched shape feeds **occurrence typing** facts into PTC to refine downstream types inside the arm body. See [Occurrence Typing](../../type/propositional-constraints/occurrence-typing.md).
+
+---
+
+## Summary Table of Pattern Syntax Quick Reference
+
+| Category | Representative Syntax | Key Rule |
+|----------|-----------------------|----------|
+| Wildcard / binding | `_`, `x`, `p as whole` | `_` discards without binding; `as whole` binds entire matched value |
+| Literals & symbols | `42`, `-3`, `-3.5`, `'a'`, `"hi"`, `true`, `.ok` | Unary `-` applies only to numeric literals; `.id` resolves enum context before `Symbol` |
+| Ranges | `0..10`, `0..=10`, `..10`, `10..`, `0.0..1.0` | Float ranges use ordered comparisons (`NaN` fails); wrap in `(...)` before `as`/`or` |
+| Tuples & unit | `()`, `(p,)`, `(p, q)` | `(p)` is grouping only, not a 1-tuple |
+| Structs & records | `{ a, b: pat }`, `.variant { x, y }` | Declaration order execution; DR-0020 visibility & `Linear` rules apply |
+| Enums & `case` | `.quit`, `.pair(a, b)`, `.adult(name, age)` | Custom `case` returns `?Tuple<...>` (`null` = mismatch) |
+| Lists | `[]`, `[a, b]`, `[a, ..._]`, `[a, ...rest]` | Uses `ListPatternView` / `ComptimeListPatternView`; single trailing rest |
+| Dual wrappers | `p?`, `p!`, `error e` | Dual to `?`, `!`, `error`; `*!E T` borrows `*T` / `*E` in place (1 ptr layer) |
+| BitVectors | `0b101 (f: BitVec<2>) (k: BitVec<3>)` | `BitVec` scrutinee only (or enum with `base_type`); MSB-to-LSB width sum |
+| Combinators | `p or q`, `not p`, `p if cond`, `p and e is q` | Simultaneous rename in `or`; outer guard after `or` never backtracks |

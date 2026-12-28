@@ -211,3 +211,17 @@ O(n + m log(n+1))，工作空间 O(n+m)。
 `Cover` 将非零矩阵元接入行列双向循环链。按剩余最短列选行，包含和排除二分避免同一行集按不同顺序重复。达到上界或首次确定颜色时摘链，回退按逆序恢复，预分配容量支持最多 64 行。`on_cover` 可提前结束，搜索栈和摘链日志随即清空。500 组随机矩阵逐一与全部子集对照。内联枚举与可恢复游标分离，内联函数中提前返回会触发已记录的 `gc-sms-inline-return`。
 
 `Csp` 为最多 16 个变量、每变量四个候选值的任意二元关系显式建双向弧。AC-2001 在一次单调传播中复用每弧每值的最后支持，兄弟分支重置游标。`suspend_hit` 在真实栈池上交出解，`TypedContinuation` 接收继续或停止指令。双变量三色不等约束和精确覆盖解数交叉验证。示例限定三层递归并检查栈槽归还，Stage-0 的 `BoundedStackPool` 尚无机器级 CertifiedBound 自动校验。
+
+## 参考来源
+
+- **ALG-051**：João Marques-Silva & Karem A. Sakallah (GRASP, 1996)；Matthew W. Moskewicz et al. (Chaff, DAC 2001)；Niklas Eén & Niklas Sörensson (MiniSat, SAT 2003)；Knot Pipatsrisawat & Adnan Darwiche (2007)；Michael Luby, Alistair Sinclair & David Zuckerman (1993)；Nathan Wetzler, Marijn J. H. Heule & Warren A. Hunt Jr. (DRAT, SAT 2014)。
+- **ALG-052**：Robert Nieuwenhuis, Albert Oliveras & Cesare Tinelli, *Solving SAT and SAT Modulo Theories* (*JACM* 2006)；Peter J. Downey, Ravi Sethi & Robert Endre Tarjan (*JACM* 1980)。
+- **ALG-053**：Bruno Dutertre & Leonardo de Moura, *A Fast Linear-Arithmetic Solver for DPLL(T)* (CAV 2006)。
+- **ALG-054**：Grigori Tseitin (1968)；Andreas Kuehlmann, Viresh Paruthi, Florian Krohm & Malay K. Ganai (*IEEE TCAD* 2002)。
+- **ALG-055**：Aaron R. Bradley, *SAT-Based Model Checking without Unrolling* (VMCAI 2011)；Niklas Eén, Alan Mishchenko & Robert Brayton (PDR, FMCAD 2011)。
+- **ALG-056**：Rob Gerth, Doron Peled, Moshe Y. Vardi & Pierre Wolper (PSTV 1995)；Costas Courcoubetis, Moshe Y. Vardi, Pierre Wolper & Mihalis Yannakakis (*FMSD* 1992)；Stefan Schwoon & Javier Esparza (TACAS 2005)。
+- **ALG-057**：Robert Paige & Robert Endre Tarjan, *Three Partition Refinement Algorithms* (*SIAM J. Comput.* 1987)；John E. Hopcroft (1971)。
+- **ALG-058**：Donald E. Knuth & Peter B. Bendix (1970)；Samuel Kamin & Jean-Jacques Lévy (LPO, 1980)；Franz Baader & Tobias Nipkow, *Term Rewriting and All That* (1998)。
+- **ALG-059**：Didier Rémy (INRIA RR 1766, 1992 / 1994)；Oleg Kiselyov (2013)。
+- **ALG-060**：Donald E. Knuth, *Dancing Links* (2000) / *TAOCP Vol. 4B* §7.2.2.1；Christian Bessière & Jean-Charles Régin (AC-2001, IJCAI 2001 / *AIJ* 2005)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

@@ -1,12 +1,14 @@
-# Elaboration 与上下文检查
+# Elaboration and Contextual Checking
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/elaboration.md)
 
-同一段表达式可能需要周围的类型才能检查。一个 lambda 没写参数类型，并不意味着编译器要立即猜测；接收它的函数和其他实参可以一起提供依据。
+## Overview
 
-Elaboration 把这些依据落实为确定的绑定、类型、调用和代码接入关系，同时保留程序本来的求值行为。
+An expression frequently requires information from its surrounding context before it can be type-checked. When a lambda omits explicit parameter annotations, the compiler does not guess a default type on the spot; instead, the receiving function's signature, the expected return type, and sibling arguments cooperate to supply the missing type information.
 
-## 语法
+Elaboration resolves these contextual clues into concrete bindings, types, protocol selections, call plans, and code-injection relationships—while strictly preserving the source program's runtime evaluation semantics and order.
+
+## Syntax
 
 ```text
 lambda -> |anchored_parameter*| (-> expr)? expr
@@ -18,43 +20,67 @@ implicit_param -> implicit parameter
 quote_param -> quote parameter
 ```
 
-形参角色及组合限制见[参数 elaboration](../functions/parameter-elaboration.md)。编译器中的推断变量不增加源语言占位符。
+Detailed rules for parameter roles, `post do` routing, tactic lambdas, and role combinations appear in [Parameter Elaboration](../functions/parameter-elaboration.md). Internal inference variables created by the compiler during elaboration do not introduce any surface placeholder syntax.
 
-## 正式定义
+## Formal Specification
 
-### 双向取得信息
+### Bidirectional Information Flow
 
-检查表达式可以从其自身推得类型，也可以使用外部已经要求的类型检查它。对同一次调用，callee 签名、外围期望和各实参的合法信息共同约束本次推断变量。
+Expression elaboration operates in two cooperating modes:
 
-后面的实参可以帮助前面的实参。它并不允许引用尚未在词法作用域建立的名称，也不把某一分支的假设传播到不满足该前提的位置。
+- **Synthesis (bottom-up)**: Deriving a type directly from an expression's own structure (such as a typed literal `41i32`, a local variable reference, or a concrete constructor).
+- **Checking (top-down)**: Validating an expression against an expected type supplied by an enclosing signature, annotation, return position, or sibling constraint.
 
-各来源必须相容；先取得的信息不具有覆盖后来冲突信息的特权。改变合法检查工作的调度次序不能改变已经完成的语义选择。
+Within a single call site, the callee's signature, any legal outer expected type, and all sibling arguments jointly constrain the fresh inference variables allocated for that call. Three soundness invariants govern this bidirectional flow:
 
-### 刚性参数与可求解变量
+1. **Later arguments may inform earlier arguments**: An argument appearing later in the argument list (for example, `41i32`) can constrain a type variable needed by an earlier unannotated lambda (`|item| item + 1`).
+2. **Scope and branch boundaries remain intact**: Bidirectional type flow never allows an expression to reference a lexical name not yet in scope, nor does it leak path-sensitive branch assumptions (such as occurrence-typing refinements from an `if` branch) to locations where those premises do not hold.
+3. **Order independence and compatibility**: All information sources must agree. Earlier-discovered constraints have no privilege to overwrite later conflicting constraints, and varying the valid scheduling order of checking sub-tasks must never alter the resulting semantic choices, resolved types, or selected implementations.
 
-定义端的量化参数按其契约检查，不能为了使函数体合法就把 T 固定成 i32。一次具体调用新建的推断变量则可以由实参、期望类型及约束确定。
+### Rigid Parameters vs. Solvable Variables
 
-运行时依赖 identity 也不是可任意赋值的类型未知项。一个引用已经绑定某个对象，就不能因为另一个对象具有相同类型而改绑。
+Elaboration draws an uncrossable boundary between three symbolic categories:
 
-范式应用保持头与实参；观察函数签名或类型分类不授权展开范式函数体。
+| Category | Meaning | Solvable by Call/Body Unification? | Example |
+|---|---|---|---|
+| **Rigid definition parameter** | A universally quantified parameter (`where T`, `comptime N: usize`) checked inside its own definition | **No** — must satisfy body operations strictly via declared contracts/bounds | `T` inside `fn f(x: T) where T` |
+| **Runtime-dependent identity** | A `quote` runtime parameter or bound runtime object participating in a type | **No** — bound to a specific runtime identity; cannot be rebound to another object of the same type | `calibration` in `Sensor<calibration>` |
+| **Fresh inference variable** | An ephemeral unknown allocated for one specific call site or local binding | **Yes** — constrained and solved by arguments, expected type, and protocol evidence | Fresh `?T`, `?U` at call `apply_first(...)` |
 
-### 角色接入与执行顺序
+Additionally, **normal-form applications preserve their head and arguments**: observing a function's signature or inspecting a type's classification never authorizes unfolding a normal-form function's body to force unification.
 
-显式实参归属、post do 路由、implicit 供应、变参收集和 quote 接入先明确各自负责的位置。协议生成的结果仍须满足该位置的类型、阶段、资源和契约。
+### Parameter Role Routing and Runtime Evaluation Order
 
-普通实参按既有调用规则求值一次。编译器先检查哪个实参，不决定生成程序先执行哪个实参。捕获 lambda 环境与执行 lambda 主体也分别发生。
+Before checking argument expressions, call elaboration determines the exact semantic role of every syntactic input:
 
-候选试探的信息留在候选内。确定选择后才向外发布所选证据和调用计划；不可安全重放的 comptime 执行受[候选提交规则](candidate-solving.md)约束。
+| Parameter Role | Routing Responsibility | Stage & Validation Contract |
+|---|---|---|
+| **Ordinary positional / named** | Maps explicit call arguments to parameter slots by position or `.name = expr` | Evaluates once in source call order; checked against parameter type and resource rules |
+| **`post do` (`lambda` marker)** | Routes trailing `do` lambda/block/expression to its designated `lambda` parameter slot | Checks against contextual function type once required observations are available |
+| **`implicit` parameter** | Satisfied by explicit override (`.name = expr`) or the governing implicit protocol | Never resolved via ad-hoc lexical same-type search |
+| **Variadic collector** | Collects excess positional/named entries into the declared collector type and protocol | Collector output must satisfy target slot's type, stage, and resource rules |
+| **`quote` parameter** | Attaches runtime-dependent identities or quoted code without eager runtime evaluation | Verifies path stability / quoted code typing according to stage rules |
+| **`comptime` parameter** | Receives compile-time computable input for type/branch specialization | Must satisfy `comptime` stage; never bridges runtime values implicitly |
 
-### 检查强度
+Every value or code fragment produced by a parameter protocol must still satisfy the target position's type, stage (`comptime` vs. `runtime`), resource linearity/affinity, and contract requirements.
 
-Ordinary/loose 由源构造决定。缺少信息时可以请求合法的计算、使用已有契约或保留允许延迟的义务，但不能把 ordinary 自动降为 loose。
+Crucially, **elaboration order is decoupled from runtime execution order**:
 
-仅知道一个描述与 Any 相容，不足以合并不同类型或取得某个方法。PTC 负责类型命题，程序状态规格由程序验证层处理。
+- Ordinary runtime arguments evaluate **once**, in source-specified call order, regardless of which argument the elaborator inspected first to solve inference variables.
+- Capturing a lambda's environment at the point of closure construction and executing the lambda's body at invocation time remain distinct runtime events.
+- Speculative facts produced while testing trait or overload candidates remain isolated inside their candidate transactions; only committed evidence and call plans are published to the enclosing context. Non-replayable `comptime` execution is strictly governed by [Candidate Solving and Commitment](candidate-solving.md).
 
-## 常见示例
+### Checking Strength (`ordinary` vs. `loose`)
 
-### 后面的实参给前面的 lambda 提供类型
+Whether a construct is checked under the `ordinary` or `loose` regime is determined strictly by the source declaration, never by solver convenience:
+
+- When information is temporarily absent in an `ordinary` context, the elaborator may trigger a valid `comptime` computation, rely on declared contracts, or retain a language-permitted deferred obligation, but it may **never** silently downgrade an `ordinary` declaration into `loose` checking.
+- Knowing merely that a description is compatible with `Any` is insufficient to unify distinct concrete types or to resolve methods on that value.
+- **Layer separation**: Propositional Type Constraints (PTC) handle type-level propositions only; memory views, reachability, and program-state specifications belong to the program verification layer.
+
+## Common Examples
+
+### A Later Argument Supplies the Type of an Earlier Lambda
 
 ```flurry
 use std.prelude.*;
@@ -65,24 +91,34 @@ where T, U
     function(value)
 }
 
-test {
+test later_arg_infers_lambda {
     let result = apply_first(|item| item + 1, 41i32);
     println("{}", result);
 }
 ```
 
-41i32 约束 T；lambda 在相应上下文中取得 i32 输入，结果为 i32，最终输出 42。编译器不需要在刚遇到 item 时默认它是某个整数类型。
+The literal `41i32` constrains the call's fresh variable `T` to `i32`. The lambda `|item| item + 1` then checks against the contextual type `fn(i32) -> U`, determining that `item` has type `i32`, validating `item + 1`, and fixing `U` to `i32`. The test outputs `42`. The compiler never guesses a fallback integer type for `item` when first encountering the lambda.
 
-| 信息来源 | 对本次调用的作用 |
+| Information Source | Contribution to This Call |
 |---|---|
-| apply_first 的签名 | 关联 lambda 输入、value 和调用结果 |
-| 41i32 | 确定 T 为 i32 |
-| lambda 主体 | 在已知输入类型下检查加法并确定 U |
-| 所有约束共同成立 | 交付调用结果，不能只保存先成功的一部分 |
+| Signature of `apply_first` | Links lambda parameter type (`T`), `value` type (`T`), and return type (`U`) |
+| Second argument `41i32` | Fixes fresh variable `T = i32` |
+| Lambda body `item + 1` | Checks addition under `item: i32` and fixes `U = i32` |
+| Joint constraint satisfaction | Delivers the complete call; partial success on one argument never commits an inconsistent call |
 
-### 编译时信息流不重排 runtime 求值
+### Outer Return Expectation Guides an Unannotated Lambda
 
-接续 apply_first：
+```flurry
+fn make_offset(delta: i32) -> %{delta: i32} fn(i32) -> i32 {
+    |x| x + delta
+}
+```
+
+Here top-down checking propagates the declared closure return type `%{delta: i32} fn(i32) -> i32` directly into the lambda expression, supplying `x: i32` and checking the return expression `x + delta` as `i32`. No explicit annotation on `x` is required.
+
+### Compile-Time Information Flow Never Reorders Runtime Evaluation
+
+Continuing with `apply_first`:
 
 ```flurry
 fn produce() -> i32 {
@@ -90,17 +126,17 @@ fn produce() -> i32 {
     41
 }
 
-test {
+test no_reordering_or_replay {
     let result = apply_first(|item| item + 1, produce());
     println("{}", result);
 }
 ```
 
-produce 的签名足以提供 i32，类型检查不执行 produce。运行测试时只输出一次 produce，然后输出 42；重试 lambda 的检查也不会重复调用 produce。
+Inspecting the signature of `produce` suffices to determine that `produce()` yields `i32`; type checking never executes `produce()`. At runtime, `produce()` executes exactly once, printing `produce` and then `42`. Retrying the lambda's elaboration after `T` becomes known never duplicates the call to `produce()`.
 
-### 定义端不能猜测泛型参数
+### Definition-Site Checking Rejects Guessing on Rigid Generic Parameters
 
-下面是拒绝例：
+The following declaration is rejected at definition time:
 
 ```flurry
 fn invalid_increment(value: T) -> T
@@ -110,9 +146,9 @@ where T
 }
 ```
 
-T 没有给出支持该加法及结果类型的要求。某个未来调用传入 i32，不能使这个 ordinary 定义跳过检查。可把接口限定为具体类型，或者按所需运算的真实协议声明约束。
+Because `T` is a rigid parameter with no constraint declaring support for addition with `1` returning `T`, `value + 1` fails definition-site checking. The possibility that some future call site might pass `i32` does not allow an `ordinary` definition to skip checking. To make this valid, either specialize the parameter to a concrete type (e.g., `i32`) or constrain `T` with the appropriate trait protocol for addition.
 
-### 显式供应 implicit 输入
+### Explicit Supply of an `implicit` Parameter
 
 ```flurry
 use std.prelude.*;
@@ -121,28 +157,156 @@ fn shifted(value: i32, implicit bias: i32) -> i32 {
     value + bias
 }
 
-test {
+test explicit_implicit_supply {
     println("{}", shifted(4, .bias = 3));
 }
 ```
 
-输出 7。显式供应确定 bias 的来源；这里不需要搜索一个恰好位于作用域中的 i32。自动供应是协议的工作，不是一般词法同类型搜索。
+This prints `7`. Supplying `.bias = 3` explicitly establishes the source of `bias`; the compiler does not search the enclosing lexical scope for an arbitrary variable of type `i32`. Automatic supply of `implicit` parameters occurs only through explicitly governed protocols, never through ad-hoc same-type lexical lookup.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### `post do` Lambda Routing With Bidirectional Type Inference
 
-Rust 也以推断变量积累类型约束；C++ 模板实参推导则规定哪些位置参与推导、哪些位置不推导。不能把这些规则整体搬到 Flurry：本章明确允许同一次调用内的合法信息双向协作。[Rust 类型推断](https://rustc-dev-guide.rust-lang.org/type-inference.html)、[C++ 模板实参推导](https://eel.is/c++draft/temp.deduct)
+```flurry
+use std.prelude.*;
 
-Zig 可用 comptime 参数组织泛型调用；C 无对等的泛型 lambda 上下文推断，可用显式函数签名与函数指针传递操作。Flurry 的参数协议另见[参数 elaboration 的对照](../functions/parameter-elaboration.md#与-rust--zig--c--c-的关键差异)。
+fn map_value(value: T, lambda transform: fn(T) -> U) -> U
+where T, U
+{
+    transform(value)
+}
 
-## 运行时实现设计引导
+test post_do_bidirectional {
+    let doubled = map_value(21i32) do |n| n * 2;
+    println("{}", doubled);
+}
+```
 
-输出统一的实参准备与调用计划，记录每个显式输入的源码位置、每个缺省输入的依赖，以及值或代码的交付角色。普通值先取得后复用绑定，不把源码表达式复制到多个使用点。
+Here elaboration performs role routing before body checking:
 
-静态 trait 搜索、类型推断和协议选择不进入普通 runtime 调用。需要运行时环境的闭包、开放实现或 handler，则交付已经检查过的环境取得关系。
+1. Positional argument `21i32` binds `value: T`, immediately constraining `?T = i32`.
+2. The trailing `do |n| n * 2` routes to the `lambda`-marked parameter `transform: fn(?T) -> ?U`.
+3. Observing `?T = i32`, the lambda checks `n * 2` as `i32`, solving `?U = i32`.
+4. The resulting evaluation plan evaluates `21i32` once, constructs the closure, invokes `map_value`, and prints `42`.
 
-## 编译器实现引导
+### Combining Optional Defaults With Explicit Named Arguments
 
-### 合作检查一次调用
+```flurry
+use std.prelude.*;
+
+fn scale_and_add(value: i32, .factor: i32 = 2i32, .offset: i32 = 0i32) -> i32 {
+    value * factor + offset
+}
+
+test optional_default_plan {
+    let a = scale_and_add(10i32);
+    let b = scale_and_add(10i32, .offset = 5i32);
+    println("{} {}", a, b);
+}
+```
+
+For `scale_and_add(10i32, .offset = 5i32)`:
+
+- Role routing binds positional `10i32` to `value`, named `.offset = 5i32` to `offset`, and records the omitted `.factor` slot as using its declared default `2i32`.
+- Every defaulted input still passes full type, stage, and resource validation in the callee's parameter environment, and the unified evaluation plan delivers `(10, 2, 5)` without duplicating any caller expression.
+- The test prints `20 25`.
+
+### Worked Trace: Elaboration Order vs. Runtime Evaluation Plan
+
+Consider a call where the second argument is a side-effecting function call and the first is an unannotated lambda:
+
+```flurry
+fn next_seed() -> i32 {
+    println("seed");
+    10i32
+}
+
+fn combine(f: fn(i32) -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+test plan_preserves_source_order {
+    let mut_step = |v| v + 32;
+    let out = apply_first(mut_step, next_seed());
+    println("{}", out);
+}
+```
+
+Compare the **compile-time checking sequence** against the **emitted runtime evaluation plan**:
+
+| Phase | Step 1 | Step 2 | Step 3 |
+|---|---|---|---|
+| **Compile-time elaboration order** | Observe `apply_first` signature (`?T`, `?U`); defer lambda `\|v\| v + 32` | Inspect `next_seed()` return signature (`i32`) without executing it -> solve `?T = i32` | Resume lambda under `v: i32` -> solve `?U = i32` and emit unified call plan |
+| **Generated runtime execution order** | Evaluate arg 1 (construct closure environment for `mut_step`) | Evaluate arg 2 (call `next_seed()` exactly once -> prints `"seed"`, yields `10i32`) | Invoke `apply_first(arg1, arg2)` -> yields `42i32`, prints `"42"` |
+
+Even though type checking inspected `next_seed()` before finishing the lambda body, the runtime evaluation plan strictly follows source argument order and invokes `next_seed()` exactly once.
+
+### Rejected Example: Conflicting Bidirectional Constraints
+
+```flurry
+test conflicting_constraints {
+    -- Rejected: `41i32` constrains `T` to `i32`, while the explicit
+    -- lambda parameter annotation constrains `T` to `u64`.
+    let bad = apply_first(|item: u64| item + 1, 41i32);
+}
+```
+
+Neither argument overrides the other: `|item: u64|` demands `T == u64` while `41i32` demands `T == i32`. Regardless of which argument is inspected first, the conflict is detected and reported as an argument type mismatch.
+
+### Rejected Example: Branch Premise Must Not Leak Outward
+
+```flurry
+fn no_branch_leak(maybe: ?i32) -> i32 {
+    if maybe is value? do {
+        let _ = value + 1;
+    }
+    -- Rejected: the refinement that `maybe` is non-null holds only
+    -- inside the `if` branch and cannot satisfy an `i32` return outside it.
+    maybe
+}
+```
+
+Facts learned inside a conditional guard carry explicit branch premises. Outside that branch, `maybe` remains `?i32`, preventing unsound cross-branch leakage.
+
+### Rejected Example: Attempting to Unify Through `Any` Alone
+
+```flurry
+fn invalid_any_merge(comptime a: Any, comptime b: Any) -> bool {
+    -- Rejected: knowing only that both `a` and `b` are compatible with `Any`
+    -- does not establish a common type or an equality implementation between them.
+    a == b
+}
+```
+
+Compatibility with `Any` neither equates distinct underlying types nor synthesizes operations such as `==` or method calls on the value.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: `rustc` similarly uses inference variables to accumulate bidirectional type constraints across expressions and calls ([Rust Type Inference](https://rustc-dev-guide.rust-lang.org/type-inference.html)). Flurry extends this collaboration across `comptime` parameters, `implicit` supply protocols, `post do` lambdas, and runtime-dependent types within a single call boundary.
+- **C++**: C++ template argument deduction specifies fixed deduced vs. non-deduced contexts ([C++ Template Argument Deduction](https://eel.is/c++draft/temp.deduct)). Those syntactic deduction rules do not carry over to Flurry, where legal constraints from all arguments, the callee signature, and outer expectations cooperate bidirectionally.
+- **Zig and C**: Zig organizes generic calls around explicit `comptime` parameters, while C passes behavior via explicit function signatures and function pointers without generic contextual lambda inference. For parameter-protocol comparisons, see [Parameter Elaboration](../functions/parameter-elaboration.md#key-differences-from-rust-zig-c-and-c).
+
+## Runtime Implementation Design Guidance
+
+- **Unified evaluation plan**: Elaboration emits a single canonical argument-preparation and call plan recording the source position of every explicit input, the dependency graph of every defaulted or `implicit` input, and whether each slot delivers a runtime value, a closure, or a compile-time/quoted entity.
+- **Evaluate once, reuse bindings**: Ordinary runtime arguments are evaluated once into temporary bindings and reused by reference/move according to resource rules; source expressions are never syntactically duplicated across multiple use sites.
+- **No runtime inference or static trait search**: Static trait resolution, type inference, and parameter protocol selection are completely eliminated before runtime. Closures, open implementations, and effect handlers that require runtime environments receive their already-verified environment acquisition plans directly.
+
+## Compiler Implementation Guidance
+
+### Cooperative Call Elaboration Flow
+
+```mermaid
+flowchart TD
+    A["Read Callee Signature & Roles"] --> B["Route Explicit, post do, implicit, Variadic, quote Inputs"]
+    B --> C["Allocate Fresh Call Variables & Link Outer Expectation"]
+    C --> D["Inspect Ready Arguments & Propagate Constraints"]
+    D --> E{"Any Lambda / Protocol Blocked?"}
+    E -->|"Yes"| F["Suspend Blocked Sub-Work in Local Region"]
+    F --> D
+    E -->|"No"| G["Commit Winning Evidence & Build Source-Order Evaluation Plan"]
+```
+
+### Cooperative Call Elaboration Algorithm
 
 ```text
 elaborate_call(source, context):
@@ -158,16 +322,34 @@ elaborate_call(source, context):
     return result, evidence, evaluation_plan
 ```
 
-新建可恢复工作不要求每个子表达式都分配任务。直接可完成的观察沿普通递归路径返回；真正受阻的部分交给[局部调度](local-dependencies.md)。
+Creating independently resumable work does **not** require heap-allocating a scheduled task for every AST sub-expression. Observations that can succeed immediately execute along the ordinary recursive call path; only genuinely blocked sub-computations suspend into [Local Dependencies and Suspension](local-dependencies.md).
 
-### 事实范围
+### Scoped Fact Provenance
 
-每条事实至少保留声明或调用来源、绑定环境、phase、分支前提和候选事务归属。共享存储只是一种实现，不授予跨这些边界使用事实的权利。
+Every fact stored during elaboration carries explicit metadata identifying five boundary dimensions:
 
-已知的类型关系可以推动其他任务；重试时仍检查前提有效。不能用失效候选曾经写入的类型作为 lambda 的永久上下文。
+| Metadata Field | Purpose | Violation Prevented |
+|---|---|---|
+| **Declaration / call origin** | Links the fact to the exact definition or call site that produced it | Misattributed diagnostics and cross-call conflation |
+| **Binding environment** | Records in-scope locals and runtime identities | Escaping local variables or invalid runtime substitutions |
+| **Stage (`phase`)** | Distinguishes `comptime` facts from `runtime` facts | Treating runtime values as compile-time constants |
+| **Branch premise** | Restricts occurrence-typing refinements to paths where the guard holds | Soundness holes from cross-branch assumption leakage |
+| **Candidate transaction ID** | Isolates speculative trial facts from the committed outer context | Permanent corruption from rolled-back candidate trials |
 
-### 失败与成本
+Using a shared arena or table to store facts is solely a memory-layout optimization; it never authorizes reading a fact across any of these five boundaries. Whenever a suspended task resumes, it must re-verify that its premises remain valid—never adopting a type previously written by a rolled-back candidate as a permanent lambda context.
 
-区分找不到名称、阶段不符、实参冲突、协议来源歧义和缺少操作依据。若信息生产者已经失败，后续任务报告关联失败或抑制重复诊断，不继续等待。
+### Failure Classification and Cost Accounting
 
-记录表达式检查次数、实际挂起点、协议执行次数和候选数。成本不仅取决于源码大小，还取决于类型计算与搜索；对同一事实的重复观察可缓存，但缓存不能跨越未经验证的上下文。
+Diagnostics must sharply distinguish five root failure classes:
+
+| Failure Class | Typical Cause | Required Diagnostic Focus |
+|---|---|---|
+| **Unresolved name** | Missing binding or out-of-scope identifier | Point to the unresolved identifier; suppress cascading downstream type errors |
+| **Stage mismatch** | Passing a runtime expression to a `comptime` parameter or violating phase rules | Identify both the required stage and the expression's actual stage |
+| **Argument/expectation conflict** | Incompatible constraints between sibling arguments, signature, and outer expectation | Show both conflicting constraint origins without favoring inspection order |
+| **Protocol or source ambiguity** | Multiple competing implicit providers, trait methods, or candidate implementations | List all competing sources and explain disambiguation syntax |
+| **Missing operational evidence** | Unconstrained rigid parameter or unsatisfied `requires`/trait bound | Point to the rigid parameter or missing bound at the definition or call site |
+
+When an information producer fails (for instance, an unresolved identifier in an argument), dependent suspended tasks must either propagate the causal failure or suppress cascading secondary errors rather than waiting indefinitely or emitting noisy "unknown lambda type" diagnostics.
+
+Instrumentation should track expression checks performed, actual suspension points created, protocol evaluations executed, and candidates explored. Elaboration cost scales with type computation and candidate search rather than raw source size; repeated observations of the same fact may be cached only when scoped to a validated context.

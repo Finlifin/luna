@@ -229,3 +229,17 @@ ResMII 为 2，RecMII 和实际 II 都是 3。零基动态操作号 k 的初值�
 `Synthesis.search` 对 1…32 位单输入、固定累加器和只读原值的九种原语按长度迭代加深。ARM 模式允许 EOR、SUB 直接引用算术右移的原值，x86 模式必须先显式 SAR 保存符号掩码。删除相邻逆操作或幂等重复，先以已有反例筛选，再让 ALG-054 判定规格与候选的异或差异是否可满足。绝对值规格独立构造条件选择式，补码最小值按模语义保留。六种规格通过 500 个小位宽真值表复核，另测 32 位边界和预算不足。
 
 最短性只针对该寄存器约定与原语集，每条计一单位，不计输入复制和寄存器分配成本。合成结果是抽象指令序列，未发射机器码。
+
+## 参考来源
+
+- **ALG-061**：Matthias Braun, Sebastian Buchwald, Sebastian Hack, Roland Leißa, Christoph Mallon & Andreas Zwinkau, *Simple and Efficient Construction of Static Single Assignment Form* (CC 2013)；Ron Cytron, Jeanne Ferrante, Barry K. Rosen, Mark N. Wegman & F. Kenneth Zadeck (*ACM TOPLAS* 1991)。
+- **ALG-062**：Jens Knoop, Oliver Rüthing & Bernhard Steffen, *Lazy Code Motion* (PLDI 1992) / *Optimal Code Motion: Theory and Practice* (*ACM TOPLAS* 1994)。
+- **ALG-063**：Lars Ole Andersen (PhD thesis, DIKU 1994)；Ben Hardekopf & Calvin Lin (PLDI 2007)；Robert Endre Tarjan (*SIAM J. Comput.* 1972)。
+- **ALG-064**：Thomas Reps, Susan Horwitz & Mooly Sagiv (IFDS, POPL 1995)；Mooly Sagiv, Thomas Reps & Susan Horwitz (IDE, *TCS* 1996)。
+- **ALG-065**：Paul Feautrier (*IJPP* 1992)；Uday Bondhugula, Albert Hartono, J. Ramanujam & P. Sadayappan (Pluto, PLDI 2008)；Fourier–Motzkin 消元。
+- **ALG-066**：Sebastian Hack, Daniel Grund & Gerhard Goos, *Register Allocation for Programs in SSA-Form* (CC 2006)；Robert Endre Tarjan & Mihalis Yannakakis (MCS, *SIAM J. Comput.* 1984)；Laszlo A. Belady (MIN, 1966)；Laurence Rideau, Bernard Paul Serpette & Xavier Leroy (*JAR* 2008)。
+- **ALG-067**：Josep Llosa, Antonio González, Eduard Ayguadé & Mateo Valero, *Swing Modulo Scheduling: A Lifetime-Sensitive Approach* (PACT 1996)。
+- **ALG-068**：Jay Earley (*CACM* 1970)；Joop M. I. M. Leo (*TCS* 1991)；Elizabeth Scott (SPPF, *ENTCS* 2008)。
+- **ALG-069**：Donald E. Knuth (*Inf. Control* 1965)；Joel E. Denny & Brian A. Malloy (IELR(1), *SCP* 2010)；Aleksandar Nanevski, Frank Pfenning & Brigitte Pientka (CMTT, *ACM TOCL* 2008)。
+- **ALG-070**：Henry Massalin (ASPLOS 1987)；Armando Solar-Lezama (Sketch / CEGIS, 2008)；Sumit Gulwani et al. (PLDI 2011)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

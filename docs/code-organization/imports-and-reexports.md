@@ -1,127 +1,292 @@
-# 导入与再导出
+# Imports and Re-exports
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/code-organization/imports-and-reexports.md)
 
-use 给已有声明建立一个便于使用的名字。pub use 还把这个名字作为所在模块的公开入口。
+## Overview
 
-导入路径可以变化，声明身份不变。判断同名是否冲突时，要看它们最终指向的声明。
+A `use` statement binds an existing declaration to a convenient local name inside the current scope. Adding `pub` (`pub use`) additionally exposes that name as an explicit public entry point of the enclosing module, while `private use` limits the binding to the current module and its descendant submodules.
 
-## 语法
+Although paths and aliases can vary freely across modules and packages, **declaration identity never changes**. Whenever multiple paths converge on the same name, Flurry decides equivalence and conflict strictly by the canonical original declarations they refer to—not by syntax, structural similarity, or import order.
 
-~~~text
+## Syntax
+
+```text
 use_statement -> visibility? use path
 visibility -> pub | private
 projection_path -> path . id
 projection_multi_path -> path . { path* }
 projection_all_path -> path . *
 path_as_bind -> path as id
-~~~
+```
 
-基础名称与父级定位见[路径](scope-and-paths.md)。分组中的每个 path 接在共同前缀之后解释；as 为所选项建立本地别名。
+Base identifiers and leading-dot parent anchors (`super_path`) are specified in [Scope, Paths, and Shadowing](scope-and-paths.md). Inside a grouped import `prefix.{a, b.c as d}`, every sub-path is interpreted relative to `prefix`, and `as id` binds the selected item to the local alias `id`.
 
-## 正式定义
+## Formal Specification
 
-### 名称绑定
+### Comparison of All `use` Statement Forms
 
-普通 use 默认建立包内可见入口，private use 建立模块及后代可见入口，pub use 建立公开入口。三者都使合法引入的名称能在当前作用域使用。
+| Syntax form | Visibility of introduced binding | Target requirement | Permitted for public API re-export? |
+|---|---|---|---|
+| `use a.b.Item;` | Package-visible (`Package(p)`) | Unique, accessible target | Internal to package |
+| `private use a.b.Item;` | Module + descendants (`Descendants(m)`) | Unique, accessible target | Internal to module subtree |
+| `pub use a.b.Item;` | Global (`All`) | Unique, accessible target whose **origin** is `pub` | **Yes** — explicit single re-export |
+| `pub use a.b.{X, Y as Z};` | Global (`All`) for each listed item | Each listed item unique, accessible, and originally `pub` | **Yes** — explicit grouped re-export (recommended for facades and `prelude`s) |
+| `use a.b.*;` / `private use a.b.*;` | Package-visible / module-private | Container `a.b` accessible; collects accessible members of `a.b` | Internal only (ambiguity deferred to use site) |
+| `pub use a.b.*;` | **Forbidden (`E4015`)** | Rejected unconditionally | **No** — public export sets must close explicitly in a single pass |
 
-导入不执行被导入函数，也不产生新的类型声明、implementation 归属或运行时存储。别名没有改变声明的 comptime/runtime 要求。
+### Name Binding Semantics
 
-显式导入必须取得唯一、可访问的目标。路径不存在、越权、或与本层确定命名项形成不同来源的重名，均是静态错误。
+1. **Three binding visibilities**:
+   - Unmarked `use path;`: introduces a **package-visible** binding in the current container.
+   - `private use path;`: introduces a binding visible to the **current module and its descendants**.
+   - `pub use path;`: introduces a **public** re-export binding (valid only when the target's original declaration is `pub`).
+   All three forms make the bound name usable inside the current scope.
+2. **Pure semantic aliasing**: Importing a declaration never executes a function, never creates a new nominal type, never transfers trait-implementation ownership, and never allocates duplicate runtime storage. Renaming a declaration with `as` preserves all of its `comptime`/`runtime`, safety, effect, and error contracts unchanged.
+3. **Strict validation on explicit imports**: Every explicit (non-glob) `use` must resolve to a **unique, accessible** target. A nonexistent path, an inaccessible intermediate or target segment, an ambiguous target, or a collision with another explicit binding in the same scope referring to a *different* original declaration is an immediate static error—explicit imports never defer diagnostics until first use.
 
-### 通配汇集与优先级
+### Glob Imports, Priority, and the Explicit Public Re-export Rule (`E4015`)
 
-普通通配（`use A.*;`）仅允许用于模块内部局部导入，汇集导入位置可以访问的成员，包含合法的包内成员。**禁止公开通配再导出（禁止 `pub use A.*;`，报 `E4015`）**：公开再导出（包括 `prelude`）必须显式列出重导出符号清单（如 `pub use A.{Foo, Bar};`），确保单趟扫描即可闭合模块导出集合（见[增量编译架构](../compilation/incremental-architecture.md)）。
+Flurry draws a sharp architectural boundary between **internal glob imports** and **public re-exports**:
 
-容器成员包括它的直接声明与合法导入入口，不包括只经词法父级查找到的名称。因此，某个模块内部能调用 println，不足以说明模块自身公开了 println。
+| Form | Allowed? | Behavior and rationale |
+|---|---|---|
+| Local glob (`use A.*;`, `private use A.*;`) | **Allowed** | Imports all members of `A` accessible at the import site (including legal package-internal members of `A` in the same package) for internal use |
+| Public glob re-export (`pub use A.*;`) | **Forbidden (`E4015`)** | Public re-exports—including `prelude` modules—must list exported symbols explicitly (such as `pub use A.{Foo, Bar};`) so every module's public export set closes cleanly in a single pass for incremental compilation (see [Incremental Architecture](../compilation/incremental-architecture.md)) |
 
-在同一层，直接声明与显式导入优先于通配项。内部通配歧义延迟到实际使用点报告。
+Additional glob and membership rules:
 
-### 身份与歧义
+- **Container members vs. lexically visible names**: A container's members consist solely of its own direct declarations and its own legal `use` bindings—never names visible inside it merely via lexical parent lookup. Thus, calling `println` inside `mod report` (because the package root imported `std.prelude.*`) does **not** make `println` a member of `report`, and `use report.*;` does not bring `println` into another scope.
+- **Same-frame priority**: Within any single scope frame, direct declarations and explicit imports take strict precedence over glob imports in that frame.
+- **Deferred ambiguity for internal globs**: Two internal globs (`use first.*; use second.*;`) that happen to expose different declarations with the same name `value` may coexist cleanly as long as `value` is not referenced via that glob layer—ambiguity is reported only if `value` is actually used (or shadowed away by an explicit `use first.value;` or direct declaration).
 
-| 来源集合 | 结果 |
+### Identity Deduplication and Ambiguity Resolution
+
+When one or more lookup paths produce candidate bindings for a name at the winning priority level:
+
+| Candidate origin set | Resolution outcome |
 |---|---|
-| 多条路径到达同一原始声明 | 合并声明身份，保留有效访问路径 |
-| 同一优先级到达多个不同声明 | 歧义 |
-| 找不到任何真实来源 | 名称不存在 |
-| 来源存在但当前访问无资格 | 访问错误 |
+| Multiple paths converge on the **same canonical original declaration** | **Unique** — merge into one origin identity while retaining valid access support |
+| Multiple paths reach **two or more distinct original declarations** at the same priority level | **Ambiguity error** — never disambiguated by source order of `use` statements |
+| Zero reachable original declarations | **Missing name error** |
+| Origin exists, but caller lacks permission on binding or original declaration | **Visibility / access error** |
 
-两个类型结构相同、两个常量值相等，都不表示声明身份相同。导入次序不能用来选择歧义候选。
+Two critical invariants accompany this table:
 
-内部通配歧义到实际使用该名字时报告。公开出口的歧义由提供该出口的包检查，不能留给下游首次使用时才发现。显式导入本身就是对目标名称的要求，不享有“尚未使用”的延迟。
+1. **Nominal identity, not structural or value equality**: Two distinct `struct` declarations with identical fields, or two distinct `const` declarations both equal to `42u32`, still have **different** original declaration identities and therefore conflict rather than merge.
+2. **Diagnostic timing**:
+   - **Internal glob ambiguity** is deferred to the actual use site of the ambiguous name.
+   - **Explicit imports** are checked immediately at the `use` declaration regardless of whether the bound name is ever referenced later.
+   - **Public export conflicts** (for example, two conflicting `pub use` exports or a `pub` declaration conflicting with a `pub use` in the same container) are checked and rejected inside the **providing package**—never postponed until a downstream consumer first imports the package.
 
-### 循环
+### Cyclic Imports and Re-exports
 
-模块之间允许循环导入与再导出，但名称必须有真实声明来源。环本身不会制造声明；同一来源绕环返回也不会变成新身份。
+Modules are allowed to form static import cycles, subject to strict **grounded-origin** rules:
 
-互相通配的空模块可以稳定为空。显式导入要求环中一个没有真实来源的名字时，最终报告缺失。名称关系中的环不授权构建准备环或编译时求值环。
+- **Real origins must seed cycles**: Every resolved name must trace back to at least one real direct declaration. A cycle of `use` statements can propagate existing declarations around the cycle, but a cycle can **never conjure a declaration out of thin air**.
+- **Idempotent return around a cycle**: When an origin declaration propagates around a cycle and arrives back at an earlier module, identity deduplication recognizes it as the *same* original declaration—it never mints a second identity or triggers a false conflict.
+- **Empty cycles stabilize cleanly**: Two empty modules mutually glob-importing each other (`use .right.*;` / `use .left.*;`) reach an empty fixed point without error. Only if an explicit import or expression actually demands a nonexistent name from that cycle does resolution report a missing-name error (citing the cycle).
+- **Name cycles vs. execution cycles**: Allowing static name-resolution cycles never authorizes cyclic build-preparation tasks (macros/code generation) or cyclic `comptime` value evaluation; those subsystems enforce their own acyclicity checks.
 
-## 常见示例
+## Common Examples
 
-### 分组与别名
+### Nested Grouped Imports and Combined Aliases
 
-~~~flurry
+Grouped import syntax (`path.{ ... }`) supports arbitrary nesting and per-leaf `as` aliases while evaluating the shared prefix once:
+
+```flurry
+mod net {
+    pub mod tcp {
+        pub struct Stream {}
+        pub struct Listener {}
+    }
+
+    pub mod udp {
+        pub struct Socket {}
+    }
+}
+
+use net.{
+    tcp.{Stream as TcpStream, Listener},
+    udp.Socket as UdpSocket,
+};
+
+fn build_placeholders() -> (TcpStream, Listener, UdpSocket) {
+    (TcpStream {}, Listener {}, UdpSocket {})
+}
+```
+
+Expanding the grouped import desugars into three explicit selection tasks (`net.tcp.Stream as TcpStream`, `net.tcp.Listener`, and `net.udp.Socket as UdpSocket`) sharing the resolved prefix `net`, while preserving each leaf's source span for diagnostics.
+
+### Explicit Imports Fail Immediately Even When Unused
+
+Unlike internal glob ambiguity (which defers diagnostics until an ambiguous name is actually referenced), an explicit `use` states an unconditional demand on its target path and is checked immediately even if the imported name is never used in the module body:
+
+```flurry
+mod provider {
+    pub fn existing() -> u32 { 1u32 }
+    fn package_only() -> u32 { 2u32 }
+}
+
+-- Rejected immediately even if `Missing` is never referenced anywhere:
+-- use provider.Missing;
+
+-- Rejected immediately even if `package_only` is never referenced externally:
+-- pub use provider.package_only;
+```
+
+Likewise, if an explicit `use` targets a name that is *ambiguous* inside the source module (for example, `use mixed.Item;` where `mixed` has two conflicting local globs for `Item` and no explicit disambiguator), the explicit import fails immediately.
+
+### Interaction Between Explicit Imports, Local Globs, and Outer Scopes
+
+To avoid surprises in nested modules, combine the rules from [Scope, Paths, and Shadowing](scope-and-paths.md) with import priority in one unified reference table:
+
+| Scope layout | Query for `x` inside `inner` | Winner |
+|---|---|---|
+| `outer`: `fn x()`, `inner`: `use a.*;` (where `a` has `fn x()`) | `x()` | `a.x` (inner glob beats outer explicit because lookup stops at the innermost matching frame) |
+| `inner`: `use a.*; use b.*;` (both have distinct `fn x()`), `inner`: `use a.x;` | `x()` | `a.x` (same-frame explicit beats same-frame globs) |
+| `inner`: `use a.*; use b.*;` (both point to same origin `root.x`) | `x()` | `root.x` (origin-identity deduplication merges diamond paths cleanly) |
+| `inner`: `use a.*; use b.*;` (distinct `a.x` and `b.x`), no explicit `x` in `inner`, `outer`: `fn x()` | `x()` | **Ambiguity error** (inner frame has conflicting globs; lookup never falls back to `outer.x`) |
+| `inner`: `use a.*; use b.*;` (distinct `a.x` and `b.x`), `x` never referenced in `inner` | *(no query for `x`)* | **No error** (internal glob ambiguity is deferred until use) |
+| `pkg_root`: `pub use a.x; pub use b.x;` (distinct origins), no external callers | *(checked in `pkg_root`)* | **Static error in defining package** (public export conflict is never deferred) |
+
+### Local Globs Include Legal Package-Internal Members
+
+When a module inside a package writes `use sibling.*;`, the glob brings in every member of `sibling` that the importing module has permission to access—including `sibling`'s unmarked package-internal declarations and legal `use` bindings, while excluding `sibling`'s `private` declarations:
+
+```flurry
+mod sibling {
+    pub fn public_fn() -> u32 { 1u32 }
+    fn package_fn() -> u32 { 2u32 }
+    private fn secret_fn() -> u32 { 3u32 }
+}
+
+mod consumer {
+    use .sibling.*;
+
+    fn sum_accessible() -> u32 {
+        -- Both `public_fn` and `package_fn` are brought into scope;
+        -- `secret_fn` is excluded because `consumer` is outside `Descendants(sibling)`.
+        public_fn() + package_fn()
+    }
+}
+```
+
+This keeps intra-package globs ergonomic without ever breaching `private` boundaries.
+
+### Explicit `prelude` Modules Must List Exports Explicitly
+
+Because `E4015` forbids `pub use A.*;` everywhere—including inside `prelude` modules—a library's `prelude` module declares its public surface using explicit grouped re-exports:
+
+```flurry
+-- In library package `my_lib`:
+mod types {
+    pub struct Buffer {}
+    pub struct Span {}
+    struct InternalPool {}
+}
+
+mod ops {
+    pub fn version() -> u32 { 1u32 }
+}
+
+pub mod prelude {
+    pub use .types.{Buffer, Span};
+    pub use .ops.version;
+}
+```
+
+Downstream users can then import the prelude conveniently with a **local** glob (`use my_lib.prelude.*;`), while the compiler can still compute `my_lib.prelude`'s complete public export set in a single pass without chasing transitive public wildcards.
+
+### Two-Hop Aliasing Preserving Canonical Identity
+
+Aliases chained across multiple modules always preserve the original declaration identity:
+
+```flurry
+mod core {
+    pub struct Handle {}
+}
+
+mod layer_one {
+    pub use .core.Handle as FirstHandle;
+}
+
+mod layer_two {
+    pub use .layer_one.FirstHandle as SecondHandle;
+}
+
+comptime {
+    assumes core.Handle == layer_one.FirstHandle;
+    assumes layer_one.FirstHandle == layer_two.SecondHandle;
+}
+```
+
+Both `comptime` assumptions hold because `FirstHandle` and `SecondHandle` carry the exact canonical origin `core.Handle`.
+
+### Grouped Imports and Aliases
+
+```flurry
 use std.prelude.*;
 
 mod codec {
     struct Packet {}
 
     fn version() -> u32 {
-        2
+        2u32
     }
 }
 
-use codec.{Packet, version}
+use codec.{Packet, version};
 use codec.Packet as WirePacket;
 
-test {
-    let packet: WirePacket = Packet {}
+test grouped_and_aliased {
+    let packet: WirePacket = Packet {};
+    let _ = packet;
     println("{}", version());
 }
-~~~
+```
 
-输出 `2`。WirePacket 与 Packet 指向相同声明。
+This prints `2`. `WirePacket` and `Packet` denote the exact same nominal type `codec.Packet`.
 
-### 显式导入消除通配竞争
+### Disambiguating Competing Local Globs with an Explicit Import
 
-~~~flurry
+```flurry
 use std.prelude.*;
 
 mod first {
-    fn value() -> u32 { 1 }
+    fn value() -> u32 { 1u32 }
 }
 
 mod second {
-    fn value() -> u32 { 2 }
+    fn value() -> u32 { 2u32 }
 }
 
 use first.*;
 use second.*;
 use first.value;
 
-test {
+test explicit_overrides_glob {
     println("{}", value());
 }
-~~~
+```
 
-输出 `1`。删除显式 use 后，两个通配声明仍可存在，但 value() 的使用歧义。交换两个通配 use 不改变结果。
+This prints `1`. Because explicit `use first.value;` has higher priority than globs in the same frame, it unambiguously selects `first.value`. Removing `use first.value;` leaves the two `use ...*;` statements valid by themselves, but calling `value()` becomes a static ambiguity error. Swapping the order of `use first.*;` and `use second.*;` never changes the outcome.
 
-### 显式公开再导出过滤内部辅助项
+### Explicit Public Re-export Filtering Internal Helpers
 
-~~~flurry
+```flurry
 mod implementation {
-    pub fn version() -> u32 { 4 }
-    fn scratch_size() -> u32 { 8 }
+    pub fn version() -> u32 { 4u32 }
+    fn scratch_size() -> u32 { 8u32 }
 }
 
 pub use implementation.version;
-~~~
+```
 
-所在包公开 version，不公开 scratch_size。公开再导出必须显式列明符号，禁止写 `pub use implementation.*;`（`E4015`）；显式写 `pub use implementation.scratch_size` 则因可见性不足被拒绝。
+The enclosing module publicly exports `version` while keeping `scratch_size` internal. Writing `pub use implementation.*;` is rejected with **`E4015`** (public glob re-exports are prohibited), and writing `pub use implementation.scratch_size;` is rejected because `scratch_size` is only package-visible.
 
-### 本地声明优先于内部通配
+### Direct Local Declaration Shadows a Local Glob
 
-~~~flurry
+```flurry
 mod source {
     pub struct Packet {}
 }
@@ -130,13 +295,13 @@ mod facade {
     use .source.*;
     struct Packet {}
 }
-~~~
+```
 
-在同一作用域中，直接声明 `Packet` 优先于局部通配 `use .source.*;`，因此 `facade` 中选中的是本地包内可见的 `Packet`。
+Inside `facade`, the direct declaration `struct Packet {}` takes priority over `use .source.*;`, so `Packet` inside `facade` resolves to `facade.Packet` (package-visible) rather than `source.Packet`.
 
-### 菱形路径只有一个声明
+### Diamond Import Paths Converging on One Origin
 
-~~~flurry
+```flurry
 mod source {
     pub struct Packet {}
 }
@@ -155,13 +320,13 @@ use second.*;
 fn packet() -> Packet {
     Packet {}
 }
-~~~
+```
 
-两个通配都指向 source.Packet，packet 的结果类型唯一。
+Both `first.*` and `second.*` deliver the exact same canonical declaration `source.Packet`. Origin deduplication merges them cleanly, so `Packet` is unambiguous.
 
-### 有来源的局部通配循环
+### Grounded Local Glob Cycle
 
-~~~flurry
+```flurry
 mod source {
     pub struct Packet {}
 }
@@ -170,27 +335,106 @@ mod left {
     use .source.Packet;
     use .right.*;
 
-    pub fn make() -> Packet { Packet {} }
+    pub fn make() -> Packet {
+        Packet {}
+    }
 }
 
 mod right {
     use .left.*;
 
-    pub fn make() -> Packet { Packet {} }
+    pub fn make() -> Packet {
+        Packet {}
+    }
 }
 
 comptime {
     assumes left.make'type == right.make'type;
 }
-~~~
+```
 
-两条局部通配路径最终都指向 `source.Packet`。删除真实来源及指向它的显式导入后，左右局部通配环为空；再要求从其中取得 `Packet` 才形成缺失错误。公开再导出禁止通配（`pub use .right.*;` 报 `E4015`），对外接口必须显式列出重导出项。
+`left` seeds `Packet` from `.source.Packet`, `right` acquires `Packet` through `use .left.*;`, and when `Packet` propagates back to `left` via `use .right.*;`, it merges with the same origin (and is also overshadowed by `left`'s explicit import). Both `left.make` and `right.make` have the identical type `fn() -> source.Packet`. Removing `source` and `use .source.Packet;` makes the cycle stabilize to empty, reporting missing `Packet` only where `Packet` is demanded. Using `pub use .right.*;` is rejected with `E4015` because public exports must be listed explicitly.
 
-### 提供包拒绝歧义公开出口与通配再导出
+### Order Independence of Glob and Explicit Imports
 
-以下是独立的拒绝案例：
+Swapping the declaration order of `use` statements in the same container must never alter resolution outcomes:
 
-~~~flurry
+```flurry
+mod alpha {
+    fn tag() -> u32 { 1u32 }
+}
+
+mod beta {
+    fn tag() -> u32 { 2u32 }
+}
+
+-- Order A:
+mod order_a {
+    use .alpha.*;
+    use .beta.*;
+    use .beta.tag;
+    fn read() -> u32 { tag() }
+}
+
+-- Order B (explicit import placed before globs, globs reversed):
+mod order_b {
+    use .beta.tag;
+    use .beta.*;
+    use .alpha.*;
+    fn read() -> u32 { tag() }
+}
+```
+
+Both `order_a.read()` and `order_b.read()` deterministically resolve `tag` to `beta.tag` and return `2u32`. Without `use .beta.tag;`, both modules report the exact same ambiguity at the call `tag()`, regardless of whether `alpha.*` or `beta.*` appears first.
+
+### Empty Mutual Glob Cycle vs. Unseeded Explicit Demand
+
+```flurry
+-- Valid: two empty modules mutually glob-importing each other reach an empty fixed point.
+mod empty_a {
+    use .empty_b.*;
+}
+
+mod empty_b {
+    use .empty_a.*;
+}
+
+-- Rejected: demanding a nonexistent symbol from an unseeded import cycle.
+mod cycle_err_a {
+    use .cycle_err_b.Phantom;
+}
+
+mod cycle_err_b {
+    use .cycle_err_a.Phantom;
+}
+```
+
+`empty_a` and `empty_b` compile cleanly with empty member sets. By contrast, `cycle_err_a` and `cycle_err_b` have an explicit demand for `Phantom` with zero real declaration origins seeding the SCC, so resolution terminates and reports `Phantom` as missing along with the mutual cycle.
+
+### Structural Equality Does Not Merge Distinct Origins
+
+```flurry
+mod left_mod {
+    pub struct Unit {}
+}
+
+mod right_mod {
+    pub struct Unit {}
+}
+
+use left_mod.*;
+use right_mod.*;
+
+-- Rejected at use site: `left_mod.Unit` and `right_mod.Unit` have identical empty layouts
+-- and identical names, yet distinct canonical declaration identities -> ambiguous!
+-- fn make_unit() -> Unit { Unit {} }
+```
+
+Origin deduplication compares canonical declaration identities, never struct fields or constant values.
+
+### Rejected Cases: Public Export Conflict and Forbidden Public Glob (`E4015`)
+
+```flurry
 mod first {
     pub struct Packet {}
 }
@@ -199,55 +443,52 @@ mod second {
     pub struct Packet {}
 }
 
--- 拒绝：不同来源的同名公开再导出冲突
+-- Rejected: two distinct origins exported publicly under the same name `Packet`.
 pub use first.Packet;
 pub use second.Packet;
 
--- 拒绝（E4015）：禁止公开通配再导出
+-- Rejected (E4015): public glob re-export is forbidden.
 pub use first.*;
-~~~
+```
 
-包根的公开 `Packet` 有两个不同来源，即使没有任何下游使用者，提供包也应报告这个出口冲突；而 `pub use first.*;` 直接因禁止公开通配再导出被拒绝。
+Even if no downstream package imports the package root, the defining package itself rejects the conflicting public `Packet` exports immediately, and immediately rejects `pub use first.*;` with `E4015`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+## Key Differences from Rust, Zig, C, and C++
 
-Rust 的 item 和显式导入也可遮蔽 glob 来源，同一项经多条 glob 路径引入可合并；但其查找按多个命名空间区分，Flurry 的普通名称统一处理。[Rust use](https://doc.rust-lang.org/reference/items/use-declarations.html)、[名称解析](https://doc.rust-lang.org/reference/names/name-resolution.html)
+- **Rust**: Rust similarly allows direct items and explicit `use` imports to shadow globs and merges identical items arriving via multiple globs. Two key differences are: (1) Rust resolves names across multiple separate namespaces (types, values, macros), whereas Flurry uses one unified namespace; and (2) Flurry explicitly forbids `pub use A.*;` (`E4015`) so public module export lists are always statically closed in a single pass. See [Rust `use` Declarations](https://doc.rust-lang.org/reference/items/use-declarations.html) and [Rust Name Resolution](https://doc.rust-lang.org/reference/names/name-resolution.html).
+- **Zig and C++**: Zig re-exports imported container fields via `pub const Name = imported.Name;`, and C++ `using`-declarations introduce members into a namespace. Flurry's `pub use` enforces original-declaration visibility upper bounds and forbids public globs. See [Zig `@import`](https://ziglang.org/documentation/master/#import) and [C++ `using` declarations](https://eel.is/c++draft/namespace.udecl).
+- **C**: C lacks a semantic re-export statement; sharing interfaces relies on textual `#include` headers, wrapper functions, or preprocessor macros, whereas Flurry's `use` preserves canonical declaration identities without textual inclusion. See [C Header Files](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html).
 
-Zig 可以将导入容器的成员绑定为公开声明；C++ using-declaration 可以引入已有成员。Flurry 的 pub use 还受原始声明许可与公开通配集合约束。[Zig import](https://ziglang.org/documentation/master/#import)、[C++ using](https://eel.is/c++draft/namespace.udecl)
+## Runtime Implementation Design Guide
 
-C 没有对等的声明再导出语句，实际通过头文件声明、包装函数或预处理宏提供接口；头文件包含会处理源文本，use 保持已存在声明的身份。[C 头文件](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html)
+- **Zero dynamic dispatch or lookup overhead**: After name resolution finishes, calling a function through an import alias or re-export lowers directly to the same target symbol as calling the original declaration. Debug information may still record the user-written alias path for source-level inspection.
+- **Re-exports never synthesize wrappers**: Changing a declaration's visible name via `use` or `pub use` never generates dynamic trait-object thunks, ABI adapters, or resource conversions. Such operations occur only when the language code explicitly performs a dynamic cast, ABI boundary wrapper, or conversion.
 
-## 运行时实现设计引导
+## Compiler Implementation Guide
 
-解析后的普通导入不产生查找表遍历或额外函数调用。使用多个名字调用一个函数，可以直接引用同一目标；调试信息仍可记录用户写下的入口。
+### Core Data Model
 
-再导出不替代动态接口包装、ABI 适配或资源转换。只有名字改变时，不应生成这类额外动作；确实存在相应语言操作时，再按其自身契约处理。
+An implementation may pack these records physically as compact SoA/arena tables, while preserving four logical concepts:
 
-## 编译器实现引导
+- **Original declaration**: canonical identity, defining package, declaration permission domain, and owning static container.
+- **Name binding entry**: enclosing scope, binding visibility domain, explicit vs. glob source kind, and resolved canonical origin identity.
+- **Import edge**: path anchor, per-segment resolution dependencies, verified access-support proof, and consumer edges.
+- **Query state**: `Pending`, `Missing`, `Unique(origin)`, `Ambiguous(origins)`, or `AccessDenied(detail)`.
 
-### 表示与查询
+Local lookups must consider both direct declarations and `use` bindings; container-member queries must inspect the target container's effective members (direct declarations plus legal `use` entries), not solely direct declarations.
 
-至少保留以下概念，物理上可以合并存储：
+### Two-Phase Resolution: Register First, Then Propagate
 
-- 原始声明：稳定身份、所属包、声明许可与承载作用域。
-- 名称入口：所在作用域、可见性、显式／通配来源及最终原始身份。
-- 导入关系：路径定位、每段依赖、来源证明与消费者。
-- 查询状态：待解、无来源、唯一、歧义、访问失败。
+1. **Pre-register declarations and explicit import slots**: Register every static direct declaration in every container, and reserve explicit name slots for all explicit `use` items (including aliases). Conflicts between distinct explicit items are diagnosed once origins resolve, while unresolved explicit slots already block globs in their frame.
+2. **Desugar grouped paths**: Expand `prefix.{a, b as c}` into individual selection tasks sharing the resolved `prefix` while retaining each leaf's exact source span; anchor resolution and per-segment access checking use the exact same rules as ungrouped paths.
+3. **Build the query dependency graph**: Distinguish container-member queries, lexical lookups, and public-export closure queries.
+4. **Compute strongly connected components (SCCs)**: Partition cyclic import dependencies into SCCs. Only real direct declarations act as seed facts; pure import edges never fabricate facts.
+5. **Propagate glob candidates over unblocked slots**: Push origin facts along glob import edges only where no explicit binding occupies the target name, deduplicating by canonical origin identity while preserving the supporting import edge for access proofs.
+6. **Finalize and publish**: Once an SCC reaches a fixed point, verify uniqueness, access permissions, explicit-import completeness, and public export sets (including rejecting `pub use ...*` with `E4015`), then publish finalized bindings.
 
-本地查找必须同时考虑普通导入和再导出；来源查询必须取得来源的有效成员，不能只读取来源的直接声明。
+For an SCC whose path prefixes are already resolved and whose explicit shadowing slots are registered, propagation runs as a finite monotonic worklist:
 
-### 先登记，后传播
-
-1. 登记所有静态直接声明，预先登记显式导入引入的名字。不同确定项的冲突在取得真实身份后判定；未解显式项仍占位。
-2. 将分组路径拆成共享前缀的选择任务，保留原始源码位置；定位与逐段访问使用相同规则。
-3. 建立查询依赖图，区分容器成员查询、普通词法查询与公开出口查询。
-4. 对循环依赖建立强连通分量；已有直接声明是传播的真实来源，纯引用边不是来源。
-5. 在没有显式名字占位的位置传播通配候选，按原始身份去重；每个入口仍保留能证明访问的来源边。
-6. 待相关分量稳定，再确定唯一性、权限和公开集合，发布结果。
-
-对于路径前缀已经确定、遮蔽关系已经登记的一个分量，可使用下面的有限工作队列：
-
-~~~text
+```text
 facts = direct_declaration_facts()
 queue = newly_added_facts(facts)
 while queue is not empty:
@@ -258,20 +499,66 @@ while queue is not empty:
         if eligible_for_this_import(edge, fact):
             add_origin_and_support(edge.destination, fact, queue)
 validate_required_names_and_public_exports()
-~~~
+```
 
-事实以“作用域、名字、原始声明、入口许可”去重，支持关系存导入边，不保存无限长的绕环路径。待解路径前缀不能被当作已确定边加入此算法；其查询先保留全部可能来源，只有完成唯一性和访问检查后，才能将依赖结果发布给消费者。
+Algorithmic invariants:
 
-显式占位、公开过滤与路径唯一性是算法的前提和约束，不能简单对所有可达声明无条件求并集。若一条被要求的导入路径最终歧义或无来源，其结果及依赖该结果的绑定都不能交付。实现需要保留支持依赖，避免把尚未成立的候选变成独立的真实来源。
+- **Finite fact space**: Deduplicate facts by `(scope, name, origin_decl, entry_permission)` and store support provenance as import edges—never as unbounded cyclic path histories.
+- **Unresolved prefixes stay gated**: An import edge whose path prefix is still unresolved must not be injected as a settled edge; its query retains all live possibilities and publishes to consumers only after uniqueness and visibility checks succeed.
+- **No naive reachability union**: Explicit shadowing slots, visibility filtering, and unique path prefixes are mandatory preconditions—never replace the worklist with an unconditional graph union of reachable declarations. If a required import path ends up ambiguous or missing, neither its binding nor any dependent binding may be published, and speculative unverified candidates must never turn into independent seed facts.
 
-### 完成条件与错误
+### Worklist Propagation Architecture Diagram
 
-空通配分量可以完成为空。含显式名字要求却无真实来源的分量报告缺失，并给出相互依赖链。不同真实来源不能通过任意选择一个来打破循环；按内部使用或公开出口的规则报告歧义。
+```mermaid
+flowchart TD
+    Seed["Phase 1: Register direct declarations (seed facts) & explicit `use` slots"] --> Group["Phase 2: Expand grouped paths `p.{a, b as c}` preserving spans"]
+    Group --> Graph["Phase 3: Build query dependency graph & partition SCCs"]
+    Graph --> Loop["Phase 4: Pop fact (scope, name, origin, perm) from finite worklist"]
+    Loop --> CheckBlock{"Blocked by explicit name in target frame?"}
+    CheckBlock -->|"Yes"| Skip["Skip edge (explicit slot shadows glob)"]
+    CheckBlock -->|"No"| CheckElig{"Eligible visibility & settled prefix?"}
+    CheckElig -->|"No"| Skip
+    CheckElig -->|"Yes"| Merge["Merge by canonical origin identity + record support edge"]
+    Merge -->|"New fact added"| Enq["Enqueue fact for downstream consumers"]
+    Enq --> Loop
+    Skip --> Loop
+    Loop -->|"Queue empty (fixed point)"| Validate["Phase 5: Validate explicit targets, public exports, & reject pub globs (E4015)"]
+```
 
-若有效候选事实总数为 F，导入边数为 E，固定边上工作队列的成本由实际事实传播次数决定；粗略上界为 O(FE)，索引可以减少无关边访问。路径前缀求解、属性求值及访问证明成本另计。不能声称每条 use 只处理一次即可完成任意传递导入。
+### Step-by-Step Trace of a Grounded Cycle in the Worklist Algorithm
 
-### 增量与验收
+Consider the grounded cycle example (`source.Packet`, `left` importing `.source.Packet` and `.right.*`, `right` importing `.left.*`):
 
-缓存应依赖来源的成员集合、所查名字的存在／缺失、公开出口、许可域和显式遮蔽关系。新增一个冲突声明会让此前唯一的通配结果失效；删除来源也必须撤销没有其他支持的传播结果。
+1. **Seed phase (`direct_declaration_facts`)**:
+   - Registers direct fact `(source, "Packet", origin=source.Packet, perm=All)`.
+   - Reserves explicit slot `(left, "Packet")` for `use .source.Packet;`.
+2. **Explicit edge settlement**:
+   - Resolves `left`'s explicit edge `.source.Packet` -> emits fact `(left, "Packet", origin=source.Packet, perm=Package(pkg))`.
+   - Enqueues that fact into `queue`.
+3. **Glob propagation step 1 (`left -> right`)**:
+   - Pops `(left, "Packet", origin=source.Packet, perm=Package(pkg))`.
+   - Consumer edge `right: use .left.*;` is not blocked by any explicit `Packet` in `right` and is eligible for `Package(pkg)`.
+   - Inserts `(right, "Packet", origin=source.Packet, perm=Package(pkg))` with support edge `right <- left` and enqueues it.
+4. **Glob propagation step 2 (`right -> left`)**:
+   - Pops `(right, "Packet", origin=source.Packet, perm=Package(pkg))`.
+   - Consumer edge `left: use .right.*;` sees `blocked_by_explicit_name(left, "Packet") == true` (and even without explicit blocking, the fact `(left, "Packet", origin=source.Packet, ...)` is already present under identical canonical origin).
+   - Skips edge; `queue` becomes empty.
+5. **Validation phase**:
+   - All explicit demands (`use .source.Packet;`) resolved uniquely with valid access proofs.
+   - No `pub use ...*` (`E4015`) violations exist.
+   - Publishes finalized bindings: both `left.Packet` and `right.Packet` map to canonical origin `source.Packet`.
 
-至少检查两跳别名、菱形来源、种子循环、空循环、公开冲突、包内通配、非公开项遮蔽公开项，以及交换声明扫描次序后结果不变。全量与增量解析必须得到相同的声明身份、权限与诊断。
+### Concrete Incremental Invalidation Matrix
+
+| Source edit | Invalidated resolution facts | Expected post-update behavior |
+|---|---|---|
+| Add `pub struct Foo {}` in `mod b` while `use a.*; use b.*;` already uses `a.Foo` | Glob candidate set for `Foo` in consumer | Previously unique `Foo` becomes ambiguous at use site |
+| Remove `use .source.Packet;` seeding a mutual `left`/`right` glob cycle | Propagated facts supported solely by that seed edge | Retract `Packet` from both `left` and `right`; report missing where used |
+| Change `pub fn f()` to unmarked `fn f()` when re-exported by `pub use sub.f;` | Re-export visibility check for `sub.f` | Immediately reject `pub use sub.f;` in providing package |
+| Shuffle declaration order of `use` statements inside a file | None semantically | Identical resolved origins, permissions, and diagnostics |
+
+### Termination, Complexity, and Incremental Verification
+
+- **Termination and errors**: Empty glob-only SCCs terminate cleanly as empty. Any SCC containing an explicit demand with zero real origins reports a missing-name error along with the mutual dependency chain. Conflicting distinct origins must never be broken arbitrarily by pick-first heuristics—report ambiguity per internal-use or public-export rules.
+- **Complexity**: With $F$ distinct effective candidate facts and $E$ fixed import edges, worklist propagation is bounded crudely by $O(F \cdot E)$, with per-name indexing pruning unrelated edge visits. Prefix resolution, attribute evaluation, and visibility proofs are accounted separately; arbitrary transitive imports cannot be solved in a single linear pass over `use` statements.
+- **Incremental invalidation and test matrix**: Cache keys must depend on source container member sets, existence/absence of queried names, public export sets, permission domains, and explicit shadowing slots. Adding a conflicting declaration must invalidate a previously unique glob result, and deleting a seed origin must retract all propagated facts lacking alternate support. Test suites should cover at minimum: two-hop aliases, diamond origins, seeded cycles, empty cycles, public export conflicts, forbidden `pub use ...*` (`E4015`), package-internal globs, non-public declarations shadowing public glob items, and full order-independence when shuffling declaration scan order—verifying identical origins, permissions, and diagnostics between full and incremental runs.

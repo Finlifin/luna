@@ -269,3 +269,17 @@ DFS、外脸搜索与旋转拼接的总开销为 O(V)。见证只使用一个环
 穷举全部 32,768 张六点简单图，与直接枚举 K₅ 删除或单次收缩和 K₃,₃
 划分的模型比较。另测 1,024 张稀疏图、4,096 辐条轮图与孤立点、
 细分 K₅、非法输入和跨实例负例。
+
+## 参考来源
+
+- **ALG-001**：Andrew V. Goldberg & Robert Endre Tarjan, *A New Approach to the Maximum-Flow Problem* (*JACM* 1988)；Boris V. Cherkassky & Andrew V. Goldberg, *On Implementing the Push-Relabel Method for the Maximum Flow Problem* (*Algorithmica* 1997)。
+- **ALG-002**：Andrew V. Goldberg & Robert Endre Tarjan, *Finding Minimum-Cost Circulations by Successive Approximation* (*Math. Oper. Res.* 1990)；Andrew V. Goldberg (*J. Algorithms* 1997)。
+- **ALG-003**：George B. Dantzig (1951)；William H. Cunningham, *A Network Simplex Method* (*Math. Program.* 1976)；Ravindra K. Ahuja, Thomas L. Magnanti & James B. Orlin, *Network Flows* (1993)。
+- **ALG-004**：Jack Edmonds, *Paths, Trees, and Flowers* (*Canad. J. Math.* 1965)。
+- **ALG-005**：Jack Edmonds, *Maximum Matching and a Polyhedron with 0,1-Vertices* (*J. Res. NBS* 1965)；Harold N. Gabow, *Implementation of Algorithms for Maximum Matching on Nonbipartite Graphs* (PhD thesis, Stanford 1973 / *JACM* 1976)。
+- **ALG-006**：Eugene L. Lawler, *Matroid Intersection Algorithms* (*Math. Program.* 1975)；Jack Edmonds (1970)；Alexander Schrijver, *Combinatorial Optimization* (2003)。
+- **ALG-007**：Thomas Lengauer & Robert Endre Tarjan, *A Fast Algorithm for Finding Dominators in a Flowgraph* (*ACM TOPLAS* 1979)；Vugranam C. Sreedhar, Guang R. Gao & Yong-Fong Lee (*ACM TOPLAS* 1996)；Johan Janssen & Henk Corporaal, *Making Graphs Reducible with Controlled Node Splitting* (*ACM TOPLAS* 1997)。
+- **ALG-008**：Mechthild Stoer & Frank Wagner, *A Simple Min-Cut Algorithm* (*JACM* 1997)；Jianxiu Hao & James B. Orlin, *A Faster Algorithm for Finding the Minimum Cut in a Directed Graph* (*J. Algorithms* 1994)。
+- **ALG-009**：David Eppstein, *Finding the k Shortest Paths* (FOCS 1994 / *SIAM J. Comput.* 1998)。
+- **ALG-010**：John M. Boyer & Wendy J. Myrvold, *On the Cutting Edge: Simplified O(n) Planarity by Edge Addition* (*J. Graph Algorithms Appl.* 2004)；Kazimierz Kuratowski (1930)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

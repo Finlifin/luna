@@ -1,33 +1,57 @@
-# 局部依赖与暂停
+# Local Dependencies and Suspension
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/local-dependencies.md)
 
-检查 lambda 时，编译器可能还不知道它的参数类型。此时应让能提供类型的其他工作继续，而不是把整个调用连同剩余实参一起停住。
+## Overview
 
-局部调度负责保存这种未完成工作，并在相关信息变化后重试。它不能替类型规则决定一个程序是否合法。
+When checking a lambda argument, the compiler may not yet know its parameter types. Rather than halting the entire call—including sibling arguments that are ready to supply those very types—the elaborator suspends only the blocked sub-work and lets the rest of the call make progress.
 
-## 语法
+Local dependency scheduling tracks these unfinished sub-obligations within a single elaboration region and resumes them when relevant facts change. It is purely an execution mechanism for resolving constraints: it never alters language legality rules or invents types when information is genuinely missing.
+
+## Syntax
 
 ```text
 application -> expr(argument*)
 lambda -> |anchored_parameter*| (-> expr)? expr
 ```
 
-Goal、wait ticket、region 和 ready queue 是实现概念，源码不因此增加等待表达式或隐式异步调用。
+Concepts such as `goal`, `wait ticket`, `region`, and `ready queue` are internal compiler mechanisms. They do not add suspension expressions, async keywords, or user-visible scheduling directives to the Flurry surface language.
 
-## 正式定义
+## Formal Specification
 
-程序取得相同的合法推断信息时，检查工作的调度次序不能改变最终类型、实现选择或生成程序的行为。临时缺少输入不等于输入不存在，也不等于义务已经成立。
+### Core Scheduling Invariants
 
-普通 runtime 表达式的求值不因类型检查暂停而发生。编译器恢复检查也不能重复源程序要求只执行一次的 comptime 工作。
+Four normative invariants govern local suspension inside an elaboration region:
 
-等待必须有可解释的对象。若缺少的不是待产生的信息，而是操作根本不受支持、求解预算已经耗尽或必需前提无法证明，应按实际原因处理。
+1. **Schedule independence**: Given the same set of valid inference information, changing the order in which local checking tasks execute must never change the final inferred types, selected trait implementations, emitted diagnostics' logical causes, or runtime behavior of the generated program.
+2. **Incomplete information is neither disproof nor proof**: Temporarily lacking an input does not mean the input cannot exist, nor does it mean an obligation has been satisfied.
+3. **Zero side-effect leakage across suspension and resumption**:
+   - Ordinary runtime expressions are never evaluated merely because type checking suspended or resumed.
+   - Resuming a suspended checking task must never re-execute a `comptime` computation that the source program requested to run only once.
+4. **Accountable waiting**: Every suspension must name a real pending producer. If checking stalls because an operation is unsupported, a solver resource budget is exhausted, or a required premise cannot be proved, the compiler must classify and report that actual cause rather than waiting for an input that will never arrive.
 
-定义端允许保留的残余计算与等待队列不同。前者按[冻结规则](staging-and-freezing.md)交付；当前会话中的未决推断不能仅因队列为空就变成成功结果。
+### Residuals vs. Local Wait Queues
 
-## 常见示例
+Legally deferred definition-site residuals are strictly distinct from local wait queues:
 
-### 挂起子工作，让信息生产者继续
+- A language-permitted residual computation (such as a `defer` type depending on an open `comptime` parameter) is exported as an immutable frozen representation according to [Two-Stage Computation and Freezing](staging-and-freezing.md).
+- An unresolved call-site inference variable or blocked local obligation can never become a valid result merely because the ready queue runs empty.
+
+### Region Drain Classification Matrix
+
+When the ready queue becomes empty inside a local region, every remaining obligation must fall into exactly one of five explicitly handled outcomes:
+
+| Condition When Ready Queue Drains | Valid Resolution? | Required Compiler Action |
+|---|---|---|
+| All mandatory obligations settled; only language-permitted residuals remain | **Yes** | Freeze residuals into stable binders and export checked result |
+| Obligation blocked on a failed producer | **No** | Propagate causal failure; suppress redundant "unknown type" noise |
+| Mutual cycle among local obligations with no external producer | **No** | Diagnose concrete local inference/dependency cycle |
+| Required inference variable still unconstrained (no producer exists) | **No** | Report missing type annotation / insufficient inference context |
+| Solver step or depth budget reached | **No** | Report resource budget exhaustion explicitly (never fabricate a negative type fact) |
+
+## Common Examples
+
+### Suspending Sub-Work So a Sibling Producer Can Proceed
 
 ```flurry
 use std.prelude.*;
@@ -38,26 +62,49 @@ where T, U
     function(value)
 }
 
-test {
+test suspend_and_resume {
     println("{}", apply_first(|item| item + 1, 41i32));
 }
 ```
 
-一条可行的检查路径如下；这张表不规定唯一执行顺序。
+The table below shows one valid checking trace. The specification does not mandate this exact ordering; any valid interleaving must produce the exact same typed call.
 
-| 步骤 | 工作 | 结果 |
+| Step | Local Task Activity | Resulting State |
 |---|---|---|
-| 1 | 为本次调用建立 T、U 的新鲜推断位置 | 签名关系可用 |
-| 2 | 检查 lambda，需要输入类型 | 保存这部分工作的进度 |
-| 3 | 检查 41i32 | T 被约束为 i32 |
-| 4 | 再次观察 lambda 输入 | 继续检查并得到 i32 结果 |
-| 5 | 完成调用 | 输出 42 的 runtime 程序 |
+| 1 | Allocate fresh inference variables `?T`, `?U` for this call | Callee signature constraints connect `function`, `value`, and result |
+| 2 | Begin checking `\|item\| item + 1`; observe `?T` is still unknown | Suspend the lambda-body goal on `(?T, gen=0)` and save local progress |
+| 3 | Continue parent call and check sibling argument `41i32` | Unify `?T = i32`, bump `?T` to `gen=1`, enqueue waiting lambda goal |
+| 4 | Resume lambda goal; re-observe `?T` as `i32` | Check `item + 1` as `i32`, unify `?U = i32` |
+| 5 | Complete call elaboration | Emit runtime call printing `42` |
 
-若第 2 步捕获整个父调用且不再安排第 3 步，这个实现会制造自己的死锁。应暂停需要等待的子工作，同时保留父调用继续安排兄弟工作的能力。
+If Step 2 suspended the entire enclosing `apply_first(...)` call without scheduling Step 3, the implementation would create an artificial self-deadlock. The scheduler must suspend only the blocked child goal while keeping the parent free to dispatch sibling work.
 
-### 生产者失败不能留下永久等待
+### Multi-Stage Chained Unblocking Across Sibling Arguments
 
-接续 apply_first，以下是拒绝例：
+```flurry
+use std.prelude.*;
+
+fn pipe_two(
+    first: fn(A) -> B,
+    second: fn(B) -> C,
+    seed: A,
+) -> C
+where A, B, C
+{
+    second(first(seed))
+}
+
+test chained_unblocking {
+    let out = pipe_two(|x| x + 1, |y| y * 2, 20i32);
+    println("{}", out);
+}
+```
+
+In `chained_unblocking`, both lambdas initially block: `first` waits on `?A`, and `second` waits on `?B`. Checking `20i32` solves `?A = i32`, waking `first`; `first` checks `x + 1` and solves `?B = i32`, which in turn wakes `second`; `second` checks `y * 2` and solves `?C = i32`, producing `42`. Each step triggers purely from atomic fact publication without backtracking or guessing.
+
+### Producer Failure Must Terminate Dependent Waits
+
+Continuing with `apply_first`, the following function is a rejected example:
 
 ```flurry
 fn missing_input() -> i32 {
@@ -65,9 +112,9 @@ fn missing_input() -> i32 {
 }
 ```
 
-unknown_value 没有绑定。相关输入检查失败后，lambda 的等待应结束或关联到该失败；诊断不能只有“lambda 类型未知”，更不能无限等待一个不存在的生产者。
+`unknown_value` has no binding in scope. Once checking the second argument fails, the failure propagates to `?T`, terminating or linking the waiting lambda goal to that root error. The compiler must diagnose the unresolved name `unknown_value` rather than hanging on a dead producer or reporting only an unhelpful "lambda parameter type unknown" error.
 
-### 不必等待无关的完整结果
+### Fine-Grained Dependencies Avoid Unnecessary Suspension
 
 ```flurry
 struct Link {
@@ -76,27 +123,70 @@ struct Link {
 }
 
 const POINTER_BYTES = Type.size_of(*Link);
+const NODE_BYTES = Type.size_of(Link);
 ```
 
-指针大小不要求先取得 Link 的完整按值布局。观察“这个值是指针”与取得 pointee 的全部表示不是同一个依赖，避免多余等待是正确依赖建模的一部分。
+Computing the size of a pointer `*Link` does not require completing the by-value layout of `Link` itself. Observing the structural fact "this type is a pointer" and observing the full pointee layout are separate dependency queries:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+1. `Type.size_of(*Link)` observes only the outer pointer head `*(_)` and resolves immediately to the target's pointer width without blocking on `Link`'s fields.
+2. `Type.size_of(Link)` then inspects `value: u32` and `next: ?*Link`; because `?*Link` depends only on the pointer width (already resolved in step 1), `Link`'s layout completes cleanly with zero cycle.
 
-Rust 编译器用局部推断状态管理未知类型，也用 query 组织按需计算。本章进一步规定 Flurry 的局部暂停不能与持久缓存混为一份状态。[Rust 类型推断](https://rustc-dev-guide.rust-lang.org/type-inference.html)、[Rust queries](https://rustc-dev-guide.rust-lang.org/query.html)
+By contrast, an actually recursive by-value struct has a genuine layout cycle and must be rejected:
 
-局部调度没有直接的 C、C++ 或 Zig 源语法对应物；程序员使用类型标注、泛型实参或 comptime 输入提供信息。编译器内部如何安排这项工作不应变成另一个用户可见的等待协议。
+```flurry
+struct InfiniteNode {
+    -- Rejected: computing by-value layout of `InfiniteNode` directly
+    -- depends on the complete by-value layout of `InfiniteNode` itself.
+    value: u32,
+    next: InfiniteNode,
+}
+```
 
-## 运行时实现设计引导
+Distinguishing head-level structural queries from full-layout queries ensures valid pointer-recursive types never deadlock while genuinely infinite by-value types are diagnosed accurately as layout cycles.
 
-编译器局部暂停不是源程序的代数效应请求。编译器可以用状态机或一次性 continuation 实现等待，但这些控制对象不会因实现选择而成为目标程序中的隐藏任务。
+### Rejected Example: Genuine Unconstrained Local Cycle
 
-生成程序仍按其自身调用、闭包、效应和清理契约执行。编译器采用多个工作线程也不自动使源程序并行。
+```flurry
+fn unconstrained_chain() {
+    -- Rejected: neither argument supplies a concrete type for `T`,
+    -- and no outer expected type constrains `U`.
+    let _ = apply_first(|item| item, |x| x);
+}
+```
 
-## 编译器实现引导
+When the ready queue drains, the lambda parameter types remain genuinely unconstrained because no sibling argument or outer expectation acts as a concrete producer. The region finalizer rejects the remaining required unknowns with a clear request for type annotations rather than treating an empty queue as success.
 
-### 工作与观察
+## Key Differences from Rust, Zig, C, and C++
 
-区域保存本次推断变量、可见事实、候选状态及局部任务。已有语法和签名字段直接读取；能沿递归路径完成的计算直接返回。仅在工作需要独立保存进度时建立 goal。
+- **Rust**: `rustc` similarly separates local type-inference state from its demand-driven query engine ([Rust Type Inference](https://rustc-dev-guide.rust-lang.org/type-inference.html), [Rust Queries](https://rustc-dev-guide.rust-lang.org/query.html)). Flurry explicitly codifies this separation so that ephemeral local suspension queues and inference regions can never leak into or share mutable state with persistent cross-declaration caches.
+- **C, C++, and Zig**: Local constraint scheduling has no direct surface-syntax counterpart in C, C++, or Zig; programmers supply types via annotations, template arguments, or `comptime` parameters. Likewise, in Flurry, how the compiler internally schedules local goals must remain invisible and never surface as a user-facing suspension protocol.
+
+## Runtime Implementation Design Guidance
+
+- **Not a source-level algebraic effect**: Compiler-internal suspension is completely unrelated to Flurry's runtime algebraic effects or delimited continuations. A compiler may implement local waiting via explicit state machines or one-shot continuations, but those internal control objects never appear as hidden runtime tasks or fibers in the generated binary.
+- **Compiler parallelism does not parallelize user code**: The generated executable strictly follows the source program's own calls, closures, effects, and cleanup contracts. Using multiple worker threads inside the compiler never introduces implicit runtime concurrency into the compiled program.
+
+## Compiler Implementation Guidance
+
+### Goal Lifecycle State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Runnable : Goal Created
+    Runnable --> Completed : All Observations Known
+    Runnable --> Blocked : Observe Returns Blocked(id, gen)
+    Runnable --> Failed : Unsatisfiable Constraint / Producer Error
+    Blocked --> Runnable : Watched Generation Advances or Merges
+    Blocked --> Cancelled : Candidate Rollback or Region Abort
+    Runnable --> Cancelled : Candidate Rollback or Region Abort
+    Completed --> [*]
+    Failed --> [*]
+    Cancelled --> [*]
+```
+
+### Local Regions, Goals, and Incremental Observation
+
+An elaboration **region** owns the fresh inference variables, scoped facts, active candidate transactions, and local goals for a single declaration or instantiation. Directly available AST/HIR fields and already-established signatures are read immediately, and sub-expressions that need no waiting complete along the normal recursive stack. A `goal` is allocated only when a sub-computation must preserve independent progress across suspension.
 
 ```text
 observe(request, context):
@@ -108,20 +198,62 @@ observe(request, context):
     return domain_specific_unresolved_or_failure
 ```
 
-Known 只说明所请求的观察已有依据，不表示整个类型或任务全部完成。Blocked 票据描述再次尝试的触发条件，不承诺一次唤醒就一定能完成。
+Two contracts apply to `observe` results:
 
-### 无遗漏的等待登记
+- `Known(result, evidence)` certifies only that the **specific requested observation** is established (for example, the outer head of a type is `*Link`), not that the entire enclosing type or parent task has finished.
+- `Blocked(input_identity, observed_generation)` describes a condition under which retrying is worthwhile; waking up does not guarantee completion on the very next attempt.
 
-1. 观察时保存依赖的身份和版本。
-2. 登记 watcher，再核对版本；若已变化，立即将工作入队。
-3. 对同一个有效任务代次去重，避免多个依赖重复恢复同一 continuation。
-4. 运行时重新观察前提，而不是盲目使用唤醒前缓存的结果。
-5. 依赖合并、更换代表元或失败时，将变化传给原观察者。
-6. 任务结束、回退或取消时清理其登记；旧票据不能唤醒新任务的同号槽位。
+### Lossless Watcher Registration Protocol
 
-单线程也可能在观察与登记间调用其他逻辑，因此不能只依靠“没有并行写入”排除遗漏。多线程实现还须为登记、版本读取和发布提供相应同步。
+To prevent lost wakeups, stale reactivations, and ABA bugs, watcher registration enforces six rules:
 
-### 提交与失败
+1. **Capture identity and generation on observation**: Every `Blocked` return records both the dependency's identity and its version/generation at the moment of observation.
+2. **Register-then-recheck**: After inserting a watcher into the dependency's wait list, immediately re-read the dependency's current generation. If it has already advanced since step 1, enqueue the goal immediately.
+3. **Generation-scoped deduplication**: Deduplicate wakeups per active task generation so multiple dependencies advancing in the same batch do not resume the same continuation twice.
+4. **Re-observe on resumption**: Upon waking, the task re-checks its required premises from current state rather than blindly trusting values cached prior to suspension.
+5. **Propagate merges, representative changes, and failures**: Whenever union-find merges two inference variables, replaces a canonical representative, or marks a producer as failed, migrate or forward all waiting watchers to the new representative or error state.
+6. **Cleanup on exit, rollback, or cancellation**: When a task finishes, rolls back inside a candidate transaction, or is cancelled, detach its registrations and bump slot epochs so an obsolete ticket can never wake a newly allocated task reusing the same slot index.
+
+Because even a single-threaded elaborator can trigger re-entrant updates between observation and registration, single-threaded execution alone does not eliminate lost wakeups. Multi-threaded regions additionally require proper synchronization across registration, generation reads, and publication.
+
+#### Worked Trace: Why Register-Then-Recheck Prevents Lost Wakeups
+
+Consider a single-threaded region where goal `G1` observes `?T`:
+
+1. `G1` calls `observe(?T)` and receives `Blocked(?T, gen=0)`.
+2. Before `G1` finishes returning through its call frame to register its watcher, a cleanup hook or sibling normalization callback resolves `?T = i32`, advancing `?T` to `gen=1` and waking existing watchers (which do not yet include `G1`).
+3. `G1` registers its watcher on `?T` and executes the mandatory **recheck**: `current_gen(?T) == 1 != observed_gen(0)`.
+4. Detecting the generation mismatch immediately places `G1` back onto the ready queue instead of parking it forever on an already-settled variable.
+
+#### Worked Trace: Union-Find Representative Merge Forwarding
+
+Suppose goal `G1` is blocked waiting on `?A`, while sibling unification equates `?A == ?B` and selects `?B` as the canonical union-find root:
+
+1. During `publish(unify(?A, ?B))`, the solver migrates `G1`'s watcher from `?A`'s wait list onto `?B`'s wait list (or forwards notifications through `?A -> ?B`).
+2. Later, a third argument binds `?B = i32`, bumping `?B`'s generation.
+3. Because `G1`'s watcher was migrated on merge, `?B`'s notification immediately wakes `G1`, which re-observes `?A` (now resolving via `?B` to `i32`) and completes.
+
+#### Worked Trace: Candidate Rollback Detaches Speculative Watchers
+
+Suppose candidate trial `C1` allocates a temporary sub-goal `G_trial` that suspends on outer variable `?T`, and `C1` then fails another requirement and rolls back:
+
+1. Rollback marks `G_trial` as `Cancelled`, detaches its watcher from `?T`, and increments `G_trial`'s slot epoch.
+2. Later, when `?T` resolves to `i32` in the outer region, no stale ticket from `G_trial` fires—even if another new goal has since reused `G_trial`'s slot index.
+3. The winning candidate `C2` commits cleanly without spurious wakeups or cross-trial interference.
+
+### Diagnostic Boundaries at Region Finalization
+
+When `finish(region)` detects unfinished required obligations, it must report the exact root cause rather than a generic "could not infer type" message:
+
+| Unfinished Obligation Pattern | Diagnostic Class | Key Information Included |
+|---|---|---|
+| Watched producer transitioned to `Failed` | **Causal propagation** | Suppresses secondary noise; anchors error to the producer's root diagnostic |
+| Closed ring `G1 -> ?A -> G2 -> ?B -> G1` with no external producer | **Local dependency cycle** | Prints the minimal cycle of expressions and type variables involved |
+| Live variable `?T` has zero active producers and zero errors | **Missing type annotation** | Points to the exact unannotated lambda parameter or call argument needing annotation |
+| Step / depth / fuel limit hit before queue drained | **Solver budget exhaustion** | States the specific budget exceeded; never claims a trait is unimplemented |
+| Pending candidate blocked on higher-specificity rival | **Blocked specialization** | Identifies both the matched broad candidate and the unresolved more-specific candidate |
+
+### Atomic Publication and Region Finalization
 
 ```text
 publish(update):
@@ -139,10 +271,26 @@ finish(region):
     end or cancel all local tasks before returning
 ```
 
-Union-find 合并必须迁移或等价转发观察关系。任务依赖多个输入时，要保留准确的重新观察条件；粗粒度唤醒可以使用，但不能把无效唤醒当作进展。
+Notice two crucial implementation safeguards:
 
-### 验收与成本
+- **No re-entrancy during commit**: `publish` enqueues newly runnable tasks only *after* committing the entire coherent update, preventing observers from reading half-applied solver state.
+- **Progress vs. spurious wakeup**: When a task depends on multiple inputs, coarse-grained wakeups are permissible for simplicity, but the scheduler must distinguish genuine state progress from no-op wakeups to avoid infinite re-queueing loops.
 
-覆盖兄弟参数供给、登记间更新、代表元合并、重复唤醒、生产者失败、取消、候选回退和合法残余交付。用不同合法出队顺序验证语义结果一致；资源预算单独报告，不能伪装为类型反证。
+### Acceptance Coverage and Cost Model
 
-调度成本按实际任务数、登记数和唤醒次数计。对动态创建任务、反复观察的系统，不能把固定有限 DAG 的 O(V + E) 遍历成本当作整个 elaboration 的复杂度。
+Verification tests for the local scheduler must cover all eight behavioral invariants:
+
+| Acceptance Test Scenario | Invariant Verified |
+|---|---|
+| Sibling-argument supply (single-hop & multi-hop chains) | Blocked lambdas wake and solve in order-independent fashion |
+| Update between `observe` and watcher registration | Register-then-recheck prevents lost wakeups even under single-threaded re-entrancy |
+| Union-find representative merge | Watchers migrate or forward cleanly to the new canonical root |
+| Multi-dependency batch update | Generation-scoped deduplication resumes a goal once per batch |
+| Producer failure propagation | Dependent waits terminate cleanly; root producer error is reported |
+| Explicit cancellation & slot reuse | Bumped slot epochs prevent ABA wakeups on recycled goal slots |
+| Candidate-transaction rollback | Speculative watchers detach cleanly without firing on outer updates |
+| Legal residual export | Frozen residuals cross the definition boundary with zero live local tasks |
+
+Running the test suite under multiple valid ready-queue pop orders (FIFO, LIFO, randomized) confirms schedule independence; resource budget exhaustion must always be reported under its own diagnostic class rather than masquerading as a type disproof.
+
+Scheduling cost is accounted by actual goals allocated, watcher registrations performed, and wakeups dispatched. Because elaboration dynamically creates goals and repeatedly re-observes evolving constraints, fixed-DAG `O(V + E)` traversal bounds cannot be claimed as the complexity of full elaboration.

@@ -622,7 +622,7 @@ fn literal_suffix_navigation_across_cached_demo_dependencies() {
         ("calculator/src/keys.fl", &["px"][..]),
         ("csv_editor/src/editor/layout.fl", &["px", "pct"][..]),
     ] {
-        let path = root.join("tmp/demos").join(file);
+        let path = root.join("demos/silver").join(file);
         let src = fs::read_to_string(&path).unwrap();
         analyzer.open_document(&path_to_uri(&path), 1, src.clone());
         let lines = LineIndex::new(&src);

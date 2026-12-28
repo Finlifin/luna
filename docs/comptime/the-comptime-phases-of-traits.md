@@ -1,138 +1,292 @@
-# Trait 的 comptime/runtime 两相
+# Comptime and Runtime Phases of Traits
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/the-comptime-phases-of-traits.md)
 
-一个类型在编译时和运行时可以提供不同的接口实现。Trait 成员的 phase 归属与函数自身的执行阶段相互独立：普通 trait 用成员属性区分两相，`pure comptime trait` 则只包含 comptime phase 的成员；函数前缀仍独立决定具体调用在哪个阶段执行。
+## Overview
 
-检查一次调用时，既要确定所需成员属于哪一相并已由对应的 `impl` 或 `comptime impl` 兑现，也要检查该函数与实参满足各自的执行阶段契约。
+A single Flurry type often participates in both the runtime universe and the compile-time universe—for example, comparing values for equality at runtime and also serving as a query cache key at compile time, or exposing a pattern-matching view for both runtime data and compile-time `meta.List<T>`.
 
-## 语法
+Flurry models this cleanly by separating two orthogonal properties:
 
-以下复用[全局语法](../grammar/syntax)中的定义、属性、参数、子句和关联项。
+1. **Trait phase membership (`runtime phase` vs. `comptime phase`):** Which phase of a trait a method or associated item belongs to, and therefore whether it is fulfilled by an ordinary `impl`/`derive` or by a `comptime impl`/`comptime derive`.
+2. **Function execution stage (`fn` vs. `comptime fn`, and `comptime` parameters):** The stage in which an individual method executes and which stage its parameters occupy.
 
-~~~text
-trait_def -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
+Ordinary traits partition their members across phases using the `^attrs.comptime_phase` attribute, while `pure comptime trait` defines a standalone nominal interface whose entire member set belongs exclusively to the `comptime` phase. Both strategies share Flurry's unified trait resolution, structural specificity ordering, and coherence rules.
+
+---
+
+## Syntax
+
+Non-terminals for definitions, attributes, parameters, clauses, and associated items reuse the [Global Grammar](../grammar/syntax).
+
+```text
+trait_def      -> (pure comptime)? trait id (:- expr)? clauses? { (assoc_decl | definition | statement)* }
 impl_trait_def -> comptime? impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-derive_def -> comptime? derive expr for expr clauses?
-attr_def -> ^expr definition
-function -> pure? comptime? inline? (unsafe | spec | verified | atomic)? fn id ( parameter* ) (-> result)? clauses? (block | (= expr))?
-~~~
+derive_def     -> comptime? derive expr for expr clauses?
+attr_def       -> ^expr definition
+function       -> pure? comptime? inline? (unsafe | spec | verified | atomic)? fn id ( parameter* ) (-> result)? clauses? (block | (= expr))?
+```
 
-普通 trait 内的成员默认属于 runtime phase；带有 `^attrs.comptime_phase`（经 `use attrs.comptime_phase` 导入后可写为 `^comptime_phase`）属性的关联项或方法属于 comptime phase。普通 `impl` 与 `derive` 兑现 runtime phase，`comptime impl` 与 `comptime derive` 兑现 comptime phase。
+Key syntactic rules:
 
-`pure comptime trait` 将整个接口限定为 comptime phase；其中 `pure` 的意思是 **only**，不是函数纯度或无副作用承诺。该修饰不引入单独的 `comptime trait` 或 `pure trait` 声明形式。
+- Inside an ordinary `trait`, members belong to the **runtime phase** by default. Annotating a method or associated item with `^attrs.comptime_phase` (or `^comptime_phase` after `use attrs.comptime_phase;`) assigns that member to the **comptime phase**.
+- Ordinary `impl` and `derive` fulfill **runtime phase** members; `comptime impl` and `comptime derive` fulfill **comptime phase** members.
+- `pure comptime trait` declares an interface restricted exclusively to the **comptime phase**. Here `pure` means **only** (comptime-phase-only)—it does **not** mean functional purity or side-effect freedom. Flurry has **no** standalone `comptime trait` or `pure trait` declaration syntax.
 
-## 正式定义
+---
 
-### Phase 归属与执行阶段
+## Normative Semantics
 
-成员的 trait phase 归属与函数的执行阶段分开检查：
+### Orthogonality of Trait Phase Membership and Function Execution Stage
 
-1. **Trait phase 归属**：普通 trait 中，无 `^attrs.comptime_phase` 属性的关联项和方法属于 runtime phase，带属性的成员属于 comptime phase；`pure comptime trait` 的所有接口成员都属于 comptime phase。
-2. **函数执行阶段**：`comptime fn` 与普通 `fn` 独立决定函数自身的执行阶段，参数前的 `comptime` 标记决定单个参数的阶段。普通 runtime phase 方法可以含有 `comptime` 参数（例如 `Splice.splice`、`LiteralInto.literal_into` 或 `ConcatPatternView.concat_pattern_view_prefix`），也可以声明为在编译时计算的辅助函数；编译器不会因函数带有 `comptime` 前缀或参数就暗自将其改归另一 trait phase。
+Every trait member call is checked along two independent axes:
 
-两相可以分别由普通 `impl` 与 `comptime impl` 实现。未实现的相不能因另一相已经实现就自动视为可用，也不把试执行失败当作改选另一相的依据。
+1. **Trait phase axis:**
+   - In an ordinary `trait`, unannotated methods and `assoc` declarations belong to the **runtime phase**; members marked `^attrs.comptime_phase` belong to the **comptime phase**.
+   - In a `pure comptime trait`, every method, associated item, and default member belongs automatically to the **comptime phase**.
+2. **Function execution-stage axis:**
+   - The presence or absence of `comptime` on `fn` (`comptime fn` vs. `fn`) independently determines whether the function body runs at compile time or runtime.
+   - The `comptime` modifier on an individual parameter independently marks that parameter as compile-time.
+   - Consequently, a **runtime-phase** trait method may legally take `comptime` parameters (such as `Splice.splice`, `LiteralInto.literal_into`, or `ConcatPatternView.concat_pattern_view_prefix`) or even act as a compile-time helper method if so declared. The compiler **never** silently reclassifies a member into the other trait phase merely because its signature includes `comptime fn` or a `comptime` parameter.
 
-### 仅含 comptime phase 的接口
+| Trait Declaration Form | Member Annotation | Trait Phase | Fulfilled By |
+|---|---|---|---|
+| `trait Tr` | *(none)* | Runtime phase | `impl Tr for T` / `derive Tr for T` |
+| `trait Tr` | `^attrs.comptime_phase` | Comptime phase | `comptime impl Tr for T` / `comptime derive Tr for T` |
+| `pure comptime trait CTr` | *(implicit; `^attrs.comptime_phase` optional/idempotent)* | Comptime phase only | `comptime impl CTr for T` / `comptime derive CTr for T` |
 
-`pure comptime trait` 为只在 comptime 一侧提供的协议建立独立名义身份。它的
-方法、关联项和默认成员都归入 comptime phase，无需逐项写
-`^attrs.comptime_phase`；重复标注该属性不改变含义。不能通过成员属性向该接口
-添加 runtime phase 成员。
+Implementing one phase of a trait never automatically satisfies the other phase, and an evaluation or check failure in one phase never causes the compiler to silently fall back to the other phase.
 
-实现仍显式使用 `comptime impl`，派生仍使用 `comptime derive`。普通 `impl`
-或 `derive` 不能为它建立空的 runtime 相，也不自动改写为 comptime 形式。
-成员声明和实现必须符合其接口签名与契约；父接口要求在所需 comptime phase
-下取得证据，不因被此接口引用就为普通父 trait 自动补出 comptime 实现。
+### Comptime-Phase-Only Interfaces (`pure comptime trait`)
 
-这一修饰**不隐式改写函数执行阶段**。方法要在 comptime 执行，仍须在签名中
-声明 `comptime fn`；参数阶段、资源约束和实际副作用继续按函数本身检查。
-`pure comptime trait` 不给方法增加 `pure`，也不要求方法或实现无副作用，
-更不使其结果自动可缓存。普通 trait 的两相机制继续保留，不必把所有混合接口拆开。
+`pure comptime trait` establishes an independent nominal trait identity dedicated strictly to compile-time protocols:
 
-### 同名方法的 comptime 来源优先级
+1. **Implicit comptime phase for all members:** Every method, `assoc` item, and default implementation inside a `pure comptime trait` belongs to the comptime phase automatically. Writing `^attrs.comptime_phase` on a member is redundant and does not alter its meaning. Adding a runtime-phase member to a `pure comptime trait` is forbidden.
+2. **Explicit `comptime impl` and `comptime derive`:** Implementations must use `comptime impl` and derivations must use `comptime derive`. Writing an ordinary `impl` or `derive` for a `pure comptime trait` is rejected—it neither creates an empty runtime phase nor silently rewrites itself into `comptime impl`.
+3. **Supertrait obligations:** Supertraits (`pure comptime trait Sub :- Super`) must supply evidence in the required comptime phase. Referencing an ordinary trait as a supertrait does **not** automatically synthesize a `comptime impl` for that parent trait.
+4. **No implicit `comptime fn` or `pure` rewrite:** Marking a trait `pure comptime trait` does **not** implicitly turn its methods into `comptime fn` or `pure comptime fn`:
+   - Methods intended to execute at compile time must still explicitly declare `comptime fn` in their signatures.
+   - Parameter stages, resource constraints, and side effects are checked strictly from each method's own signature.
+   - `pure comptime trait` grants no purity guarantee, forbids no compile-time side effects, and makes no results automatically cacheable.
+5. **Coexistence with two-phase ordinary traits:** Single-trait two-phase design via `^attrs.comptime_phase` remains first-class and does not need to be split when a mixed protocol fits naturally in one trait.
 
-一个类型同时具有 runtime 与 comptime 用途时，两套同名方法放在**两个独立
-trait 的实现**中。名字不必加 `comptime_` 前缀；也不在同一个 trait 的成员表中
-用两个 phase 注册同名方法。两份 trait 的身份、关联项和契约彼此独立。
-可选类型和错误限定类型的两阶段同名方法采用这一组织方式，而不是为它们建立
-同名的跨阶段固有方法。
+### Choosing Between Dual-Track Traits and Single-Trait Two-Phase Design
 
-对于未显式指定接口的成员查找，在当前表达式的 comptime 上下文中：
+Flurry applies a clear architectural guideline across its built-in packages and ecosystem:
 
-1. 按普通可见性、泛型能力、主体与完整接口实例收集合法的 trait 成员来源。
-   `pure comptime trait` 的可用实现组成优先层；其余 trait 来源组成后续层。
-   不按接口名称、`Comptime` 前缀、导入次序或定义次序决定优先级。
-2. 优先层有唯一合法来源时，固定该来源及其完整接口实例；若同层仍有多个不同
-   来源，则保留歧义，要求显式视角或足够的类型证据。不同 trait 之间不比较
-   implementation 结构精度来消歧。
-3. 优先层的竞争者尚未决时，查询等待；不能把 Unknown、预算耗尽或尚未完成
-   的实例化当作“不存在”。只有这一层没有合法来源且没有未决竞争者时，才按
-   原有规则继续考虑后续层。
-4. 来源选定后，同一接口内部仍按统一的结构精度与 coherence 规则选择实现。
-   缺少所需 phase、签名不匹配、契约失败或执行失败都直接按该来源诊断；不能
-   通过改选普通 trait 的同名方法使调用通过。
+- **Dual-track (`Trait` + `pure comptime trait ComptimeTrait`):** Used when the same type exists in both runtime and comptime and **users directly call identically named methods** in both stages (for example `Eq`/`Hash` with `eq`/`ne`/`hash`, `OptionalOps` on `?T`, error-qualified type operations, and `str` methods). Users call `x.eq(y)` or `opt.is_some()` with no `comptime_` prefix; compile-time member lookup prioritizes the `pure comptime trait`.
+- **Single-trait two-phase (`trait Protocol` with `^attrs.comptime_phase` members):** Preferred for **compiler-driven protocol traits** whose methods are invoked by the compiler rather than directly by users (such as custom pattern views or variadic collectors). The compiler routes automatically to the runtime phase or comptime phase according to the active expression stage.
 
-这里是**trait 成员来源**的确定性规则，不是跨 trait 的实现特化，也不改变
-字段、类型自身成员和词法名称的原有查找层次。普通 trait 中逐项标注为
-comptime phase 的成员不自动获得“整个 trait 仅限 comptime”的优先身份。
-
-`value.as(Trait).method()` 已明确来源，不参加上述优先层竞争；其 phase 与
-函数执行阶段仍须合法。`T :- Trait`、父 trait 要求、具名关联项投影和已经绑定
-到具体接口的语法协议同样保持原接口身份，不能暗中替换成另一个同名协议。
-缓存 Eq/Hash、运算符等入口如需采用新的接口，应明确绑定对应的完整 trait，
-不能仅凭方法名字自动配对两份接口。
-
-这里的上下文由**当前表达式的求值阶段**决定，不只看最外层函数名称。
-runtime 函数中的 comptime 子表达式按 comptime 规则解析；编译期生成但实际
-留待 runtime 执行的代码仍按 runtime 规则检查其成员调用。runtime 成员查找
-不使用 pure comptime trait 的实现来填补缺失能力。
-
-泛型定义只使用定义处合法可见、已知或待完成的能力。成员来源一旦固定，后续
-实例化只兑现这一来源；不能因为具体类型后来暴露了另一份 pure comptime
-trait 实现，就重新解释已检查的调用。
-
-### 关联项与跨相共享
-
-关联项同样按是否带有 `^attrs.comptime_phase` 区分所属相。默认相中的只读签名级关联依赖（如类型或编译时常量关联项）可被 comptime phase 成员的签名引用。
-
-当同一主体和完整接口实例分别提供 `impl` 与 `comptime impl` 时，跨相共享的关联项必须给出一致的结果；共享签名依赖不使另一相的成员自动可调用，也不使运行时对象内容变成编译时常量。
-
-### 共同实现关系与共享 coherence
-
-Trait 的 runtime phase 与 comptime phase 共享同一个实现世界、结构精度排序与[一致性检查](../traits/coherence.md)。不能仅因实现相不同，就允许两个同精度实现产生重叠冲突。
-
-这说的是同一 trait 内部的两相。pure comptime trait 只有 comptime 相；它与另一份普通 trait 的同名成员不构成互补实现关系，不要求两份独立接口的关联项结果相同。
-
-归一头（normalized head）和适用条件相同的 `impl` 与 `comptime impl` 构成同一实现关系的互补 phase 部分。查询按统一的结构精度选定实现关系后，检查该关系是否已提供所需 phase：若所选最精确实现关系缺少该 phase，直接诊断缺相错误，不会因为缺相而退回到精度较粗的其他实现。
-
-静态作用域内已有实现先完成相应检查；loose 中生成的开放定义按线性可见性使用，并在整体实例化时接受最终 coherence 检查。详细边界见[两阶段检查](./normalization-and-instantiation.md#开放定义)。
-
-### Eq、Hash 与 Splice
-
-| Trait | Phase 与阶段安排 | 在编译时计算中的作用 |
+| Design Criterion | Dual-Track (`Trait` + `pure comptime trait`) | Single-Trait Two-Phase (`^attrs.comptime_phase`) |
 |---|---|---|
-| `builtin.Eq` / `builtin.Hash` 与 `meta.ComptimeEq` / `meta.ComptimeHash` | 双轨分离：runtime 普通 trait + 独立 `pure comptime trait`（方法名均为 `eq`/`ne`/`hash`，不加 `comptime_` 前缀） | 编译时值的 query 缓存比较与键处理显式绑定 `ComptimeEq`/`ComptimeHash` |
-| `Splice` | 默认 runtime phase，方法 `fn splice(comptime data: Self) -> RuntimeTarget` | 用 comptime 输入实例化 runtime 转换方法 |
-| 编译器协议（如模式视图、变参收集器等非用户直接调用协议） | 优先单 trait 两相：同一 trait 上用 `^attrs.comptime_phase` 声明 comptime phase 成员，分别用 `impl` 与 `comptime impl` 兑现 | 按上下文阶段自动路由至 runtime phase 或 comptime phase |
+| Primary caller | Users calling `x.method(...)` directly in both stages | Compiler protocols / stage-aware internal dispatch |
+| Method naming | Identical user-facing names (`eq`, `hash`, `is_some`) without `comptime_` prefix | Distinct member declarations within one trait's member table |
+| Trait identity & associated items | Two independent traits; associated items need not match | One unified trait; shared signature-level `assoc` items must match across `impl`/`comptime impl` |
+| Coherence relationship | Independent trait worlds (do not form complementary halves) | Shared implementation world; matching `impl` and `comptime impl` form complementary halves |
+| Unqualified comptime lookup priority | `pure comptime trait` enters Priority Tier 1 | Remains in Tier 2 (ordinary trait tier) |
+| Representative built-in examples | `builtin.Eq`/`meta.ComptimeEq`, `builtin.Hash`/`meta.ComptimeHash`, `OptionalOps`/`ComptimeOptionalOps` | Custom pattern views, variadic collectors, mixed hardware/compile-time descriptors |
 
-`Eq`/`Hash` 的缓存作用不把它们等同于 PTC 逻辑相等证明。`Splice` 的有限自动派生规则见[跨阶段值传递](./quoting-and-splicing.md#有限自动派生)。
+### Unqualified Member Lookup Priority in Comptime Contexts
 
-同名的编译时与运行时比较／哈希操作可以分别放在普通 trait 与
-`pure comptime trait` 中，例如两份独立接口都声明 `eq` 或 `hash`。
-这不使两个接口等同，也不改变缓存所需的 Eq/Hash 契约。
+When a type participates in both universes through two separate traits exposing identically named methods (without `comptime_` prefixes, and without registering duplicate method names inside one trait), unqualified member lookup in a **comptime expression context** follows a deterministic two-tier source priority rule:
 
-内置库分别由 `builtin.Eq` / `builtin.Hash` 提供 runtime 接口，由
-`meta.ComptimeEq` / `meta.ComptimeHash` 提供独立的 `pure comptime trait` 接口。
-两阶段的方法名均为 `eq`、`ne`、`hash`，meta 的 prelude 导出编译时接口。
-缓存消费者显式绑定编译时接口的声明身份；绑定到 runtime 接口不会自动替换为
-另一接口。所绑定成员的 comptime phase、函数阶段和实现条件仍须检查。
+1. **Two source tiers:** Collect all eligible trait member sources obeying normal visibility, generic capability, receiver type, and full trait-instance matching:
+   - **Priority tier:** Eligible implementations of `pure comptime trait`s.
+   - **Secondary tier:** All other eligible trait sources.
+   Priority depends **strictly** on the `pure comptime trait` declaration kind—never on trait name spelling, a `Comptime` prefix, import order, or declaration order.
+2. **Unique resolution vs. same-tier ambiguity:**
+   - If the priority tier contains a **single** eligible source, that trait and its complete instance are locked in as the resolved source.
+   - If the priority tier contains **multiple** distinct traits, lookup remains **ambiguous** and requires explicit disambiguation (`.as(Trait)`) or stronger type evidence. The compiler **never** compares implementation specificity across two different traits to break ties.
+3. **Strict handling of pending contenders:** If any contender in the priority tier is still unresolved (unknown type variable, unfinished instantiation, or budget exhaustion), lookup **waits** (or diagnoses the failure). Unresolved status is **never** treated as "absent" to drop prematurely into the secondary tier. Only when the priority tier has zero valid sources and zero pending contenders does lookup fall through to the secondary tier under ordinary rules.
+4. **No cross-source fallback after lock-in:** Once a source trait is fixed, implementation selection within that trait uses standard structural specificity and coherence. If the selected source lacks the required phase, fails signature matching, violates a contract, or fails evaluation, the compiler diagnoses that error directly—it **never** backtracks to pick an ordinary trait's same-named method to make the call pass.
 
-## 常见示例
+Important scope boundaries of this rule:
 
-同一种可选值在两个宇宙中使用相同的方法名：
+- **Member lookup hierarchy unchanged:** This is a deterministic rule solely for *trait member source selection*, not cross-trait specialization. It does not alter existing lookup precedence for struct fields, inherent methods, or lexical identifiers. An ordinary trait that manually marks individual methods with `^attrs.comptime_phase` does **not** enter the `pure comptime trait` priority tier.
+- **Explicit and protocol-bound lookups bypass tiering:**
+  - Explicit projections `value.as(Trait).method()` already name their source trait and bypass priority competition (while still checking phase and execution stage).
+  - Trait bounds (`T :- Trait`), supertrait requirements, named associated-item projections, and syntax protocols bound to a specific trait retain their exact nominal trait identity and never swap silently to a same-named trait.
+  - Consumers such as query-cache `Eq`/`Hash` or operators explicitly bind their target trait identity rather than pairing traits by method name.
+- **Expression-level stage sensitivity:** Context is determined by the **current expression's evaluation stage**, not merely the outermost function's header:
+  - A `comptime` subexpression inside a `runtime` function uses comptime lookup rules.
+  - Runtime residual code generated inside a `comptime` function or `quote` uses runtime lookup rules.
+  - Runtime member lookup **never** uses `pure comptime trait` implementations to fill missing runtime capabilities.
+- **Definition-site lock-in for generics:** Generic definitions resolve member sources strictly from capabilities visible and valid at the definition site. Once locked, later instantiations fulfill that exact source and never reinterpret a checked call merely because a concrete type also implements another `pure comptime trait`.
 
-~~~flurry
+#### Two-Tier Unqualified Comptime Member Lookup Algorithm
+
+The deterministic lookup order for an unqualified method call `recv.name(args)` inside a **comptime expression context** (after field lookup and inherent method lookup) follows this exact procedure:
+
+```text
+resolve_comptime_trait_member(recv_type, name, scope):
+    -- Step 1: Collect all visible, applicable trait candidates.
+    tier1_candidates = []   -- from `pure comptime trait` declarations
+    tier2_candidates = []   -- from ordinary `trait` declarations
+    tier1_pending    = false
+
+    for trait_cand in visible_traits_defining(scope, name):
+        status = check_applicability(trait_cand, recv_type)
+        if trait_cand.is_pure_comptime_trait:
+            if status == Applicable:
+                tier1_candidates.push(trait_cand)
+            else if status == PendingOrUnknown:
+                tier1_pending = true
+        else:
+            if status == Applicable:
+                tier2_candidates.push(trait_cand)
+
+    -- Step 2: Pending contenders in Tier 1 block fallback to Tier 2.
+    if tier1_pending:
+        return WaitForResolution()
+
+    -- Step 3: Evaluate Tier 1.
+    if len(tier1_candidates) == 1:
+        -- Lock this exact trait source; never fall back to Tier 2 on error.
+        return CheckMemberInLockedTrait(tier1_candidates[0], recv_type, name)
+    if len(tier1_candidates) > 1:
+        return Error("ambiguous pure comptime trait member", tier1_candidates)
+
+    -- Step 4: Only when Tier 1 is provably empty, consult Tier 2 under normal rules.
+    return ResolveOrdinaryTraitTier(tier2_candidates, recv_type, name)
+```
+
+#### Expression-Stage Context Matrix
+
+Because member lookup tracks the **current expression's evaluation stage** rather than merely the enclosing function header, nested stage crossings behave predictably:
+
+| Enclosing Function | Subexpression Context | Active Lookup Stage | Can Select `pure comptime trait` Unqualified? |
+|---|---|---|---|
+| `fn f()` (`runtime`) | Ordinary runtime body | `runtime` | **No** (runtime never uses `pure comptime trait`) |
+| `fn f()` (`runtime`) | Inside `const X = ...;` or `comptime { ... }` | `comptime` | **Yes** (Tier 1 priority active) |
+| `comptime fn g()` | Ordinary comptime body | `comptime` | **Yes** (Tier 1 priority active) |
+| `comptime fn g()` | Inside CMTT quoted runtime expression `'(recv.is_some())` | `runtime` | **No** (quoted expression targets runtime stage) |
+| Generic `fn h(x: T)` (`where T :- Tr`) | Call `x.m()` bound by `Tr` | Locked to `Tr` | Bypasses tiering; locked to `Tr` at definition site |
+
+### Associated Items and Cross-Phase Sharing
+
+Associated items (`assoc`) inside an ordinary trait are likewise partitioned by `^attrs.comptime_phase`:
+
+- **Read-only signature sharing:** Read-only signature-level associated items declared in the default (runtime) phase—such as associated `Type`s or compile-time constants—may be referenced in the signatures of `^attrs.comptime_phase` members of the same trait.
+- **Consistency across complementary implementations:** When the same subject type and full trait instance supply both `impl Trait for T` and `comptime impl Trait for T`, every cross-phase shared associated item must evaluate to an identical result in both halves.
+- **No leakage of capability or stage:** Sharing a signature-level associated item never makes the opposite phase's methods callable and never turns runtime object contents into compile-time constants.
+
+#### Cross-Phase Associated-Item Consistency Example
+
+```flurry
+use attrs.comptime_phase;
+
+trait CodecInfo {
+    assoc WireWidth: usize;
+
+    fn encode_len(*self) -> usize;
+
+    ^comptime_phase
+    comptime fn static_width(self) -> usize;
+}
+
+struct Header {
+    tag: u16,
+}
+
+impl CodecInfo for Header {
+    assoc WireWidth: usize = 2usize;
+
+    fn encode_len(*self) -> usize {
+        Header.as(CodecInfo).WireWidth
+    }
+}
+
+-- Valid complementary comptime phase: agrees on `WireWidth = 2usize`.
+comptime impl CodecInfo for Header {
+    assoc WireWidth: usize = 2usize;
+
+    ^comptime_phase
+    comptime fn static_width(self) -> usize {
+        Header.as(CodecInfo).WireWidth
+    }
+}
+
+-- Rejected if instead written with a conflicting associated item:
+-- comptime impl CodecInfo for Header {
+--     assoc WireWidth: usize = 4usize;   -- Error: disagrees with runtime `impl` (2usize)
+--     ^comptime_phase
+--     comptime fn static_width(self) -> usize { 4usize }
+-- }
+```
+
+### Unified Implementation World and Shared Coherence
+
+For any given ordinary trait, its runtime phase and comptime phase inhabit **one shared implementation world**, governed by a single structural specificity ordering and a single [Coherence](../traits/coherence.md) checker:
+
+1. **No phase-excused overlaps:** Two equal-specificity implementations that would overlap cannot coexist merely because one is `impl` and the other is `comptime impl` for incompatible heads/conditions.
+2. **Complementary halves of one relation:** An `impl` and a `comptime impl` sharing the exact same normalized head and applicability conditions form the two complementary phase halves of a **single** implementation relation.
+3. **No fallback on missing phase:** During resolution, the compiler first selects the most specific implementation relation using unified structural specificity, and only *then* checks whether that winning relation supplies the requested phase. If the winning relation omits the needed phase, compilation **fails immediately with a missing-phase error**—it **never** falls back to a less specific implementation that happens to define that phase.
+4. **Independence of `pure comptime trait`:** Shared complementary relations apply within one trait's two phases. A `pure comptime trait` has only a comptime phase; it does not form a complementary relation with a separate ordinary trait exposing same-named methods, nor must their associated items agree.
+5. **Open definitions in `loose` contexts:** Implementations in static scopes check first; open implementations generated inside `loose` contexts obey linear visibility during normalization and undergo full coherence verification upon instantiation (see [Normalization and Instantiation: Open Definitions](./normalization-and-instantiation.md#open-definitions-and-coherence-in-loose-contexts)).
+
+#### Worked Example: Winning Specific Relation Missing Comptime Phase (No Fallback)
+
+Because runtime and comptime phases share one structural-specificity ordering, a specialized runtime `impl` that omits `comptime impl` **blocks** falling back to a blanket `comptime impl`:
+
+```flurry
+use attrs.comptime_phase;
+
+trait Inspect {
+    fn runtime_tag(*self) -> u32;
+
+    ^comptime_phase
+    comptime fn static_tag(self) -> u32;
+}
+
+-- Blanket relation: provides BOTH runtime and comptime phases for any `T`.
+impl Inspect for T where T {
+    fn runtime_tag(*self) -> u32 { 0u32 }
+}
+
+comptime impl Inspect for T where T {
+    ^comptime_phase
+    comptime fn static_tag(self) -> u32 { 0u32 }
+}
+
+struct Special {
+    id: u32,
+}
+
+-- More specific relation for `Special`: provides ONLY the runtime phase.
+impl Inspect for Special {
+    fn runtime_tag(*self) -> u32 { self.id.* }
+}
+
+-- Rejected: resolution picks the more specific `Inspect for Special` relation first,
+-- then diagnoses that it lacks a `comptime impl` rather than silently falling back
+-- to the blanket `comptime impl Inspect for T`.
+-- comptime fn bad_fallback() -> u32 {
+--     let s = Special { id: 9u32 };
+--     s.static_tag()
+-- }
+```
+
+This rule guarantees coherence between runtime and comptime behavior: if `Special` overrides `Inspect`, its comptime behavior cannot silently diverge by inheriting an unrelated blanket `comptime impl`. To support comptime inspection on `Special`, the author provides an explicit complementary `comptime impl Inspect for Special`.
+
+### `Eq`, `Hash`, `Splice`, and Built-In Compiler Protocols
+
+| Trait / Family | Phase & Stage Architecture | Role in Compile-Time Computation |
+|---|---|---|
+| `builtin.Eq` / `builtin.Hash` and `meta.ComptimeEq` / `meta.ComptimeHash` | Dual-track: ordinary runtime traits + independent `pure comptime trait`s (`eq`, `ne`, `hash` with no `comptime_` prefix; `meta.prelude` exports the comptime traits) | Query caching explicitly binds `meta.ComptimeEq` and `meta.ComptimeHash` by declaration identity; binding runtime `Eq`/`Hash` never auto-swaps. |
+| `Splice` | Default runtime phase; method `fn splice(comptime data: Self) -> RuntimeTarget` | Instantiates a runtime conversion method from a `comptime` source value. |
+| Compiler-driven protocols (e.g., pattern views, variadic collectors) | Preferred single-trait two-phase via `^attrs.comptime_phase`, fulfilled by `impl` and `comptime impl` | Compiler dispatches to runtime phase or comptime phase automatically from context stage. |
+
+Note that `ComptimeEq`/`ComptimeHash` serve query caching and value comparison—they are **not** equivalent to PTC logical equality proofs. For `Splice` automatic derivation boundaries, see [Cross-Stage Value Passing: Limited Automatic Derivation](./quoting-and-splicing.md#limited-automatic-derivation-of-splice).
+
+---
+
+## Common Examples
+
+### Identical Method Names Across Stages via Dual-Track Traits
+
+Optional values (`?T`) expose the same method name `is_some` in both runtime and compile-time contexts through two independent traits:
+
+```flurry
 trait OptionalOps where T {
     fn is_some(self) -> bool;
 }
@@ -155,25 +309,30 @@ comptime impl ComptimeOptionalOps<T> for ?T where T {
     }
 }
 
-fn runtime_check(value: ?bool) -> bool { value.is_some() }
-comptime fn compiletime_check(value: ?bool) -> bool { value.is_some() }
+fn runtime_check(value: ?bool) -> bool {
+    value.is_some()
+}
+
+comptime fn compiletime_check(value: ?bool) -> bool {
+    value.is_some()
+}
 
 comptime fn explicit_check(value: ?bool) -> bool {
     value.as(ComptimeOptionalOps<bool>).is_some()
 }
-~~~
+```
 
-`runtime_check` 使用 OptionalOps；`compiletime_check` 在 comptime 查找中优先
-选中 ComptimeOptionalOps。`explicit_check` 直接指定该来源，不经过同名优先级
-选择。两份 `is_some` 都保持自己的阶段契约；不能因为输入 bool 可在两阶段存在，
-就让 runtime 方法在 comptime 被隐式执行。
+- `runtime_check` resolves to `OptionalOps.is_some`.
+- `compiletime_check` prioritizes `ComptimeOptionalOps.is_some` in comptime lookup.
+- `explicit_check` names `ComptimeOptionalOps<bool>` directly, skipping priority tiering.
+- Each `is_some` retains its own execution-stage contract; the fact that `bool` exists in both stages never permits runtime `OptionalOps.is_some` to execute implicitly at compile time.
+- If a second in-scope `pure comptime trait` also defines `is_some` for `?bool`, unqualified `value.is_some()` in comptime is rejected as ambiguous rather than picking one arbitrarily.
 
-如果再引入另一份适用的 pure comptime trait，也提供 `is_some`，非限定调用仍有歧义；“优先 comptime-only 接口”不意味着任意选择一份这样的接口。
+### Single Trait with Both Phases and Shared Associated Type
 
+`ReadCode` below combines a runtime-phase method (`read_code`), a `^comptime_phase` method (`static_code`), and a shared read-only signature-level associated type (`Code`):
 
-下面的 `ReadCode` 同时包含默认 runtime phase 成员、带 `^comptime_phase` 的 comptime phase 成员，以及跨相共享的只读签名关联类型 `Code`：
-
-~~~flurry
+```flurry
 use attrs.comptime_phase;
 
 trait ReadCode {
@@ -203,22 +362,22 @@ comptime impl ReadCode for DeviceTag {
 }
 
 test {
-    let runtime_tag = DeviceTag { code: 7 }
+    let runtime_tag = DeviceTag { code: 7 };
     let comptime_tag = comptime {
-        let tag = DeviceTag { code: 42 }
+        let tag = DeviceTag { code: 42 };
         tag.static_code()
     }
     println("{} {}", runtime_tag.read_code(), comptime_tag);
 }
-~~~
+```
 
-输出 `7 42`。`read_code` 属于默认的 runtime phase，由 `impl ReadCode for DeviceTag` 提供；`static_code` 带有 `^comptime_phase` 属性，属于 comptime phase，由 `comptime impl ReadCode for DeviceTag` 提供。两份互补实现共享关联类型 `Code = u32`。若移除 `comptime impl ReadCode for DeviceTag`，编译时调用 `tag.static_code()` 会因缺少 comptime phase 实现而被拒绝，不会拿 runtime phase 顶替。
+This prints `7 42`. Notice how `read_code(*self)` uses a runtime pointer receiver in the runtime phase while `static_code(self)` uses pointer-free value-reference `self` in the comptime phase. Both complementary halves agree on `Code = u32`. Removing `comptime impl ReadCode for DeviceTag` causes `tag.static_code()` to fail with a missing comptime-phase implementation error rather than falling back to the runtime `impl`.
 
-需要为两相分别声明不同关联类型时，也可以在关联项上标注 `^comptime_phase`。
-下面是自定义混合协议示例；内置列表模式协议已分别采用 runtime trait 和
-`pure comptime trait ComptimeListPatternView`，两者使用同名方法与 `Element`：
+### Distinct Per-Phase Associated Types in a Mixed Protocol
 
-~~~flurry
+When a single mixed protocol needs separate associated types for its runtime and comptime phases, `^comptime_phase` can be applied to associated items as well (note that Flurry's built-in list pattern protocol uses separate runtime and `pure comptime trait ComptimeListPatternView` traits sharing the name `Element`):
+
+```flurry
 use attrs.comptime_phase;
 
 trait ListPatternView {
@@ -233,34 +392,150 @@ trait ListPatternView {
     ^comptime_phase
     comptime fn list_pattern_view_get_element_comptime(self, index: usize) -> ElementComptime;
 }
-~~~
+```
 
-注意 `list_pattern_view_get_element` 虽然带有 `comptime index: usize` 参数，但未标注 `^comptime_phase`，因此它属于默认 runtime phase 的方法，在普通 `impl ListPatternView for ...` 中实现。
+Although `list_pattern_view_get_element` takes `comptime index: usize`, it lacks `^comptime_phase`, so it belongs to the default **runtime phase** and is implemented inside an ordinary `impl ListPatternView for ...`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Explicit Disambiguation Between Two `pure comptime trait`s
 
-| 对照语言 | 对应机制与差异 |
+When two visible `pure comptime trait`s both provide a method with the same name for the same receiver type, Tier 1 reports an ambiguity error rather than choosing by import order, name spelling, or implementation specificity. Callers disambiguate explicitly via `.as(Trait)`:
+
+```flurry
+pure comptime trait ShortLabel {
+    comptime fn label(self) -> str;
+}
+
+pure comptime trait VerboseLabel {
+    comptime fn label(self) -> str;
+}
+
+struct TokenKind {
+    id: u16,
+}
+
+comptime impl ShortLabel for TokenKind {
+    comptime fn label(self) -> str { "tok" }
+}
+
+comptime impl VerboseLabel for TokenKind {
+    comptime fn label(self) -> str { "token_kind" }
+}
+
+comptime fn read_both() -> bool {
+    let k = TokenKind { id: 1u16 };
+    -- Rejected if unqualified: `k.label()` is ambiguous in Tier 1.
+    let short_name = k.as(ShortLabel).label();
+    let long_name = k.as(VerboseLabel).label();
+    short_name != long_name
+}
+```
+
+### Supertraits and `comptime derive`
+
+Supertrait constraints on a `pure comptime trait` are discharged strictly in the **comptime phase**:
+
+```flurry
+pure comptime trait ComptimeKey :- meta.ComptimeEq {
+    comptime fn key_tag(self) -> u32;
+}
+
+struct FieldId {
+    index: u32,
+}
+
+-- Derives comptime-phase equality explicitly; runtime `derive builtin.Eq`
+-- alone would NOT satisfy `meta.ComptimeEq`.
+comptime derive meta.ComptimeEq for FieldId;
+
+comptime impl ComptimeKey for FieldId {
+    comptime fn key_tag(self) -> u32 {
+        self.index
+    }
+}
+```
+
+Note the syntax placement: supertraits always use `:-` **before** any `where` clause, and `comptime derive` fulfills comptime-phase derivations while ordinary `derive` fulfills runtime-phase derivations.
+
+### Rejected Phase Violations
+
+```flurry
+-- Rejected: ordinary `impl` cannot implement a `pure comptime trait`.
+-- impl ComptimeOptionalOps<bool> for ?bool {
+--     comptime fn is_some(self) -> bool { false }
+-- }
+
+-- Rejected: cannot place a runtime-phase member inside a `pure comptime trait`.
+-- pure comptime trait BadOnly {
+--     fn run_only(*self) -> u32;
+-- }
+
+-- Rejected: runtime function cannot call a `pure comptime trait` method directly
+-- to fill a missing runtime capability.
+-- pure comptime trait ComptimeOnlyName {
+--     comptime fn label(self) -> str;
+-- }
+-- comptime impl ComptimeOnlyName for u32 {
+--     comptime fn label(self) -> str { "u32" }
+-- }
+-- fn bad_runtime_call(x: u32) -> str {
+--     x.label()
+-- }
+
+-- `pure comptime trait` does NOT implicitly turn `fn` into `comptime fn`:
+-- methods intended to execute at compile time must still declare `comptime fn`.
+-- Calling a non-`comptime fn` method in a comptime context fails stage checking:
+-- pure comptime trait NonComptimeFnMethod {
+--     fn compute(self) -> u32;
+-- }
+-- comptime impl NonComptimeFnMethod for u32 {
+--     fn compute(self) -> u32 { self }
+-- }
+-- comptime fn bad_comptime_call() -> u32 {
+--     42u32.as(NonComptimeFnMethod).compute()   -- Error: `compute` is not a `comptime fn`
+-- }
+```
+
+#### Summary of Diagnostic Failure Modes
+
+| Violation | Diagnostic Stage | Why Never Auto-Recovered |
+|---|---|---|
+| Ordinary `impl`/`derive` targeting `pure comptime trait` | Declaration checking | `pure comptime trait` has no runtime phase; never silently rewritten to `comptime impl`. |
+| Winning specific relation lacks requested phase | Trait resolution | Falling back to a coarser `impl` would break cross-phase consistency and coherence. |
+| Multiple `pure comptime trait`s define the same method name | Unqualified comptime lookup | Cross-trait specificity comparison is forbidden; requires explicit `.as(Trait)`. |
+| Locked `pure comptime trait` fails signature/contract/eval | Call checking / invocation | Falling back to an ordinary runtime trait would mask genuine errors. |
+| Complementary `impl` and `comptime impl` disagree on shared `assoc` | Coherence / phase checking | Breaks cross-phase type/constant soundness. |
+| Unqualified lookup in runtime code targeting `pure comptime trait` | Runtime resolution | `pure comptime trait` never supplies runtime capabilities. |
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | trait 可包含方法、关联类型与关联常量，无独立的 trait phase 属性与 `comptime impl` 分相机制。[Rust traits](https://doc.rust-lang.org/reference/items/traits.html) |
-| Zig | 无对等的名义 trait 两相体系；通过 `comptime` 参数与编译时结构检查组织所需操作。[Zig 参考](https://ziglang.org/documentation/master/#Compile-Time-Parameters) |
-| C11 | 无对等的 trait；接口可用函数表和约定实现，类型相关元数据另设常量。[C11 草案 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | concepts 与受约束模板表达操作要求，成员函数可有 `constexpr`/`consteval` 限定；Flurry 将成员 phase 归属（`^comptime_phase`）与函数执行阶段分开，并令两相共享 coherence。[C++ constraints](https://eel.is/c++draft/temp.constr)、[constexpr](https://eel.is/c++draft/dcl.constexpr) |
+| Rust | Traits contain methods, associated types, and associated constants without an orthogonal trait-phase attribute or `comptime impl` phase split. ([Rust Traits](https://doc.rust-lang.org/reference/items/traits.html)) |
+| Zig | Uses `comptime` parameters and structural compile-time checks rather than a nominal two-phase trait system with coherence. ([Zig Reference](https://ziglang.org/documentation/master/#Compile-Time-Parameters)) |
+| C11 | Lacks traits; polymorphism uses manual function-pointer tables and separate metadata constants. ([C11 Draft §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | Concepts constrain template operations and member functions carry `constexpr`/`consteval`; Flurry separates trait phase membership (`^attrs.comptime_phase` / `pure comptime trait`) from function execution stage and unifies both phases under shared coherence. ([C++ Constraints](https://eel.is/c++draft/temp.constr), [`constexpr`](https://eel.is/c++draft/dcl.constexpr)) |
 
-## 运行时实现设计引导
+---
 
-1. 为已检查的 runtime phase 方法调用使用对应实例及其调用约定；擦除仅用于实例化的 `comptime` 参数，保留 runtime 参数与返回值。
-2. comptime phase 成员供编译时查询与求值使用，不进入动态接口（`dyn Trait`）的运行时分派表。
-3. runtime 方法所需的常量、类型布局或代码结构必须已由编译时过程确定。
+## Runtime Implementation Guidelines
 
-不能因一个 trait 含有 `^comptime_phase` 成员就为普通调用引入运行时 comptime engine；也不能因两相共享 coherence 就假定所有 trait 调用采用同一种派发方式。
+1. **Ordinary dispatch for runtime-phase methods:** Lower checked runtime-phase calls to their specialized instances and calling conventions; erase `comptime` parameters while keeping runtime parameters and return values.
+2. **Exclude comptime-phase members from `dyn Trait`:** Comptime-phase members exist solely for compile-time queries and evaluation and never enter dynamic interface (`dyn Trait`) vtables.
+3. **Resolve compile-time dependencies before codegen:** All constants, layouts, associated types, and structural code selections required by a runtime method must be finalized before emitting runtime code.
 
-## 编译器实现引导
+Having `^attrs.comptime_phase` members on a trait never introduces a runtime `comptime` engine for ordinary calls, and sharing coherence across phases never implies that runtime and comptime calls share one dispatch mechanism.
 
-1. 在 trait 声明上记录是否仅含 comptime phase，并据此建立成员的 phase 归属；与函数自身的执行阶段（`comptime fn` 或 `fn`）及参数阶段分别记录。此身份进入稳定接口描述，不能靠成员名或可变查询缓存猜测。
-2. 普通 `impl`/`derive` 匹配并检查 runtime phase 成员；`comptime impl`/`comptime derive` 匹配并检查 comptime phase 成员。
-3. 对只读签名关联依赖检查跨相可见性与互补实现间的一致性。
-4. 在统一的索引与 coherence 体系中检查两相实现的包归属、结构精度和同精度重叠；归一头与条件相同的互补 phase 合并为共同实现关系，选定后不因缺相回退到较粗实现。
-5. 非限定的 comptime 成员查找按上述两层来源规则消歧，保留未决候选，选定后固定接口身份；显式接口查询跳过此排序。
-6. 为 comptime 调用建立求值依赖；为 runtime 调用建立相应实例及结果契约。
+---
 
-不变量：缺少某相的实现即缺少对应能力，不能通过忽略 phase 属性、忽略函数阶段或回退到低精度实现来补足。`Eq`/`Hash` 的特殊处理必须维持正常的比较契约；`Splice` 必须进入普通 runtime 方法实例化路径。
+## Compiler Implementation Guidelines
+
+1. **Record phase metadata in stable trait descriptors:** Store whether a trait is `pure comptime trait` and each member's phase membership separately from function execution stage (`comptime fn` vs. `fn`) and parameter stages. Persist this in the stable interface description rather than guessing from member names or mutable caches.
+2. **Phase-matched fulfillment:** Validate ordinary `impl`/`derive` strictly against runtime-phase requirements and `comptime impl`/`comptime derive` strictly against comptime-phase requirements.
+3. **Cross-phase associated-item consistency:** Check read-only signature visibility from default phase into comptime phase, and verify identical associated-item results across complementary `impl`/`comptime impl` pairs.
+4. **Unified coherence and specificity index:** Check package ownership (orphan rules, respecting the built-in package exemption for compiler builtin types), structural specificity, and equal-specificity overlap in one unified index. Merge complementary `impl`/`comptime impl` halves sharing normalized head and conditions into one implementation relation; once selected, never fall back to a coarser relation when the needed phase is missing.
+5. **Two-tier unqualified comptime lookup:** Apply the `pure comptime trait` priority tier strictly to unqualified comptime-context member lookup, waiting on pending contenders and locking the resolved trait identity; bypass tiering for explicit `.as(Trait)` projections and bound protocols.
+6. **Stage-appropriate lowering:** Connect resolved comptime calls to evaluation queries and resolved runtime calls to instantiation and contract checking.
+
+**Core Invariants:** Missing an implementation for a requested phase always means missing that capability—never silence it by ignoring `^attrs.comptime_phase`, ignoring function execution stage, or falling back to a coarser `impl`. Cache `ComptimeEq`/`ComptimeHash` hooks must preserve full comparison contracts, and `Splice` must always lower through ordinary runtime-method instantiation.

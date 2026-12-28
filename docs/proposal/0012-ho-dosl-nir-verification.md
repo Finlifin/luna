@@ -1,41 +1,90 @@
-# Proposal 0012 — HO-DOSL：NIR 上的高阶可判定 OSL 投影与 `verification` 内置包重构
+# Proposal 0012 — HO-DOSL: Higher-Order Decidable OSL Projection on NIR and Refactoring of the `verification` Built-In Package
 
-2026-12-19 · 原型实现与设计评审 · 面向纯 FCU 编译管线（`fcu_elab` / `fcu_verify` / `.flimg`）与 `library/verification`，承接 [资源管理](../resource-management/index.md) 与 [程序验证构想](../program-verification/design-vision.md)。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0012-ho-dosl-nir-verification.md)
 
-**当前范围**　本提案提出 **HO-DOSL（Higher-Order Decidable Outcome Separation Logic Projection on NIR）**，用一套统一、正交且多项式时间可判定的代数核心重构 Flurry `safe` 层的内存视图、能力约束、高阶回调规格与 `verification` 内置包边界，同时保持与未来 IIR `verified` 层完整 OSL + 分数权限（$p \mapsto\{\pi\} v$）的精确 1-to-1 嵌入。
+2026-12-19 · Prototype implementation and design review · Targeted at the pure-FCU compilation pipeline (`fcu_elab` / `fcu_verify` / `.flimg`) and `library/verification`, building directly on [Resource Management](../resource-management/index.md) and the [Program Verification Design Vision](../program-verification/design-vision.md).
+
+**Current Scope.** This proposal introduces **HO-DOSL (Higher-Order Decidable Outcome Separation Logic Projection on NIR)**—a unified, orthogonal, polynomial-time decidable algebraic core that restructures memory views, capability constraints, higher-order callback specifications, and the `verification` built-in package boundary in Flurry's `safe` tier (see [Safety Tiers](../program-verification/safety.md)), while preserving an exact, lossless 1-to-1 embedding into the future IIR `verified`-tier full Outcome Separation Logic (OSL) with fractional permissions ($p \mapsto\{\pi\} v$; see [Lean OSL Formalization](../program-verification/lean-osl.md)).
 
 ---
 
-## 1. 动机与待解决的结构性问题
+## 1. Motivation and Structural Problems to Solve
 
-现有 NIR `safe` 验证器已建立资源图 $G_R$ 与依赖图 $G_D$ 两张图模型，并陆续接入了 `carried_view`、`reach_subset`、`reach_static`、`separated`、`repeatable`、`nonescaping_args`、`ghost.mutability`、`ghost.alignment` 等规格能力。但随着标准库与生态高阶接口（`OptionalOps`、`ErrorResultOps`、`Iterator`、`std.sync`、`std.mem`）逐步按最终 Flurry 范式展开，暴露出四类结构性痛点：
+Flurry's NIR `safe` verifier already maintains two core static graphs—the resource graph $G_R$ (ownership, generations, containment, initialization, and partial moves) and the dependency graph $G_D$ (liveness, layout stability, and reachability edges)—and has incrementally integrated specification primitives including `carried_view`, `reach_subset`, `reach_static`, `separated`, `repeatable`, `nonescaping_args`, `ghost.mutability`, and `ghost.alignment` (see [Memory Views](../resource-management/memory-views.md), [Memory Effects](../resource-management/memory-effects.md), [Reachability](../resource-management/reachability.md), and [Contracts and Verification](../resource-management/contracts-and-verification.md)).
 
-1. **高阶函数效果与可达性的保守污染**：在缺乏回调效果/视图投影语法时，`OptionalOps.map`、`ErrorResultOps.map` 等高阶接口只能手写极端保守的签名上界：
+As standard-library and ecosystem higher-order APIs—most notably `OptionalOps`, `ErrorResultOps`, `Iterator`, `std.sync`, and `std.mem`—are authored in final-design Flurry rather than simplified subsets, four structural limitations surface:
+
+1. **Conservative Pollution of Higher-Order Effects and Reachability**
+   Without first-class syntax to project a callback invocation's memory effects and returned reachability view, higher-order combinators such as `OptionalOps.map` and `ErrorResultOps.map` are forced to declare worst-case over-approximations:
+
    ```flurry
    outcomes modify(carried_view(self), carried_view(f), .heap, .external)
        and connect(carried_view(self), .external)
        and system()
    ```
-   导致即便传入完全纯的闭包 `|x| x + 1`，调用点也会被污染为 `.heap`/`.external`/`system()`，破坏 P4 纯度、消除优化与局部借用精度。
-2. **零散特判谓词与缺失的格代数**：`reach_subset`、`reach_static`、`separated` 与 `ghost.*` 各自维护独立的数据结构和检查分支，彼此无法互通推理——例如已知 `sub_view(a, b)` 与 `separated(b, c)` 不能推导出 `separated(a, c)`；已知 `sub_view(a, b)` 与 `b.ghost.mutability == .writable` 也无法向下继承能力。
-3. **函数调用形态的伪语法洞**：`carried_view(x)` 等自由函数形态在高阶场景下若继续扩展为 `call_outcomes(f, a1, ...)`，会迫使规格层引入不具备普通类型检查保障的变参特判；而原生后缀 take-view（`expr'view`）可以直接附着在正常类型检查的表达式与调用之上。
-4. **内置包职责倒置**：`MemoryView`、`MemoryEffect`、`AsCell`、`read`/`write`/`kill`/`move`/`connect`/`system`、`separated`、`repeatable`、`nonescaping_args` 等规格与验证原语原本散落在 `library/builtin/protocols/{memory,resources}.fl`，而 `library/verification` 仅为空壳占位，未能建立清晰的包层级归属。
+
+   Because this upper bound unconditionally claims `.heap`, `.external`, and `system()`, passing an entirely pure closure such as `|x: i32| x + 1` still pollutes the call site with external mutation and system effects. That breaks P4 runtime purity (see [Runtime Purity](../resource-management/runtime-purity.md)), blocks dead-code and alias optimizations, and degrades local borrowing precision for every caller of standard combinators.
+
+2. **Fragmented Ad-Hoc Predicates Without a Shared Lattice Algebra**
+   Previously, `reach_subset`, `reach_static`, `separated`, and `ghost.*` each maintained separate data structures and isolated checking branches. Because no shared view-inclusion lattice connected them, obvious algebraic consequences failed to discharge:
+   - Knowing `sub_view(a, b)` and `separated(b, c)` could not deduce `separated(a, c)`;
+   - Knowing `sub_view(a, b)` and `b.ghost.mutability == .writable` could not propagate write capability downward to `a`;
+   - Adding each new view relationship required bespoke pairwise rules in the verifier rather than a single closure solver.
+
+3. **Function-Call Syntax Holes in Specification Combinators**
+   Free-function forms like `carried_view(x)` do not scale cleanly to higher-order invocations. Extending that pattern to `call_outcomes(f, a1, ...)` or `call_view(f, a1, ...)` would force the specification layer to add ad-hoc variadic compiler special cases that bypass ordinary call elaboration and type checking—directly violating Flurry's general-mechanism design principle. By contrast, Flurry's native postfix take-view syntax (`expr'view`) attaches directly to any ordinarily type-checked expression or call.
+
+4. **Inverted Built-In Package Responsibilities**
+   Specification and verification primitives—`MemoryView`, `MemoryEffect`, `AsCell`, `read`/`write`/`kill`/`move`/`connect`/`system`, `separated`, `repeatable`, and `nonescaping_args`—historically lived in `library/builtin/protocols/{memory,resources}.fl`, while `library/verification` remained an empty placeholder. This blurred the boundary between core value semantics (`Once`, `Linear`, `Clone`, `Copy`, `Drop`) and program verification specifications, preventing a clean layered sysroot architecture.
 
 ---
 
-## 2. 作者确认的核心设计决策
+## 2. Author-Confirmed Core Design Decisions
 
-### 2.1 统一后缀 Take-View 语法（`expr'view`）——零变参特判、零类型系统漏洞
+### 2.1 Unified Postfix Take-View Syntax (`expr'view`) — Zero Variadic Hacks, Zero Type-System Holes
 
-沿用 Flurry 原生 take-view 体系（`'cell`、`'refcell`、`'old`、`'unfold`、`'fold`），新增三个规格层视图投影，取代 `carried_view(x)` 并彻底杜绝 `call_outcomes(f, ...)` / `call_view(f, ...)` 等变参函数 hack：
+Extending Flurry's native postfix take-view mechanism (already used by `'cell`, `'refcell`, `'old`, `'unfold`, and `'fold`), HO-DOSL introduces three specification-layer view projections. They supersede `carried_view(x)` and permanently eliminate any need for variadic pseudo-functions such as `call_outcomes(f, ...)` or `call_view(f, ...)`:
 
-| 语法 | 规格类型 | 语义 |
+| Syntax | Spec Type | Semantics |
 |---|---|---|
-| `x'reach` | `MemoryView` | 投影值 `x` 当前携带的外部依赖视图并集（不含 `x` 自身的存储槽位）。已证明不含视图的标量/纯值化简为 `empty_view()`；未知来源的不透明泛型、指针或回调保持抽象 `Reach(x)`，绝不静默当空集。 |
-| `f(a1, ...)'call_outcomes` | `MemoryEffect` | 投影调用表达式 `f(a1, ...)` 的内存效果规格。内部 `f(a1, ...)` 走**完全正常的调用 elaboration 与类型检查**（参数个数、类型、泛型实例化、返回类型零漏洞）；在规格上下文中**不执行** `f`，也**不消耗**任何仿射实参。 |
-| `f(a1, ...)'call_view` | `MemoryView` | 投影调用表达式 `f(a1, ...)` 返回值所携带的外部可达性视图。同样走完全正常的调用类型检查，零运行时执行、零仿射消耗。 |
+| `x'reach` | `MemoryView` | Projects the union of external dependency views currently carried by value `x` (excluding `x`'s own storage slot). Scalars and pure values proven to carry no external references simplify directly to `empty_view()`. Opaque generic parameters, raw pointers, or callbacks of unknown provenance remain abstract `Reach(x)` and are NEVER silently treated as empty. |
+| `f(a1, ...)'call_outcomes` | `MemoryEffect` | Projects the memory-effect specification of the call expression `f(a1, ...)`. The inner call `f(a1, ...)` undergoes **complete, standard call elaboration and type checking** (arity, argument types, generic instantiation, trait bounds, and return type—zero type-system holes). In specification context, `f` is **not executed** and **none of the affine arguments `a1, ...` are consumed**. |
+| `f(a1, ...)'call_view` | `MemoryView` | Projects the external reachability view carried by the return value of `f(a1, ...)`. Like `'call_outcomes`, the inner call passes through full standard type checking with zero runtime execution and zero affine consumption. |
 
-**容器高阶方法的类型安全写法**：对于 `OptionalOps<T>.map(self, f: %c fn(T) -> U)`，`self` 的类型为 `?T` 而 `f` 期望 `T`，因此在 `outcomes` 与返回可达性 `&(...)` 中直接通过 `match` 绑定载荷，类型 100% 严格匹配且在 `null` 分支上获得更精确的空效果/空视图：
+**Elaboration and Non-Consumption Boundary:**
+
+Because the inner expression of `f(a1, ...)'call_outcomes` and `f(a1, ...)'call_view` is type-checked as a real call expression before specification lowering, ill-typed projections are caught deterministically at elaboration time (`E6xxx`):
+
+```flurry
+-- Rejected at elaboration time: `f` expects `i32`, not `bool`, so the spec projection fails normal call checking
+fn bad_projection(x: bool, f: %c fn(i32) -> i32) -> i32
+where
+    c: Type.vars.Closure,
+    outcomes f(x)'call_outcomes, -- ERROR: type mismatch `bool` vs `i32`
+{
+    0i32
+}
+```
+
+Conversely, referencing an affine (`Once`) parameter inside a specification projection does NOT move or consume that parameter in the function body:
+
+```flurry
+-- Valid: `value` is affine (`Once`); projecting `f(value)'call_outcomes` and `f(value)'call_view`
+-- does not consume `value`, so the runtime body can still move `value` into `f(value)` once.
+pub fn apply_once(value: T, f: %c fn(T) -> U) -> &f(value)'call_view U
+where
+    T,
+    U,
+    c: Type.vars.Closure,
+    outcomes f(value)'call_outcomes,
+{
+    f(value)
+}
+```
+
+**Type-Safe Higher-Order Container Methods:**
+
+For `OptionalOps<T>.map(self, f: %c fn(T) -> U)`, `self` has type `?T` whereas `f` expects `T`. Binding the unwrapped payload via `match` inside both the return reachability annotation `&(...)` and the `outcomes` clause keeps types 100% exact while giving the `null` branch an exact empty effect and empty view:
 
 ```flurry
 fn map(self, f: %c fn(T) -> U)
@@ -49,43 +98,79 @@ where
     };
 ```
 
-### 2.2 非关键字来源根 `.immortal` 与完整来源根格
+The identical pattern extends directly to `ErrorResultOps`, matching the success payload against the error arm so that error-carrying results propagate only their existing error view (`e'reach`) with zero callback execution:
 
-由于 `static` 是语言保留关键字（`kw_static`），禁止使用 `.static`。新增非关键字来源根 **`.immortal`** 表示独立于当前调用栈、贯穿程序生命期的存储上界。完整来源根集合与格序如下：
+```flurry
+fn map(self, f: %c fn(T) -> U)
+    -> &(self match {
+        value! => f(value)'call_view,
+        error _ as e => e'reach,
+    }) !E U
+where
+    U,
+    c: Type.vars.Closure,
+    outcomes self match {
+        value! => f(value)'call_outcomes,
+        error _ => empty_effect(),
+    };
+```
+
+This eliminates conservative `.external`/`system()` upper bounds across both native optional and error-qualified combinators.
+
+### 2.2 Non-Keyword Provenance Root `.immortal` and the Complete Root Lattice
+
+Because `static` is a reserved language keyword (`kw_static`), `.static` is forbidden as a symbol literal. HO-DOSL introduces the non-keyword provenance root **`.immortal`** to denote the upper bound of storage independent of the active call stack that lives for the entire program lifetime. The complete set of seven provenance roots and their lattice ordering is:
 
 ```text
                 .immortal
                  /      \
           .constant    .global
 
-独立分类根：.local   .heap   .tls   .external
+Independent classification roots: .local   .heap   .tls   .external
 ```
 
-- `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`；
-- `.local`、`.heap`、`.tls`、`.external` 均**不**包含于 `.immortal`；
-- 在规格上下文中，`.immortal` 与其余六个来源根一样直接具有 `MemoryView` 类型（对应 `body_ir::MemoryRootKind::Immortal`）。
+**Normative Root Containment Rules:**
 
-### 2.3 验证原语迁移至 `library/verification` 与严格无环 Sysroot DAG
+| Root Relationship | Holds? | Rationale |
+|---|---|---|
+| `.constant ⊆ .immortal` | Yes | Immutable program-lifetime read-only data (e.g., string literals, `const` tables) outlives every stack frame. |
+| `.global ⊆ .immortal` | Yes | Static global storage (`static` items) lives for the entire process lifetime independent of stack frames. |
+| `.local ⊆ .immortal` | **No** | Stack-frame locals are destroyed on function return and MUST NOT satisfy `reach_static`. |
+| `.heap ⊆ .immortal` | **No** | Heap allocations may be deallocated before program termination; only immortal roots outlive all deallocations unconditionally. |
+| `.tls ⊆ .immortal` | **No** | Thread-local storage is bound to thread lifetime, not process lifetime, and cannot safely escape across thread exit. |
+| `.external ⊆ .immortal` | **No** | Foreign or opaque external storage carries no lifetime guarantee and may be invalidated externally. |
 
-按 `library/attrs`（`attrs/bindings.fl`）确立的无环分层模式，将 sysroot 依赖拓扑更新为：
+In specification contexts, `.immortal` has type `MemoryView` identically to the other six provenance roots and lowers to `body_ir::MemoryRootKind::Immortal`.
+
+### 2.3 Migrating Verification Primitives to `library/verification` and the Strictly Acyclic Sysroot DAG
+
+Following the acyclic layering convention established by `library/attrs` (`attrs/bindings.fl`), the sysroot package dependency DAG is updated to:
 
 ```text
 attrs <- verification <- builtin <- meta <- build <- std
 ```
 
-- `verification.prelude` 已属于五个默认自动导入的内置 prelude 之一（绝不向 `verification` 自身注入），因此 `builtin`、`meta`、`build`、`std` 与所有用户包无需手写导入即可直接使用全部内存视图、效果与契约原语；
-- `library/verification/bindings.fl` 作为集中绑定层，唯一合法地承载原始编译器符号 `.MemoryView'builtin`、`.MemoryEffect'builtin`、`.bool'builtin`、`.str'builtin`、`.usize'builtin` 及 `.mem_*'builtin`（严格遵守 `AGENTS.md` §5）；
-- `library/verification/memory.fl` 承载 `AsCell`（含 `MemoryView`、`*T`、`str`、`?T` 的 `impl`）、六种原子效果 `read`/`write`/`kill`/`move`/`connect`/`system`、组合子 `modify`/`empty_effect`/`empty_view`/`union_view`、两大核心关系原语 `sub_view`/`separated`、低层指针规格辅助 `ptr_from_addr`/`spec_ptr_cast`，以及作为纯库 `spec fn` 语法糖的 `reach_subset` 与 `reach_static`；
-- `library/verification/contracts.fl` 承载回调契约谓词 `repeatable` 与 `nonescaping_args`；
-- `Once`、`Linear`、`Clone`、`Copy`、`Drop` 仍保留在 `builtin.protocols.resources`（属于核心值语义与清理协议，而非程序验证规格）。
+**Package Responsibilities and Boundary Contracts:**
+
+- **Default Prelude Injection**: `verification.prelude` is already one of the five automatically imported built-in preludes (`builtin`, `meta`, `build`, `attrs`, `verification`; never injected into `verification` itself). Consequently, `builtin`, `meta`, `build`, `std`, and all user packages use every memory-view, memory-effect, and callback-contract primitive directly without manual imports.
+- **Centralized Raw Builtin Binding Layer (`library/verification/bindings.fl`)**: Serves as the sole legal home for raw compiler symbols `.MemoryView'builtin`, `.MemoryEffect'builtin`, `.bool'builtin`, `.str'builtin`, `.usize'builtin`, and `.mem_*'builtin`. All other files inside `library/verification` and every downstream package refer exclusively to the named bindings exported here, strictly upholding the rule against raw `.symbol'builtin` usage at call sites.
+- **Memory Specification Module (`library/verification/memory.fl`)**:
+  - `AsCell` trait and built-in implementations for `MemoryView`, `*T`, `str`, and `?T`;
+  - Six atomic memory effects: `read`, `write`, `kill`, `move`, `connect`, and `system`;
+  - Effect and view combinators: `modify`, `empty_effect`, `empty_view`, and `union_view`;
+  - The two core relational primitives: `sub_view` and `separated`;
+  - Low-level pointer specification helpers: `ptr_from_addr` and `spec_ptr_cast`;
+  - Pure library `spec fn` sugar: `reach_subset` and `reach_static`.
+- **Callback Contract Module (`library/verification/contracts.fl`)**: Hosts callback contract predicates `repeatable` and `nonescaping_args` (and related contract helpers).
+- **Retained in `library/builtin/protocols/resources.fl`**: `Once`, `Linear`, `Clone`, `Copy`, and `Drop` remain in `builtin.protocols.resources` because they define core value semantics, ownership, and cleanup protocols rather than program-verification specifications.
 
 ---
 
-## 3. HO-DOSL 四大核心正交子系统
+## 3. The Four Orthogonal Subsystems of HO-DOSL
 
-### 核心 1：统一 `MemoryView` 格代数与多项式时间关系闭包求解器
+### Core 1: Unified `MemoryView` Lattice Algebra and Polynomial-Time Relational Closure Solver
 
-统一所有视图项为单一规范代数类型 `ViewTerm`：
+Every view expression in the verifier normalizes into a single canonical algebraic representation `ViewTerm`:
 
 ```text
 ViewTerm ::= Empty
@@ -93,29 +178,82 @@ ViewTerm ::= Empty
            | Cell(Place)
            | RefCell(Ptr, Range?)
            | Reach(Value)                  -- x'reach
-           | Abstract(spec_fn, recv, args) -- 跨封装/trait 边界的符号视图
+           | Abstract(spec_fn, recv, args) -- symbolic view across encapsulation / trait boundaries
            | CallView(call_site)           -- f(a1, ...)'call_view
            | Root(.constant | .global | .immortal | .tls | .heap | .local | .external)
 ```
 
-验证器仅保留**两个**关系核心原语，并由同一个多项式时间闭包求解器（`ViewRelationSolver`）统一判定：
+**Canonicalization Invariants:**
 
-1. **包含关系 `sub_view(a, b)`**（$a \subseteq b$）：
-   - 自反律：$a \subseteq a$；
-   - 传递律：$a \subseteq b \land b \subseteq c \Rightarrow a \subseteq c$；
-   - 空视图底元：$\emptyset \subseteq v$；
-   - 并集律：$a_1 \cup a_2 \subseteq b \iff a_1 \subseteq b \land a_2 \subseteq b$；$a \subseteq b_1 \lor a \subseteq b_2 \Rightarrow a \subseteq b_1 \cup b_2$；
-   - 来源根格：$.constant \subseteq .immortal$，$.global \subseteq .immortal$；
-   - 具体基底：同根下的字段路径或子区间包含于父区域（$R(\rho, g, \pi \cdot f) \subseteq R(\rho, g, \pi)$）。
-2. **分离关系 `separated(a, b)`**（$a \perp b$）：
-   - 对称律：$a \perp b \iff b \perp a$；
-   - 空视图律：$\emptyset \perp v$；
-   - **向下单调律（Downward Monotonicity）**：
-     $$a \subseteq a' \land b \subseteq b' \land a' \perp b' \implies a \perp b$$
-   - 具体基底分离：互异局部槽、互异静态量、直接局部槽与形参/全局根、同一结构体的互异非重叠字段、已知不相交区间，以及签名假设 `requires separated(p, q)`。
-   - 严格 default-deny：未知来源或无证据视图永不静默判为分离（保留 `E7307` 健全性契约）。
+- `Union([])` collapses to `Empty`; `Union([v])` collapses to `v`.
+- Nested `Union` terms are flattened, deduplicated, and sorted by canonical term order so structural equality is deterministic.
+- `Reach(x)` simplifies to `Empty` only when `x`'s type is statically proven to carry no external references (such as pure scalars or structs recursively composed of pure scalars); opaque type variables `T`, pointers `*T`, and opaque closures preserve `Reach(x)`.
 
-**消灭编译器硬编码特判**：`reach_subset` 与 `reach_static` 在 `library/verification/memory.fl` 中直接定义为纯库 `spec fn` 语法糖：
+The verifier retains **exactly two** core relational primitives, both discharged by a single polynomial-time closure solver (`ViewRelationSolver`):
+
+#### 1. Inclusion Relation `sub_view(a, b)` (a ⊆ b)
+
+The solver computes transitive inclusion closure over the active finite set of `ViewTerm` nodes in the function context ($O(V^3)$ worst-case on small per-function term graphs, typically near-linear via adjacency bitsets):
+
+| Law | Rule |
+|---|---|
+| **Reflexivity** | $a \subseteq a$ |
+| **Transitivity** | $a \subseteq b \land b \subseteq c \implies a \subseteq c$ |
+| **Bottom Element** | $\emptyset \subseteq v$ for every view $v$ |
+| **Union Left (Universal)** | $a_1 \cup a_2 \subseteq b \iff a_1 \subseteq b \land a_2 \subseteq b$ |
+| **Union Right (Sufficient)** | $a \subseteq b_1 \lor a \subseteq b_2 \implies a \subseteq b_1 \cup b_2$ |
+| **Root Lattice** | `.constant` $\subseteq$ `.immortal` and `.global` $\subseteq$ `.immortal` |
+| **Concrete Base Containment** | Field projections and sub-ranges under the same root belong to their parent region: $R(\rho, g, \pi \cdot f) \subseteq R(\rho, g, \pi)$ and $R(\rho, g, [b', e')) \subseteq R(\rho, g, [b, e))$ whenever $b \le b' \land e' \le e$ |
+
+#### 2. Separation Relation `separated(a, b)` (a ⊥ b)
+
+| Law | Rule |
+|---|---|
+| **Symmetry** | $a \perp b \iff b \perp a$ |
+| **Empty Neutrality** | $\emptyset \perp v$ for every view $v$ |
+| **Union Decomposition** | $(a_1 \cup a_2) \perp b \iff a_1 \perp b \land a_2 \perp b$ |
+| **Downward Monotonicity** | $a \subseteq a' \land b \subseteq b' \land a' \perp b' \implies a \perp b$ |
+| **Concrete Base Separation** | Distinct local stack slots; distinct `static` globals; a direct local stack slot vs. any incoming parameter or global root; distinct non-overlapping fields of the same `struct`; provably disjoint index ranges on the same buffer; and explicit signature assumptions `requires separated(p, q)` |
+
+**Concrete Base Separation and Downward Monotonicity Derivation Example:**
+
+Suppose a function owns a struct `pair` with two distinct fields `left: i32` and `right: i32`, and receives a pointer `p` with precondition `requires sub_view(p, pair.left.ref)`:
+
+1. Concrete base separation records `pair.left` $\perp$ `pair.right` (distinct non-overlapping fields of the same `struct`).
+2. The precondition supplies `sub_view(p, pair.left.ref)` ($p \subseteq \text{pair.left}$), and reflexivity gives $\text{pair.right} \subseteq \text{pair.right}$.
+3. Applying downward monotonicity ($p \subseteq \text{pair.left} \land \text{pair.right} \subseteq \text{pair.right} \land \text{pair.left} \perp \text{pair.right}$) yields `separated(p, pair.right.ref)` in a single closure step without any user lemma.
+
+**Strict Default-Deny Soundness (`E7307`):**
+
+Views of unknown provenance or without an explicit derivation in the closure graph are NEVER silently assumed separated. Passing two potentially aliasing pointers to a function requiring `separated(p, q)` triggers `E7307`:
+
+```flurry
+pub fn swap_disjoint(a: *i32, b: *i32) -> void
+where
+    requires separated(a, b)
+        and a.ghost.mutability == .writable
+        and b.ghost.mutability == .writable,
+    outcomes modify(a, b),
+{
+    let tmp = a.*;
+    a.* = b.*;
+    b.* = tmp;
+}
+
+pub fn rejected_alias_call(p: *i32, q: *i32) -> void
+where
+    requires p.ghost.mutability == .writable
+        and q.ghost.mutability == .writable,
+    outcomes modify(p, q),
+{
+    -- REJECTED (E7307): no `separated(p, q)` evidence in ViewRelationSolver
+    swap_disjoint(p, q);
+}
+```
+
+**Eliminating Hard-Coded Compiler Special Cases:**
+
+`reach_subset` and `reach_static` require zero dedicated compiler intrinsics; they are defined directly in `library/verification/memory.fl` as pure library `spec fn` sugar over `sub_view` and `'reach`:
 
 ```flurry
 pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
@@ -127,29 +265,71 @@ pub spec fn reach_static(value: T) -> bool where T {
 }
 ```
 
-签名收集与调用点证明统一归约到 `sub_view`（包括 `SubView` 关系求解），不再将 `reach_subset`/`reach_static` 当作孤立硬编码特殊机制。
+Signature collection and call-site obligation checking lower both forms uniformly to `sub_view` (`SubView` / `SubViewRoot` guarantees) and discharge them through `ViewRelationSolver`.
 
 ---
 
-### 核心 2：离散能力格 `CapFact`（无分数算术，保顺序可变别名）
+### Core 2: Discrete Capability Lattice `CapFact` (No Fractional Arithmetic, Preserving Sequential Mutable Aliasing)
 
-将原有的 `ghost.mutability` 与 `ghost.alignment` 统一纳入单一能力事实表示 `CapFact(ViewTerm, CapKind)`：
+HO-DOSL unifies the previously separate `ghost.mutability` and `ghost.alignment` checks into a single discrete capability representation `CapFact(ViewTerm, CapKind)` managed by `CapStore`:
 
 ```text
 CapKind ::= ReadOnly
-          | Writable        -- 格序：Writable ⊑ ReadOnly（可写蕴含可读）
-          | Align(N)        -- N 为正 2 的幂；格序：Align(M) ⊑ Align(N) 当且仅当 M >= N
+          | Writable        -- Lattice order: Writable ⊑ ReadOnly (writable implies readable)
+          | Align(N)        -- N is a positive power of two; Align(M) ⊑ Align(N) iff M >= N
 ```
 
-- **访问权限沿包含关系向下继承**。当 `cap` 为 `ReadOnly` 或 `Writable` 时，若已知 `CapFact(v_sup, cap)` 且 `ViewRelationSolver` 证出 `sub_view(v, v_sup)`，则自动推导出 `CapFact(v, cap)`（例如已知 `sub_view(p, buf)` 且 `buf.ghost.mutability == .writable`，即可通过 `p` 安全写入，或将 `p` 传入要求 `p.ghost.mutability == .writable` 的函数）。
-- `Align(N)` 约束指针的起始地址。子区域的起点可能偏移一个字节，因此仅凭包含关系不能继承对齐。
-- **刻意不引入有理分数权限 $\pi \in (0, 1]$**：Flurry 的 `*T` 允许顺序可变别名（`let a = x.ref; let b = x.ref; a.* = 1; b.* = 2`），分数权限属于未来 IIR `verified` 层 OSL 的并行/帧隔离推理，不破坏 NIR `safe` 的顺序别名模型。
+**Downward Inheritance Rules (and Explicit Alignment Boundary):**
+
+1. **Access Permissions Propagate Downward Along `sub_view`**:
+   Whenever `cap` is `ReadOnly` or `Writable`, if `CapStore` holds `CapFact(v_sup, cap)` and `ViewRelationSolver` proves `sub_view(v, v_sup)`, then `CapStore` automatically deduces `CapFact(v, cap)` (and via `Writable ⊑ ReadOnly`, also `CapFact(v, ReadOnly)`).
+   - Example: Knowing `sub_view(p, buf)` and `buf.ghost.mutability == .writable` immediately justifies writing through `p.* = ...` and satisfies a callee's precondition `requires p.ghost.mutability == .writable`.
+
+2. **`Align(N)` Does NOT Propagate Downward Along Arbitrary `sub_view`**:
+   `Align(N)` constrains the **starting address** of a pointer ($\text{addr}(p) \bmod N = 0$). A sub-view contained inside a parent view may start at an unaligned byte offset (for example `p = buf + 1`), even though every byte of `p` lies inside `buf`. Therefore:
+   - `Align(M)` implies `Align(N)` on the **same** view whenever $M \ge N$ (both powers of two), e.g., `Align(16) ⊑ Align(8) ⊑ Align(4) ⊑ Align(1)`.
+   - `sub_view(p, buf)` + `CapFact(buf, Align(8))` MUST NOT deduce `CapFact(p, Align(8))`.
+
+   ```flurry
+   pub fn require_aligned8(p: *u64) -> u64
+   where
+       requires p.ghost.alignment >= 8usize,
+       outcomes read(p),
+   {
+       p.*
+   }
+
+   pub fn rejected_subview_align(p: *u64, buf: *u64) -> u64
+   where
+       requires sub_view(p, buf) and buf.ghost.alignment >= 8usize,
+       outcomes read(p),
+   {
+       -- REJECTED: sub_view(p, buf) guarantees spatial containment, NOT start-address alignment!
+       require_aligned8(p)
+   }
+   ```
+
+3. **Deliberate Omission of Rational Fractional Permissions $\pi \in (0, 1]$**:
+   Flurry's `safe`-tier pointers `*T` intentionally permit **sequential mutable aliasing** within a single execution thread, provided liveness and layout-stability invariants hold:
+
+   ```flurry
+   pub fn sequential_alias_write() -> i32 {
+       let x: i32 = 0i32;
+       let a: *i32 = x.ref;
+       let b: *i32 = x.ref;
+       a.* = 1i32;
+       b.* = 2i32;
+       x
+   }
+   ```
+
+   Introducing exclusive fractional permissions ($\pi = 1$ for writes, splitting into $\pi_1 + \pi_2 = 1$ for aliases) into NIR `safe` would falsely reject legal sequential aliasing. Fractional permissions belong strictly to the future IIR `verified`-tier OSL layer for parallel frame isolation and concurrent sharing, leaving NIR `safe` simple, fast, and aligned with Flurry's sequential pointer model.
 
 ---
 
-### 核心 3：高阶 `CallSpec` 与 `'call_outcomes` / `'call_view` 多态
+### Core 3: Higher-Order `CallSpec` and `'call_outcomes` / `'call_view` Polymorphism
 
-为每个可调用实体（具体闭包、具名函数、不透明回调形参、带 `refines { ... }` 约束的回调类型/字段）构造统一的纯验证期摘要 `CallSpec`（**零运行时 ABI 影响、零 PTC 侵入**）：
+Every callable entity—concrete closures, named functions, opaque callback parameters, and callback parameters or struct fields refined with `refines { ... }`—receives a uniform verification-time summary `CallSpec`. **`CallSpec` has zero runtime ABI impact and zero intrusion into PTC type checking.**
 
 ```text
 CallMode ::= Once | Repeatable
@@ -159,64 +339,161 @@ CallSpec ::= {
     nonescaping_args: bool,
     returns_only:     bool,
     req:              CapFact* ∧ ViewRel*,
-    outcomes:         EffectExpr,   -- 读写/终结/连接/系统，可引用参数槽与捕获视图
-    ret_view:         ViewTerm,     -- 返回值携带的外部依赖（可引用参数槽与捕获视图）
+    outcomes:         EffectExpr,   -- read/write/kill/move/connect/system over param slots & captures
+    ret_view:         ViewTerm,     -- external dependencies carried by the return value
 }
 ```
 
-1. **HOF 定义体检查**：验证 `OptionalOps.map` 或用户高阶函数时，函数体对回调形参 `f` 的实际调用 `f(arg)` 直接由签名中声明的 `f(arg)'call_outcomes` 覆盖；返回值中来自 `f(arg)` 的依赖由 `f(arg)'call_view` 覆盖。
-   投影仅覆盖对应回调和实际参数的调用。包装函数自行执行的写入、终结、连接与系统调用仍须独立声明。
-2. **HOF 调用点多态实例化**：当调用方调用 `opt.map(cb)` 或 `apply(cb, x)` 时，将 `f(arg)'call_outcomes` 与 `f(arg)'call_view` 按实参 `cb` 的实际 `CallSpec` 实例化并替换参数视图：
-   - **纯闭包** `|x: i32| x + 1` → `outcomes = empty_effect()`, `ret_view = empty_view()`（保持 P4 纯度，零 `.external`/`system()` 污染）；
-   - **读取/借用闭包** `|p: *i32| p.*` 或 `|p: *i32| p` → 精确传播 `read(p)` 或返回依赖 `&p`；
-   - **捕获外部指针/修改/终结/逃逸的闭包** → 精确传播捕获视图上的读写/`kill`/`connect`，对违背调用者 `outcomes` 上界或使局部指针逃逸的情形健全拒绝；
-   - **不透明未知回调** → 无更强 `CallSpec` 时保守回退到安全上界，绝不放行未证明副作用或逃逸。
-3. **统一子契约检验 `actual_spec ⊑ required_spec`**：
-   - `repeatable(f)` 即要求 `actual_spec.mode == Repeatable`；
-   - `nonescaping_args(f)` 即要求 `actual_spec.nonescaping_args`（即 `actual_spec` 的 `outcomes` 不将形参 `'reach` `connect` 到外部/捕获环境，且 `ret_view` 不包含被约束形参的 `'reach`）；
-   - `returns_only(f)` 允许经声明的正常结果和错误结果传递依赖，禁止保存在环境或其他存储中。`nonescaping_args(f)` 蕴含该保证。
-   - 带 `refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(...))` 的精化回调参数与结构体字段统一通过 `actual_spec ⊑ required_spec` 核验。
+#### 1. HOF Definition-Body Verification
+
+When verifying the body of a higher-order function such as `OptionalOps.map` or a user-defined combinator:
+
+- An actual invocation `f(arg)` of callback parameter `f` in the body is discharged by the matching `f(arg)'call_outcomes` term declared in the function's `outcomes` clause.
+- Return-value dependencies originating from `f(arg)` are discharged by the matching `f(arg)'call_view` term in the function's return reachability annotation `&(...)`.
+- **Strict Scope Boundary**: A projection `f(arg)'call_outcomes` covers **only** the invocation of `f` with the corresponding argument(s). Any additional `write`, `kill`, `connect`, or `system` operations performed directly by the wrapper function itself MUST still be declared independently in the wrapper's `outcomes` clause.
+
+```flurry
+-- REJECTED: `f(x)'call_outcomes` only accounts for calling `f(x)`;
+-- the wrapper's own write to `counter` is undeclared!
+pub fn bad_wrapper(x: i32, counter: *i32, f: %c fn(i32) -> i32) -> i32
+where
+    c: Type.vars.Closure,
+    requires counter.ghost.mutability == .writable,
+    outcomes f(x)'call_outcomes, -- ERROR: missing `write(counter)`
+{
+    counter.* = counter.* + 1i32;
+    f(x)
+}
+```
+
+#### 2. HOF Call-Site Polymorphic Instantiation
+
+At any call site such as `opt.map(cb)` or `apply(cb, x)`, the verifier substitutes the actual callable `cb`'s `CallSpec` into every `f(arg)'call_outcomes` and `f(arg)'call_view` occurrence, mapping formal parameter slots to the caller's actual argument views:
+
+| Actual Callback Class | Example | Instantiated `outcomes` | Instantiated `ret_view` | Verification Consequence |
+|---|---|---|---|---|
+| **Pure closure** | `\|x: i32\| x + 1i32` | `empty_effect()` | `empty_view()` | Preserves P4 purity; usable directly inside `pure fn` with zero `.external`/`system()` pollution. |
+| **Reading / borrowing closure** | `\|p: *i32\| p.*` or `\|p: *i32\| p` | `read(p)` or `empty_effect()` | `empty_view()` or `&p` | Propagates exact `read` effect or exact returned dependency `&p`. |
+| **Capturing / mutating / escaping closure** | `\|p: *i32\| do { global_slot.* = p; 0i32 }` | `write(global_slot)` and `connect(p, global_slot)` | `empty_view()` | Accurately flags undeclared mutation of `global_slot` and soundly rejects escaping a local pointer through `connect`. |
+| **Opaque unknown callback** | Unconstrained callback parameter `g: %c fn(T) -> U` | Conservative upper bound | Conservative upper bound | When no stronger `CallSpec` is known, falls back safely without ever admitting unproven side effects or escapes. |
+
+#### 3. Unified Sub-Contract Checking (`actual_spec ⊑ required_spec`)
+
+Higher-order contract predicates and refined callback types reduce uniformly to a single partial-order check `actual_spec ⊑ required_spec`:
+
+- **`repeatable(f)`**: Requires `actual_spec.mode == Repeatable` (satisfied by functions and closures that do not consume `Once`-only captured state on invocation; rejected for single-shot consuming closures).
+- **`nonescaping_args(f)`**: Requires `actual_spec.nonescaping_args == true`, meaning:
+  1. `actual_spec.outcomes` does NOT `connect` any constrained argument's `'reach` to external storage or captured environments; AND
+  2. `actual_spec.ret_view` does NOT contain any constrained argument's `'reach`.
+- **`returns_only(f)`**: Permits transferring argument dependencies solely through declared normal return values or error results, while forbidding storing argument views into captured environments, globals, or other memory locations. **`nonescaping_args(f)` strictly implies `returns_only(f)`** (`nonescaping_args => returns_only`).
+- **Refined Callback Parameters and Struct Fields**: Types annotated with `refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(...))`—whether appearing in function parameters or stored inside struct fields—are checked identically by `actual_spec ⊑ required_spec` at construction and call sites.
+
+```flurry
+-- Valid: non-escaping callback receives a stack-local pointer safely inside a loop
+pub fn for_each_twice(
+    val: *i32,
+    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*i32) -> void),
+) -> void
+where
+    c: Type.vars.Closure,
+    outcomes f(val)'call_outcomes,
+{
+    f(val);
+    f(val);
+}
+
+-- Struct field storing a refined callback: verified at construction by actual_spec ⊑ required_spec
+pub struct Observer
+where
+    c: Type.vars.Closure,
+{
+    callback: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*i32) -> void),
+}
+
+impl Observer<c>
+where
+    c: Type.vars.Closure,
+{
+    pub fn notify(*self, value: *i32) -> void
+    where
+        outcomes self.callback(value)'call_outcomes,
+    {
+        -- Safe: `self.callback` is guaranteed repeatable and non-escaping by its field refinement
+        self.callback(value);
+    }
+}
+```
+
+**Distinguishing `nonescaping_args(f)` vs. `returns_only(f)` vs. Rejected Escape:**
+
+| Callback Behavior | Satisfies `returns_only(f)`? | Satisfies `nonescaping_args(f)`? | Reason |
+|---|---|---|---|
+| `\|p: *i32\| p.*` (reads `p`, returns `i32`) | Yes | Yes | Neither stores `p` into external/captured state nor returns `p'reach`. |
+| `\|p: *i32\| p` (returns `p` directly) | Yes | **No** | `ret_view` contains `p'reach`; legal under `returns_only`, rejected under `nonescaping_args`. |
+| `\|p: *i32\| do { sink.* = p; 0i32 }` (stores `p` into captured `sink`) | **No** | **No** | `outcomes` contains `connect(p, sink)`, leaking `p` into external/captured memory. |
+
+Similarly, passing a single-shot closure that moves a captured `Once`-only resource out of its environment produces `actual_spec.mode == Once`, which fails `actual_spec ⊑ required_spec` whenever `repeatable(f)` is required (`Once ⋢ Repeatable`).
 
 ---
 
-### 核心 4：保留两张图 $G_R / G_D$ 与 NIR → IIR OSL 精确嵌入
+### Core 4: Preserving `G_R` / `G_D` and Lossless NIR → IIR OSL Embedding
 
-HO-DOSL 不替换现有资源图 $G_R$（`owns`、`GenId`、`contains`、初始化与部分移出）与依赖图 $G_D$（`Alive`、`LayoutStable`、按根节点的反向索引），而是在其上建立代数化视图/能力/高阶接口层，并保证到未来 IIR `verified` 层 OSL 的无损 1-to-1 嵌入：
+HO-DOSL does **not** replace the existing resource graph $G_R$ (`owns`, `GenId`, `contains`, initialization, and partial moves) or dependency graph $G_D$ (`Alive`, `LayoutStable`, and root-indexed reverse edges). Instead, it forms an algebraic view, capability, and higher-order specification interface layered cleanly atop $G_R$ and $G_D$:
 
-| NIR `safe`（HO-DOSL） | IIR `verified`（OSL + 分数权限） |
+- $G_R$ continues to own storage identity, generation invalidation (`GenId`), ownership transfer, partial-move tracking, and `Drop` elaboration.
+- $G_D$ continues to enforce liveness (`Alive`) and layout stability (`LayoutStable`) across borrows and container mutations.
+- HO-DOSL feeds exact `ViewTerm` containment, separation, capabilities, and instantiated `CallSpec` effects/views into $G_R$ and $G_D$ without duplicating graph state.
+
+Every construct in NIR `safe` HO-DOSL embeds 1-to-1 into the future IIR `verified` Outcome Separation Logic with fractional permissions (see [Lean OSL Formalization](../program-verification/lean-osl.md)), ensuring that proofs written in `safe` transfer directly to `verified` with zero semantic reinterpretation:
+
+| NIR `safe` (HO-DOSL) | IIR `verified` (OSL + Fractional Permissions) |
 |---|---|
-| `Cell(place)` / `RefCell(p)` | 指向断言 $p \mapsto\{\pi\} v$ |
-| `RefCell(p, b..e)` | 迭代分离合取 $\bigast_{i \in [b, e)} (p + i \mapsto\{\pi\} v_i)$ |
-| `Reach(x)`（`x'reach`） | 值 $x$ 所依赖外部堆片段的抽象足迹谓词 $\text{Reach}(x)$ |
-| `Abstract(spec_fn, recv, args)` | 封装抽象分离谓词（模块内用 `'unfold`/`'fold` 展开，跨边界靠 `lemma`） |
-| `Root(.immortal)`（`.constant`/`.global`） | 持久只读/全局共享堆区 $\mathcal{H}_{\text{immortal}}$ |
-| `sub_view(a, b)` | 足迹包含蕴涵 $\text{Foot}(a) \subseteq \text{Foot}(b)$ |
-| `separated(a, b)` | 分离合取 $P(a) * Q(b)$，启用 OSL Frame Rule |
-| `CapFact(v, ReadOnly)` | 分数只读权限 $\exists \pi \in (0, 1].\; v \mapsto\{\pi\} \_$ |
-| `CapFact(v, Writable)` | 独占写权限 $v \mapsto\{1\} \_$ |
-| `CapFact(v, Align(N))` | 纯算术前提 $\text{addr}(v) \bmod N = 0$ |
-| `CallSpec` + `'call_outcomes` / `'call_view` | 高阶 OSL 规范三元组 $\langle P_{\text{req}} \rangle\; f(\bar{a})\; \langle \Phi_{\text{outcomes},\,\text{ret\_view}} \rangle$ |
-| `outcomes case c => E1, else => E2` | OSL 多分支 outcome 断言 $\Phi_1 \oplus_o \Phi_2$ |
+| `Cell(place)` / `RefCell(p)` | Points-to assertion $p \mapsto\{\pi\} v$ |
+| `RefCell(p, b..e)` | Iterated separating conjunction $\bigast_{i \in [b, e)} (p + i \mapsto\{\pi\} v_i)$ |
+| `Reach(x)` (`x'reach`) | Abstract footprint predicate $\text{Reach}(x)$ for external heap fragments reachable from `x` |
+| `Abstract(spec_fn, recv, args)` | Encapsulated abstract separation predicate (unfolded internally via `'unfold`/`'fold`, bridged externally via `lemma`) |
+| `Root(.immortal)` (`.constant`/`.global`) | Persistent read-only / process-lifetime shared heap region $\mathcal{H}_{\text{immortal}}$ |
+| `sub_view(a, b)` | Footprint inclusion entailment $\text{Foot}(a) \subseteq \text{Foot}(b)$ |
+| `separated(a, b)` | Separating conjunction $P(a) * Q(b)$, enabling the OSL Frame Rule |
+| `CapFact(v, ReadOnly)` | Fractional read permission $\exists \pi \in (0, 1].\; v \mapsto\{\pi\} \_$ |
+| `CapFact(v, Writable)` | Exclusive write permission $v \mapsto\{1\} \_$ |
+| `CapFact(v, Align(N))` | Pure arithmetic precondition $\text{addr}(v) \bmod N = 0$ |
+| `CallSpec` + `'call_outcomes` / `'call_view` | Higher-order OSL specification triple $\langle P_{\text{req}} \rangle\; f(\bar{a})\; \langle \Phi_{\text{outcomes},\,\text{ret\_view}} \rangle$ |
+| `outcomes case c => E1, else => E2` | Multi-branch OSL outcome disjunction $\Phi_1 \oplus_o \Phi_2$ |
+
+**Soundness Preservation Under Embedding:**
+
+Because `sub_view` translates to footprint subset inclusion and `separated` translates to separating conjunction, downward monotonicity ($a \subseteq a' \land b \subseteq b' \land a' \perp b' \implies a \perp b$) is a direct theorem of separation logic footprint monotonicity. Similarly, downward inheritance of `ReadOnly`/`Writable` corresponds to splitting points-to footprints over sub-regions, while withholding downward inheritance from `Align(N)` avoids deriving the unsound arithmetic claim $\text{addr}(p) \bmod N = 0$ from $\text{addr}(p) \ge \text{addr}(\text{buf})$.
 
 ---
 
-## 4. 统一 IR 与 `.flimg` 序列化架构
+## 4. Unified IR and `.flimg` Serialization Architecture
 
-| 编译层 | 新增 / 统一表示 |
-|---|---|
-| `parse` / `ast` / `fmt` | 复用通用 `NodeKind::TakeView`（`expr'id`）与 `Symbol` 字面量 `.immortal`；补充解析与格式化往返测试，零新关键字 |
-| `hir` & `OwnedFileHir` | 新增 `TakeReach(expr)`、`TakeCallOutcomes(call)`、`TakeCallView(call)`，同步序列化编解码并递增 `FLIMG_COMPILER_ABI_HASH` |
-| `body_ir` | 新增 `MemoryRootKind::Immortal = 6`；扩展 `MemSpecUnaryOp::{ReachView, CallOutcomes, CallView}`；新增 `RawOp::MEM_SUB_VIEW`（`ExprView::MemSubView(a, b)`） |
-| `fcu::SignatureGuarantee` | 新增高阶与格关系编码：`SubView`、`SubViewRoot`、`NonescapingArgs`、`CallOutcomesParam`、`CallViewParam` 等，零额外堆指针，直接编码入 `DeclSigData::result_guarantees` 与 `.flimg` |
-| `fcu_verify::ho_dosl` | 独立模块承载 `ViewTerm`、`ViewRelationSolver`、`CapFact`/`CapStore`、`CallSpec` 与子契约检验 `sub_contract` |
+HO-DOSL flows cleanly through every stage of the pure-FCU pipeline with compact Pod encodings and zero new lexer keywords:
+
+| Compiler Layer | Added / Unified Representation | Serialization & Compatibility Notes |
+|---|---|---|
+| `parse` / `ast` / `fmt` | Reuses generic `NodeKind::TakeView` (`expr'id`) and `Symbol` literal `.immortal`; adds parser and formatter round-trip tests. | Zero new reserved keywords; existing source code unaffected. |
+| `hir` & `OwnedFileHir` | Adds `TakeReach(expr)`, `TakeCallOutcomes(call)`, and `TakeCallView(call)`. | Synchronizes binary encode/decode and bumps `FLIMG_COMPILER_ABI_HASH` so stale `.flimg` caches rebuild cleanly. |
+| `body_ir` | Adds `MemoryRootKind::Immortal = 6`; extends `MemSpecUnaryOp::{ReachView, CallOutcomes, CallView}`; adds `RawOp::MEM_SUB_VIEW` (`ExprView::MemSubView(a, b)`). | Compact fixed-width opcodes preserving cache-friendly SoA body representation. |
+| `fcu::SignatureGuarantee` | Adds higher-order and lattice-relation encodings: `SubView`, `SubViewRoot`, `NonescapingArgs`, `CallOutcomesParam`, `CallViewParam`, and related variants. | Zero extra heap pointers; stored inline in `DeclSigData::result_guarantees` and zero-copy `.flimg` images. |
+| `fcu_verify::ho_dosl` | Dedicated verification module implementing `ViewTerm`, `ViewRelationSolver`, `CapFact`/`CapStore`, `CallSpec`, and `sub_contract`. | Consumed directly by `fcu_verify` and surfaced in `FnVerificationSummary` (see [Proposal 0011](0011-luna-agent-cli-and-mcp.md)). |
+
+**Pipeline Data Flow:**
+
+1. `parse` parses `x'reach`, `f(a)'call_outcomes`, `f(a)'call_view`, and `.immortal` through existing grammar productions (`take_view` and `symbol`).
+2. `hir` lowers the three take-view identifiers in specification context into `TakeReach`, `TakeCallOutcomes`, and `TakeCallView`.
+3. `fcu_elab` type-checks the inner expression or call normally, lowers signature clauses into compact `fcu::SignatureGuarantee` entries on `DeclSigData::result_guarantees`, and emits `body_ir` ops (`MemoryRootKind::Immortal`, `MemSpecUnaryOp`, `RawOp::MEM_SUB_VIEW`).
+4. `fcu_verify::ho_dosl` constructs `ViewTerm` graphs, solves `sub_view`/`separated` closures via `ViewRelationSolver`, propagates `ReadOnly`/`Writable` capabilities in `CapStore`, synthesizes `CallSpec` summaries for closures and functions, instantiates higher-order call sites, and enforces `actual_spec ⊑ required_spec`.
 
 ---
 
-## 5. 重构前后对比示例
+## 5. Before-and-After Comparison Examples
 
-### 5.1 `OptionalOps.map`：从保守 `.external`/`system()` 污染到精确高阶多态
+### 5.1 `OptionalOps.map`: From Conservative `.external`/`system()` Pollution to Exact Higher-Order Polymorphism
 
-**重构前**：
+**Before Refactoring (Conservative Upper Bound):**
+
 ```flurry
 fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) ?U
 where
@@ -227,7 +504,8 @@ where
             and system();
 ```
 
-**重构后（HO-DOSL）**：
+**After Refactoring (HO-DOSL):**
+
 ```flurry
 fn map(self, f: %c fn(T) -> U)
     -> &(self match { value? => f(value)'call_view, null => empty_view() }) ?U
@@ -239,12 +517,33 @@ where
     };
 ```
 
-- `let y = opt.map(|x: i32| x + 1);` → 实例化为 `empty_effect()` 与 `empty_view()`，可直接用于 `pure fn`；
-- `let y = opt.map(|p: *i32| p.*);` → 实例化为 `read(opt'reach)` 与 `empty_view()`；
-- `let y = opt.map(|p: *i32| p);` → 实例化为 `empty_effect()` 与 `&opt'reach`，若 `opt` 指向局部变量，返回 `y` 仍被健全拒绝；
-- `let y = opt.map(|p: *i32| { global_slot.* = p; 0i32 });` → 实例化为 `write(global_slot)` + `connect(p, global_slot)`，局部变量逃逸被健全拒绝。
+**Call-Site Instantiation Traces:**
 
-### 5.2 统一格关系单调性与能力继承
+1. **Pure transformation**:
+   ```flurry
+   let y = opt.map(|x: i32| x + 1i32);
+   ```
+   Instantiates to `empty_effect()` and `empty_view()`. Valid inside a `pure fn` with zero effect pollution.
+
+2. **Pointer dereference without escape**:
+   ```flurry
+   let y = opt.map(|p: *i32| p.*);
+   ```
+   Instantiates to `read(opt'reach)` and `empty_view()`. Caller needs only read access to `opt'reach`; `y` carries no dependency on `opt`.
+
+3. **Returning borrowed pointer (liveness preserved)**:
+   ```flurry
+   let y = opt.map(|p: *i32| p);
+   ```
+   Instantiates to `empty_effect()` and `&opt'reach`. If `opt` contains a pointer to a local stack variable, attempting to return `y` from the enclosing function is still soundly rejected by $G_D$ liveness checking.
+
+4. **Attempting to smuggle local pointer into global storage**:
+   ```flurry
+   let y = opt.map(|p: *i32| do { global_slot.* = p; 0i32 });
+   ```
+   Instantiates to `write(global_slot)` and `connect(p, global_slot)`. Both undeclared mutation of `global_slot` and escaping a stack-local pointer into `.global` are soundly rejected.
+
+### 5.2 Unified Lattice Monotonicity and Downward Capability Inheritance
 
 ```flurry
 pub fn write_sub_and_disjoint(a: *i32, b: *i32, c: *i32) -> i32
@@ -254,17 +553,20 @@ where
         and b.ghost.mutability == .writable,
     outcomes write(a) and read(c),
 {
-    -- 1. 由 sub_view(a, b) + b.ghost.mutability == .writable 向下继承得到 a 可写
-    -- 2. 由 sub_view(a, b) + separated(b, c) 向下单调得到 separated(a, c)
+    -- 1. From sub_view(a, b) + b.ghost.mutability == .writable,
+    --    CapStore inherits CapFact(a, Writable), authorizing `a.* = 42i32`.
+    -- 2. From sub_view(a, b) + separated(b, c),
+    --    ViewRelationSolver deduces separated(a, c) by downward monotonicity,
+    --    guaranteeing the write to `a` cannot alias the read of `c`.
     a.* = 42i32;
     c.*
 }
 ```
 
-### 5.3 `reach_subset` / `reach_static` 作为纯库 `spec fn` 语法糖
+### 5.3 `reach_subset` and `reach_static` as Pure Library `spec fn` Sugar
 
 ```flurry
--- 位于 library/verification/memory.fl，无需编译器内置原语：
+-- Defined in library/verification/memory.fl; requires zero compiler built-in special cases:
 pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
     sub_view(value'reach, bound'reach)
 }
@@ -274,10 +576,20 @@ pub spec fn reach_static(value: T) -> bool where T {
 }
 ```
 
+Any caller writing `requires reach_static(payload)` expands transparently to `sub_view(payload'reach, .immortal)`. Because `.constant ⊆ .immortal` and `.global ⊆ .immortal`, passing string literals, global constants, or pure scalars satisfies `reach_static(payload)` automatically through `ViewRelationSolver`, while passing a pointer rooted in `.local`, `.heap`, `.tls`, or `.external` is rejected deterministically.
+
 ---
 
-## 6. 边界与演进说明
+## 6. Boundaries and Evolution
 
-- **类型系统与 ABI 零变更**：HO-DOSL 全部运行在程序验证层，不改变 PTC 类型判定、布局、FL3 符号修饰或 LLVM ABI；
-- **非 direct-passing 代数效应与复杂算术量词**：仍归属未来 IIR `verified` OSL + SMT 及 `assumes` 渐进验证边界；
-- **自举编译器 `compiler-neo` 对齐**：同步更新 sysroot DAG 与验证模块，持续向 Stage-0 `fcu_verify::ho_dosl` 语义对齐。
+- **Zero Type-System or ABI Changes**: HO-DOSL operates strictly inside the program verification layer (`fcu_verify`). It makes zero changes to PTC type equality, type layout, [FL3 symbol mangling](0009-symbol-mangling.md), or LLVM calling conventions/ABI.
+- **Non-Direct-Passing Algebraic Effects and Rich Arithmetic Quantifiers**: Multi-shot / non-direct-passing delimited continuations, unbounded inductive predicates, and nonlinear arithmetic quantifiers remain outside NIR `safe` polynomial-time decidability. Those obligations belong to the future IIR `verified` OSL + SMT layer and gradual verification via `assumes` (see [Program Verification Design Vision](../program-verification/design-vision.md)).
+
+| Capability / Obligation | NIR `safe` (HO-DOSL) | IIR `verified` (OSL + SMT) |
+|---|---|---|
+| View inclusion (`sub_view`) and separation (`separated`) | Polynomial-time closure solver (`ViewRelationSolver`) | Full separation logic frame rule and footprint entailment |
+| Mutability (`ReadOnly`/`Writable`) and alignment (`Align(N)`) | Discrete `CapFact` lattice (sequential mutable aliasing preserved) | Fractional permissions $p \mapsto\{\pi\} v$ and arithmetic address invariants |
+| Higher-order callbacks (`'call_outcomes`, `'call_view`, `repeatable`, `nonescaping_args`, `returns_only`) | Polymorphic `CallSpec` instantiation and `actual_spec ⊑ required_spec` | Higher-order OSL triples $\langle P \rangle\; f(\bar{a})\; \langle \Phi \rangle$ |
+| Non-direct-passing / multi-shot effects & inductive arithmetic quantifiers | Out of scope (safe conservative bounds or `assumes`) | Discharged via OSL + SMT and explicit `lemma` / `'unfold` / `'fold` |
+
+- **Alignment with the Self-Hosting Compiler (`compiler-neo`)**: As the self-hosting `compiler-neo` evolves alongside Stage-0 `luna`, the sysroot DAG (`attrs <- verification <- builtin <- meta <- build <- std`) and verification modules are synchronized in lockstep to maintain full semantic parity with Stage-0 `fcu_verify::ho_dosl`.

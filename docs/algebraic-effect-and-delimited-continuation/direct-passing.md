@@ -1,53 +1,76 @@
-# 安装时求值与直接传值
+# Install-Time Evaluation and Direct Passing
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/algebraic-effect-and-delimited-continuation/direct-passing.md)
 
-一组函数常常需要同一份配置，却各自只使用其中几项。无参数的 direct passing 操作把这些需求分别列出：安装处理器时取得值，调用链传递所需的值。
+## Overview
 
-操作仍能被局部覆盖。调用者不必为了覆盖一个配置项而重新构造包含所有配置的大对象。
+Large call graphs frequently depend on shared configuration—such as limits, dimensions, allocator handles, or formatting options—where each helper function only inspects one or two fields. Passing a monolithic configuration struct through every signature couples unrelated functions to fields they do not need and forces callers to rebuild the entire struct just to override one setting for a sub-computation.
 
-## 语法
+Nullary `^attrs.effects.direct_passing` effects solve this cleanly. Each configuration item is declared as an independent zero-argument effect (standalone or inside an `effect enum`). When a handler is installed, its provider arm runs **once** to produce the value; the compiler then passes that value implicitly down the call chain to functions that actually declare that item in their effect row. Inner scopes can override a single item locally without rebuilding or mutating outer configuration.
 
-~~~text
+## Syntax
+
+```text
 direct_passing_effect -> ^attrs.effects.direct_passing effect id() -> expr
 effect_variant -> attribute* async? inline? id(parameter*) (-> result)?
 effect_enum -> effect enum id clauses? { effect_variant* }
 effect_type -> #expr expr
-~~~
+```
 
-无主体的声明以分号结束；effect enum 的项以逗号分隔。属性可以放在独立操作或单个 variant 上；被标记操作不能有参数，包括 catch 参数。
+Standalone declarations end with a semicolon (`;`); entries inside an `effect enum` are separated by commas. The `^attrs.effects.direct_passing` attribute may be placed on a standalone effect declaration or on individual variants of an `effect enum`.
 
-## 正式定义
+A direct-passing operation **must take zero parameters**—it cannot declare ordinary value parameters, optional parameters, or a `catch` continuation parameter.
 
-### 安装与请求
+## Formal Specification
 
-安装一个 direct passing handler 时，在其外层环境中执行提供值的分支一次。完成后才开始被处理主体。该安装实例保存所得结果，主体及其调用链中的请求取得这个结果，不重复执行分支。
+### Installation-Time Evaluation Contract
 
-这是该属性的行为契约。即使主体未发出请求，安装时的求值仍然发生；不能因为最终没有读取结果，就消去具有可观察行为的安装过程。
+The `^attrs.effects.direct_passing` attribute defines a **semantic contract**, not merely a compiler optimization hint:
 
-分支需要的错误处理、外层效应与资源依赖，在安装处检查。分支未完成时，主体尚未开始。无参数操作没有根据请求实参选择不同分支的工作；结果类型仍由操作签名规定。该操作采用安装时的同步提供契约，不能同时要求每次请求启动 async handler；提供分支自身的外层行为仍按实际接口检查。
+1. **Single evaluation before the body starts**: When a handler for a direct-passing effect is installed, its provider arm executes **exactly once** in the outer environment surrounding the installation site. The handled body does not begin executing until installation evaluation succeeds and populates the value slot.
+2. **Cached delivery on every request**: The installed handler instance holds the resulting value. Every `op()#` request within the handled body and its callees retrieves that installed value without re-executing the provider arm.
+3. **Eager observability even with zero requests**: Because evaluation occurs at installation time, the provider arm still executes even if the handled body never performs `op()#`. The compiler must not eliminate an installation whose provider arm has observable behavior (such as I/O, outer effects, or fallible checks) merely because the body does not read the slot.
+4. **Outer checking of the provider arm**: Any errors, outer effects, or resource dependencies used by the provider arm are checked at the installation site in its outer environment. If the provider arm exits early (for example, by propagating an error), the handled body never starts.
+5. **Synchronous install-time contract**: Because a direct-passing operation has no request arguments, there is no per-request pattern dispatch. Its install-time synchronous provision contract is incompatible with `async` per-request task spawning (though the provider arm itself may perform whatever outer effects or operations are legal in the installation site's outer environment).
 
-### 行与隐式传值
+### Effect Rows, Implicit Passing, and Resource Ownership
 
-每个操作仍有独立身份。#Args 引用整个操作组，#Args.limit 只要求其中的 limit。函数只传递实际接口要求的项目，不要求构造整组的运行时记录。
+- **Fine-grained operation identity**: Each direct-passing operation retains its own independent identity. In an `effect enum Settings { ... }`, `#Settings` requires the entire group, whereas `#Settings.width` requires only `width`. A function whose row mentions only `#Settings.width` receives only the `width` slot—it never requires constructing a runtime record containing unrelated fields.
+- **Elaboration-driven passing**: Implicit value passing is introduced by effect elaboration rather than by turning operation names into ordinary named function parameters. Overriding a value is always performed by installing an inner handler; explicit `implicit` function parameters follow their own separate parameter-passing protocol described in [Parameters](../functions/parameters.md).
+- **No implicit `Clone`**: Marking an effect `^attrs.effects.direct_passing` never grants implicit cloning or weakens ownership rules:
+  - A `Copy` value (such as `u32`, `bool`, or a pointer carrying tracked reachability) may be read by multiple `op()#` requests; each pointer read preserves its reachable dependencies as specified in [Reachability](../resource-management/reachability.md).
+  - A move-only (`Once`, non-`Copy`) value obeys standard consumption analysis (see [Once, Clone, and Copy](../resource-management/once-clone-copy.md)). Reading it multiple times to duplicate an owned resource is statically rejected.
+- **Linear-value safety across reads**: Because a direct-passing value is already computed and installed before the body begins, performing `op()#` cannot suspend, capture a continuation, or abort the computation. Consequently, reading a `direct_passing` slot while holding unconsumed linear values is permitted (see [Linear Resources Across Effect Boundaries](effect-abi.md#linear-resources-across-effect-boundaries)).
 
-这里的隐式传值由效应接口的 elaboration 产生。操作名不会自动成为函数签名中的命名参数。需要覆盖时安装一个更内层的 handler；已经声明的普通 implicit 参数另按其参数协议供应。
+### Direct Passing vs. Ordinary Direct Effects vs. `implicit` Parameters
 
-属性不提供隐式 Clone。一个可复制的数值可以被反复交付，指针的复制保留其可达依赖；一个只能消费一次的结果仍按实际使用检查，不能从多次请求复制 owner。
+Because three Flurry mechanisms can supply ambient values down a call graph, choosing the right one depends on evaluation timing, override scoping, and signature visibility:
 
-### 覆盖与恢复
+| Feature | Evaluation timing | Can override in nested dynamic scope? | Appears in function signature as | Can take per-request arguments? |
+|---|---|---|---|---|
+| `^attrs.effects.direct_passing` effect | **Once at handler installation** (before body starts) | Yes, via inner `expr# { op() => ... }` | Effect row member (`#op` or `#Group.op`) | No (strictly nullary) |
+| Ordinary `effect op(...) -> Y;` | **Every time** `op(...)#` is performed | Yes, via inner `expr# { op(...) => ... }` | Effect row member (`#op`) | Yes (arbitrary parameters, optional `catch`) |
+| `implicit` function parameter | Evaluated at call site / bound via implicit parameter protocol | Bound lexically per parameter protocol | Explicit `implicit` parameter in parameter list | N/A (parameter, not effect operation) |
 
-每个安装实例有自己的结果值。内层覆盖不修改外层实例；离开内层后继续使用外层提供的值。
+### Local Overrides and Continuation Resumption
 
-continuation 恢复时，被捕获计算内部的 handler 随计算重新接入；外层入口由恢复点供应。对外层 direct passing 操作，后续请求取得新入口已经保存的值，不重新执行原来的安装分支。
+Direct-passing handlers compose predictably with both nested overrides and delimited continuations:
 
-已经取得并保存在普通局部变量中的值保持原值。重接效应入口不会追溯修改此前读取的数值或指针。若该旧值仍携带外部依赖，恢复也必须满足它的存活与访问条件。
+| Scenario | Value observed by `op()#` | Provider arm re-executed? |
+|---|---|---|
+| Multiple requests in the same installation | Same installed value from that occurrence | No — evaluated once at install time |
+| Inner handler installed for the same operation | Inner installation's value inside the inner scope; outer installation's value again after leaving the inner scope | Once per installation (inner install does not mutate outer slot) |
+| Resumed continuation requesting an *inner* direct-passing effect (installed inside the captured segment) | The captured inner installation's preserved value | No — inner handler state is restored intact |
+| Resumed continuation requesting an *outer* direct-passing effect (outside the captured segment) | The pre-evaluated value held by the outer handler at the *resumption site* | No — reads the new outer slot without re-running the original provider arm |
+| Ordinary local variable bound before suspension (`let x = op()#;`) | Retains the previously read value `x` | No — rebinding outer effect entries never retroactively mutates existing local variables |
 
-## 常见示例
+If a previously read local value carries external reachability dependencies (such as a pointer obtained from an earlier direct-passing slot), the resumption site must still satisfy the liveness and access constraints of those dependencies. See [Delimited Continuations](multi-prompt-delimited-continuation.md) for the general resumption contract.
 
-### 两次请求只执行一次提供分支
+## Common Examples
 
-~~~flurry
+### Two Requests Execute the Provider Arm Only Once
+
+```flurry
 ^attrs.effects.direct_passing
 effect limit() -> u32;
 
@@ -57,22 +80,22 @@ fn sum_limits() -> #[limit] u32 {
     first + second
 }
 
-test {
+test direct_passing_once {
     let total = sum_limits()# {
         limit() => {
             println("install limit");
             8u32
         },
-    }
+    };
     println("{}", total);
 }
-~~~
+```
 
-输出一行 install limit，随后输出 16。将此操作改为普通 effect 后，两次请求会分别执行提供分支；属性因此不能只被当作优化提示。
+This prints a single line `install limit`, followed by `16`. Changing `limit` to an ordinary `effect limit() -> u32;` would print `install limit` twice (once per request). This observable difference demonstrates why `^attrs.effects.direct_passing` is part of the language semantics rather than a transparent optimization hint.
 
-### 分组接口只要求一项
+### Projecting a Single Item from an `effect enum`
 
-~~~flurry
+```flurry
 effect enum Settings {
     ^attrs.effects.direct_passing
     width() -> u32,
@@ -91,80 +114,261 @@ fn area() -> #Settings u32 {
     width * height
 }
 
-test {
+test partial_settings_projection {
     let doubled = twice_width()# {
         Settings.width() => 6u32,
-    }
+    };
     let size = area()# {
         Settings.width() => 6u32,
         Settings.height() => 4u32,
-    }
+    };
     println("{} {}", doubled, size);
 }
-~~~
+```
 
-输出 12 24。twice_width 不需要 height 的处理入口。
+This prints `12 24`. Because `twice_width` declares only `#Settings.width`, its caller supplies only `Settings.width` and never needs to construct or install `Settings.height`.
 
-### 局部覆盖
+### Scoped Local Overrides Without Mutating Outer Values
 
-接续第一个 limit 声明：
+Continuing with `limit` and `sum_limits` from the first example:
 
-~~~flurry
+```flurry
 fn with_override() -> #[limit] u32 {
     let before = limit()#;
     let inside = sum_limits()# {
         limit() => 3u32,
-    }
+    };
     let after = limit()#;
     before + inside + after
 }
 
-test {
+test scoped_override {
     let result = with_override()# {
         limit() => 10u32,
-    }
+    };
     println("{}", result);
 }
-~~~
+```
 
-输出 26。before 和 after 都是 10，inside 是 6。内层安装不会把外层提供的值写成 3。
+This prints `26`: `before` is `10u32`, `inside` is `3u32 + 3u32 = 6u32`, and `after` is `10u32`. Installing the inner `limit() => 3u32` handler allocates an independent inner slot and leaves the outer slot untouched.
 
-### 参数不符合该 ABI
+### Partial Group Override on an `effect enum`
 
-以下声明被拒绝：
+One of the strongest ergonomic advantages of `^attrs.effects.direct_passing` on an `effect enum` is overriding a single field in a nested scope while automatically inheriting every other field from the outer handler:
 
-~~~flurry
+```flurry
+fn render_with_wider_viewport() -> #Settings u32 {
+    let default_area = area();
+    let wide_area = area()# {
+        Settings.width() => Settings.width()# * 2u32,
+    };
+    default_area + wide_area
+}
+
+test partial_group_override {
+    let total = render_with_wider_viewport()# {
+        Settings.width() => 5u32,
+        Settings.height() => 4u32,
+    };
+    println("{}", total);
+}
+```
+
+This prints `60`: `default_area` computes `5 * 4 = 20`, while the inner installation overrides only `Settings.width` (reading outer `5` once at install time to install `10`) and forwards `Settings.height` to the outer `4`, giving `10 * 4 = 40`. The caller never has to re-specify `Settings.height` just to adjust `Settings.width`.
+
+### Installation Occurs Even When the Body Makes Zero Requests
+
+```flurry
+fn ignore_limit() -> #[limit] u32 {
+    42u32
+}
+
+test eager_install_zero_requests {
+    let answer = ignore_limit()# {
+        limit() => {
+            println("installed");
+            99u32
+        },
+    };
+    println("{}", answer);
+}
+```
+
+This prints `installed` followed by `42`. Even though `ignore_limit` never performs `limit()#`, the installation contract requires evaluating the provider arm before entering the body.
+
+### Direct Passing Combined with Reachability and Pointers
+
+A direct-passing effect may deliver a pointer (such as `*Config`) whose target remains valid for the entire duration of the handler installation. Because pointers are `Copy` while preserving their tracked reachability dependencies, multiple requests inside the body can read the pointer without cloning the underlying configuration object:
+
+```flurry
+struct Limits {
+    max_items: u32,
+    max_bytes: u32,
+}
+
+^attrs.effects.direct_passing
+effect limits_ptr() -> *Limits;
+
+fn within_budget(items: u32, bytes: u32) -> #[limits_ptr] bool {
+    let cfg = limits_ptr()#;
+    items <= cfg.max_items.* and bytes <= cfg.max_bytes.*
+}
+
+test direct_passing_pointer_config {
+    let config = Limits {
+        max_items: 16u32,
+        max_bytes: 1024u32,
+    };
+    let ok = within_budget(8u32, 512u32)# {
+        limits_ptr() => config.ref,
+    };
+    println("{}", ok);
+}
+```
+
+This prints `true`. The provider arm runs once to produce `config.ref`; `within_budget` reads the pointer directly from its implicit value slot without invoking a dynamic handler callback.
+
+### Preserving Previously Read Local Values Across Continuation Resumption
+
+When a computation reads a direct-passing effect into a local variable *before* suspending on a capturing effect, resuming that continuation inside a different outer direct-passing handler updates *future* requests while leaving the already-bound local variable unchanged:
+
+```flurry
+^attrs.effects.direct_passing
+effect tag() -> u32;
+
+effect pause(catch k: builtin.Continuation);
+
+fn snapshot_and_reread() -> #[tag, pause] (u32, u32) {
+    let before = tag()#;
+    pause()#;
+    let after = tag()#;
+    (before, after)
+}
+```
+
+If `snapshot_and_reread()` begins under `tag() => 10u32`, suspends at `pause()#`, and is later resumed under an outer handler supplying `tag() => 20u32`, then `before` remains `10u32` (ordinary local snapshot) while `after` reads `20u32` (fresh outer direct-passing slot at the resumption site), returning `(10u32, 20u32)`. Neither installation re-executes its provider arm on resumption.
+
+### Provider Arm Failure Prevents Body Execution
+
+Because installation runs before the handled body begins, a provider arm that propagates an error prevents the body from ever starting:
+
+```flurry
+enum ConfigErr {
+    Unavailable,
+}
+
+fn load_limit(ok: bool) -> !ConfigErr u32 {
+    if ok { 8u32 } else { error ConfigErr.Unavailable }
+}
+
+fn try_sum(ok: bool) -> !ConfigErr u32 {
+    sum_limits()# {
+        limit() => load_limit(ok)!,
+    }
+}
+
+test provider_error_skips_body {
+    let outcome = try_sum(false)! {
+        ConfigErr.Unavailable => 0u32,
+    };
+    println("{}", outcome);
+}
+```
+
+This prints `0`. When `load_limit(false)!` exits early during installation, `sum_limits()` never executes a single statement, and `ConfigErr.Unavailable` propagates out of `try_sum`.
+
+### Rejected Cases
+
+#### 1. Direct-Passing Operation with Parameters
+
+```flurry
+-- Rejected: direct_passing operations cannot take parameters.
 ^attrs.effects.direct_passing
 effect lookup(key: u32) -> u32;
-~~~
+```
 
-不同 key 的请求需要保留一次次操作，不能由安装时的一个结果替代。应使用普通 effect，或先把待传递对象取得为无参数配置，再在普通函数中查询。
+Requests with different `key` values require per-request computation and cannot be replaced by a single install-time value. Use an ordinary `effect lookup(key: u32) -> u32;`, or deliver a read-only lookup table handle via a nullary direct-passing effect and query it with an ordinary function.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+#### 2. Direct-Passing Operation with `catch` Continuation Parameter
 
-这些语言没有与本篇效应属性直接对等的构造。实际替代是显式上下文参数、C++ 模板参数或闭包捕获；其中普通运行时配置可以通过指针逐层传递。Flurry 的操作行分别记录需求，handler 安装规定每个值的取得时刻。闭包捕获的具体方式仍由各语言定义，例如 [Rust 捕获规则](https://doc.rust-lang.org/reference/types/closure.html#capture-modes)。
+```flurry
+-- Rejected: direct_passing cannot capture a continuation.
+^attrs.effects.direct_passing
+effect bad_capture(catch k: builtin.Continuation) -> u32;
+```
 
-## 运行时实现设计引导
+Direct passing evaluates eagerly at installation time and delivers a plain value on request; it never suspends or captures a continuation.
 
-安装过程维护未就绪、已就绪、正在退出三个状态：
+#### 3. Repeated Consumption of a Move-Only (`Once`) Installed Value
 
-1. 在外层环境中计算提供分支。
-2. 将结果及其责任放入该 occurrence 的值槽，再把槽标为已就绪。
-3. 执行主体；请求从本次合法入口取得值或对应传递参数。
-4. 退出安装时，只清理仍由实例持有的责任。
+```flurry
+struct Token {}
 
-请求不得读取未就绪槽。分支失败时按其真实退出方式清理已建立对象，不能启动主体后补算配置。多项安装的依赖和次序按安装接口确定，不由哈希表遍历顺序决定。
+^attrs.effects.direct_passing
+effect take_token() -> Token;
 
-无挂起的路径可把值直接放进参数或寄存器。可恢复边界需要区分固定局部值与将来请求使用的外层供应槽；更新后者不得覆盖前者。
+fn bad_duplicate_token() -> #[take_token] (Token, Token) {
+    let first = take_token()#;
+    -- Rejected: Token is not Copy; the installed value cannot be moved out twice.
+    let second = take_token()#;
+    (first, second)
+}
+```
 
-## 编译器实现引导
+Because `Token` is move-only, `^attrs.effects.direct_passing` does not duplicate it across multiple requests.
 
-1. 读取操作属性，拒绝带参数或带 continuation 的 direct passing 声明。
-2. 为每个完整操作实例保留结果类型与 occurrence 身份。
-3. 将提供分支接入安装位置，检查其外层行为、结果交付和依赖。
-4. 计算函数实际需要的隐式值接口，沿调用与开放行实例化传递。
-5. 将请求降为合法的取值／交付，而不是再次调用提供分支。
-6. 对消费、Copy、可达依赖和清理进行普通资源检查。
-7. 在 continuation 恢复处刷新需要重绑定的外层供应，保留主体内的实例和值快照。
+#### 4. Mixing `^attrs.effects.direct_passing` with `async`
 
-检查应覆盖无请求仍安装、重复请求只提供一次、局部覆盖、单项行、非复制结果被重复消费，以及恢复前后普通局部值不被改写。
+```flurry
+-- Rejected: direct_passing requires synchronous install-time evaluation,
+-- incompatible with per-request async child task spawning.
+^attrs.effects.direct_passing
+async effect bad_async_config() -> u32;
+```
+
+Direct-passing values are evaluated synchronously before the handled body begins; use an ordinary `async effect` when each request should spawn an asynchronous child task returning a `Future`.
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Explicit context parameters and templates**: None of Rust, Zig, C, or C++ has an effect attribute that combines row-tracked implicit passing with install-time single evaluation and scoped overrides. In those languages, similar patterns are written using explicit context struct parameters, pointer threading, C++ template policy parameters, or closure captures.
+- **Closure captures vs. effect rows**: Closure captures bind values into a specific callable object according to each language's capture rules (for example, [Rust Capture Modes](https://doc.rust-lang.org/reference/types/closure.html#capture-modes)), whereas Flurry's direct-passing effects record per-operation requirements in function types and fix exact install-time evaluation order at handler boundaries.
+
+## Runtime Implementation Design Guide
+
+Each direct-passing handler installation follows a three-state lifecycle: **uninitialized -> ready -> exiting**:
+
+1. **Evaluate provider**: Run the provider arm in the installation site's outer environment.
+2. **Publish slot**: Move the resulting value and its ownership responsibility into the occurrence's value slot, then mark the slot **ready**.
+3. **Execute body**: Run the handled body, supplying the slot value directly (via extra parameters, registers, or evidence slots). Requests read only from ready slots.
+4. **Exit cleanup**: On scope exit (normal return, error propagation, or unwinding), run cleanup only for responsibilities still held by the slot (for instance, if a move-only value was never consumed by the body).
+
+Implementation invariants:
+
+- **No uninitialized reads**: A request must never observe a slot before step 2 completes. If the provider arm fails or exits early, clean up any partially constructed values along its real exit path without starting the body or attempting lazy fallback computation.
+- **Deterministic multi-item install order**: When a handler installs multiple direct-passing operations together, evaluation order and inter-item dependencies follow the installation's deterministic source/protocol order—never hash-map iteration order.
+- **Fast parameter passing vs. resumable boundaries**: Along non-suspending call paths, direct-passing values can be lowered directly into scalar function arguments or registers. Across resumable continuation boundaries, the backend must distinguish ordinary local snapshots (which stay frozen across resumption) from outer direct-passing supply slots (which refresh from the resumption site without overwriting existing locals).
+
+### Install-Time Slot Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Uninitialized: Enter handler installation
+    Uninitialized --> Ready: Provider arm succeeds & populates slot
+    Uninitialized --> Aborted: Provider arm fails / exits early (body never starts)
+    Ready --> Ready: Body performs op()# (reads / moves per resource contract)
+    Ready --> Exiting: Body exits normally or unwinds
+    Exiting --> [*]: Drop remaining unconsumed slot ownership
+    Aborted --> [*]
+```
+
+## Compiler Implementation Guide
+
+1. **Validate attribute constraints**: Inspect `^attrs.effects.direct_passing` on declarations and variants; reject any operation that declares value parameters, `catch` parameters, or `async` handler semantics.
+2. **Preserve full identity**: Retain each operation's full instantiated identity, result type `Y`, and occurrence layer in the effect row.
+3. **Elaborate installation sites**: Insert provider-arm evaluation before entering the handled body and check the arm's outer effects, errors, and resource dependencies in the outer environment.
+4. **Compute implicit value interfaces**: Determine the exact minimal set of direct-passing values required by each function (including open-row instantiations) and thread them along call sites without synthesizing unused group fields.
+5. **Lower requests to value reads**: Lower `op()#` to a legal read/move from the occurrence's installed value rather than a dynamic call to the provider arm.
+6. **Run ordinary resource analysis**: Enforce `Copy`, single-consumption `Once`, reachability, and exit-cleanup rules on the installed slot and every read site.
+7. **Refresh outer supplies at resumption**: At continuation resumption boundaries, rebind outer direct-passing slots from the resumption site while keeping inner installations and previously bound local variables unchanged.
+
+Verification suites should explicitly cover: zero-request installations with side effects, single provider execution across multiple requests, nested local overrides, single-variant group projection, rejection of repeated reads of non-`Copy` values, and preservation of previously bound local variables across continuation resumption.

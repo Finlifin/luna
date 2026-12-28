@@ -1,151 +1,339 @@
-# Proposal 0008 — SIMD 超优化的搜索空间、验证与成本
+# Proposal 0008 — Search Spaces, Verification, and Cost Models for SIMD Superoptimization
 
-2026-12-13 · 研究草案 · [0007 的双驱动分析](0007-bitvec-and-matching-automata.md)的后续实验
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0008-simd-superoptimization.md)
 
-**建议先在编译器中建立从标量循环到块操作的证明，再把短指令序列与常量交给搜索。** 这样库作者可以只写字节匹配、状态转移与数值累积。研究中的每个搜索器只需解决一个明确的有限问题。两个实验给出了不同的边界。
+2026-12-13 · Research Draft · Follow-up Experiments to [Proposal 0007's Dual-Driven Analysis](0007-bitvec-and-matching-automata.md)
 
-- 对 JSON 字符串停止集合，把算术和查表放进同一搜索空间，能找到一条 AVX2 单表路径。实测整块输出掩码时有收益，提前退出时排名随输入改变。
-- 对 UTF-8，给定相邻字节分类与跨字节检查的分工，能从合法编码范围自动推导出三张表，并证明错误分类最少需要 7 个标志位。改变分工后，最小值需要重算。
+**The compiler should first establish a sound proof lifting scalar loops into block operations, and only then hand short instruction sequences and constant synthesis to a searcher.** Under this division of labor, library authors write ordinary byte matches, state transitions, and numeric accumulations, while each synthesis component solves a sharply bounded, finite problem. Two standalone experiments illustrate the resulting trade-offs and boundaries:
 
-当前结果来自独立实验。尚未修改 Luna 的优化链路、库源码或默认构建，也没有测 Flurry 的端到端性能。
+- **JSON string stop-set classification:** Placing byte arithmetic and lookup tables inside the same search space discovers a single-table AVX2 path. In native microbenchmarks, this sequence reduces time when emitting full 32-byte masks, whereas on early-exit scans the ranking across candidates shifts with input length and hit position.
+- **UTF-8 whole-string validation:** Given a fixed split between adjacent-byte classification and cross-byte continuation tracking, a synthesizer automatically derives all three lookup tables directly from the legal RFC 3629 encoding ranges and proves that error classification requires a strict minimum of 7 flag bits. Changing that architectural split requires recomputing the lower bound from scratch.
 
-## 1. 哪些技术值得复用
+All findings in this document come from standalone experiments. Neither Luna's optimization pipeline, library source files, nor default build behavior has been modified yet, and end-to-end Flurry binaries have not been benchmarked.
 
-| 要解决的问题 | 已有工作和适用范围 | 在 Flurry 中的用途 |
+### Architectural Separation of Concerns
+
+```text
+Readable Scalar Source (byte matches, DFA steps, digit loops)
+        │
+        ▼
+[Structural Layer]  Prove relational loop-to-block lifting:
+                    cursors, carried state, readable bounds, failure restart points
+        │
+        ▼
+[Value Layer]       Solve finite multi-output subgraphs:
+                    exact table elimination, set cover, CEGIS, e-graph extraction
+        │
+        ▼
+[Target Layer]      Verify real ISA lowering (AVX2 / AArch64 NEON / SVE / RVV):
+                    instruction semantics, scheduling model, call-site cost gate
+        │
+        ▼
+Verified Fast Path  ──(timeout / unknown / negative delta)──►  Unconditional Baseline
+```
+
+---
+
+## 1. Reusable Techniques from the Literature
+
+SIMD superoptimization spans loop lifting, instruction-skeleton discovery, lane-layout planning, target-ISA retargeting, optimality bounds, rule generalization, and cross-algorithm exploration. The table below maps prior research systems onto the exact subproblems Flurry needs to solve:
+
+| Engineering Problem | Prior Work and Scope of Applicability | Concrete Role in Flurry |
 |---|---|---|
-| 任意长度的循环怎样交给有限搜索 | [From Relational Verification to SIMD Loop Synthesis](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/07/SimdSynth.pdf) 先推导循环重构和关系验证条件，再用反例引导合成（CEGIS）求无循环片段 | 先给出块前后游标、状态、可读区间与失败续点的关系。把归纳证明与块内位运算分开 |
-| 怎样从已有表达式发现新指令和立即数 | [Minotaur 论文](https://arxiv.org/pdf/2306.00229)截取有深度界的 LLVM SSA 子图，边界值作输入，枚举指令骨架、符号化常量，扩展了 165 个 SIMD intrinsic 的形式语义。[实现](https://github.com/minotaur-toolkit/minotaur)支持离线搜索和缓存 | 先把字节集合、移位量、shuffle 索引视为待求参数。保留片段外还在使用的值，避免把共享运算的成本错误扣掉 |
-| 怎样同时考虑重组、打包与数据移动 | [Diospyros](https://www.cs.cornell.edu/~asampson/media/papers/diospyros-asplos2021.pdf) 在小型线性代数核上使用同余饱和。[Rake](https://ajroot.pl/publications/asplos2022-rake.pdf) 在 HVX 上先合成运算骨架，再求数据重排 | 用 e-graph 保存有依据的等价分解，为各分解求 lane 布局。重排太贵或无解时回到其他分解。浮点重结合必须另有语义依据 |
-| 如何扩大目标指令集 | [Hydride](https://hydride.cs.illinois.edu/files/2024/04/Hydride.pdf) 从指令语义提取共享表示，使用 397 个 AutoLLVM 操作描述 x86、Hexagon、Arm 的 3,557 条指令 | 先建带精确位宽、分组、饱和、越界索引语义的少量操作，再让每个目标提供等价实现 |
-| 什么时候能说最优 | [HieraSynth](https://lsrcz.github.io/files/OOPSLA25.pdf) 按指令选择分层拆分搜索空间，利用不可满足性排除子空间。RVV 原型报告约 700 条可选指令、7–8 条指令的程序规模 | 给定操作集、程序长度或成本界，在所有更廉价子空间都被可靠排除后才声明最优。超时的子空间必须保留为未知 |
-| 如何把一个命中变成可复用规则 | [Hydra](https://2024.splashcon.org/details/splash-2024-oopsla/27/Hydra-Generalizing-Peephole-Optimizations-with-Program-Synthesis) 尝试把具体 LLVM 局部改写推广到其他位宽。[absolut](https://fuzzypixelz.com/articles/absolut/) 直接为字节分类求两张半字节表，连类别编号也可作未知量 | 分开存储特例、带前提的生成器和实例证明。类别编号只有在消费者不观察数值编码时才可自由选择 |
-| 谁来提出跨算法候选 | [STOKE](https://stanfordpl.github.io/stoke/) 使用随机搜索。[LLM-Vectorizer](https://www.microsoft.com/en-us/research/publication/llm-vectorizer-llm-based-verified-loop-vectorizer/) 生成循环改写，再用有界验证筛选 | 可离线产生模板、排列或快路。固定待证命题和检查器，候选生成器不能决定哪些行为可以忽略 |
+| Lifting arbitrary-length loops into finite search | [From Relational Verification to SIMD Loop Synthesis](https://www.microsoft.com/en-us/research/wp-content/uploads/2016/07/SimdSynth.pdf) derives loop restructurings and relational verification conditions first, then uses counterexample-guided inductive synthesis (CEGIS) to synthesize loop-free block bodies | First prove the relational contract across chunk boundaries—cursors, carried state, readable spans, and failure continuations. Strictly separate inductive loop proofs from intra-block bit manipulation |
+| Discovering new instructions and immediates from existing IR | [Minotaur](https://arxiv.org/pdf/2306.00229) extracts depth-bounded LLVM SSA subgraphs using boundary values as inputs, enumerates instruction skeletons with symbolic constants, and formalizes 165 SIMD intrinsics; its [implementation](https://github.com/minotaur-toolkit/minotaur) supports offline search and caching | Treat byte-set tables, shift counts, and shuffle indices as unknown synthesis parameters. Preserve values still live outside the extracted subgraph so shared computation costs are never falsely discounted |
+| Jointly reasoning about swizzles, packing, and data movement | [Diospyros](https://www.cs.cornell.edu/~asampson/media/papers/diospyros-asplos2021.pdf) applies equality saturation to small linear-algebra kernels; [Rake](https://ajroot.pl/publications/asplos2022-rake.pdf) on HVX synthesizes the arithmetic skeleton first and then solves for data-rearrangement shuffles | Use an e-graph to hold justified algebraic decompositions and solve lane layouts for each candidate; backtrack to alternative decompositions when data movement is too expensive or unsatisfiable. Floating-point reassociation always requires separate semantic justification |
+| Scaling across multiple target instruction sets | [Hydride](https://hydride.cs.illinois.edu/files/2024/04/Hydride.pdf) extracts a shared semantic representation from ISA specifications, describing 3,557 instructions across x86, Hexagon, and Arm using 397 AutoLLVM operations | Define a compact semantic core with exact bit widths, lane grouping, saturation, and out-of-range index semantics, then let each backend provide verified target lowerings |
+| Knowing when a solution is provably optimal | [HieraSynth](https://lsrcz.github.io/files/OOPSLA25.pdf) partitions search spaces hierarchically by instruction selection and prunes unsatisfiable subspaces; its RVV prototype reports ~700 selectable instructions and synthesized programs of 7–8 instructions | Declare optimality only relative to a fixed operator set and length/cost bound after every cheaper subspace is soundly proved unsatisfiable. Subspaces that time out must remain tagged `unknown`, never `unsat` |
+| Turning a single hit into a reusable compiler rule | [Hydra](https://2024.splashcon.org/details/splash-2024-oopsla/27/Hydra-Generalizing-Peephole-Optimizations-with-Program-Synthesis) generalizes concrete LLVM peepholes across bit widths; [absolut](https://fuzzypixelz.com/articles/absolut/) synthesizes pairs of nibble lookup tables for byte classification, treating category codes themselves as unknowns | Store specific instances, precondition-guarded generators, and per-instance proofs separately. Category encodings may be treated as free synthesis variables only when consumers never observe their numeric representation |
+| Proposing cross-algorithm candidates | [STOKE](https://stanfordpl.github.io/stoke/) uses stochastic search; [LLM-Vectorizer](https://www.microsoft.com/en-us/research/publication/llm-vectorizer-llm-based-verified-loop-vectorizer/) generates loop rewrites and filters them through bounded verification | Generate templates, lane layouts, or fast paths offline while keeping the proof obligation and independent verifier fixed. Candidate generators never decide which observable behaviors may be dropped |
 
-[0001](0001-posterior-superoptimization-and-rule-packages.md) 引用的 [Tacit 实验](https://tacitresearch.com/blog/proved-faster-machine-code/)给出一个重要原则，先固定可观察行为，再让搜索器自由提出实现。对 LLVM 可用 [Alive2](https://github.com/AliveToolkit/alive2) 检查目标是否精化源程序，包括定义域、poison 和相关前提。它的有界循环检查不能单独证明任意长度，也不会恢复已从 LLVM IR 消失的 Flurry 资源与求值契约。
+### Verification Boundaries and Realistic Speedup Expectations
 
-收益也有测量边界。[Minotaur 在 Cascade Lake 上的结果](https://2024.splashcon.org/details/splash-2024-oopsla/109/Minotaur-A-SIMD-Oriented-Synthesizing-Superoptimizer)为 GMP 平均 7.3%、SPEC CPU 2017 平均 1.5%。这支持按实际热点做离线搜索。对 Flurry 要单独测量库吞吐、短输入延迟、代码体积、编译耗时与缓存命中率。
+The [Tacit experiment](https://tacitresearch.com/blog/proved-faster-machine-code/) cited in [Proposal 0001](0001-posterior-superoptimization-and-rule-packages.md) highlights a foundational principle: **fix the exact observable behavior first, and only then allow the searcher complete freedom over implementations.** At the LLVM IR level, [Alive2](https://github.com/AliveToolkit/alive2) verifies whether a target snippet refines the source snippet, accounting for domain restrictions, `poison`, and preconditions. However, Alive2's bounded loop unrolling cannot by itself prove equivalence for arbitrary-length inputs, nor can it recover Flurry resource lifetimes, allocator contracts, or evaluation-order guarantees that have already been erased before LLVM IR.
 
-## 2. JSON 实验 · 从谓词求出查表指令与常量
+Published whole-benchmark speedups also set realistic engineering expectations. [Minotaur's evaluation on Cascade Lake](https://2024.splashcon.org/details/splash-2024-oopsla/109/Minotaur-A-SIMD-Oriented-Synthesizing-Superoptimizer) reports an average speedup of 7.3% on GMP and 1.5% on SPEC CPU 2017. That profile argues strongly for hotspot-driven offline search rather than unbounded search during interactive compiles. For Flurry, every candidate must be evaluated separately across library throughput, short-input latency, code size, compilation time, and cache hit rate.
 
-[json_kit_neo 的 read_json_str](../../packages/json_kit_neo/src/reader.fl) 需要从字符串中找到第一个引号、反斜杠或控制字节。[旧版扫描器](../../packages/json_kit/src/reader.fl)已使用 [std.simd.bytes.find_json_escape_mask_32](../../library/std/simd/bytes.fl)。固定目标为 32 个已初始化且可读的字节，每个位置 i 的结果是第 i 位，按十进制定义
+---
 
-```text
-P(x) = (x < 32) ∨ (x = 34) ∨ (x = 92)        x ∈ [0,255]
+## 2. JSON Experiment: Synthesizing Lookup Instructions and Constants from a Predicate
+
+In [json_kit_neo's `read_json_str`](../../packages/json_kit_neo/src/reader.fl), scanning a JSON string requires finding the first quotation mark (`"`), backslash (`\`), or ASCII control byte (`< 0x20`). The [legacy scanner](../../packages/json_kit/src/reader.fl) already relies on [std.simd.bytes.find_json_escape_mask_32](../../library/std/simd/bytes.fl).
+
+In readable Flurry source, the scalar predicate over a single byte is trivial:
+
+```flurry
+-- Scalar source predicate lifted by the structural layer into a 32-byte block mask.
+pub fn is_json_string_stop(b: u8) -> bool {
+    b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8
+}
 ```
 
-要求完整掩码保证多命中都可见。只找第一处时，对非零掩码取最低置位，随后从原字节恢复事件类别。写出转义仍需保留原载荷。该任务和同时输出空白、结构、引号、反斜杠的 `classify_json_64` 有不同的输出契约。
-
-### 先消去未知表，再枚举短程序
-
-[搜索脚本](../../development/repros/simd_byte_search.py)穷举恒等映射，以及无符号最大值、无符号饱和减、按位与、或、异或和模 256 加法各自搭配全部 256 个常量，共 1,537 个骨架实例。每个实例还含一张未知的 16 字节表 T。两半寄存器使用同一张表。按 [VPSHUFB 语义](https://www.felixcloutier.com/x86/pshufb)，每个字节满足
+Fix the lifted block contract to 32 initialized, readable bytes. For each byte position `i ∈ [0, 31]`, output bit `i` of a 32-bit mask must equal the predicate (written in decimal):
 
 ```text
-y = f(x, c)
-z = if y ≥ 128 then 0 else T[y & 15]
-hit = (y = z)
+P(x) = (x < 32) ∨ (x = 34) ∨ (x = 92)        for x ∈ [0, 255]
 ```
 
-对每个应该命中的 x，必须有 y < 128，且下标 y & 15 对应的表项被唯一确定为 y。同槽要求两个不同值就排除这个实例。剩余未约束槽 i 填 i XOR 1，低四位不同使它永远无法误命中。最后重算全部 256 个输入，排除非成员与成员映射到相同 y 的情况。由此给出模板内完整的可行性判定，无需枚举 2¹²⁸ 张表。所有运算只依赖当前位置和常量，故单字节等价可逐位推广到任意 32 字节输入。若引入跨字节进位或排列，就需要重新证明这一点。
+Requiring the **full 32-bit mask** guarantees that every hit inside the chunk remains observable (as needed for multi-hit writers or structural passes). When a caller needs only the first event, it takes the lowest set bit (`tzcnt`) of a non-zero mask and inspects the original byte at that offset to distinguish quotes, backslashes, and control characters. String escaping on write likewise retains the raw byte payload to format control codes. Notice that this contract is strictly narrower than `classify_json_64`, which simultaneously produces separate masks for whitespace, structural characters, quotes, and backslashes.
 
-| 谓词 | 可行实例数 | 结论 |
+### Eliminating the Unknown Table Before Enumerating Short Programs
+
+Rather than naively searching over all `2¹²⁸` possible 16-byte lookup tables, the [search script](../../development/repros/simd_byte_search.py) solves the table algebraically for each fixed arithmetic skeleton. It exhaustively enumerates the identity map plus six lane-wise byte operations—unsigned maximum (`vpmaxub`), unsigned saturating subtraction (`vpsubusb`), bitwise AND, bitwise OR, bitwise XOR, and modulo-256 addition—each paired with all 256 immediate constants, yielding **1,537 skeleton instances**.
+
+Each skeleton carries an unknown 16-byte table `T` broadcast identically across both 128-bit lanes of a 256-bit AVX2 register. Following [VPSHUFB semantics](https://www.felixcloutier.com/x86/pshufb), each byte lane evaluates:
+
+```text
+y   = f(x, c)
+z   = if y >= 128 then 0 else T[y & 15]
+hit = (y == z)
+```
+
+For a fixed skeleton `(f, c)`, feasibility of `T` is decided in `O(256)` time:
+
+1. **Member constraints:** Every true input `x` (`P(x) == true`) requires `y < 128` (otherwise `z = 0`, which can never equal `y >= 128`), and uniquely forces the table slot `T[y & 15] = y`.
+2. **Conflict detection:** If two true inputs produce distinct values `y₁ ≠ y₂` sharing the same low nibble `y₁ & 15 == y₂ & 15`, the skeleton is immediately proved infeasible.
+3. **Safe filler assignment:** Every unconstrained table slot `i` is filled with `i XOR 1`. Because `(i XOR 1) & 15 != i`, no input `y` hashing to slot `i` can ever satisfy `y == T[y & 15]`.
+4. **Full 256-input verification:** Evaluate the resulting table over all 256 byte values to reject any collision where a non-member maps to the same `y` as a member.
+
+This yields a **complete decision procedure** over the entire template without enumerating `2¹²⁸` tables. Because every operation depends solely on the current byte lane and loop-invariant constants, single-byte equivalence lifts directly and soundly to all 32 lanes in parallel. Introducing cross-lane carries or permutations would invalidate lane-independence and require a separate multi-byte proof.
+
+| Byte Predicate | Feasible Skeleton Instances | Synthesis Outcome |
 |---|---:|---|
-| JSON 空白 | 254 | 恒等映射已可行 |
-| ASCII 数字 | 348 | 恒等映射已可行，仍要比较范围测试的成本 |
-| ASCII 十六进制数字 | 0 | 当前模板无解，保留范围或双表候选 |
-| 六个 JSON 结构字节 | 0 | 对所有原始字节精确分类时无解。增加前提或放宽为预筛选须另证 |
-| 字符串停止集合 | 6 | 最大值和饱和减各有 29、30、31 三个常量可用 |
+| JSON whitespace (`09, 0A, 0D, 20`) | 254 | Identity map (`y = x`) already succeeds |
+| ASCII digits (`30–39`) | 348 | Identity map already succeeds; still compare cost against range-check arithmetic |
+| ASCII hexadecimal digits (`30–39, 41–46, 61–66`) | 0 | No solution in this template; retain range-check or two-table candidates |
+| Six JSON structural bytes (`[ ] { } : ,`) | 0 | No exact solution over all 256 raw bytes; adding preconditions or relaxing to a pre-filter requires separate verification |
+| JSON string stop set (`00–1F, 22, 5C`) | 6 | Unsigned max and unsigned saturating subtraction each succeed with constants `29`, `30`, and `31` |
 
-按操作与常量计数，允许同义映射，每组只构造一张表。对停止集合，两类指令都选占用槽最少的 31 作演示。最大值把控制字节折叠到 31，保留 34、92，分别命中槽 15、2、12。饱和减把这三组变成 0、3、61，分别命中槽 0、3、13。高位输入也经过完整检查。
+#### Worked Lane Trace for `vpmaxub(x, 31)` and `vpsubusb(x, 31)`
 
-此处只要一次查表。[0007](0007-bitvec-and-matching-automata.md) 的三位下界约束的是高低半字节两表相与再判非零。增加算术和相等比较改变了表达能力。这个例子也说明，e-graph 如果只有比较与布尔代数重写，就需要外部生成器主动引入带新常量的查表候选。
+Instance counts reflect `(op, constant)` pairs (permitting semantically equivalent mappings and constructing one table per pair). For the string stop set, constant `31` minimizes occupied table slots for both instructions:
+- **Unsigned max (`vpmaxub(x, 31)`):** Collapses all 32 control bytes `0..31` onto `31`, leaves `34` and `92` intact, and occupies only 3 slots (`15 -> 31`, `2 -> 34`, `12 -> 92`).
+- **Unsigned saturating subtraction (`vpsubusb(x, 31)`):** Collapses `0..31` onto `0`, maps `34 -> 3` and `92 -> 61`, and occupies only 3 slots (`0 -> 0`, `3 -> 3`, `13 -> 61`).
 
-### 汇编与计时
+The table below traces representative inputs across both synthesized plans (unconstrained slots hold `i XOR 1`):
 
-[原生实验](../../development/repros/simd_byte_bench.c)用 C intrinsic 复现库中比较路径的谓词，与两个生成方案使用相同循环。Clang 23.1.5 的 `-O3 -mavx2` 输出如下，计入读取数据和生成标量掩码，省略循环外常量、共同控制流和结果写出。
+| Input `x` (Dec / Char) | Expected `P(x)` | `max`: `y = max(x, 31)` | `max`: `slot`, `z = T[slot]` | `max`: `y == z` | `subs`: `y = sat_sub(x, 31)` | `subs`: `slot`, `z = T[slot]` | `subs`: `y == z` |
+|---|---|---:|---|---:|---:|---|---:|
+| `0` (NUL) | `true` | `31` | `15`, `31` | `true` | `0` | `0`, `0` | `true` |
+| `31` (US) | `true` | `31` | `15`, `31` | `true` | `0` | `0`, `0` | `true` |
+| `32` (`' '`) | `false` | `32` | `0`, `1` | `false` | `1` | `1`, `0` | `false` |
+| `34` (`'"'`) | `true` | `34` | `2`, `34` | `true` | `3` | `3`, `3` | `true` |
+| `65` (`'A'`) | `false` | `65` | `1`, `0` | `false` | `34` | `2`, `3` | `false` |
+| `92` (`'\\'`) | `true` | `92` | `12`, `92` | `true` | `61` | `13`, `61` | `true` |
+| `128` (high) | `false` | `128` | `>= 128` -> `z = 0` | `false` | `97` | `1`, `0` | `false` |
+| `255` (high) | `false` | `255` | `>= 128` -> `z = 0` | `false` | `224` | `>= 128` -> `z = 0` | `false` |
 
-| 方案 | 每 32 字节的指令 | 条数 |
+All high-bit inputs (`128..255`) are verified exhaustively and guaranteed never to false-hit.
+
+This solution uses **one** lookup table rather than two. The 3-bit lower bound proved in [Proposal 0007](0007-bitvec-and-matching-automata.md) strictly constrains the two-table `H[hi] & L[lo] != 0` template; introducing lane arithmetic and equality comparison strictly enlarges the expressive power. This also demonstrates an architectural lesson for e-graphs: an equality-saturation engine equipped only with boolean and comparison rewrites cannot discover this sequence unless an external generator actively proposes constant-parameterized table candidates.
+
+### Generated Assembly and Microbenchmark Timings
+
+The [native benchmark](../../development/repros/simd_byte_bench.c) reproduces the library's comparison-based predicate via C intrinsics inside the exact same loop harness as the two synthesized candidates. Compiling with Clang 23.1.5 (`-O3 -mavx2`) yields the following per-32-byte core instructions (counting data loads and scalar mask extraction, while omitting hoisted loop-invariant constants, shared loop control flow, and result stores):
+
+| Strategy | Core Instructions per 32 Bytes | Instruction Count |
 |---|---|---:|
-| 比较 | load、vpminub、3 × vpcmpeqb、2 × vpor、vpmovmskb | 8 |
-| 最大值 | vpmaxub（含内存源）、vpshufb、vpcmpeqb、vpmovmskb | 4 |
-| 饱和减 | load、vpsubusb、vpshufb、vpcmpeqb、vpmovmskb | 5 |
+| Comparison baseline | `vmovdqu` load, `vpminub`, `3 × vpcmpeqb`, `2 × vpor`, `vpmovmskb` | 8 |
+| Synthesized `max` | `vpmaxub` (folded memory source), `vpshufb`, `vpcmpeqb`, `vpmovmskb` | 4 |
+| Synthesized `subs` | `vmovdqu` load, `vpsubusb`, `vpshufb`, `vpcmpeqb`, `vpmovmskb` | 5 |
 
-最大值可交换操作数，编译器把读取折入第一条指令。饱和减需要保持操作数顺序。这些条数不代表微操作数或周期数。表查找依赖前面的算术，多个比较则可部分并行。
+Because unsigned maximum is commutative, the compiler folds the memory load directly into `vpmaxub`, whereas non-commutative `vpsubusb` preserves operand order and keeps a separate load. Static instruction counts do not translate directly into µops or cycle latency: in the table variants, `vpshufb` has a serial dependency on the preceding arithmetic, whereas the baseline's multiple `vpcmpeqb` instructions can execute partially in parallel.
 
-在 Linux x86-64、Ryzen 9 9950X3D 逻辑核 2 上复用 64 KiB 缓冲区。每轮按顺序轮换三种实现，各采样 15 次，每次遍历 1,024 遍。独立启动 9 轮，记录各轮中位数的中位数和范围。单位为 **ns / 输出**，第一行每 32 字节输出一个掩码，其余每条记录输出一个位置，未命中返回记录长度。位置从零开始。
+#### Measured Timings on Ryzen 9 9950X3D
 
-| 任务 | 比较 | 最大值 | 饱和减 |
+Benchmarks ran on Linux x86-64 pinned to logical core 2 of an AMD Ryzen 9 9950X3D, reusing a 64 KiB resident buffer. Each run rotated across the three implementations in order, taking 15 samples of 1,024 full buffer traversals per implementation. Nine independent processes were launched; the table reports the **median of per-run medians** and `[min–max]` range across the 9 runs, in **ns / output** (one mask per 32 bytes for row 1; one zero-based hit offset per record for rows 2–5, returning record length on miss):
+
+| Workload | Comparison Baseline | Synthesized `max` | Synthesized `subs` |
 |---|---:|---:|---:|
-| 完整掩码 | 0.307 [0.301–0.340] | 0.244 [0.238–0.275] | 0.251 [0.236–0.288] |
-| 32 B，位置 4 | 0.472 [0.470–0.476] | 0.444 [0.442–0.447] | 0.450 [0.448–0.456] |
-| 128 B，位置 127 | 1.531 [1.519–1.547] | 1.516 [1.392–1.525] | 1.163 [1.127–1.464] |
-| 1,024 B，位置 1,023 | 12.153 [12.090–12.273] | 12.048 [12.022–12.194] | 8.285 [7.921–12.709] |
-| 1,024 B，未命中 | 12.144 [12.105–18.683] | 12.365 [12.228–18.703] | 7.929 [7.760–14.437] |
+| Full mask (per 32 B) | `0.307 [0.301–0.340]` | `0.244 [0.238–0.275]` | `0.251 [0.236–0.288]` |
+| 32 B record, hit at index 4 | `0.472 [0.470–0.476]` | `0.444 [0.442–0.447]` | `0.450 [0.448–0.456]` |
+| 128 B record, hit at index 127 | `1.531 [1.519–1.547]` | `1.516 [1.392–1.525]` | `1.163 [1.127–1.464]` |
+| 1,024 B record, hit at index 1,023 | `12.153 [12.090–12.273]` | `12.048 [12.022–12.194]` | `8.285 [7.921–12.709]` |
+| 1,024 B record, no hit | `12.144 [12.105–18.683]` | `12.365 [12.228–18.703]` | `7.929 [7.760–14.437]` |
 
-生成完整掩码时，最大值方案比比较方案少用约 21% 时间。长记录未命中时，它与比较方案的范围重叠，饱和减的结果也有较大波动。本次测量无法确定波动原因。仅按指令数排序会错过值得复测的候选。可用 [llvm-mca](https://llvm.org/docs/CommandGuide/llvm-mca.html) 的目标调度模型筛选，再在实际调用点计入常量装载、寄存器压力、分支和尾部处理。
+On full-mask generation, `max` cuts runtime by approximately 21% compared to the comparison baseline. On long no-hit records, however, `max` overlaps the baseline's timing range, while `subs` shows noticeably lower medians alongside substantial run-to-run variance whose exact microarchitectural cause was not isolated in this measurement. Ranking candidates purely by instruction count would have discarded `subs` before measuring it. In the compiler, target scheduling models such as [llvm-mca](https://llvm.org/docs/CommandGuide/llvm-mca.html) should narrow the candidate set, followed by call-site evaluation that accounts for constant materialization, register pressure, branch misprediction, and tail handling.
 
-完整掩码输入为字节 `(73 × i) mod 256`。提前退出测试使用固定位置的引号与普通字母 a，分支规律，记录长度都能被 32 整除。每条路径先检查所有字节值在 32 个 lane 上的单点结果，再核对每种输入的全部输出。以上数字仅适用于这份 C 微基准。尚未测真实长度混合、随机对齐、尾块、包含分配的解析过程或其他 CPU。
+**Measurement scope caveats:** The full-mask input uses deterministic bytes `(73 × i) mod 256`; early-exit tests place a single quote at a fixed offset among `'a'` bytes with completely predictable branches and record lengths divisible by 32. Before timing, every variant checks all 256 byte values individually across all 32 lanes and verifies exact output equality on every benchmark buffer. These measurements apply solely to this C microbenchmark—mixed real-world string lengths, unaligned accesses, tail blocks, allocation-bearing parsers, and other CPU microarchitectures remain unmeasured.
 
-## 3. UTF-8 实验 · 从标量 DFA 求出三张表
+---
 
-[Keiser 与 Lemire 的 lookup 算法 §6](https://arxiv.org/pdf/2010.03090)把验证拆为相邻字节分类和更早的续字节需求。这里采用论文的分解与表索引，**只给合成器错误关系，不提供表项或错误位分配**。[复算脚本](../../development/repros/simd_utf8_search.py)用 [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4) 的合法首字节与后续范围构造标量 DFA。
+## 3. UTF-8 Experiment: Synthesizing Three Lookup Tables from the Scalar DFA
 
-令 p 为前一字节，x 为当前字节，输入起点前填虚拟 ASCII。按 p 分三种情况。
+Section 6 of the [Keiser and Lemire lookup algorithm](https://arxiv.org/pdf/2010.03090) factors UTF-8 validation into adjacent-byte classification combined with lookbehind continuation demand. In this experiment, we fix the paper's structural decomposition and nibble-indexing scheme, **providing the synthesizer only the abstract error relation—with zero pre-populated table entries and zero pre-assigned error bits.** The [reproduction script](../../development/repros/simd_utf8_search.py) builds the ground-truth scalar DFA directly from [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629.html#section-4).
 
-1. p 是 ASCII 时，x 为续字节就报错。
-2. p 是 C0–FF 时，p 必须是合法首字节，且 x 是允许的第二字节。C0、C1、F5–FF 等非法首字节的错误可推迟到下一对检查。
-3. p 是续字节时，如果 x 也为续字节，置一个专门的标志。是否出错取决于更早的字节。
+Let `p` be the previous byte and `x` the current byte, prepending a virtual ASCII byte before index 0. Local adjacent-pair classification splits into three cases based on `p`:
 
-上述规则之外的格子输出零。所有判定都与 x 的低四位无关。模板为
+1. **When `p` is ASCII (`00–7F`):** Any continuation byte `x ∈ [80, BF]` is an immediate error.
+2. **When `p` is a lead/high byte (`C0–FF`):** `p` must be a legal lead byte and `x` must lie in its allowed second-byte range. Errors on illegal leads (`C0`, `C1`, `F5–FF`) may be deferred until the `(p, x)` pair is checked.
+3. **When `p` is a continuation byte (`80–BF`):** If `x` is also a continuation byte, assert a dedicated flag bit (`0x80`); whether two consecutive continuation bytes are valid depends on earlier bytes (`i - 2` and `i - 3`).
+
+All remaining `(p, x)` combinations output zero. Notice that none of these local rules depend on the low nibble of `x`. The resulting template is:
 
 ```text
-flags(i) = A[p >> 4] & B[p & 15] & C[x >> 4]
-expect_pair(i) = (byte[i−2] ≥ 0xE0) ∨ (byte[i−3] ≥ 0xF0)
-bad(i) = flags(i) ≠ (if expect_pair(i) then 0x80 else 0)
+flags(i)       = A[p >> 4] & B[p & 15] & C[x >> 4]
+expect_pair(i) = (byte[i−2] >= 0xE0) ∨ (byte[i−3] >= 0xF0)
+bad(i)         = flags(i) ≠ (if expect_pair(i) then 0x80 else 0)
 ```
 
-这里的比较允许对已经非法的首字节产生额外标记。下文只证明整体接受性。跨块要带入上一个块的尾部信息，不能在 128 位分组或向量边界重置历史。EOF 逻辑上再送一个 ASCII，暴露缺失的续字节和推迟的错误，无需读输入末尾以外的内存。
+Because `bad(i)` checks inequality against `0x80` (when a second/third continuation is expected) or `0` (otherwise), an already-illegal lead byte is permitted to set additional low error bits without affecting overall validity. Across chunk boundaries, the trailing bytes of the previous chunk must flow into the next chunk—history must never be reset at 128-bit lane boundaries or vector boundaries. At EOF, feeding one logical virtual ASCII byte flushes both pending continuation demands and any deferred illegal-lead errors without reading memory beyond the buffer end.
 
-### 为什么 7 位足够且必要
+### Why 7 Error Bits Are Both Necessary and Sufficient
 
-每个错误位表示三个下标集合的笛卡尔积。将 16 × 16 × 16 的布尔张量中相同的切片合并，枚举第一和第三维的集合，求所有兼容的第二维下标。只要覆盖的格子全是错误，就可以继续扩张而不增加位数。去掉被包含的积后，以最少集合覆盖全部错误格子，得到 **7 个错误位**，另用最高位表示连续两个续字节。
+In the 3-table product `A[p >> 4] & B[p & 15] & C[x >> 4]`, each error bit position represents a 3D Cartesian product (a combinatorial box `U × V × W`) inside the `16 × 16 × 16` boolean error tensor indexed by `(p >> 4, p & 15, x >> 4)`.
 
-一个独立下界来自下列七个字节对，均按十六进制书写。
+The synthesizer finds a minimum exact cover via three steps:
+1. Merge identical slices of the `16 × 16 × 16` error tensor to compress symmetries.
+2. Enumerate candidate subsets for dimensions 1 and 3 (`U` and `W`), compute the maximal compatible index set `V` in dimension 2 such that `U × V × W` contains **only** error cells, and discard any box strictly contained in another.
+3. Solve the minimum set-cover problem over all error cells using the maximal boxes.
+
+The exact optimum yields **7 error bits**, leaving bit 7 (`0x80`) free to encode consecutive continuation bytes—fitting all 8 flags inside a single byte per lane.
+
+#### Independent 7-Pair Fooling-Set Lower Bound
+
+An independent proof confirms that 6 error bits are strictly impossible. Consider the following seven byte pairs (hexadecimal):
 
 ```text
 02 80    C2 00    C1 80    ED A0    E0 90    F0 80    F4 A0
 ```
 
-任取两个，把三个下标各自混合，就至少得到一个非错误格子。例如 E0 90 与 F0 80 若共用一位，它也会错误拒绝合法开头 F0 90。脚本检查全部 21 对。因此在这个三表相与、低位任一非零即局部错误的模板中，七个位都不可省。换用互斥类别编码、不同索引或额外算术后，需要新的下界。
+| Witness Pair | Coordinates `(p >> 4, p & 15, x >> 4)` | Why the Pair Is Illegal | Example Legal Cross-Pair When Merged |
+|---|---|---|---|
+| `02 80` | `(0, 2, 8)` | Unexpected continuation byte after ASCII | Merging with `C2 00` covers `(C, 2, 8)` = `C2 80` (valid 2-byte sequence) |
+| `C2 00` | `(C, 2, 0)` | Missing continuation after valid 2-byte lead | Merging with `02 80` covers `(0, 2, 0)` = `02 00` (valid ASCII pair) |
+| `C1 80` | `(C, 1, 8)` | Overlong 2-byte lead `C1` | Merging with `C2 00` covers `(C, 2, 8)` = `C2 80` (valid 2-byte sequence) |
+| `ED A0` | `(E, D, A)` | UTF-16 surrogate range (`U+D800..U+DFFF`) | Merging with `E0 90` covers `(E, 0, A)` = `E0 A0` (valid 3-byte prefix) |
+| `E0 90` | `(E, 0, 9)` | Overlong 3-byte sequence (`< U+0800`) | Merging with `F0 80` covers `(F, 0, 9)` = `F0 90` (valid 4-byte prefix) |
+| `F0 80` | `(F, 0, 8)` | Overlong 4-byte sequence (`< U+10000`) | Merging with `F4 A0` covers `(F, 4, 8)` = `F4 80` (valid 4-byte prefix) |
+| `F4 A0` | `(F, 4, A)` | Exceeds Unicode maximum (`> U+10FFFF`) | Merging with `ED A0` covers `(E, 4, A)` = `E4 A0` (valid 3-byte prefix) |
 
-### 怎样把相邻字节的结论扩展到整串
+Every one of these 7 pairs is illegal. Yet for any two distinct pairs chosen from the 7, mixing their three coordinates `(p >> 4, p & 15, x >> 4)` produces at least one **legal** (non-error) byte pair. For example, if `E0 90` (`(E, 0, 9)`) and `F0 80` (`(F, 0, 8)`) shared a single error bit, that bit's Cartesian box would necessarily cover `(F, 0, 9)` = `F0 90`, falsely rejecting a valid 4-byte UTF-8 lead prefix. The reproduction script verifies all `C(7, 2) = 21` pairs exhaustively. Therefore, within this `A & B & C` low-bit-nonzero error template, all 7 error bits are strictly irreducible. Adopting mutually exclusive category encodings, different nibble indexing, or auxiliary arithmetic changes the template and requires proving a fresh lower bound.
 
-脚本先逐一检查全部 65,536 个字节对。再从共同初态遍历标量 DFA 与表驱动识别器的乘积。后者只存前一字节、前两字节中较早一个是否 ≥ F0、当前是否预期连续续字节，以及吸收拒绝状态。每个可达状态都比较 EOF 结果，再走全部 256 条边。得到 **385 个可达状态组合、98,560 条迁移**，全部 EOF 结果一致。任意有限输入都到达某个已检查的组合，因而二者对任意长度的整串作出相同接受判断。
+### Lifting Adjacent-Byte Verification to Arbitrary-Length Strings
 
-这仍未验证 SIMD 指令实现中的分组移位、屏蔽尾部及宽读合法性。也不能把第一处置位直接交给 [std.text.utf8.validate_utf8_raw](../../library/std/text/utf8.fl)。例如输入 `C0 41` 到第二个字节才触发上述分类，原解码器在起点就能失败。应从最近已证实的码点边界重新执行标量解码，保留具体入口的错误位置、长度和种类。若上个块留有未完成序列，恢复点必须包含它的开头。
+Checking individual byte pairs alone does not prove whole-string equivalence. The script performs a two-stage proof:
 
-## 4. 对现有提案的具体建议
+1. **Exhaustive pair check:** Verify the synthesized 3-table output on all `256 × 256 = 65,536` byte pairs.
+2. **Product-automaton reachability check:** Traverse the synchronous product of the RFC 3629 scalar DFA and the table-driven recognizer starting from their joint initial state. The table-driven recognizer tracks only:
+   - The previous byte `p`,
+   - Whether `byte[i - 2] >= 0xF0`,
+   - Whether a consecutive continuation pair is currently expected, and
+   - An absorbing error flag.
 
-沿用 [0003 的三个投影层](0003-pipeline-projection-ir-and-plugin-architecture.md)，将以下职责分开验收。
+At every reachable product state, the script checks that both automata produce the exact same EOF acceptance decision (after feeding the virtual trailing ASCII byte), then explores all 256 byte transitions. The reachable product graph contains exactly **385 states and 98,560 transitions**, with 100% EOF agreement across every reachable state. Because every finite byte string of any length lands in one of these 385 reachable states, the synthesized table recognizer is proved equivalent to the RFC 3629 DFA over **all** finite inputs of arbitrary length.
 
-1. **结构层先证明块操作。** 从受检的原始字节匹配提取接纳、载荷与后继，保留 guard 顺序和失败边。先解决 [0007 指出的不完备枚举构造](0007-bitvec-and-matching-automata.md)。从循环得到全掩码、首事件、有限状态转移或有界规约，明确未命中值、块间状态、落回标量的起点。可读范围、初始化、别名及观察顺序另行证明。一次纯函数调用无法单独授权扩大读取范围。
-2. **值层求解多个输出。** [现有 Region](../../compiler/bitvec_opt/src/ir.rs) 仅有一个根。下一步需要共同表示接纳位、输出载荷、跨块状态与仍在外部使用的值。以机械生成的比较、位集、移位和规约为有效基线。小表直接穷举或覆盖，大空间再用 CEGIS。取样本求候选，向 SAT/SMT 查询是否存在满足前提却导致输出差异的输入。发现反例就加入样本，证明无反例才接纳。骨架、常量、lane 排列都可作未知量。e-graph 存放已证等价的组合，提取时按共享 DAG 计成本。
-3. **目标层检查实际降码。** [x86 绑定](../../library/std/asm/x86.fl)已有 `vpmaxub`、`vpshufb`、`vpcmpeqb`、`vpmovmskb`。饱和减与现有 `vpsubb` 的回绕语义有别。[AArch64 单表 TBL](https://arm.jonpalmisc.com/latest_aarch64/tbl_advsimd) 对索引 ≥ 16 返回零，直接拿 y 作索引连 34 都查不到。可试 `TBL(T, y & 15) == y`，本例所有表项都小于 128，高位输入也无法误中。还需重新选择掩码归约并计时。对可变向量长度需证明活跃 lane、尾部和 carry 语义，不能把固定向量宽度的结果直接推广。
+#### Worked Trace on Valid, Overlong, and Deferred-Lead Inputs
 
-**后验规则包的最小交付物**可以是一个接收 256 位成员位图的查表生成器，带前提、目标特性、可回放的求解结果与基线。按 [0002 的分层执行设计](0002-meta-runtime-invoke-and-layered-execution.md)，固定改写与常量可放入 Tier 0，复杂搜索可离线完成，或由受限的 Tier 1 提出。接受规则的检查仍由编译器掌握。验证缓存应覆盖源和候选语义、可观察输出、前提、位宽、分组与验证器版本。性能排名另按 CPU、编译选项、后端版本和工作负载区分。未知、超时、目标不满足或改写无收益时继续使用基线。
+The table below illustrates how `flags(i)`, `expect_pair(i)`, and `bad(i)` interact across three representative sequences (with virtual ASCII `0x00` before index 0 and at EOF):
 
-按[机械优化与后验搜索的分工](../program-synthesis/matching-automata.md)，一旦单表模板已知，枚举 1,537 个实例和逐字节验真就可转入机械路径，按成员位图缓存。UTF-8 三表覆盖也可在固定预算下复用。后验搜索应优先探索尚未覆盖的分解，例如联合生成多个分类掩码、改变相邻字节检查与跨块状态的分工、把数字验证和规约合成一个共享子图。每个新分解重新核验，不能沿用旧模板的下界。
+| Sequence | Step `(p -> x)` | `flags(i)` Role | `expect_pair(i)` | `bad(i)` | Notes |
+|---|---|---|---|---|---|
+| `F0 90 80 80` | `00 -> F0` | `0` (valid lead) | `false` | `false` | Starts 4-byte sequence |
+| (valid) | `F0 -> 90` | `0` (`90` allowed after `F0`) | `false` | `false` | Valid second byte |
+| | `90 -> 80` | `0x80` (two continuations) | `true` (`byte[i-2] = F0 >= E0`) | `false` | Matches expected `0x80` |
+| | `80 -> 80` | `0x80` (two continuations) | `true` (`byte[i-3] = F0 >= F0`) | `false` | Matches expected `0x80` |
+| | `80 -> EOF` | `0` (ASCII after cont) | `false` | `false` | Clean EOF accept |
+| `E0 90 80` | `00 -> E0` | `0` | `false` | `false` | Starts 3-byte sequence |
+| (overlong) | `E0 -> 90` | Nonzero low error bit | `false` | `true` | Rejected immediately at index 1 |
+| `C0 41` | `00 -> C0` | `0` (deferred illegal lead) | `false` | `false` | Error deferred by one byte |
+| (illegal lead) | `C0 -> 41` | Nonzero low error bit | `false` | `true` | Caught at index 1; scalar fallback reports index 0 |
 
-### 下一步按什么顺序验证替代效果
+#### Remaining Verification Obligations Before Deployment
 
-- **JSON 首事件与完整掩码。** 先用同一字节集合生成器覆盖空白、数字、停止字节及完全不同的用户集合。加上高位字节、连续事件、空输入、每种对齐和末尾剩余长度。检查借用身份、失败游标与写入前缀。若进一步做 [simdjson 式结构索引](https://arxiv.org/pdf/1902.08318)，需要另建转义奇偶性、引号和词元边界的跨块转移。
-- **UTF-8 整串验证。** 用上述三表算法与 0007 的直接窗口算法比较。分别测试 ASCII、混合文本、分组边界前后每种非法序列及截断。验证布尔值、诊断和实际读集合。JSON 入口如果先验证全文，就要保留 UTF-8 错误优先级。
-- **十进制整块规约。** 让 [fast_num 的八位折叠](../../packages/fast_num/src/lib.fl)与 [SIMD 成对乘加](https://lemire.me/blog/2018/10/03/quickly-parsing-eight-digits/)竞争。对已减去 ASCII 基值的八个数字，先以 10、1 配对，再以 100、1 合并，再以 10,000、1 合并。中间上界依次为 99、9,999、99,999,999，可证明相应饱和或窄化无损。把验证、取数、重排和只读八字节的成本计入。浮点正确舍入、困难输入回退和词法错误优先级遵循独立契约。
+This finite-state proof covers only the abstract table-driven recognizer. It does **not** yet verify:
+- SIMD cross-lane shifts (`vpalignr` / lane-crossing shuffles), tail masking, or wide-load memory safety in lowered instructions;
+- Direct forwarding of the first error bit position to [std.text.utf8.validate_utf8_raw](../../library/std/text/utf8.fl). For instance, on input `C0 41`, the deferred-lead table flags an error at byte index 1 (`0x41`), whereas the scalar decoder fails immediately at byte index 0 (`0xC0`).
 
-第一次真实验收应在相同输入、错误契约和目标特性下，分别测可读标量源码、默认机械优化、后验候选以及现有手写路径。记录替换发生的 IR 与汇编，分开测冷启动与热缓存，保留另一批未参与搜索的数据做复核。只有整包上的收益足以支撑维护成本时，才考虑删除对应手写路径。
+To preserve exact diagnostics, any error detected in a chunk must restart scalar decoding from the most recent proven valid code-point boundary—including the start of any incomplete sequence carried over from the preceding chunk—so each public entry point preserves its exact error index, offending byte length, and error kind.
 
-## 5. 复算
+---
 
-仓库根目录使用 Python 3.9 以上的标准库即可运行两项合成与模型检查。原生部分另需 Linux x86-64、AVX2、Clang，绑定的核号按机器选择。
+## 4. Concrete Recommendations for Existing Proposals
+
+Aligning with the [three projection layers of Proposal 0003](0003-pipeline-projection-ir-and-plugin-architecture.md), verification and synthesis responsibilities should be staged and accepted separately:
+
+1. **Structural layer — prove block operations first.** Extract acceptance predicates, payloads, and continuations from checked raw byte matches while preserving guard evaluation order and failure edges, resolving the [partial-enum `transmute` unsoundness identified in Proposal 0007](0007-bitvec-and-matching-automata.md). Lift loops into full-mask, first-event, finite-state-transfer, or bounded-reduction plans with explicit no-hit values, inter-chunk carried states, and scalar fallback restart points. Prove readable bounds, initialization, aliasing, and observation ordering separately—a pure function call never by itself authorizes widening memory reads.
+2. **Value layer — solve multi-output subgraphs.** Because [bitvec_opt's `Region`](../../compiler/bitvec_opt/src/ir.rs) currently allows only one output root, extend it to jointly represent acceptance bits, extracted payloads, carried chunk state, and values live outside the region. Use mechanically generated comparisons, bitsets, shifts, and reductions as a guaranteed valid baseline. Solve small table templates via direct enumeration or exact cover, and deploy CEGIS on larger search spaces:
+   - Synthesize a candidate program satisfying a finite set of sample inputs;
+   - Query a SAT/SMT solver for any input satisfying all preconditions that causes source and candidate outputs to diverge;
+   - If `sat`, add the counterexample to the sample set and iterate;
+   - Accept the candidate only on `unsat` (zero counterexamples exist).
+
+   Skeletons, constants, and lane permutations can all serve as synthesis unknowns. Store verified equivalences in an e-graph and extract using shared-DAG cost accounting so shared subexpressions are never double-counted or falsely eliminated.
+3. **Target layer — verify real ISA lowering.** Target backends must respect exact instruction semantics rather than transferring x86 assumptions blindly:
+
+| Target ISA | Relevant Table / Arithmetic Semantics | Lowering Implication |
+|---|---|---|
+| **x86-64 AVX2** | [x86 bindings](../../library/std/asm/x86.fl) already expose `vpmaxub`, `vpshufb`, `vpcmpeqb`, and `vpmovmskb`. `vpsubusb` saturates unsigned bytes, unlike the wrapping `vpsubb` currently bound | Bind unsigned saturating subtraction explicitly before emitting `subs` candidates |
+| **AArch64 NEON** | [Single-table `TBL`](https://arm.jonpalmisc.com/latest_aarch64/tbl_advsimd) zeroes any lane whose index is `>= 16`, so `TBL(T, y)` fails even for `y = 34` (`"`) | Evaluate `TBL(T, y & 15) == y`: because every valid stop-set table entry is `< 128`, high-bit bytes (`>= 128`) still cannot false-match; re-select mask reduction and benchmark on target |
+| **Scalable Vectors (SVE / RVV)** | Runtime-variable vector length with active-lane predicates | Prove active-lane predication, tail masking, and cross-lane carry semantics directly; fixed-width 256-bit proofs do not generalize automatically |
+
+### Minimal Deliverable for a Posterior Rule Package
+
+The smallest useful posterior rule package is a **table-lookup generator parameterized by a 256-bit membership bitmap**, packaged with explicit preconditions, required target features, replayable verification output, and a baseline fallback. Under [Proposal 0002's layered execution architecture](0002-meta-runtime-invoke-and-layered-execution.md):
+- Fixed rewrites and pre-solved constants live in Tier 0 declarative data.
+- Complex searches run offline or inside bounded Tier 1 execution.
+- Acceptance verification always remains inside the compiler itself.
+
+Keep proof caches and performance caches cleanly separated:
+
+| Cache Layer | Partitioning Key | Behavior on Miss / Unknown / Timeout |
+|---|---|---|
+| **Verification Cache** | Source and candidate semantics, observable outputs, preconditions, bit widths, lane grouping, verifier version | Re-verify; `unknown` or timeout rejects candidate and falls back to baseline |
+| **Performance Ranking Cache** | Verification cache key + CPU model, compiler flags, backend version, workload profile | Re-rank via target scheduler / micro-profile; negative cost delta retains baseline |
+
+Consistent with the [division between mechanical optimization and posterior search](../program-synthesis/matching-automata.md), once a template is well understood—such as enumerating the 1,537 single-table instances with 256-byte verification, or running the 3-table UTF-8 cover within a fixed budget—it graduates into the deterministic mechanical tier, cached by membership bitmap. Posterior search should then focus on unexplored decompositions: jointly synthesizing multiple classification masks, altering the split between adjacent-byte checks and cross-chunk state, or fusing numeric validation and radix reduction into one shared subgraph. Every new decomposition must be verified from scratch and never inherit lower bounds from an older template.
+
+### Verification Sequence for Evaluating Real Replacements
+
+1. **JSON first-event and full-mask scanning.** Apply the single byte-set generator uniformly to whitespace, digits, string stop bytes, and unrelated user-defined byte sets. Exercise high-bit bytes, adjacent hits, empty slices, every alignment modulo vector width, and every tail remainder length. Verify slice borrow identity, failure cursor positions, and written prefixes on error. Any further move toward [simdjson-style structural indexing](https://arxiv.org/pdf/1902.08318) requires building separate verified cross-chunk transfers for escape parity, quotes, and token boundaries.
+2. **UTF-8 whole-string validation.** Pit the 3-table lookup algorithm directly against Proposal 0007's direct finite-window formulation across pure ASCII, mixed multilingual text, every illegal sequence straddling lane and chunk boundaries, and truncated tails. Verify boolean results, error diagnostics, and exact memory read spans. JSON entry points that validate full input upfront must preserve UTF-8 error precedence.
+3. **Decimal chunked reduction.** Pit [fast_num's 8-digit SWAR fold](../../packages/fast_num/src/lib.fl) against [SIMD pairwise multiply-add](https://lemire.me/blog/2018/10/03/quickly-parsing-eight-digits/). Starting from 8 ASCII digits already reduced by `0x30`, the three-stage pairwise reduction proceeds as:
+
+```text
+Stage 0 (8 × u8, each in [0, 9]):           d0   d1   d2   d3   d4   d5   d6   d7
+Stage 1 (weights 10, 1 -> 4 × u16 ≤ 99):     [10·d0+d1] [10·d2+d3] [10·d4+d5] [10·d6+d7]
+Stage 2 (weights 100, 1 -> 2 × u16 ≤ 9,999): [100·p0+p1]           [100·p2+p3]
+Stage 3 (weights 10000, 1 -> u32 ≤ 99,999,999):         10000·q0 + q1
+```
+
+In readable Flurry source, the library specifies only the checked 8-digit decimal accumulation:
+
+```flurry
+-- Readable 8-digit decimal specification from which SWAR or SIMD folds are synthesized.
+pub fn parse_8_digits(bytes: Array<u8, 8>) -> ?u32 {
+    var acc: u32 = 0u32;
+    var i: usize = 0usize;
+    while i < 8usize {
+        let d: u8 = bytes[i] -% 0x30u8;
+        if d > 9u8 {
+            return null;
+        }
+        acc = acc * 10u32 + d.as(u32);
+        i = i + 1usize;
+    }
+    acc
+}
+```
+
+The intermediate upper bounds (`99`, `9,999`, `99,999,999`) prove that intermediate saturation or narrowing is lossless. Cost accounting must include digit validation, loading, lane rearrangement, and 8-byte-only reads. Floating-point rounding accuracy, hard-case fallbacks, and lexical error precedence remain governed by independent contracts.
+
+The first true acceptance milestone must measure four variants under identical inputs, error contracts, and target features: readable scalar source, default mechanical optimization, posterior candidates, and legacy hand-written kernels. Record the exact IR and assembly confirming substitution, separate cold-compile and warm-cache timings, and validate selections on held-out datasets excluded from search. Hand-written fast paths should be retired only when whole-package gains clearly justify maintenance removal.
+
+| Acceptance Gate | Required Evidence Before Retiring a Hand-Written Kernel |
+|---|---|
+| **Functional equivalence** | Exhaustive verification on finite byte domains + product-automaton or relational proof for loops + exact diagnostic parity on failure paths |
+| **Observed codegen activation** | Captured LLVM IR and target assembly confirming the synthesized sequence actually lowered without unintended spills |
+| **Generalization check** | Measured throughput and short-input latency on held-out corpora not used during offline search |
+| **Compile-time & cache cost** | Cold-compile overhead and warm verification/ranking cache hit rates reported separately |
+| **Whole-package net gain** | End-to-end package throughput and code-size improvement justifying deletion of the manual fast path |
+
+---
+
+## 5. Reproduction Commands
+
+Both synthesis and product-automaton verification scripts require only Python 3.9+ standard library modules when run from the repository root. The native microbenchmark additionally requires Linux x86-64 with AVX2 and Clang; adjust the `taskset` core number to match the host machine.
 
 ```sh
 python3 -B development/repros/simd_byte_search.py
@@ -155,7 +343,7 @@ for i in $(seq 1 9); do
 done
 ```
 
-复核汇编时可把一次 `--bench` 输出的宏和常量放入临时头文件。检查 `compare`、`max` 和 `subs` 三个函数各自的完整掩码与提前退出循环。
+To inspect the generated x86-64 AVX2 assembly directly, extract the generated table macros and constants from a single `--bench` run into a temporary header and compile `simd_byte_bench.c` to Intel-syntax assembly, checking both the full-mask and early-exit loops for `compare`, `max`, and `subs`:
 
 ```sh
 dir=$(mktemp -d)

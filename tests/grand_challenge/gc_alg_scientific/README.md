@@ -183,3 +183,17 @@ n 变量、m 不等式的模式扫描 O(n²m)，迭代装配 O(nnz(H)m)，
 用 ALG-047 双数为 12 维 Rosenbrock 逐坐标求导，验证环形槽覆盖与编译期解。
 种子 50 的 500 个带活跃边界或固定分量的二次问题对照整数网格枚举，
 另测区间内强 Wolfe 条件、边界截断、预算耗尽和错误边界。
+
+## 参考来源
+
+- **ALG-041**：John G. F. Francis, *The QR Transformation, Part I & II* (*Computer J.* 1961–1962)；Alston S. Householder (1958)；Gene H. Golub & Charles F. Van Loan, *Matrix Computations*。
+- **ALG-042**：Gene H. Golub & William Kahan (*J. SIAM Numer. Anal.* 1965)；Gene H. Golub & Christian Reinsch (*Numer. Math.* 1970)；James Demmel & William Kahan, *Accurate Singular Values of Bidiagonal Matrices* (*SIAM J. Sci. Stat. Comput.* 1990)。
+- **ALG-043**：Kazushige Goto & Robert A. van de Geijn, *Anatomy of High-Performance Matrix Multiplication* (*ACM TOMS* 2008)；Robert Schreiber & Charles F. Van Loan (WY 表示, *SIAM J. Sci. Stat. Comput.* 1989)。
+- **ALG-044**：Patrick R. Amestoy, Timothy A. Davis & Iain S. Duff, *An Approximate Minimum Degree Ordering Algorithm* (*SIAM J. Matrix Anal. Appl.* 1996)；Alan George & Joseph W. H. Liu (1981–1990)；Timothy A. Davis, *Direct Methods for Sparse Linear Systems* (2006)。
+- **ALG-045**：Magnus R. Hestenes & Eduard Stiefel (CG, 1952)；J. A. Meijerink & Henk A. van der Vorst (IC(0), *Math. Comp.* 1977)；Youcef Saad & Martin H. Schultz (*SIAM J. Sci. Stat. Comput.* 1986)。
+- **ALG-046**：Leo I. Bluestein (*IEEE Trans. Audio Electroacoust.* 1970)；Nasir Ahmed, T. Natarajan & K. R. Rao (*IEEE Trans. Comput.* 1974)；John Makhoul (*IEEE Trans. ASSP* 1980)。
+- **ALG-047**：J. R. Dormand & P. J. Prince (*J. Comput. Appl. Math.* 1980)；J. G. Verwer, E. J. Spee, J. G. Blom & W. Hundsdorfer (ROS2, *SIAM J. Sci. Comput.* 1999)；Ernst Hairer & Gerhard Wanner, *Solving Ordinary Differential Equations I & II*。
+- **ALG-048**：George B. Dantzig (1953)；J. J. Forrest & Donald Goldfarb (*Math. Program.* 1992)；Robert G. Bland (*Math. Oper. Res.* 1977)。
+- **ALG-049**：Sanjay Mehrotra, *On the Implementation of a Primal-Dual Interior Point Method* (*SIAM J. Optim.* 1992)；Stephen J. Wright, *Primal-Dual Interior-Point Methods* (1997)。
+- **ALG-050**：Richard H. Byrd, Peihuang Lu, Jorge Nocedal & Ciyou Zhu, *A Limited Memory Algorithm for Bound Constrained Optimization* (*SIAM J. Sci. Comput.* 1995)；Jorge J. Moré & David J. Thuente (*ACM TOMS* 1994)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

@@ -1,62 +1,122 @@
-# 动态接口与环境
+# Dynamic Interfaces and Environments
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/traits/dynamic-interfaces.md)
 
-静态分派在编译时确定调用目标，但某些场景——如异构集合、插件系统或运行时配置——要求在不知道具体类型的情况下调用接口方法。动态接口让调用者只保存可用接口，而把具体类型隐藏起来。调用者仍需要知道怎样传入参数、接收结果，以及谁负责保存和清理对象。
+## Overview
 
-隐藏类型不会消除它所依赖的存储或 allocator。因此，这些依赖要和调用入口一起交付。
+Static dispatch resolves the concrete callee at compile time with zero indirection, but many real-world patterns—such as heterogeneous collections, plugin registries, and runtime-configured pipelines—require invoking interface operations without knowing the concrete underlying type statically. A **dynamic interface** (`dyn Trait`) hides the concrete type behind a uniform callable boundary while keeping every calling-convention, storage, resource, and cleanup contract explicit.
 
-## 语法
+Hiding a concrete type does **not** erase the runtime dependencies its implementation relies on, such as an allocator or backing context. Those dependencies are therefore tracked and delivered alongside the dispatch entry points through Flurry's closure-environment qualification.
 
-~~~text
+## Syntax
+
+```text
 trait_object_type -> dyn expr
 dyn_cast -> expr.dyn(expr)
 closure_type -> %closure_context expr
 closure_context -> expr | { environment_binding* }
 environment_binding -> id : expr (= expr)?
-~~~
+```
 
-`expr` 必须交付合法的完整 trait 实例。动态封装沿用对象、指针及环境原有的资源规则；dyn 本身不意味着值已经转移，也不意味着指向对象自动获得更长生命。
+The trait expression `expr` in `dyn expr` and `.dyn(expr)` must resolve to a legal **complete trait instance**. Dynamic encapsulation preserves all existing ownership, pointer, reachability, and environment rules: `.dyn(...)` neither implicitly moves a borrowed value nor extends the lifetime of any referenced object.
 
-## 正式定义
+## Formal Definition
 
-### 可封装条件
+### Encapsulation Conditions (Dynamic Compatibility)
 
-动态接口交付隐藏主体、所选实现证据、可调用入口及必要环境。接口允许的每次调用，参数和结果都必须有可执行的表示和取得方式。
+Creating a dynamic interface packages four components: the hidden subject, the selected implementation evidence, the dynamically callable dispatch entries, and any required runtime environment. Every operation exposed through the dynamic interface must have an executable calling convention and concrete representation for its arguments and results.
 
-Comptime-only 操作不直接成为 runtime 分派入口。它可以在封装前确定关联值、代码或布局；调用者不能通过 runtime vtable 执行一个任意 comptime 查询。
+Four strict rules determine which trait members are callable dynamically:
 
-接口所需的关联项必须被固定、通过已有依赖关系交付，或随隐藏主体一同保持封闭。未知关联项不能被替换成 Any 来掩盖调用表示缺失。
+1. **No runtime dispatch of comptime-only operations**: Comptime-only methods cannot become runtime dispatch entries directly. They may run *before* encapsulation to fix associated values, generated code, or layout metadata, but a caller cannot execute an arbitrary compile-time query through a runtime vtable.
+2. **Resolved or sealed associated items**: Every associated item referenced by dynamically callable methods must be fixed in the complete interface instance, supplied through an established dependency relationship, or remain sealed together with the hidden subject. The compiler never replaces an unknown associated item with `Any` to conceal a missing runtime representation.
+3. **No uninstantiated polymorphic method entries**: A method declaring its own unresolved clause parameters must discharge its required instances and calling conventions at an allowed boundary. Registering a single bare function pointer cannot fulfill arbitrary future type arguments; any operation lacking a deliverable runtime entry cannot be invoked through that dynamic interface.
+4. **Full environment deliverability**: Every environment dependency required by any dynamically callable entry must be valid and deliverable at the point of encapsulation and across every boundary the dynamic value crosses.
 
-含子句参数的成员，需要在允许的使用边界兑现所需实例和调用约定。不能只登记一个普通函数地址，就承诺支持任意未来类型实参。缺少可交付入口的操作不可在该动态接口上调用。
+| Trait Member Kind | Dynamically Callable on `dyn Trait`? | Condition / Reason |
+|---|---|---|
+| Ordinary runtime method with concrete/fixed signature | **Yes** | Entry point, receiver, args, return, and environment all have runtime representation |
+| Comptime-only method (`comptime fn` / comptime-phase only) | **No** | May compute metadata before `.dyn(...)`, never dispatched via runtime vtable |
+| Method with unfixed associated type not sealed with `Self` | **No** | Cannot synthesize missing ABI layout via `Any` |
+| Method with open generic clause parameters | **No** (unless instantiated at boundary) | Single runtime entry pointer cannot cover arbitrary future type args |
+| Method returning `Self` | **Yes** (with re-encapsulation & caller storage) | Re-sealed into `dyn Trait` using dispatch-table layout/cleanup metadata |
+| Method taking another `Self` parameter | **Only with same-`Self` proof** | Two `dyn Trait` values do not automatically share concrete `Self` |
 
-### 表示与资源
+### Representation, Environments, and Resource Ownership
 
-对已有对象的指针使用 `gauge.ref.dyn(Reading)` 会得到借用视图 `*dyn Reading`。视图占两个 `usize`，分别携带数据和分派入口。它可以 `Copy`，不延长对象的生命，也不执行目标的 `Drop`。持有该视图不能按值消费隐藏主体。指向视图本身的 `**dyn Reading` 只占一个指针。
+#### Borrowed Dynamic Views (`*dyn Trait`)
 
-所选实现需要额外环境时，构造推导出 `%c *dyn Trait`。只有空环境才可消去限定。非空环境必须实际交付，完整限定值的大小取决于环境的承载方式。
+Applying `.dyn(Reading)` to a pointer to an existing object (`gauge.ref.dyn(Reading)`) produces a borrowed dynamic view of type `*dyn Reading`:
 
-拥有动态对象需要独立的存储和清理责任。例如 `Box<dyn Reading, .allocator = a>` 保存对象，按分派表执行其清理，再归还给原分配器。其他满足相同存储、环境、移动及清理契约的容器同样适用。编译器按这些契约检查，不根据容器名称授予特权。
+- **Size**: Exactly **two `usize` words**—one carrying the data pointer and one carrying the dispatch-table entry pointer.
+- **Resource semantics**: `*dyn Reading` is `Copy`, does not extend the referent's lifetime, does not execute the hidden object's `Drop`, and cannot consume the hidden subject by value.
+- **Indirection**: A pointer to a borrowed view itself (`**dyn Reading`) occupies only **one pointer** (`1 usize`).
 
-跨边界后，所有可调用方法需要的环境仍须有效。失效的原始环境不能靠改选一个同类型依赖补齐。
+#### Environment-Qualified Dynamic Views (`%c *dyn Trait`)
 
-### Self 结果与参数
+When the selected implementation requires an additional runtime environment (for example, a captured allocator or context handle), encapsulation infers the qualified type `%c *dyn Trait`:
 
-返回 Self 的方法在隐藏主体内部产生同一具体类型的结果。通过动态接口调用时，把结果连同其所需实现证据和环境重新封闭到相应动态接口；不能把隐藏具体类型当作已知裸返回类型交给调用者。
+- Only when the required environment is empty may the `%c` qualification be elided to bare `*dyn Trait`.
+- Any non-empty environment must be actually delivered alongside the dynamic value; the total size of `%c *dyn Trait` depends on how that environment is carried, rather than silently enlarging the 2-`usize` borrowed view.
 
-结果的依赖遵循方法契约，不无条件复制原环境。例如 clone 若生成了新的依赖对象，应交付新对象对应的关系；若复用 allocator，则保留该 identity。调用者必须提供结果存储。可把结果交付给带显式分配器的所有者，或在调用者的局部作用域按分派表给出的大小和对齐提供就地存储。后者只允许借用结果，离开作用域时由存储责任方按分派表清理。逃逸引用应由可达性检查拒绝。不得隐式选择全局分配器。
+#### Owning Dynamic Containers
 
-需要 Self 参数的方法要求输入确实属于同一隐藏具体类型及必要依赖关系。两个值都写成 dyn Trait，并不能证明它们的 Self 相同。没有可用证据时该次调用拒绝，不以接口名相同执行未经检查的转换。
+Owning a type-erased value requires explicit storage and cleanup responsibility. For example, `Box<dyn Reading, .allocator = a>` stores the hidden concrete object, invokes its `Drop` via the dispatch table on destruction, and releases its storage back to the original allocator `a`.
 
-### 实现稳定性
+Any user or standard container that upholds the same storage, environment, move, and cleanup contracts works identically with `dyn Trait`. The compiler verifies those contracts structurally and never grants hard-coded privileges based on a container's name.
 
-动态调用使用封装时交付的实现。后续作用域中的导入、同名成员或更方便的适配路径，不会使运行时重新选择对象的实现来源。若编译器证明具体入口唯一，则可以消除间接调用；但语言不承诺每次动态调用必有间接开销。
+#### Cross-Boundary Environment Validity
 
-## 常见示例
+Whenever a dynamic interface value crosses a function or scope boundary, every runtime environment required by its callable methods must remain valid. An invalidated environment can never be silently repaired by substituting a different object that happens to share the same type.
 
-两个本地对象提供同一接口，动态视图只在对象存活期间使用：
+#### Summary of Dynamic Representation Forms
 
-~~~flurry
+| Form | Size | `Copy`? | Runs Target `Drop`? | Carries Non-Empty Environment? | Typical Role |
+|---|---|---|---|---|---|
+| `*dyn Trait` | `2 * usize` (data ptr + dispatch ptr) | Yes | No | No (empty environment only) | Short-lived borrowed dynamic view |
+| `**dyn Trait` | `1 * usize` (pointer to view) | Yes | No | No | Indirect reference to an existing borrowed view |
+| `%c *dyn Trait` | Depends on `%c` carrier + `2 * usize` view | Depends on `%c` | No (subject owned elsewhere) | Yes (delivered explicitly via `%c`) | Borrowed dynamic view whose impl needs runtime context |
+| `Box<dyn Trait, .allocator = a>` | Owner storage handle + dispatch metadata | No (`Once`) | Yes (via dispatch table, then frees to `a`) | Yes (allocator `a` + any impl environment) | Heap-owned type-erased object across scopes |
+
+### `Self` Results and `Self` Parameters
+
+#### Returning `Self` Through a Dynamic Interface
+
+A method returning `Self` produces a new value of the same hidden concrete type. When invoked through a dynamic interface:
+
+1. **Re-encapsulation**: The concrete result is immediately re-sealed together with its implementation evidence and required environment into the corresponding dynamic interface; the hidden concrete type never leaks to the caller as a bare known return type.
+2. **Contract-faithful dependencies**: The result's environment dependencies follow the method's contract rather than blindly duplicating the receiver's environment. For example, a `clone`-like method that creates a fresh dependency delivers the new dependency's relationship, whereas one that reuses an allocator preserves that allocator's runtime identity.
+3. **Explicit caller-supplied storage**: Because the caller does not know the concrete size of `Self` statically, the caller must supply storage via one of two legal mechanisms:
+   - Deliver the result into an owning container parameterized by an explicit allocator; or
+   - Allocate an in-place local result slot in the caller's scope sized and aligned using metadata from the dispatch table. The caller receives a borrowed view into that local slot, the slot's owner runs cleanup through the dispatch table upon scope exit, and reachability checking rejects any attempt to let a reference to the local slot escape.
+   - The compiler **never** implicitly selects a global allocator to house a dynamic `Self` result.
+
+#### Lifecycle of a Local `Self`-Return Result Slot
+
+When a caller invokes a `Self`-returning method on a borrowed view without routing the result into an explicit-allocator container, execution proceeds in four explicit steps:
+
+1. **Query layout**: Read the hidden concrete type's `size` and `align` from the receiver's dispatch table.
+2. **Reserve local slot**: Allocate uninitialized storage matching `(size, align)` within the caller's stack frame / local scope.
+3. **Construct in place**: Pass the out-pointer to the dynamic method entry, which initializes the concrete `Self` value directly into that slot and returns a borrowed dynamic view (plus any updated environment qualification) pointing to it.
+4. **Scoped cleanup**: When the caller's scope exits (normally or via early return/error), the slot owner invokes the hidden type's `Drop` entry from the dispatch table and reclaims the local storage. Reachability analysis statically prevents returning or storing a pointer into this local slot beyond its scope.
+
+#### Accepting `Self` Parameters Through a Dynamic Interface
+
+A method taking an additional `Self` parameter (for example, `fn compare(*self, other: *Self) -> bool`) requires proof that both arguments share the **exact same** hidden concrete type and required dependency relations. Holding two values both typed `*dyn Trait` proves only that both implement `Trait`, not that their hidden `Self` types coincide. Without static or runtime-verified evidence establishing identity, the call is rejected rather than performing an unchecked cast.
+
+### Implementation Stability and Devirtualization
+
+A dynamic interface binds its implementation permanently at the point of `.dyn(...)` encapsulation. Subsequent lexical imports, newly visible same-named members, or alternative adaptation paths in downstream scopes never cause the runtime to re-select a different implementation.
+
+Conversely, if static analysis proves that a dynamic value originates from a single known concrete implementation, the optimizer is permitted to devirtualize and emit a direct call; Flurry guarantees dynamic *semantics*, not that every `dyn` call must pay indirect call overhead.
+
+## Common Examples
+
+### Borrowed Dynamic Views Over Heterogeneous Local Objects
+
+Two distinct local types share a single `Reading` interface and are passed as borrowed `*dyn Reading` views without heap allocation:
+
+```flurry
 trait Reading {
     fn read(*self) -> u32;
 }
@@ -89,25 +149,29 @@ test {
     show_dynamic(gauge.ref.dyn(Reading));
     show_dynamic(fixed.ref.dyn(Reading));
 }
-~~~
+```
 
-输出 `27`、`100`。指针封装沿接收者适配取得主体的接口，不要求另行编写 Reading for *Gauge。show_dynamic 结束时，外面的 gauge 和 fixed 仍由原作用域管理。
+This prints `27` and `100`. Encapsulating `gauge.ref` via `.dyn(Reading)` follows receiver adaptation to locate `Reading for Gauge` without requiring a separate `impl Reading for *Gauge`. When `show_dynamic` returns, `gauge` and `fixed` remain owned and managed by the enclosing test scope.
 
-错误的逃逸不能被 dyn 隐藏：
+### Rejected Example: Escaping Borrowed Dynamic View
 
-~~~flurry
--- 接续 Gauge、Reading 的声明；拒绝例。
+Type erasure via `dyn` never weakens reachability or lifetime checking:
+
+```flurry
+-- Continuing Gauge and Reading from above; rejected.
 fn dangling_reading() -> *dyn Reading {
     let local = Gauge { value: 5 }
     local.ref.dyn(Reading)
 }
-~~~
+```
 
-返回结果仍依赖 local，函数退出后该对象不再有效。只有按相应资源规则真正交付对象或合法外层环境，才能让结果跨过边界。
+The returned `*dyn Reading` still depends on `local`, which is destroyed when `dangling_reading` exits. A dynamic interface may cross a boundary only when its subject is legitimately transferred in an owning container or backed by an outer-scope environment that outlives the return.
 
-Self 结果可以用一个无外部资源的复制接口观察：
+### Re-Encapsulating a `Self` Return Value
 
-~~~flurry
+Using a self-contained duplication trait with no external resources:
+
+```flurry
 trait Duplicate {
     fn duplicate(*self) -> Self;
     fn code(*self) -> u32;
@@ -133,43 +197,167 @@ test {
     let copied = source.duplicate();
     println("{} {}", source.code(), copied.code());
 }
-~~~
+```
 
-输出 `9 9`。source 指向原对象；copied 借用本地结果槽中新构造的 CodeValue，结果槽承担清理责任。Duplicate 只为展示 Self 返回而定义，不替代 Clone 的具体资源契约。
+This outputs `9 9`. `source` borrows `original`, whereas `copied` borrows a newly constructed `CodeValue` placed in a caller-local result slot sized from `source`'s dispatch table. When the test scope exits, the local slot cleans up `copied` through the dispatch table. (`Duplicate` illustrates `Self` returns specifically and does not replace `Clone`'s full resource contract.)
 
-环境参数化的转交函数保留完整动态接口：
+### Preserving Closure Environments Across Dynamic Relays
 
-~~~flurry
+Generic code forwarding a dynamic interface must preserve any attached environment qualification:
+
+```flurry
 fn relay_reading(reading: %c *dyn Reading) -> %c *dyn Reading
 where c: Type.vars.Closure
 {
     reading
 }
-~~~
+```
 
-`c` 为空时结果就是 `*dyn Reading` 视图。非空时必须随结果交付环境，函数不能把返回类型无条件改为 `*dyn Reading`。
+When `c` is empty, `%c *dyn Reading` simplifies to `*dyn Reading`. When `c` is non-empty, the environment travels with the return value; `relay_reading` cannot unconditionally strip `%c` and return bare `*dyn Reading`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Example: Mixing Distinct Hidden `Self` Parameters
 
-Rust 对 dyn-compatible trait 的成员有明确限制，普通 Self 返回方法不能直接动态分派；这里通过合法的结果再封闭处理这类返回，条件是表示、入口和环境可交付。[Rust dyn compatibility](https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility)
+```flurry
+trait SameKindEq {
+    fn same_eq(*self, other: *Self) -> bool;
+}
 
-C 的数据指针加函数表、Zig 的显式接口对象是实际替代；C++ 的虚函数提供动态分派，但对象模型和返回约定不等于本篇的隐藏主体与环境契约。[C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)、[Zig](https://ziglang.org/documentation/master/)、[C++ virtual](https://eel.is/c++draft/class.virtual)
+-- Rejected: `lhs` and `rhs` may hide completely different concrete types.
+-- fn compare_any(lhs: *dyn SameKindEq, rhs: *dyn SameKindEq) -> bool {
+--     lhs.same_eq(rhs)
+-- }
+```
 
-## 运行时实现设计引导
+Because `lhs` and `rhs` carry independent existential `Self` types, the compiler rejects `lhs.same_eq(rhs)` unless proof establishes that both refer to the same hidden concrete type and compatible dependency identities.
 
-封装描述至少需支持：取得主体、调用公开入口、取得必要环境、执行相应清理。动态借用视图的表示必须满足两个 usize 的大小保证；具体内部排列和表内容由实现选择。额外环境由完整闭包限定及实际交付承载，不挤入一份未声明的可变长借用视图。
+### Rejected Examples: Comptime-Only and Uninstantiated Generic Members
 
-Self 结果入口必须支持结果存储与再次封闭。可以由调用约定传入结果承载空间，或由已允许的分配机制建立承载物；不能在没有分配许可时暗中调用全局 allocator。
+Members that lack a deliverable runtime calling convention cannot be dispatched through a runtime dynamic view:
 
-只保存指针的动态视图不能析构被指向的外部对象。拥有主体的封装则必须在实际退出路径上兑现其清理责任。
+```flurry
+trait MixedProtocol {
+    fn runtime_id(*self) -> u32;
 
-## 编译器实现引导
+    ^attrs.comptime_phase
+    comptime fn schema_name() -> str;
 
-1. 选择完整接口实例和主体实现，生成依赖替换。
-2. 对动态可用的每个成员检查参数、结果、关联项和环境可表示性。
-3. 将 Self 输出变为带相应证据的封闭结果；检查 Self 输入的身份要求。
-4. 检查主体交付方式及资源责任；若需额外环境，推导 `%c *dyn Trait` 并交付它，拒绝悬空或目标擦除环境。
-5. 生成入口描述和承载方案，保留方法效果与结果依赖摘要。
-6. 调用点使用同一描述检查实参与结果；确定具体入口时允许去虚化。
+    fn echo(*self, value: U) -> U where U;
+}
 
-验收至少覆盖：无环境方法、共享外层依赖、按指针封装逃逸失败、Self 结果再封闭、不同隐藏 Self 参数不可混用、comptime-only 成员不能作 runtime 入口。查表成功不代替这些检查。
+struct Device {
+    id: u32,
+}
+
+impl MixedProtocol for Device {
+    fn runtime_id(*self) -> u32 { self.id.* }
+    fn echo(*self, value: U) -> U where U { value }
+}
+
+comptime impl MixedProtocol for Device {
+    comptime fn schema_name() -> str { "device" }
+}
+
+fn inspect(dev: *dyn MixedProtocol) -> u32 {
+    -- Valid: concrete runtime signature with deliverable entry point.
+    let id = dev.runtime_id();
+
+    -- Rejected: comptime-only member cannot be dispatched through a runtime vtable.
+    -- let _ = dev.schema_name();
+
+    -- Rejected: open generic method `echo` has no single runtime entry covering arbitrary `U`.
+    -- let _ = dev.echo(id);
+
+    id
+}
+```
+
+### Owning Dynamic Objects with an Explicit Allocator
+
+When a type-erased object must outlive the scope that constructed it, store it in an owning container parameterized by an explicit runtime-dependent allocator:
+
+```flurry
+fn consume_boxed_reading(
+    item: std.mem.Box<dyn Reading, .A = A, .allocator = allocator>,
+) -> u32
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    let reading = item.read();
+    -- When `item` leaves scope, `Box` invokes the hidden type's `Drop` via the
+    -- dispatch table and returns the backing allocation to `allocator`.
+    reading
+}
+```
+
+The owned `Box` carries the hidden concrete subject, the dispatch table for `Reading` (including the hidden subject's `Drop` entry), and the runtime identity of `allocator`. Because the allocator identity is fixed in the type parameter, releasing `item` in another scope cannot accidentally free into a different allocator.
+
+### Supertrait Evidence and Implementation Stability Across Scopes
+
+Because a dynamic interface packages the implementation evidence resolved at the `.dyn(...)` site, supertrait capabilities remain available through the dynamic view and cannot be hijacked by unrelated names or later imports:
+
+```flurry
+trait Named {
+    fn name(*self) -> str;
+}
+
+trait Report :- Reading + Named {
+    fn report(*self) {
+        println("{}: {}", self.as(Named).name(), self.as(Reading).read());
+    }
+}
+
+impl Named for Gauge {
+    fn name(*self) -> str { "gauge" }
+}
+
+impl Report for Gauge {}
+
+fn print_report(item: *dyn Report) {
+    -- Dispatch table carries verified entries for `Report` as well as supertraits
+    -- `Reading` and `Named`, all pinned to the implementation fixed at `.dyn(Report)`.
+    item.report();
+    println("raw={}", item.as(Reading).read());
+}
+
+test {
+    let gauge = Gauge { value: 42 }
+    print_report(gauge.ref.dyn(Report));
+}
+```
+
+Even if the caller module of `print_report` defines or imports another trait that also has a `read` method, `item.as(Reading).read()` and `item.report()` always execute the exact `Gauge` entries captured when `gauge.ref.dyn(Report)` was constructed.
+
+## Key Differences from Rust, Zig, C, and C++
+
+Rust enforces strict `dyn`-compatibility rules that reject ordinary `Self`-returning methods from dynamic dispatch; Flurry supports `Self` returns dynamically via re-encapsulation backed by dispatch-table layout metadata and explicit caller storage, provided representation, entry points, and environments are all deliverable. See [Rust dyn compatibility](https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility).
+
+In C, developers assemble data pointers paired with function-pointer tables manually; Zig constructs explicit interface structs by hand; C++ provides `virtual` member functions tied to class inheritance layouts, whose object model and return conventions differ from Flurry's standalone nominal implementations and environment-qualified existential views. See [C11 §6.7.6.3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf), [Zig documentation](https://ziglang.org/documentation/master/), and [C++ virtual functions](https://eel.is/c++draft/class.virtual).
+
+## Runtime Implementation Design Guidance
+
+- **Dispatch descriptor capabilities**: Every dynamic descriptor must support at least four operations: accessing the hidden subject, invoking each dynamically exposed method entry, obtaining any required environment, and running subject cleanup (plus layout size/alignment queries where `Self` returns or owning containers require them).
+- **2-`usize` borrowed-view guarantee**: `*dyn Trait` must obey the exact two-`usize` size contract; internal field order and vtable table layout remain implementation-defined. Extra environments are carried via the enclosing `%c` closure representation, never packed into an undeclared variable-width borrowed view.
+- **`Self`-return calling convention**: Dynamically dispatched `Self`-returning entries must accept caller-provided result storage (via an out-pointer to a local slot or an authorized allocator mechanism) and never secretly allocate from a global allocator without permission.
+- **Cleanup discipline**: A borrowed `*dyn Trait` must never invoke the target object's destructor; an owning wrapper must guarantee cleanup along every normal, error, and unwinding exit path.
+
+## Compiler Implementation Guidance
+
+Dynamic interface elaboration proceeds in six steps:
+
+1. **Resolve concrete implementation**: Select the complete trait instance and subject implementation, computing all substitutions and dependency requirements.
+2. **Check member dynamic representability**: Verify argument, return, associated-item, and environment representability for every dynamically exposed member, rejecting comptime-only and uninstantiated polymorphic entries.
+3. **Transform `Self` signatures**: Re-encapsulate `Self` outputs with matching evidence and storage obligations; enforce concrete-identity proof obligations on `Self` inputs.
+4. **Verify ownership and environment carrier**: Validate how the subject is held and cleaned up; whenever non-empty environment dependencies exist, infer `%c *dyn Trait` and reject dangling or target-erased environments.
+5. **Emit dispatch metadata**: Generate the dispatch entry descriptor and carrier plan, preserving each method's error rows, effect rows, and result-dependency summaries.
+6. **Verify call sites and optimize**: Check dynamic call sites against the same descriptor; devirtualize whenever static analysis proves a unique concrete target.
+
+Acceptance testing must verify at least six scenarios beyond bare vtable lookup:
+
+1. Environment-free dynamic method calls;
+2. Dynamic calls sharing an outer-scope runtime dependency;
+3. Escape rejection for borrowed pointer-based dynamic views;
+4. `Self`-return re-encapsulation with local-slot cleanup;
+5. Rejection of mixing distinct hidden `Self` parameters across two `dyn` values;
+6. Rejection of comptime-only methods as runtime dynamic dispatch entries.

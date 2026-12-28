@@ -1,10 +1,16 @@
-# 位向量模式
+# BitVector Patterns
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/control-flow/pattern-matching/bitvec.md)
 
-位向量模式按固定进制把一段连续比特拆成若干段：数字字面段、comptime 段，或「子模式 : 宽度类型」。它只匹配 `BitVec`。每一段都占据自己的宽度，绑定段不会为前一段重新命名。
+## Introduction
 
-## 语法
+A **BitVector pattern** partitions a contiguous sequence of bits into an ordered sequence of typed and constant segments using a fixed radix prefix (`0b`, `0o`, or `0x`). Each segment is either a literal bit pattern, a compile-time constant expression `<expr>`, or a width-typed sub-pattern `(pattern : expr)`.
+
+BitVector patterns match **only `BitVec` values** in ordinary value matching (with a dedicated representation-pattern contract for `enum` layouts). Every segment occupies its own distinct slice of bits from most-significant to least-significant: a binding segment consumes bits of its own and does **not** alias or rename the preceding segment.
+
+---
+
+## Grammar
 
 ```text
 bit_vec_bin_pattern -> 0b segment+
@@ -17,39 +23,134 @@ segment -> id
          | (pattern : expr)
 ```
 
-`pattern`、`expr` 同全局语法。类型位置写 `expr`。`0b` / `0o` / `0x` 选定进制；其后为一段或多段 `segment` 并置。
+`pattern` and `expr` follow Flurry's global grammar, with type expressions written as `expr`. The prefix `0b`, `0o`, or `0x` chooses binary (1 bit per digit), octal (3 bits per digit), or hexadecimal (4 bits per digit) radix for literal segments, followed by one or more juxtaposed `segment` items.
 
-## 正式定义
+---
 
-普通值匹配以 BitVec 为主语；enum 表示模式的 base type 豁免及整体宽度规则见[enum](../../type/user-defined-types/enums.md)。该豁免不使普通整数值自动取得位视图。
+## Formal Specification
 
-### 适用对象
+### Scrutinee Applicability
 
-普通值匹配的被匹配值必须是 `BitVec`，否则为**静态错误**。enum 表示模式使用其独立的 base type 规则。
+- **Ordinary value matching:** The scrutinee must have type `BitVec` (for instance, `BitVec<N>` or a value viewed via `'bitvec`). Matching a BitVector pattern against any non-`BitVec` runtime value—such as a plain integer `u32` without `'bitvec`—is a **static compile-time error**.
+- **Enum representation patterns:** `enum` declarations with `^attrs.layout.base_type(...)` use their own dedicated base-type exemption and overall width contract (see [Enums](../../type/user-defined-types/enums.md)). That exemption applies exclusively to enum representation patterns and does **not** grant ordinary integers an implicit bit view.
 
-### 段
+### Segments and Bit Order
 
-1. **字面段**：按当前进制书写的固定比特约束（例如 `10000010`、`10`）。
-2. **`<expr>`**：编译期求出的固定段约束；须能确定本段宽度与比较值。
-3. **`(pattern : expr)`**：按类型表达式给出的宽度切出一段，再对切出的值匹配内层 `pattern`（常见为绑定名）。该类型须有确定大小。
+A BitVector pattern consists of one or more segments written **from most-significant bit (MSB) on the left to least-significant bit (LSB) on the right**:
 
-整条 pattern 的总宽度为各段宽度之和，文本从最高位写到最低位。要同时绑定并约束一段，应在该绑定上使用内层模式或 guard，而不是再并置一份同宽字面段。位序、宽度与存储字节序的关系见[BitVec 代数](../../program-synthesis/bitvec-algebra.md#宽度顺序与表示)。
+1. **Literal segment (`integer` / `id`):** A fixed bit constraint interpreted in the pattern's radix (`0b`, `0o`, or `0x`)—for example, `10000010` or `10` in binary, or `FF` in hexadecimal. Each digit contributes `1`, `3`, or `4` bits respectively.
+2. **Compile-time segment (`<expr>`):** A fixed bit constraint computed at compile time. Both the segment's exact bit width and its expected bit value must be statically determined.
+3. **Typed sub-pattern segment (`(pattern : expr)`):** Slices out a sub-range of bits whose width is given by the type expression `expr` (which must have a statically known size/width), and then matches that sliced value against the inner `pattern` (most commonly a binding identifier or wildcard `_`).
 
-### Base type 与宽度
+#### Width Sum and Binding Rules
 
-参与此类布局的类型须通过官方属性 `^attrs.layout.base_type(...)` 声明 base type（见 [属性系统](../../comptime/attribute.md) 与 [官方属性键集中规范](../../comptime/official-attribute-keys.md)）。Base type 的宽度是对齐基准。
+- The **total width** of a BitVector pattern is the exact sum of the widths of all its segments.
+- Because every segment consumes its own contiguous bit slice, to **both bind and constrain** the same bit field, either nest a constraining inner pattern inside `(pattern : expr)` or attach an `if` guard to the arm—do **not** juxtapose a second literal segment of the same width alongside the binding segment.
+- For the exact specification of bit numbering, width algebra, and memory byte-order mapping, see [BitVec Algebra and Program Synthesis](../../program-synthesis/bitvec-algebra.md).
 
-- 整段 pattern 必须与适用的对齐约束在宽度上对齐。
-- **未启用跨元素**时：pattern 总宽度必须**等于** base type 宽度。
-- **启用跨元素**时：一个逻辑值可跨越多个 base 元素；总宽度须与该逻辑布局对齐（由 `^attrs.layout.dst` 属性声明；见下节示例）。
+### Base Type, Width Alignment, and Cross-Element Matching
 
-### 与运算的边界
+Types participating in BitVector representation layouts declare their base element type via the official attribute `^attrs.layout.base_type(...)` (see [Attribute System](../../comptime/attribute.md) and [Official Attribute Keys Specification](../../comptime/official-attribute-keys.md)). The bit width of the declared base type serves as the alignment unit:
 
-本章定义分段匹配。值的连接、逐位组合、切片、回写与转换见[BitVec 代数与程序合成](../../program-synthesis/bitvec-algebra.md)。跨元素匹配允许一个逻辑值占用多个 base 元素，消费该类型提供的布局与读取契约。
+- Every BitVector pattern must align in total bit width with the applicable layout constraint.
+- **Single-element mode (cross-element disabled):** The total bit width of the pattern must be **strictly equal** to the base type's width (or the matched `BitVec<W>` width `W`).
+- **Cross-element mode (enabled via `^attrs.layout.dst`):** A single logical value (such as a variable-length UTF-8 code point or variable-width instruction encoding) may span multiple contiguous base elements. Each variant's total bit width must align with that logical multi-element layout (a positive multiple of the base type's width as declared by `^attrs.layout.dst`).
 
-## 常见示例
+### Boundary with `BitVec` Operations
 
-### 取反、替代模式与候选绑定
+This chapter specifies **segmented bit matching**. Value-level `BitVec` operations—concatenation (`++`), bitwise `and` / `or` / `not`, slicing, slice write-back, type conversions, and lowering synthesis—are specified in [BitVec Algebra and Program Synthesis](../../program-synthesis/bitvec-algebra.md). Cross-element matching consumes the layout and multi-element reading contract provided by the declaring type.
+
+---
+
+### Radix Width Rules and Segment Width Calculation
+
+Each literal segment's bit width is determined strictly by the pattern's leading radix prefix and the exact number of digits in that segment:
+
+| Prefix | Radix | Bits per Digit | Valid Digits | Example Segment | Resulting Width |
+|--------|-------|----------------|--------------|-----------------|-----------------|
+| `0b` | Binary | `1` | `0`–`1` | `10110` | `5` bits |
+| `0o` | Octal | `3` | `0`–`7` | `75` | `6` bits |
+| `0x` | Hexadecimal | `4` | `0`–`9`, `a`–`f`, `A`–`F` | `A3` | `8` bits |
+
+For non-literal segments:
+- **`<expr>`:** Width is the compile-time bit width of the `BitVec` (or fixed-width) value produced by `expr`.
+- **`(pattern : expr)`:** Width is the statically determined bit width of the type expression `expr` (for example, `u1` contributes `1` bit, `u8` contributes `8` bits, `BitVec<23>` contributes `23` bits).
+
+#### Step-by-Step Layout Walkthrough
+
+Consider an 8-bit packet header matched in binary:
+
+```flurry
+-- Bits numbered from MSB (left, bit 7) down to LSB (right, bit 0):
+--   bits 7..5 : literal `101`        (3 bits)
+--   bits 4..3 : (flags: BitVec<2>)   (2 bits)
+--   bits 2..0 : (kind: BitVec<3>)    (3 bits)
+--   Total     : 3 + 2 + 3 = 8 bits
+fn decode_header(hdr: BitVec<8>) -> ?Tuple<BitVec<2>, BitVec<3>> {
+    hdr match {
+        0b101 (flags: BitVec<2>) (kind: BitVec<3>) => (flags, kind),
+        _ => null,
+    }
+}
+```
+
+When `hdr` is `0b101_10_011`:
+1. The high 3 bits (`101`) match the literal segment `101`.
+2. The next 2 bits (`10`) are sliced out and bound to `flags: BitVec<2>`.
+3. The lowest 3 bits (`011`) are sliced out and bound to `kind: BitVec<3>`.
+
+If instead the scrutinee were `BitVec<16>`, the exact same 8-bit pattern would be **statically rejected** because total width `8 != 16`.
+
+#### Explicit Rejection Cases
+
+The following patterns are compile-time errors under Flurry's BitVector rules:
+
+```flurry
+-- Rejected 1: ordinary integer scrutinee without 'bitvec
+fn bad_subject(raw: u8) -> bool {
+    raw match {
+        0b1010_0000 => true, -- static error: scrutinee must be BitVec, not u8
+        _ => false,
+    }
+}
+
+-- Rejected 2: total width mismatch (4 + 3 = 7 != 8)
+fn bad_width(bits: BitVec<8>) -> bool {
+    bits match {
+        0b1010 (_: BitVec<3>) => true, -- static error: width 7 does not match BitVec<8>
+        _ => false,
+    }
+}
+
+-- Rejected 3: juxtaposed binding segment does NOT rename the prior literal segment
+-- `0b1010 (hi: BitVec<4>)` consumes 4 + 4 = 8 bits total, not 4 bits!
+fn wrong_aliasing(bits: BitVec<4>) -> BitVec<4> {
+    bits match {
+        0b1010 (hi: BitVec<4>) => hi, -- static error: total width is 8, not 4
+        _ => 0,
+    }
+}
+
+-- Valid way to both bind and constrain the same 4-bit slice:
+fn bind_and_constrain(bits: BitVec<4>) -> ?BitVec<4> {
+    bits match {
+        0b(hi: BitVec<4>) if hi == 0b1010 => hi,
+        _ => null,
+    }
+}
+
+-- Rejected 4: non-const / runtime width in typed segment
+-- fn dynamic_width(bits: BitVec<8>, n: usize) { ... 0b(_: BitVec<n>) ... }
+-- static error: segment width must be statically determined
+```
+
+---
+
+## Common Examples
+
+### Negation, `or` Alternatives, and Candidate Bindings
+
+BitVector patterns compose directly with pattern negation (`not`), alternative patterns (`or`), and exhaustiveness/coverage proofs:
 
 ```flurry
 typealias Bits = BitVec<4>;
@@ -70,9 +171,22 @@ fn selected_segment(value: Bits) -> Tail {
 }
 ```
 
-`outside_prefix` 排除二进制 `1000` 至 `1011`，两个分支共同覆盖全部四位值。`selected_segment` 的两个候选分别从高两位和低两位取得 part；按源码顺序选择第一个成功候选。位段检查使用内部的候选局部主语观察，只导出显式声明的位段绑定，不要求不同候选的内部临时绑定相同。
+How these two examples work:
 
-这些位约束也可嵌在结构体或 enum 模式中参与取反和覆盖证明。求补前必须取得精确的位约束区域；未知 guard 只能提供保守的正向覆盖信息，不能反转成补集证据。零宽和跨机器字宽度继续使用 BitVec 自身的宽度，不能截断成机器整数。聚合主语的 Copy 和清理检查仍独立进行。
+- In `outside_prefix`, `not (0b10 (_: Tail))` excludes the four 4-bit values `0b1000` through `0b1011`; together, the two arms exhaustively cover all 16 possible values of `BitVec<4>`.
+- In `selected_segment`, the first alternative extracts `part` from the high two bits when the low two bits are `11`, and the second alternative extracts `part` from the low two bits when the high two bits are `00`. Alternatives are tested in source order, selecting the **first** matching candidate.
+- Segment checks observe candidate-local subjects internally and export **only explicitly declared bindings** (`part`); internal anonymous/temporary segment bindings need not coincide across alternatives.
+
+#### Nesting, Precision, and Width Boundaries
+
+- BitVector constraints may be embedded inside `struct` and `enum` patterns and still participate fully in negation (`not`) and exhaustiveness proofs.
+- Computing a pattern complement (`not ...`) requires an **exact** bit-constraint region; an unknown guard provides only conservative positive coverage information and **cannot** be inverted into complement evidence.
+- **Zero-width (`BitVec<0>`) and multi-word (`BitVec<128>`, `BitVec<256>`, etc.) bit vectors** always preserve their exact `BitVec` width and are never truncated to machine-word integers.
+- `Copy` and drop checking on aggregate scrutinees remain independent of bit-level coverage analysis.
+
+---
+
+### Decoding IEEE 754 `f32` via `'bitvec`
 
 ```flurry
 use std.prelude.*;
@@ -94,9 +208,15 @@ test {
 }
 ```
 
-输出 `sign: 0, exponent: 130, mantissa: 5898240`，随后输出 finite。每个模式的宽度都是 1+8+23=32。第一个模式绑定三个字段，再由 guard 检查其值；分类模式直接固定八位指数，不再重复添加指数绑定段。
+Execution prints `sign: 0, exponent: 130, mantissa: 5898240`, followed by `finite`. Every pattern totals `1 + 8 + 23 = 32` bits:
+- The first pattern binds all three fields (`sign`, `exponent`, `mantissa`) and checks their values in the guard.
+- The classification `match` fixes the 8-bit exponent directly as the literal segment `11111111` rather than repeating an exponent binding segment.
 
-跨元素（base / DST 等用 `^attrs.layout.*` 属性声明；变体右侧为 bitvec pattern）：
+---
+
+### Cross-Element Layout: UTF-8 Code Points
+
+Using `^attrs.layout.base_type(u8)`, `^attrs.layout.discrete_tag`, and `^attrs.layout.dst`, an `enum` can specify variable-length multi-byte encodings directly as BitVector patterns:
 
 ```flurry
 use std.prelude.*;
@@ -105,29 +225,58 @@ use std.prelude.*;
 ^attrs.layout.discrete_tag
 ^attrs.layout.dst
 enum Utf8CodePoint {
-    one: 0b0(ascii_char: BitVec<7>),
-    two: 0b110(ys: BitVec<5>) 10(zs: BitVec<6>),
+    one:   0b0(ascii_char: BitVec<7>),
+    two:   0b110(ys: BitVec<5>) 10(zs: BitVec<6>),
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
-    four: 0b11110(ws: BitVec<3>) 10(xs: BitVec<6>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
+    four:  0b11110(ws: BitVec<3>) 10(xs: BitVec<6>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
 }
 ```
 
+Each variant aligns cleanly to a multiple of `u8` (8, 16, 24, and 32 bits respectively), allowing direct decoding without manual shifting or masking:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+| Variant | Leading Tag Bits | Payload Segments | Total Width | Base `u8` Elements |
+|---------|------------------|------------------|-------------|--------------------|
+| `one` | `0` (1 bit) | `ascii_char: BitVec<7>` | 8 bits | 1 byte |
+| `two` | `110` + `10` (5 bits) | `ys: BitVec<5>`, `zs: BitVec<6>` | 16 bits | 2 bytes |
+| `three` | `1110` + `10` + `10` (8 bits) | `xs: BitVec<4>`, `ys: BitVec<6>`, `zs: BitVec<6>` | 24 bits | 3 bytes |
+| `four` | `11110` + `10` + `10` + `10` (11 bits) | `ws: BitVec<3>`, `xs`/`ys`/`zs: BitVec<6>` | 32 bits | 4 bytes |
 
-C / C++ / Rust / Zig 没有与「`0b`/`0o`/`0x` + 多段并置、按宽度切开并绑定」直接对应的模式语法。常见做法是：
+### Compile-Time Segment (`<expr>`) Example
 
-| 语言侧常见手段 | 与 Flurry 的对照 |
-|----------------|------------------|
-| C/C++：结构体位域，或手写移位 / 掩码 | 位域是字段布局，不是 `match`/`is` 上的模式；掩码散落在表达式里 |
-| Rust：对整数 `match`、或 crate 级 bitfield | 标准匹配不按比特段切开绑定；位操作仍多是掩码 |
-| Zig：`packed struct`、`@bitCast` 等 | 按字段/重解释取值，不是进制前缀的分段 pattern |
+When a fixed protocol prefix or magic nibble is shared across encoders and decoders, compute it once as a compile-time `BitVec` constant and splice it into patterns with `<expr>`:
 
-Flurry 把分段约束写在 **pattern** 里（字面段、`<expr>`、`(pattern : expr)`），并在属性声明的 base / 跨元素布局上做宽度对齐检查。
+```flurry
+const MAGIC_PREFIX: BitVec<4> = 0b1010;
 
-## guard 中的局部计算
+fn parse_tagged_nibble(byte: BitVec<8>) -> ?BitVec<4> {
+    byte match {
+        0b <MAGIC_PREFIX> (payload: BitVec<4>) => payload,
+        _ => null,
+    }
+}
+```
 
-guard 可以保存主语的切片视图和布尔匹配结果，再更新块内变量。先前保存的值不会随变量更新而改变：
+Because `MAGIC_PREFIX` has statically known width `4` and constant value `0b1010`, the pattern's total width is `4 + 4 = 8` bits, matching `BitVec<8>` cleanly and participating directly in exhaustiveness and synthesis.
+
+---
+
+## Key Differences from Rust, Zig, C, and C++
+
+C, C++, Rust, and Zig do not provide a built-in pattern syntax combining radix prefixes (`0b`/`0o`/`0x`) with juxtaposed width-typed binding segments inside `match` / `is`:
+
+| Ecosystem Approach | Comparison with Flurry |
+|--------------------|------------------------|
+| **C / C++:** Struct bitfields, or manual shifts and masks | Bitfields describe struct layout rather than `match`/`is` patterns; masking logic is scattered across expressions |
+| **Rust:** Integer `match` arms, or external bitfield crates | Built-in `match` does not slice and bind arbitrary bit segments directly; bit extraction typically relies on shifts/masks or macros |
+| **Zig:** `packed struct`, `@bitCast` | Extracts fields via type reinterpretation rather than radix-prefixed segmented patterns with exhaustiveness proofs |
+
+Flurry expresses bit-level constraints directly in the **pattern language** (literal segments, `<expr>`, `(pattern : expr)`) and verifies width alignment against declared base-type and cross-element layout attributes.
+
+---
+
+## Local Computation in Guards and Coverage Analysis
+
+Pattern guards on `BitVec` arms may compute locally using slice views, boolean match results, and mutable local bindings. Values previously saved into immutable bindings are unaffected when a mutable local variable is subsequently reassigned:
 
 ```flurry
 fn selected(bits: BitVec<4>) -> bool {
@@ -146,31 +295,59 @@ fn selected(bits: BitVec<4>) -> bool {
 }
 ```
 
-这里只接纳 `0b1001`。覆盖分析保留切片位置、保存时的布尔条件与后续分支范围；这些条件可以参与取反和布尔等值比较，也适用于零宽和跨机器字的 BitVec。分析预算耗尽或遇到未知计算时不能给出覆盖证明；外部变量和投影位置的写入不属于这里的局部赋值分析。
+In `selected`, the guard accepts **only** `0b1001`.
 
-布尔结果还可继续作为模式主语，例如 `x and (x matches 0b01) is (selected if selected)`，或者在 guard 中写 `(x matches 0b01) match { true => true, false => false }`。后续绑定表示这个布尔结果，而不是原位向量的某一段。匹配与 guard 都按顺序处理；guard 失败后，后续 arm 接收原主语和自己的候选作用域，不能继承失败 arm 的绑定。
+### What Coverage Analysis Tracks
 
-直接的 `==`、`!=` 也可参与覆盖分析，例如 `x == 0b1001`、`x[0..2] == x[2..4]`。切片比较按实际位位置建立关系，重叠切片不会被当成两个独立值；`x == x` 对零宽和其他宽度均成立。块内显式标为 BitVec 类型的常量可以保存、赋值并参与比较。外部未知实参、函数调用结果及超出预算的复杂位关系仍不能提供精确覆盖证据。
+1. **Slice positions and saved booleans:** Coverage analysis preserves exact bit-slice positions, saved boolean snapshots, and downstream branch ranges across negation and boolean equality comparisons, including for zero-width (`BitVec<0>`) and multi-word `BitVec` values.
+2. **Chained boolean scrutinees:** Boolean results may themselves serve as pattern subjects—for example, `x and (x matches 0b01) is (selected if selected)` or `(x matches 0b01) match { true => true, false => false }`. Bindings introduced by such a pattern denote that boolean result, not a bit slice of the original vector. Matching and guards evaluate strictly in order; when a guard fails, subsequent arms receive the original scrutinee in a fresh candidate scope and never inherit bindings from the failed arm.
+3. **Direct equality and inequality (`==`, `!=`):** Comparisons such as `x == 0b1001` or `x[0..2] == x[2..4]` contribute directly to coverage analysis:
+   - Slice comparisons relate actual bit positions, so overlapping slices are never misidentified as independent values.
+   - `x == x` holds uniformly for both zero-width and non-zero-width `BitVec` values.
+   - Local constants explicitly typed as `BitVec` inside the guard block can be stored, reassigned, and compared.
+4. **Known masks and bitwise `not`:**
+   - `(x and 0b1100) == 0b1000` precisely accepts the four 4-bit values whose top two bits are `10`; `(x or 0b0011) == 0b1011` accepts the exact same set.
+   - The analyzer tracks each bit's origin or constant value, so masked results can be sliced further, saved to locals, reassigned, or matched against bit patterns.
+   - `x == not x` is proven statically **false** for every non-zero width, and statically **true** for zero width (`BitVec<0>`).
+5. **Cross-bit combinations:** Relationships across distinct input bit ranges—such as `(x[0..2] and x[2..4]) == 0b01` or `(x[0..2] or x[2..4]) matches 0b10`—build precise per-bit true/false regions while retaining their linkage to the original input bits. Combined results may still be negated, recombined, sliced, and stored in local bindings.
 
-已知掩码和逐位取反也可保留覆盖依据。例如 `(x and 0b1100) == 0b1000` 接纳高两位为 `10` 的四个四位值；`(x or 0b0011) == 0b1011` 接纳同一集合。分析保存每一位的来源或常量，因而可以继续切片、保存到局部变量、重新赋值，以及与位模式匹配。`x == not x` 在非零宽时恒假，零宽时恒真。
+### Soundness Boundaries and Non-Short-Circuiting
 
-不同输入位之间的组合也可以建立覆盖依据，例如 `(x[0..2] and x[2..4]) == 0b01`，或 `(x[0..2] or x[2..4]) matches 0b10`。分析按结果位组合真假区域，保留它们与原输入的关联；组合结果仍可取反、继续组合、切片及保存到局部变量。关系复杂度可能随组合增长，达到分析预算时保持未知。
+- **Budget and unknown-computation fallback:** Writes to outer variables or projected memory places fall outside local assignment analysis. External unknown arguments, opaque function calls, and overly complex bit relations that exceed the analysis budget revert conservatively to `Unknown` and cannot supply a coverage proof.
+- **Strict evaluation of `BitVec` `and` / `or`:** Bitwise `and` and `or` on `BitVec` **always evaluate both operands**. Therefore, an expression such as `(unknown(x) and 0b0000) == 0b0000` **cannot** claim complete coverage merely because the masked output is constant—the region decomposition is purely a static analysis technique and neither introduces short-circuiting nor allows skipping unknown computations.
 
-BitVec 的 `and`、`or` 求值两个操作数。因此 `(unknown(x) and 0b0000) == 0b0000` 不能因结果掩码固定就获得完整覆盖证明。上述区域分解是静态分析方法，不赋予位运算运行时短路语义，也不允许忽略未知计算。
+#### Guard Coverage Matrix Summary
 
-## 运行时实现设计引导
+| Guard Expression Shape | Static Coverage Evidence? | Notes |
+|------------------------|---------------------------|-------|
+| `x == 0b1001`, `x != 0b1001` | Yes (exact) | Tracks exact bit-value constraints |
+| `x[0..2] == x[2..4]` | Yes (exact) | Preserves exact slice bit positions, including overlapping slices |
+| `(x and 0b1100) == 0b1000` | Yes (exact) | Tracks per-bit origin and constant mask results |
+| `(x or 0b0011) == 0b1011` | Yes (exact) | Equivalent region to masked `and` above |
+| `x == not x` | Yes (exact) | Proven `false` for `W > 0`, proven `true` for `BitVec<0>` |
+| `(x[0..2] and x[2..4]) == 0b01` | Yes (within budget) | Cross-bit boolean region decomposition; reverts to `Unknown` on budget exhaustion |
+| Local `var` slice/bool reassignment inside `do { ... }` | Yes (exact) | Preserves saved immutable snapshots before reassignment |
+| `(unknown(x) and 0b0000) == 0b0000` | **No (`Unknown`)** | `BitVec` `and` evaluates both operands; cannot skip `unknown(x)` |
+| Writing outer `var` or projected field in guard | **No (`Unknown` / rejected)** | Outside local assignment analysis and observation boundaries |
+| External opaque function call `check(x)` | **No (`Unknown`)** | Requires explicit fallback arm `_` |
 
-1. **输入**：`BitVec` 值、分段 pattern、由属性得到的 base 宽度与是否跨元素。
-2. **静态前置**：总宽度相对对齐约束合法；每段宽度可确定；普通值主语为 `BitVec`，enum 表示模式满足其 base type 规则。不满足则不得生成匹配代码。
-3. **匹配步骤**：从高位向低位依次切段；字面/`<expr>` 段做相等比较；`(pattern : expr)` 段将切片交给内层模式。取得某类型值时还须满足它的表示与构造契约，不能凭宽度相同绕过合法编码检查。
-4. **跨元素**：按 base 元素序列构成逻辑比特流后再切，或生成等价的多元素决策树；语义以逻辑比特布局为准。
-5. **失败**：宽度不对齐、普通值主语非 `BitVec`、段宽无法确定 → 编译期拒绝。
+---
 
-## 编译器实现引导
+## Runtime Implementation Guidance
 
-1. **字面段词法**：语法上为 `id` 或 `integer`；分析阶段溯源回源码字形，再按 `0b` / `0o` / `0x` 进制解释为固定比特约束。
-2. **解析**：`0b` / `0o` / `0x` 后接 `segment+`；`<expr>` 与 `(pattern : expr)` 进入既有表达式/模式管线。
-3. **属性**：读取 `^attrs.layout.base_type(...)` 与 `^attrs.layout.dst` 等布局属性；缺失 base type 或宽度冲突 → 诊断。
-4. **类型与宽度**：普通值主语必须是 `BitVec`，enum 表示模式按其 base type 契约检查；对 `(pattern : expr)` 检查类型有确定大小并可得到宽度；对各段宽度求和并与对齐规则比较。
-5. **降码**：生成可超优化的比较 / 掩码 / 决策树；不把具体优化算法升格为语义定义。
-6. **与枚举 / DST 布局**：跨元素匹配依赖布局属性；布局属性的完整集合在数据/枚举文档定义，本章只消费「base 宽度」与「是否跨元素」两类事实。
+1. **Inputs:** The `BitVec` scrutinee, the segmented pattern, and layout metadata (base width and cross-element flag) derived from attributes.
+2. **Static preconditions:** Total pattern width must satisfy alignment constraints; every segment width must be statically determined; ordinary scrutinees must have type `BitVec` while enum representation patterns must satisfy their base-type contract. Code generation must not proceed if any precondition fails.
+3. **Matching execution:** Slice segments sequentially from MSB to LSB. Literal and `<expr>` segments perform equality checks; `(pattern : expr)` segments pass the extracted slice to the inner pattern. Constructing a value of a typed segment (`expr`) must still uphold that type's representation and validity contract—matching bit width alone never bypasses valid-encoding checks.
+4. **Cross-element execution:** Form the logical bitstream across the sequence of base elements before slicing, or emit an equivalent multi-element decision tree; observable semantics follow the logical bit layout.
+5. **Compile-time rejections:** Width misalignment, non-`BitVec` ordinary scrutinees, and indeterminate segment widths are compile-time errors.
+
+---
+
+## Compiler Implementation Guidance
+
+1. **Literal segment lexing:** Syntactically, literal segments parse as `id` or `integer`; semantic analysis inspects the source spelling and decodes fixed bit constraints according to the leading `0b`, `0o`, or `0x` radix.
+2. **Parsing:** Match `0b` / `0o` / `0x` followed by `segment+`; delegate `<expr>` and `(pattern : expr)` to the standard expression and pattern parsers.
+3. **Attribute reading:** Query `^attrs.layout.base_type(...)` and `^attrs.layout.dst` layout attributes; emit diagnostics for missing base types or width mismatches.
+4. **Type and width checking:** Enforce `BitVec` scrutinees for ordinary value matching and base-type rules for enum representation patterns; verify that every `(pattern : expr)` target type has a statically known width; sum all segment widths and validate against the alignment rule.
+5. **Lowering:** Emit decision trees, masks, and shift/compare sequences amenable to downstream superoptimization (see [Matching Automata and BitVector Synthesis](../../program-synthesis/matching-automata.md)); never elevate a specific optimization strategy into a language-level semantic requirement.
+6. **Decoupling from enum/DST internals:** Cross-element matching consumes only two facts from the layout layer—**base width** and **cross-element enablement**—while the full layout attribute specification lives in the enum/layout chapters.

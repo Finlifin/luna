@@ -1,59 +1,96 @@
-# 模板宏
+# Template Macros
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/macro/template-macro.md)
 
-构造宏提供结构化的代码生成能力，但对于简单的重复模式，它的定义开销过大。模板宏提供更轻量的替代：把一段 token 替换为另一段 token。参数捕获的是源码片段；替换本身不执行其中的表达式。
+## Overview
 
-读懂一个模板宏，可以先把参数代入替换体，再按展开后的程序理解它。需要按语法结构处理输入时，使用[构造宏](./construction-macro.md)。
+Template macros form the lightweight, lexical tier of Flurry's **frontend syntax programmability layer**. While [Construction Macros](./construction-macro.md) compile full `comptime` Flurry programs to parse ASTs, run PEG grammars, or inspect raw text, many repetitive boilerplate patterns—generating families of tiny functions, stamping out uniform constant tables, or wrapping repeated diagnostic calls—need nothing more than local, zero-ceremony token substitution.
 
-## 语法
+Template macros solve exactly that problem with three deliberate design constraints:
 
-以下是模板宏的局部表面语法。`token*` 表示源码 token 序列，不是 Flurry 表达式列表。
+1. **Pure token-level substitution:** Parameters capture raw token sequences from the source stream without evaluating expressions or checking types during expansion.
+2. **File-local, source-order scoping:** Every template macro lives strictly inside the file where it is defined and must be defined before it is invoked, keeping local abstractions self-contained and easy to audit.
+3. **Explicit `$` call-site marker:** Every invocation begins with `$`, making lexical expansion immediately visible to readers without consulting external definitions.
+
+To understand any template macro invocation, substitute its captured argument tokens directly into the replacement body and read the resulting Flurry code. Whenever a macro needs grammar-aware parsing, AST inspection, cross-file export, or compile-time computation, use a [Construction Macro](./construction-macro.md) or [Compile-Time Computation](../comptime/index.md) instead.
+
+---
+
+## Syntax
+
+The local surface grammar for template macros is:
 
 ```text
 template_macro_definition -> define id integer { token* }
-    | define id integer ... { token* }
-    | define id(id*) { token* }
-fixed_template_call -> $id token*
-repeated_template_call -> $id token* $
-named_template_call -> $id(token*)
-template_macro_parameter -> $integer
-    | $id
+                           | define id integer ... { token* }
+                           | define id(id*) { token* }
+
+fixed_template_call       -> $id token*
+repeated_template_call    -> $id token* $
+named_template_call       -> $id(token*)
+
+template_macro_parameter  -> $integer
+                           | $id
 ```
 
-固定捕获调用中的 token 数由定义指定。重复捕获调用的末尾 `$` 是结束标记。命名参数形式以圆括号包围实参；参数名在替换体中以 `$name` 引用。
+Here `token*` denotes a raw sequence of lexical tokens, **not** a parsed Flurry expression list.
 
-宏的替换体可以包含普通语言的语法片段。替换后的字段、参数和语句分别遵循[全局语法](../grammar/syntax)及[分隔符规则](../grammar/index.md#分隔符)。
+| Form | Definition Syntax | Invocation Syntax | Parameter References | Capture Semantics |
+|---|---|---|---|---|
+| **Fixed count** | `define name N { ... }` | `$name t0 t1 ... t(N-1)` | `$0` .. `$(N-1)` | Captures the exact next `N` tokens after `$name`. |
+| **Repeated groups** | `define name N ... { ... }` | `$name g0 ... gk $` | `$0` .. `$(N-1)` | Captures tokens up to the closing `$` in consecutive groups of `N`; expands the body once per group and concatenates outputs. |
+| **Named parameters** | `define name(p0, p1, ...) { ... }` | `$name(seq0, seq1, ...)` | `$p0`, `$p1`, ... | Captures comma-separated multi-token sequences inside `(...)`, one per named parameter. |
 
-## 正式定义
+Replacement bodies may emit complete declarations, statements, expressions, or syntactic fragments. Once expanded, all resulting fields, parameters, and statements obey the [Global Grammar](../grammar/syntax) and [Grammar Style](../grammar/index.md) delimiter rules.
 
-### 可见性与捕获对象
+---
 
-模板宏只在当前文件有效，按源码顺序先定义后使用。调用显式写出 `$` 前缀。
+## Normative Semantics
 
-捕获和替换以 token 为单位，不根据类型或语法树决定参数含义。一个输入片段是否是合法表达式、声明或模式，由它展开后的使用位置检查。
+### File-Local Visibility and Source Ordering
 
-### 固定个数
+1. **Single-file scope:** Template macros are visible **only** within the source file in which they are declared. They are never exported across modules or packages (cross-module syntax extensions belong to construction macros via `@use`).
+2. **Define-before-use:** A template macro must appear lexically earlier in the file than any `$name` invocation referencing it.
+3. **Explicit call marker (`$`):** Template macro invocations always begin with `$`. Identifiers without `$` are never expanded as template macros.
 
-`define name N` 捕获调用名后紧随的 N 个 token。替换体中的 `$0` 到 `$N-1` 分别引用这些 token，编号从 0 开始。
+### Lexical Token Capture (No Premature Evaluation or Parsing)
 
-同一参数可以在替换体中出现多次；每次都插入相应 token。若展开后的程序因而多次执行某个表达式，其行为按展开后的程序决定，不能将 token 替换解释成先求值一次再复用结果。
+Template macro capture and substitution operate strictly on **lexical tokens**, prior to AST construction and type checking:
 
-### 按组重复
+- The expander does **not** check whether a captured token sequence is a valid expression, pattern, type, or declaration.
+- Syntactic and semantic validity are checked strictly **after** the substituted tokens are spliced back into the call site's surrounding grammar context.
 
-`define name N ...` 将调用中结束标记 `$` 之前的输入按每 N 个 token 一组处理。每组独立代入同一个替换体，展开结果按输入组的顺序连接。
+### Fixed-Count Capture (`define name N { ... }`)
 
-### 命名参数
+1. Captures the exact `N` tokens immediately following `$name`.
+2. Parameter references inside the replacement body are zero-indexed: `$0`, `$1`, ..., `$(N-1)`.
+3. **Multiple-substitution semantics (no implicit memoization):** A parameter such as `$0` may appear multiple times in the replacement body; each occurrence inserts a full copy of the captured token(s). If the expanded program therefore evaluates an expression multiple times, runtime behavior follows the expanded program—token substitution **never** evaluates an argument once and reuses its result.
 
-命名参数捕获对应的 token 序列，以 `$name` 代入。一个命名参数可以接收多个 token；它与固定模式中一个编号对应一个 token 的规则不同。
+### Repeated-Group Capture (`define name N ... { ... }`)
 
-### 展开结果
+1. Collects all tokens between `$name` and the mandatory terminating `$` marker.
+2. Partitions the collected tokens sequentially into fixed-size groups of `N` tokens each.
+3. Independently substitutes each group's `N` tokens into `$0` .. `$(N-1)` of the replacement body and concatenates the expanded token sequences in input group order.
+4. If the token count before `$` is not an exact multiple of `N`, or if the closing `$` terminator is missing, expansion fails with a compile error.
 
-展开结果接回调用位置继续接受语言检查。宏可以用于生成完整声明，也可以生成周围语法所需的片段；它不豁免展开结果的名称、类型或控制流规则。
+### Named-Parameter Capture (`define name(p0, p1, ...) { ... }`)
 
-## 常见示例
+1. Captures parenthesized argument lists separated by commas, mapping each parameter name to its entire captured **multi-token sequence** (respecting balanced delimiters within each argument).
+2. Substitutes `$param_name` inside the replacement body with that full token sequence.
+3. Unlike fixed-count capture—where each numbered slot `$k` binds exactly one token—a named parameter may bind an arbitrarily long token sequence (such as `1 + 2` or a compound call expression).
 
-### 两个 token 生成一个函数
+### Expansion Re-Entry and Full Semantic Checking
+
+Expanded tokens splice directly back into the lexer/parser stream at the exact call location:
+
+- A template macro may generate complete top-level items, local statements, expressions, or incomplete syntactic fragments completed by adjacent tokens at the call site.
+- Expansion **never** exempts the generated code from lexical scoping, name resolution, type checking, stage checking, purity verification, or control-flow/resource rules.
+
+---
+
+## Common Examples
+
+### Fixed-Count Capture: Generating Constant Functions from Two Tokens
 
 ```flurry
 define constant_function 2 {
@@ -66,9 +103,19 @@ $constant_function one 1
 $constant_function two 2
 ```
 
-每次调用捕获函数名和一个字面量 token。替换后分别得到返回 1 与 2 的函数。
+Each invocation captures two tokens: the function identifier (`$0`) and the return literal (`$1`). After substitution, the parser receives two ordinary functions returning `1` and `2`:
 
-### 按组生成常量
+```flurry
+fn one() -> i32 {
+    1
+}
+
+fn two() -> i32 {
+    2
+}
+```
+
+### Repeated-Group Capture: Generating a Table of Constants
 
 ```flurry
 define constants 2 ... {
@@ -78,58 +125,153 @@ define constants 2 ... {
 $constants FIRST 1 SECOND 2 THIRD 3 $
 ```
 
-三组输入分别生成三个常量声明；分号来自替换体。
+The six tokens before the closing `$` partition into three 2-token groups—`(FIRST, 1)`, `(SECOND, 2)`, and `(THIRD, 3)`—expanding into three `const` declarations whose trailing semicolons come directly from the template body:
 
-### 捕获一段 token
+```flurry
+const FIRST = 1;
+const SECOND = 2;
+const THIRD = 3;
+```
+
+### Named-Parameter Capture: Forwarding a Multi-Token Expression
 
 ```flurry
 define print_value(value) {
     println("{}", $value);
 }
 
-test {
+test print_sum {
     $print_value(1 + 2)
 }
 ```
 
-替换体把整段 `1 + 2` 放入调用参数位置。
+Here `value` captures the three-token sequence `1 + 2` and splices it verbatim into the `println` argument position.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Multiple Substitution Re-Evaluates Arguments
 
-| 对照语言 | 对应机制与区别 |
+Because template macros substitute tokens rather than values, referencing a parameter twice executes its expression twice in the expanded code:
+
+```flurry
+define add_twice(expr) {
+    ($expr) + ($expr)
+}
+
+fn demo(counter: *u32) -> u32 {
+    -- Expands to: (bump(counter)) + (bump(counter))
+    -- Calls `bump(counter)` twice at runtime; never caches the first result.
+    $add_twice(bump(counter))
+}
+```
+
+When single-evaluation semantics are required, bind the value to a `let` inside a block or write an ordinary function or `inline` function instead.
+
+### Rejected Template Macro Patterns
+
+```flurry
+-- Rejected: out-of-range parameter index `$2` in a 2-token template macro.
+-- define bad_index 2 {
+--     const $0 = $2;
+-- }
+
+-- Rejected: repeated group macro expects multiples of 2 tokens before `$`,
+-- but receives 3 tokens (`A 1 B`).
+-- $constants A 1 B $
+
+-- Rejected: missing closing `$` terminator on a repeated-group invocation.
+-- $constants A 1 B 2
+
+-- Rejected: use before definition violates source-order visibility inside the file.
+-- $late_macro 1
+-- define late_macro 1 {
+--     const X = $0;
+-- }
+
+-- Rejected: fixed-count macro expects 2 tokens, but reaches EOF after 1 token.
+-- $constant_function only_one_token
+```
+
+### Fixed-Count Single Token vs. Named Multi-Token Capture
+
+A common source of confusion when first authoring template macros is the difference between a fixed numbered slot (`$0`) and a named parameter (`$value`):
+
+```flurry
+define single_token 1 {
+    const RESULT = $0;
+}
+
+define multi_token(expr) {
+    const RESULT = $expr;
+}
+
+-- Valid: `42` is a single token.
+$single_token 42
+
+-- Subtle pitfall if written as `$single_token 1 + 2`:
+-- `$0` captures ONLY `1`, leaving `+ 2` outside the expanded declaration:
+--     const RESULT = 1; + 2   -- syntax error!
+-- Use a named parameter whenever an argument may span multiple tokens:
+$multi_token(1 + 2)
+```
+
+| Capture Kind | Tokens Captured per Parameter | Delimiter Awareness | Typical Use Case |
+|---|---|---|---|
+| `define m N { ... }` | Exactly **1** token per `$k` | None (raw next token) | Identifier + literal pairs, enum/function stubs |
+| `define m N ... { ... }` | Exactly **1** token per `$k`, repeated per group of `N` up to `$` | Terminated by closing `$` | Tables of constants, register maps, repetitive declarations |
+| `define m(p0, p1) { ... }` | Arbitrary multi-token sequence per `$pi` | Balanced `(...)`, `[...]`, `{...}` inside each comma-separated argument | Forwarding arbitrary expressions, types, or statements |
+
+### Template Macros vs. Construction Macros vs. `inline fn`
+
+| Task | Best Construct | Rationale |
+|---|---|---|
+| Generating repetitive declarations inside one file | **Template Macro** (`define`) | Minimal syntax; pure lexical expansion; zero build-script overhead. |
+| Inspecting AST structure, parsing a DSL, or exporting a macro across modules | [Construction Macro](./construction-macro.md) (`@define_macro1/2`, `^macro3/4`) | Cross-module via `@use`; grammar-aware input validation. |
+| Factoring runtime logic with single-evaluation guarantee and type safety | Ordinary `fn` / `inline fn` / `comptime fn` | Evaluates arguments once; checked at definition site; no token-duplication hazards. |
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | `macro_rules!` 的捕获可以声明 `expr`、`pat` 等语法片段种类；Flurry 模板宏捕获 token，结构化输入由构造宏处理。[Rust 声明宏](https://doc.rust-lang.org/reference/macros-by-example.html) |
-| Zig | 无对等的模板 token 替换构造；计算与参数化生成可使用 comptime。Flurry 模板宏还可以生成尚未解析的源码片段。[Zig comptime](https://ziglang.org/documentation/master/#comptime) |
-| C | 函数式预处理宏用形参替换对应实参 token；Flurry 还提供固定 token 数及按组重复的捕获形式，且调用使用显式 `$`。[C 预处理宏参数](https://gcc.gnu.org/onlinedocs/cpp/Macro-Arguments.html) |
-| C++ | `#define` 使用预处理宏替换；Flurry 的模板宏可见性限定在当前文件的源码顺序内。[C++ 宏替换](https://eel.is/c++draft/cpp.replace) |
+| Rust | `macro_rules!` captures typed syntactic fragments (`expr`, `pat`, `ty`, etc.) with hygienic matching; Flurry template macros deliberately remain lightweight raw token substitution, delegating grammar-aware and AST-typed syntax generation to [Construction Macros](./construction-macro.md). ([Rust Declarative Macros](https://doc.rust-lang.org/reference/macros-by-example.html)) |
+| Zig | Uses `comptime` for compile-time parameterization without a lexical token-template facility; Flurry template macros additionally generate arbitrary pre-parse source fragments directly in the token stream. ([Zig `comptime`](https://ziglang.org/documentation/master/#comptime)) |
+| C | Function-like `#define` macros substitute named arguments into token sequences; Flurry additionally provides fixed-token-count (`N`) and repeated-group (`N ...`) capture forms, enforces file-local visibility, and marks every invocation explicitly with `$`. ([C Macro Arguments](https://gcc.gnu.org/onlinedocs/cpp/Macro-Arguments.html)) |
+| C++ | Preprocessor `#define` macros leak across `#include` boundaries globally until `#undef`; Flurry constrains template macros strictly to single-file source-order visibility. ([C++ Macro Replacement](https://eel.is/c++draft/cpp.replace)) |
 
-## 运行时实现设计引导
+---
 
-模板宏本身没有 runtime 调用。实现应按展开后的程序执行：
+## Runtime Implementation Guidelines
 
-1. 取得已经完成宏展开与语言检查的代码。
-2. 对重复生成的表达式、声明和控制流应用普通运行时语义。
-3. 仅在普通优化规则允许时合并重复计算；不能因为几段代码来自同一个宏参数就认定其结果可复用。
+Template macros have **zero runtime representation** and **no runtime call mechanism**. Generated binaries execute exclusively the fully expanded program:
 
-不变量：捕获 token 不捕获表达式的运行时结果。运行时成本由展开代码决定，不由宏调用看起来有几个参数决定。
+1. Obtain the source code after template expansion, parsing, semantic checking, and instantiation complete.
+2. Apply standard runtime semantics to every duplicated expression, declaration, and control-flow construct emitted by expansion.
+3. Merge or eliminate duplicate computations **only** when ordinary semantics-preserving optimizer rules (such as runtime purity `P3`/`P4` and common subexpression elimination) justify it—never assume two expressions share a value simply because they expanded from the same macro parameter.
 
-## 编译器实现引导
+**Runtime Invariant:** Capturing tokens never captures a runtime value. Actual runtime cost is determined strictly by the expanded code, not by how compact the macro call looks in source.
 
-### 词法展开接口
+---
 
-模板展开接入词法阶段，对源码按顺序维护文件内宏环境。
+## Compiler Implementation Guidelines
 
-1. 遇到定义，记录捕获形式、参数描述和替换体 token。
-2. 遇到调用，使用调用前已建立的宏环境解析宏名。
-3. 固定形式取得规定数量的 token；重复形式收集到结束 `$` 并按组切分；命名形式建立参数到 token 序列的映射。
-4. 按替换体顺序插入普通 token 与参数 token，重复形式逐组连接结果。
-5. 将展开结果交回前端，并保留调用位置、定义位置和参数来源，供后续诊断使用。
+### Lexical Expansion Interface
 
-参数引用必须落在捕获描述内。输入不足、不能完成分组或缺少所需结束标记时，不能以未初始化参数继续展开。
+Template macro expansion executes as a pass coupled to the lexical/token stream, maintaining a file-local macro environment strictly in source order:
 
-### 替换算法
+1. **Definition registration:** On encountering `define`, validate the header form (`N`, `N ...`, or `(id*)`), verify every `$k` / `$name` reference inside `{ ... }` exists in the declared parameter set, and record the capture descriptor and body token slice in the current file's macro table.
+2. **Invocation lookup:** On encountering `$id`, look up `id` strictly in the macro table populated *prior* to the invocation. Undefined names fail immediately.
+3. **Argument capture:**
+   - **Fixed count (`N`):** Consume exactly `N` tokens following `$id`. Fail if EOF is reached before `N` tokens are collected.
+   - **Repeated groups (`N ...`):** Collect tokens until the matching closing `$`, then partition into groups of `N`. Fail on missing `$` or a non-zero remainder `count % N != 0`.
+   - **Named parameters (`(id*)`):** Parse balanced parenthesized comma-separated token sequences matching the declared arity, binding each parameter name to its token slice.
+4. **Substitution and concatenation:** Walk the replacement body in order, splicing captured token slices at parameter references; for repeated-group macros, repeat per group and concatenate results sequentially.
+5. **Provenance-preserving re-injection:** Emit the expanded token sequence back to the frontend with dual source-span provenance linking the call site, macro definition, and originating argument tokens so downstream syntax and type diagnostics point accurately to both locations.
 
-前置条件：当前调用的参数捕获已完成；替换体中的每个参数引用都有对应输入。
+Every failure boundary—out-of-range parameter references, truncated input, incomplete group remainder, arity mismatch, or missing `$` terminator—must abort expansion cleanly without ever substituting uninitialized parameters.
+
+### Substitution Algorithm and Budget Accounting
+
+**Preconditions:** Argument capture has succeeded, and every parameter reference in `body` maps to a captured token slice in `captured`.
 
 ```text
 substitute(body, captured):
@@ -142,6 +284,17 @@ substitute(body, captured):
     return output
 ```
 
-算法不求值、不按类型改写插入片段。单次替换的时间由替换体遍历和实际输出长度决定；输出 E 个 token 至少需要 O(E) 的物化成本。重复与后续展开都应计入总输出，不能只按原始输入长度声称整个宏处理线性。
+- **Pure syntactic copy:** `substitute` neither evaluates expressions nor rewrites tokens based on types.
+- **Complexity:** A single substitution takes time proportional to scanning `body` plus materializing the output token count $E$, requiring at least $O(E)$ time and space. Repeated groups and nested expansions compound total emitted tokens; implementations must never assume expansion is linear in raw input length.
+- **Resource budgets and clean failure:** Maintain explicit token-count and nesting-depth budgets across expansion chains. If a budget is exceeded, emit a diagnostic reporting the expansion chain and abort—never commit a truncated token stream to the parser as if expansion succeeded.
 
-实现应为展开过程保留资源计数与可诊断的失败路径。遇到资源耗尽，报告展开链中的相关位置；不能把截断的 token 序列当作成功结果提交。
+#### Worked Trace of `substitute` on a Repeated-Group Invocation
+
+For `$constants FIRST 1 SECOND 2 $` with `define constants 2 ... { const $0 = $1; }`:
+
+| Group | Captured Map | Output Tokens Emitted | Provenance Attached |
+|---|---|---|---|
+| 1 | `{ $0 -> [FIRST], $1 -> [1] }` | `const`, `FIRST`, `=`, `1`, `;` | `const`/`=`/`;` -> macro body; `FIRST`/`1` -> call-site group 1 |
+| 2 | `{ $0 -> [SECOND], $1 -> [2] }` | `const`, `SECOND`, `=`, `2`, `;` | `const`/`=`/`;` -> macro body; `SECOND`/`2` -> call-site group 2 |
+
+Concatenating both groups yields the 10-token sequence re-injected into the parser stream with exact dual-span provenance for downstream diagnostics.

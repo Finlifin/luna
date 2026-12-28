@@ -1,6 +1,6 @@
 # Silver 组件动画
 
-在已有节点上调用 `.motion(...)`，整棵子树共用一个合成层。布局决定尺寸，样式决定外观，动画只描述姿态和过渡。工具栏示例见 `tmp/demos/csv_editor/src/editor/layout.fl`。
+在已有节点上调用 `.motion(...)`，整棵子树共用一个合成层。布局决定尺寸，样式决定外观，动画只描述姿态和过渡。工具栏示例见 `demos/silver/csv_editor/src/editor/layout.fl`。
 
 ```flurry
 use silver_gui.{Motion, Pose, UiNode, button, theme_ctx}

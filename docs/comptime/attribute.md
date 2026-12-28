@@ -1,46 +1,71 @@
-# 属性系统
+# Attribute System
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/attribute.md)
 
-属性把编译时信息附着到代码元素上。读取这些信息的编译器功能或工具，按相应契约决定怎样处理该元素。
+## Overview
 
-属性表达式计算出的是元数据。某个键是否影响布局、诊断或生成代码，由使用这个键的功能定义。
+Flurry's attribute system attaches compile-time metadata—represented as typed `meta.Object` values—to declarations, parameters, statements, match arms, and modules. Rather than inventing a bespoke mini-language of opaque pragma strings or untyped token lists for each compiler feature, Flurry builds attributes directly on its compile-time expression evaluator and normal lexical name resolution.
 
-## 语法
+Two architectural principles keep the attribute system clean and composable:
 
-`expr`、`definition`、`statement`、`parameter` 与分支产生式沿用[全局语法](../grammar/syntax)。以下是属性相关的局部形式：
+1. **Uniform metadata carrier (`meta.Object`):** Every prefix attribute `^expr` evaluates `expr` at compile time to a `meta.Object` carrying key-value entries.
+2. **Separation of representation from interpretation:** Constructing or attaching a `meta.Object` with a given key never grants layout, ABI, or code-transformation power by itself. Each compiler pass, built-in package, or reflection consumer explicitly defines which keys it reads, where those keys are permitted, what value types they must hold, and what diagnostics fire on violation.
+
+---
+
+## Syntax
+
+Non-terminals `expr`, `definition`, `statement`, `parameter`, `condition_arm`, and `case_arm` reuse the [Global Grammar](../grammar/syntax). The local attribute productions are:
 
 ```text
-attribute -> ^expr
-multi_element -> base_element
-    | ^expr multi_element
-attributed_definition -> ^expr definition
-attributed_statement -> ^expr statement
-attributed_parameter -> ^expr parameter
+attribute                -> ^expr
+multi_element            -> base_element
+                          | ^expr multi_element
+attributed_definition    -> ^expr definition
+attributed_statement     -> ^expr statement
+attributed_parameter     -> ^expr parameter
 attributed_condition_arm -> ^expr condition_arm
-attributed_case_arm -> ^expr case_arm
-property -> id: expr
-configuration -> .id expr
+attributed_case_arm      -> ^expr case_arm
+property                 -> id: expr
+configuration            -> .id expr
 ```
 
-属性表达式可使用对象表达式，例如 `^{ some_attr: 1 }`。多个前缀属性依次写在被修饰的元素之前。
+Syntactic notes:
 
-对象表达式在 AST lowering 中进入专用 HIR Object 节点，并在 comptime 阶段完成类型检查与求值。普通项与命名项按源码次序求值一次，嵌套对象和重复键保留原结构；前端不因存储方便而提前分组、合并或重排这些项。条目中的控制转移会立即传播，不执行后续条目。
+- **Prefix attribute chains (`^expr`):** Any expression evaluating at compile time to `meta.Object` may follow `^`, including object literals (`^{ some_attr: 1 }`), constants (`^attrs.packed.byte`), or `pure comptime fn` constructors (`^attrs.abi(.c)`). Multiple prefix attributes are stacked sequentially before the target element.
+- **Recursive `multi_element` lists:** `multi_element` is a grammar metanotation for comma- or newline-delimited element lists (such as struct fields, enum variants, parameters, and match arms) where each `base_element` accepts an arbitrary-length chain of `^expr` prefixes. Nested lists apply this rule independently with no fixed prefix depth limit; every prefix in the chain attaches to the single immediately following element, not to the enclosing list. This rule does **not** add attribute syntax to arbitrary internal expression operands or raw token streams. Exact parsing boundaries and argument-list examples appear in [Syntax and HIR](../compilation/syntax-and-hir.md).
+- **`property` vs. `configuration`:**
+  - `property` (`id: expr`) is a named entry inside an object literal or extended call.
+  - `configuration` (`.id expr`) appears inside a definition body or module scope to encode **user-defined metadata keys** on that enclosing definition (for example `.codec_version 2`). All **official Flurry compiler attributes** (layout, ABI, purity, effect strategy, pipeline projection, etc.) attach exclusively via `^attrs.*` wrappers—never via `.id expr` configuration or bare-key objects (see [Official Attribute Key Registry](./official-attribute-keys.md)).
+- **Delimiters:** Commas between fields, parameters, and list items follow [Grammar Style](../grammar/index.md).
 
-`meta.Object`（编译器内置对象类型）用于 comptime 函数接口，不能用于 runtime 数据接口。模块与局部常量可以保存由可物化条目构成的 `meta.Object`，条目保留各自的类型和值，避免从载荷反推类型而丢失身份。由可冻结条目构成的 `meta.Object` 支持 normal-form 输入编码，保留条目顺序、键、原始 `Type` 与值；活动引用等不可冻结值不能进入冻结输入。
+---
 
-下面的函数只构造元数据，不附着属性：
+## Normative Semantics
+
+### Object Expressions and `meta.Object`
+
+Object literals (`{ key: value, ... }`) are first-class compile-time expressions:
+
+1. **Dedicated HIR node and exact source preservation:** During AST lowering, object expressions become dedicated HIR `Object` nodes and are type-checked and evaluated at `comptime`. Both positional and named entries evaluate **exactly once in source order**. Nested objects and duplicate keys are preserved verbatim—the frontend never groups, merges, deduplicates, or reorders object entries merely for storage convenience.
+2. **Immediate control-transfer propagation:** If an entry's expression executes a control transfer (such as `return`), it propagates immediately without evaluating subsequent entries.
+3. **Comptime-only interface type:** `meta.Object` is a built-in compile-time type usable in `comptime` function signatures and constants, and **cannot** appear in runtime data interfaces.
+4. **Constant materialization and normal-form input freezing:**
+   - Module-level and local `const` declarations may store `meta.Object` values composed of materializable entries. Each entry preserves its exact original type and value—avoiding any loss of type identity (including opaque normal-form heads inside `Type` entries) by never reconstructing types backward from payloads.
+   - A `meta.Object` composed of freezable entries may serve as a normal-form head input, preserving entry order, keys, original `Type`s, and values. Non-freezable values (such as active `comptime` value references) are rejected from frozen inputs.
+
+Constructing a `meta.Object` does not attach attributes or merge duplicate keys:
 
 ```flurry
 comptime fn metadata() -> meta.Object {
-    let result = { enabled: true, nested: { checked: false }, enabled: false };
+    let result = {
+        enabled: true,
+        nested: { checked: false },
+        enabled: false,
+    };
     result
 }
-```
 
-结果保留两个 `enabled` 条目。属性合并属于后续消费步骤，不能在对象构造时提前执行。
-
-```flurry
 const DEFAULT_METADATA = metadata();
 
 comptime fn reused_metadata() -> meta.Object {
@@ -49,51 +74,148 @@ comptime fn reused_metadata() -> meta.Object {
 }
 ```
 
-常量物化保留条目自己的类型，包括以 `Type` 为值的条目中的 normal-form 头；不会把该类型函数的返回体当作类型身份。
+In `metadata()`, the returned object preserves **both** `enabled` entries in order. Key overriding happens only during attribute attachment/merging, never prematurely during object construction. In `reused_metadata()`, materializing `DEFAULT_METADATA` preserves every entry's original type, including any normal-form `Type` head without unfolding its body.
 
-multi_element 是语法元素列表的通用元记号，base_element 为该列表原本允许的元素。前缀可递归嵌套；这不为任意内部操作数或原始 token 序列增加属性语法。
+#### Object Preservation vs. Attribute Merging Comparison
 
-`property` 是对象或扩展调用中的命名项。`configuration`（`.id expr`）写在定义作用域内部，为所属定义编码**用户自定义元数据键**（例如 `.my_tag true`）；所有 Flurry 官方属性（布局、ABI、纯度、效应策略等）一律通过 `^attrs.*` 包装接口附着，不再使用 `.id expr` 或裸键对象（见[官方属性键集中规范](./official-attribute-keys.md)）。字段、参数和一般项之间的逗号，遵循[语法风格](../grammar/index.md#分隔符)。
+| Aspect | `meta.Object` Literal Evaluation | Attribute Attachment / Merging |
+|---|---|---|
+| Duplicate keys (`{ a: 1, a: 2 }`) | **Preserved verbatim** in source order as two entries. | Later entry / outer prefix attribute overwrites earlier value for key `a`. |
+| Entry evaluation order | Strictly source order, once per entry; early `return` aborts remaining entries. | Each attribute expression evaluates to a `meta.Object`; objects merge innermost-to-outermost. |
+| Nested objects | Preserved verbatim without flattening or key-sorting. | Merged at top-level key granularity (unless a specific consumer defines deep semantics). |
+| Type identity of entries | Preserves exact original `Type` (including opaque normal-form heads) and value. | Consumer reads typed entries and validates them against its own key contract. |
+| Normal-form input freezing | Supported whenever every entry is freezable; rejects active `comptime` value references. | Not applicable to non-freezable runtime values. |
 
-## 正式定义
+```flurry
+pure comptime fn Tag<T: Type> -> Type {
+    T
+}
 
-### 属性的值与目标
+-- `meta.Object` carrying a normal-form `Type` entry preserves `Tag<u32>`
+-- as an opaque normal-form head across constant materialization.
+const SCHEMA_META: meta.Object = {
+    schema_type: Tag<u32>,
+    version: 1,
+};
 
-`^` 后的表达式在 comptime 求值，结果必须为 `Object`。对象中的键和值构成附着到目标代码元素的属性；不能以运行时才取得的值代替所需的编译时结果。
+-- Freezable `meta.Object` used directly as a normal-form head input.
+pure comptime fn AnnotatedType<info: meta.Object> -> Type {
+    u32
+}
 
-属性可以修饰定义、语句、参数和分支等代码元素。前缀属性属于被修饰的元素；configuration 属于容纳它的定义，不属于紧随其后的字段或成员。
+typealias VersionedU32 = AnnotatedType<SCHEMA_META>;
+```
 
-以 multi 规则解析的列表在每个元素前接受属性链，嵌套列表独立应用此规则；没有固定的属性前缀层数上限。每层仍修饰同一个紧随元素，而非整份列表。具体解析边界和实参示例见[源码准备、解析与 HIR](../compilation/syntax-and-hir.md)。
+### Evaluation, Targets, and Normal Lexical Scoping
 
-前端为定义、函数参数、struct 字段、enum variant（含子 enum）及 record variant 字段上的多层前缀属性保留结构化 HIR 表达式、源码范围、目标定义与词法 owner，并在 HIR 中按同一目标的应用顺序记录。文件模块、嵌套模块和定义体内的 configuration 同样保留配置键、完整值表达式和所属目标；configuration 不建立字段或子定义，同一目标的内部配置先于前缀属性记录。成员属性不会误附着到其所属类型，载荷与声明顺序也不会因属性包装而丢失。表达式中的名称按原词法作用域绑定，不把 `attrs` 的拼写当作绕过名称解析的特殊指令。
+1. **Compile-time evaluation requirement:** Every expression following `^` evaluates in the `comptime` stage and must yield `meta.Object`. A runtime value cannot substitute for a required compile-time attribute result.
+2. **Target binding:**
+   - Prefix attributes (`^expr`) attach to the immediately following definition, statement, parameter, field, enum variant, or match arm.
+   - `configuration` entries (`.id expr`) attach to the **enclosing definition or module**, never to a sibling field or member written after them, and never create runtime data fields or child declarations.
+3. **Structured frontend recording:** For definitions, function parameters, struct fields, enum variants (including sub-enums), and record variant fields, the frontend records each layered prefix attribute's structured HIR expression, source span, target declaration, and lexical owner in application order. File modules, nested modules, and definition-body `configuration` entries likewise record their key, full value expression, and owner, ordered before prefix attributes on the same target. Member attributes never leak onto their enclosing type, and payload/declaration order is never disrupted by attribute wrappers.
+4. **Standard lexical name resolution:** Attribute expressions resolve names through [Scope and Paths](../code-organization/scope-and-paths.md). The built-in `attrs` package provides Flurry's official attribute constructors—referenced either by qualified path (`^attrs.abi(.c)`) or imported via `use attrs.abi;` (`^abi(.c)`). Attribute position performs **no** magic lookup bias toward `attrs`, and the spelling `attrs` is never treated as a special bypass around normal lexical scoping.
+5. **Official key governance:** All official compiler/standard-library keys carry the `__flurry_*` prefix and must be constructed through `attrs.*` wrappers rather than raw keys; see [Official Attribute Key Registry](./official-attribute-keys.md).
 
-属性表达式遵循[普通名称解析](../code-organization/scope-and-paths.md)。attrs 提供语言的属性构造接口，可以写完整路径或经 use 引入名字；属性位置不额外优先搜索 attrs。
+### Supported Attachment Targets and `multi_element` Granularity
 
-属性值的结构与属性键的含义分开：生成一个具有某个键的 Object，不会自行赋予该键布局或代码变换能力。键的接受位置、值类型和作用由相应功能的契约规定。
+Because `multi_element` applies uniformly across list-bearing grammar positions without fixed nesting depth, prefix attributes attach cleanly to both declarations and sub-declaration items:
 
-所有 Flurry 官方属性键的统一命名（`__flurry_*` 前缀）、集中登记以及“禁止裸附 key、必须经 `attrs` 包装”的规范，见[官方属性键集中规范](./official-attribute-keys.md)。
+| Target Construct | Prefix `^expr` Supported? | Internal `.id expr` Configuration Supported? | Owner Recorded in HIR |
+|---|---|---|---|
+| Top-level or nested `fn`, `struct`, `enum`, `union`, `trait`, `impl`, `typealias`, `const` | Yes (arbitrary chain) | Yes (inside body of definition/module) | Target declaration |
+| File module / directory `mod.fl` | Via enclosing `mod` declaration | Yes (file-scope `.id expr` attaches to file/directory module) | File or directory module |
+| Function parameters (`^attr x: T`) | Yes | No | Specific parameter (never leaks to enclosing `fn`) |
+| `struct` fields (`^attr field: T`) | Yes | No (`.id expr` inside `struct` attaches to the `struct`, not the next field) | Specific field (never leaks to enclosing `struct`) |
+| `enum` variants, sub-enums, and record variant fields | Yes | Yes (sub-enum body) | Specific variant or record field; declaration and payload order preserved |
+| Statements, `when` condition arms, `match` case arms | Yes | No | Specific statement or arm |
+| Arbitrary sub-expression operand (e.g., `a + ^attr b`) | **No** | No | Syntax error (`multi_element` does not extend arbitrary internal operands) |
 
-### 多个前缀属性
+Example showing member-level prefix attributes alongside definition-level configuration without cross-contamination:
 
-同一个元素上的多个前缀属性从右到左应用；纵向排列时，离元素最近的一项先应用。后应用的对象覆盖同名键的先前值，其他键保留。
+```flurry
+^attrs.layout.align(16usize)
+struct WireFrame {
+    -- Attaches to `WireFrame` itself, NOT to `header`.
+    .protocol_id 42,
 
-例如，外侧属性将 `some_attr` 设为 1、内侧设为 2，最终读取到的该键为 1。这是属性的应用顺序。
+    -- Attaches solely to the `header` field.
+    ^{ wire_role: .header }
+    header: u32,
 
-### Configuration 与属性读取
+    -- Attaches solely to the `payload` field.
+    ^{ wire_role: .payload }
+    payload: u64,
+}
+```
 
-configuration 通过键名和编译时值给所属定义提供**用户自定义元数据属性**（官方编译器属性一律通过 `^attrs.*` 前缀接口提供）。结构体中的 `.my_tag true` 将 `my_tag` 的值编码为 `true`；它本身不是一个运行时数据字段。
+Here `WireFrame'attribute` contains `__flurry_align = 16usize` (from `^attrs.layout.align(16usize)`) and `protocol_id = 42` (from `.protocol_id 42`), while `wire_role` attaches exclusively to each respective field and never appears on `WireFrame` itself.
 
-模块主体与文件作用域也可以包含 configuration：文件中的配置附着到文件模块，目录 mod.fl 中的配置附着到目录模块。见[模块属性](../code-organization/modules-and-sources.md#模块的属性)。
+### Application and Override Order
 
-同一目标同时具有 configuration 和前缀属性时，先应用 configuration，再按从内到外的顺序应用前缀属性。因此，前缀属性可以覆盖内部 configuration 提供的同名键。
+When multiple attributes target the same element, Flurry defines a strict, deterministic merge order:
 
-`target'attribute` 在 comptime 中产生目标声明的属性 Object。对于范式类型实例，查询沿其头部声明读取属性，并保留实例的类型身份。读取某个键后如何解释其值，属于该键的使用者；通用属性机制不替代相应功能对值的检查。
+| Attribute Source | Application Order | Override Behavior |
+|---|---|---|
+| Internal `configuration` (`.id expr`) | Applied **first** (in source order) | Provides base user-defined metadata keys for the enclosing definition or module. |
+| Inner prefix attributes (closest to target / rightmost) | Applied **next**, right-to-left (innermost to outermost) | Overwrites same-named keys from `configuration` or closer prefix attributes; preserves all other keys. |
+| Outermost prefix attribute (farthest from target / leftmost) | Applied **last** | Has highest precedence; its value wins for any key it defines. |
 
-与数据定义一起执行的 comptime 代码遵循 [normalization 与 instantiation](./normalization-and-instantiation.md) 的规则。属性计算、读取与其他编译时操作不能绕过已有的依赖和阶段约束。
+For example, when an outer prefix attribute sets `some_attr: 1` and an inner prefix attribute sets `some_attr: 2`, the final attribute value for `some_attr` is `1`. Likewise, if a struct body contains `.some_attr 2` and a prefix attribute sets `^{ some_attr: 1 }`, the final value is `1`.
 
-## 常见示例
+### Module Configurations and Reflection (`target'attribute`)
 
-### 指定函数 ABI
+1. **Module-level configuration:** File-scope `configuration` statements attach to the file's module; configurations inside a directory's `mod.fl` attach to the directory module. See [Modules and Sources](../code-organization/modules-and-sources.md).
+2. **Reading attributes at compile time (`target'attribute`):** Evaluating `target'attribute` at `comptime` returns the merged attribute `meta.Object` of the target declaration.
+   - For a normal-form type instance (`Head<args>`), `target'attribute` queries the attributes of `Head`'s declaration while preserving the instance's full type identity.
+   - How a retrieved key's value is interpreted belongs entirely to the consuming reflection routine or compiler pass; the generic attribute mechanism does not replace consumer-specific validation.
+3. **Phase and dependency compliance:** Any `comptime` code computing or reading attributes alongside data definitions obeys [Normalization and Instantiation](./normalization-and-instantiation.md); attribute evaluation cannot bypass dependency ordering or stage constraints.
+
+```flurry
+^{ category: .numeric }
+pure comptime fn Vector<T: Type, n: usize> -> Type {
+    T
+}
+
+typealias Vec4 = Vector<f32, 4usize>;
+
+comptime fn inspect_vector() -> bool {
+    -- Queries `Vector`'s declaration attributes while keeping `Vec4` opaque.
+    let attrs_obj = Vec4'attribute;
+    let cat = attrs_obj.get(.category, Symbol);
+    cat == .numeric
+}
+```
+
+### Step-by-Step Merge Precedence Trace
+
+Suppose a declaration carries both internal configurations and stacked prefix attributes:
+
+```flurry
+^{ tier: 1, tag: .outer }
+^{ tier: 2, owner: .middle }
+struct Layered {
+    .tier 3,
+    .owner .inner_cfg,
+    .base true,
+    value: u32,
+}
+```
+
+Tracing `merge_attributes` step by step:
+
+| Step | Source Applied | Resulting Map State |
+|---|---|---|
+| 1 | Internal configuration `.tier 3, .owner .inner_cfg, .base true` | `{ tier: 3, owner: .inner_cfg, base: true }` |
+| 2 | Innermost prefix `^{ tier: 2, owner: .middle }` | `{ tier: 2, owner: .middle, base: true }` |
+| 3 | Outermost prefix `^{ tier: 1, tag: .outer }` | `{ tier: 1, owner: .middle, base: true, tag: .outer }` |
+
+Every key defined solely by an inner layer (`base: true`, `owner: .middle`) survives intact, while conflicting keys (`tier`) take the outermost prefix value (`1`).
+
+---
+
+## Common Examples
+
+### Specifying Function ABI (`^attrs.abi(.c)`)
 
 ```flurry
 ^attrs.abi(.c)
@@ -102,13 +224,11 @@ fn identity(value: u32) -> u32 {
 }
 ```
 
-`attrs.abi(.c)` 提供函数的 C ABI 属性。函数声明和调用见[定义、调用与返回](../functions/calls-and-returns.md#函数-abi)。
+`attrs.abi` is an ordinary `pure comptime fn(name: Symbol) -> meta.Object` returning an object with the internal `__flurry_abi` key, and may be aliased via standard `use`. Elaboration verifies that the target is a `runtime` function, that the calling convention is `.c`, and that its effect row is empty. The LLVM backend generates a C-callable entry wrapper for supported concrete signatures, trapping on any unhandled control transfer at the FFI boundary (see [Definitions, Calls, and Returns](../functions/calls-and-returns.md)).
 
-该构造器是普通的 `pure comptime fn`，接收 `Symbol` 并返回含 `__flurry_abi` 键的 `meta.Object`。可以通过普通 `use` 取得别名；Elaboration 检查目标为 runtime 函数，约定为 `.c` 且效应行为空。LLVM 后端为受支持的具体签名生成 C 入口，未处理的控制转移在边界触发 trap。
+### Attaching and Reading User-Defined Metadata
 
-### 直接提供元数据
-
-以下 `some_attr` 是示意元数据键，不指定额外的运行时行为。
+The key `some_attr` below is an illustrative user metadata key carrying no built-in runtime behavior:
 
 ```flurry
 ^{ some_attr: true }
@@ -120,7 +240,7 @@ comptime {
 }
 ```
 
-### 同名键的覆盖
+### Overriding Same-Named Keys Across Prefix Attributes
 
 ```flurry
 ^{ some_attr: 1 }
@@ -128,9 +248,9 @@ comptime {
 fn annotated() {}
 ```
 
-`annotated` 的 `some_attr` 最终为 1：最近的属性先应用，外侧属性随后覆盖该键。
+The final value of `some_attr` on `annotated` is `1`: `^{ some_attr: 2 }` applies first (closest to `fn`), and `^{ some_attr: 1 }` applies afterward and overrides `some_attr`.
 
-### 覆盖定义内部的配置
+### Prefix Attribute Overriding an Internal Configuration
 
 ```flurry
 ^{ some_attr: 1 }
@@ -140,9 +260,9 @@ struct Configured {
 }
 ```
 
-`Configured` 的 `some_attr` 最终为 1：configuration 先提供值 2，前缀属性再覆盖它。
+`Configured`'s `some_attr` resolves to `1`: `.some_attr 2` applies first as internal configuration, and `^{ some_attr: 1 }` overrides it.
 
-### 使用官方布局属性（`^attrs.packed.*`）
+### Official Layout Attributes (`^attrs.packed.byte` / `^attrs.packed.bit`)
 
 ```flurry
 ^attrs.packed.byte
@@ -152,9 +272,9 @@ struct PackedPair {
 }
 ```
 
-官方布局属性通过 `^attrs.packed.byte` 或 `^attrs.packed.bit` 附着到结构体上（详见[struct](../type/user-defined-types/structs.md#紧凑布局attrspackedbyte-与-attrspackedbit)）。`first`、`second` 是其实例的数据字段；不要使用旧的 `.packed true` configuration 写法。
+Official layout attributes always use `^attrs.packed.byte` or `^attrs.packed.bit` (see [Structs](../type/user-defined-types/structs.md)); legacy `.packed true` configuration syntax is forbidden for official attributes. `first` and `second` are the struct's runtime fields.
 
-### 在定义内部配置用户自定义元数据
+### User-Defined Metadata via Internal Configuration
 
 ```flurry
 struct TaggedPair {
@@ -164,45 +284,138 @@ struct TaggedPair {
 }
 ```
 
-`.codec_version 2` 修饰 `TaggedPair`，供反射或用户派生器通过 `TaggedPair'attribute.get(.codec_version, Integer)` 读取；它本身不是运行时数据字段。
+`.codec_version 2` attaches metadata key `codec_version = 2` to `TaggedPair` for reflection or custom derivers to read via `TaggedPair'attribute.get(.codec_version, Integer)`. It adds no runtime field to `TaggedPair`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Attribute Patterns
 
-| 对照语言 | 对应机制与区别 |
+```flurry
+-- Rejected: official keys must go through `^attrs.*`, never bare objects or `.id expr`.
+-- struct BadPacked {
+--     .packed true,
+--     a: u8,
+-- }
+
+-- Rejected: attribute expression must evaluate to `meta.Object` at comptime.
+-- fn runtime_flag(x: bool) -> bool { x }
+-- ^{ enabled: runtime_flag(true) }
+-- fn bad_attr() {}
+
+-- Rejected: attribute expression returning a non-Object type (e.g., `bool`).
+-- ^true
+-- fn bad_non_object() {}
+
+-- Rejected: `^attrs.abi(.c)` requires an empty effect row on a runtime function.
+-- effect log(msg: str) -> void;
+-- ^attrs.abi(.c)
+-- fn bad_c_effect() -> #log void {
+--     log("hi")#
+-- }
+
+-- Rejected: `meta.Object` cannot cross into a runtime function's data interface.
+-- fn bad_runtime_object(info: meta.Object) -> bool {
+--     true
+-- }
+
+-- Rejected: cyclic attribute query cannot return a fabricated empty `meta.Object`.
+-- ^{ self_tag: Cyclic'attribute }
+-- struct Cyclic {
+--     value: u32,
+-- }
+```
+
+### Standard Lexical Resolution of `attrs` Constructors
+
+Because `attrs` obeys ordinary lexical scoping rather than magic attribute-position lookup, users can alias official attribute constructors cleanly via `use`—and local shadowing behaves identically to any other identifier:
+
+```flurry
+use attrs.abi as calling_conv;
+use attrs.packed.byte as byte_packed;
+
+^calling_conv(.c)
+fn exported_sum(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+^byte_packed
+struct CompactHeader {
+    kind: u8,
+    length: u16,
+}
+```
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | 内置属性常用 meta-item 形式，其中的表达式须宏展开为规定的字面量形式；Flurry 的属性表达式计算为 Object。[Rust 属性](https://doc.rust-lang.org/reference/attributes.html#meta-item-attribute-syntax) |
-| Zig | 无对等的通用 Object 属性附着机制；布局等需求使用 `packed struct` 等类型构造及编译时设施。Flurry 通过属性值把元数据交给使用者。[Zig 文档](https://ziglang.org/documentation/master/#packed-struct) |
-| C11 | 无对等的通用属性对象；实际可使用编译器扩展属性表达特定需求，例如 GCC 的类型属性。Flurry 的元数据由编译时表达式产生。[GCC 属性](https://gcc.gnu.org/onlinedocs/gcc/Attributes.html) |
-| C++ | `[[...]]` 属性的参数形式由各属性规定；Flurry 使用统一的 Object 结果承载键值，而非把每个键都定义为独立参数语法。[C++ 属性语法](https://eel.is/c++draft/dcl.attr.grammar) |
+| Rust | Built-in attributes typically use meta-item syntax whose embedded expressions must macro-expand to prescribed literal forms; Flurry attribute expressions evaluate directly as typed `comptime` expressions yielding `meta.Object`. ([Rust Attributes](https://doc.rust-lang.org/reference/attributes.html#meta-item-attribute-syntax)) |
+| Zig | Lacks a general-purpose `Object` attribute attachment mechanism, expressing layout and directives through dedicated type keywords (`packed struct`) and comptime facilities; Flurry carries metadata uniformly in `meta.Object` values consumed by passes and reflection. ([Zig `packed struct`](https://ziglang.org/documentation/master/#packed-struct)) |
+| C11 | Lacks standardized general metadata objects, relying on compiler-specific attribute extensions (such as GCC `__attribute__`); Flurry generates structured metadata from first-class compile-time expressions. ([GCC Attributes](https://gcc.gnu.org/onlinedocs/gcc/Attributes.html)) |
+| C++ | `[[...]]` attributes define bespoke argument grammars per attribute; Flurry uses a single `meta.Object` key-value result rather than inventing distinct argument syntax per key. ([C++ Attribute Grammar](https://eel.is/c++draft/dcl.attr.grammar)) |
 
-## 运行时实现设计引导
+---
 
-属性处理发生在编译时。运行时实现接收的是已经兑现相应属性契约的代码或数据表示。
+## Runtime Implementation Guidelines
 
-可按以下接口检查生成结果：
+All attribute evaluation and merging occur strictly at compile time. The runtime receives only compiled layouts, calling conventions, instructions, or static data produced by consumers that validated those attributes:
 
-1. 枚举实际影响目标程序的属性使用者，例如布局计算或分支生成。
-2. 对每个使用者取得已经验证的结果，而不是在 runtime 重新计算属性表达式。
-3. 按该使用者的契约生成布局、指令或数据；其代价与行为属于相应功能。
-4. 仅供编译期工具消费的信息，不因附着到定义就自动成为实例字段。
+1. Identify every consumer that affects target code generation (e.g., struct layout, ABI wrappers, branch hints, section placement, volatile lowering).
+2. Read the already-validated consumer results rather than re-evaluating attribute expressions at runtime.
+3. Generate target layout, instructions, and data strictly per each consumer's contract; any resulting runtime cost belongs to that feature.
+4. Metadata intended solely for compile-time tooling or reflection never silently becomes a runtime struct field or static object.
 
-不变量：属性元数据的存储不能与用户数据字段混淆。属性表达式在 comptime 中的执行，也不能被无意复制为每次运行时调用的副作用。
+**Runtime Invariants:** Attribute metadata storage must never be confused with user data fields, and compile-time evaluation of an attribute expression must never be replicated as a per-call runtime side effect.
 
-## 编译器实现引导
+---
 
-### 附着目标与值计算
+## Compiler Implementation Guidelines
 
-1. 解析 `^expr` 时记录目标代码元素及表达式；解析 configuration 时记录所属定义及键值表达式。
-2. 保留各前缀属性的嵌套次序，不能在收集时按键名排序。
-3. 依编译时求值规则取得各属性 Object；结果类型不符或求值失败时报告编译错误。
-4. 将属性对象交给合并操作，并将最终元数据提供给反射读取和属性使用者。
-5. 使用者验证自己负责的键值契约，再生成后续分析结果。诊断同时指向属性来源和使用目标。
+### Attachment, Evaluation, and Validation Pipeline
 
-configuration 与普通 property 需要保留不同的语义目标：前者写入所属定义的元数据，后者是当前对象或调用中的命名项。
+1. **Structured AST-to-HIR capture:** When parsing `^expr`, record the target element, expression, lexical owner, and span; when parsing `configuration`, record the enclosing definition/module and key-value expression. Keep `configuration` semantically distinct from `property` (definition metadata vs. named object/call entry).
+2. **Order preservation:** Preserve the exact lexical nesting order of prefix attributes; never sort attributes by key name during collection.
+3. **Comptime evaluation:** Evaluate each attribute expression under standard `comptime` rules; emit a compile error if the result is not `meta.Object` or if evaluation fails.
+4. **Deterministic merging:** Merge configuration entries and prefix attribute objects to produce the final attribute map exposed to `target'attribute` and compiler consumers.
+5. **Consumer-side validation with dual provenance:** Each compiler consumer validates the keys it owns (allowed target kinds, value types, mutual exclusions, and safety contracts) and reports diagnostics pointing to **both** the attribute source expression and the annotated target element.
 
-### 属性的合并
+### Module-Level and Directory `mod.fl` Configuration
 
-输入为 configuration 已提供的属性映射，以及按源码从外到内排列的前缀属性对象序列。以下伪代码只规定应用与覆盖，不额外规定表达式求值的调度顺序：
+File-scope `.id expr` configurations attach metadata directly to their enclosing module rather than to the first declaration written in the file:
+
+```flurry
+-- In `network/mod.fl`: attaches `subsystem = .transport` to the `network` directory module.
+-- Submodules (`network/tcp.fl`, `network/udp.fl`) are discovered automatically from disk.
+.subsystem .transport;
+
+pub const DEFAULT_MTU: usize = 1500usize;
+```
+
+```flurry
+-- In `network/tcp.fl`: attaches `rfc = 9293` to the `network.tcp` file module.
+.rfc 9293;
+
+pub struct TcpHeader {
+    src_port: u16,
+    dst_port: u16,
+}
+```
+
+Similarly, for an inline nested module `mod tcp { .rfc 9293; ... }` that also carries a prefix attribute `^{ rfc: 793 }` on `mod tcp { ... }`, the standard merge rule applies: internal configuration `.rfc 9293` applies first, and the outer prefix attribute overrides `rfc` to `793`.
+
+### Consumer Validation Checklist
+
+Every compiler pass or reflection tool consuming merged attributes should verify five checks in order:
+
+1. **Key ownership:** Read only keys belonging to that consumer's contract (official passes read registered `__flurry_*` keys exclusively; user tools read documented domain keys).
+2. **Target compatibility:** Confirm the annotated element kind is allowed (e.g., `^attrs.abi(.c)` applies to runtime functions, not structs or `comptime fn`).
+3. **Value type and domain validation:** Verify exact entry type and value constraints (e.g., alignment is a power of two `<= 2^29`; ABI symbol is `.c`).
+4. **Mutual-exclusion & composition checks:** Reject incompatible combinations on the same target (e.g., `^attrs.packed.byte` combined with `^attrs.layout.align(...)`, or `^attrs.compilation.inline_always` combined with extra `target_feature`).
+5. **Dual-span diagnostics:** Emit errors citing both the offending attribute expression and the target declaration.
+
+### Attribute Merging Algorithm
+
+Given `configuration` (base key-value map from internal `.id expr` entries) and `objects` (sequence of prefix `meta.Object` values ordered **outermost-to-innermost** as written in source):
 
 ```text
 merge_attributes(configuration, objects):
@@ -213,6 +426,17 @@ merge_attributes(configuration, objects):
     return result
 ```
 
-后置条件：有前缀属性提供的键，其最终值来自源码中最外侧包含该键的对象；其他键保留 configuration 的值。若 configuration 与前缀属性合计有 K 个键值项，采用散列表时合并的期望时间为 O(K)，结果空间为不同键的数量；属性表达式自身的计算代价另计。
+This specification defines merge precedence only; it does not mandate a single scheduling order for evaluating independent attribute expressions.
 
-属性读取与布局等查询形成依赖时，应保留依赖关系和计算状态。出现循环或资源耗尽，诊断需指出相关属性计算，不能返回一个伪造的空 Object 使后续检查继续通过。
+- **Postcondition:** Any key present in at least one prefix attribute takes the value from the **outermost** prefix attribute containing that key (and within a single object with duplicate keys, the later entry in source order wins); keys absent from all prefix attributes retain their `configuration` value.
+- **Complexity:** For $K$ total key-value entries across `configuration` and `objects`, hash-map merging runs in $O(K)$ expected time and space proportional to the number of distinct keys, excluding the cost of evaluating the attribute expressions themselves.
+- **Dependency, cycle, and budget failure handling:** When attribute reading (`target'attribute`) interacts with layout or type queries, the query graph must record exact dependency edges and states. If a cycle or resource-budget exhaustion occurs, diagnostics must point directly to the offending attribute computation—the compiler must **never** return a fabricated empty `meta.Object` to let downstream checks pass spuriously.
+
+### Query Graph Integration Summary
+
+| Query Interaction | Required Compiler Behavior |
+|---|---|
+| `T'attribute` read during layout or trait derivation | Records explicit dependency edge from layout/derivation query to `T`'s merged-attribute query. |
+| Attribute expression references another declaration `U'attribute` | Evaluates `U`'s merged attributes first; detects cycles deterministically if `U` transitively depends on `T`. |
+| Attribute on a normal-form instance `Head<args>'attribute` | Queries `Head`'s declaration attributes without unfolding `Head`'s body or discarding `args` from type identity. |
+| Prefix attribute evaluation exceeds `ComptimeVm` budget | Aborts attribute query and marks dependent layout/codegen queries failed; never substitutes `{}`. |

@@ -1,29 +1,67 @@
-# 可达依赖与有效性
+# Reachability Dependencies and Validity
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/reachability.md)
 
-一个视图能否使用，取决于它实际指向的资源。复制视图、把它放进容器或传给另一个函数，都不会改变这个来源。
+## Overview
 
-读取视图取得的独立数值则不同：数值已经交付，不需要让原来的存储继续存在。
+Whether a view or pointer can be safely used depends on the underlying resource it actually points to, not on the local variable currently holding the view. Copying a view into another local binding, storing it inside a container, or passing it across a function boundary does not change the resource on which that view depends.
 
-## 语法
+Reading an independent scalar value out of a view behaves differently: once the value has been read and delivered, it no longer requires the original storage to remain alive. Separating **external validity dependencies** from **internal resource ownership** and **independent value delivery** is the foundation of Flurry's reachability model. Rather than introducing abstract lifetime type parameters, Flurry expresses validity requirements directly in terms of specification-layer [`MemoryView`](memory-views.md) regions, tracked uniformly on two distinct graphs—the **Resource Graph** ($G_R$) and the **Dependency Graph** ($G_D$)—and solved by the HO-DOSL verification engine.
 
-~~~text
+## Syntax
+
+```text
 reachability_type -> '&' reach_target expr
 reach_target -> '(' expr (',' expr)* ','? ')' | expr
 reference -> expr.ref
 projection -> expr.id
-~~~
+```
 
-`&r T` 为 `T` 描述外部有效性要求；它不是另一种取址运算。其中 `r` 处于目标类型为 `verification.MemoryView` 的规格上下文，按[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)执行最浅层 `AsCell` 适配。多个限定可串联写作 `&a &b T`，也可分组简写为 `&(a, b) T`，语义均为区域依赖的并集。高阶回调返回的可达性依赖使用 `f(a1, ...)'call_view` 投影（可在容器方法上与 `match` 组合，例如 `&(self match { value? => f(value)'call_view, null => empty_view() }) ?U`）。
+### Syntactic Rules and Composition
 
-## 正式定义
+- **Reachability qualifier (`&r T`)**: Annotates type `T` with an external validity requirement on region `r`. It is a specification-level type qualification, not an address-of operator (taking an address uses postfix `expr.ref`).
+- **Specification target context**: Inside `&r T`, the target expression `r` is elaborated in a specification context whose expected type is `verification.MemoryView`. Consequently, `r` undergoes single-step, shallowest-layer `AsCell` target-guided adaptation as defined in [Receiver Adaptation and Implicit Conversions](../type/receiver-adaptation.md#5-ascell-target-guided-adaptation-for-builtinmemoryview).
+  - If `r` has type `str` or `Slice<U>`, `AsCell` maps `r` to its underlying character or element buffer rather than its descriptor slot.
+  - If `r` has type `*U`, `AsCell` maps `r` to `r'refcell` (the pointee region).
+  - If `r` is a container that deliberately omits `AsCell` (such as `String` or `Vec<U>`), the author names the intended region explicitly via a `spec fn` view such as `self.buffer()`, or writes `place'cell` to refer to a slot directly.
+- **Chained and grouped qualifiers**: Multiple requirements may be chained sequentially as `&a &b T` or grouped using tuple-like syntax as `&(a, b) T` (with an optional trailing comma). Both forms have identical semantics: the return or target value depends on the **union** of all listed region dependencies ($a \cup b$).
+- **Higher-order callback reachability (`'call_view`)**: When a higher-order function returns a value produced by invoking a callback `f`, the callback's external reachability dependency is projected at the specification layer using `f(a1, ...)'call_view`. This projection composes cleanly with `match` expressions on container or optional methods, for example:
+  ```flurry
+  &(self match {
+      value? => f(value)'call_view,
+      null => empty_view(),
+  }) ?U
+  ```
+  Evaluating `f(a1, ...)'call_view` performs normal call type-checking without executing `f` at runtime and without consuming affine arguments.
 
-### 可达集合与统一视图包含谓词
+| Syntax Form | Category | Meaning |
+|---|---|---|
+| `x.ref` | Runtime expression | Takes the address of addressable place `x`, establishing an `Alive` (or `LayoutStable`) dependency edge on `x`'s current `MemoryView`. |
+| `x.field` | Projection | Projects a struct field; on a pointer `*S`, yields a field pointer `*Field` whose dependency targets the field sub-region. |
+| `&r T` | Reachability-qualified type | Declares that using a value of type `T` requires the `MemoryView` denoted by `r` (after shallowest `AsCell` adaptation) to remain valid. |
+| `&a &b T` / `&(a, b) T` | Union reachability qualifier | Declares dependency on the union of regions `a` and `b`. |
+| `value'reach` | Specification projection | Projects the union of external `MemoryView` dependencies carried inside `value` (excluding `value`'s own slot). |
+| `f(a1, ...)'call_view` | Specification projection | Projects the external `MemoryView` dependencies of the return value of calling `f(a1, ...)`. |
 
-记 `value'reach` 为值 `value` 的外部有效性依赖视图（类型为 `verification.MemoryView`）。值自身的槽位和随值移交的所有权不自动成为外部依赖。HO-DOSL 在验证器中以两大核心关系原语 `sub_view(a, b)`（$a \subseteq b$）与 `separated(a, b)`（$a \perp b$）统一求解可达性与分离性；`reach_subset` 与 `reach_static` 在 `library/verification/memory.fl` 中直接定义为纯库 `spec fn` 语法糖：
+## Formal Definition
 
-~~~flurry
+### Reachability Sets and the Unified View-Inclusion Predicate
+
+Let `value'reach` denote the external validity dependency view of `value`, with type `verification.MemoryView`. A value's own storage slot and any ownership transferred together with the value do **not** automatically become part of `value'reach`. For instance:
+
+- An `i32` local variable has `x'reach = empty_view()`.
+- A pointer `p = local.ref` has `p'reach = local'cell` (not `p'cell`).
+- An owned `String` holding its own heap allocation has `s'reach = empty_view()` (assuming its allocator is immortal; for a local allocator, `s`'s resource node depends on that allocator's state view).
+- A `Vec<*i32>` containing pointers to local variable `local` has `v'reach = local'cell`, even though the `Vec`'s own element buffer lives on the heap.
+
+Inside the HO-DOSL verifier, reachability and separation are unified under two core relational primitives:
+
+- `sub_view(a, b)` ($a \subseteq b$): region inclusion.
+- `separated(a, b)` ($a \perp b$): region disjointness.
+
+The user-facing reachability predicates `reach_subset` and `reach_static` are not special compiler keywords; they are defined directly in `library/verification/memory.fl` as pure library `spec fn` syntactic sugar over `sub_view`:
+
+```flurry
 pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
     sub_view(value'reach, bound'reach)
 }
@@ -31,111 +69,218 @@ pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
 pub spec fn reach_static(value: T) -> bool where T {
     sub_view(value'reach, .immortal)
 }
-~~~
+```
 
-- `sub_view(a, b)`（$a \subseteq b$）自反、传递、支持并集分解与根格 `.constant ⊆ .immortal`、`.global ⊆ .immortal`，并向下单调驱动 `separated`（$a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$）与 `CapFact` 能力继承。
-- `reach_subset(x, y)` 展开为 `sub_view(x'reach, y'reach)`，表达 $R(x) \subseteq R(y)$。同根不代表投影区域相同，也不授予读写、别名或释放权限。
-- `reach_static(x)` 展开为 `sub_view(x'reach, .immortal)`，要求 `x'reach` 中的每个根都独立于当前调用栈存活（`.constant` 与 `.global` 满足该要求；`.local`、`.heap`、`.tls`、`.external` 均不满足）。若 `reach_subset(x, y)` 与 `reach_static(y)` 成立，则由 `sub_view` 传递性自动推出 `reach_static(x)`。
+#### Algebraic Laws of `sub_view`, `reach_subset`, and `reach_static`
 
-~~~flurry
+1. **Unified Inclusion (`sub_view(a, b)`)**:
+   - **Reflexivity**: $a \subseteq a$.
+   - **Transitivity**: $a \subseteq b \land b \subseteq c \Rightarrow a \subseteq c$.
+   - **Union decomposition**: $(a \cup b) \subseteq c \iff (a \subseteq c) \land (b \subseteq c)$, and $a \subseteq b \Rightarrow a \subseteq (b \cup c)$.
+   - **Root lattice**: `.constant ⊆ .immortal` and `.global ⊆ .immortal`.
+   - **Downward monotonicity for separation**: $a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$.
+   - **Capability inheritance**: `sub_view` drives `CapFact` inheritance so capabilities proven for a parent view propagate downward to proven sub-views where permitted.
+2. **Relative Reachability Bound (`reach_subset(x, y)`)**:
+   - Expands to `sub_view(x'reach, y'reach)`, expressing $R(x) \subseteq R(y)$.
+   - Sharing a common root upper bound does **not** imply that `x` and `y` project the same sub-region, nor does it grant read, write, aliasing, or deallocation permissions on either target.
+3. **Stack-Independent Reachability (`reach_static(x)`)**:
+   - Expands to `sub_view(x'reach, .immortal)`, requiring every root in `x'reach` to live independently of the current call stack.
+   - `.constant` and `.global` satisfy `sub_view(root, .immortal)`.
+   - `.local`, `.heap`, `.tls`, and `.external` do **not** satisfy `sub_view(root, .immortal)`.
+   - By transitivity of `sub_view`, if both `reach_subset(x, y)` and `reach_static(y)` hold, the verifier automatically deduces `reach_static(x)`.
+
+```flurry
 fn read_first(p: *i32, owner: *i32) -> i32
 where requires:roots reach_subset(p, owner) and reach_static(owner)
 {
     p.*
 }
-~~~
+```
 
-分支合并产生的多个可能来源不能直接作为右侧必有根的证明。来源未知的不透明值或视图保持抽象 `Reach(x)`，绝不按空集处理。可达集合与视图包含谓词不会生成运行时遍历，也不属于 PTC 类型命题。
+#### Conservative Boundaries on Merge and Opaque Values
 
-### 要求与拥有
+- **Branch merges**: When control-flow join merges multiple possible origins (e.g., `x` may point to `a` or `b`, so `x'reach = a'reach ∪ b'reach`), that disjunction cannot serve as proof that a specific single root on the right-hand side is guaranteed to cover an unrelated origin.
+- **Opaque values**: Any opaque generic value, unknown pointer, or unannotated callback whose provenance is unknown retains an abstract symbolic view `Reach(x)`. It is **never** silently approximated as `empty_view()`.
+- **Zero runtime / PTC separation**: Reachability sets and view-inclusion predicates exist purely in the program verification layer. They generate no runtime metadata or traversal, and they are **not** PTC (Propositional Type Constraints) type propositions.
 
-`&r T` 表示 `T` 的相应使用要求 `r` 所指向的 `MemoryView`（及其所属资源节点和必要结构前提）保持有效。多个限定合并要求；限定本身不延长生命，不授予写入或释放许可。这一机制的作用类似于 Rust 的生命周期参数，但 Flurry 直接在规格层引用具体的 `MemoryView`（经 `AsCell` 规约），因此无需额外引入无意义的生命周期泛型变量名，跨调用边界的依赖关系直接可见。
+| Scenario | Resulting `value'reach` | May Discharge `reach_static(value)`? |
+|---|---|---|
+| Plain scalar (`i32`, `bool`, `f64`) | `empty_view()` | Yes ($\emptyset \subseteq \text{.immortal}$) |
+| Pointer to immutable constant (`"abc"`) | `.constant` | Yes (`.constant ⊆ .immortal`) |
+| Pointer from `DefaultAllocator.default` | `.global` | Yes (`.global ⊆ .immortal`) |
+| Pointer to local variable `x.ref` | `x'cell` ($\subseteq \text{.local}$) | No |
+| Branch merge `if c { a } else { b }` | `a'reach ∪ b'reach` | Only if **both** `reach_static(a)` and `reach_static(b)` hold |
+| Unconstrained opaque `x: T` | `Reach(x)` (abstract) | No, unless caller supplies `requires reach_static(x)` |
 
-值自己拥有的内部资源（记录在**资源图**的 `owns` 边中）与外部有效性要求（记录在**依赖图**中）严格分离：
-- 拥有字符分配的 `String` 移动时仅在资源图上转移 `owns` 责任，不 `kill` 堆缓冲区，因此指向 `s.buffer()` 的 `str` 视图在移动后依然有效；
-- 拥有元素缓冲区的 `Vec<*i32>` 仍须暴露元素所指外部对象的依赖要求，不能因容器本身位于 `.heap` 就放行局部地址逃逸。
+### Requirements vs. Ownership
 
-### 接口边界与推导边界
+A qualification `&r T` states that corresponding uses of a value of type `T` require the `MemoryView` named by `r`—along with its owning resource node and required structural preconditions—to remain valid. Multiple qualifiers combine their requirements by set union. Crucially, a reachability qualifier is an **obligation**, never a mechanism that mutates lifetime or permissions:
 
-可达性限定的推导与显式声明遵循与[内存效果](memory-effects.md#接口边界默认规则与写法优化)一致的可见性边界：
+- It does **not** extend the lifetime of `r`.
+- It does **not** grant write, mutation, or deallocation rights over `r`.
+- It does **not** prevent other code from holding compatible views to `r` unless memory-effect or separation contracts prohibit conflict.
 
-- **包内私有函数与局部闭包**：编译器直接从函数体自动推导返回值的精确依赖关系（包含按入口条件区分的条件依赖摘要），无需手写 `&...`。
-- **公开与分派接口（`pub fn`、`case def`、`trait` 接口）**：**不做基于函数体的自动推导**，接口契约必须完全由签名本身确定：
-  - 返回类型未写 `&...` 限定，意味着该接口承诺返回值**不借用任何输入参数自身存储**（例如返回独立拥有的值或指向 `.constant` 的静态视图）；
-  - 若函数体实际返回了依赖输入参数的具体视图（如 `pub fn longer(a: str, b: str) -> str` 或 `pub fn longest(...strs: Slice<str>) -> str`），编译器直接拒绝（`E7304`），并基于函数体分析结果给出精确的修复建议（例如提示补写为 `-> &a &b str` / `-> &strs str`）；
-  - 语言**不引入**“单输入参数自动省略为 `&self` / `&arg`”的隐式规则：对于 `String.as_str(*self)`、`Vec.get_ref(*self, i)` 等从容器自身存储新借出视图／指针的方法，隐式补成 `&self` 会把依赖错误地绑到描述符槽位（`self'refcell`）而非堆缓冲区（`self.buffer()`），导致移动 `String` 时误杀视图；显式写 `-> &self.buffer() str` 简短且绝无歧义。
-  - **泛型参数多态元素溯源（Parametric Element Provenance）**：当公开或分派接口的返回类型在**非指针值位置**包含不透明类型参数 `T`（例如 `Vec<T>.get(*self, i: usize) -> ?T`、`Slice<T>.get(*self, i: usize) -> ?T`、`OptionalOps<T>.unwrap_or(self, fallback: T) -> T`），且签名未显式声明参数可达性限定时，编译器按参数多态性自动将所有携带该 `T` 的输入参数槽位的**元素／值内部 provenance** 传递到返回值：
-    - 若输入槽位为指针 `*Container<T>` / `*T`（如 `Vec<T>.get(*self, i)`），传递的是容器元素所携带的外部视图来源（等价于 `&self.*`），**不**绑定容器自身的堆缓冲区（因此 `v.push(...)` 扩容不会误杀已取出的 `str`，而 `s.push_str(...)` 会精准报 `E7302`）；
-    - 若输入槽位为值 `?T` / `T`（如 `unwrap_or(self, fallback)`），直接传播该值的视图依赖；
-    - 调用处若实例化为不含指针／视图的标量类型（如 `Vec<i32>`、`?u64`），该规则零开销跳过，不产生任何依赖边；
-    - 若作者显式声明了更精确的可达性（如 `pub fn first_only<T>(a: T, b: T) -> &a T`），以显式声明为准，不再自动并入其他参数；
-    - `trait` 的 `impl` 方法若未自行覆盖返回可达性限定，默认继承 `trait` 声明的返回可达性契约（例如 `VariadicCollector.variadic_collect` 的 `&args` 自动传播变参实参的元素视图来源）。
+This mechanism plays a role analogous to Rust's lifetime parameters, with a structural difference: Flurry names concrete specification-layer `MemoryView` targets directly (resolved via `AsCell`), so functions do not introduce abstract lifetime type-variable names (`'a`, `'b`), and cross-call validity dependencies remain directly visible at every signature boundary.
 
-函数边界允许使用保守的要求上界：实际要求可以扩大到包含它的声明上界，但不能无依据删掉仍然需要的来源。
+#### Strict Separation Between the Resource Graph and the Dependency Graph
 
-### 两类依赖强度与三类有效性
+Flurry strictly separates resources **owned** by a value (recorded as `owns` edges in the **Resource Graph** $G_R$) from external validity **requirements** needed by a value (recorded as edges in the **Dependency Graph** $G_D$):
 
-依赖图中的每条边记录其所需前提强度，以对接内存效果操作：
+| Aspect | Resource Graph ($G_R$) | Dependency Graph ($G_D$) |
+|---|---|---|
+| Edge meaning | `owns` / `contains` responsibility for allocation and cleanup (`Drop`) | `Alive` / `LayoutStable` validity requirement on a target `MemoryView` |
+| On `move` of `String` | Transfers `owns` of the heap buffer to the destination; does **not** `kill` the buffer | Existing `str` views pointing to `s.buffer()` remain valid |
+| On `Vec<*i32>` | `Vec` owns its element buffer on `.heap` | `Vec` still exposes its elements' external dependencies (e.g., `local'cell`); heap allocation never launders local addresses |
+| On `kill` | Terminates the resource node and its `contains` subtree | Invalidates all incoming dependency edges targeting killed nodes; never triggers recursive `Drop` along $G_D$ |
 
-| 依赖强度 | 对应的有效性条件 | 破坏它的操作 | 后果 |
+Two consequences follow directly from this separation:
+
+1. Moving an owning `String` transfers heap-buffer ownership in $G_R$ without killing the buffer, so a `str` view pointing to `s.buffer()` survives the move of the `String` descriptor.
+2. Storing `*i32` pointers to a stack variable inside a heap-allocated `Vec<*i32>` does not hide the dependency on that stack variable: the `Vec` owns its buffer in $G_R$, while $G_D$ still records the elements' dependence on `.local`, rejecting any attempt to return the `Vec` past the local's scope.
+
+### Interface Boundaries and Inference Boundaries
+
+Reachability inference and explicit annotation requirements follow the same visibility boundary as [Memory Effects](memory-effects.md):
+
+#### 1. Package-Private Functions and Local Closures
+
+For non-`pub` functions within a package and local closures, the compiler automatically infers exact return reachability dependencies directly from the function body—including branch-conditional dependency summaries keyed by entry conditions. Authors do not need to annotate `&...` manually on private helpers unless they wish to document or tighten a contract.
+
+#### 2. Public and Dispatch Interfaces (`pub fn`, `case def`, `trait` Interfaces)
+
+Public functions (`pub fn`), dispatch definitions (`case def`), and `trait` method signatures perform **no body-based reachability inference**. The interface contract must be fully determined by the signature alone to guarantee SemVer stability and modular checking:
+
+- **Unqualified return type**: Omitting `&...` on the return type is a positive promise that the returned value borrows **no storage** from any input parameter (for example, it returns an independently owned value or a view pointing exclusively into `.constant` / `.immortal` storage).
+- **Diagnostic rejection (`E7304`)**: If the body of a public interface actually returns a view depending on input parameter storage without declaring it (such as `pub fn longer(a: str, b: str) -> str` or `pub fn longest(...strs: Slice<str>) -> str`), the compiler rejects the function with error `E7304` and emits a concrete fix-it suggestion computed from body analysis (e.g., `-> &a &b str` or `-> &strs str`).
+- **No implicit single-parameter elision rule**: Flurry deliberately does **not** adopt an implicit "single input implies `&self` / `&arg`" rule. For container methods that mint fresh views or pointers into owned storage—such as `String.as_str(*self)` or `Vec.get_ref(*self, i)`—implicitly defaulting to `&self` would bind the returned view to the descriptor slot (`self'refcell`) rather than the heap buffer (`self.buffer()`). Moving the `String` would then falsely invalidate the `str` view even though the heap buffer stayed alive. Writing `-> &self.buffer() str` explicitly is concise, accurate, and completely unambiguous.
+
+#### 3. Parametric Element Provenance
+
+When a public or dispatch interface's return type contains an opaque type parameter `T` in a **non-pointer value position**—such as:
+- `Vec<T>.get(*self, i: usize) -> ?T`
+- `Slice<T>.get(*self, i: usize) -> ?T`
+- `OptionalOps<T>.unwrap_or(self, fallback: T) -> T`
+
+and the signature does **not** declare an explicit parameter reachability qualifier, the compiler applies **Parametric Element Provenance**, automatically propagating internal element/value provenance from every input parameter slot carrying `T` to the return value:
+
+1. **Pointer-to-container or pointer-to-value input (`*Container<T>` or `*T`)**: For methods such as `Vec<T>.get(*self, i) -> ?T`, the compiler propagates the external view provenance carried by the container's elements (equivalent to `&self.*`), and does **not** bind the container's own heap buffer. Consequently, if `v` has type `Vec<str>`, calling `v.push(...)` (which may reallocate `v`'s own buffer) does **not** falsely invalidate a `str` previously extracted via `v.get(0)`, whereas calling `s.push_str(...)` on the underlying `String` that owns that `str`'s bytes accurately triggers `E7302`.
+2. **Direct value input (`?T` or `T`)**: For methods such as `OptionalOps<T>.unwrap_or(self, fallback: T) -> T`, the compiler directly propagates the view dependencies carried inside both `self` and `fallback`.
+3. **Zero-overhead scalar instantiation**: At call sites where `T` is instantiated with a scalar or view-free type (such as `Vec<i32>` or `?u64`), Parametric Element Provenance is skipped at zero cost and introduces no dependency edges.
+4. **Explicit annotation overrides**: If the author writes an explicit, narrower reachability annotation—for example:
+   ```flurry
+   pub fn first_only(a: T, b: T) -> &a T
+   where T
+   {
+       a
+   }
+   ```
+   the explicit declaration takes precedence, and provenance from `b` is not automatically merged.
+5. **Trait implementation inheritance**: When a `trait` `impl` method omits a return reachability qualifier of its own, it inherits the return reachability contract declared on the `trait` member (for example, `VariadicCollector.variadic_collect`'s `&args` automatically propagates element view provenance from variadic arguments).
+
+#### 4. Conservative Upper Bounds
+
+Across function boundaries, a contract may always state a conservative upper bound that includes the actual dependencies (for example, `&a &b str` when only one of `a` or `b` is returned along a given path). Conversely, a signature may never drop a genuinely needed origin without proof.
+
+### Two Dependency Strengths and Three Kinds of Validity
+
+Every edge in the dependency graph $G_D$ carries a required **dependency strength**, enabling precise interaction with memory effects (`read`, `write`, `kill`) while keeping factual assertions decoupled in the fact base $\mathcal{F}$:
+
+| Dependency / Validity Kind | Required Validity Condition | Operations That Invalidate It | Consequence of Invalidation |
 |---|---|---|---|
-| `Alive` | 存储及当前生命周期世代仍存在，且位置含适当值 | `kill`（释放、重分配、离开作用域）、移出或未初始化 | 不能继续解引用或清理读取；普通标量 `write` 不破坏 `Alive` |
-| `LayoutStable` | 在 `Alive` 之外，外层结构/标签布局未被整体覆写 | 对外层 `enum` 槽位执行整体 `write(v'cell)`，或破坏视图的结构不变量（如 UTF-8 边界） | 先前解构出的变体载荷指针或受约束视图失效 |
-| 内容事实（事实库 $\mathcal{F}$） | 关于当前存储值的等式、范围或顺序事实成立 | 与目标不能证明分离的 `write` | 旧的等式、形状或搜索结论失效，须重新建立 |
+| `Alive` (Dependency edge in $G_D$) | Storage and its current lifetime generation (`GenId`) remain alive, and the location holds a valid value | `kill` (free, reallocation, scope exit), move-out, or uninitialized state | Further dereference or cleanup read is rejected; an ordinary scalar `write` does **not** break `Alive` |
+| `LayoutStable` (Dependency edge in $G_D$) | In addition to `Alive`, the enclosing structural or tag layout has not been overwritten as a whole | Whole-slot `write(v'cell)` on an enclosing `enum`, or breaking a view's structural invariant (such as UTF-8 boundaries) | Previously destructured variant payload pointers or structurally constrained views become invalid |
+| Content Facts (Entries in fact base $\mathcal{F}$) | Equalities, bounds, or ordering facts about the currently stored value hold at the current content version | Any `write` that cannot be proven `separated` from the target region | Prior equality, shape, or search conclusions become stale and must be re-established |
 
-普通标量写入保留存储世代，同时更新内容版本。而缓冲区重分配在资源图上执行 `kill(old_buffer)` 并建立新世代节点：旧视图绑定 `g0` 因而失效，重分配后新获取的视图绑定 `g1` 因而有效——即使源码表达式同为 `vec.at(0)`、物理地址恰好复用，也不会混淆或使旧视图复活。
+#### Generations vs. Content Versions
 
-### 依赖传播与移除
+This three-tier split sharply distinguishes **storage lifetime** from **stored content**:
 
-取址建立对实际目标 `MemoryView` 的要求。复制视图传播既有要求，不制造对中间视图槽位的依赖。读取后取得独立标量，不把来源槽位永久附着到标量上。
+- **Ordinary scalar write**: Preserves the storage generation `GenId` (so `Alive` edges remain valid) while advancing the content version (invalidating stale facts in $\mathcal{F}$ that depended on the old value).
+- **Buffer reallocation**: Executes `kill(old_buffer)` in $G_R$ and allocates a fresh generation node `g1`. Any view captured before reallocation remains bound to `g0` and is immediately invalidated, while a view obtained after reallocation binds to `g1` and is valid. Even if both views arise from the identical source expression `vec.at(0)` and the allocator happens to reuse the exact same physical memory address, generation separation ensures the old view is never confused with the new one and never silently resurrected.
 
-对 `Singleton`（确定单实例）精确位置的完整覆盖，在合法清理旧值后，编译器执行强更新并用新值要求替换旧要求。对 `Summary`（汇总多实例）、未知别名或部分覆盖位置，只能执行弱更新（保留并集），不足以证明旧依赖消失。
+### Dependency Propagation and Removal
 
-### 跨作用域交付
+Reachability dependencies propagate mechanically along data flow and are removed only when strong-update conditions are satisfied:
 
-结果、写入外部对象的值和捕获环境，都必须在作用域退出清理（含逆序 `Drop`）之后仍满足依赖。把局部地址装进堆容器不会延长局部对象的生命；擦除类型也不会删除这项要求。
+1. **Address-of (`place.ref`)**: Creates an edge in $G_D$ pointing to the target's actual `MemoryView` and current `GenId` (`Alive` for ordinary slots, `LayoutStable` for destructured `enum` payloads).
+2. **View copy**: Copies the outgoing dependency edges of the source view directly to the destination, without introducing a spurious dependency on the intermediate variable's own slot.
+3. **Scalar read**: Reading a view-free scalar value from a pointer or view delivers the independent value without attaching the source slot permanently to the resulting scalar.
+4. **Strong vs. weak updates on overwrite**:
+   - **Strong update (`Singleton`)**: When overwriting a `Singleton` (proven single runtime instance) exact location in full, after legal cleanup of the old value, the compiler replaces the slot's old dependency edges with those of the new value.
+   - **Weak update (`Summary` / aliased / partial)**: When writing through a `Summary` (potentially multiple runtime instances), an unknown alias, or a partial sub-range overwrite, the compiler performs a weak update (retaining the union of old and new dependencies). A weak update can never prove that an older dependency has disappeared.
 
-- **运行时依赖分配器的可达性返回（DR-0012 C1）**：携带 `quote .allocator: lift *A` 的容器若向外部移交由该分配器管理的裸指针（如 `Box.leak(self) -> &alloc *T`、`Box.into_raw(self) -> &alloc *T`），其返回类型必须声明 `&alloc` 可达性依赖。当 `alloc` 为全局静态 `DefaultAllocator.default` 时，返回指针归属 `.global` / `.immortal` 且可写，允许自由跨函数返回；当 `alloc` 指向局部 `ArenaAllocator`、`ScratchAllocator` 等局部分配器时，逃逸出 `alloc` 作用域在编译期以 `E7306` 拒绝。
-- **分离句柄与共享堆存储容器（DR-0011）**：对于按值分裂、通过共享堆控制块通信的句柄与容器（如 `MpscSender`/`MpscReceiver`、`Oneshot*`、`Rc<Mutex<T>>`、`Arc<Mutex<T>>`），其载荷的局部视图逃逸与共享存储存活边界纳入 HO-DOSL 统一治理（见 [HO-DOSL NIR 验证方案](../proposal/0012-ho-dosl-nir-verification.md)），通过 `reach_static`（`sub_view(x'reach, .immortal)`）与共享写入口的外部逃逸契约阻止按值传入的分离句柄将短生命周期局部视图偷渡至兄弟句柄。
+### Cross-Scope Delivery
 
-来源根 `.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external` 表示粗粒度来源类别上界（其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`），不证明具体堆/局部对象永远有效。不同调用的局部存储不能合并成一个全程序的 `.local` 对象。
+Every value leaving a scope—whether through a function return value, a write into an externally visible object, or a closure capture—must have all of its $G_D$ dependencies satisfied **after** scope-exit cleanup (including reverse-order `Drop` execution of all remaining local bindings).
 
-## 常见示例
+- Storing a local address inside a heap-allocated container does not extend the local variable's lifetime.
+- Type erasure (e.g., trait objects or existential wrappers) does not erase or weaken reachability requirements.
 
-### 数值可以离开来源
+#### Runtime-Dependent Allocators and Raw-Pointer Handout (DR-0012 C1)
 
-~~~flurry
+Containers parameterized by a runtime-dependent allocator (`quote .allocator: lift *A`) whose operations hand out raw pointers managed by that allocator—such as `Box.leak(self) -> &alloc *T` or `Box.into_raw(self) -> &alloc *T`—must declare `&alloc` reachability on their return type:
+
+- When `alloc` is the global static `std.mem.DefaultAllocator.default`, the allocator's view sits in `.global ⊆ .immortal` and remains writable for the duration of the program; the returned pointer can therefore escape across function boundaries freely.
+- When `alloc` points to a local allocator such as `ArenaAllocator` or `ScratchAllocator`, attempting to return or store the leaked/raw pointer past `alloc`'s scope is rejected at compile time with diagnostic **`E7306`**.
+
+#### Split Handles and Shared-Heap Containers (DR-0011)
+
+For handles and containers that split by value and communicate through a shared heap control block—such as `MpscSender`/`MpscReceiver`, `Oneshot*`, `Rc<Mutex<T>>`, and `Arc<Mutex<T>>`—payload local-view escape and shared-storage lifetime boundaries are governed uniformly under HO-DOSL (see [HO-DOSL NIR Verification](../proposal/0012-ho-dosl-nir-verification.md)). By combining `reach_static` (`sub_view(x'reach, .immortal)`) with external-escape contracts on shared write/send entry points, the verifier prevents a by-value split handle from smuggling a short-lived local view across the shared control block to a sibling handle.
+
+#### Coarse-Grained Origin Roots
+
+Flurry defines seven coarse-grained origin roots representing storage-class upper bounds:
+
+| Root | Meaning | Satisfies `reach_static` (`⊆ .immortal`)? |
+|---|---|---|
+| `.constant` | Immutable compile-time / read-only static storage | Yes (`.constant ⊆ .immortal`) |
+| `.global` | Program-lifetime global storage (including `DefaultAllocator.default`) | Yes (`.global ⊆ .immortal`) |
+| `.immortal` | Top element for stack-independent, program-lifetime storage | Yes (reflexive) |
+| `.heap` | Dynamically allocated heap storage with finite lifetime | No |
+| `.local` | Function-local stack storage bound to a specific call activation | No |
+| `.tls` | Thread-local storage bound to thread lifetime | No |
+| `.external` | Foreign or caller-opaque external storage | No |
+
+Coarse roots provide upper bounds only; belonging to `.heap` or `.local` never proves that a specific allocation remains alive forever. Furthermore, local storage from distinct calls or loop activations must never be collapsed into a single whole-program `.local` object.
+
+## Common Examples
+
+### 1. Scalar Values Can Outlive Their Storage
+
+```flurry
 fn make_number() -> i32 {
     let local = 23i32;
     local
 }
 
--- 拒绝：返回指针需要已结束的局部位置。
+-- Rejected: returned pointer requires a local slot that ends at function exit.
 fn escape_address() -> *i32 {
     let local = 23i32;
     local.ref
 }
-~~~
+```
 
-### 复制视图不依赖中间变量
+In `make_number`, reading `local` yields an independent `i32` with `local'reach = empty_view()`, so returning it is valid. In `escape_address`, `local.ref` carries an `Alive` dependency on `local'cell`; when `local` is killed on function exit, the return dependency fails verification.
 
-~~~flurry
+### 2. Copying a View Does Not Depend on Intermediate Variables
+
+```flurry
 test {
     let text = "hello".to_string();
     let view = do {
         let first = text.as_str();
         let second = first;
         second
-    }
+    };
     println("{}", view);
 }
-~~~
+```
 
-两次复制都保留同一个字符目标，因此内层块结束不使它失效。
+Both `first` and `second` carry the dependency on `text.buffer()`, not on `first'cell` or `second'cell`. Exiting the inner `do` block destroys `first` and `second`'s local slots without affecting `text.buffer()`, so `view` remains valid.
 
-### 容器的管理存储与元素目标不同
+### 3. Container-Owned Storage Differs from Element Pointees
 
-~~~flurry
+```flurry
 fn make_values() -> Vec<i32> {
     let values = Vec.new();
     let local = 23i32;
@@ -143,21 +288,21 @@ fn make_values() -> Vec<i32> {
     values
 }
 
--- 拒绝：堆中的元素仍保存局部地址。
+-- Rejected: heap-stored elements still depend on local'cell.
 fn make_addresses() -> Vec<*i32> {
     let values = Vec.new();
     let local = 23i32;
     values.push(local.ref);
     values
 }
-~~~
+```
 
-两者都可以把容器自己的缓冲区转交出去，但只有后者额外依赖即将结束的 local。
+Both functions transfer ownership of the `Vec`'s heap buffer in $G_R$. Only `make_addresses` attaches an external $G_D$ dependency on `local'cell` to the container's elements, which cannot survive `local`'s destruction at function exit.
 
-### 旧视图不能用新容量补证
+### 4. Stale Views Cannot Be Rescued by Post-Growth Capacity
 
-~~~flurry
--- 拒绝：若 push_str 更换字符分配，old_view 的目标未获保持保证。
+```flurry
+-- Rejected (E7302): if push_str reallocates the character buffer, old_view's target is killed.
 fn read_after_growth() {
     let text = "hello".to_string();
     let old_view = text.as_str();
@@ -171,20 +316,20 @@ fn read_current() {
     let current = text.as_str();
     println("{}", current);
 }
-~~~
+```
 
-read_current 在更新后取得实际当前视图。判断是否扩容必须依据实现契约及入口状态，不能从操作后的长度或容量反推旧分配未被替换。
+`read_current` acquires a view bound to the post-growth generation `g1`. Whether reallocation occurs must be deduced from the operation's contract and entry state; the verifier never infers retroactively from post-call length or capacity that an old allocation survived.
 
-### 返回依赖的公开接口与精确引导
+### 5. Public Interfaces with Return Dependencies and Diagnostic Guidance
 
-~~~flurry
--- 拒绝：pub fn 不做函数体自动推导，未写 &... 表示无输入视图依赖。
--- 编译器诊断提示补全为 `-> &a &b str`。
+```flurry
+-- Rejected (E7304): pub fn performs no body-based inference; omitting &... promises no borrowed input views.
+-- Compiler diagnostic suggests completing the return type as `-> &a &b str`.
 pub fn longer_missing(a: str, b: str) -> str {
     if a.len() > b.len() { a } else { b }
 }
 
--- 接受：a、b 经 str 的 AsCell 规约到各自字符缓冲区，无需声明额外泛型变量。
+-- Accepted: a and b normalize via str's AsCell to their character buffers without lifetime type parameters.
 pub fn longer(a: str, b: str) -> &a &b str {
     if a.len() > b.len() {
         a
@@ -192,13 +337,13 @@ pub fn longer(a: str, b: str) -> &a &b str {
         b
     }
 }
-~~~
+```
 
-`a.len()` 与 `b.len()` 仅读取 callee 局部描述符槽，不访问外部字符缓冲区，因此 `longer` 本身无需 `read(a)` / `read(b)` 足迹。接口用 `&a &b str`（或 `&(a, b) str`）保守表达返回值依赖两个输入字符区域的并集，既保持公开契约的 SemVer 稳定，也无需声明类似 `R1: Type.vars.ReachSet` 的泛型样板。对于包内私有辅助函数，省略 `&a &b` 时编译器可自动从函数体推导该依赖（甚至保留按长度条件区分的精确摘要）。
+Because `a.len()` and `b.len()` inspect only the callee's local descriptor slots and do not read external character buffers, `longer` needs neither `read(a)` nor `read(b)` in its memory-effect footprint. Writing `&a &b str` (or `&(a, b) str`) declares a SemVer-stable conservative union bound without introducing generic reachability-set boilerplate. If `longer` were package-private (`fn` rather than `pub fn`), omitting `&a &b` would allow the compiler to infer the exact dependency—including branch-conditional summaries—directly from the body.
 
-### 覆写 `enum` 使旧变体载荷指针失效
+### 6. Overwriting an `enum` Invalidates Prior Variant Payload Pointers
 
-~~~flurry
+```flurry
 enum Value {
     num(i32),
     text(String),
@@ -210,34 +355,146 @@ test {
         .num(n) => n.ref,
         .text(_) => return,
     };
-    v = Value.text("hello".to_string()); -- write(v'cell) 使依赖 LayoutStable 的 p 失效
-    -- println("{}", p.*); -- 拒绝：旧 .num 变体载荷已因整体覆写 v 失效
+    v = Value.text("hello".to_string()); -- write(v'cell) invalidates p's LayoutStable dependency
+    -- println("{}", p.*); -- Rejected: old .num payload was invalidated by overwriting v
 }
-~~~
+```
 
-无论覆写的新值属于哪个变体，对整个枚举位置赋值都产生 `write(v'cell)`，直接使先前解构出的载荷指针失效；相对地，对普通标量 `var x = 42i32` 覆写 `x = 99i32` 只撤销内容事实，不破坏 `x.ref` 的 `Alive` 资格。
+Regardless of which variant is assigned as the replacement, whole-slot assignment to an `enum` produces `write(v'cell)`, immediately invalidating all `LayoutStable` edges derived from destructuring `v`. By contrast, overwriting a plain scalar `var x = 42i32` with `x = 99i32` revokes content facts in $\mathcal{F}$ without breaking the `Alive` validity of `x.ref`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### 7. Parametric Element Provenance vs. Buffer Reallocation
 
-Rust lifetime 与引用规则是表达来源生命约束的对应物；Flurry 用显式 `MemoryView`（经 `AsCell` 规约）取代抽象生命周期参数 `'a`，并用两张图上的具体内存效果说明内容修改、结构覆写、目标终结和可保持关系。[Rust 引用](https://doc.rust-lang.org/reference/types/pointer.html)
+```flurry
+fn extract_and_grow(s1: *String, s2: *String) {
+    let views: Vec<str> = Vec.new();
+    views.push(s1.as_str());
+    let first: ?str = views.get(0); -- Parametric Element Provenance: inherits s1.buffer(), NOT views.buffer()
+    views.push(s2.as_str());        -- Reallocating views.buffer() does NOT kill `first`
+    if first is text? do {
+        println("{}", text);        -- Accepted: s1.buffer() is still Alive
+    }
+}
 
-C/C++ 可通过 owner、句柄和显式约定表达来源，但普通裸指针类型不会自动传递这些证明义务。Zig 同样可用 allocator 与对象约定管理来源；`&r T` 将要求显式交给跨边界检查。
+-- Rejected (E7302): mutating s1 kills s1.buffer(), which `first` depends on.
+fn extract_and_mutate_source(s1: *String) {
+    let views: Vec<str> = Vec.new();
+    views.push(s1.as_str());
+    let first: ?str = views.get(0);
+    s1.push_str("!");               -- kills s1.buffer()
+    if first is text? do {
+        println("{}", text);        -- Rejected (E7302)
+    }
+}
+```
 
-## 运行时实现设计引导
+Because `Vec<T>.get(*self, i: usize) -> ?T` returns `T` in a non-pointer value position, Parametric Element Provenance propagates element dependencies (`&self.*`) rather than `self.buffer()`, keeping container growth orthogonal to element-view validity while accurately catching mutations of the true backing resource `s1`.
 
-静态依赖不要求每份指针都携带一张依赖表。无法静态消除的检查按具体协议保留，例如句柄世代、访问租约或容器状态。
+### 8. Strong Update on `Singleton` vs. Weak Update on `Summary`
 
-动态检查成功只发布其实际验证的事实。仅观察一次"地址仍相同"，不足以证明对象世代未改变，更不足以阻止稍后的并发终结。
+```flurry
+fn strong_update_replaces_dependency(outer: *i32) -> &outer *i32 {
+    var ptr: *i32 = outer;
+    do {
+        let local = 10i32;
+        ptr = local.ref; -- ptr (Singleton) now depends on local'cell
+        ptr = outer;     -- Strong update on Singleton replaces local'cell with outer'refcell
+    };
+    ptr -- Accepted: local'cell dependency was replaced before local exited scope
+}
+```
 
-## 编译器实现引导
+Here `ptr` is a `Singleton` local slot. Assigning `ptr = outer` completely overwrites `ptr`'s value after cleaning up the old trivial pointer, performing a strong update that discards the earlier dependency on `local'cell`. If `ptr` were updated conditionally along only one branch, or written through a `Summary` array element `ptrs[i] = outer`, the compiler would perform a weak update (union), retaining `local'cell` and rejecting the escape.
 
-编译器分别维护资源图 $G_R$ 与依赖图 $G_D$，视图身份由 `(InstanceId/AllocId, GenId, Path/Interval)` 或抽象符号项 `ViewTerm` 标识，附带 `Singleton | Summary` 基数与诊断用 `provenance`；内容事实另存于事实库 $\mathcal{F}$ 并带内容版本，不揉入视图身份。
+### 9. Runtime-Dependent Allocators and Escape Checking (`E7306`)
 
-- 取址：在 $G_D$ 建立指向当前 `MemoryView` 及其世代的边（普通槽为 `Alive`，枚举载荷为 `LayoutStable`）。
-- Copy：传播目标边，不依赖中间槽位，不复制 `owns`。
-- move：在 $G_R$ 迁移 `owns`、在 $G_D$ 迁移依赖边，更新源槽为 `MovedOut`，不 `kill` 底层堆分配。
-- write：对 `Singleton` 执行强更新（`Summary`/别名执行弱更新）；查反向索引失效重叠内容事实与受影响的 `LayoutStable` 边。
-- kill：在 $G_R$ 终结资源节点及其 `contains` 子树，使 $G_D$ 中指向它们的边失效，不沿依赖图递归析构。
-- 出口：先按逆序执行剩余局部资源的 `Drop`，再核验所有返回值、外部写入与逃逸捕获在 $G_D$ 中的全部目标仍为 `Alive`。
+```flurry
+-- Accepted: DefaultAllocator.default lives in .global ⊆ .immortal.
+pub fn leak_global(val: i32) -> *i32 {
+    let b = Box.new(val);
+    b.into_raw()
+}
 
-编译器按顶层资源节点建立反向依赖索引，避免每次写入扫描全部值。循环分配采用 1-step recency abstraction（本次迭代 `Singleton` + 历史迭代 `Summary`）；汇总精度不足时保留保守上界与具体残余义务，绝不借归并对象制造虚假有效性。
+-- Rejected (E7306): local arena's alloc view cannot escape the function.
+pub fn leak_local_arena(val: i32) -> *i32 {
+    let arena = ArenaAllocator.new(1024);
+    let b = Box.new(val, .allocator = arena.ref);
+    b.into_raw() -- Return type has &arena dependency; arena is dropped on exit -> E7306
+}
+```
+
+### 10. Higher-Order Callback Reachability Projection (`'call_view`)
+
+```flurry
+pub fn map_optional(opt: ?T, f: fn(T) -> U) -> &(opt match {
+    value? => f(value)'call_view,
+    null => empty_view(),
+}) ?U
+where T, U
+{
+    opt match {
+        value? => f(value),
+        null => null,
+    }
+}
+```
+
+Here `map_optional` neither drops the callback's return reachability nor forces a conservative `.external` upper bound. If `f` returns a `str` borrowed from a `String` captured by `f` or passed via `value`, the caller receives the exact `'call_view` dependency; if `opt` is statically known to be `null`, the branch simplifies to `empty_view()`.
+
+### 11. Split Handles and Shared-Heap Escape Prevention (DR-0011)
+
+```flurry
+-- Shared-channel send requires payload reachability to outlive the sender's call frame.
+pub fn send_static(tx: *MpscSender<T>, payload: T)
+where T, requires:roots reach_static(payload)
+{
+    -- Transfers payload into the shared control block
+}
+
+-- Rejected: local_view depends on local_buf.buffer() (.local / local lifetime), violating reach_static.
+fn smuggle_local_view(tx: *MpscSender<str>) {
+    let local_buf = "ephemeral".to_string();
+    let local_view = local_buf.as_str();
+    send_static(tx, local_view); -- Rejected: local_view'reach is not ⊆ .immortal
+}
+```
+
+Without the `reach_static(payload)` requirement, a by-value split handle such as `MpscSender<str>` could deposit `local_view` into the shared heap control block while its sibling `MpscReceiver<str>` outlives `local_buf`. Expressing the constraint directly via `reach_static` (`sub_view(payload'reach, .immortal)`) handles both channel endpoints and shared interior-mutable containers uniformly under HO-DOSL.
+
+### Summary of Reachability Diagnostics
+
+| Diagnostic | Trigger Condition | Typical Fix |
+|---|---|---|
+| `E7302` | Use of a view or pointer whose target `MemoryView` generation was invalidated by `kill` (reallocation, free, or scope exit) or `LayoutStable` overwrite | Re-acquire the view after mutation, or avoid mutating/reallocating the backing storage while the view is live |
+| `E7304` | Public or dispatch interface (`pub fn`, `case def`, `trait`) returns a view dependent on input storage without declaring `&...` in its signature | Add the suggested `&arg` or `&self.buffer()` reachability qualifier to the return type |
+| `E7306` | Raw pointer or allocator-dependent resource escapes the scope of its runtime-dependent local allocator (`quote .allocator`) | Keep the pointer within the allocator's scope, or allocate with an allocator whose lifetime covers the return scope |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust**: Rust's lifetime parameters (`'a`) and borrow-checking rules serve the corresponding role of constraining reference validity against resource origins. Flurry replaces abstract lifetime parameters with concrete specification-layer `MemoryView` regions (resolved through `AsCell`) and separates content modification, structural overwrite, target termination, and preservation relations across two explicit graphs ($G_R$ and $G_D$). See [Rust Pointer Types](https://doc.rust-lang.org/reference/types/pointer.html).
+- **C and C++**: Owners, handles, and API conventions can document resource provenance in C/C++, but raw pointer types carry no compiler-enforced proof obligations across call or scope boundaries.
+- **Zig**: Zig similarly encourages explicit allocator passing and structured ownership conventions, while Flurry elevates region reachability (`&r T` and `quote .allocator`) into checked cross-boundary validity contracts verified statically at compile time.
+
+## Runtime Implementation Guide
+
+Static reachability analysis does **not** require every runtime pointer to carry a dependency table or shadow metadata. Validated pointers lower to plain machine addresses (or fat slice/trait descriptors where the type itself carries length/vtable metadata).
+
+When a dependency cannot be discharged statically and must be checked dynamically, the runtime check follows the concrete protocol of that abstraction—such as generation counters on arena handles, dynamic borrow leases, or explicit container state checks:
+
+- A dynamic check publishes **only** the fact it actually verified.
+- Observing once that a raw address equals an earlier numeric address is never sufficient to prove that the object's generation (`GenId`) did not change, nor does it prevent concurrent termination immediately afterward.
+
+## Compiler Implementation Guide
+
+The compiler maintains two separate graphs—the **Resource Graph** $G_R$ and the **Dependency Graph** $G_D$—alongside an independent **Fact Base** $\mathcal{F}$:
+
+- **View identity**: Each view is identified by a grounded triple `(InstanceId/AllocId, GenId, Path/Interval)` or an abstract symbolic `ViewTerm`, annotated with cardinality (`Singleton | Summary`) and diagnostic `provenance`. Content facts live in $\mathcal{F}$ indexed by content version and are **never** folded into view identity.
+- **Transfer rules**:
+  1. **Address-of (`place.ref`)**: Adds an edge in $G_D$ to the target's current `MemoryView` and `GenId` (`Alive` for ordinary slots; `LayoutStable` for destructured `enum` payloads).
+  2. **Copy**: Propagates outgoing dependency edges directly from source to destination without introducing a dependency on the intermediate slot and without duplicating `owns` edges in $G_R$.
+  3. **Move**: Migrates `owns` edges in $G_R$ and dependency edges in $G_D$ to the destination, marks the source slot `MovedOut`, and does **not** `kill` the underlying heap allocation.
+  4. **Write**: Performs a strong update on `Singleton` exact targets and a weak update (union) on `Summary` or aliased targets; consults the reverse dependency index to invalidate overlapping content facts in $\mathcal{F}$ and any affected `LayoutStable` edges in $G_D$.
+  5. **Kill**: Terminates the target resource node and its `contains` subtree in $G_R$, invalidates all incoming edges in $G_D$ pointing to those nodes, and never walks $G_D$ to perform recursive destruction.
+  6. **Scope exit**: Executes `Drop` in reverse declaration order for all remaining local resources in $G_R$, then verifies that every dependency edge in $G_D$ reachable from return values, external writes, and escaping closures still targets an `Alive` (and, where required, `LayoutStable`) node.
+- **Indexing and loop abstraction**:
+  - The compiler maintains a reverse dependency index keyed by top-level resource node so writes invalidate affected facts and `LayoutStable` edges without scanning all live values.
+  - Loop allocations use **1-step recency abstraction** (modeling the current iteration's fresh allocation as `Singleton` and collapsing prior iterations into a `Summary` node). Whenever summarization loses precision, the verifier retains conservative upper bounds and concrete residual obligations, never manufacturing false validity by merging distinct allocations.

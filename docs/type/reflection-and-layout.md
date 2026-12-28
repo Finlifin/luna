@@ -1,52 +1,68 @@
-# 类型反射与布局
+# Type Reflection and Layout
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/reflection-and-layout.md)
 
-反射让编译时程序观察类型。知道一个结构有哪些字段，与知道每个字段在内存中的偏移，是不同层次的信息。
+## Overview
 
-反射因此不要求把所有查询一起算完。一个结构观察可以已经合法，而布局仍在等待参数或目标配置。
+Reflection allows compile-time Flurry code to inspect types programmatically. A core architectural principle in Flurry is that **structural information** (which fields or variants a type declares) and **representation / layout information** (byte size, ABI alignment, and in-memory field offsets) occupy separate dependency layers.
 
-## 语法
+Because these layers are kept separate, reflection never forces the compiler to compute every property of a type at once. A structural query on a generic or parameterized type can succeed cleanly even while its concrete byte layout is still awaiting a target architecture configuration or remaining type arguments.
 
-~~~text
-application -> expr(argument*)
-take_view -> expr'id
+## Syntax
+
+```text
+application   -> expr(argument*)
+take_view     -> expr'id
 configuration -> .id expr
-~~~
+```
 
-类型查询使用普通调用，例如 Type.size_of(T)、Type.repr_of(T)；值的类型使用 value'type。属性语法及其归属见[属性系统](../comptime/attribute.md)。以下内部算法名称不是反射库 API。
+Type queries use ordinary compile-time function calls—such as `Type.size_of(T)`, `Type.repr_of(T)`, `meta.struct_field_types(T)`, and `meta.struct_field_names(T)`. Querying the static type of an expression uses the view syntax `value'type`. For attribute syntax governing layout representations (such as `^attrs.layout.*`), see the [Attribute System](../comptime/attribute.md). Note that internal compiler algorithm names referenced in the implementation guide below are architectural concepts, not public reflection library APIs.
 
-## 正式定义
+## Formal Definition
 
-### 观察层次
+### Layered Observation Model
 
-| 观察 | 所需信息 | 不能顺带推出 |
+Each reflection layer requires a specific set of prerequisites and deliberately withholds conclusions that belong to other layers:
+
+| Observation Layer | Required Information | Conclusions **Not** Implied |
 |---|---|---|
-| 类型分类 | 相应分类描述 | 具体元素或字段 |
-| 字段、变体、签名 | 合法且足够的结构信息 | 字段可见性、实际访问许可 |
-| 大小、对齐、偏移 | 相应合法表示、参数与目标信息 | 行为 trait、任意位串合法 |
-| 参数化定义的信息 | 定义对象允许的观察 | 所有已应用类型查询均可使用 |
-| 已应用类型的信息 | 该类型允许的结构及表示 | 普通工厂的全部原始输入 |
+| **Type classification** (e.g., is struct, is tuple, is enum) | Valid classification description | Concrete element types, arity, or field list |
+| **Structure** (fields, variants, signatures) | Valid, sufficient structural definition | Field visibility (`pub`/`private`), caller access permissions, or memory layout |
+| **Layout** (size, alignment, field offsets) | Valid runtime representation, concrete required parameters, and target configuration | Behavioral traits (`Copy`, `Eq`, etc.), or validity of arbitrary raw bit patterns |
+| **Parameterized definition metadata** | Observable properties of the unapplied definition itself | Validity of applied-type queries (such as `size_of`) |
+| **Applied type metadata** | Structural and representation properties permitted for that applied instance | Recovery of all original inputs to an ordinary non-injective type factory |
 
-尚未应用的参数化定义不自动成为已应用类型值。可观察定义信息，不等于能查询某个具体实例的布局。
+An unapplied parameterized definition (for example, a generic `struct Pair where T`) does **not** automatically act as an applied `Type` value. Being able to inspect properties of the *definition* does not permit querying the concrete memory layout of an uninstantiated *type*.
 
-### 稳定性与构造
+### Post-Delivery Stability and Transactional Type Construction
 
-交付后的类型字段、变体及影响表示的属性稳定。结构变化形成另一个结果，不原地改变已生成程序所依赖的类型。
+Two invariants protect generated programs and incremental compilation caches from observing unstable or half-built types:
 
-类型构造的 build 是事务性的：成功交付完整结果，失败不交付可依赖的半成品。这条规则不承诺任意副作用回滚，也不将任意实现注册变成全局事务。
+1. **Immutability after delivery:** Once a type is delivered, its fields, variants, and representation-affecting attributes are immutable. Modifying structure during metaprogramming produces a **distinct new type result**; it never mutates in place a type already relied upon by compiled code.
+2. **Transactional `build`:** Building a generated type via a type builder is transactional:
+   - If validation succeeds, the complete, immutable type is published atomically.
+   - If validation fails, **no** partial or half-constructed type is exposed to downstream queries.
+   - This transactional boundary governs type-construction publication specifically; it does not promise arbitrary rollback of unrelated compile-time side effects, nor does it turn trait implementation registration into a global transaction.
 
-### 大小与递归
+### Size, Alignment, and Recursive Layout Rules
 
-指针位宽与 usize 相同；取得指针本体布局不需要先取得 pointee 的完整布局。直接或间接按值包含自身、导致无法形成有限合法表示的布局环应拒绝。
+- **Pointer layout independence:** Every pointer type `*T` has the exact same bit width and alignment as `usize`. Computing the layout of `*T` **never** requires computing the complete layout of the pointee `T`. This allows self-referential recursive structs (such as linked lists and trees using `?*Node`) to have well-defined finite layouts.
+- **By-value layout cycles are illegal:** Any direct or indirect by-value containment cycle (`struct A { b: B }`, `struct B { a: A }`, or `struct SelfLoop { next: SelfLoop }`) cannot form a finite representation and must be rejected as an illegal layout error.
+- **Strict separation of three "unknown size" states:** The property `is_not_sized` specifically denotes a type whose size genuinely depends on runtime value data (dynamically sized / value-dependent storage). The compiler must never conflate the following three completely different situations:
 
-is_not_sized 描述值相关大小，不描述编译器此刻是否已经算出大小。大小固定但参数未知、大小依赖值、表示不合法是不同情况。
+| Situation | Meaning | Diagnostic / Classification |
+|---|---|---|
+| **Fixed-size with symbolic parameter** | The type is statically sized once instantiated, but a parameter (e.g., `T` or `N`) is not yet concrete | Pending / symbolic layout (not `is_not_sized`) |
+| **Value-dependent size (`is_not_sized`)** | Size genuinely varies with runtime value length or discriminant | Dynamically sized contract |
+| **Illegal representation** | By-value cycle, or comptime-only type (such as `Type`) queried for runtime layout | Hard precondition / layout error (never reported as `is_not_sized`) |
 
-## 常见示例
+## Common Examples
 
-类型查询可以直接成为编译时常量；运行时仅使用查询结果：
+### Compile-Time Layout Constants and Pointer Size Guarantees
 
-~~~flurry
+Layout queries evaluate at compile time and materialize plain integer constants into runtime code:
+
+```flurry
 struct SamplePair {
     first: u32,
     second: u32,
@@ -61,18 +77,20 @@ comptime {
 }
 
 test {
-    let pair = SamplePair { first: 12, second: 18 }
+    let pair = SamplePair { first: 12, second: 18 };
     println("values: {}, {}", pair.first, pair.second);
     println("pair size: {}", PAIR_SIZE);
     println("pointer size: {}", POINTER_SIZE);
 }
-~~~
+```
 
-数值输出为 `12`、`18`；大小输出按编译目标的布局确定。指针大小等于 `usize` 大小的检查不要求取得某个运行时指针的内容，也不从字段声明顺序推导偏移。
+At runtime, `pair` prints `12, 18`, while `PAIR_SIZE` and `POINTER_SIZE` print the target's statically computed byte sizes. Proving `POINTER_SIZE == WORD_SIZE` requires neither inspecting any runtime pointer value nor assuming that `SamplePair`'s fields are laid out in declaration order.
 
-程序员也可以封装一个只观察输入类型的函数。quote 参数保留输入描述，而非在编译时读取其运行时内容：
+### Querying Storage Size via `quote` Without Reading Runtime Values
 
-~~~flurry
+A pure compile-time helper can accept a `quote` parameter to inspect the static type of a runtime expression via `value'type` without touching its runtime value:
+
+```flurry
 pure comptime fn storage_bytes(quote value: Any) -> usize {
     Type.size_of(value'type)
 }
@@ -85,13 +103,15 @@ fn describe_storage(value: u32) {
 test {
     describe_storage(27);
 }
-~~~
+```
 
-`VALUE_SIZE` 只依赖 `value` 的类型和目标，数值 `27` 则在运行时用于输出。
+`VALUE_SIZE` depends exclusively on `value`'s static type (`u32`) and the compilation target. The runtime integer `27` is never read at compile time and is used solely by `println` at runtime.
 
-递归类型还能区分结构依赖与布局依赖：
+### Valid Pointer Recursion vs. Rejected By-Value Layout Cycle
 
-~~~flurry
+A struct referencing itself through an optional pointer breaks the by-value dependency cycle:
+
+```flurry
 struct Link {
     value: u32,
     next: ?*Link,
@@ -102,50 +122,83 @@ const LINK_POINTER_SIZE = Type.size_of(*Link);
 comptime {
     assumes LINK_POINTER_SIZE == Type.size_of(usize);
 }
-~~~
+```
 
-指针的布局不沿 `next` 递归计算整个链表。相反，下面的按值环无法形成有限表示：
+Computing `Type.size_of(*Link)` or `Type.size_of(Link)` does **not** recursively expand the pointee layout through `next`.
 
-~~~flurry
+By contrast, direct by-value self-containment has no finite layout and is rejected:
+
+```flurry
 struct InvalidLink {
     next: InvalidLink,
 }
 
+-- Compile error: illegal recursive by-value layout cycle.
 const INVALID_SIZE = Type.size_of(InvalidLink);
-~~~
+```
 
-这是有意展示的非法布局，不是“编译器尚未算出大小”，也不是值相关大小。
+This error specifically reports an **illegal recursive layout**—neither "size not yet computed" nor `is_not_sized`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+The same distinction applies to **mutually recursive** declarations:
 
-Rust 的布局规则区分默认表示和显式表示，C++ 有 sizeof 与类型性质，C 有布局观察，Zig 有类型反射。Flurry 同样要求查询自己的表示契约；不能由 C 背景推定普通 struct 按声明顺序布局。[Rust 布局](https://doc.rust-lang.org/reference/type-layout.html)、[C++ 类型性质](https://eel.is/c++draft/meta.unary.prop)
+```flurry
+-- Valid: mutual recursion broken by pointers (`*Beta` has pointer width without
+-- expanding `Beta`'s body).
+struct Alpha {
+    tag: u8,
+    peer: ?*Beta,
+}
 
-## 运行时实现设计引导
+struct Beta {
+    count: u32,
+    peer: ?*Alpha,
+}
 
-布局结果至少包括大小/对齐取得方式、字段位置、合法编码条件及必要环境。固定大小项可成为常量；值相关布局需要合法运行时输入，不能偷读编译时不可见的内存。
+-- Rejected: indirect by-value containment cycle (`CycleA -> CycleB -> CycleA`).
+struct CycleA {
+    b: CycleB,
+}
 
-类型构造失败不能让后续代码获得部分字段布局。布局优化完成后应重新验证对象访问与调用约定所依赖的不变量。
+struct CycleB {
+    a: CycleA,
+}
+```
 
-## 编译器实现引导
+### Rejected Example: Querying Layout on a Comptime-Only Type or Unapplied Generic
 
-建立结构查询图和表示查询图，允许共享身份但分别记录依赖。
+```flurry
+struct Boxed where T {
+    value: T,
+}
 
-1. 分类或结构查询只请求必要描述。
-2. 每个部分观察先验证前提。
-3. 表示查询构造按值依赖边，指针边不展开 pointee 布局。
-4. 检查非法环，保留合法符号大小。
-5. 类型 builder 在私有构造状态验证结构及属性。
-6. 完整成功后发布不可变结果，再允许其他查询依赖它。
+comptime {
+    -- Compile error: `Type` belongs to the comptime-only universe; querying runtime
+    -- layout reports a violated precondition (NOT `is_not_sized`).
+    -- const BAD_UNIVERSE = Type.size_of(Type);
 
-图环检查 O(V+E)；具体类型执行与算术另计。发布前的引用必须区分构造句柄与可观察类型结果，不能用缓存命中绕过事务边界。
+    -- Compile error: `Boxed` is an unapplied parameterized definition, not an applied `Type`.
+    -- const BAD_UNAPPLIED = Type.size_of(Boxed);
+}
+```
 
-## 当前源码结构体反射入口
+## Source-Level Struct Reflection Entry Points
 
-`meta.struct_field_types(T)` 返回 `meta.List<Type>`，
-`meta.struct_field_names(T)` 返回 `meta.List<Symbol>`。二者都是普通
-comptime 函数，输入必须是已应用、具有合法结构信息的结构体类型。
-列表按字段声明顺序排列，空结构体得到空列表；泛型字段使用该次类型
-应用的实参替换。字段类型保留其 normal-form 头，不展开普通类型工厂。
+Flurry exposes two standard compile-time functions in `meta` for inspecting struct structure at the source level:
+
+- `meta.struct_field_types(T) -> meta.List<Type>`
+- `meta.struct_field_names(T) -> meta.List<Symbol>`
+
+### Normative Contract
+
+1. **Ordinary compile-time functions:** Both functions follow ordinary call rules; their argument expression `T` is evaluated **once**.
+2. **Input prerequisite:** `T` must be an **applied** struct type with valid structural information.
+3. **Ordering and empty structs:** Both returned lists follow the struct's **field declaration order**. A valid empty struct (`struct Empty {}`) produces an empty list `[]`.
+4. **Generic substitution and head preservation:** For parameterized structs (e.g., `Pair<u32>`), field types have the application's arguments substituted. Every field type preserves its normal-form head; reflection does not unfold normal-form heads or collapse ordinary type factories.
+5. **No silent empty-list fallback on errors:** Invalid types (non-structs, unapplied definitions), unknown structure, unsatisfied formation conditions, and budget exhaustion are **invocation errors**—never masked by returning an empty list. Only a genuinely valid empty struct returns an empty list.
+6. **Layer isolation:** Calling `meta.struct_field_types` or `meta.struct_field_names` does **not** trigger layout computation and does **not** grant field access, visibility bypass, or `Copy` permission.
+7. **Stage restriction:** These reflection functions are compile-time-only and cannot execute at runtime. Generating quoted runtime code inside a `comptime` context does **not** make calling reflection functions inside that generated runtime code valid.
+
+### Example: Inspecting Field Types and Names
 
 ```flurry
 struct Pair where T {
@@ -169,12 +222,146 @@ comptime fn check_names() -> bool {
 }
 ```
 
-参数表达式按普通调用规则求值一次。非法类型、未知结构、未满足的形成
-条件和预算耗尽都是 invocation 失败，不用空列表掩盖；只有合法的空结构体
-返回空列表。查询不计算布局，也不授予字段访问、Copy 或可见性权限。
-反射函数不能在 runtime 执行；在 comptime 生成 quoted code 也不使该
-代码中的反射操作自动合法。
+Here `meta.struct_field_types(Pair<u32>)` yields `[u32, bool]` (with `T` substituted by `u32`), so `First` resolves to `u32`, and `meta.struct_field_names(Pair<u32>)` yields `[.first, .ready]`.
 
-这两个入口提供源码可用的结构观察。定义 builder 的事务发布、活跃
-invocation 在新声明世界中继续执行，以及更完整的定义描述接口仍是独立
-实现工作，不能把字段列表本身视为已生成的新类型。
+### Preserving Normal-Form Heads Inside Reflected Field Types
+
+When a struct's fields use preserved normal-form heads (such as `Array<T, 4>` or `Tuple<T, bool>`), `meta.struct_field_types` substitutes generic arguments while keeping every normal-form head intact so downstream type patterns can inspect them directly:
+
+```flurry
+struct Packet where T {
+    samples: Array<T, 4>,
+    tagged: Tuple<T, bool>,
+}
+
+comptime fn sample_count_of_packet(P: Type) -> ?usize {
+    let fields = meta.struct_field_types(P);
+    inline if fields[0] is do {
+        Array<_, len> => len,
+        _ => null,
+    }
+}
+
+comptime {
+    assumes sample_count_of_packet(Packet<u32>) == 4;
+}
+```
+
+Here `fields[0]` retains the exact normal-form head `Array<u32, 4>` rather than collapsing it into an opaque layout blob, enabling `sample_count_of_packet` to pattern-match its length cleanly.
+
+### Valid Empty Struct vs. Invocation Failures
+
+The table below distinguishes legitimate empty results from hard compile-time invocation errors:
+
+| Reflection Call | Outcome | Explanation |
+|---|---|---|
+| `meta.struct_field_types(Empty)` (where `struct Empty {}`) | `[]` (`meta.List<Type>`) | Valid applied empty struct |
+| `meta.struct_field_names(Pair<u32>)` | `[.first, .ready]` | Valid applied generic struct; declaration order |
+| `meta.struct_field_types(u32)` | **Invocation error** | Primitive type is not a struct; never returns `[]` |
+| `meta.struct_field_types(Pair)` (unapplied) | **Invocation error** | Unapplied generic definition is not an applied struct type |
+| `meta.struct_field_types(T)` (opaque generic `T: Type`) | **Invocation error / pending** | Structure is unknown; never silently returns `[]` |
+| Calling `meta.struct_field_names(Pair<u32>)` in a runtime `fn` | **Stage error** | Comptime-only reflection cannot execute at runtime |
+
+Note also that `meta.struct_field_types(T)` does **not** inspect layout: calling it on a struct whose concrete target layout is not yet computed (or even before target ABI alignment queries run) succeeds cleanly because structural and layout query graphs are decoupled.
+
+Note on scope: these two entry points provide source-level **structural observation**. Transactional publication of type builders, resuming active invocations in newly published declaration worlds, and richer definition-description APIs are independent layers; obtaining a `meta.List<Type>` of field types never by itself constitutes a newly generated struct type.
+
+### Example: Explicit Representation Attributes and Target-Dependent Queries
+
+Because ordinary Flurry structs do **not** promise declaration-order field offsets (unlike C structs), code that relies on specific field offsets or packed layouts must declare an explicit layout attribute and query layout properties through `Type.size_of` / `Type.repr_of` rather than assuming byte positions:
+
+```flurry
+^attrs.packed.byte
+struct PackedHeader {
+    magic: u32,
+    version: u16,
+    flags: u8,
+}
+
+const HEADER_SIZE = Type.size_of(PackedHeader);
+
+comptime {
+    -- Under `^attrs.packed.byte` (align = 1, no inter-field padding),
+    -- `u32` (4) + `u16` (2) + `u8` (1) packs to 7 bytes.
+    assumes HEADER_SIZE == 7;
+}
+```
+
+Similarly, `^attrs.layout.align(16)` specifies an explicit minimum byte alignment (mutually exclusive with packed layouts). For an ordinary unattributed struct, the compiler remains free to reorder fields to minimize padding while preserving every validity and ABI invariant.
+
+### Example: Rejected Runtime Reflection Inside Quoted Code
+
+Reflection queries belong exclusively to the `comptime` stage. Even when a `comptime` function constructs quoted runtime code, embedding a call to `meta.struct_field_names(...)` inside the runtime portion of that quoted code does **not** make runtime reflection legal:
+
+```flurry
+struct Config {
+    port: u16,
+}
+
+-- Valid: reflection evaluates at `comptime` and yields a compile-time constant (`1`).
+const CONFIG_FIELD_COUNT: usize = meta.struct_field_names(Config).len();
+
+fn print_field_count() {
+    -- Valid: uses the materialized compile-time constant `CONFIG_FIELD_COUNT`.
+    println("fields: {}", CONFIG_FIELD_COUNT);
+
+    -- Rejected: calling `meta.struct_field_names(Config)` directly at runtime is illegal.
+    -- let bad = meta.struct_field_names(Config);
+}
+```
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust:** Rust separates default compiler-chosen layout (`repr(Rust)`) from explicit layout guarantees (`repr(C)`, `repr(transparent)`). Flurry similarly requires querying its own layout contracts rather than assuming declaration-order field offsets for ordinary structs. See [Rust Reference: Type Layout](https://doc.rust-lang.org/reference/type-layout.html).
+- **C and C++:** C exposes `sizeof` / `offsetof` with declaration-order struct layout; C++ adds `<type_traits>` compile-time queries. Flurry separates structural observation from layout computation and does not assume C struct field ordering unless explicitly requested via layout attributes. See [C++ Draft: Unary Type Properties](https://eel.is/c++draft/meta.unary.prop).
+- **Zig:** Zig offers imperative `@typeInfo` reflection alongside comptime types. Flurry's reflection integrates with its two-level universe model, transactional type builders, and PTC preconditions so that reflection failures and missing prerequisites are strictly typed rather than ad hoc.
+
+## Runtime Implementation Guide
+
+A finalized layout plan delivered to code generation must record at minimum:
+
+1. **Size and alignment strategy:** Compile-time constants for fixed-size types, or a verified runtime calculation path for value-dependent (`is_not_sized`) types.
+2. **Field and variant positions:** Concrete byte offsets, discriminant encodings, and niche placements.
+3. **Validity invariants:** Valid bit-pattern constraints (e.g., enum tags, non-null pointer niches, `bool` values).
+4. **Required runtime environments:** Any `quote` runtime dependencies that must accompany the representation.
+
+Fixed-size results materialize directly into compile-time constants. Value-dependent layouts must obtain their runtime sizing inputs strictly from valid runtime carriers, never by attempting to read runtime memory at compile time.
+
+If a type builder fails, no partial field layout may ever become visible to downstream code generation. After any layout optimization pass (such as field reordering or niche folding), the backend must re-verify all invariants relied upon by field accessors and ABI calling conventions.
+
+## Compiler Implementation Guide
+
+Maintain **two distinct dependency graphs**—a **structural query graph** and a **representation/layout query graph**—sharing nominal type identities while tracking edges independently:
+
+1. **Minimal demand:** Classification and structural queries request only the definition metadata they require, without forcing layout edges.
+2. **Prerequisite gating:** Every partial observation validates its domain and universe preconditions before querying (e.g., rejecting layout queries on comptime-only types immediately).
+3. **By-value edges only for layout:** Layout computation adds dependency edges for by-value fields and embedded variants; pointer types (`*T`) do **not** traverse into the pointee's layout graph.
+4. **Cycle detection vs. symbolic sizing:** Run $O(V + E)$ cycle detection on the by-value layout graph to reject illegal cycles immediately while preserving valid symbolic sizes for generic types.
+5. **Isolated builder state:** Type builders accumulate and validate fields, variants, and attributes inside a private unexposed construction state.
+6. **Atomic publication:** Only after complete validation succeeds does the builder publish an immutable type identity into the observable world.
+
+Pre-publication references must distinguish **builder handles** from **observable type identities** so that incremental query caches can never observe an uncommitted type through a cache hit across the transaction boundary. (The $O(V + E)$ bound covers graph cycle detection; compile-time type evaluation and arithmetic solver work are budgeted separately.)
+
+### Structural Graph vs. Layout Graph Isolation
+
+| Query Graph | Nodes & Edges | Typical Consumers | Blocked by Missing Target Config? |
+|---|---|---|---|
+| **Structural graph** | Nominal definitions $\to$ field/variant type terms and attributes | `meta.struct_field_types`, `meta.struct_field_names`, type pattern matching, member lookup | **No** |
+| **Layout / representation graph** | Applied types $\to$ by-value field/variant children (stopping at `*T` pointer edges) | `Type.size_of`, `Type.repr_of`, ABI lowering, `TypeIdWorld` | **Yes** (requires target triple, pointer width, and ABI rules) |
+
+### Transactional Type Builder Lifecycle
+
+1. **Private construction (`Draft`):** Builder handle accumulates fields, variants, and layout attributes in isolation; invisible to global reflection queries.
+2. **Validation (`Verify`):** Checks duplicate field names, universe legality, by-value cycle freedom, and attribute compatibility.
+3. **Commit (`Publish`) or Abort (`Rollback`):** On success, assigns a finalized immutable nominal identity visible to downstream queries; on failure, discards the draft completely without polluting the declaration world or query caches.
+
+### Step-by-Step Layout Cycle Detection Walkthrough
+
+Consider computing layout on three declarations: `Link` (`next: ?*Link`), `InvalidLink` (`next: InvalidLink`), and `GenericBox<T>` (`item: T`):
+
+| Type Under Query | Outgoing By-Value Layout Edges | Pointer Edges (Skipped by Cycle Check) | Cycle Check Result | Final Layout Status |
+|---|---|---|---|---|
+| `Link` | `Link -> u32`, `Link -> ?*Link` (size of pointer) | `?*Link` does **not** traverse to `Link` | Acyclic ($O(V+E)$) | Concrete fixed layout |
+| `InvalidLink` | `InvalidLink -> InvalidLink` | None | **Cycle detected** | Hard illegal-layout diagnostic |
+| `GenericBox<T>` (symbolic `T`) | `GenericBox<T> -> T` | None | Acyclic | Symbolic pending layout (not `is_not_sized`) |
+| `Type` (comptime-only) | Rejected at prerequisite gate before graph traversal | N/A | N/A | Violated universe precondition diagnostic |

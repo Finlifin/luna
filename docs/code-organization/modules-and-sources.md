@@ -1,154 +1,345 @@
-# 源码与模块
+# Modules and Sources
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/code-organization/modules-and-sources.md)
 
-一个普通源码文件对应一个模块，目录也可以容纳模块。把文件放进选定的源码根，就把它纳入程序的源码集合。
+## Overview
 
-模块入口负责组织该模块自己的声明；子文件的发现由目录扫描完成。
+In Flurry, the module tree of a package mirrors its filesystem layout directly: an ordinary `.fl` source file defines a file module, and a directory defines a directory module. Adding a `.fl` file under a configured source root automatically brings it into the package's source set without maintaining a manual list of `mod foo;` declarations in parent files.
 
-## 语法
+Module bodies organize declarations, imports, and module-level `.config` attributes, while child module discovery is driven deterministically by directory snapshots from the build layer.
 
-~~~text
+## Syntax
+
+```text
 module_def -> mod id { (configuration | definition | statement)* }
 filescope -> (configuration | definition | statement)*
 configuration -> .id expr
-~~~
+```
 
-属性和前缀可见性沿用[属性系统](../comptime/attribute.md)与[可见性](visibility.md)。文件作用域提供所属文件模块的主体。
+Attributes (`^expr`) and prefix visibility modifiers (`pub`, `private`) follow [Attributes](../comptime/attribute.md) and [Visibility](visibility.md). Every ordinary `.fl` source file is parsed as a `filescope`, which forms the body of its corresponding file or directory module.
 
-## 正式定义
+## Formal Specification
 
-### 源码集合
+### Source Set and File Roles
 
-默认递归扫描 package 的 src。纳入源码集合的 `.fl` 文件都尝试作为 Flurry 源码处理，其语法错误不能因为未被引用而忽略。
+1. **Recursive scanning of `src/`**: By default, `luna` recursively scans the package's `src/` directory. Every `.fl` file included in the active source set is parsed and checked as Flurry source code—a syntax error in an unreferenced `.fl` file inside `src/` is **not** silently ignored.
+2. **Separation of engineering roles**: `package.fl` manifests, files under `scripts/`, and explicitly registered generated sources are handled according to their dedicated build roles rather than being implicitly mixed into `src/`'s runtime module tree. Additional source roots must be explicitly configured in the build inputs.
+3. **Bounded directory snapshots**: A single directory discovery pass operates on a finite snapshot of the source roots; it must never loop unboundedly chasing files continually written by concurrent generation tasks.
+4. **Discovery is not execution**: Discovering a `.fl` file registers its module and syntax tree in the compilation, but does **not** automatically evaluate unrelated `comptime` blocks, instantiate every parameterized definition, or execute every `test` block—each construct follows its own semantic checking and execution rules.
 
-package.fl、scripts 和显式注册的生成源码按各自工程角色处理，不自动混入 src 的运行时模块树。额外源码根由构建输入明确纳入。一次目录枚举不能无界地追随生成任务不断写出的新文件。
+### File-to-Module Mapping Rules
 
-发现文件不等于执行所有 comptime 主体、实例化所有参数化定义或运行所有测试。对应构造仍遵守其自身检查与执行规则。
+| Source item under a source root | Module or body created | Notes |
+|---|---|---|
+| Selected `src/main.fl` or `src/lib.fl` | **Package root body** | Declarations live directly at the package root, not inside `main` or `lib` |
+| Ordinary `name.fl` | File module `name` inside the current directory's module | File body becomes `name`'s body |
+| Ordinary `name/` directory | Directory module `name` inside the current directory's module | Valid even without a `mod.fl` file inside `name/` |
+| `name/mod.fl` | Body of the enclosing `name` directory module | Does **not** create a `name.mod` submodule |
+| Inline `mod name { ... }` | Submodule `name` inside the enclosing module container | Uses the same slot namespace as discovered files and directories |
 
-### 文件到模块的映射
+### File Role Classification Matrix
 
-| 来源 | 建立的模块或主体 |
-|---|---|
-| 选定的 src/main.fl 或 src/lib.fl | 包根主体 |
-| 普通 name.fl | 当前目录下的 name 模块 |
-| 普通 name/ 目录 | 当前目录下的 name 模块 |
-| name/mod.fl | name 目录模块自身的主体，不增加 mod 子模块 |
-| 内联 mod name { ... } | 所在容器中的 name 模块 |
+During discovery, every entry under a package directory falls into exactly one engineering role:
 
-目录无需 mod.fl 也能存在。文件名相同不使不同父模块下的定义冲突；冲突以所属容器和名字共同判断。
+| Path pattern | Assigned role | Automatically enters `src/` module tree? | Checked for Flurry syntax? |
+|---|---|---|---|
+| `package.fl` | Package manifest (`comptime` configuration) | No | Yes (as manifest) |
+| `scripts/*.fl` | Build / task / macro scripts | No (compiled/run only when scheduled by build tasks) | When compiled/scheduled |
+| Selected `src/main.fl` or `src/lib.fl` | Package root body | Yes (as package root, not nested `main`/`lib`) | Yes (always) |
+| `src/.../name.fl` | File module `name` | Yes | Yes (always, even if unreferenced) |
+| `src/.../name/` | Directory module `name` | Yes (even without `mod.fl`) | Recursively scans `.fl` children |
+| `src/.../name/mod.fl` | Body of directory module `name` | Yes (attaches to `name`, never creates `name.mod`) | Yes (always) |
+| Registered generated `.fl` file | Generated module at assigned target path | Yes (only when explicitly registered by build graph) | Yes (full frontend checks) |
 
-同级 name.fl 与 name/ 不能隐式合并。内联 mod name 与同名自动模块也冲突。目录自己的 mod.fl 是该目录主体，不是与目录争夺同一名字的第二个定义。
+### Conflict and Non-Merging Rules
 
-### 模块的属性
+- **Directory without `mod.fl`**: A subdirectory containing `.fl` files forms a valid directory module even with no `mod.fl` entry file.
+- **Same filename in different parents**: Two files with identical stems in different parent directories (for example, `net/util.fl` and `fs/util.fl`) define distinct modules (`net.util` and `fs.util`) and never conflict; conflict checking always keys on `(parent_container, module_name)`.
+- **No implicit merging of `name.fl` and `name/`**: Placing both `codec.fl` and `codec/` in the same directory is a static duplicate-module conflict. Flurry never implicitly merges a file module with a same-named sibling directory module.
+- **No merging with inline `mod`**: Writing an inline `mod constants { ... }` inside a container that also has a sibling `constants.fl` or `constants/` directory is a static duplicate-module conflict—never resolved by filesystem enumeration order.
+- **`mod.fl` attaches to its directory**: `codec/mod.fl` supplies the body for `codec/`; it is *not* a second module competing for the name `codec` or `mod`.
 
-自动建立的模块默认包内可见。文件中的 configuration 附着到该文件模块；目录 mod.fl 中的 configuration 附着到目录模块。需要配置一个没有入口文件的目录时，可以添加 mod.fl。
+### Module Visibility and `.config` Attributes
 
-configuration 提供所属模块的属性，其键和值由对应属性契约检查。成员自己的 pub/private 修饰只作用于该成员，不能代替模块自身的访问范围。
+- **Default visibility**: Every automatically discovered file module and directory module defaults to **package-internal visibility** (identical to an unadorned `mod name { ... }`).
+- **Attaching module configuration**: A top-level `configuration` item (`.id expr`) written inside `foo.fl` attaches to the file module `foo`; one written inside `bar/mod.fl` attaches to the directory module `bar`. To configure visibility or attributes on a directory module that otherwise has no entry file, add a `mod.fl` inside that directory.
+- **Member vs. module visibility**: Each configuration key and value is validated against its attribute contract. Marking individual members inside a module `pub` or `private` controls only those members—it does not change the visibility of the enclosing module itself.
 
-### 模块作为类型
+### Modules as Type Containers
 
-mod 是用于组织声明的类型，没有构造实例的方法。满足无子句限制的 mod、struct、enum、union 及其包含关系为静态名称解析提供起点；参数化定义的 normalization／instantiation 不被文件发现替代。
+A `mod` is a non-instantiable container type whose sole purpose is organizing declarations (it has no constructors or runtime values). Unparameterized `mod`, `struct`, `enum`, and `union` containers (those without `where` clauses) form the static container hierarchy that anchors static name resolution. File discovery constructs the static module skeleton only; normalization and instantiation of parameterized definitions remain governed by elaboration and comptime evaluation.
 
-## 常见示例
+## Common Examples
 
-### 目录不需要空入口文件
+### A Directory Module Needs No Empty `mod.fl`
 
-~~~text
+Layout:
+
+```text
 src/
 ├── main.fl
 └── utility/
     └── checksum.fl
-~~~
+```
 
-`utility/checksum.fl`：
+`src/utility/checksum.fl`:
 
-~~~flurry
+```flurry
 fn pair_sum(first: u32, second: u32) -> u32 {
     first + second
 }
-~~~
+```
 
-`main.fl`：
+`src/main.fl`:
 
-~~~flurry
+```flurry
 use std.prelude.*;
 use utility.checksum.pair_sum;
 
 fn main() {
-    println("{}", pair_sum(10, 20));
+    println("{}", pair_sum(10u32, 20u32));
 }
-~~~
+```
 
-utility 和 utility.checksum 都成立，输出 `30`。
+This prints `30`. Both `utility` (directory module without `mod.fl`) and `utility.checksum` (file module) exist automatically with default package-internal visibility.
 
-### mod.fl 为目录提供入口
+### Using `mod.fl` to Provide a Directory Entry Point
 
-~~~text
+Layout:
+
+```text
 src/
 ├── lib.fl
 └── codec/
     ├── mod.fl
     └── text.fl
-~~~
+```
 
-`codec/text.fl`：
+`src/codec/text.fl`:
 
-~~~flurry
+```flurry
 pub fn format_version() -> u32 {
-    3
+    3u32
 }
-~~~
+```
 
-`codec/mod.fl`：
+`src/codec/mod.fl`:
 
-~~~flurry
+```flurry
 pub use text.format_version;
-~~~
+```
 
-`lib.fl`：
+`src/lib.fl`:
 
-~~~flurry
+```flurry
 pub use codec.format_version;
-~~~
+```
 
-使用者可以从库包根取得 format_version；目录 codec 与文件 text 不必因此公开。每一层再导出都指向同一个函数。
+External consumers can import `format_version` directly from the library package root without requiring `codec` or `codec.text` to be publicly exposed. Every re-export layer points to the exact same canonical function `codec.text.format_version`.
 
-### 内联模块仍然有用
+### Nested Directory Hierarchies and Same-Named Leaves in Different Parents
 
-~~~flurry
+Identical filenames under different directories never conflict because every module slot is keyed by `(parent_container, module_name)`:
+
+```text
+src/
+├── main.fl
+├── net/
+│   └── codec.fl
+└── storage/
+    └── codec.fl
+```
+
+`src/net/codec.fl`:
+
+```flurry
+fn magic() -> u32 {
+    101u32
+}
+```
+
+`src/storage/codec.fl`:
+
+```flurry
+fn magic() -> u32 {
+    202u32
+}
+```
+
+`src/main.fl`:
+
+```flurry
+use std.prelude.*;
+use net.codec.magic as net_magic;
+use storage.codec.magic as storage_magic;
+
+fn main() {
+    println("{} {}", net_magic(), storage_magic());
+}
+```
+
+This prints `101 202`. `net.codec` and `storage.codec` are completely independent file modules with no collision.
+
+### Configuring a Directory Module with `mod.fl`
+
+Because a bare directory (`src/internal/`) has no source file of its own to carry top-level `.id expr` configuration items, add `src/internal/mod.fl` whenever you want to attach module-level configuration attributes or group explicit re-exports for that directory:
+
+```text
+src/
+├── lib.fl
+└── internal/
+    ├── mod.fl
+    └── detail.fl
+```
+
+`src/internal/detail.fl`:
+
+```flurry
+pub fn version() -> u32 {
+    1u32
+}
+```
+
+`src/internal/mod.fl`:
+
+```flurry
+-- Module-level configurations (`.id expr`) written here attach to `internal`.
+-- Explicit re-exports organize the directory's public surface:
+pub use detail.version;
+```
+
+Without `mod.fl`, `internal` still exists as a valid package-internal directory module containing `internal.detail`.
+
+### Interaction Between Inline `mod` Blocks and Discovered Files
+
+An inline `mod` inside a file module or directory `mod.fl` can hold tightly coupled submodules (such as small constant groups or private helper namespaces) without creating additional files, while still sharing the exact same namespace rules as discovered files:
+
+```flurry
+-- In `src/codec/mod.fl`:
+mod limits {
+    const MAX_HEADER: u32 = 64u32;
+    const MAX_BODY: u32 = 4096u32;
+}
+
+pub fn max_frame_bytes() -> u32 {
+    limits.MAX_HEADER + limits.MAX_BODY
+}
+```
+
+Key boundaries for inline modules inside a directory module:
+
+- Because `limits` is declared inline inside `src/codec/mod.fl`, adding `src/codec/limits.fl` or `src/codec/limits/` in the same directory causes an immediate duplicate-slot conflict.
+- Inside `mod limits`, sibling modules in `src/codec/` (for example, `src/codec/text.fl`) are reachable via `use .text.*;` or `use .text.format_version;` because `codec` is the parent static container of `codec.limits`.
+- Inline modules may be nested inside other inline modules (`mod outer { mod inner { ... } }`) and may carry `pub` or `private` visibility modifiers directly (`private mod detail { ... }`).
+
+### Modules as Non-Instantiable Static Containers
+
+Although `mod` is a container type in Flurry's type hierarchy, it carries zero runtime instances:
+
+```flurry
+mod math_constants {
+    const SCALE: u32 = 100u32;
+}
+
+-- Legal: projecting a member from a module container.
+fn scaled(x: u32) -> u32 {
+    x * math_constants.SCALE
+}
+
+-- Rejected: modules cannot be instantiated as runtime values.
+-- fn bad_mod_value() {
+--     let m = math_constants {};
+-- }
+```
+
+Unparameterized `mod`, `struct`, `enum`, and `union` definitions form the static container skeleton established during discovery and early registration, whereas parameterized type definitions (those with `where` clauses) resolve their instantiated members through elaboration and comptime normalization.
+
+### Inline Modules Inside a File
+
+```flurry
 mod constants {
-    const HEADER_SIZE: u32 = 8;
+    const HEADER_SIZE: u32 = 8u32;
 }
 
 fn header_size() -> u32 {
     constants.HEADER_SIZE
 }
-~~~
+```
 
-这个模块直接写在所属文件中。如果同时添加同级 constants.fl，就形成静态重名错误，不能按文件扫描次序选择其中一个。
+`constants` is declared inline in the enclosing file module. Adding a sibling `constants.fl` file or `constants/` directory in the same directory immediately triggers a static duplicate-name error; discovery order never picks a winner.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Layouts and Conflicts
 
-Rust 的外部模块通过模块声明指定，并按其文件规则定位；Flurry 在选定源码根中自动发现文件和目录，同名文件／目录冲突直接拒绝。[Rust 模块](https://doc.rust-lang.org/reference/items/modules.html)
+```text
+-- Rejected 1: same-level file module and directory module share a name.
+src/
+├── lib.fl
+├── parser.fl
+└── parser/
+    └── lexer.fl
 
-Zig 的 `@import` 可以取得文件容器；Flurry 的目录模块来自扫描，use 随后建立名字。[Zig import](https://ziglang.org/documentation/master/#import)
+-- Rejected 2: inline `mod parser { ... }` in `src/lib.fl` alongside `src/parser.fl`.
+-- Both reserve the slot `parser` inside the package root container.
+-- Rejected 3: `main.fl` placed inside a nested subdirectory is NOT a second package root;
+-- it is simply an ordinary file module `sub.main`.
+--
+-- src/
+-- ├── lib.fl
+-- └── sub/
+--     └── main.fl   <-- module path is `sub.main`, NOT a package root!
+--
+-- Rejected 4: unreferenced file with a syntax error inside `src/`.
+-- Every `.fl` file in the active source set is parsed; syntax errors in `src/unused.fl`
+-- fail compilation rather than being silently ignored.
+```
 
-C 的头文件包含会把源文本提供给包含它的翻译单元；C++ namespace 可以跨多处声明扩展。Flurry 的文件模块不进行文本包含，也不因路径同名而合并两个主体。[C 头文件](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html)、[C++ namespace](https://eel.is/c++draft/namespace.def)
+To give a directory module `parser/` its own body while keeping submodules such as `parser/lexer.fl`, place the directory body in `src/parser/mod.fl` instead of a sibling `src/parser.fl`.
 
-## 运行时实现设计引导
+### Discovery and Slot-Reservation Flow
 
-目录和文件模块不要求分配运行时容器。对其中声明的调用与数据访问，按相应实体的运行时契约生成代码。
+```mermaid
+flowchart TD
+    Root["Build Inputs (selected root + source roots + generated srcs)"] --> Snap["Take finite directory snapshot"]
+    Snap --> DirRes["Reserve directory_module slots"]
+    DirRes --> FileRole{"Classify each .fl file"}
+    FileRole -->|"Selected package root"| AttachRoot["Attach body to package root"]
+    FileRole -->|"mod.fl"| AttachDir["Attach body to enclosing directory module"]
+    FileRole -->|"Other name.fl"| FileRes["Reserve file_module slot `name`"]
+    AttachRoot --> Conflict{"Check duplicate slot reservations (files, dirs, inline mod)"}
+    AttachDir --> Conflict
+    FileRes --> Conflict
+    Conflict -->|"Collision"| Err["Report static duplicate-module conflict"]
+    Conflict -->|"Clean"| Parse["Parse all bodies & recurse into subdirectories"]
+```
 
-同一文件经多个名称入口被使用时仍对应同一份声明集合。不能把每次 use 实现为重新执行文件，以免重复构造存储或重复执行实际 comptime 操作。
+### Incremental Invalidation Scenarios
 
-## 编译器实现引导
+| Filesystem / build change | Affected cached queries | Required compiler action |
+|---|---|---|
+| Edit body of `src/a.fl` (no inline `mod` changes) | `a`'s AST/body items | Re-parse `a.fl`; module tree skeleton remains unchanged |
+| Create `src/a/` alongside existing `src/a.fl` | Parent directory entry snapshot | Re-run slot reservation; immediately diagnose duplicate `a` conflict |
+| Delete `src/a.fl` while `src/a/` exists | Parent directory entry snapshot | Re-run slot reservation; conflict resolves cleanly into directory module `a` |
+| Add `src/b/mod.fl` to bare directory `src/b/` | `b`'s directory entry snapshot & body attachment | Attach `mod.fl` as `b`'s body without creating a `b.mod` submodule |
+| Generated source task fails after succeeding previously | Generated source set | Invalidate previous generated module; fail compilation rather than reading stale disk file |
 
-### 建树
+## Key Differences from Rust, Zig, C, and C++
 
-输入为本次选定根、源码根集合与已交付的生成输入。先完成角色分类，再建立模块槽位：
+- **Rust**: External file modules in Rust are opted in via explicit `mod name;` declarations in parent modules, which locate either `name.rs` or `name/mod.rs`. Flurry automatically discovers files and directories within configured source roots and rejects sibling `name.fl` / `name/` collisions statically. See [Rust Modules](https://doc.rust-lang.org/reference/items/modules.html).
+- **Zig**: Zig's `@import("path.zig")` loads a source file on demand as a struct container value. Flurry builds the module tree from source discovery first, then resolves `use` paths against that tree. See [Zig `@import`](https://ziglang.org/documentation/master/#import).
+- **C and C++**: C's `#include` pastes header text into each translation unit, and C++ namespaces can be reopened and merged across arbitrary files. Flurry file modules never perform textual inclusion and never implicitly merge two bodies simply because they share a path name. See [C Header Files](https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html) and [C++ Namespaces](https://eel.is/c++draft/namespace.def).
 
-~~~text
+## Runtime Implementation Design Guide
+
+- **Zero runtime module objects**: File and directory modules allocate no runtime containers or lookup tables. Calls and static data accesses targeting declarations inside modules lower directly to the target entity's runtime representation.
+- **Single semantic instantiation per file**: Reaching the same file module through multiple `use` paths or re-exports still refers to one single set of declarations. A compiler or runtime must never implement `use` by re-evaluating a source file, which would erroneously duplicate static storage or re-run `comptime` side effects.
+
+## Compiler Implementation Guide
+
+### Deterministic Tree Construction
+
+Module-tree construction receives the selected package root, the configured source roots, and any validated generated-source inputs. It classifies file roles first, reserves slots, and checks conflicts before parsing bodies:
+
+```text
 discover(directory, owner):
     entries = snapshot_entries(directory)
     for directory_entry in entries:
@@ -163,14 +354,16 @@ discover(directory, owner):
     reject_conflicting_reservations()
     attach_and_parse_bodies()
     recurse_into_registered_directories()
-~~~
+```
 
-根文件识别由构建输入给出，不是在任何子目录里看到 main.fl 就把它当作新的包根。内联模块登记时复用同一槽位冲突检查。语法失败必须保留源位置，并使该输入集合检查失败。
+Key frontend invariants:
 
-采用名字索引时，F 个文件与 D 个目录的登记期望为 O(F + D)，读取与解析另计。模块身份依据包与模块关系建立，不使用文件枚举次序编号来定义语义。
+- **Root selection comes from build inputs**: Never treat an arbitrary `main.fl` or `lib.fl` inside a nested subdirectory as a new package root—only the exact file designated by the build instance attaches to the package root.
+- **Unified slot reservation**: Inline `mod id { ... }` declarations reserve into the exact same `(owner, name)` slot table as discovered files and directories so collisions are caught deterministically.
+- **Preserved syntax diagnostics**: Any parse failure in any discovered file retains its exact source span and fails the build instance's check rather than silently dropping the file.
+- **Complexity and order independence**: Using a name-indexed slot table, reserving $F$ files and $D$ directories runs in expected $O(F + D)$ time (file I/O and parsing accounted separately). Module identities are derived from `(package_id, module_path)`, never from filesystem enumeration order indices.
 
-### 增量发现
+### Incremental Discovery and Invalidation
 
-记录目录成员集合以及根文件、mod.fl 的角色依赖。新增、删除、重命名文件都可能改变模块树和冲突结果；只缓存已经读过的文件内容会漏掉这些变化。
-
-生成输入交付失败时，不能用上次遗留的同名文件假装本次生成成功。源码集合必须对应已成功交付的构建结果。
+- **Track structural dependencies, not just file bytes**: Incremental caches must record each scanned directory's entry listing and the role bindings for the package root and `mod.fl`. Creating, deleting, or renaming a file can add or remove module slots or trigger a `name.fl` vs. `name/` conflict even when existing file contents did not change.
+- **No stale fallback for failed generation**: If a code-generation task fails, the source set must never fall back to a leftover generated file on disk from a previous run; every generated module in the tree must correspond to a validated output of the current build.

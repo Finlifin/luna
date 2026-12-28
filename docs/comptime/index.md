@@ -1,11 +1,67 @@
-# 编译时计算
+# Compile-Time Computation
 
-comptime 没有指针。comptime 方法的 `self` 使用值引用语义，接收者更新不通过 `*self`、`.ref` 或 `.*` 表达；解释器的内部存储引用（`ComptimeSlots`）不暴露为源语言指针类型或操作，也不要求 runtime `Copy`/`Clone` 协议。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/index.md)
 
-接收者引用共享调用方存储身份，字段赋值在右值求值后按预算与路径检查写回；活动引用不能冻结为常量、逃逸进闭包快照或进入 runtime 路径。`let` 接收者可读并更新字段，但不能通过方法整体重新绑定；`var` 接收者允许整值替换。comptime 方法声明中的 `*self` 一律拒绝，应写为 `self`；runtime 方法仍可使用 `*self`。
+## Overview
+
+Compile-time computation (`comptime`) is a first-class execution stage in Flurry, governed by the same surface syntax, lexical scoping, and type system as runtime code, while maintaining a strict phase boundary between what the compiler executes and what the generated program executes.
+
+Traditional compile-time mechanisms often force a trade-off between expressive power and static type safety: textual preprocessor macros operate without type information, while restricted constant-expression subsets cannot manipulate types, structured metadata, or arbitrary compile-time collections. Flurry resolves this tension by separating **execution stages** (`comptime` vs. `runtime`) from **compilation processes** (`normalization` vs. `instantiation`) within a unified Two-Level Type Theory (2LTT) foundation:
+
+- **Compiler-executed work (`comptime`):** Computations whose inputs are statically available run during compilation. Their results can determine types, layouts, static dispatch targets, attributes, specialized control flow, and typed code quotations.
+- **Program-executed work (`runtime`):** Computations that depend on data supplied only when the compiled binary runs remain in the generated program.
+- **Contract-driven checking before evaluation completes:** Even when a compile-time input is not yet concrete—such as inside a generic function or an open definition—the compiler checks downstream operations using the **contracts** (preconditions and result guarantees) of each operation. Knowing what properties a value or type satisfies is frequently sufficient to validate subsequent code without waiting for full evaluation.
+
+---
+
+## Core Stage Model: Execution Stages vs. Compilation Processes
+
+A central architectural invariant in Flurry is that **execution stage** and **compilation phase** are orthogonal classifications. Conflating them leads to unsound assumptions about when code executes and what checks must succeed.
+
+| Concept | Classification | Meaning for a Flurry Program |
+|---|---|---|
+| `comptime` | Execution stage | Computation executes during compilation; its results may participate in type formation, attribute construction, and code generation. |
+| `runtime` | Execution stage | Computation executes in the compiled target program. |
+| `normalization` | Compilation process | Checks a definition at its declaration site and executes required compile-time computations whose inputs are already known. |
+| `instantiation` | Compilation process | Substitutes concrete inputs into a checked definition, continues compile-time evaluation and remaining checks, and produces a concrete instance or compile-time result. |
+
+Both `normalization` and `instantiation` occur inside the compiler:
+
+- **Runtime functions** undergo normalization when defined and instantiation when called with concrete type, clause, or `comptime` arguments.
+- **`comptime` functions** likewise undergo normalization when defined and instantiation/invocation when called with concrete inputs.
+- Do **not** equate `normalization` with `comptime`, nor `instantiation` with `runtime`.
+
+Two boundary rules follow directly from this separation:
+
+1. **Pending evaluation does not shift stage:** An expression that cannot yet be evaluated during normalization may simply be waiting for a `comptime` parameter or type argument. Waiting for compile-time input does **not** turn that expression into a runtime expression.
+2. **Constant arguments do not shift stage:** Calling an ordinary `runtime` function with literal or constant arguments does **not** automatically turn that function into a `comptime` function or permit it inside a `comptime` context.
+
+---
+
+## Pointer-Free `comptime` Value-Reference Semantics
+
+**`comptime` has no pointers.** Source-language pointer types and pointer operations—specifically `*T`, `*self`, `.ref`, and `.*`—are universally forbidden in the `comptime` stage.
+
+### Rationale and Internal Storage Model
+
+Compile-time evaluation executes inside the compiler's virtual machine (`ComptimeVm`) rather than the target machine's address space. Exposing host memory addresses, raw pointer arithmetic, or aliasing pointer values in `comptime` code would break build determinism, violate cross-compilation isolation, and allow transient host storage identities to leak into runtime constants.
+
+Instead, the interpreter maintains local bindings and receiver storage internally through `ComptimeSlots`, without ever exposing raw addresses or source-level pointer types. Rather than forcing library authors to simulate mutation with pointers or requiring compile-time types to implement runtime `Copy` or `Clone` protocols, `comptime` methods use **value-reference semantics** for `self`.
+
+### Rules for `self` Value References in `comptime` Methods
+
+1. **Receiver declaration:** A `comptime` method declares its receiver simply as `self` (never `*self`). Any `comptime fn` declaration whose signature includes `*self` or a pointer parameter `*T`, or whose body performs `.ref` or `.*`, is rejected directly during compile-time checking and inside `ComptimeVm`. Runtime methods continue to support `*self` under ordinary runtime pointer rules.
+2. **Shared caller storage identity:** During a `comptime` method invocation, `self` shares the caller's slot identity. Reading fields observes the caller's current state; field assignment evaluates the right-hand side first and then writes back to the caller's slot after budget and path validation.
+3. **`let` vs. `var` receivers:**
+   - A `let` receiver may be read and may have its fields updated in place through `comptime` methods, because `let` prevents rebinding the variable name rather than prohibiting field mutation. However, a `let` receiver cannot be wholesale-rebound (`self = new_value`) inside the method.
+   - A `var` receiver allows both field updates and whole-value replacement.
+4. **No runtime `Copy`/`Clone` requirement:** Reading and updating values in `comptime` local storage and through `self` value references does **not** require the type to implement runtime `Copy` or `Clone`.
+5. **Strict non-escape boundary:** Active value references exist only for the dynamic extent of the `comptime` method call. They cannot be frozen as compile-time constants, captured inside closure snapshots, returned as persistent handles, or passed into runtime paths.
 
 ```flurry
-struct Builder { ready: bool }
+struct Builder {
+    ready: bool,
+}
 
 impl Builder {
     comptime fn build(self) -> < |- bool> {
@@ -16,181 +72,24 @@ impl Builder {
 }
 
 comptime fn generate() -> < |- bool> {
-    let builder = Builder { ready: false }
+    let builder = Builder { ready: false };
     let code = builder.build();
     if builder.ready { code } else { '(false) }
 }
 
-fn generated() -> bool { ~<generate()> }
+fn generated() -> bool {
+    ~<generate()>
+}
 ```
 
-## Intro
+In this example, `builder.build()` mutates `builder.ready` through value-reference `self` even though `builder` is bound with `let`. When `build` returns, `builder.ready` is `true`, and the quoted expression `'(ready)` splices into `generated()` without leaking any active storage reference.
 
-传统编译时计算（如 C 的预处理器宏或 C++ 的 constexpr）在表达能力和类型安全之间存在取舍。Flurry 将编译时计算设计为语言的一等公民：编译时函数使用与运行时相同的语法和类型系统，同时通过执行阶段标记区分两者的边界。
-
-Flurry 程序中的一部分计算由编译器执行，其余计算留给生成的程序。编译器先处理已知的信息，让程序保留需要运行时数据的工作。
-
-输入尚未确定时，编译器仍能利用操作的契约检查代码。知道一个结果满足什么条件，往往已经足以检查后面的操作，而不必先把这个结果完整算出来。
-
-## 当前局部 const 实现
-
-runtime 正文中的局部 `const` 已支持编译时求值的标量、Type、元组及名义聚合数据，并可作不可反驳的解构绑定。后续使用取得完成的数据，不留下 runtime initializer；编译时初始化不能读取 runtime 参数或局部状态，也不能调用 runtime 函数。
-
-~~~flurry
-pure comptime fn invert(value: bool) -> bool {
-    const result = not value;
-    result
-}
-
-fn configured() -> bool {
-    const Flag = bool;
-    const (enabled, disabled): Tuple<Flag, Flag> = (invert(false), invert(true));
-    const code = '(enabled and not disabled);
-    ~<code>
-}
-~~~
-
-comptime 函数中的数据 const 按每次 invocation 的输入建立绑定，不要求在检查函数定义时提前知道实参。runtime 函数中的 Type 常量可以保留当前泛型参数；normal-form 的头保持不透明，局部别名不会使 Identity<T> 等于 T。quoted code 仍走独立的代码值路径，普通数据与代码别名可组合使用。
-
-comptime 函数中的不可变普通 `let` 也可保留已经检查出的 Type 结构信息，供后续类型位置使用：
-
-~~~flurry
-comptime fn local_type() -> bool {
-    let (T, enabled) = (bool, true);
-    let Alias = T;
-    let result: Alias = enabled;
-    result
-}
-~~~
-
-观察可穿过已知元组／记录结构及其字段；一个字段尚待调用期间求值，不会丢掉其它字段已经知道的类型。普通绑定仍保留存储、initializer 和局部读取，不因此变成特化输入，也不提前调用 initializer 中的函数。只读别名链及块内遮蔽遵循原来的作用域规则。可变 Type 绑定不提供这类固定证据；runtime 中的普通 `let` 也不因此获得编译期阶段。类型头保持不透明。这条实现路径不等于已支持任意调用期间才产生的 Type 作为后续局部类型标注。
-
-未知条件的 `if` 和 `match` 可以保留各分支共同提供的结构信息：
-
-~~~flurry
-comptime fn select_flag(flag: bool) -> bool {
-    let (T, value) = if flag { (bool, true) } else { (bool, false) };
-    let result: T = value;
-    result
-}
-~~~
-
-这里两个分支的 T 都是 bool，而 value 仍由本次调用的条件决定。合并逐字段保留共同证据；不同 Type 或不同聚合形状不会被当作相同。观察不调用条件、guard 或分支函数，也不改变它们在 invocation 中的顺序与次数。已知条件仍可使用所选分支的证据。这不允许 runtime 条件进入要求 comptime 执行的 initializer，也不代替尚未接通的动态 Type 标注。
-
-局部代码块也可通过不可变声明、解构和别名传递这些部分已知的信息：
-
-~~~flurry
-comptime fn observed_flag(flag: bool) -> bool { flag }
-
-comptime fn block_local_type() -> bool {
-    let (T, flag) = do {
-        let descriptor = (bool, observed_flag(true));
-        descriptor
-    }
-    let result: T = flag;
-    result
-}
-~~~
-
-块内临时变量离开作用域后，已检查出的 Type 信息仍可随结果交付；它不携带 VM 存储。嵌套块和分支中的同名绑定各自独立。上例的 `observed_flag` 在每次 invocation 中执行一次，观察不调用它。结构观察不把赋值、控制转移或未知 Type 函数调用当作静态求值步骤；这些情况仍须由相应的编译期执行与类型检查路径处理。
-
-受支持的不可变 `meta.List<T>` 也保留已知元素的结构。索引本身已知且在范围内时，取出的 Type 可以继续用于局部类型标注：
-
-~~~flurry
-comptime fn indexed_type() -> bool {
-    let types: meta.List<Type> = [bool, u8];
-    let T = types[0];
-    let value: T = true;
-    value
-}
-~~~
-
-观察核对列表的完整类型身份，不将元组当作列表。嵌套列表和记录元素可以继续传递已知字段；其它元素尚待 invocation 求值时，不会抹掉所选元素已有的信息。列表和索引的原始求值仍按顺序执行，包括未选元素的初始化与失败。未知、可变、负数或越界索引不产生固定 Type 证据；这不把非法索引改成默认元素，也不展开取得的 normal-form 类型头。
-
-分支返回同类型的列表时，共同已知的元素也可保留。例如两个分支分别返回 `[bool, u8]` 和 `[bool, u16]`，第 0 项仍是 `bool`，第 1 项则没有固定类型证据。此规则递归用于嵌套列表与记录字段，也允许一侧的其它字段尚待 invocation 求值。条件、match guard 和选中分支的初始化仍正常执行；观察不会执行未选分支。不同长度列表只保留所有分支都存在的前缀元素证据；这不截断实际列表，也不将前缀长度当成实际长度。
-
-局部 const 也可保存 runtime 函数声明身份、固定的泛型函数实例，以及包含函数值的元组／记录；保存身份本身不调用该函数。闭包拥有的捕获环境可按当前值重建，包含调用后已更新的环境字段。图内同一闭包的多个引用及嵌套共享引用保持共享；分别构造的按值捕获闭包仍有独立环境。每次常量物化重新分配内部局部身份，并建立独立的环境快照。const initializer 中创建的闭包仍属于 comptime，后续 const 可调用它，但不能直接在 runtime 调用。外部活跃指针捕获与循环闭包对象图仍被拒绝。runtime 正文中的数据 const 已支持模式和 guard 的编译期选择；失败时进入 runtime 的发散 else 分支。quoted code 绑定仍要求无条件绑定。这些是实现边界，不缩减后文的完整阶段契约。
-
-~~~flurry
-comptime fn enabled(flag: bool) -> bool { flag }
-
-fn configured(comptime flag: bool) -> bool {
-    const found if enabled(found) = flag else { return false; }
-    found
-}
-~~~
-
-initializer、模式中的计算和 guard 均在编译期完成。模式失败时不执行 guard；只有模式及 guard 都成功才导出绑定，guard 对所持闭包环境的合法更新随成功绑定保留。编译期选择不能读取 runtime 参数或调用 runtime 函数。else 在原来的 runtime 控制流位置执行，不能访问当前声明的成功绑定，且必须发散；return、break 和 continue 保留原目标与作用域清理。即使本实例匹配成功，也检查 else 的类型和作用域。带普通 comptime 参数的 runtime 函数先检查定义，再对各实例执行选择。 定义检查保留 initializer 结构中已经存在的 Type 证据，包括 Tuple／record 中的 Type 字段，使成功绑定可用于后续类型注解；这不展开 normal-form 头，也不将缺乏证据的类型相等判断当作 false。
-
-已知的 normal-form 类型也可以直接解构其输入。前一个类型输入为后续值参数提供域，成功导出的类型绑定可用于普通注解：
-
-~~~flurry
-pure comptime fn Descriptor<T, value: T> -> Type { T }
-
-fn configured_from_description(comptime flag: bool) -> bool {
-    const Descriptor<T, value> = Descriptor<bool, true> else { return false; }
-    let checked: T = value;
-    checked and flag
-}
-~~~
-
-这里匹配的是 Descriptor 的头和显式参数，不调用其函数体。嵌套 normal-form 和其中的 Tuple 类型模式按同样的已知结构传递候选证据；另一个头或未知结构不能提供这些证据。此实现不补齐任意未知 Type 主语的依赖模式推导。
-
-普通 Type 常量也保留定义端证据，并可作为名义容器的成员访问接收者：
-
-~~~flurry
-struct Settings where T {
-    pub typealias Value = T;
-}
-
-fn configured_from_alias(comptime flag: bool) -> bool {
-    const Container = Settings<bool>;
-    const T = Container.Value;
-    let value: T = flag;
-    value
-}
-~~~
-
-成员仍按使用位置的可见性检查。普通数据字段访问不会因为字段与类型成员同名而改变含义。容器的值参数尚待 invocation 时，定义检查可以保留已检查的构造及其外层阶段输入，供成员选择使用；这不是已经完成的 Type，也不允许把 runtime 参数提升到编译期。
-
-~~~flurry
-fn invert_runtime(value: bool) -> bool { not value }
-
-fn selected_callback() -> bool {
-    const action = invert_runtime;
-    action(false)
-}
-
-fn computed_with_closure() -> bool {
-    const action = do { let enabled = true; |value: bool| enabled and value };
-    const result = action(true);
-    result
-}
-~~~
-
-同一快照内的闭包状态更新可观察，而不会串到另一份快照：
-
-~~~flurry
-fn toggled_twice() -> bool {
-    const actions = do {
-        var flag = false;
-        let toggle = || { flag = not flag; flag };
-        (toggle, toggle)
-    };
-    const result = do {
-        let (first, second) = actions;
-        first() and not second()
-    };
-    result
-}
-~~~
-
-两次调用操作同一闭包环境，所以结果为 true。若分别写两个 lambda，各自按值捕获 flag，它们不会因此共享 flag 的存储。comptime 阶段不存在源语言指针；需要在跨函数调用中就地更新调用方数据时，使用 comptime 方法的 `self` 值引用语义，而不通过 `*T`、`.ref` 或 `.*` 建立指针别名。
-
-comptime 阶段全面禁用源语言指针类型及操作（`*T`、`*self`、`.ref`、`.*`），解释器内部以 `ComptimeSlots` 维护局部与接收者存储身份，不向源码暴露地址或指针值。方法声明中的 `self` 在 comptime 方法上按值引用传递，无需额外声明 runtime `Copy`/`Clone` 协议即可读取并就地更新调用方对象：
+In-place mutation on ordinary structs works identically with `var` bindings:
 
 ```flurry
-struct Cell { value: bool }
+struct Cell {
+    value: bool,
+}
 
 impl Cell {
     comptime fn set(self, next: bool) {
@@ -205,154 +104,444 @@ comptime fn compute() -> bool {
 }
 ```
 
-仅编译时的任意精度 `Integer` 和精确 `Float` 同样可以在 comptime 局部存储与结构体字段中读取和更新，不需要因为解释器使用大数表示而声明 runtime `Copy`：
+### Rejected `comptime` Pointer Patterns
 
 ```flurry
-struct Counter { value: Integer }
+-- Rejected: `*self` is forbidden in `comptime fn` signatures.
+-- impl Cell {
+--     comptime fn bad_set(*self, next: bool) {
+--         self.value.* = next;
+--     }
+-- }
 
-impl Counter {
-    comptime fn increment(self) {
-        self.value = self.value + 1;
+-- Rejected: `.ref` and `.*` are forbidden in `comptime` bodies.
+-- comptime fn bad_alias() -> bool {
+--     var flag = false;
+--     let ptr = flag.ref;
+--     ptr.* = true;
+--     flag
+-- }
+
+-- Rejected: pointer parameter `*T` is forbidden in `comptime fn`,
+-- even when routed indirectly through a generic type parameter.
+-- comptime fn bad_generic(x: T) -> bool where T {
+--     true
+-- }
+-- const BAD = bad_generic<*bool>(...);
+
+-- Rejected: whole-value rebinding of `self` on a `let` receiver.
+-- impl Cell {
+--     comptime fn bad_rebind(self) {
+--         self = Cell { value: true };
+--     }
+-- }
+-- comptime fn bad_caller() -> bool {
+--     let cell = Cell { value: false };
+--     cell.bad_rebind();
+--     cell.value
+-- }
+```
+
+### Value-Reference Lifecycle and Mutability Matrix
+
+The table below summarizes exactly which operations are permitted on a `comptime` receiver and local slot:
+
+| Caller Binding | Method Operation on `self` | Permitted? | Semantic Behavior |
+|---|---|---|---|
+| `let cell = Cell { value: false };` | Read `self.value` | Yes | Reads directly from caller's `ComptimeSlots` entry. |
+| `let cell = Cell { value: false };` | Mutate field `self.value = true;` | Yes | Evaluates RHS first, validates budget/path, writes back to caller's slot. |
+| `let cell = Cell { value: false };` | Rebind `self = Cell { value: true };` | **Rejected** | `let` forbids wholesale rebinding of the receiver slot. |
+| `var cell = Cell { value: false };` | Rebind `self = Cell { value: true };` | Yes | Replaces the caller's entire slot atomically after RHS succeeds. |
+| Either `let` or `var` | Capture `self` reference in closure / return handle / freeze as `const` | **Rejected** | Active value references cannot escape the dynamic call extent. |
+| Either `let` or `var` | Take `self.ref` or dereference `self.*` | **Rejected** | `comptime` has no source-language pointer types or pointer operators. |
+
+### Compile-Time-Only Values, Containers, `Type`, and `BitVec` Writeback
+
+The pointer-free value and value-reference model extends uniformly across every compile-time domain:
+
+1. **Arbitrary-precision `Integer` and exact `Float`:**
+   Compile-time-only arbitrary-precision `Integer` and exact decimal `Float` values can be read and updated in `comptime` local slots and struct fields without declaring runtime `Copy` merely because the interpreter represents them with bignum storage:
+
+   ```flurry
+   struct Counter {
+       value: Integer,
+   }
+
+   impl Counter {
+       comptime fn increment(self) {
+           self.value = self.value + 1;
+       }
+   }
+
+   comptime fn count() -> Integer {
+       var counter = Counter { value: 1000000000000000000000000000000000000000000 };
+       counter.increment();
+       counter.value
+   }
+   ```
+
+   Bignum copies and arithmetic continue to consume execution budget. Neither `Integer`, exact `Float`, nor active value references may escape into runtime storage or materialized runtime constants.
+
+2. **Built-in `meta.List<T>`:**
+   `meta.List<T>` follows the same pointer-free value and value-reference semantics without requiring runtime `Copy`:
+   - Reading a list by value yields an independent list snapshot. Replacing the original slot or mutating the caller's list through a `self` method (such as `append`) does **not** alter any snapshot that was previously read out.
+   - This applies uniformly to `meta.List<Type>` and nested lists.
+   - Reads, writes, and validation checks consume invocation budget. If pre-write validation fails, the original slot remains unchanged. None of these rules grant runtime copyability.
+
+3. **Aggregates containing `Type` fields:**
+   Structs and tuples containing `Type` fields (for example, `struct Schema { word: Type }`) can be read and updated in `comptime` either by value or through `self` value references while preserving each field's exact `Type` identity (including opaque normal-form heads). A `Type` value read out earlier is unaffected by subsequent writes to the struct field. This neither grants `Type` automatic runtime `Copy` nor permits `Type` or aggregates containing `Type` fields to enter runtime storage.
+
+4. **Generic `comptime` functions and methods:**
+   Generic `comptime` functions and methods validate structural, purity, and budget contracts on concrete types during post-instantiation invocation. A generic type parameter cannot smuggle pointer types (`*T`) or dereferences (`p.*`) into `comptime` execution.
+
+5. **`BitVec` slice writeback in `comptime`:**
+   Slice writeback on `BitVec` values stored in `var` bindings, struct fields, or `self` value references is supported during `comptime` execution:
+   - Evaluation fixes the target slot first.
+   - Selection bounds and the right-hand side are evaluated in source order.
+   - Unselected bits are preserved when the write commits; an empty range still evaluates the right-hand side.
+   - Width, range bounds, and representation validity remain checked. An early `return` during range or right-hand-side evaluation skips subsequent right-hand-side work and commits no write.
+
+```flurry
+struct Flags {
+    bits: BitVec<8>,
+}
+
+impl Flags {
+    comptime fn set_low_nibble(self, nibble: BitVec<4>) {
+        self.bits[0..4] = nibble;
     }
 }
 
-comptime fn count() -> Integer {
-    var counter = Counter { value: 1000000000000000000000000000000000000000000 };
-    counter.increment();
-    counter.value
+comptime fn build_flags() -> BitVec<8> {
+    var flags = Flags { bits: 0b1010_0000'bitvec };
+    flags.set_low_nibble(0b0101'bitvec);
+    -- Upper nibble 1010 is preserved; lower nibble becomes 0101.
+    flags.bits
 }
 ```
 
-大数复制与运算继续消耗执行预算；这不允许 `Integer`、`Float` 或活动值引用逃逸到 runtime 存储或物化常量中。
+### Snapshot Independence for `meta.List<T>` and `Type`-Bearing Structs
 
-值引用仅在当前 comptime 方法调用期间共享调用方存储身份，不暴露宿主地址，也不允许脱离作用域存活。`let` 接收者可读并更新字段，但不能在方法内对 `self` 做整值重绑定；`var` 接收者允许整值替换。结果物化和闭包快照继续拒绝活动值引用与 runtime 指针，因此无法把 comptime 临时存储身份带入 runtime 常量。
+Because `comptime` uses value semantics on reads and value-reference semantics only on active `self` receivers, earlier snapshots remain insulated from subsequent in-place mutations:
 
-编译期内置 `meta.List<T>` 遵循同一套无指针值与值引用语义，不要求 runtime `Copy`。按值读取取得独立列表快照，替换原槽位或经 `self` 方法（如 `append`）更新调用方列表不会改变先前已读出的独立列表值。`List<Type>` 和嵌套列表均适用；读写及验证受 invocation 预算限制，写入前校验失败时保留原槽位，且不授予任何 runtime 复制能力。
+```flurry
+struct Schema {
+    word: Type,
+}
 
-包含 `Type` 字段的聚合结构（如 `struct Schema { word: Type }`）可在 comptime 按值或经 `self` 值引用读取与更新，保留字段的 `Type` 身份；先前单独读出的 `Type` 值不会随原结构字段的后续修改而改变。这不授予 `Type` 自动 runtime `Copy`，也不允许把 `Type` 或含 `Type` 字段的结构带入 runtime 存储。
+impl Schema {
+    comptime fn set_word(self, next: Type) {
+        self.word = next;
+    }
+}
 
-泛型 comptime 函数与方法在实例化后的 invocation 中检查具体类型的结构、纯度与预算契约，不允许通过泛型参数引入 `*T` 或 `p.*` 等 comptime 指针操作。声明中的 `comptime fn` 若在签名或方法接收者中出现 `*self`、指针形参，或在函数体中执行 `.ref` / `.*`，均在编译期与 `ComptimeVm` 中直接拒绝。
+comptime fn snapshot_isolation() -> bool {
+    var schema = Schema { word: u32 };
+    let original_word = schema.word;
+    schema.set_word(u64);
+    -- `original_word` stays `u32`, while `schema.word` is now `u64`.
+    original_word == u32 and schema.word == u64
+}
+```
 
-`var` 绑定、结构体字段及 `self` 值引用上的 `BitVec` 切片写回同样可在 comptime 执行。求值先固定目标槽位，再按源码顺序计算选择范围和右值，最后保留未选中位并提交写回；空范围仍求值右值。宽度、边界与表示合法性继续检查，提前 `return` 不执行后续右值或写入。
+The identical isolation rule governs `meta.List<T>` and nested lists: reading `let prev = list;` copies an independent list value, so subsequent `list.append(item)` mutates `list` through its `self` value reference without modifying `prev`. If a write fails pre-write validation or exhausts budget, the target slot retains its pre-write value intact.
 
-## 语法
+---
 
-本节列出阅读入口；`expr`、`parameter`、`result`、`clauses`、`statement` 和 `block` 复用[全局语法](../grammar/syntax)。
+## Syntax Overview
+
+This section summarizes the primary `comptime` surface forms. Non-terminals such as `expr`, `parameter`, `result`, `clauses`, `statement`, and `block` reuse the [Global Grammar](../grammar/syntax).
 
 ```text
-comptime_function -> pure? comptime fn id(parameter*) (-> result)? clauses? block
+comptime_function  -> pure? comptime fn id(parameter*) (-> result)? clauses? block
 comptime_parameter -> comptime parameter
-comptime_block -> comptime { (definition | statement)* }
-inline_if -> inline if expr block (else block)?
-defer_expr -> defer expr
+comptime_block     -> comptime { (definition | statement)* }
+inline_if          -> inline if expr block (else block)?
+defer_expr         -> defer expr
 ```
 
-`comptime` 修饰函数、参数和块时，分别约束函数的执行阶段、参数的可用阶段和块内计算。`defer` 保留尚待求值的表达式；其位置规则见[两阶段检查](./normalization-and-instantiation.md)。
+- Placing `comptime` before `fn`, a parameter, or a block constrains respectively the function's execution stage, the parameter's availability stage, and the stage of the block's computation.
+- `defer expr` retains an expression whose concrete evaluation is deferred until required inputs arrive. Its placement and checking rules are specified in [Normalization and Instantiation](./normalization-and-instantiation.md).
 
-## 正式定义
+---
 
-### 两个执行阶段、两个编译过程
+## Checking Strength, Cross-Stage Flow, and Local `const` Semantics
 
-| 名称 | 对程序的含义 |
-|---|---|
-| comptime | 计算在编译时发生，结果可以参与类型与代码的确定 |
-| runtime | 计算由生成的程序执行 |
-| normalization | 检查定义，利用已知输入完成相应编译时计算 |
-| instantiation | 代入具体输入，继续编译时计算与检查，得到对应实例 |
+### Operations and Checking Strength (`ordinary` vs. `loose`)
 
-normalization 与 instantiation 都是编译过程。runtime 函数的定义要经过它们；comptime 函数的定义与调用也要经过它们。不能把 normalization 等同于 comptime、把 instantiation 等同于 runtime。
+Flurry distinguishes two checking regimes:
 
-一个表达式暂时算不出，可能只是缺少 comptime 输入。这不使它变成 runtime 表达式。反过来，即使实参写成常量，普通 runtime 函数也不会因此自动成为 comptime 函数。
+- **`ordinary` context:** Requires specified operation legality checks to succeed during `normalization`. Checking relies on parameter constraints, active path propositions, and result contracts from preceding operations.
+- **`loose` context:** Permits specified constraint checks to be deferred until `instantiation`, while still rejecting errors already detectable at definition time. `loose` does **not** waive final verification.
 
-### 操作与检查
+`comptime` functions and `comptime` blocks operate in `loose` context. Any `runtime` function defined *inside* a `comptime` function or `comptime` block reverts to `ordinary` context. Full rules appear in [Normalization and Instantiation](./normalization-and-instantiation.md).
 
-ordinary 上下文要求定义端完成相应的合法性检查。检查依据包括参数约束、当前路径上的命题和先前操作提供的结果契约。loose 上下文允许指定检查留到实例化；它不免除最终检查。
+### Cross-Stage Value Delivery
 
-`comptime` 函数与块采用 loose；在其中定义的 runtime 函数仍采用 ordinary。这些规则见[normalization 与 instantiation](./normalization-and-instantiation.md)。
+Within a runtime context, a subexpression that carries no runtime obligations and whose required inputs are statically known evaluates preferentially at `comptime`. When the resulting value actually enters runtime data flow, it obeys that type's cross-stage protocol:
 
-### 跨阶段传递
+- **`comptime` parameters** are erased from the runtime calling convention after instantiation.
+- **Ordinary values crossing into runtime** use the `Splice` protocol, which may materialize static constants or retain a specialized runtime constructor call. See [Cross-Stage Value Passing](./quoting-and-splicing.md).
+- **Typed code values** (`'(...)` and `~<...>`) follow [Contextual Modal Type Theory (CMTT)](../cmtt/index.md), where quoted expressions, patterns, and match arms carry explicit contexts and splicing contracts separately from ordinary value splicing.
 
-运行时上下文中的子表达式没有 runtime 义务、且所需输入已知时，优先在 comptime 求值。结果实际进入 runtime 数据流时，遵守该类型的跨阶段规则。
+### Local `const` Bindings in `runtime` and `comptime` Bodies
 
-comptime 参数在运行时调用约定中擦除。普通值的 `Splice` 转换则可以保留运行时调用；两者见[跨阶段值传递](./quoting-and-splicing.md)。
+Local `const` declarations bridge compile-time calculation and local bindings with strict phase isolation:
 
-### 阅读路线
+1. **Runtime-body local `const`:**
+   Inside a `runtime` function body, local `const` supports compile-time-evaluated scalars, `Type` values, tuples, and nominal aggregates, including irrefutable destructuring bindings. Subsequent uses consume the completed compile-time data with no residual runtime initializer. A `const` initializer cannot read runtime parameters, read runtime local state, or call runtime functions.
 
-| 顺序 | 章节 | 主要问题 |
+   ```flurry
+   pure comptime fn invert(value: bool) -> bool {
+       const result = not value;
+       result
+   }
+
+   fn configured() -> bool {
+       const Flag = bool;
+       const (enabled, disabled): Tuple<Flag, Flag> = (invert(false), invert(true));
+       const code = '(enabled and not disabled);
+       ~<code>
+   }
+   ```
+
+2. **`comptime`-function data `const`:**
+   Inside a `comptime` function, a data `const` establishes its binding per invocation from that invocation's concrete inputs; definition checking does not require knowing call-site arguments in advance.
+3. **`Type` constants and normal-form opacity:**
+   A `Type` constant inside a runtime function may retain the enclosing function's generic type parameters. Normal-form heads remain opaque: creating a local alias never makes `Identity<T>` equal to `T`. Quoted code values follow their own code-value path and compose cleanly with ordinary data and type aliases.
+
+### Structural `Type` Evidence Observation in `comptime` `let` Bindings
+
+Inside `comptime` functions, immutable ordinary `let` bindings can preserve statically checked `Type` structural evidence for subsequent type annotations without changing evaluation semantics:
+
+```flurry
+comptime fn local_type() -> bool {
+    let (T, enabled) = (bool, true);
+    let Alias = T;
+    let result: Alias = enabled;
+    result
+}
+```
+
+Key boundaries of structural `Type` observation:
+
+| Construct | Preserved Structural Evidence | Preserved Execution Semantics |
 |---|---|---|
-| 1 | [Normalization 与 instantiation](./normalization-and-instantiation.md) | 输入未知时能检查什么？defer 和 PTC 如何配合？ |
-| 2 | [Comptime 函数、纯性与范式](./purity-and-normal-form.md) | 如何编写编译时计算？pure 承诺什么？ |
-| 3 | [Comptime 块与 inline 控制流](./inlining-comptime-code.md) | 怎样在编译时决定分支和展开结构？ |
-| 4 | [跨阶段值传递](./quoting-and-splicing.md) | comptime 值如何用于 runtime？ |
-| 5 | [Trait 的 comptime/runtime 两相](./the-comptime-phases-of-traits.md) | 调用哪一相？开放定义如何检查？ |
-| 6 | [案例：静态形状的张量加法](./static-shaped-tensors.md) | 形状、契约和元素计算如何协作？ |
+| Tuples and records | Observation penetrates known tuple/record layouts field-by-field; one unevaluated field does not erase known `Type` fields elsewhere in the same aggregate. | Ordinary bindings retain their storage, initializers, and reads; observation never turns them into specialization inputs or calls initializer functions early. |
+| Read-only alias chains and shadowing | Read-only alias chains propagate evidence; inner block shadowing follows standard lexical scoping. | Mutable (`var`) `Type` bindings provide **no** fixed type evidence; ordinary `let` in runtime code does not acquire `comptime` stage. Normal-form heads stay opaque. |
+| Unknown-condition `if` and `match` | Branches contribute their **common** structural evidence field-by-field; differing `Type` values or mismatched aggregate shapes are not conflated. Known conditions use the selected branch's evidence. | Observation never evaluates conditions, guards, or branch functions, and never alters invocation order or call counts. |
+| Local `do { ... }` blocks | Immutable declarations, destructuring, and aliases inside a block deliver checked `Type` evidence with the block's result after block temporaries leave scope (carrying no VM storage). | Nested blocks and branches keep same-named bindings independent; assignments, control transfers, and unknown `Type`-returning calls are not treated as static evaluation steps. |
+| Immutable `meta.List<T>` indexing | When the list has full `meta.List<T>` identity (never conflated with tuples) and the index is statically known and in bounds, the selected element's `Type` and nested fields/lists remain usable in annotations. | Evaluation still runs in source order, including unselected elements' initializers and failures. Unknown, mutable, negative, or out-of-bounds indices produce no fixed evidence and never invent fallback elements or unfold normal-form heads. |
+| Branch-merged `meta.List<T>` | Branches returning lists of the same list type preserve element-wise common evidence across their shared prefix (e.g., `[bool, u8]` merged with `[bool, u16]` retains `bool` at index `0` and leaves index `1` unconstrained). | Differing lengths retain only the common prefix's evidence without truncating the actual list or equating prefix length with runtime/comptime list length. |
 
-[属性](./attribute.md)使用编译时表达式描述元数据，官方属性键统一遵循[官方属性键集中规范](./official-attribute-keys.md)。[编译流水线](../compilation/phases.md)给出编译过程的输入与输出。
-
-## 常见示例
+Examples illustrating branch-merged evidence, block delivery, and list indexing:
 
 ```flurry
-pure comptime fn square(value: Integer) -> Integer {
-    value * value
+comptime fn select_flag(flag: bool) -> bool {
+    let (T, value) = if flag { (bool, true) } else { (bool, false) };
+    let result: T = value;
+    result
 }
 
-fn print_values() {
-    println("{}", 1 + 23);
-    println("{}", square(12));
+comptime fn observed_flag(flag: bool) -> bool {
+    flag
+}
+
+comptime fn block_local_type() -> bool {
+    let (T, flag) = do {
+        let descriptor = (bool, observed_flag(true));
+        descriptor
+    };
+    let result: T = flag;
+    result
+}
+
+comptime fn indexed_type() -> bool {
+    let types: meta.List<Type> = [bool, u8];
+    let T = types[0];
+    let value: T = true;
+    value
 }
 ```
 
-第一行打印中的加法在编译时得到 24；第二行的 `square` 在编译时得到 144。打印操作仍在运行时发生。
+In `block_local_type`, `observed_flag(true)` still executes exactly once per invocation; observation inspects structure without invoking it. Notice also that structural observation is strictly bounded: it does **not** substitute for arbitrary invocation-computed dynamic `Type` values in local annotations.
+
+#### Branch-Merged `meta.List<Type>` Prefix Evidence and Rejected Cases
+
+When two branches of a conditional return `meta.List<Type>` values of the same list type, structural observation merges element evidence across their common prefix:
 
 ```flurry
-fn select_value(comptime first: bool, left: i32, right: i32) -> i32 {
-    inline if first {
-        left
+comptime fn merge_list_prefix(flag: bool) -> bool {
+    let types: meta.List<Type> = if flag {
+        [bool, u8]
     } else {
-        right
-    }
+        [bool, u16, u32]
+    };
+    -- Index 0 is `bool` in both branches, so `T0` carries fixed evidence `bool`.
+    let T0 = types[0];
+    let ok: T0 = true;
+    ok
 }
 ```
 
-`first` 决定生成哪个分支；`left` 与 `right` 是运行时参数。编译时选择分支不需要读取这两个值。
+Here index `0` is `bool` on both branches, so `T0` is valid in the annotation `let ok: T0 = true`. Index `1` disagrees (`u8` vs. `u16`), and index `2` exists only on one branch; neither index provides fixed `Type` evidence, yet the actual list returned by the `else` branch retains all three elements (prefix merging never truncates the runtime/comptime list value).
 
-## 与 Rust / Zig / C / C++ 的关键差异
+By contrast, the following patterns yield **no** fixed `Type` evidence:
 
-| 对照语言 | 对应机制与差异 |
-|---|---|
-| Rust | `const fn` 可在常量上下文求值，也可像普通函数一样被调用；Flurry 的 comptime 函数属于独立执行阶段。[Rust Reference](https://doc.rust-lang.org/reference/const_eval.html#const-functions) |
-| Zig | comptime 参数同样要求调用处取得编译时值；Flurry 还要求 ordinary 定义依操作契约完成相应检查。[Zig 语言参考](https://ziglang.org/documentation/master/#Compile-Time-Parameters) |
-| C11 | 无对等的编译时函数机制；实际手段是常量表达式、宏和外部代码生成。[C11 草案 §6.6、§6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | `constexpr` 函数可参与常量或运行时求值；Flurry 的 comptime 函数只属于 comptime 阶段。[C++ 工作草案](https://eel.is/c++draft/dcl.constexpr) |
+```flurry
+-- Rejected: mutable `var` Type binding provides no fixed structural evidence.
+-- comptime fn bad_mutable_type() -> bool {
+--     var T = bool;
+--     let x: T = true;
+--     x
+-- }
 
-## 运行时实现设计引导
+-- Rejected: negative, variable, or out-of-bounds index yields no fixed evidence.
+-- comptime fn bad_dynamic_index(idx: usize) -> bool {
+--     let types: meta.List<Type> = [bool, bool];
+--     let T = types[idx];
+--     let x: T = true;
+--     x
+-- }
+```
 
-生成的程序需要满足以下边界：
+### Functions, Closures, Pattern Selection, and Type Member Projection in Local `const`
 
-1. 接收实例的 runtime 参数，不接收已擦除的 comptime 参数。
-2. 执行实例中保留的控制流、调用与数据操作。
-3. 需要普通值跨界转换时，执行对应 `Splice` 方法的 runtime 实例，或执行保持其行为的优化结果。
+Local `const` bindings support rich compile-time values with precise snapshot and selection rules:
 
-不变量：运行时不承担“重新猜测编译时类型”的工作；必需的编译时检查失败时，不得交付依赖该失败结果的实例。运行时代价由保留的操作决定，不能仅凭源码含 comptime 就断言为零。
+1. **Function identities and closure snapshots:**
+   - A local `const` may store runtime function declaration identities, concrete generic function instances, and tuples/records containing function values. Storing a function identity does not invoke the function.
+   - Closures constructed inside a `const` initializer remain `comptime` closures: subsequent `const` computations may call them, but runtime code cannot call a `comptime` closure directly.
+   - Captured closure environments are reconstructed with their current field values, including mutations performed by earlier calls during initialization.
+   - Shared references to the same closure within a constant object graph (including nested shared references) remain shared inside a single materialization snapshot; separately constructed by-value closures maintain independent environments.
+   - Each constant materialization allocates fresh internal local identities and an independent environment snapshot, preventing cross-snapshot state leakage.
+   - Capturing external live pointers or cyclic closure object graphs is rejected.
 
-验证 runtime 实例时，函数体与实例键必须一起取得。普通 `comptime` 输入可能已经从残余签名中消失，但仍属于实例身份；不能把这些输入重新当作原始模板的子句参数代入。当前 cleanup 验证视图保留按声明及完整实例参数索引的残余函数体，内存摘要和回调结果分析使用同一查找规则。实例身份不会因为参数已擦除就合并，也不会因此展开 normal-form 类型头。
+   ```flurry
+   fn invert_runtime(value: bool) -> bool {
+       not value
+   }
 
-## 编译器实现引导
+   fn selected_callback() -> bool {
+       const action = invert_runtime;
+       action(false)
+   }
 
-编译器应分别记录三个问题：表达式属于哪个执行阶段、它的合法性检查是否完成、它的具体值是否已取得。
+   fn computed_with_closure() -> bool {
+       const action = do {
+           let enabled = true;
+           |value: bool| enabled and value
+       };
+       const result = action(true);
+       result
+   }
 
-1. 依据定义与上下文确定阶段及 ordinary/loose 检查强度。
-2. 用当前契约检查操作；能够求值的 comptime 部分参与计算。
-3. 保存依赖未知输入的计算，以及后续检查可用的结果契约。
-4. 实例化时提供输入，继续计算和检查，输出完整的 runtime 实例或 comptime 结果。
+   fn toggled_twice() -> bool {
+       const actions = do {
+           var flag = false;
+           let toggle = || {
+               flag = not flag;
+               flag
+           };
+           (toggle, toggle)
+       };
+       const result = do {
+           let (first, second) = actions;
+           first() and not second()
+       };
+       result
+   }
+   ```
 
-检查通过不等于操作已经执行；一个具体值未知也不等于所有下游检查都必须等待。详细的 query 算法与失败处理见[两阶段检查的编译器引导](./normalization-and-instantiation.md#编译器实现引导)。
+   In `toggled_twice`, `first` and `second` share one closure environment inside the `actions` snapshot, so `first()` yields `true` and `second()` yields `false`, making `result` equal `true`. Two separately written lambdas that each capture `flag` by value would not share `flag`'s storage.
 
-代码值的完整规则见 [CMTT](../cmtt/index.md)：代码引用与普通值的 Splice 分别检查，quoted expr、pattern 和 arm 保留各自上下文及接入契约。
+2. **Refutable `const` pattern selection with `else`:**
+   Data `const` declarations in runtime bodies support compile-time pattern matching and guards with a diverging runtime `else` fallback (quoted-code `const` bindings still require unconditional bindings):
 
-### 泛型浮点字面量的形成阶段
+   ```flurry
+   comptime fn enabled(flag: bool) -> bool {
+       flag
+   }
 
-泛型函数可用类型约束说明字面量的目标域。下面同一份十进制字面量既能形成精确的编译时 Float，也能直接形成指定宽度的机器浮点值：
+   fn configured(comptime flag: bool) -> bool {
+       const found if enabled(found) = flag else { return false; }
+       found
+   }
+   ```
+
+   - The initializer, in-pattern computations, and guard execute at compile time.
+   - If the pattern fails, the guard does not run. Only when both pattern and guard succeed are bindings exported, together with any legal closure-environment updates made by the guard.
+   - Compile-time selection cannot read runtime parameters or invoke runtime functions.
+   - The `else` block executes at its original runtime control-flow position, cannot access bindings from the failed declaration, and must diverge (`NoReturn`). `return`, `break`, and `continue` preserve their original targets and scope cleanup.
+   - Even when an instance matches successfully, the `else` block is still type-checked and scope-checked.
+   - Runtime functions with ordinary `comptime` parameters undergo definition checking first, followed by per-instance selection. Definition checking preserves `Type` evidence already present in the initializer structure (including `Type` fields inside tuples/records) so exported bindings remain usable in subsequent annotations, without unfolding normal-form heads or treating unknown type equalities as `false`.
+
+3. **Normal-form head destructuring in `const`:**
+   A known normal-form type may be destructured directly to extract its explicit inputs; earlier type parameters establish the domain for subsequent value parameters, and extracted type bindings are immediately usable in annotations:
+
+   ```flurry
+   pure comptime fn Descriptor<T, value: T> -> Type {
+       T
+   }
+
+   fn configured_from_description(comptime flag: bool) -> bool {
+       const Descriptor<T, value> = Descriptor<bool, true> else { return false; }
+       let checked: T = value;
+       checked and flag
+   }
+   ```
+
+   Destructuring matches the head identity `Descriptor` and its explicit arguments without executing `Descriptor`'s body. Nested normal-form and `Tuple` type patterns propagate candidate evidence identically; a different head or unknown structure does not provide that evidence. This does not fabricate dependent pattern deduction for arbitrary unknown `Type` scrutinees.
+
+4. **Type-member projection through `Type` constants:**
+   Ordinary `Type` constants preserve definition-site evidence and act as valid receivers for nominal container type members (such as `typealias`):
+
+   ```flurry
+   struct Settings where T {
+       pub typealias Value = T;
+   }
+
+   fn configured_from_alias(comptime flag: bool) -> bool {
+       const Container = Settings<bool>;
+       const T = Container.Value;
+       let value: T = flag;
+       value
+   }
+   ```
+
+   Member access obeys visibility rules at the use site, and ordinary data field access does not change meaning merely because a type member shares a field's name. When a container's value arguments await invocation, definition checking retains the checked constructor and its outer staged inputs for member selection; this does not turn an incomplete construction into a finalized `Type`, nor does it lift runtime parameters into `comptime`.
+
+### Summary of Local `const` Capabilities and Boundaries
+
+| Feature Inside Local `const` | Supported? | Key Boundary / Constraint |
+|---|---|---|
+| Scalars, `Type`, tuples, nominal aggregates | Yes | Initializer cannot read runtime parameters/locals or call runtime functions. |
+| Irrefutable destructuring (`const (a, b) = ...`) | Yes | Materializes completed data; leaves no runtime initializer. |
+| Refutable pattern + guard + diverging `else` | Yes (data `const`) | Pattern/guard run at `comptime`; `else` runs at runtime, must diverge (`NoReturn`), still type-checked when matched. Quoted-code `const` requires unconditional binding. |
+| Normal-form head destructuring (`const Head<T, v> = ...`) | Yes | Matches head identity and explicit args without invoking `Head`'s body. |
+| Runtime function identity / concrete generic instance | Yes | Storing the identity does not call the function; runtime body may call the bound function. |
+| `comptime` closure constructed in `const` | Yes (for `comptime` use) | Callable by subsequent `const` expressions; **cannot** be called directly at runtime; cyclic graphs and live pointers rejected. |
+| Type-member projection (`const T = Container.Value`) | Yes | Respects use-site visibility; never collides with ordinary data fields. |
+
+---
+
+## Architecture Map: How `comptime` Interacts with Sibling Subsystems
+
+Flurry avoids overlapping ad-hoc metaprogramming hacks by giving each layer a sharp responsibility:
+
+| Subsystem | Stage | Input / Output | Primary Responsibility |
+|---|---|---|---|
+| **Template Macros** ([`template-macro.md`](../macro/template-macro.md)) | Pre-parse lexical | Raw tokens -> raw tokens | File-local token substitution (`define`, `$macro`). |
+| **Construction Macros** ([`construction-macro.md`](../macro/construction-macro.md)) | Frontend parse-time (`comptime` handler) | AST / PEG / `TokenBuffer` / raw `str` -> `TokenBuffer` | Structured syntax extension and embedded DSLs (`@define_macro1/2`, `^macro3/4`). |
+| **Semantic `comptime`** (this section) | Elaboration & `ComptimeVm` | Typed values, `Type`, `meta.List<T>`, `meta.Object` | Type-level computation, attributes, trait phases, `inline` control flow, PTC. |
+| **CMTT** ([`cmtt/index.md`](../cmtt/index.md)) | Staged typed code (`comptime` values describing `runtime` code) | Contextual `<Γ \|- T>` code, patterns, arms | Hygienic, context-checked code quotation (`'(...)`) and splicing (`~<...>`). |
+| **`Splice` Protocol** ([`quoting-and-splicing.md`](./quoting-and-splicing.md)) | `comptime` input -> `runtime` method | Comptime value `Self` -> `RuntimeTarget` | Explicit, safe value conversion crossing into target executable data flow. |
+
+---
+
+## Generic Floating-Point Literal Formation Stage
+
+A generic function may use propositional type constraints to declare the target floating-point domain of a decimal literal. The exact same literal can form an exact compile-time `Float` or round directly into a machine floating-point width:
 
 ```flurry
 comptime fn decimal() -> T
@@ -369,6 +558,196 @@ fn run() -> bool {
 }
 ```
 
-编译器保留精确十进制及符号，直到实参 T 确定后再形成值；f32 不经过 f64 中转，因此避免二次舍入。负零的符号也在形成过程中保留。类型约束必须证明目标属于允许的浮点域；无约束 T、包含 bool 的联合域以及仅凭函数体推测表示的 normal-form 头均不足以接纳字面量。
+Normative formation rules:
 
-精确 Float 的阶段限制不因此改变：它可以在 comptime 中形成、比较和返回，不能作为普通 runtime 函数的结果存储。机器浮点实例的范围检查独立进行；某个 f32 实例溢出，不会使同一泛型函数的合法 f64 实例失效。
+1. **Exact decimal preservation:** The compiler preserves the exact decimal digits and sign until the concrete type argument `T` is resolved.
+2. **Single-step rounding:** Forming `f32` rounds directly from the exact decimal representation without routing through `f64`, eliminating double-rounding artifacts. The sign of negative zero (`-0.0`) is preserved.
+3. **Required domain proof:** Constraints must prove that `T` belongs exclusively to allowed floating-point domains. An unconstrained `T`, a union domain containing non-floating types such as `bool`, or an opaque normal-form head whose body happens to return `f32` is insufficient to accept a floating-point literal.
+4. **Stage and range independence:** Exact `Float` remains `comptime`-only and cannot be stored as the result of an ordinary runtime function. Range/overflow checking runs independently per machine instantiation: overflowing in `decimal<f32>()` does not invalidate a legal `decimal<f64>()` instantiation of the same generic function.
+
+```flurry
+-- Rejected: unconstrained `T` does not prove a valid floating-point target domain.
+-- comptime fn bad_unconstrained() -> T where T {
+--     1.25
+-- }
+
+-- Rejected: union containing `bool` is not an exclusively floating-point domain.
+-- comptime fn bad_mixed() -> T
+-- where T, requires T == f32 or T == bool
+-- {
+--     1.25
+-- }
+
+-- Rejected: opaque normal-form head does not expose `f32` representation.
+-- pure comptime fn OpaqueF32<> -> Type { f32 }
+-- comptime fn bad_opaque() -> OpaqueF32<> {
+--     1.25
+-- }
+```
+
+---
+
+## Reading Guide Across the `comptime` Specification
+
+| Order | Chapter | Primary Questions Answered |
+|---|---|---|
+| 1 | [Normalization and Instantiation](./normalization-and-instantiation.md) | What can be checked before inputs are known? How do `ordinary`/`loose`, `defer`, and PTC cooperate? |
+| 2 | [Comptime Functions, Purity, and Normal Forms](./purity-and-normal-form.md) | How are `comptime` functions written? What does `pure` promise? Why do normal-form heads stay opaque? |
+| 3 | [Comptime Blocks and Inline Control Flow](./inlining-comptime-code.md) | How are branches selected and loops unrolled at compile time while retaining runtime bodies? |
+| 4 | [Cross-Stage Value Passing](./quoting-and-splicing.md) | How do `comptime` values cross into runtime via `Splice`, and where do `quote` and `lift` stop? |
+| 5 | [Comptime and Runtime Phases of Traits](./the-comptime-phases-of-traits.md) | How do `^attrs.comptime_phase`, `pure comptime trait`, and shared coherence dispatch across phases? |
+| 6 | [Case Study: Statically Shaped Tensor Addition](./static-shaped-tensors.md) | How do shapes, PTC predicates, broadcasting contracts, and runtime element arithmetic compose? |
+
+Related specifications:
+
+- [Attribute System](./attribute.md) uses compile-time expressions evaluating to `meta.Object` to attach structured metadata.
+- [Official Attribute Key Registry](./official-attribute-keys.md) standardizes all `__flurry_*` keys and their `attrs` wrappers.
+- [Contextual Modal Type Theory (CMTT)](../cmtt/index.md) defines typed code quotation (`'(...)`), contextual splicing (`~<...>`), and quoted patterns/arms.
+- [Compilation Pipeline](../compilation/phases.md) specifies the compiler's end-to-end phase inputs and outputs.
+
+---
+
+## Common Examples
+
+### Compile-Time Arithmetic Mixed with Runtime Output
+
+```flurry
+pure comptime fn square(value: Integer) -> Integer {
+    value * value
+}
+
+fn print_values() {
+    println("{}", 1 + 23);
+    println("{}", square(12));
+}
+```
+
+In `print_values`, `1 + 23` evaluates at compile time to `24` and `square(12)` evaluates at compile time to `144`. Both `println` calls execute at runtime.
+
+### Compile-Time Branch Selection over Runtime Values
+
+```flurry
+fn select_value(comptime first: bool, left: i32, right: i32) -> i32 {
+    inline if first {
+        left
+    } else {
+        right
+    }
+}
+```
+
+The `comptime` parameter `first` determines which branch survives into the instantiated runtime function; `left` and `right` remain runtime parameters and are never read during compile-time selection.
+
+### Combining `comptime` Parameters, Local `const`, and Type Reflection
+
+```flurry
+pure comptime fn pick_word(comptime wide: bool) -> Type {
+    if wide { u64 } else { u32 }
+}
+
+fn zero_word(comptime wide: bool) -> defer pick_word(wide) {
+    inline if wide {
+        0u64
+    } else {
+        0u32
+    }
+}
+
+test word_sizes {
+    let narrow: u32 = zero_word(false);
+    let wide: u64 = zero_word(true);
+    let ok = narrow == 0u32 and wide == 0u64;
+}
+```
+
+In `zero_word`, `wide` controls both the deferred return type `defer pick_word(wide)` and the `inline if` branch selection. Instantiating `zero_word(false)` erases `wide` and emits a zero-argument runtime function returning `u32`; instantiating `zero_word(true)` emits a distinct instance returning `u64`. Both instances retain distinct keys in verification views even though `wide` vanishes from the runtime ABI.
+
+### Three-Axis Expression Tracking Example
+
+Consider how the compiler tracks the three orthogonal axes (**Execution Stage**, **Checking State**, **Evaluation State**) inside a single generic runtime function:
+
+```flurry
+fn scale_if(comptime enabled: bool, factor: i32, x: i32) -> i32 {
+    const BIAS = 10;
+    inline if enabled {
+        x * factor + BIAS
+    } else {
+        x
+    }
+}
+```
+
+| Subexpression | Execution Stage | State After `normalization` | State After `instantiation(enabled = true)` |
+|---|---|---|---|
+| `const BIAS = 10` | `comptime` | Checked, Evaluated (`10`) | Materialized constant `10` |
+| `enabled` | `comptime` | Checked (`bool`), WaitingForInput | Evaluated (`true`) |
+| `inline if enabled { ... }` | Branch decision: `comptime`; bodies: `runtime` | Both branches checked (`i32`), decision WaitingForInput | `then` branch selected; `else` omitted |
+| `x * factor + BIAS` | `runtime` | Checked (`i32`), runtime residual | Lowered into runtime IIR |
+
+This three-axis separation ensures that waiting on `enabled` never turns `enabled` into a runtime value, and checking `else` during normalization never executes `else` at runtime.
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
+|---|---|
+| Rust | `const fn` may evaluate in constant contexts or be called as an ordinary runtime function; Flurry's `comptime fn` belongs to a distinct execution stage separated from runtime functions. ([Rust Reference](https://doc.rust-lang.org/reference/const_eval.html#const-functions)) |
+| Zig | `comptime` parameters similarly require compile-time values at call sites; Flurry additionally requires `ordinary` definitions to satisfy operation-contract checks at definition time rather than deferring all checking to instantiation. ([Zig Reference](https://ziglang.org/documentation/master/#Compile-Time-Parameters)) |
+| C11 | Provides constant expressions, preprocessor macros, and external generators rather than first-class typed compile-time functions. ([C11 Draft §6.6, §6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | `constexpr` functions can participate in either compile-time or runtime evaluation; Flurry's `comptime` functions execute exclusively in the `comptime` stage. ([C++ Working Draft](https://eel.is/c++draft/dcl.constexpr)) |
+
+---
+
+## Runtime Implementation Guidelines
+
+Generated target code must uphold the following runtime boundary contract:
+
+1. **Erased `comptime` parameters:** Runtime function entry points receive only the instance's runtime parameters, never erased `comptime` parameters.
+2. **Residual runtime operations:** Compiled instances execute the control flow, calls, and data operations that remain after compile-time selection and specialization.
+3. **Value-crossing semantics:** When an ordinary compile-time value crosses into runtime data flow, the runtime executes either the instantiated `Splice` method or a semantics-preserving optimization thereof.
+
+### Runtime Invariants
+
+- The runtime never performs ad-hoc "re-inference" of compile-time types.
+- If any required compile-time check fails, no executable instance depending on that failed check may be delivered.
+- Runtime cost is determined by the residual operations kept in the instance; the mere presence of `comptime` syntax in source code never implies zero runtime cost.
+- **Instance identity during verification:** When verifying a runtime instance, the residual function body and its full instance key must be retrieved together. Ordinary `comptime` inputs may vanish from the residual runtime signature, yet they remain part of instance identity and must not be re-substituted as clause arguments of the original template. Cleanup verification views, memory summaries, and callback result analyses all index residual bodies by `(declaration, full_instance_args)`. Erasing a parameter never merges distinct instance identities and never unfolds normal-form type heads.
+
+For example, instantiating `select_value(true, a, b)` and `select_value(false, a, b)` produces two runtime functions sharing the same erased ABI signature `(i32, i32) -> i32`, yet they remain completely distinct entries in every verification view:
+
+| Verification Index Key | Erased Runtime Signature | Residual Body |
+|---|---|---|
+| `(select_value, [first = true])` | `(i32, i32) -> i32` | returns `left` |
+| `(select_value, [first = false])` | `(i32, i32) -> i32` | returns `right` |
+
+Indexing by erased runtime signature alone would collide the two bodies and corrupt cleanup, memory-summary, and purity verification. Keeping the full `(declaration, full_instance_args)` key guarantees exact per-instance verification without re-feeding erased `comptime` inputs into template clause slots.
+
+---
+
+## Compiler Implementation Guidelines
+
+The compiler must track three orthogonal properties for every expression rather than collapsing them into a single flag:
+
+1. **Execution stage:** Does the expression belong to `comptime` or `runtime`?
+2. **Checking state:** Have all required legality checks for the current context (`ordinary` or `loose`) succeeded?
+3. **Evaluation state:** Has a concrete compile-time value been produced, or is it still pending input?
+
+### High-Level Pipeline
+
+1. Classify stage and `ordinary`/`loose` checking strength from syntactic declaration structure and enclosing context.
+2. Check operations against currently available contracts; evaluate ready `comptime` subexpressions whose control dependencies permit execution.
+3. Retain residual computations waiting on unknown inputs alongside the result contracts available to downstream checkers.
+4. During instantiation, supply concrete inputs, drive remaining evaluations and checks to completion, and emit either the finalized runtime instance or the compile-time value.
+
+Checking completion does not imply evaluation completion, and an unknown concrete value does not force all downstream checks to block. Detailed query scheduling, freezing, and error attribution algorithms are specified in [Normalization and Instantiation](./normalization-and-instantiation.md#compiler-implementation-guidelines).
+
+### Compiler Verification Checklist for `comptime` Boundaries
+
+Before emitting a finalized runtime instance or materialized `const`, compiler passes enforce five end-to-end invariants:
+
+1. **Zero pointer leakage:** No `*T`, `*self`, `.ref`, or `.*` survived into `ComptimeVm` bytecode or `comptime` HIR.
+2. **Zero active-reference escape:** No live `ComptimeSlots` value reference escaped into a frozen constant, closure snapshot, normal-form argument, or runtime path.
+3. **Zero comptime-only type escape:** No `Type`, `Integer`, exact `Float`, or `meta.Object` entered a runtime ABI parameter, return value, or runtime storage slot without an authorized `Splice` conversion.
+4. **Opaque normal-form preservation:** No alias resolution, pattern check, or specialization key unfolded a normal-form head's body.
+5. **Full-key verification indexing:** Cleanup, memory-summary, and purity verifiers retrieve residual bodies by `(declaration, full_instance_args)` rather than erased runtime signatures.

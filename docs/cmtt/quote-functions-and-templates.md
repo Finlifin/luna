@@ -1,14 +1,21 @@
-# 参数化代码、模板与规则接入
+# Parameterized Code, Templates, and Rule Splicing
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/cmtt/quote-functions-and-templates.md)
 
-quote fn 把一份表达式代码参数化。应用时，它把普通实参绑定好，再将主体接入调用位置，因此可以复用运行时代码而不依赖优化器是否决定内联。
+## Introduction
 
-模板可以只复用签名，也可以建立供使用者正文使用的上下文。两种用途分别解决接口重复与代码重复。
+A `quote fn` parameterizes a reusable runtime expression body. When applied at a call site, it evaluates and binds every ordinary runtime argument once, connects any contextual runtime inputs, and deterministically splices its body directly into the caller—eliminating call overhead by language contract rather than leaving expansion to an optimizer's inlining heuristic.
 
-## 语法
+Templates complement `quote fn` with two distinct layers of abstraction:
 
-~~~text
+- **Signature templates** factor out repeated function signatures while allowing each instance to remain an ordinary `fn`, `inline fn`, or `quote fn`.
+- **Body-splicing templates** establish a controlled runtime setup and contextual interface, then splice each instance's body into that context via a `quote lambda` parameter.
+
+Together with arm-splicing template attributes, these constructs also support extensible rule sets ("open code") whose match arms are assembled cleanly at compile time.
+
+## Grammar
+
+```text
 quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr))?
 contextual_parameter -> implicit quote parameter
 body_parameter -> quote lambda parameter
@@ -18,49 +25,117 @@ template_instance -> fn id use expr block
     | quote fn id use expr block
     | quote fn id(parameter*) use expr block
 arm_import -> use expr
-~~~
+```
 
-模板签名以分号结束。arm_import 出现在接收规则的 match 内，按分支项用逗号分隔；它的目标须提供 arm 接入协议。
+Syntactic rules:
 
-## 正式定义
+- A template signature without a body terminates with a semicolon (`;`).
+- An `arm_import` (`use expr`) appears inside a `match` expression that consumes rule arms, separated from sibling arms by commas. The target `expr` must provide a valid arm-splicing protocol.
 
-### 函数类别与代码阶段
+## Formal Specification
 
-quote fn 不属于 comptime fn。它描述的代码在 runtime 执行，描述本身可由 comptime 计算保存和组织。返回代码值的 comptime fn 则在编译时执行生成工作，再由使用处 splice。
+### Function Categories and Execution Stages
 
-子句参数对应的外层 comptime 定义与实例化得到的 quote fn 分别判断。普通参数、comptime 参数和 contextual 参数也各有自己的阶段，不能仅因展开发生在编译时，就读取普通实参的未来内容。
+`quote fn` is **not** a `comptime fn`:
 
-### 普通实参与 contextual 输入
+| Declaration Form | Body Execution Stage | Call-Site Semantics | Can Produce Runtime Call Frame? |
+|---|---|---|---|
+| `fn` | `runtime` | Ordinary runtime call | Yes |
+| `inline fn` | `runtime` | Optimizer/inlining-eligible runtime call | Optional (semantic call boundary) |
+| `quote fn` | `runtime` | Mandatory deterministic compile-time splice | **No** (no runtime entry point) |
+| `comptime fn` returning `< Ψ \|- T >` | Generator runs at `comptime`; quoted body runs at `runtime` | Invoked at `comptime`, then spliced via `~<...>` | Generator has no runtime entry; spliced body executes in caller |
 
-普通 runtime 实参按调用顺序各求值一次，为形参建立新鲜绑定。形参出现两次不重算实参；形参未使用也不自动删除实参的效果。
+Additional stage-separation rules:
 
-implicit quote 标明 runtime contextual 输入。它按合法绑定对应接入，保持对象身份、别名和依赖，不要求每项额外建立一个普通值参数槽。普通 implicit 参数则按自己的供应协议处理。
+- When a `quote fn` carries `where` clauses or explicit `comptime` parameters, the outer compile-time instantiation and the resulting `quote fn` runtime body are checked in their respective stages.
+- Ordinary runtime parameters, `comptime` parameters, and contextual (`implicit quote`) parameters each obey their own stage. The fact that a `quote fn` expands at compile time never permits its compile-time instantiation phase to read the future runtime values of ordinary parameters.
 
-quote fn 必须完成接入；失败时报告编译错误，不退回一个普通的 quote fn runtime 调用。主体对普通 fn 的调用仍可保留，递归生成也必须实际完成，不能因称为 quote 而承诺无限展开终止。
+### Ordinary Arguments vs. Contextual Inputs
 
-### 逻辑完成边界
+#### Ordinary Runtime Arguments
 
-quote fn 内 return 完成本次应用，不返回其调用者。编译器可以用结果汇合出口表达这层逻辑边界，不必为它保留真实调用帧。
+1. **Left-to-right single evaluation**: Every ordinary runtime argument is evaluated **exactly once** in source call order before the spliced body runs, binding a fresh parameter identity.
+2. **No duplication on repeated use**: Referencing a parameter twice in the `quote fn` body reads the bound local twice and never re-evaluates the caller's argument expression.
+3. **No elision of unused arguments**: Leaving a parameter unused in the body does not skip evaluating the argument expression or drop its side effects and resource cleanup obligations.
 
-参数临时量、局部对象、错误传播和退出清理仍遵守该逻辑边界。展开不延长局部对象寿命，也不取消清理。
+#### Contextual Inputs (`implicit quote`) vs. Ordinary `implicit`
 
-### 模板的两层复用
+- `implicit quote name: T` declares a **runtime contextual input**. At the call site, it connects through established binding correspondence (preserving runtime object identity, aliasing relationships, and dependent-type provenance) without requiring an extra copied value-parameter slot for every item.
+- An ordinary `implicit` parameter (without `quote`) follows Flurry's standard implicit argument-supply protocol rather than contextual binding correspondence.
 
-简单 template 提供签名；普通 fn、inline fn、quote fn 等非 comptime 实例提供主体，并保留各自类别。
+#### Mandatory Splicing and Termination
 
-高级 template fn 用 quote lambda 参数绑定实例正文，并在明确的 contextual 接口下接入。template test 则以唯一锚定子句参数绑定正文。模板授予哪些局部绑定由接口规定，不自动暴露所有内部变量。
+- Every application of a `quote fn` **must** succeed in splicing at compile time. If expansion fails (for example, due to missing contextual bindings, unsatisfied bounds, or exhausted recursion budget), the compiler reports a compile-time error and **never** falls back to emitting an ordinary runtime call to the `quote fn`.
+- A `quote fn` body may still contain ordinary calls to regular `fn` functions; those remain normal runtime calls.
+- Recursive `quote fn` expansion must actually terminate within compile-time budgets; marking a function `quote` never grants a promise that unbounded recursion will terminate.
+- A `quote fn` cannot escape as an ordinary runtime function pointer (`fn(...) -> ...`).
 
-### Quoted arm 与 open code
+### Logical Completion Boundary
 
-模板的 arm 接入属性让函数级模式及主体作为完整规则交付。每条规则拥有自己的成功绑定；contextual 输入先接到外部接口，再一致地供应模式、结果类型和主体。
+A `return` statement inside a `quote fn` completes **that `quote fn` application only**—it never returns from the enclosing caller function:
 
-单条规则可以按其模板契约不穷尽；最终 match 仍须穷尽或提供合法失败路径。规则选择集合和分派顺序由接入协议确定，不能从文件顺序推导。这里的 use 消费 arm 接口，不让任意 comptime 容器自动成为规则集合。
+- **Zero-frame completion**: The compiler lowers this logical completion boundary using a structured result-join exit (such as an internal exit block or result slot), so no real runtime call frame is required.
+- **Scoped temporaries and cleanup**: Argument temporaries, local variables created inside the `quote fn` body, error propagation (`!`), and exit cleanup all obey this logical boundary.
+- **No lifetime extension or skipped drops**: Splicing a `quote fn` into its caller never extends the lifetime of the `quote fn`'s local objects into the caller's remaining statements and never cancels affine cleanup (`Drop`).
 
-## 常见示例
+### Two Layers of Template Reuse
 
-### 实参出现两次，求值一次
+Templates address two orthogonal forms of repetition (see also [Templates](../functions/templates.md)):
 
-~~~flurry
+1. **Signature-only templates (`template fn ...;` / `template quote fn ...;`)**:
+   - Factor out a shared parameter list, return type, and `where` clauses.
+   - Non-comptime instances (`fn`, `inline fn`, `quote fn`) supply the body via `use TemplateName { ... }` while **preserving their own declaration category** (`fn` remains an ordinary callable function; `quote fn` remains mandatorily spliced).
+2. **Advanced body-splicing templates**:
+   - An advanced `template fn` declares a `quote lambda` parameter (e.g., `quote lambda body: < adjusted: i32 |- i32 >`) that binds the instance's body block and splices it inside the template under an explicit contextual interface.
+   - A `template test` binds its instance body through a unique anchored clause parameter.
+   - **Explicit grant boundary**: Only the local bindings explicitly listed in the `quote lambda`'s contextual interface are exposed to the instance body. Other internal helper locals inside the template remain completely private and inaccessible to the instance.
+
+### Quoted Arms and Open Code
+
+Template arm-splicing attributes (`^attrs.quote_fn_template.for_match_arms`, `^attrs.quote_fn_template.allow_non_exhaustive_instance`) allow function-level pattern definitions (`quote fn rule(case pat) use template_name { ... }`) to be delivered as complete quoted arms:
+
+- **Self-contained success bindings**: Each rule carries its own pattern, guard (if any), and success body as one cohesive unit; bindings introduced by one rule's pattern are visible strictly within that rule's body.
+- **Consistent contextual wiring**: Any external contextual inputs are connected first at the splice site and then supplied consistently across the rule's pattern, result type, and body.
+- **Non-exhaustive rules vs. exhaustive `match`**: When permitted by its template contract (`^attrs.quote_fn_template.allow_non_exhaustive_instance`), an individual rule need not cover every variant of the scrutinee type. However, the final assembled `match` expression where `use template_name` appears must still be exhaustive (or have a valid fallback/failure path).
+- **Deterministic rule set and dispatch order**: Which rules belong to a template's arm set and how overlapping arms are ordered is determined exclusively by the arm-splicing protocol—never implicitly inferred from source-file discovery order.
+- **Strict protocol consumption**: `use expr` inside `match` consumes a formal arm-splicing interface; it does not treat arbitrary compile-time containers as implicit rule sets.
+
+### Parameter Role Reference for `quote fn` and Templates
+
+Every parameter slot on a `quote fn` or `template fn` has a distinct stage, evaluation timing, and binding rule:
+
+| Parameter Form | Stage | Evaluation Timing | Binding Rule |
+|---|---|---|---|
+| `x: T` (ordinary runtime parameter) | `runtime` | Evaluated once in source call order before body splices | Fresh runtime local binding; unused arguments still evaluate and drop |
+| `.x: T = default` (optional runtime parameter) | `runtime` | Explicit args evaluated first; omitted defaults evaluated in declaration order | Default runs in callee parameter scope; sees earlier params only |
+| `comptime c: T` | `comptime` | Evaluated and frozen at compile time before expansion | Substituted into types and body; creates no runtime slot |
+| `implicit x: T` | `runtime` (or `comptime` if marked) | Standard implicit argument-supply protocol | Ordinary value supply; does **not** grant contextual port correspondence |
+| `implicit quote x: T` | `runtime` contextual | Connected at splice site via established correspondence | Preserves runtime identity, aliasing, and dependent-type provenance |
+| `quote lambda body: < Ψ \|- R >` | `comptime` code body | Bound to instance's body block on `use TemplateName { ... }` | Spliced at `~<body>` under explicit runtime context `Ψ` |
+| `case pattern` (function-level pattern param) | `runtime` match input | Bound on match success inside arm dispatch | Exported bindings live strictly within that arm's body |
+
+### Interaction with Contracts, Error Rows, and Algebraic Effects
+
+Splicing a `quote fn` never weakens Flurry's verification, error, or effect contracts:
+
+1. **Program contracts (`requires` / `ensures` / `'old`)**: Preconditions are checked after ordinary arguments are bound and before the spliced body runs; postconditions are checked on every normal completion path (both tail expressions and early `return`s) before exiting the logical completion boundary. Splicing never converts proof obligations into unchecked `assumes`.
+2. **Error propagation (`!E`)**: If a `quote fn` returns `!E T`, an unhandled error inside its body exits the logical completion boundary as an error value of `!E T`, which the caller then propagates (`!`) or eliminates (`expr! { ... }`).
+3. **Algebraic effects (`#Eff`)**: Ordinary arguments evaluate in the caller's effect environment, while the spliced body runs in its declared `#Eff` computation environment. A `return` inside a handler installed by the **caller** returns from the caller, whereas a `return` inside a handler installed **inside the `quote fn` body** completes only that `quote fn` application.
+4. **Affine cleanup (`Once` / `Drop`)**: Local variables created inside the `quote fn` body are dropped in reverse initialization order at the logical completion boundary—whether exiting normally, via early `return`, or via error propagation. Values returned out of the `quote fn` transfer ownership cleanly to the caller without extra copies.
+
+### Comparison: Signature Template vs. Body-Splicing Template vs. Arm Template
+
+| Template Kind | Declaration Syntax | Instance Syntax | Primary Purpose |
+|---|---|---|---|
+| **Signature template** | `template fn name(...) -> R;` | `fn f use name { ... }` or `quote fn g use name { ... }` | Share signature and `where` clauses across multiple functions without altering each instance's category |
+| **Body-splicing template** | `template fn name(..., quote lambda body: < Ψ \|- R >) -> U { ... ~<body> ... }` | `fn f use name { ... }` | Share surrounding setup/teardown code and grant an explicit contextual interface `Ψ` to each instance body |
+| **Arm-splicing template** | `^attrs.quote_fn_template.for_match_arms` + `template quote fn rule(...) -> R;` | `quote fn r(case pat) use rule { ... }` + `use rule` inside `match` | Collect modular, individually checkable match arms into an open-code dispatch site |
+
+## Common Examples
+
+### Argument Referenced Twice Is Evaluated Exactly Once
+
+```flurry
 quote fn twice(value: i32) -> i32 { value + value }
 
 fn produce_number() -> i32 {
@@ -69,13 +144,13 @@ fn produce_number() -> i32 {
 }
 
 test { println("{}", twice(produce_number())); }
-~~~
+```
 
-输出 produce、42。生成程序先取得 produce_number 的结果，再使用该绑定两次。
+Output: `produce`, followed by `42`. The spliced code evaluates `produce_number()` once, stores its result in a fresh binding, and adds that binding to itself.
 
-### Return 只完成本次应用
+### `return` Completes Only the `quote fn` Application
 
-~~~flurry
+```flurry
 quote fn clamp(value: u32) -> u32 {
     if value > 8u32 { return 8u32; }
     value
@@ -87,25 +162,25 @@ fn caller(value: u32) -> u32 {
 }
 
 test { println("{} {}", caller(20u32), caller(3u32)); }
-~~~
+```
 
-输出 9 4。clamp 中的 return 不会使 caller 直接返回 8。
+Output: `9 4`. The early `return 8u32` inside `clamp` completes only `clamp(value)`, delivering `8u32` to `bounded`, after which `caller` adds `1u32` and returns `9u32`.
 
-### 模板签名不改变实例类别
+### Signature Templates Preserve Each Instance's Category
 
-~~~flurry
+```flurry
 template fn unary(value: i32) -> i32;
 fn ordinary use unary { value * 2i32 }
 quote fn generated use unary { value * 2i32 }
 
 test { println("{} {}", ordinary(21i32), generated(21i32)); }
-~~~
+```
 
-两个结果都是 42。generated 必须接入，ordinary 仍是普通调用。
+Both calls evaluate to `42`. `ordinary` remains a normal runtime function that can be called or referenced as a function value, whereas `generated` is a `quote fn` that must be spliced at every call site.
 
-### Contextual 变量由模板供应
+### Contextual Input Supplied by an Enclosing Template
 
-~~~flurry
+```flurry
 quote fn add_current(value: u32, implicit quote current: u32) -> u32 {
     value + current
 }
@@ -121,15 +196,15 @@ template fn with_current(
 fn adjusted use with_current { add_current(2u32) }
 
 test { println("{}", adjusted(40u32)); }
-~~~
+```
 
-输出 42。正文已经在模板授予的 current 下检查，add_current 使用同一上下文对应。implicit quote 不读取 comptime 中不存在的 runtime 值。
+Output: `42`. The body of `adjusted` is checked under the `current: u32` binding granted by `with_current`, and `add_current(2u32)` connects its `implicit quote current: u32` parameter to that same binding without attempting to read a runtime value at compile time.
 
-### 将多入口规则接入匹配
+### Splicing Multiple Open-Code Rules into a `match`
 
-下面是编译器中大量规则的一个缩小片段。本例的模板接入集合包含这里定义的 add_rule 与 multiply_rule；模式互斥，不依赖规则收集顺序。
+The following compact example mirrors how a compiler or router organizes extensible rewrite rules. Here the template's arm set contains `add_rule` and `multiply_rule`; their patterns are mutually disjoint, so dispatch does not depend on collection order:
 
-~~~flurry
+```flurry
 enum Operation {
     literal(u32),
     add(u32, u32),
@@ -156,28 +231,170 @@ fn evaluate(operation: Operation) -> u32 {
 }
 
 test { println("{}", evaluate(Operation.multiply(6u32, 7u32))); }
-~~~
+```
 
-输出 42。单条规则不覆盖全部 Operation，组合后则覆盖三个变体。每条规则的 left 和 right 只属于自己的成功主体。
+Output: `42`. Neither `add_rule` nor `multiply_rule` covers all variants of `Operation` alone; combined with `.literal(value) => value`, the `match` is exhaustive. Each rule's `left` and `right` bindings exist strictly inside its own success body.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected: Escaping a `quote fn` as a Runtime Function Pointer
 
-C++ inline 不承诺消除机器调用，函数模板负责实例化；C 宏通过文本替换复用代码。Rust 宏和 Zig comptime 也可以控制生成结构。Flurry 的 quote fn 另有必须接入、普通实参一次求值和 contextual 绑定契约。[C++ inline](https://eel.is/c++draft/dcl.inline)、[C++ 函数模板](https://eel.is/c++draft/temp.fct)
+The following standalone example is rejected:
 
-## 运行时实现设计引导
+```flurry
+quote fn inc(value: i32) -> i32 { value + 1i32 }
 
-接入的代码保留实参临时量、局部控制出口及普通资源责任。尾部结果进入调用位置，提前 return 进入本次应用的结果汇合点。
+fn take_fn(f: fn(i32) -> i32) -> i32 { f(41i32) }
 
-模板的后续普通语句不是 finally。正文提前退出时，只有资源协议要求的清理保证执行；不能因代码来自模板就额外执行被跳过语句。
+fn bad_escape() -> i32 {
+    take_fn(inc)
+}
+```
 
-## 编译器实现引导
+Because `inc` is a `quote fn`, it has no standalone runtime function entry point and cannot be converted into an ordinary runtime function value `fn(i32) -> i32`.
 
-1. 取得实际定义类别与参数角色，并执行本次合法的编译时实例化。
-2. 按源码次序生成普通实参的一次求值与新鲜绑定。
-3. 通过已有接口供应 contextual 输入，保持依赖对象身份。
-4. 为 quote fn 建立逻辑完成边界，接入主体；对模板正文使用它授予的控制出口。
-5. 对 arm 同时实例化模式和成功主体，再检查最终目标的覆盖与结果。
-6. 统计所属 quote 的隐式接入点；被调用代码独立检查，不能按最终节点数重新免除限制。
-7. 完成目标的类型、效果和资源检查，无法兑现的接入报告展开链与来源。
+### Rejected: Accessing an Unexposed Template Internal Local
 
-缓存必须区分模板接口、实例主体、规则集合和替换。不同实例同名的局部绑定不能共享 runtime 身份。
+The following standalone example is rejected:
+
+```flurry
+template fn gated(
+    value: i32,
+    quote lambda body: < exposed: i32 |- i32 >,
+) -> i32 {
+    let secret = 100i32;
+    let exposed = value + 1i32;
+    ~<body>
+}
+
+fn leak use gated { exposed + secret }
+```
+
+`gated` grants only `exposed: i32` in the contextual interface of `body`. The internal local `secret` is not part of `< exposed: i32 |- i32 >` and cannot be referenced from `leak`.
+
+### Unused Runtime Arguments Still Evaluate and Drop
+
+Because ordinary arguments to a `quote fn` are evaluated once in source order before body splicing, an argument with observable side effects is never silently discarded even if the body ignores the parameter:
+
+```flurry
+quote fn ignore_second(first: u32, _second: u32) -> u32 {
+    first
+}
+
+fn side_effect() -> u32 {
+    println("evaluated");
+    99u32
+}
+
+test {
+    println("{}", ignore_second(42u32, side_effect()));
+}
+```
+
+Output: `evaluated`, followed by `42`. Likewise, if `_second` were an affine resource implementing `Drop`, it would be constructed in call order and deterministically dropped at the logical completion boundary of `ignore_second`.
+
+### Rejected: Two `quote fn` Applications Inside One Quotation
+
+A `quote fn` application inside a quotation body counts as an implicit splice toward that quotation's single-hole limit:
+
+```flurry
+quote fn inc(x: i32) -> i32 { x + 1i32 }
+
+pure comptime fn invalid_double_quote_call() -> < x: i32 |- i32 > {
+    '(inc(x) + inc(x))
+}
+```
+
+This is rejected because the quotation body contains two `quote fn` applications (`inc(x)` twice), exceeding the single-hole budget. By contrast, calling `inc(x) + inc(x)` inside an ordinary runtime `fn` body is completely valid because an ordinary function body is not a quotation.
+
+### Rejected: Non-Exhaustive `match` After Importing Open-Code Arms
+
+```flurry
+fn incomplete_evaluate(operation: Operation) -> u32 {
+    operation match {
+        use evaluate_rule,
+    }
+}
+```
+
+Although `evaluate_rule` carries `^attrs.quote_fn_template.allow_non_exhaustive_instance` so that `add_rule` and `multiply_rule` need not each cover every variant, the assembled `match` inside `incomplete_evaluate` omits `.literal(_)` and provides no fallback arm, so exhaustiveness checking rejects it.
+
+### Generic `quote fn` with Compile-Time Parameters and Contracts
+
+A `quote fn` may combine `where` clauses, explicit `comptime` parameters, optional runtime parameters, and `requires` / `ensures` contracts without turning into a `comptime fn`:
+
+```flurry
+quote fn clamp_bounded(
+    comptime max_val: u32,
+    value: u32,
+    .floor_val: u32 = 0u32,
+) -> result: u32
+where requires floor_val <= max_val,
+      ensures result >= floor_val and result <= max_val
+{
+    if value < floor_val { return floor_val; }
+    if value > max_val { return max_val; }
+    value
+}
+
+fn clamp_percent(raw: u32) -> u32 {
+    clamp_bounded(100u32, raw)
+}
+
+test {
+    println("{} {} {}", clamp_percent(0u32), clamp_percent(42u32), clamp_percent(180u32));
+}
+```
+
+Output: `0 42 100`. Here `max_val` is bound and frozen at compile time (producing no runtime parameter slot), `value` and `.floor_val` evaluate once in source/default order at runtime, both early `return` paths discharge the `ensures` postcondition at the logical completion boundary, and `clamp_bounded` leaves no standalone runtime function entry point.
+
+### Diagnostic Boundary Summary
+
+| Violation | Stage Detected | Diagnostic Expectation |
+|---|---|---|
+| Missing `implicit quote` binding at call site | `quote fn` splicing | Report missing contextual port and expansion site |
+| Recursive `quote fn` exceeding expansion budget | Compile-time expansion | Report full expansion chain; never fall back to runtime call |
+| Taking runtime function pointer to a `quote fn` | Expression / type elaboration | Reject escaping `quote fn` value |
+| Instance reading private local of `template fn` | Template body elaboration | Reject unbound identifier outside `quote lambda` context `Ψ` |
+| Second `quote fn` call or splice inside a `'(...)` body | Quotation hole counting | Point to second splice and enclosing quotation |
+| `use expr` targeting a container without arm protocol | `match` elaboration | Reject invalid arm-splicing source |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **C++**: `inline` governs linkage and serves as an optimization hint without guaranteeing call elimination, while function templates specialize generic definitions into callable functions ([C++ inline](https://eel.is/c++draft/dcl.inline), [C++ Function Templates](https://eel.is/c++draft/temp.fct)).
+- **C**: Preprocessor macros reuse code via textual token substitution, where repeated parameter mentions can re-evaluate arguments multiple times and hygiene is not enforced.
+- **Rust and Zig**: Rust macros and Zig `comptime` also enable compile-time code generation and structural specialization using each language's own rules.
+- **Flurry**: A `quote fn` combines mandatory compile-time splicing, guaranteed single evaluation of ordinary runtime arguments, structured logical `return` boundaries, and typed contextual `implicit quote` binding correspondence.
+
+## Runtime Implementation Guidance
+
+Spliced `quote fn` and template code executes as ordinary compiled instructions in the caller's body:
+
+- Argument temporaries, local control exits, and affine resource obligations remain intact after expansion.
+- A `quote fn`'s tail expression feeds directly into the call site's result slot, while any early `return` jumps to that application's local result-join exit.
+- **Trailing template statements are not `finally` blocks**: If a `template fn`'s spliced body exits early (for example, via a `return` targeting the template's own function boundary when granted, or via error propagation `!`), only cleanup required by Flurry's resource protocol (`Drop`) is guaranteed to run. Ordinary statements placed after `~<body>` inside the template are skipped on early exit and must never be executed unconditionally as if they were a `finally` handler.
+
+## Compiler Implementation Guidance
+
+Lowering `quote fn` applications, templates, and arm imports proceeds in seven ordered steps:
+
+1. **Category and Instantiation Resolution**: Determine the exact declaration category (`fn`, `quote fn`, `template`, arm rule), classify parameter roles (ordinary, `comptime`, `implicit`, `implicit quote`, `quote lambda`), and perform compile-time type/value instantiation.
+2. **Single-Evaluation Argument Framing**: Emit fresh runtime bindings evaluating every ordinary argument exactly once in source order before splicing the body.
+3. **Contextual Input Wiring**: Connect every `implicit quote` input through established binding correspondence, preserving runtime-dependent object identities and aliasing structure.
+4. **Control-Boundary Splicing**: Establish a private logical completion boundary for `quote fn` applications and splice the body with fresh internal local identities; for `template fn`, connect the instance body to the control exit granted by the template.
+5. **Simultaneous Arm Instantiation**: For quoted arms, instantiate the pattern, guard, and success body together, then verify exhaustiveness, overlap policy, and result type joining at the target `match`.
+6. **Single-Hole Accounting**: Count every `quote fn` application or arm `use` appearing inside an enclosing quotation toward that quotation's single-hole limit; verify the callee's own body independently without waiving limits based on post-expansion node counts.
+7. **Post-Splice Verification and Diagnostics**: Run full type, effect-row, error-row, reachability, and resource checks on the expanded caller. When an expansion fails or exhausts budgets, report the complete expansion chain and declaration provenance.
+
+### Incremental Caching
+
+Incremental cache keys must distinguish template interfaces, instance bodies, resolved rule sets, and active context substitutions. Local bindings that happen to share the same source name across distinct template instances must never share a runtime storage identity.
+
+## Related Specifications
+
+- [CMTT Overview](index.md)
+- [Quotation and Generation Stages](quotation-and-stages.md)
+- [Contexts, Binding Identity, and Substitution](contexts-and-substitution.md)
+- [Pattern Code and Quoted Arms](patterns-and-arms.md)
+- [Constructing Finite Programs at Compile Time](program-construction.md)
+- [Inline and Quote Functions](../functions/inline-and-quote.md)
+- [Templates](../functions/templates.md)
+- [Pattern Functions](../functions/pattern-functions.md)

@@ -1,3 +1,5 @@
-# 错误限定类型
+# Error-Qualified Type
 
-参见[错误限定类型](error-type.md)及[行规则](../rows.md)。
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/error-qualified-type.md)
+
+See [Error-Qualified Types](error-type.md) and [Error Rows and Effect Rows](../rows.md).

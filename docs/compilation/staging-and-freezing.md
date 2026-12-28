@@ -1,12 +1,14 @@
-# 两阶段计算与冻结
+# Two-Stage Computation and Freezing
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/compilation/staging-and-freezing.md)
 
-定义检查可以交付一个尚待具体输入的计算，但不能把本次检查器的运行栈交给下次编译继续使用。
+## Overview
 
-冻结保存的是稳定的绑定、契约和合法残余工作。实例化取得输入后，重新建立自己的局部状态，完成生成实例所需的计算。
+Definition-site checking can legally export a computation that still awaits concrete instantiation inputs, but it can never hand a live checker's transient call stack, solver variables, or wait queues to a later compilation step or cached session.
 
-## 语法
+**Freezing** marks the boundary between ephemeral definition-time elaboration and reusable checked artifacts: it preserves stable bindings, proved contracts, and language-permitted residual computations while discarding all live solver machinery. When instantiation supplies concrete arguments, the compiler allocates a fresh local region, rebinds the frozen artifact, and drives the remaining computations to completion.
+
+## Syntax
 
 ```text
 defer_expr -> defer expr
@@ -15,48 +17,58 @@ comptime_function -> pure? comptime fn id(parameter*) (-> result)? clauses? (blo
 normal_form_head_application -> expr<argument*>
 ```
 
-Ordinary/loose 与 defer 的用户规则见[normalization 与 instantiation](../comptime/normalization-and-instantiation.md)。本章不增加源程序的“冻结”操作。
+User-facing rules for `ordinary` vs. `loose` checking, `defer`, and `assumes` appear in [Normalization and Instantiation](../comptime/normalization-and-instantiation.md). Freezing is an internal compiler boundary contract and adds no `freeze` keyword or surface operation to Flurry.
 
-## 正式定义
+## Formal Specification
 
-### 两阶段交织
+### Interleaved Two-Stage Execution
 
-Normalization 依据当前契约完成规定的定义检查。需要具体值且输入已经具备时，相关 comptime 计算可以就地发生，并为后续 elaboration 提供信息。
+Definition-time checking (`normalization`) and instantiation-time specialization (`instantiation`) form an interleaved, demand-driven loop rather than a single one-way pass:
 
-Instantiation 代入具体输入，继续合法延迟的计算与检查。具体类型结果可能决定后续实参检查、方法选择或代码接入；后续检查也可能产生新的 comptime 请求。因此不能用一次不可返回的“先 elaboration、后 comptime”划分替代这组依赖。
+- **During normalization**: The compiler validates mandatory definition-time obligations against available contracts. Whenever a concrete compile-time value is needed and all of its inputs and control conditions are already available, that `comptime` computation executes immediately and feeds its result back into ongoing elaboration.
+- **During instantiation**: The compiler binds concrete inputs to a frozen definition and resumes legally deferred computations and obligations. A newly evaluated concrete type can dictate how subsequent arguments are checked, which trait implementation is chosen, or which code branch is spliced; checking those newly unblocked fragments can in turn issue further `comptime` requests.
 
-类型计算依赖某个 runtime 对象时，只能使用已经准入的身份或代码描述，不读取未来内容。IIR 中必须完成类型的 comptime 部分；合法 runtime 依赖按[两层表示](runtime-dependent-types.md)保留。
+Because of this mutual dependency, a compiler cannot replace interleaved elaboration and `comptime` execution with an irreversible "finish all elaboration first, then run all `comptime` later" phase split.
 
-### 冻结的内容
+When a type computation references a runtime object (via a `quote` parameter or runtime binder), it may observe only the admitted **identity** or **code description**—never the object's future runtime contents. By the time a concrete instance enters IIR, the `comptime` portion of every type must be complete, while legal runtime dependencies remain intact under the two-layer representation specified in [Representation of Runtime-Dependent Types](runtime-dependent-types.md).
 
-| 内容 | 定义端稳定产物可否保留 |
-|---|---|
-| 显式绑定的参数及可用契约 | 可以，保留绑定及前提 |
-| 具有合法延迟依据的残余计算 | 可以，保留输入与控制依赖 |
-| 有语义身份的 runtime 依赖项 | 可以，保留其绑定关系 |
-| 本次推断的未解决临时洞、活动 waiter、continuation | 不可以 |
-| 已失败或未完成的必检义务 | 不能冒充成功结果 |
+### What May Cross the Freeze Boundary
 
-Frozen 不表示所有值都已具体。它要求产物可由自身的稳定输入和绑定解释，不再依靠上一轮活动推断内存。
+| Item | Allowed in Frozen Definition Artifact? | Boundary Contract |
+|---|---|---|
+| Explicitly bound parameters and proved contracts | **Yes** | Preserved with stable binder identities and exact validity premises |
+| Residual computations with legal deferral basis (e.g., `defer`, open `comptime` parameters) | **Yes** | Preserved with explicit input bindings, control dependencies, and provenance |
+| Runtime-dependent items with semantic identity | **Yes** | Preserved via explicit binder references, never raw runtime addresses |
+| Transient inference variables, active watchers, or local continuations | **No** | Must be completely solved, cancelled, or rejected before freezing |
+| Failed or unfinished mandatory definition-time obligations | **No** | Must never be exported as a valid checked definition |
 
-### 两种执行载体
+Crucially, **frozen does not mean fully concrete**. A frozen artifact may remain polymorphic and carry unresolved `comptime` residuals; what "frozen" guarantees is that the artifact is completely **self-interpretable** from its own explicit parameters, stable binders, and recorded contracts without referencing any live memory or mutable state from the checking session that created it.
 
-| 载体 | 职责 |
-|---|---|
-| comptime interpretation | 在混合场景中就地解释相关 IR |
-| comptime invocation | 调用由独立 comptime 函数形成的 engine 字节码 |
+### Two Execution Carriers with Identical Semantics
 
-两种载体遵守相同的阶段、求值、类型与副作用语义。可以采用不同资源预算，预算差异不定义另一种语言子集。
+The compiler executes `comptime` code through two complementary carriers:
 
-### 范式、控制依赖与执行次数
+| Execution Carrier | Primary Role | Typical Invocation Context |
+|---|---|---|
+| **`comptime` interpretation** | Evaluates mixed-stage IR directly in place | Interleaved elaboration expressions, `defer` fragments, `inline if`, and partial expressions referencing local staged binders |
+| **`comptime` invocation** | Executes compiled engine bytecode produced for standalone `comptime fn` declarations | Closed pure/impure `comptime` functions, type constructors, attribute builders, and reusable compile-time helpers |
 
-范式应用保留头与实参，输入全部具体也不展开头的函数体。已合法保留的范式项不是尚欠执行的普通函数调用。
+Both carriers must obey **identical** stage, evaluation-order, type, resource, and side-effect semantics:
 
-控制依赖尚未确定时，不能提前执行所有分支的 comptime 副作用。缺省计算、显式调用和延迟求值遵守各自规则；进入 query 或恢复 goal 不会获得重复执行许可。
+- Calling a `comptime fn` directly via invocation or stepping through an equivalent expression via interpretation must agree on values, error exits, and observable diagnostics.
+- While the two carriers may be configured with different execution budgets or optimization tiers, budget differences never define a separate language subset or alter which valid programs are accepted.
 
-## 常见示例
+### Normal Forms, Control Dependencies, and Execution Counts
 
-### 同一开放定义形成两个具体实例
+Three semantic invariants govern residual execution across both stages:
+
+1. **Normal-form heads do not unfold**: A normal-form application (`Identity<u32>`, `Tuple<.Es = Es>`) retains its head and evaluated arguments even when every argument is concrete. A legally preserved normal-form term is a finished value/type result, not a pending ordinary function call awaiting evaluation.
+2. **Control dependencies gate `comptime` side effects**: When a compile-time branch condition (such as `inline if cond`) is not yet determined, the compiler must never speculatively execute `comptime` side effects in both branches. Only the taken branch executes once `cond` becomes concrete.
+3. **Exact execution counts across queries and retries**: Default-argument computations, explicit `comptime` calls, and deferred expressions follow their own evaluation rules. Re-entering a query or resuming a suspended local goal never grants permission to execute a required `comptime` operation more than once.
+
+## Common Examples
+
+### One Frozen Open Definition Instantiated Twice Independently
 
 ```flurry
 use std.prelude.*;
@@ -76,24 +88,24 @@ fn keep_selected(
     value
 }
 
-test {
+test independent_instantiations {
     let narrow = keep_selected(false, 3i32);
     let wide = keep_selected(true, 7i64);
     println("{} {}", narrow, wide);
 }
 ```
 
-冻结定义时保存 wide 的绑定及依赖它的类型计算。两个调用分别恢复自己的实例状态，得到 i32 和 i64。不能把第一次调用留下的可变类型槽复用给第二次调用。
+Freezing `keep_selected` saves the stable binder `wide` and the deferred residual `SelectType(wide)` shared by both the parameter and return type. Each call site instantiates the frozen definition inside a fresh local region—one binding `wide ↦ false` to yield `i32`, the other binding `wide ↦ true` to yield `i64`. Neither call may overwrite or reuse mutable type slots belonging to the other.
 
 ```text
-冻结的定义：parameter wide；residual SelectType(wide)；输入/结果同型
-实例一：wide ↦ false；类型计算 ↦ i32
-实例二：wide ↦ true；类型计算 ↦ i64
+Frozen definition: parameter wide; residual SelectType(wide); input and return share identical deferred type
+Instance 1:        wide ↦ false; type computation ↦ i32
+Instance 2:        wide ↦ true;  type computation ↦ i64
 ```
 
-以上是产物关系示意，不是 Flurry 语法。
+*(The notation above illustrates internal artifact relationships, not Flurry source syntax.)*
 
-### 普通计算与范式应用
+### Ordinary Computation vs. Non-Unfolding Normal-Form Application
 
 ```flurry
 pure comptime fn Identity<T: Type> -> Type {
@@ -107,9 +119,9 @@ fn keep_element(value: Element) -> Element {
 }
 ```
 
-Element 仍指向 Identity<u32>。keep_element 的参数与结果一致；编译器不从 Identity 的函数体推出 Element 等于 u32。
+`Element` aliases the normal-form application `Identity<u32>`. Inside `keep_element`, the input and output both have type `Element`, so returning `value` checks cleanly. Because normal-form heads do not unfold, the compiler does **not** deduce `Element == u32` from the body of `Identity`.
 
-下面的独立函数应拒绝，因为没有给出从 u32 到 Element 的交付依据：
+Accordingly, the following standalone function is **rejected**:
 
 ```flurry
 fn invalid_element(value: u32) -> Element {
@@ -117,7 +129,9 @@ fn invalid_element(value: u32) -> Element {
 }
 ```
 
-### 实例中的编译时条件只选择所需工作
+No conversion or identity evidence equates `u32` with `Identity<u32>`, so returning a `u32` where `Element` is expected fails type checking at both normalization and instantiation time.
+
+### Compile-Time Branching Selects Only the Taken Body
 
 ```flurry
 fn select(comptime first: bool, left: i32, right: i32) -> i32 {
@@ -129,23 +143,138 @@ fn select(comptime first: bool, left: i32, right: i32) -> i32 {
 }
 ```
 
-first 确定本次实例接入哪个主体；left、right 仍是普通参数，调用处显式实参的求值遵守普通规则。选择主体不能反向删除实参准备期间应发生的行为。
+At instantiation time, `first` determines which branch body is spliced into the concrete instance. However, `left` and `right` remain ordinary runtime value parameters: explicit argument expressions passed by the caller still obey ordinary call-argument evaluation rules. Selecting `left` inside the body does not retroactively suppress side effects that occurred while evaluating the caller's argument expression for `right`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Control-Guarded `comptime` Diagnostics Do Not Fire in Untaken Branches
 
-Zig 的 comptime 参数也使具体输入参与实例化。Flurry 另有 ordinary 的定义端要求，以及不会展开的范式头；这些边界不能仅靠“编译时能算”统一解释。[Zig comptime 参数](https://ziglang.org/documentation/master/#Compile-Time-Parameters)
+```flurry
+fn checked_mode(comptime enabled: bool, x: i32) -> i32 {
+    inline if enabled {
+        x
+    } else {
+        comptime {
+            meta.compilation.err("mode is disabled");
+        }
+        0i32
+    }
+}
 
-C++ 模板推导、约束与静态断言，C 的宏和静态断言，Rust 的 trait bound 与常量求值提供不同的对应手段；两阶段用户语义的对照见[comptime 章节](../comptime/normalization-and-instantiation.md#与-rust--zig--c--c-的关键差异)。
+test enabled_branch_succeeds {
+    let ok = checked_mode(true, 42i32);
+    let _ = ok;
+}
+```
 
-## 运行时实现设计引导
+During normalization of `checked_mode`, `enabled` is unknown, so the `else` branch's `comptime` block carries the control guard `not enabled` and is **frozen** rather than executed eagerly. When `checked_mode(true, 42i32)` instantiates, only the `enabled == true` branch activates; the `else` branch never executes and compilation succeeds cleanly. Instantiating `checked_mode(false, 0i32)` activates the `else` branch and emits `"mode is disabled"` attributed to that call site.
 
-Runtime 实例不携带等待某个 comptime 类型结果的解释器调用。编译时参数从普通 runtime 传参中移除；需要的 runtime 对象、环境和程序检查则保留。
+### Rejected Example: Unconstrained Operation Inside an `ordinary` Deferred Definition
 
-普通 Splice 方法中的 runtime 工作不是残余 comptime。完成其类型和实例选择后，仍按相应转换程序执行，不能因为它参与跨阶段交付而将其整体删除。
+```flurry
+fn invalid_add_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> defer SelectType(wide) {
+    -- Rejected at definition time: `defer SelectType(wide)` is opaque
+    -- before instantiation, and no contract guarantees `+ 1` on it.
+    value + 1
+}
+```
 
-## 编译器实现引导
+Even though every future call with `true` or `false` would yield `i64` or `i32` (both of which support `+ 1`), `invalid_add_selected` is an `ordinary` definition. Freezing cannot export an unproved `ordinary` obligation by pretending it is a legal residual.
 
-### 冻结算法
+### Rejected Example: Passing a Runtime Condition to `inline if`
+
+```flurry
+fn invalid_runtime_inline(flag: bool, left: i32, right: i32) -> i32 {
+    -- Rejected: `inline if` requires a `comptime` condition so branch
+    -- selection completes during instantiation rather than at runtime.
+    inline if flag {
+        left
+    } else {
+        right
+    }
+}
+```
+
+Unlike an ordinary `if flag { left } else { right }` (which lowers to a runtime branch in IIR), `inline if` is a staging construct whose guarding control condition must resolve before IIR entry.
+
+### Worked Trace: Two-Stage Instantiation With Interleaved Trait Selection
+
+Consider an open function whose concrete type drives which trait implementation applies during instantiation:
+
+```flurry
+use std.prelude.*;
+
+trait FormatKind {
+    fn kind_name(*self) -> str;
+}
+
+impl FormatKind for i32 {
+    fn kind_name(*self) -> str { "narrow" }
+}
+
+impl FormatKind for i64 {
+    fn kind_name(*self) -> str { "wide" }
+}
+
+fn describe_selected(
+    comptime wide: bool,
+    value: defer SelectType(wide),
+) -> str
+where requires defer SelectType(wide) :- FormatKind
+{
+    value.kind_name()
+}
+
+test staged_trait_instantiation {
+    println("{} {}", describe_selected(false, 1i32), describe_selected(true, 2i64));
+}
+```
+
+Tracing the two compilation stages step by step:
+
+1. **Normalization of `describe_selected`**:
+   - Records rigid `comptime` parameter `wide: bool`.
+   - Records deferred type `T = defer SelectType(wide)` and the declared contract `requires T :- FormatKind`.
+   - Checks `value.kind_name()` at definition time strictly against the declared `FormatKind` contract—succeeding without executing `SelectType`.
+   - Freezes the definition with zero live solver variables and exports the residual `SelectType(wide)` plus the trait obligation witness slot.
+2. **Instantiation 1 (`wide ↦ false`)**:
+   - Opens a fresh local region, invokes `SelectType(false) -> i32`, resolves `FormatKind for i32`, validates `1i32 : i32`, and emits concrete IIR returning `"narrow"`.
+3. **Instantiation 2 (`wide ↦ true`)**:
+   - Opens an independent fresh region, invokes `SelectType(true) -> i64`, resolves `FormatKind for i64`, validates `2i64 : i64`, and emits concrete IIR returning `"wide"`.
+
+### Execution Carrier Selection and Parity Matrix
+
+| Construct Being Evaluated | Default Execution Carrier | Side-Effect / Purity Rules | Result Parity Requirement |
+|---|---|---|---|
+| Closed `pure comptime fn` (e.g., `SelectType`) | Bytecode **invocation** (memoizable) | Pure; deterministic for equal canonical inputs | Identical to interpreting IR directly |
+| Closed impure `comptime fn` (e.g., `require_enabled`) | Bytecode **invocation** (non-memoized) | Runs exactly once per explicit source request | Diagnostics and order identical across carriers |
+| Mixed-stage `defer` expression capturing local binders | In-place **interpretation** | Obeys enclosing control guards (`inline if`) | Identical stage/type checking to invocation |
+| `comptime { ... }` block referencing outer constants | **Interpretation** calling **invocation** helpers | Never replayed across goal retries or query re-entry | Identical semantics regardless of split |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Zig**: Zig's `comptime` parameters similarly specialize definitions at instantiation time ([Zig Compile-Time Parameters](https://ziglang.org/documentation/master/#Compile-Time-Parameters)). Flurry additionally enforces `ordinary` definition-site checking against explicit contracts and preserves non-unfolding normal-form heads (`Name<...>`), so compile-time evaluability alone does not define type equivalence or skip definition checking.
+- **Rust, C++, and C**: Rust uses trait bounds and `const` evaluation, C++ combines template deduction, concepts, and `static_assert`, and C uses preprocessor macros and `_Static_assert`. For detailed user-facing comparisons of two-stage checking across these languages, see [Normalization and Instantiation](../comptime/normalization-and-instantiation.md#design-comparison-across-systems-languages).
+
+## Runtime Implementation Design Guidance
+
+- **No interpreter calls in runtime code**: A lowered runtime instance never invokes a `comptime` interpreter to compute a type at runtime. Purely `comptime` parameters are erased from ordinary runtime calling conventions, while runtime parameters, linear/affine resources, runtime environments, and explicit runtime checks remain intact.
+- **Preserve runtime work inside `Splice` methods**: Runtime code produced by or executed inside ordinary `Splice` methods is genuine runtime behavior—not residual `comptime` bookkeeping. Once its type and instance selection are settled, it must execute according to its lowered program semantics and must never be stripped merely because it participated in cross-stage delivery.
+
+## Compiler Implementation Guidance
+
+### Freeze-and-Instantiate Lifecycle
+
+```mermaid
+flowchart LR
+    A["Definition Region (Mutable Arena)"] -->|"Settle Mandatory Obligations"| B["Freeze Gate"]
+    B -->|"Reject Escaping Solver Cells"| C["Immutable Frozen Artifact"]
+    C -->|"Call 1: wide = false"| D["Fresh Instance Region 1 -> IIR (i32)"]
+    C -->|"Call 2: wide = true"| E["Fresh Instance Region 2 -> IIR (i64)"]
+```
+
+### Freezing Algorithm
 
 ```text
 freeze_definition(region):
@@ -159,21 +288,75 @@ freeze_definition(region):
     return immutable checked result
 ```
 
-残余节点记录原计算、输入绑定、检查要求、合法延迟依据、控制条件与诊断来源。只保存函数名和参数文本不足以重建一次捕获了局部绑定的计算。
+Every residual node stored in a frozen artifact must capture six fields so instantiation can reconstruct its exact lexical and control context:
 
-### 实例化算法
+| Residual Field | Purpose |
+|---|---|
+| **Computation IR** | The deferred `comptime` expression or spliced branch body |
+| **Stable input binder table** | Explicit references to parameters, captured constants, and runtime binders |
+| **Post-evaluation checking obligations** | Type, trait, or stage obligations awaiting the residual's output |
+| **Legal deferral basis** | Records *why* deferral is permitted (`defer`, open `comptime` param, `loose`, etc.) |
+| **Guarding control conditions** | Enclosing `inline if` / `inline when` predicates that gate activation |
+| **Dual provenance** | Definition origin plus slot for instantiation call-site attribution |
 
-1. 在新区域中导入冻结结果，建立本次替换与 runtime 绑定关系。
-2. 从所需产物反向请求依赖，激活输入与控制条件具备的计算。
-3. 按 interpretation 或 invocation 的适用接口求值，发布结果及合法证据。
-4. 恢复依赖这些结果的 elaboration，完成类型、选择与阶段检查。
-5. 检验 PTC assumes 等实例义务，失败时禁止依赖它的实例交付。
-6. 验证类型的 comptime 部分均已完成，形成 IIR。
+Saving only a function name and raw argument text is insufficient to reconstruct a residual that captured lexical bindings or stage premises.
 
-如果求值请求的定义也需要 elaboration，建立实际依赖边，不能递归进入时直接标记成功。正常的签名递归与需要自身具体结果的计算环分别处理。
+### Instantiation Algorithm
 
-### 缓存与成本
+Instantiation transforms a frozen artifact into a concrete IIR instance in six steps:
 
-缓存冻结的计算描述不等于缓存一次不纯执行。可复用结果需要合法身份、完整依赖和对应执行契约；需要发生的调用不能因上次返回了相同值而跳过。
+1. **Import into a fresh region**: Load the frozen checked definition into a brand-new local region and construct the call's concrete substitution and runtime binder bindings.
+2. **Demand-driven activation**: Pull required outputs backward, activating only those residual computations whose concrete inputs and guarding control conditions are now satisfied.
+3. **Evaluate via the appropriate carrier**: Execute each activated computation via `comptime` interpretation or bytecode invocation and publish both its concrete result and any validated evidence.
+4. **Resume dependent elaboration**: Unblock elaboration obligations that waited on those results, completing type checking, trait candidate selection, and stage validation.
+5. **Verify instantiation obligations**: Check `assumes` predicates and other instantiation-time PTC obligations; if any fail, abort instance delivery and attribute the diagnostic to both definition and call site.
+6. **Verify `comptime`-completeness and emit IIR**: Confirm that no required `comptime` type computation remains pending before handing the instance to IIR validation.
 
-定义产物按实际访问的绑定和依赖共享；实例状态独立。验收比较同一冻结结果多次实例化、不同输入顺序、失败后重试和取消后的再次请求，确保没有共享的临时赋值或重复执行。
+If a `comptime` evaluation invokes another definition whose own elaboration has not yet completed, the engine records a real dependency edge rather than re-entrantly marking the target as already succeeded. Ordinary signature recursion and genuine self-referential value computation cycles are tracked and classified separately.
+
+### Caching, Side-Effect Boundaries, and Acceptance Testing
+
+Caching a **frozen computation description** (the immutable IR and residual graph of a definition) is fundamentally different from caching the result of an **impure execution**:
+
+| Cached Entity | Safe to Memoize / Reuse Across Calls? | Governing Condition |
+|---|---|---|
+| **Frozen open definition IR** (`keep_selected`) | **Yes** (always immutable) | Source/dependency fingerprint unchanged; instantiated in a fresh local region per call |
+| **`pure comptime fn` result** (`SelectType(true)`) | **Yes** | Keyed by `(BodyHash, canonical NormArgsHash)` with complete dependency verification |
+| **Explicit impure `comptime` call** (`require_enabled(false)`) | **No** (never elided by return equality) | Must execute its exact source-requested count; resumed tasks advance from recorded checkpoints |
+| **Speculative candidate trial state** | **No** (rolled back if rejected) | Only committed winning evidence enters outer context |
+
+Definition artifacts are shared immutably across instantiations, while per-instantiation regions stay strictly isolated.
+
+#### Concrete Example: Memoizable Pure Computation vs. Non-Replayable Impure Call
+
+```flurry
+pure comptime fn AlignUp(size: usize, align: usize) -> usize {
+    (size + align - 1usize) / align * align
+}
+
+comptime fn check_limit(size: usize) {
+    if size > 1024usize {
+        meta.compilation.err("buffer exceeds static limit");
+    }
+}
+
+fn reserve_block(comptime raw_size: usize) -> usize {
+    comptime {
+        check_limit(AlignUp(raw_size, 16usize));
+    }
+    AlignUp(raw_size, 16usize)
+}
+```
+
+In `reserve_block`:
+
+- `AlignUp(raw_size, 16usize)` is a `pure comptime fn`: evaluating it twice with identical canonical arguments `(raw_size, 16usize)` may safely reuse the memoized result.
+- `check_limit(...)` is an impure `comptime fn` inside an explicit `comptime { ... }` block: it executes exactly once per concrete instantiation of `reserve_block`, never runs during speculative candidate trials, and never replays if a surrounding checking task suspends and resumes.
+
+Acceptance tests must cover:
+
+1. Instantiating the same frozen definition multiple times with distinct inputs;
+2. Permuting input arrival order across calls;
+3. Retrying a valid instantiation immediately after an earlier invalid instantiation failed;
+4. Re-requesting an instantiation after cooperative cancellation;
+5. Verifying zero shared mutable type slots and zero replayed `comptime` side effects across every scenario.

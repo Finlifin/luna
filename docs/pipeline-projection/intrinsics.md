@@ -1,64 +1,132 @@
-# Intrinsic 与输出类型
+# Intrinsics and Output Types
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/pipeline-projection/intrinsics.md)
 
-某些操作需要由目标管线解释，例如设备指令、向量装载或屏障。Intrinsic 在代码中保留这样的操作，同时让外围表达式知道它是否交付结果。
+## Overview
 
-有结果时，紧接调用的 as 指定结果类型。没有 as，调用按 void 处理。
+Low-level and target-specific operations—such as hardware fused multiply-add instructions, vector memory loads and stores, warp shuffles, or thread-group barriers—must be interpreted directly by a target compilation pipeline. Flurry's **intrinsic** mechanism preserves these operations inside ordinary Flurry expressions while giving surrounding code a crisp, statically known answer to one essential question: *does this operation yield a typed value, or does it produce `void`?*
 
-## 语法
+- When an intrinsic produces a value, an `.as(T)` type specifier attached **directly** to the intrinsic application declares its output type `T`.
+- When no direct `.as(T)` is attached, the intrinsic application has type `void`.
+
+---
+
+## Syntax
 
 ```text
-intrinsic_application -> expr'intrinsic(argument*)
+intrinsic_application       -> expr'intrinsic(argument*)
 typed_intrinsic_application -> intrinsic_application.as(expr)
 ```
 
-标签通过带 `^intrinsic_enum` 属性的枚举定义。枚举、take view、调用与 as 都复用[全局表面语法](../grammar/syntax)，不引入指令字符串语法。
+Operation tags are declared as variants of an `enum` annotated with `^intrinsic_enum`. Enum declarations, the take-view operator (`'`), function-style call lists, and `.as(...)` all reuse Flurry's [Global Grammar](../grammar/syntax). No dedicated inline-assembly string syntax is introduced.
 
-## 正式定义
+---
 
-### 标签与开放输入
+## Formal Specification
 
-Intrinsic 的枚举变体标识一种扩展 IIR 操作。具体 pipeline 决定接受哪些标签，以及每个标签的操作数、结果、目标能力和执行行为。
+### Operation Tags and Open Input Interfaces
 
-枚举定义提供操作身份，不自行实现该操作。两个不同枚举中的同名变体也不能仅凭拼写被当成同一条指令。
+An `^intrinsic_enum` variant identifies an extended IIR operation kind:
 
-Intrinsic 的操作数接口开放。通用层不代替目标操作检查实参数目、操作数匹配或该操作对内存与可达依赖的使用，因此调用要求 unsafe。
+1. **Identity without built-in implementation:** Declaring an `^intrinsic_enum` defines only the nominal identity of its operation tags; it does not implement their execution behavior. The target pipeline determines which tags it recognizes, what operands and output representations each tag requires, what hardware features must be enabled, and what runtime behavior the operation performs.
+2. **Nominal tag identity:** Two variants that happen to share the same identifier in two different `^intrinsic_enum` declarations have distinct nominal identities and are **never** treated as the same instruction based on spelling alone.
+3. **Open operand interface and mandatory `unsafe`:** The compiler's generic front end does not attempt to validate operand arity, register/immediate constraints, or memory and reachability side effects for arbitrary pipeline intrinsics. Consequently, every `'intrinsic(...)` application requires an `unsafe` context.
+4. **Ordinary argument elaboration still applies:** Openness of the target operand list never relaxes front-end expression rules on the argument expressions themselves:
+   - Every referenced identifier must resolve in scope.
+   - Compile-time subexpressions must finish evaluating normally.
+   - Runtime argument expressions preserve their exact source-order evaluation steps, ownership moves, and side effects.
+   - An open intrinsic interface cannot conjure values out of undeclared names or unintegrated code fragments.
 
-普通实参表达式仍须能合法形成输入：名称必须存在，所需编译时计算必须完成，runtime 表达式仍保留其求值步骤。开放接口不允许从不存在的变量或未经接入的代码描述中凭空取得值。
+### Explicit Output Type Contract
 
-### 显式输出
-
-| 写法 | 交给 pipeline 的输出要求 | 外围表达式的类型 |
+| Syntactic Form | Output Requirement Delivered to Pipeline | Static Type Seen by Enclosing Code |
 |---|---|---|
-| 调用后紧接 `.as(T)` | 交付 T | T |
-| 没有该 as | 不交付结果 | void |
+| `Tag'intrinsic(args...).as(T)` | Deliver a value of type `T` | `T` |
+| `Tag'intrinsic(args...)` (no immediate `.as`) | Produce no value | `void` |
 
-紧接 intrinsic 调用的 as 是该操作的输出类型接口。它不要求先构造一个 void 值，再把 void 转成 T。
+Crucial rules governing `.as(T)` on intrinsics:
 
-左侧变量注解、外围函数返回类型或后续使用不会代替这个显式指定。需要向量中间结果时，每个产生结果的 intrinsic 都要在自身调用处给出相应类型。
+1. **Direct output interface, not a `void`-to-`T` cast:** An `.as(T)` immediately following an intrinsic call specifies the intrinsic's own result type directly. It does **not** construct a `void` value and then cast `void` into `T`.
+2. **No bidirectional inference from enclosing context:** Left-hand variable annotations (`let x: f32 = ...`), enclosing function return types (`-> f32`), or downstream operand expectations **never** substitute for an explicit `.as(T)`. In a chain of vector operations, every value-producing intrinsic must declare its output type at its own call site.
+3. **Stage and representation validation:** The requested type `T` must be well-formed for its syntactic position and stage. The target pipeline subsequently verifies whether the named operation can legitimately produce a value of type `T` and its concrete representation; writing `.as(T)` never forces a backend to fabricate an unsupported representation.
+4. **Multi-result operations via aggregates:** If a target instruction delivers multiple outputs (such as splitting a 64-bit word or returning a value alongside a carry flag), the operation's protocol may specify an existing aggregate type (such as `Tuple<u32, u32>`). The aggregate shape and component ordering belong to the operation's protocol and cannot be arbitrarily invented by the generic front end.
 
-请求的类型应满足其出现位置的类型与阶段要求。Pipeline 进一步检查该操作能否交付请求的类型及表示；一个 as 不会创造后端不支持的表示。
+#### Precedence, Parenthesization, and Chained `.as(...)`
 
-如果操作交付多个结果，可以使用它明确支持的聚合类型。聚合形式与每个分量的含义属于操作协议，不能由通用层任意拼接。
+Because `.as(...)` is reused both as the intrinsic output-type specifier and as Flurry's ordinary explicit conversion operator, syntactic adjacency determines which role each `.as(...)` plays:
 
-### 输出类型不描述行为
+| Expression | Output Requested from Intrinsic | Subsequent Ordinary Cast | Static Result Type |
+|---|---|---|---|
+| `Inst.fma'intrinsic(a, b, c).as(f32)` | `f32` | None | `f32` |
+| `(Inst.fma'intrinsic(a, b, c)).as(f32)` | `f32` (grouping parentheses preserve direct attachment) | None | `f32` |
+| `Inst.fma'intrinsic(a, b, c)` | None (`void`) | None | `void` |
+| `Inst.fma'intrinsic(a, b, c).as(f32).as(u32)` | `f32` (from the immediately attached `.as(f32)`) | Ordinary `f32 -> u32` cast on the result | `u32` |
+| `let x: f32 = Inst.fma'intrinsic(a, b, c)` | None (`void`) | None (compile error: `void` != `f32`) | Invalid |
 
-void 操作可以写内存、同步或改变可观察状态。结果未被使用的操作也可以有副作用。通用优化不能仅凭返回 void、调用位于 unsafe 或结果没有使用，就删除、复制或重排操作。
+#### Nominal Tag Identity Across Distinct `^intrinsic_enum` Declarations
 
-结果类型只提供外围类型接口。某项操作对指针目标的访问、产生值的合法性以及其他目标约束，仍由该操作的协议和使用者责任说明；这些要求不会被 as 消除。
+Two `^intrinsic_enum` declarations never collide or alias merely because they contain identically named variants:
 
-### 拒绝与责任
+```flurry
+^intrinsic_enum
+enum CpuInst {
+    fma,
+}
 
-未受支持的操作标签、与操作不符的输出类型、违反目标静态约束的调用，由 pipeline 报告编译错误。unsafe 不要求后端为这些情况随意生成代码。
+^intrinsic_enum
+enum GpuInst {
+    fma,
+}
+```
 
-只有 runtime 才能决定的前提，按具体 unsafe 接口的契约由使用者保证。静态接受不构成对任意地址、数据或执行环境的无条件保证。
+`CpuInst.fma` and `GpuInst.fma` carry completely distinct nominal identities in IIR. A host x86_64 backend that recognizes `CpuInst.fma` will cleanly reject `GpuInst.fma` as an unknown/unsupported operation tag rather than guessing based on the spelling `"fma"`.
 
-## 常见示例
+#### Stage and Evaluation Rules for Open Intrinsic Arguments
 
-### 一个有结果的操作与一个无结果的操作
+Even though the generic front end leaves operand arity and target register rules to the pipeline, every argument expression obeys Flurry's strict staging and evaluation semantics:
 
-Inst 是本节的教学用指令族。以下例子以目标后端支持三输入 f32 融合乘加和编号屏障为前提。
+| Argument Kind | Front-End Checking Responsibility | Runtime / Target Behavior |
+|---|---|---|
+| **Runtime value expression** | Names resolve, expression is well-typed, affine `Once` moves and `Drop` tracking apply normally. | Evaluated strictly left-to-right, once each, before the intrinsic executes. |
+| **Compile-time constant / immediate** | Evaluated to a concrete compile-time value before backend lowering. | Target pipeline verifies immediate bit-width, signedness, and ISA range limits. |
+| **Side-effecting expression** | Ordinary effect, error, and safety checks apply to the argument expression itself. | Observable side effects occur in exact source order prior to entering the intrinsic. |
+| **Undefined name or ill-typed subexpression** | Rejected immediately during front-end elaboration. | Never reaches target validation. |
+
+### Output Type Does Not Describe Side Effects
+
+The static result type of an intrinsic communicates **only** the value type exposed to surrounding expressions—it makes **zero** claims about behavioral purity or memory effects:
+
+- A `void`-returning intrinsic may write memory, synchronize threads, issue fences, perform I/O, or alter hardware control state.
+- A value-producing intrinsic whose result is discarded may still have observable side effects.
+- Generic optimization passes must **never** delete, duplicate, or reorder an unrecognized intrinsic simply because its result is `void`, its result is unused, or it appears inside an `unsafe` block.
+- Likewise, specifying `.as(T)` does not discharge pointer validity, alignment, initialized-bit invariants, value-domain requirements, or other target preconditions. Those obligations remain part of the operation's `unsafe` contract.
+
+#### Behavioral Opacity Matrix (Pre-Validation vs. Target-Verified)
+
+| Optimization Transform | Unrecognized / Pre-Validation Intrinsic | Target-Verified Intrinsic with Explicit Contract |
+|---|---|---|
+| **Dead-code elimination (DCE)** | **Forbidden** (even for `void` or unused `.as(T)` result). | Permitted **only** if contract explicitly proves pure, non-trapping, and side-effect-free. |
+| **Common subexpression elimination (CSE)** | **Forbidden** (may read volatile state or mutate hardware flags/memory). | Permitted **only** if contract proves deterministic and immune to intervening effects. |
+| **Loop-invariant code motion (LICM)** | **Forbidden** (may trap, synchronize, or depend on loop-varying memory). | Permitted **only** if contract proves total (`P5`) and invariant across loop iterations. |
+| **Reordering across memory accesses / barriers** | **Forbidden** (acts as a full optimization barrier). | Permitted **only** along axes explicitly allowed by the operation's memory/sync contract. |
+
+### Static Rejection vs. Runtime Responsibility
+
+| Error Category | Enforcement Stage | Rule |
+|---|---|---|
+| Unsupported operation tag on active pipeline | Compile time (target pipeline) | Hard compile error; `unsafe` never permits fabricating code for unknown tags. |
+| Output type incompatible with operation protocol | Compile time (target pipeline) | Hard compile error. |
+| Static target constraint violation (wrong operand count, invalid immediate, missing CPU feature) | Compile time (target pipeline) | Hard compile error. |
+| Missing `.as(T)` when enclosing expression expects non-`void` | Compile time (front end) | Type mismatch (`void` vs. expected type). |
+| Runtime-only preconditions (valid pointer target, alignment, non-overlapping memory, live device context) | Runtime (caller obligation) | Discharged by caller under `unsafe`; static acceptance never grants unconditional runtime safety. |
+
+---
+
+## Common Examples
+
+### Value-Producing vs. `void` Side-Effecting Intrinsics
+
+In this section, `Inst` is a pedagogical instruction family assuming a target backend that supports three-operand `f32` fused multiply-add and numbered synchronization barriers:
 
 ```flurry
 use std.prelude.*;
@@ -78,33 +146,35 @@ unsafe fn wait_group() {
 }
 ```
 
-第一个主体向 pipeline 请求 f32；第二个不请求输出。屏障的作用不能由它的 void 结果删除。
+- `fused_multiply_add` explicitly requests an `f32` output via `.as(f32)`.
+- `wait_group` omits `.as(...)`, producing `void`. Despite returning `void`, the optimizer cannot discard `Inst.barrier` because `void` does not imply absence of synchronization effects.
 
-在支持该操作的目标下，可以直接使用结果：
+On a target supporting `Inst.fma`, the wrapper can be called and its result observed directly:
 
 ```flurry
 test {
     let result = unsafe {
         fused_multiply_add(3.0, 4.0, 5.0)
-    }
+    };
     println("{}", result);
 }
 ```
 
-数值结果为 17。测试只验证这组输入的数值行为；融合乘加的舍入契约由该操作定义。
+For inputs `(3.0, 4.0, 5.0)`, the printed numerical result is `17`. Note that this test validates the numerical outcome for those inputs; exact IEEE-754 rounding behavior (single rounding vs. intermediate rounding) is defined by the `Inst.fma` operation contract itself.
 
-### 外围类型不能补写 as
+### Surrounding Context Cannot Supply Missing `.as(T)`
 
-下面是拒绝例：
+The following function is **rejected at compile time**:
 
 ```flurry
 unsafe fn missing_result_type(a: f32, b: f32, c: f32) -> f32 {
+    -- Compile error: `Inst.fma'intrinsic(a, b, c)` has type `void`, not `f32`
     let result: f32 = Inst.fma'intrinsic(a, b, c);
     result
 }
 ```
 
-调用没有输出类型指定，因此得到 void，不能用它交付所要求的 f32。正确写法是在调用处指定：
+Because no `.as(...)` is attached directly to the intrinsic call, the call's type is `void`, which cannot initialize `result: f32`. The valid form specifies the output type directly on the intrinsic application:
 
 ```flurry
 unsafe fn explicit_result_type(a: f32, b: f32, c: f32) -> f32 {
@@ -113,7 +183,7 @@ unsafe fn explicit_result_type(a: f32, b: f32, c: f32) -> f32 {
 }
 ```
 
-### 一个结果继续成为另一操作的输入
+### Chaining Intrinsic Outputs Across Multiple Steps
 
 ```flurry
 unsafe fn two_steps(a: f32, b: f32, c: f32, d: f32) -> f32 {
@@ -122,29 +192,73 @@ unsafe fn two_steps(a: f32, b: f32, c: f32, d: f32) -> f32 {
 }
 ```
 
-两个结果在各自操作处定型，外围程序无需等待后端才能知道 first 的类型。后端仍须检查两条操作及其数据依赖。
+Each intrinsic fixes its output type locally at its call site. The front end immediately knows `first: f32` without waiting for backend lowering, while the target backend still validates both instructions and their data-flow dependency.
 
-### 开放输入不代表错误输入也被接受
+### Open Inputs Still Undergo Strict Target Rejection
 
-本节 fma 的目标契约要求三个 f32 操作数。以下两个独立示例均应由目标检查拒绝：
+Under this section's contract, `Inst.fma` requires exactly three `f32` operands and produces an `f32`. Both independent examples below must be **rejected by target validation**:
 
 ```flurry
+-- Rejected 1: Missing third operand for `Inst.fma`
 unsafe fn missing_operand(a: f32, b: f32) -> f32 {
     Inst.fma'intrinsic(a, b).as(f32)
 }
 ```
 
 ```flurry
+-- Rejected 2: Unsupported output representation `u32` requested for `Inst.fma`
 unsafe fn wrong_output(a: f32, b: f32, c: f32) -> u32 {
     Inst.fma'intrinsic(a, b, c).as(u32)
 }
 ```
 
-第二个例子请求的是 u32 输出，而不是先取得 f32 再进行数值转换。需要后续转换时，先请求该操作支持的输出，再对已经取得的值使用普通转换。
+In `wrong_output`, `.as(u32)` asks `Inst.fma` itself to deliver a `u32` output—it does **not** retrieve an `f32` and then convert it to `u32`. If a conversion is actually intended, request the operation's supported output type first and apply an ordinary explicit conversion to the resulting value afterward:
 
-### 操作协议可以交付聚合结果
+```flurry
+unsafe fn fma_then_convert(a: f32, b: f32, c: f32) -> u32 {
+    let raw = Inst.fma'intrinsic(a, b, c).as(f32);
+    -- Apply an explicit, well-typed float-to-integer conversion on `raw`
+    raw.as(u32)
+}
+```
 
-下面的教学操作将一个 u64 拆成低、高两个 u32，并规定结果为该顺序的元组。
+Equivalently, chaining `.as(f32).as(u32)` attaches `.as(f32)` as the intrinsic's output interface and then applies `.as(u32)` as an ordinary conversion on the resulting `f32`:
+
+```flurry
+unsafe fn fma_chained_convert(a: f32, b: f32, c: f32) -> u32 {
+    -- First `.as(f32)` binds to `Inst.fma'intrinsic(...)`;
+    -- second `.as(u32)` is an ordinary value conversion on the `f32` result.
+    Inst.fma'intrinsic(a, b, c).as(f32).as(u32)
+}
+```
+
+#### Summary: Output-Type `.as(T)` vs. Subsequent Conversion `.as(U)`
+
+1. **Immediate `.as(T)` directly on `'intrinsic(...)`:** Declares the target instruction's own output type `T`; verified directly against the target operation's supported output representation(s).
+2. **Any subsequent `.as(U)` after the first `.as(T)`:** An ordinary Flurry value conversion operating on the value of type `T`; governed by normal conversion rules rather than the intrinsic protocol.
+3. **Omitted `.as(...)`:** Fixes the intrinsic's output type to `void`; downstream expressions see `void` and cannot recover a typed value retroactively.
+
+### Combining Target Intrinsics with Portable Compile-Time Fallbacks
+
+Because intrinsic output types are explicit and local to each call site, both arms of an `inline if` share a single clean result type:
+
+```flurry
+use std.prelude.*;
+
+unsafe fn fma_or_fallback(a: f32, b: f32, c: f32) -> f32 {
+    inline if build.target.arch == .x86_64 and (build.target.features.get(.fma) matches true?) {
+        Inst.fma'intrinsic(a, b, c).as(f32)
+    } else {
+        a * b + c
+    }
+}
+```
+
+On targets with FMA support, the `inline if` lowers directly to the intrinsic node with output `f32`; on other targets, the intrinsic branch is eliminated at compile time and never reaches target validation.
+
+### Multi-Result Operations Using Aggregate Types
+
+The following pedagogical operation splits a `u64` into its low and high `u32` halves, with its protocol defining the result as `Tuple<u32, u32>` in `(low, high)` order:
 
 ```flurry
 ^intrinsic_enum
@@ -157,27 +271,94 @@ unsafe fn split_word(value: u64) -> Tuple<u32, u32> {
 }
 ```
 
-这说明结果接口可以是已经存在的聚合类型，不规定每个后端都支持该操作，也不为“多结果指令”增加另一套调用语法。
+This illustrates that multi-output instructions reuse existing aggregate types without adding special multi-return syntax. It does not mandate that every backend implement `WordInst.split_word`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Callers consume the aggregate return value with ordinary Flurry destructuring:
 
-Rust asm 用输出操作数及其寄存器约束描述结果；Zig asm 也在汇编表达式中描述输出。Flurry 的 intrinsic 接入以目标定义的操作标签和显式输出类型为接口。[Rust asm](https://doc.rust-lang.org/reference/inline-assembly.html#operand-type)、[Zig asm](https://ziglang.org/documentation/master/#Assembly)
+```flurry
+unsafe fn low_and_high_sum(value: u64) -> u64 {
+    let (low, high) = split_word(value);
+    low.as(u64) + high.as(u64)
+}
+```
 
-C/C++ 的 GNU extended asm 使用输出、输入和 clobber 列表；目标 intrinsic 函数还可以有预先声明的签名。Flurry 的开放输入不提供这样的统一函数签名检查，操作合法性由所选 pipeline 负责。[GNU extended asm](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html)
+Requesting an aggregate shape whose arity or element types violate `WordInst.split_word`'s protocol is rejected by target validation:
 
-## 运行时实现设计引导
+```flurry
+-- Rejected: `WordInst.split_word` specifies `Tuple<u32, u32>`, not a 3-tuple
+unsafe fn bad_split_aggregate(value: u64) -> Tuple<u32, u32, u32> {
+    WordInst.split_word'intrinsic(value).as(Tuple<u32, u32, u32>)
+}
+```
 
-实参求值先产生本次操作需要的输入。后端按照操作契约将其放入目标表示，并把输出交付为请求的类型。SSA 临时值、寄存器或临时存储均是表示选择；它们必须保留源程序的求值次数、数据依赖和资源关系。
+### Ordering Side-Effecting `void` Intrinsics Between Pure Expressions
 
-void 操作也必须保留自己的执行契约。对屏障而言，仅保留一个“返回 void”的占位节点不足以实现同步；对存储操作而言，删除结果不意味着可以删除写入。
+```flurry
+unsafe fn staged_barrier_example(a: f32, b: f32, c: f32, dst: *f32) -> f32 {
+    let first = Inst.fma'intrinsic(a, b, c).as(f32);
+    dst.* = first;
+    -- Synchronizes all participating threads before observing shared state
+    Inst.barrier'intrinsic(0u16);
+    Inst.fma'intrinsic(dst.*, b, c).as(f32)
+}
+```
 
-## 编译器实现引导
+Because `Inst.barrier'intrinsic(0u16)` returns `void`, the front end types it as `void` while keeping its exact sequential position between the store to `dst.*` and the subsequent read of `dst.*`. No generic pass may sink `dst.* = first` below the barrier or hoist the second load of `dst.*` above it.
 
-### 输出类型接入
+#### Interaction with Error Propagation and Resource Cleanup
+
+Because ordinary argument expressions inside `'intrinsic(...)` are elaborated under standard Flurry rules, error propagation (`!`), option propagation (`?`), and `Drop` cleanups work uniformly on argument subexpressions before the intrinsic runs:
+
+```flurry
+unsafe fn checked_fma_from_loader(
+    load: fn() -> !IoErr f32,
+    b: f32,
+    c: f32,
+) -> !IoErr f32 {
+    -- `load()!` propagates `IoErr` before `Inst.fma` is ever entered
+    Inst.fma'intrinsic(load()!, b, c).as(f32)
+}
+```
+
+If `load()` returns an error, execution exits early through `!` without executing `Inst.fma`.
+
+### Rejected Example: Invoking an Intrinsic Outside `unsafe`
+
+```flurry
+fn safe_caller_rejected(a: f32, b: f32, c: f32) -> f32 {
+    -- Compile error: intrinsic applications require an `unsafe` function or `unsafe { ... }` block
+    Inst.fma'intrinsic(a, b, c).as(f32)
+}
+```
+
+Even when the tag, operand count, and output type are all valid for the active target, omitting the `unsafe` boundary is rejected statically during front-end elaboration.
+
+---
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Rust `asm!` and Zig `asm`:** Rust's inline assembly describes results via explicit output operands (`out(reg) x`) and architecture register constraints; Zig's inline assembly similarly declares outputs and constraints inside the `asm` expression. Flurry instead uses nominally typed `^intrinsic_enum` tags with open operand lists and an explicit `.as(T)` output type contract. See [Rust Inline Assembly Operand Types](https://doc.rust-lang.org/reference/inline-assembly.html#operand-type) and [Zig Assembly](https://ziglang.org/documentation/master/#Assembly).
+- **C/C++ GNU extended `asm` and target intrinsics:** GNU extended `asm` communicates inputs, outputs, and destroyed registers/memory through output, input, and clobber lists, while vendor C/C++ intrinsic headers typically declare fixed-signature compiler builtins. Flurry's `'intrinsic(...)` intentionally leaves operand validation to the selected target pipeline rather than enforcing a single uniform front-end function signature table. See [GNU Extended Asm](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html).
+
+---
+
+## Runtime Implementation Design Guidance
+
+1. **Argument evaluation before operation execution:** All operand expressions are evaluated in source order before entering the target operation, preserving side effects, moves, and evaluation counts.
+2. **Backend representation lowering:** The backend maps evaluated operands into target registers, immediates, or temporary storage according to the operation's ABI/ISA contract, and delivers the result in the concrete representation of the requested output type `T` (or no value for `void`). Whether intermediate values live in SSA virtual registers, physical registers, or stack slots is a backend choice, provided source evaluation counts, data dependencies, and resource ownership are preserved.
+3. **Preserving `void` operational semantics:** A `void` intrinsic must still emit its full hardware effect. For a barrier, lowering to an empty "returns void" placeholder fails to synchronize threads; for a memory store intrinsic, discarding the `void` result must never discard the memory write.
+
+---
+
+## Compiler Implementation Guidance
+
+### Output-Type Elaboration
+
+The front end recognizes `intrinsic_application.as(T)` as a single combined elaboration form before defaulting standalone calls to `void`:
 
 ```text
 elaborate_intrinsic(expression):
-    if expression directly supplies as(T) to an intrinsic call:
+    if expression directly supplies .as(T) to an intrinsic call:
         output = check_type_expression(T)
         call = that intrinsic call
     else:
@@ -190,24 +371,71 @@ elaborate_intrinsic(expression):
     return Intrinsic(tag, inputs, output, source_origin)
 ```
 
-识别此组合时保留普通分组括号的表达式范围。只有直接提供给该调用的输出指定被写入节点；经变量读取或普通函数调用产生的外围期望不能事后改写它。
+Key front-end implementation rules:
 
-内部 Intrinsic 节点至少保存标签身份、实际输入、输出类型和来源。它不伪装成具有通用固定形参表的普通函数调用。
+- **Grouping preservation:** Ordinary parenthesized grouping preserves expression boundaries; only an `.as(T)` attached directly to the intrinsic call supplies its `output` type. Downstream variable annotations, return types, or argument expectations never retroactively rewrite `output`.
+- **Dedicated IR node:** The internal `Intrinsic` node records at minimum the resolved nominal `tag` identity, the elaborated `inputs` in source order, the explicit `output` type (`T` or `void`), and the `source_origin` span (covering both the call and any attached `.as`). It must not masquerade as an ordinary call to a fixed-parameter function.
 
-### 目标验证
+### Five-Stage Target Validation
 
-对每个实际需要的节点：
+For every reachable `Intrinsic` node in a target instance, the pipeline performs five mandatory checks:
 
-1. 按标签身份定位目标操作描述；没有支持项即报告错误。
-2. 验证操作数数量、类别、立即数限制、表示与目标能力。
-3. 验证输出要求，包括 void 是否适用、聚合分量及其交付顺序。
-4. 检查操作的控制、内存和其他目标约束。
-5. 为通过的节点生成已知语义的目标 IR 或代码。
+1. **Tag lookup:** Locate the target operation specification by nominal enum/variant identity; emit a compile error if unsupported.
+2. **Operand validation:** Verify operand count, value vs. compile-time immediate categories, immediate bounds, concrete representations, and required target CPU/GPU features.
+3. **Output validation:** Verify that the requested `output` type matches the operation's protocol—including whether `void` is permitted, and for aggregate outputs, that all component types and ordering match.
+4. **Control, memory, and target constraints:** Validate synchronization scopes, address-space qualifiers, alignment constraints, and control-flow restrictions.
+5. **Lowering:** Replace the validated node with target IR or machine instructions carrying explicit behavioral semantics.
 
-节点通过验证前，通用优化保留未知行为；验证失败不得生成一个任意常量或空操作作为成功替代。
+Before a node passes target validation, generic optimization passes must treat its behavior as completely opaque. If validation fails, the compiler must report an error and abort delivery—never silently lower an invalid intrinsic to a dummy constant or `nop`.
 
-### 成本与诊断
+#### Backend Author Validation Checklist
 
-对固定节点集合，接入成本按实参表达式规模计，标签查找可索引化；每种操作的验证成本由其规则决定。类型求值与后端求解不应被记成常数时间。
+When implementing target validation for a new `^intrinsic_enum` family inside a backend pipeline, verify every item in this checklist:
 
-诊断至少区分缺少输出指定导致的外围类型不符、未知标签、非法输入和不支持的输出表示。指向原调用及其 as，不能只报告内部节点编号。
+1. **Nominal identity check:** Match against the canonical enum definition ID and variant ID—never compare raw variant names as strings.
+2. **Arity and category check:** Confirm exact operand count and distinguish runtime value operands from required compile-time immediate operands (rejecting runtime variables where an ISA instruction demands a constant immediate).
+3. **Immediate bounds check:** Validate signedness, alignment, and bit-width limits of every compile-time immediate before emitting target IR.
+4. **Output representation check:** Confirm the exact `.as(T)` type (or `void`), including tuple component types, ordering, and ABI layout for multi-result aggregates.
+5. **Target feature and scope check:** Confirm that every required ISA extension (e.g., `avx2`, `fma`, `sm_80`) is active in the target configuration and that synchronization scopes are valid in the current execution model.
+6. **Behavioral summary attachment:** Attach precise memory, control, synchronization, and numerical-purity metadata before exposing the lowered operation to downstream target optimizers.
+
+### Complexity and Diagnostics
+
+- For a fixed set of intrinsic nodes, front-end elaboration cost scales with operand expression size, and tag resolution can be table-indexed. Per-operation target validation cost depends on the specific instruction rules; type evaluation and backend constraint solving should not be assumed constant time.
+- Diagnostics must clearly distinguish at least four failure modes:
+  1. Type mismatch caused by an omitted `.as(T)` (defaulting to `void`);
+  2. Unknown or unsupported operation tag on the selected target pipeline;
+  3. Invalid operand count, category, or representation;
+  4. Unsupported requested output type or representation.
+- Every diagnostic must point directly to the source span of the `'intrinsic(...)` call and its `.as(T)` specifier—never expose raw internal IR node indices alone.
+
+#### Diagnostic Ownership and Provenance Table
+
+| Failure Mode | Owning Compiler Phase | Required Primary Span | Required Secondary Context |
+|---|---|---|---|
+| **Missing `unsafe` context** | Front-end elaboration | `'intrinsic(...)` application | Enclosing safe function or block header |
+| **Omitted `.as(T)` in value context** | Front-end type checking | `'intrinsic(...)` application | Expected type site (variable annotation, return type, or callee parameter) |
+| **Unknown `^intrinsic_enum` tag** | Target pipeline validation | Operation tag expression (`Inst.foo`) | Active pipeline / target identifier |
+| **Wrong operand count or non-immediate** | Target pipeline validation | Argument list or offending argument span | Operation's documented operand signature |
+| **Unsupported `.as(T)` representation** | Target pipeline validation | Attached `.as(T)` type expression | Operation's supported output type(s) on the active target |
+| **Missing hardware feature flag** | Target pipeline validation | `'intrinsic(...)` application | Required target feature (e.g., `avx2`, `fma`) and active target config |
+
+Example diagnostic rendering for a missing `.as(T)` versus an unsupported target output type:
+
+```text
+-- Case 1: Front-end type mismatch from omitted `.as(f32)`
+error[type-mismatch]: expected `f32`, found `void`
+  --> src/math.fl:12:22
+   |
+12 |     let result: f32 = Inst.fma'intrinsic(a, b, c);
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^ intrinsic call without `.as(T)` has type `void`
+   help: attach `.as(f32)` directly to the intrinsic call to request an `f32` output
+
+-- Case 2: Target validation failure from unsupported `.as(u32)`
+error[target-intrinsic]: operation `Inst.fma` cannot deliver output representation `u32`
+  --> src/math.fl:18:35
+   |
+18 |     Inst.fma'intrinsic(a, b, c).as(u32)
+   |     ---------------------------    ^^^ unsupported output type on target `x86_64`
+   note: `Inst.fma` supports scalar `f32` or `f64` outputs; use `.as(f32).as(u32)` for a post-op cast
+```

@@ -4,7 +4,7 @@
 
 ## 声明一次，更新局部
 
-[计算器](../../tmp/demos/calculator/src/layout/mod.fl)用同一个投影生成首次显示和后续文字。下面截取结果区的核心写法，省略了运动属性。
+[计算器](../../demos/silver/calculator/src/layout/mod.fl)用同一个投影生成首次显示和后续文字。下面截取结果区的核心写法，省略了运动属性。
 
 ```flurry
 scope.text(Change.display, label {
@@ -21,7 +21,7 @@ scope.text(Change.display, label {
 
 ## 控件与消息
 
-[播放器](../../tmp/demos/player/src/main.fl)把定位命令和时间轴声明在一起。
+[播放器](../../demos/silver/player/src/main.fl)把定位命令和时间轴声明在一起。
 
 ```flurry
 let timeline = slider { 0.0f32, width: 960px, height: 20px }#;
@@ -55,7 +55,7 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
 
 `present_fixed` 要求根容器和 `fixed.group` 的容器为空且未绑定。每层的元组长度和对应组件种类在特化时校验。框架用 `inline for` 展开每个固定位置，直接向场景挂载或就地更新。声明中的临时 UiNode 随挂载消费，固定兄弟节点无需收集进 Vec。句柄保存绑定代次，通过 `current(app)` 查询当前节点，卸载后返回 null。请勿跨帧缓存裸 NodeId。
 
-[计算器根布局](../../tmp/demos/calculator/src/layout/mod.fl)把显示区、历史、分隔线和键盘放在同一个元组里。用 `fixed.subtree<.history>(...)` 可以让固定槽位承载动态子树，历史内部的 branch 和 each 继续按自身规则协调。组件在 `MountableView` 和 `MountedState` 指定同一个 `.H` 句柄元组类型，`init_slots` 初始化一次，`present_view` 负责挂载和刷新。刷新只更新场景，提交仍交给原调度器。构造局部绑定集时调用 `scope.fresh()` 保留刷新目标。仅在动态父组件需要一个完整 UiNode 时调用 `fixed.into_tree`，这条兼容路径会构造子节点 Vec。
+[计算器根布局](../../demos/silver/calculator/src/layout/mod.fl)把显示区、历史、分隔线和键盘放在同一个元组里。用 `fixed.subtree<.history>(...)` 可以让固定槽位承载动态子树，历史内部的 branch 和 each 继续按自身规则协调。组件在 `MountableView` 和 `MountedState` 指定同一个 `.H` 句柄元组类型，`init_slots` 初始化一次，`present_view` 负责挂载和刷新。刷新只更新场景，提交仍交给原调度器。构造局部绑定集时调用 `scope.fresh()` 保留刷新目标。仅在动态父组件需要一个完整 UiNode 时调用 `fixed.into_tree`，这条兼容路径会构造子节点 Vec。
 
 ## 动态集合
 
@@ -63,7 +63,7 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
 
 `each(count, key, build)` 在父节点下按 u64 键匹配。重复键在修改场景前返回 `GuiErr.DuplicateKey`。移动保留场景节点、焦点和合成轨道。组件种类改变时重新挂载。计算器历史以记录序号为键，数值相同的记录仍各自独立。
 
-[CSV 视口](../../tmp/demos/csv_editor/src/editor/layout.fl)用 `scope.cell` 按行优先顺序登记可见槽。调用 `scope.virtual_grid` 消费数据源的失效队列，`invalidate_effect` 只更新视觉属性。异步取数应保留发起时的 GridCell，完成后在同一视口调用 `current` 核对代次。视口离开后再返回同一地址也会拒绝旧结果。
+[CSV 视口](../../demos/silver/csv_editor/src/editor/layout.fl)用 `scope.cell` 按行优先顺序登记可见槽。调用 `scope.virtual_grid` 消费数据源的失效队列，`invalidate_effect` 只更新视觉属性。异步取数应保留发起时的 GridCell，完成后在同一视口调用 `current` 核对代次。视口离开后再返回同一地址也会拒绝旧结果。
 
 ## 实现边界
 
@@ -73,13 +73,13 @@ slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
 
 ## 验证
 
-从仓库根目录运行 `luna test packages/silver_gui`、`luna test tmp/demos/calculator` 和 `luna test tmp/demos/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性、四类错误属性，以及句柄元组的正序、错序和长度不匹配用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
+从仓库根目录运行 `luna test packages/silver_gui`、`luna test demos/silver/calculator` 和 `luna test demos/silver/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性、四类错误属性，以及句柄元组的正序、错序和长度不匹配用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
 
 运行 release 版 `csv_editor --bench` 可分别读取数据源和 GUI 时间，单位为微秒。基准断言每次单格编辑只刷新一个源单元格，滚动和编辑不增加布局次数和已分配场景槽位。
 
 ## 自绘画布
 
-[SVG Viewer](../../tmp/demos/svg_viewer/src/viewer.fl) 演示了如何让同一个模型实现
+[SVG Viewer](../../demos/silver/svg_viewer/src/viewer.fl) 演示了如何让同一个模型实现
 `Component` 与 `CanvasView`。在 `view` 中声明一个有唯一 tag 和不透明纯色背景的
 `canvas`，将 tag 传给 `CanvasConfig`。`CanvasSurface.run` 处理窗口事件、帧就绪和尺寸变化。
 离屏测试使用 `CanvasSurface.new`、`input` 和 `draw`。

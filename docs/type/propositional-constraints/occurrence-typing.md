@@ -1,33 +1,59 @@
-# 出现位置与分支事实
+# Occurrence Typing and Branch Facts
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/propositional-constraints/occurrence-typing.md)
 
-同一个值在不同分支中可以有不同的已知性质。成功匹配之后，程序可以使用该模式提供的信息；离开分支时，这些信息不能无条件保留。
+## Introduction
 
-类型汇合与事实汇合需要分别处理：结果类型可以汇合为 Any，而每条操作仍需要它所在路径上的依据。这种按出现位置细化类型的思路来源于 occurrence typing（又称 flow-sensitive typing），最初由 Typed Racket 系统化提出，用于在不改变类型声明的前提下利用控制流信息提供更精确的类型约束。
+A single variable or type parameter can carry different known properties along different control-flow paths. After a successful pattern match or a checked branch condition, the code inside that branch may rely on the facts established by the test; once control leaves the branch, those path-local facts cannot persist unconditionally.
 
-## 语法
+In Flurry, **type joining** and **fact joining** are handled separately: the result type of a branching expression may join to a common type (or `Any`), while every operation inside each arm still requires sound proof evidence valid along its own path. This path-sensitive refinement model draws on *occurrence typing* (also known as flow-sensitive typing, systematized by Typed Racket), enabling control-flow checks to refine type and constraint knowledge without requiring redundant type declarations or casts.
 
-~~~text
+## Syntax
+
+The primary branch-fact entry points combine Boolean pattern predicates and conditional statements:
+
+```text
 bool_matches -> expr matches pattern
 if_statement -> if expr block (else (block | if_statement))?
-~~~
+```
 
-这是布尔条件相关片段；完整 if、模式条件与 inline 形式见[控制流](../../control-flow/basic.md)及[inline](../../comptime/inlining-comptime-code.md)。
+These productions cover the Boolean condition fragment. Complete conditional, pattern-conditional (`if ... is ... do`), and compile-time branching (`inline if`) syntax is specified in [Basic Control Flow](../../control-flow/basic.md) and [Inlining Comptime Code](../../comptime/inlining-comptime-code.md).
 
-## 正式定义
+## Formal Specification
 
-可提取的条件在对应路径提供正或负事实。模式成功还提供绑定；失败不生成成功绑定。任意 comptime bool 不保证可提取类型事实。
+### Admissible Conditions and Fact Extraction
 
-分支事实带有受检对象、绑定及作用域。退出分支后，只能保留所有可达前驱都支持的结论。一个分支建立字段存在，另一个分支没有该依据，不能在汇合后无条件使用字段。
+When control branches on a condition `C`:
 
-这不把任意可变运行时状态自动纳入精化。对象变化后事实是否仍有效，需要对应资源或验证契约支持。
+- **Extractable conditions**: If `C` lowers into admissible PTC formulas (such as pattern matches, equality/inequality tests on types or compile-time values, integer comparisons, or admissible `comptime predicate` calls), the true branch receives the positive fact `C` and the false branch receives the negative fact `not C`.
+- **Pattern bindings**: A successful pattern match contributes both the logical matching fact (`Matches(d, x, p)`) and the resulting local bindings for that branch. A failed pattern branch introduces the negated fact (`not Matches(d, x, p)`) and **never** introduces bindings from the failed pattern.
+- **Opaque `comptime bool` expressions**: An arbitrary compile-time `bool` expression does not automatically yield extractable type-level facts. If the compiler cannot extract a sound logical formula from `C`, both branches are checked without synthesizing speculative facts from `C`.
 
-## 常见示例
+### Lexical Scope, Activation Guards, and Join Points
 
-数组类型匹配在成功分支引入长度，并让该分支知道元素类型满足要求：
+Every branch fact is tagged with:
 
-~~~flurry
+1. The inspected subject's semantic identity;
+2. Any newly introduced bindings;
+3. The lexical/control-flow scope in which the fact was established.
+
+When multiple control-flow paths merge at a join point:
+
+- Only conclusions entailed by **every reachable predecessor** may survive past the join point.
+- If branch A establishes that `T` has field `x` while branch B establishes no such fact, code after the join point cannot unconditionally access `x`.
+- Conversely, if branch A proves a conclusion `P` via one derivation and branch B proves the *same* conclusion `P` via a different derivation, `P` holds across the join even though the syntactic fact sets of the two branches differ.
+
+### Boundary with Mutable Runtime State
+
+Occurrence typing in PTC does **not** automatically track arbitrary mutable runtime state into type-level refinements. Whether a fact about a runtime object remains valid after a mutation, alias write, or effectful call is governed by Flurry's resource-management and program-verification contracts rather than implicit PTC branch propagation.
+
+## Examples
+
+### Type Pattern Matching Introduces Scoped Bindings and Constraints
+
+Matching on a type parameter in an `inline if ... is do` expression binds `length` and refines the element type strictly inside the matching arm:
+
+```flurry
 pure comptime fn word_array_length(T: Type) -> ?usize {
     inline if T is do {
         Array<'u32, length> => length,
@@ -46,13 +72,22 @@ test {
         null => println("not a word array"),
     }
 }
-~~~
+```
 
-输出 `length: 3`、`not a word array`。`length` 仅在成功臂存在；它不是因为函数中出现过一次匹配就成为整个函数的绑定。
+Output:
 
-下面使用数值条件观察前提怎样随分支变化：
+```text
+length: 3
+not a word array
+```
 
-~~~flurry
+The binding `length` exists exclusively in the `Array<'u32, length>` arm; appearing in a match arm never promotes `length` to a function-wide binding, nor does the fallback `_` arm inherit the `u32` element-type fact.
+
+### Numeric Conditions Refine Preconditions Without Leaking Across Branches
+
+The next example shows how numeric branch conditions discharge downstream preconditions locally while preserving soundness after the join:
+
+```flurry
 pure comptime fn checked_positive(value: Integer) -> Integer
 where requires 0 < value
 {
@@ -72,24 +107,103 @@ test {
     const SECOND: usize = positive_or_one(-2).as(usize);
     println("positive values: {}, {}", FIRST, SECOND);
 }
-~~~
+```
 
-输出为 `positive values: 7, 1`。第一支用条件提供的 `value > 0` 证明调用前提，第二支用具体数值 `1` 证明。两支返回的值都为正，但不能在汇合后据此说原输入 value 为正：输入 `-2` 仍然是允许输入。
+Output: `positive values: 7, 1`.
 
-这也是绑定与事实需要一起保存作用域的原因。把第一支的正数事实泄漏给第二支，会错误接受本应缺少前提的调用。
+Trace of the proof obligations inside `positive_or_one`:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+| Branch | Active Branch Fact | Precondition of `checked_positive(...)` | Proof Basis |
+|---|---|---|---|
+| Then branch | `value > 0` | `0 < value` | Directly entailed by branch condition |
+| Else branch | `not (value > 0)` (i.e., `value <= 0`) | `0 < 1` | Directly entailed by concrete literal `1` |
+| After join | Neither `value > 0` nor `value <= 0` exclusively | Return value is positive, but `value` itself is unconstrained | Input `-2` remains a valid call |
 
-Rust 模式提供分支绑定，C/C++ 条件分支与 Zig 编译时分支也分别改变控制路径；Flurry 在准入条件上还提取 PTC 事实。普通布尔判断不会自动获得任意运行时精化能力。[Rust 模式](https://doc.rust-lang.org/reference/patterns.html)
+Both branches return a positive integer, yet after the `inline if` joins, the solver **must not** conclude that the input parameter `value` is positive—`positive_or_one(-2)` is a legal call.
 
-## 运行时实现设计引导
+### Rejected Cases: Fact Leakage and Non-Extractable Conditions
 
-静态路径事实可以消去或帮助优化，但必须对应实际控制流。不能以某个编译时未执行分支的局部假设优化另一运行时分支。
+#### 1. Branch Fact Must Not Leak Into Sibling Branch
 
-## 编译器实现引导
+```flurry
+pure comptime fn leaked_else(value: Integer) -> Integer {
+    inline if value > 0 {
+        checked_positive(value)
+    } else {
+        -- Rejected: in the else branch, value <= 0; the then-branch fact (value > 0) is inactive
+        checked_positive(value)
+    }
+}
+```
 
-编译器在进入分支时建立 activation guard，记录新事实及绑定；退出时恢复父环境。汇合通过各前驱的证明支持保留共同结论，而不是单纯取事实文本交集：不同证明也可能支持同一命题。
+Here the `else` branch has `value <= 0`, so `0 < value` fails (`NotEntailed` with counterexample `value = 0`). Keeping bindings and facts scoped together prevents facts learned inside the `then` branch from polluting the `else` branch.
 
-已知不可达路径只在有合法不可达依据时排除。学习子句保留 guard，缓存包含对象身份；回退需要恢复全部相关 theory 状态。
+#### 2. Post-Join Access Without Common Support
 
-验收包括正负分支、嵌套绑定、不可提取条件、不同证明支持共同结论和局部事实不得泄漏。
+```flurry
+pure comptime fn post_join_unproved(value: Integer) -> Integer {
+    let _ = inline if value > 0 {
+        checked_positive(value)
+    } else {
+        checked_positive(1)
+    };
+    -- Rejected: value > 0 holds only on one predecessor, not across the join
+    checked_positive(value)
+}
+```
+
+Even though the `inline if` expression produced a positive result on both paths, `value > 0` was established only in the first predecessor and is unavailable after the join.
+
+#### 3. Same Conclusion Supported by Distinct Proofs
+
+```flurry
+pure comptime fn clamp_positive(value: Integer) -> result: Integer
+where ensures 0 < result
+{
+    inline if value > 0 {
+        checked_positive(value)
+    } else {
+        checked_positive(1)
+    }
+}
+```
+
+Here the postcondition `0 < result` is valid across the join because every reachable predecessor independently entails `0 < result` (by `value > 0` in the `then` arm and by `0 < 1` in the `else` arm), even though the two arms do not share identical syntactic premise sets.
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Pattern matching (`match`, `if let`) introduces scoped bindings within arms, without general propositional fact extraction across arbitrary type/value predicates. See [Rust Patterns](https://doc.rust-lang.org/reference/patterns.html).
+- **C / C++**: Conditional statements and `if constexpr` select control paths and discarded template branches, without a unified propositional solver extracting branch facts.
+- **Zig**: Evaluates `comptime` conditionals directly during instantiation rather than extracting symbolic branch facts into a definition-time theorem prover.
+
+Flurry combines scoped pattern bindings with PTC fact extraction on admissible conditions, while keeping ordinary runtime Boolean tests cleanly separated from arbitrary mutable-state refinement.
+
+## Runtime Implementation Guidance
+
+- **Control-flow fidelity**: Static path facts may be erased after checking or leveraged for sound lowering optimizations, provided every optimization corresponds to actual control flow executed at runtime.
+- **No cross-path speculation**: A local assumption valid only inside a compile-time-pruned or sibling branch must never be applied to optimize a different runtime branch.
+
+## Compiler Implementation Guidance
+
+### Activation Guards and Backtracking
+
+1. **Entering a branch**: Allocate a fresh **activation guard** `g` in the solver, attach all newly extracted facts and pattern bindings under `g`, and push a decision/scope frame.
+2. **Checking the branch body**: Any conflict clause learned while `g` is active retains `g` as a guard literal (`g => learned_clause`).
+3. **Exiting the branch**: Pop the scope frame and deactivate `g`. Deactivating `g` disables all branch-local assumptions and guarded clauses without forcing the solver to discard globally valid lemmas learned at outer levels.
+4. **Backtracking consistency**: Restoring the parent environment must roll back **all** participating theory solvers (`EUF`, `TYPE`, `INT`, `SEQ`, `ROW`, `BV`, `TRAIT`, `LAYOUT`, `PRED`) together.
+
+### Join-Point Semantics and Unreachable Arms
+
+- **Semantic join, not syntactic intersection**: At a join point, retain conclusions provably entailed by all reachable predecessors rather than intersecting raw syntactic fact lists. Distinct proof trees can establish the same shared conclusion.
+- **Unreachable paths**: A predecessor branch may be excluded from a join *only* when the solver has a sound proof of unreachability (i.e., the predecessor's path condition is provably inconsistent with `Γ`). An `Unknown` status never marks a path unreachable.
+- **Cache keying**: Fact and query caches must include subject identity and active guard/scope identity so that cached results never escape their defining branch.
+
+### Acceptance Criteria
+
+Verification of occurrence typing must cover at least:
+
+- Positive and negative branch extraction;
+- Nested pattern bindings and shadowed/scoped names;
+- Non-extractable `comptime bool` conditions (must not synthesize spurious facts);
+- Distinct proofs supporting a shared post-join conclusion;
+- Strict prevention of local fact leakage across sibling branches or past join points.

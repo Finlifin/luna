@@ -1,71 +1,198 @@
-# Proposal 0011 — Luna Agent 友好 CLI、语义查询、测试输出与原生 MCP 服务端
+# Proposal 0011 — Agent-Friendly Luna CLI, Semantic Queries, Test Rendering, and Native MCP Server
 
-2026-12-13 · 分阶段实现 · 面向纯 FCU 架构的 `luna` 单二进制工具链，配套 [FL3 链接名](0009-symbol-mangling.md) 与 [原生调试符号](0010-debug-information.md)。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0011-luna-agent-cli-and-mcp.md)
 
-**当前范围**　本提案定义 `luna` 作为人类开发者与 AI Coding Agent 共用工具链的统一输出契约、结构化诊断格式、新版 `luna test` 渲染规范、虚拟文件覆盖、语义查询与检视子命令（`outline`、`query`、`inspect`、`expand`、`dump` 切片、`explain`、`eval`、`refactor`），以及原生 stdio MCP 服务端（`luna mcp`）。全部能力建立在现有纯 FCU 编译管线（`Fcu`、`SemanticPool`、`DenseDeclTable`、`FnVerificationSummary`、零拷贝 `.flimg` 镜像、`fcu_iir`）与 `anar::WorkspaceAnalyzer` 之上，不引入平行前端，也不恢复已退役的旧 NIR 管线。
+2026-12-13 · Phased implementation · Built for the pure-FCU `luna` single-binary toolchain, complementing [FL3 symbol mangling](0009-symbol-mangling.md) and [native debug information](0010-debug-information.md).
 
----
-
-## 1. 动机与设计原则
-
-### 1.1 为什么 Flurry 特别需要语义级 Agent 工具链
-
-与 C、Rust 或 Python 不同，Flurry 是一门设计高度统一的新系统级语言，**不在主流大语言模型的预训练语料中**。如果只提供传统面向人类终端的编译输出，Agent 在编写、修改和调试 Flurry 代码时会反复撞上五类结构性盲区：
-
-1. **语言惯例与语法边界**：Flurry 没有 `Option` / `Result` 枚举（而是语言原生的可选类型 `?T` 与错误结果 `!E T`）；路径统一使用点分隔（`std.mem.Allocator`）而非 `::`；错误类型以 `Err` 结尾且变体为 `PascalCase`。靠经验盲猜极易触发大量无谓试错。
-2. **两相编译（Comptime / Runtime）语义**：同一类型可同时存在 runtime trait 与 `pure comptime trait`，协议 trait 采用单 trait `^attrs.comptime_phase` 两相策略（`impl` 与 `comptime impl` 分立）；comptime 方法使用值引用语义而不存在 comptime 指针。纯文本 grep 无法区分某方法在当前上下文属于哪一阶段。
-3. **运行时依赖类型与 Allocator 范式**：分配型容器通过可选默认类型参数与 `quote .allocator: lift *A = std.mem.DefaultAllocator.default` 携带 allocator，默认分配器借助 `DecideAllocErr(allocator)` 消去 `AllocErr`，自定义分配器保留 `![AllocErr]` 并生成独立环境交付计划。签名和错误行会随实参身份变化，必须由编译器直接回答推导结果。
-4. **错误行与代数效应行**：错误行按标签身份去重合并，效应行保留 scoped labels 的重复次序与 handler 路由。调用点实际未处理的错误和效应，以及隐式 direct-passing 供应来源，无法从单文件字面推导。
-5. **仿射资源 `Once` 与静态验证**：部分移出、重新初始化、失败路径清理、Drop 责任转移与内存视图可达性由 FCU 验证器判定。Agent 需要直接观测函数级验证摘要，而不是在冗长报错中猜测哪个字段已被消耗。
-
-同时，`luna test` 历史上沿用了内部调试用的 S-expression 输出（`(test-results ...)` / `(test-inventory ...)`），既不利于人类在终端快速定位失败用例，又迫使自动化工具额外编写非标准 S-expr 解析器。统一升级测试输出与诊断协议势在必行。
-
-### 1.2 核心设计原则
-
-- **有界输出（Bounded Output）**：面向 Agent 的诊断、大纲、符号搜索、引用查询、宏展开与 IR dump 均支持显式预算上限（`--max-diagnostics`、`--max-items`、`--max-results`、`--max-lines`）。触发截断时必须显式返回截断标记（`truncated: true`）与计数（`truncated_count` 或 `total_*`），绝不静默丢弃信息，也避免数万行原始 IR 淹没上下文窗口。
-- **严格的流分离（stdout / stderr Separation）**：`stdout` 只承载命令主结果或协议消息（结构化 JSON/JSONL、Flurry 大纲、测试报告、MCP NDJSON 帧）；运行期日志、内部跟踪、进度与非结构化错误提示统一输出至 `stderr`。任何情况下不得向 `stdout` 写入杂乱日志破坏机器解析。
-- **单引擎服务三端（LSP + CLI + MCP）**：`luna lsp`、`luna query/outline/inspect/refactor` 与 `luna mcp` 共享同一套语义后端——即 `anar::WorkspaceAnalyzer` 实时索引与纯 FCU 编译器（`fcu_driver` / `fcu` / `fcu_elab` / `fcu_verify` / `.flimg`）。语义查询先读内存热状态与 FCU 产物，必要时优雅降级并明确标注结果来源（`fcu_elab` vs `hir_fallback`），杜绝“三套前端各自为政”。
-- **零污染试探（Zero-Pollution Speculation）**：通过虚拟文件覆盖（`--overlay` / `--overlay-json`）与隔离临时求值（`luna eval`），允许 Agent 在不改动磁盘真实工作区的前提下验证候选补丁、查询修改后的类型或运行单步表达式求值。
-- **确定性与可复现性**：所有结构化输出按稳定键排序（文件路径、源码位置、规范符号名），行列坐标统一为 **1-based**（与编译器诊断一致），并显式携带 `schema_version` 以便演进。
+**Current Scope.** This proposal specifies the unified output contract, structured diagnostic schema, modernized `luna test` renderer, virtual file overlays, semantic query and inspection subcommands (`outline`, `query`, `inspect`, `expand`, sliced `dump`, `explain`, `eval`, `refactor`), and native stdio MCP server (`luna mcp`) that allow `luna` to serve human developers and AI coding agents through a single toolchain binary. Every capability builds directly on the existing pure-FCU compilation pipeline (`Fcu`, `SemanticPool`, `DenseDeclTable`, `FnVerificationSummary`, zero-copy `.flimg` package images, and `fcu_iir`) together with `anar::WorkspaceAnalyzer`. No parallel frontend is introduced, and the retired legacy NIR pipeline is not restored.
 
 ---
 
-## 2. 统一输出与执行契约
+## 1. Motivation and Design Principles
 
-### 2.1 全局输出控制选项
+### 1.1 Why Flurry Requires a Semantic-Level Agent Toolchain
 
-以下选项作为统一契约接入 `check`、`build`、`test`、`explain` 及各语义查询子命令（各命令按自身性质支持其中适用的子集）：
+Flurry is a newly designed systems programming language with an unusually cohesive set of static and compile-time mechanisms, and it is **not represented in the pretraining corpora of mainstream large language models**. Relying solely on traditional human-oriented terminal output forces coding agents to operate by textual heuristics and trial-and-error across five structural blind spots that plain text search cannot resolve:
 
-| 选项 | 取值与默认 | 行为契约 |
+1. **Language Conventions and Syntactic Boundaries**
+   Flurry does not provide `Option` or `Result` standard-library enums; instead it uses language-native optional types `?T` and error-qualified types `!E T` / `![E1, E2] T` (see [Error Handling](../algebraic-effect-and-delimited-continuation/error-handling.md)). All module and item paths are dot-separated (`std.mem.Allocator`) rather than double-colon-separated. Error types are declared with `enum` in `PascalCase` ending with `Err` and `PascalCase` variants (for example `enum AllocErr { OutOfMemory, InvalidLayout, }`), whereas ordinary enum variants use `snake_case`. Generic parameters on `struct`, `enum`, `trait`, and ordinary `fn` declarations live in `where` clauses rather than angle-bracket declaration headers. Without direct access to compiler explanations, outlines, and machine-applicable diagnostics, an agent guessing from prior habits incurs repeated syntax and resolution round trips.
+
+   ```flurry
+   -- Idiomatic Flurry: dot-separated paths, native ?T and !E T, enum *Err with PascalCase variants
+   use std.mem.Allocator;
+
+   pub enum ParseErr {
+       UnexpectedEof,
+       InvalidDigit,
+   }
+
+   pub fn parse_first_digit(input: str) -> !ParseErr ?u8 {
+       if input.len() == 0 {
+           return error ParseErr.UnexpectedEof;
+       }
+       -- Native optional return without wrapper enum constructors
+       let ch: u8 = input.byte_at(0);
+       if ch >= 48 and ch <= 57 {
+           ch - 48
+       } else {
+           null
+       }
+   }
+   ```
+
+2. **Two-Phase Compilation (`comptime` vs. `runtime`) Semantics**
+   In Flurry, the same type can participate in both runtime and compile-time contexts (see [Two-Level Type System](../type/2-level-type.md)). User-invoked operations such as equality or hashing may be provided separately by a runtime `trait` and a `pure comptime trait`, with compile-time contexts preferring the latter without adding `comptime_` prefixes. Compiler protocol traits (such as pattern views or variadic collectors) use a single-trait two-phase strategy: comptime-phase members are marked with `^attrs.comptime_phase`, fulfilled by `impl` for runtime and `comptime impl` for compile time. Moreover, compile-time execution has **no pointers**—`comptime` methods operate on value-reference `self` semantics rather than `*self`. Lexical grep over source files cannot tell whether a method call resolves to an inherent `impl`, a runtime trait `impl`, or a `comptime impl`, nor why a trait bound fails in only one phase.
+
+   ```flurry
+   -- Two-phase protocol pattern: compiler selects the phase based on call context
+   pub trait PatternView {
+       fn match_len(self) -> usize;
+
+       ^attrs.comptime_phase
+       pure comptime fn match_len(self) -> usize;
+   }
+   ```
+
+3. **Runtime-Dependent Types and the Allocator Paradigm**
+   Allocating containers such as `Box`, `Vec`, and `String` carry their allocator through optional default type parameters and `quote` runtime-dependent parameters (see [Runtime-Dependent Types](../type/runtime-dependent-type.md)):
+
+   ```flurry
+   pub struct Buffer
+   where
+       T,
+       .A: Type = std.mem.DefaultAllocator,
+       requires A :- std.mem.Allocator,
+       quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+   {
+       ptr: *T,
+       len: usize,
+       cap: usize,
+   }
+   ```
+
+   Under this paradigm, the default global allocator incurs zero per-instance storage overhead and eliminates `AllocErr` from the error row via `std.mem.DecideAllocErr(allocator)` (reducing `!DecideAllocErr(allocator) T` to `![] T`, i.e., `T`, with `builtin.control.runtime_abort()` on OOM). A custom allocator carries a distinct runtime identity `std.mem.Id<allocator>`, retains `![AllocErr]`, and synthesizes an environment delivery plan for methods and `Drop`. Because the effective return error row and implicit arguments depend on the compile-time identity of the supplied allocator expression, only the compiler's elaboration engine can answer what signature and error row apply at a specific call site.
+
+4. **Error Rows and Algebraic Effect Rows**
+   Error rows deduplicate and merge labels by identity (set-like), whereas algebraic effect rows preserve scoped-label multiplicity and handler routing order (see [Rows](../type/rows.md) and [Direct Passing](../algebraic-effect-and-delimited-continuation/direct-passing.md)). At any given call site, knowing which errors remain unhandled, which effects remain open, and which `implicit` / direct-passing capabilities are supplied from enclosing scopes cannot be reconstructed reliably from a single file's raw text.
+
+   ```flurry
+   pub enum IoErr {
+       BrokenPipe,
+       UnexpectedEof,
+   }
+
+   pub effect log(msg: str) -> void;
+
+   pub fn emit_packet(payload: str) -> #log !IoErr usize {
+       log(payload)#;
+       if payload.len() == 0 {
+           return error IoErr.UnexpectedEof;
+       }
+       payload.len()
+   }
+
+   pub fn run_logged(payload: str) -> usize {
+       -- Effect handler eliminates #log; error handler eliminates !IoErr
+       emit_packet(payload)# {
+           log(msg) => resume,
+       }! {
+           IoErr.BrokenPipe => 0usize,
+           IoErr.UnexpectedEof => 0usize,
+       }
+   }
+   ```
+
+5. **Affine Resources (`Once`) and Static Verification**
+   Initialization tracking, affine move semantics (`Once`), partial field moves, re-initialization, failure-path cleanup, `Drop` responsibility transfer, memory effects, and reachability views are enforced by the FCU verification layer (see [Once, Clone, and Copy](../resource-management/once-clone-copy.md), [Memory Views](../resource-management/memory-views.md), and [Proposal 0012](0012-ho-dosl-nir-verification.md)). When verification rejects a function with an `E7xxx` diagnostic, an agent needs direct structured access to the function-level verification summary (`FnVerificationSummary`)—which bindings are moved, partially moved, or dropped, which memory effects were inferred, and what purity/safety tier applies—rather than inferring state transitions from prose alone.
+
+   ```flurry
+   pub struct Handle {
+       fd: i32,
+   }
+
+   pub struct Session {
+       primary: Handle,
+       backup: Handle,
+   }
+
+   pub fn split_session(s: Session) -> Handle {
+       -- Moves `s.primary` out; `s` is now partially moved
+       let taken = s.primary;
+       -- Only the remaining live field `s.backup` may still be moved or dropped;
+       -- passing whole `s` here triggers an E7xxx partial-move verification error
+       taken
+   }
+   ```
+
+In addition, `luna test` historically emitted an internal debugging S-expression format (`(test-results ...)` and `(test-inventory ...)`). That format made terminal failure triage slow for human developers and forced external automation to maintain bespoke S-expression parsers. Standardizing test rendering alongside structured diagnostics removes that impedance mismatch for both audiences.
+
+### 1.2 Core Design Principles
+
+Every CLI subcommand, output mode, and MCP tool in this proposal adheres to five architectural invariants:
+
+- **Bounded Output.** Diagnostics, API outlines, symbol searches, reference queries, macro expansions, and IR dumps all accept explicit budget limits (`--max-diagnostics`, `--max-items`, `--max-results`, `--max-lines`). Whenever truncation occurs, the response MUST surface explicit truncation metadata (`truncated: true` and `truncated_count` or `total_*` in structured modes, and an explicit truncation footer in text/Flurry modes). Information is never silently dropped, and unbounded dumps cannot accidentally overflow an agent's context window.
+- **Strict Stream Separation (`stdout` vs. `stderr`).** `stdout` is reserved exclusively for the primary command payload or wire protocol frames (structured JSON/JSONL, Flurry outlines, test reports, or MCP NDJSON messages). Runtime trace logs, cache diagnostics, progress indicators, and unstructured internal warnings go strictly to `stderr`. Machine consumers MUST be able to parse `stdout` directly without stripping log prefixes.
+- **Single Engine Serving Three Surfaces (LSP + CLI + MCP).** `luna lsp`, `luna query`/`outline`/`inspect`/`refactor`, and `luna mcp` share the same semantic backend: the live in-memory `anar::WorkspaceAnalyzer` index and the pure-FCU compiler (`fcu_driver`, `fcu`, `fcu_elab`, `fcu_verify`, and `.flimg` package images). Semantic queries read hot in-memory state and FCU artifacts first; whenever syntax or incomplete-edit errors prevent full FCU elaboration, queries degrade gracefully and explicitly disclose provenance (`"fcu_elab"` vs. `"hir_fallback"`). There is never a split-brain second frontend.
+- **Zero-Pollution Speculation.** Virtual file overlays (`--overlay` / `--overlay-json`) and isolated temporary evaluation (`luna eval`) let agents type-check candidate edits, inspect modified outlines, query types on hypothetical code, or evaluate compile-time/layout expressions without mutating any file in the real workspace on disk.
+- **Determinism and Reproducibility.** All structured lists are sorted by stable keys (canonical file path, source span start, qualified symbol name). Line and column coordinates are uniformly **1-based** across CLI and MCP (matching human diagnostics), and every JSON envelope carries an explicit `schema_version` integer to support forward-compatible evolution.
+
+---
+
+## 2. Unified Output and Execution Contract
+
+### 2.1 Global Output Control Options
+
+The following flags form the shared CLI contract integrated into `check`, `build`, `test`, `explain`, and the semantic query/inspection subcommands (each subcommand supports the subset relevant to its output domain):
+
+| Option | Values and Default | Behavioral Contract |
 |---|---|---|
-| `--format <fmt>` | `text` \| `json` \| `jsonl` \| `concise`（默认 `text`；`metadata` 保持默认 `json`；`outline`/`expand` 支持 `flurry` \| `json`） | 控制 `stdout` 主输出格式。选择 `json` 或 `jsonl` 时自动隐式禁用 ANSI 转义序列 |
-| `--max-diagnostics <N>` | 正整数（不设则按命令默认上限或全量） | 限制输出的诊断条数；超出条目被裁剪并记录到 `truncated_count`（仍计入真实的 `error_count` / `warning_count`） |
-| `--no-ansi` | 布尔开关 | 禁用所有 ANSI 颜色与终端样式。当环境变量 `NO_COLOR` 存在或目标流不是 TTY 时同样自动关闭着色 |
-| `--quiet` | 布尔开关 | 抑制非错误提示与冗余进度，仅保留必要结果或错误摘要 |
+| `--format <fmt>` | `text` \| `json` \| `jsonl` \| `concise` (default `text`; `metadata` retains default `json`; `outline` and `expand` support `flurry` \| `json`) | Selects the primary `stdout` output representation. Selecting `json` or `jsonl` implicitly disables all ANSI escape sequences regardless of TTY status. |
+| `--max-diagnostics <N>` | Positive integer (when omitted, uses command default or full set) | Caps the number of emitted diagnostics. Omitted entries are counted in `truncated_count`, while `error_count` and `warning_count` ALWAYS reflect the true untruncated totals. |
+| `--no-ansi` | Boolean flag | Disables all ANSI color and terminal styling. Automatically implied whenever the `NO_COLOR` environment variable is present or the target stream is not a TTY. |
+| `--quiet` | Boolean flag | Suppresses non-error informational notices and redundant progress output, retaining only essential results or error summaries. |
 
-### 2.2 错误码分区与阶段映射
+**Subcommand Format Matrix:**
 
-沿用 `compiler/diagnostic/src/lib.rs` 中已确立的错误码基址，诊断格式化前缀由级别决定（`Error`/`Note`/`Help` 使用 `E`，`Warning` 使用 `W`，后接 4 位十进制编号，如 `E6012`、`W4001`）：
+| Subcommand | Supported `--format` Values | Default | Supports `--max-diagnostics` | Supports `--overlay` / `--overlay-json` |
+|---|---|---|---|---|
+| `luna check` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes | Yes |
+| `luna build` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes | No (disk build) |
+| `luna test` | `text` \| `json` \| `jsonl` \| `concise` | `text` | Yes (compile failures) | No (disk test target) |
+| `luna outline` | `flurry` \| `json` | `flurry` | N/A (uses `--max-items`) | Yes |
+| `luna query *` | `text` \| `json` | `text` | N/A (uses `--max-results` where applicable) | Yes |
+| `luna inspect *` | `text` \| `json` | `text` | Yes (verify diagnostics) | Yes |
+| `luna expand` | `flurry` \| `json` | `flurry` | Yes (expansion `E3xxx`) | Yes |
+| `luna dump` | Raw stage text (`--emit ast\|hir\|iir\|llvm\|asm`) | `iir` | N/A (uses `--max-lines`) | Yes |
+| `luna explain` | `text` \| `json` | `text` | N/A | N/A |
+| `luna eval` | `text` \| `json` | `text` | Yes | Yes |
+| `luna refactor rename` | `text` \| `json` | `text` | N/A | No (operates on workspace files, previewable via `--dry-run`) |
+| `luna metadata` | `json` | `json` | N/A | No |
 
-| 编号区间 | 常量基址 | `stage` 字段值 | 涵盖阶段 |
+### 2.2 Error Code Partitioning and Stage Mapping
+
+Diagnostics follow the established error-code bases in `compiler/diagnostic/src/lib.rs`. The formatted prefix letter is determined by diagnostic severity (`E` for `Error`, `Note`, and `Help`; `W` for `Warning`), followed by a 4-digit decimal number (for example `E6012` or `W4001`):
+
+| Code Range | Base Constant | `stage` Field Value | Compiler Stage Coverage |
 |---|---|---|---|
-| `1000..=1999` | `LEX_BASE` | `"lex"` | 词法分析、字面量与运算符空白规则 |
-| `2000..=2999` | `PARSE_BASE` | `"parse"` | 语法解析与结构恢复 |
-| `3000..=3999` | `MACRO_BASE` | `"macro"` | 模板宏、构造宏与派生展开 |
-| `4000..=4999` | `RESOLVE_BASE` | `"resolve"` | 包图、模块路径、导入/再导出、可见性与名称解析 |
-| `5000..=5999` | `LOWERING_BASE` | `"lowering"` | AST 到 HIR 降级与语法去糖 |
-| `6000..=6999` | `ELAB_BASE` | `"elab"` | FCU elaboration、类型/范式/PTC 求解、trait 两相与 comptime 求值 |
-| `7000..=7999` | `VERIF_BASE` | `"verify"` | 初始化、移动、`Once`、部分移出、Drop、可达性与内存效果验证 |
-| `8000..=8999` | `BACKEND_BASE` | `"backend"` | IIR 降码、单态化、FL3 符号、调试信息与 LLVM 代码生成 |
-| 其他 / 无编号 | — | `"general"` | 通用驱动、CLI 或未归类阶段 |
+| `1000..=1999` | `LEX_BASE` | `"lex"` | Lexical analysis, literals, comments, and operator whitespace rules |
+| `2000..=2999` | `PARSE_BASE` | `"parse"` | Syntactic parsing, grammar productions, and structural error recovery |
+| `3000..=3999` | `MACRO_BASE` | `"macro"` | Template macros, construction macros, and attribute/derive expansion |
+| `4000..=4999` | `RESOLVE_BASE` | `"resolve"` | Package graph, dot-separated module paths, imports/re-exports, visibility, and name resolution |
+| `5000..=5999` | `LOWERING_BASE` | `"lowering"` | AST-to-HIR lowering and syntactic desugaring |
+| `6000..=6999` | `ELAB_BASE` | `"elab"` | FCU elaboration, type/normal-form/PTC solving, two-phase trait resolution, and comptime evaluation |
+| `7000..=7999` | `VERIF_BASE` | `"verify"` | Initialization, affine moves, `Once`, partial moves, `Drop`, reachability, and memory-effect verification |
+| `8000..=8999` | `BACKEND_BASE` | `"backend"` | IIR lowering, monomorphization, FL3 mangling, debug info, and LLVM code generation |
+| Other / Unnumbered | — | `"general"` | Driver orchestration, CLI invocation, I/O, or unclassified diagnostics |
 
-### 2.3 结构化诊断 JSON Schema
+Agents can use `stage` and `code_num` directly for triage without regex-matching English message text: for instance, `stage == "parse"` indicates structural repair is required before trusting semantic queries, whereas `stage == "verify"` indicates a well-typed program that should be investigated with `luna inspect verify`.
 
-`compiler/diagnostic` 提供纯数据结构 `StructuredDiagnostic`（不引入重型序列化依赖），由 `luna::agent::format` 经 `anar::json::JsonValue` 渲染为统一 JSON/JSONL/Concise/Text 格式。
+### 2.3 Structured Diagnostic JSON Schema
 
-**坐标系约定**：所有面向 CLI 与 MCP 的结构化位置均采用 **1-based `line` 与 `col`**，`byte_start` / `byte_end` 为文件内 UTF-8 字节半开区间偏移。与 `anar` 内部 0-based `LspPosition` 的转换在边界层集中完成。
+`compiler/diagnostic` exposes a dependency-light plain data model (`StructuredDiagnostic`, `StructuredSpan`, `StructuredLabel`, `StructuredSuggestion`) without pulling heavy serialization frameworks into the core diagnostic crate. `luna::agent::format` renders these values through `anar::json::JsonValue` into `json`, `jsonl`, `concise`, and `text` outputs.
 
-单条诊断对象的规范形态如下：
+**Coordinate System Invariant.** Every structured source position emitted by the CLI or MCP server uses **1-based `line` and `col`** coordinates, paired with UTF-8 half-open byte offsets `[byte_start, byte_end)` within the file. Conversion between 1-based external coordinates and `anar`'s internal 0-based `LspPosition` occurs exclusively at the `luna::agent` boundary layer.
+
+Canonical shape of a single diagnostic object:
 
 ```json
 {
@@ -127,53 +254,83 @@
 }
 ```
 
-字段约束：
+**Field Constraints and Nullability Rules:**
 
-- `code`：格式化代码串（如 `"E6012"`）或 `null`；`code_num`：对应无符号整数或 `null`。
-- `stage`：第 2.2 节枚举值之一。
-- `severity`：`"error"` \| `"warning"` \| `"note"` \| `"help"`。
-- `file` 与 `span`：对应主诊断位置；当诊断无源码位置（如包级配置错误或 `DUMMY_SP`）时均为 `null`。
-- `labels`、`notes`、`helps`、`suggestions`：始终为数组（无内容时为 `[]`），避免消费端反复判空。
-- `suggestions[].applicability`：`"machine-applicable"` \| `"maybe-incorrect"` \| `"has-placeholders"` \| `"unspecified"`。
-- `rendered`：可选的无 ANSI 纯文本回退串；对于尚未迁移到直接构造 `StructuredDiagnostic` 的遗留纯文本 FCU 诊断，由 `parse_rendered_fcu_diagnostic` 尽力解析 `severity`、`code`、`stage`、`message` 和 `file:line:col`，并保留完整 `rendered` 字段确保零信息丢失。
+- `code`: Formatted code string (such as `"E6012"` or `"W4001"`) or `null` when unnumbered; `code_num`: corresponding unsigned integer or `null`.
+- `stage`: One of the nine stage strings defined in Section 2.2.
+- `severity`: One of `"error"`, `"warning"`, `"note"`, or `"help"`.
+- `file` and `span`: Primary diagnostic location; both are `null` when a diagnostic has no source span (such as a package-manifest error or `DUMMY_SP`).
+- `labels`, `notes`, `helps`, `suggestions`: Always JSON arrays (empty `[]` when absent), eliminating defensive null checks in downstream tooling.
+- `suggestions[].applicability`: Indicates whether an automated tool may safely apply the replacement verbatim:
 
-**顶层输出形态**：
+| Applicability Value | Automated Patching Policy |
+|---|---|
+| `"machine-applicable"` | Semantically sound and syntactically complete; safe for unattended application (e.g., missing dot-path qualification or typo fix). |
+| `"maybe-incorrect"` | Plausible repair that depends on developer intent (e.g., propagating `![AllocErr]` vs. handling it locally); agent SHOULD review before applying. |
+| `"has-placeholders"` | Replacement contains template placeholders that require further completion before compilation. |
+| `"unspecified"` | Applicability could not be classified; treat conservatively as non-automatic. |
 
-- `--format json`（如 `luna check --format json`）：
-  ```json
-  {
-    "schema_version": 1,
-    "kind": "diagnostics",
-    "command": "check",
-    "ok": false,
-    "error_count": 2,
-    "warning_count": 1,
-    "truncated_count": 0,
-    "elapsed_ms": 18.4,
-    "diagnostics": [ ... ]
-  }
-  ```
-- `--format jsonl`：逐条输出 `{"kind":"diagnostic", ...}`，末尾输出一条 `{"kind":"summary","schema_version":1,"command":"check","ok":false,"error_count":2,"warning_count":1,"truncated_count":0,"elapsed_ms":18.4}`。
-- `--format concise`：每条诊断压缩为单行 `file:line:col: severity[code]: message`（若有首条 `help` 可附带简短 ` (help: ...)`），末尾附一行统计 `check: 2 errors, 1 warning (0 truncated)`；无错误时仅输出 `ok (18.4ms)`。
-- `--format text`：保留现有 Ariadne 源码片段高亮渲染（受 `--no-ansi` / `NO_COLOR` / TTY 控制），并遵循 `--max-diagnostics` 截断提示。
+- `rendered`: Optional ANSI-stripped plain-text fallback string. For legacy plain-text FCU diagnostics that have not yet migrated to direct `StructuredDiagnostic` construction, `parse_rendered_fcu_diagnostic` performs best-effort extraction of `severity`, `code`, `stage`, `message`, and `file:line:col`, while preserving the complete original string in `rendered` so zero diagnostic information is ever lost.
 
-### 2.4 退出码契约
+**Top-Level Output Shapes Across All Four Formats:**
 
-与 `compiler/luna/src/main.rs` 现行实现保持一致，明确三档退出码语义：
+1. **`--format json`** (for example `luna check --format json`):
+   ```json
+   {
+     "schema_version": 1,
+     "kind": "diagnostics",
+     "command": "check",
+     "ok": false,
+     "error_count": 2,
+     "warning_count": 1,
+     "truncated_count": 0,
+     "elapsed_ms": 18.4,
+     "diagnostics": [ ... ]
+   }
+   ```
+   `ok` is `true` if and only if `error_count == 0` (warnings alone keep `ok: true`). When `--max-diagnostics N` truncates the array, `diagnostics.len() == N`, `truncated_count == total_diagnostics - N`, and `error_count` / `warning_count` still report the full pre-truncation counts.
 
-| 退出码 | 含义 | 适用场景 |
+2. **`--format jsonl`** (streaming newline-delimited JSON):
+   Emits one `{"kind":"diagnostic", ...}` object per retained diagnostic, followed by a single terminal summary record:
+   ```json
+   {"kind":"diagnostic","code":"E6012","code_num":6012,"stage":"elab","severity":"error","message":"mismatched error row: unhandled `AllocErr`","file":"src/buf.fl","span":{...},"labels":[...],"notes":[...],"helps":[...],"suggestions":[...],"rendered":"..."}
+   {"kind":"summary","schema_version":1,"command":"check","ok":false,"error_count":2,"warning_count":1,"truncated_count":0,"elapsed_ms":18.4}
+   ```
+
+3. **`--format concise`** (token-minimal human/agent text):
+   Compresses each diagnostic onto a single line `file:line:col: severity[code]: message` (appending a short ` (help: ...)` suffix when a primary `help` is present), followed by one summary line:
+   ```text
+   src/buf.fl:42:13: error[E6012]: mismatched error row: unhandled `AllocErr` (help: propagate `![AllocErr]` or use `std.mem.DecideAllocErr(allocator)` in the return type)
+   check: 2 errors, 1 warning (0 truncated)
+   ```
+   When checking succeeds with zero errors and zero warnings, the entire output is a single line:
+   ```text
+   ok (18.4ms)
+   ```
+
+4. **`--format text`** (default interactive view):
+   Retains the existing Ariadne source-snippet highlighting renderer, honoring `--no-ansi`, `NO_COLOR`, and TTY detection, and prints an explicit truncation notice when `--max-diagnostics` elides trailing diagnostics.
+
+### 2.4 Exit Code Contract
+
+Aligned with `compiler/luna/src/main.rs`, `luna` enforces a strict three-tier exit code contract:
+
+| Exit Code | Meaning | Applicable Scenarios |
 |---|---|---|
-| `0` | 成功 | `check`/`build` 无错误、`test` 全部通过或 `--list` 成功、查询/大纲/展开/解释/重构成功、`lock --check` 无漂移、`mcp` 收到 `shutdown` 后正常退出 |
-| `1` | 编译、验证、测试或执行失败 | 任意阶段编译错误、`luna test` 存在失败用例（`failed_tests > 0`）、`eval` 失败、目标符号不存在或 I/O 失败 |
-| `2` | CLI 参数解析或用法错误 | 未知子命令或标志、缺少必需参数、互斥选项组合（对应 `main.rs` 中 `cli::parse` 返回 `Err` 时的 `ExitCode::from(2)`） |
+| `0` | Success | `check`/`build` succeeded with zero errors; `test` passed all cases or `--list` succeeded; `outline`/`query`/`inspect`/`expand`/`dump`/`explain`/`eval`/`refactor` succeeded; `lock --check` reported no drift; `mcp` exited cleanly after `shutdown` (or clean EOF). |
+| `1` | Compilation, verification, test, or execution failure | Any compiler error (`E1xxx`–`E8xxx`); `luna test` had one or more failing test cases (`failed > 0`); `eval` failed to compile or evaluate; target symbol or item was not found; filesystem/I/O error during execution. |
+| `2` | CLI argument parsing or usage error | Unknown subcommand or flag; missing required positional/flag argument; mutually exclusive options; invalid `--overlay` syntax or duplicate `-` stdin sources (matching `cli::parse` returning `Err` -> `ExitCode::from(2)` in `main.rs`). |
 
-特例说明：
-- `luna run` 在编译失败时返回 `1`；编译成功并执行目标程序后，直接透传被执行程序的真实退出码。
-- `luna test` 断言失败与编译失败均返回 `1`，**不复用 `2` 表示测试失败**，以免与 CLI 参数错误混淆。机器与 Agent 消费端通过 `--format json` 响应中的 `kind`（`"test_results"` 对应测试已运行但 `failed > 0`，`"diagnostics"` 对应编译阶段失败）、`ok`、`failed` 与 `error_count` 进行精确区分。
+**Explicit Boundary Cases:**
 
-### 2.5 虚拟文件覆盖（Virtual File Overlays）
+- **`luna run`**: Returns `1` if compilation fails prior to execution. Once the target binary executes, `luna run` forwards the target program's actual process exit code verbatim (which may be `0`, `1`, `2`, or any OS-valid exit status).
+- **`luna test`**: Both assertion/runtime test failures and compilation failures return exit code `1`. **Exit code `2` is never reused for test failures**, preventing ambiguity with CLI argument errors. Machine and agent consumers distinguish test-execution failures from pre-execution compilation failures by inspecting the `--format json` envelope's `kind` field:
+  - `kind == "test_results"` (or `"workspace_test_results"`): compilation succeeded and tests ran; inspect `ok`, `failed`, and `cases`.
+  - `kind == "diagnostics"`: compilation failed before tests could execute; inspect `error_count` and `diagnostics`.
 
-为支持 Agent 在不修改磁盘源码的前提下进行推测性类型检查、大纲预览、宏展开与语义查询，相关命令支持以下两个选项：
+### 2.5 Virtual File Overlays
+
+To let agents type-check candidate edits, preview API outlines, expand macros, evaluate expressions, or inspect verification summaries without modifying files on disk, supporting subcommands accept two overlay flags:
 
 ```sh
 luna check . --format json --overlay src/math.fl=/tmp/candidate_math.fl
@@ -182,27 +339,64 @@ luna check . --format json --overlay-json overlays.json
 luna check . --format json --overlay-json - < batch_overlays.json
 ```
 
-- `--overlay <target>=<source>`：可重复指定。将工程内的 `<target>` 路径在本次调用中替换为 `<source>` 文件的内容；当 `<source>` 为 `-` 时从 `stdin` 读取（单次 CLI 调用至多允许一个 `-` 输入源，否则返回退出码 `2`）。
-- `--overlay-json <path|->`：读取 JSON 覆盖清单（`-` 表示从 `stdin` 读取），同时接受两种格式：
-  - 对象映射：`{ "src/a.fl": "pub fn f() -> u32 { 1 }", "src/b.fl": "..." }`
-  - 条目数组：`[ { "path": "src/a.fl", "content": "..." } ]`
-- 合并与优先级：同一目标路径重复指定时，后出现的参数覆盖先出现的参数。
-- 路径安全边界：相对目标路径按工作区根解析；若归一化路径越出工作区根目录（如包含 `..` 逃逸）或指向非法目标，立即报错拒绝。
-- 实现机制与零污染保证：
-  - **内存分析路径**（`anar::WorkspaceAnalyzer`）：直接经 `open_document` 将覆盖内容注入内存文档缓冲，并通过 `OverlayAnalyzerGuard` 在请求结束后恢复基线，不触碰磁盘。
-  - **纯 FCU 编译路径**（`check`、`inspect`、`eval`、`dump` 等）：构建隔离的临时覆盖工作区，未覆盖文件通过硬链接或只读副本复用（不使用符号链接以确保包源码扫描与路径归一行为一致），覆盖目标以真实文件写入临时副本，编译与缓存索引仅读取该隔离视图，命令返回前自动清理临时目录。任何覆盖操作绝不修改真实工作区文件。
+**Input Specification:**
+
+- **`--overlay <target>=<source>`** (repeatable): Replaces the workspace file at `<target>` with the contents of `<source>` for the duration of the command. Setting `<source>` to `-` reads replacement contents from `stdin`. At most one `-` input source (across `--overlay` and `--overlay-json`) is permitted per CLI invocation; specifying `-` more than once fails immediately with exit code `2`.
+- **`--overlay-json <path|->`**: Loads a batch overlay manifest from a file or `stdin` (`-`). Both JSON representations are accepted:
+  - **Object map**: `{ "src/a.fl": "pub fn f() -> u32 { 1 }", "src/b.fl": "..." }`
+  - **Entry array**: `[ { "path": "src/a.fl", "content": "..." } ]`
+- **Merge Order and Precedence**: Overlays are applied in command-line order. When the same normalized `<target>` path appears multiple times (either across repeated `--overlay` flags or between `--overlay-json` and `--overlay`), the later entry overwrites the earlier entry.
+- **Path Safety Boundary**: Relative `<target>` paths are resolved against the workspace root; absolute `<target>` paths must still canonicalize inside the workspace root. Any normalized path that escapes the workspace root (for example via `..` traversal segments) or targets a directory/invalid path is rejected immediately before analysis or compilation begins.
+
+**Overlay Validation and Rejection Matrix:**
+
+| Condition | Result | Exit Code |
+|---|---|---|
+| `--overlay src/a.fl=cand.fl --overlay src/a.fl=cand2.fl` | Valid; `cand2.fl` overwrites `cand.fl` for `src/a.fl`. | `0` (if command succeeds) |
+| `--overlay src/a.fl=- --overlay src/b.fl=-` | Rejected; at most one `-` (`stdin`) source is permitted per invocation. | `2` |
+| `--overlay-json - --overlay src/a.fl=-` | Rejected; `-` is consumed twice across overlay flags. | `2` |
+| `--overlay ../outside.fl=cand.fl` | Rejected; target path escapes workspace root after normalization. | `1` or `2` (usage/path validation error) |
+| `--overlay src/dir=cand.fl` where `src/dir` is an existing directory | Rejected; overlay target must denote a file path. | `1` |
+| `--overlay-json bad.json` with malformed JSON or wrong schema | Rejected with parse/schema error on `stderr` (or JSON diagnostic envelope). | `2` |
+
+**Accepted `--overlay-json` Manifest Forms:**
+
+```json
+{
+  "src/math.fl": "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+  "src/main.fl": "use demo.math.add;\npub fn main() -> i32 { add(1i32, 2i32) }"
+}
+```
+
+```json
+[
+  {
+    "path": "src/math.fl",
+    "content": "pub fn add(a: i32, b: i32) -> i32 { a + b }"
+  },
+  {
+    "path": "src/main.fl",
+    "content": "use demo.math.add;\npub fn main() -> i32 { add(1i32, 2i32) }"
+  }
+]
+```
+
+**Dual-Path Implementation and Zero-Pollution Guarantee:**
+
+1. **In-Memory Analysis Path (`anar::WorkspaceAnalyzer`)**: Used by `luna outline` (when backed by analyzer), `luna query`, and MCP semantic tools. Overlay contents are injected directly into in-memory document buffers via `open_document` under an RAII `OverlayAnalyzerGuard`, which snapshots prior buffer state and restores or closes every overlaid document on drop. Disk files are never touched.
+2. **Pure-FCU Compilation Path (`check`, `inspect`, `eval`, `dump`, `query type` FCU pass)**: Constructs an isolated temporary overlay workspace directory. Unmodified workspace files are projected via hard links (falling back to read-only copies across filesystems; symbolic links are deliberately avoided so package source scanners and canonical path comparisons observe identical real-file semantics). Overlaid targets are written as regular files inside the temporary view, and all compilation and cache indexing read exclusively from that isolated tree. The temporary workspace is removed automatically before the command returns. Under no circumstances are real workspace files created, modified, or truncated by an overlay invocation.
 
 ---
 
-## 3. 新版 `luna test` 输出规范
+## 3. Modernized `luna test` Output Specification
 
-### 3.1 淘汰旧版 S-expression 输出
+### 3.1 Retiring Legacy S-Expression Output
 
-旧实现（`fcu_driver::format_test_report`）输出形如 `(test-results (count 4) (failures 1) ...)` 和 `(test-inventory ...)` 的 S-expression。从本提案起全面替换为清晰、现代、人类与机器兼顾的四模式输出，由 `luna::agent::test_render` 统一渲染 `FcuTestReport`。
+Historically, `fcu_driver::format_test_report` emitted S-expression payloads such as `(test-results (count 4) (failures 1) ...)` and `(test-inventory ...)`. This proposal replaces that format completely with a four-mode renderer in `luna::agent::test_render` operating uniformly on `FcuTestReport`, designed for rapid terminal scanning by humans and zero-ambiguity parsing by agents.
 
-### 3.2 默认 `text` 模式
+### 3.2 Default `text` Mode
 
-**运行测试（单包 / 单文件）**：
+**Single-Package / Single-File Execution:**
 
 ```text
 running 4 tests (1 filtered out)
@@ -223,17 +417,19 @@ stderr:
 test result: FAILED. 3 passed; 1 failed; 1 filtered out; finished in 14.2ms
 ```
 
-渲染规则：
-- 首行显示 `running <total> test(s)`，仅当 `filtered_out > 0` 时追加 ` (<filtered_out> filtered out)`。
-- 每个用例独占一行，展示状态（`ok` 或 `FAILED`）及耗时（保留 1 位小数毫秒，如 `(0.4ms)`）。
-- 存在失败用例时，在主列表之后集中输出 `failures:` 块，按 `---- <case.name> ----` 分节：
-  - 仅当 `exit_code` 非 `Some(0)` 时打印 `exit code: <code>`（被信号终止且无退出码时显示 `exit code: <signal/none>`）；
-  - 仅当 `stdout` 非空时打印缩进后的 `stdout:` 段；
-  - 仅当 `stderr` 非空时打印缩进后的 `stderr:` 段。
-- 末行统一输出：`test result: ok|FAILED. <passed> passed; <failed> failed; <filtered_out> filtered out; finished in <total_ms>ms`。
-- ANSI 着色仅在 `!no_ansi && NO_COLOR 未设置 && stdout.is_terminal()` 时启用：绿色 `ok`、红色 `FAILED`、暗色耗时。
+**Normative Rendering Rules:**
 
-**`--list` 测试发现清单（`text` 模式）**：
+- **Header line**: Prints `running <total> test` (singular when `total == 1`) or `running <total> tests` (otherwise). Appends ` (<filtered_out> filtered out)` if and only if `filtered_out > 0`.
+- **Per-case line**: Each executed test occupies a single line `test <case.name> ... <status> (<duration_ms>ms)` where `<status>` is `ok` or `FAILED` and `<duration_ms>` is formatted to 1 decimal place (e.g., `(0.4ms)`).
+- **Failure details block**: Emitted after the case list if and only if `failed > 0`. Begins with `failures:` followed by one `---- <case.name> ----` section per failed case:
+  - Prints `exit code: <code>` only when `exit_code != Some(0)` (when terminated by a signal with no numeric exit code, prints `exit code: <signal/none>`);
+  - Prints an indented `stdout:` section only when `stdout` is non-empty;
+  - Prints an indented `stderr:` section only when `stderr` is non-empty.
+- **Footer line**: Always prints:
+  `test result: ok|FAILED. <passed> passed; <failed> failed; <filtered_out> filtered out; finished in <total_ms>ms`
+- **ANSI styling**: Enabled only when `!no_ansi && NO_COLOR is unset && stdout.is_terminal()`. Uses green for `ok`, red for `FAILED`, and dim styling for durations.
+
+**`--list` Test Discovery Inventory (`text` Mode):**
 
 ```text
 Discovered 3 tests (1 filtered out):
@@ -242,11 +438,13 @@ Discovered 3 tests (1 filtered out):
   math.mul
 ```
 
-若发现 0 个用例：有过滤时输出 `No tests found (N filtered out).`，否则输出 `No tests found.`。
+When zero tests match:
+- If `filtered_out > 0`: prints `No tests found (<filtered_out> filtered out).`
+- Otherwise: prints `No tests found.`
 
-**`--workspace` 多包聚合（`text` 模式）**：
+**`--workspace` Multi-Package Aggregation (`text` Mode):**
 
-按依赖拓扑序逐包运行并展示包级状态行（含包名、版本、通过/失败/过滤计数与包内耗时），全部成员结束后输出统一工作区汇总：
+Executes workspace members in dependency topological order, printing one summary status line per package (package name, version, passed/failed counts, and package duration), followed by failure details for failing packages, and concludes with a unified workspace summary line:
 
 ```text
 pkg core 0.1.0 ... ok (12 passed; 0 failed; 41.2ms)
@@ -256,17 +454,26 @@ pkg json 0.1.0 ... FAILED (8 passed; 1 failed; 28.7ms)
 workspace test result: FAILED. 2 packages (1 passed, 1 failed); 20 passed; 1 failed; 0 filtered out; finished in 74.5ms
 ```
 
-### 3.3 `concise` 模式
+### 3.3 `concise` Mode
 
-专为 Agent 节省 token 设计：跳过全部通过用例的逐行列表，仅输出失败用例详情（裁剪首尾空白后的 `stdout`/`stderr` 与退出码）和最终 `test result:` 汇总行。全部通过时整个输出仅 1 行：
+Designed specifically for token-efficient agent test loops. `concise` omits every passing test line, printing only failure sections (with leading/trailing whitespace trimmed from `stdout`/`stderr`, plus exit code when non-zero) and the final `test result:` line. When every test passes, the entire output is a single line:
 
 ```text
 test result: ok. 4 passed; 0 failed; 1 filtered out; finished in 14.2ms
 ```
 
-### 3.4 `json` 与 `jsonl` 模式
+When one test fails:
 
-**`--format json`**（运行模式 `kind = "test_results"`；`--list` 模式 `kind = "test_inventory"`）：
+```text
+FAILED math.div_zero (exit code: 1)
+  stdout: probing divisor=0
+  stderr: assertion failed: expected error `DivByZero`
+test result: FAILED. 3 passed; 1 failed; 1 filtered out; finished in 14.2ms
+```
+
+### 3.4 `json` and `jsonl` Modes
+
+**`--format json` (Single Package Execution — `kind: "test_results"`):**
 
 ```json
 {
@@ -302,9 +509,91 @@ test result: ok. 4 passed; 0 failed; 1 filtered out; finished in 14.2ms
 }
 ```
 
-当处于 `--workspace` 模式时，顶层 `kind` 为 `"workspace_test_results"`（或 `"workspace_test_inventory"`），包含聚合统计与 `packages: [ ... ]` 数组，每个元素结构与单包报告一致。
+**`--format json --list` (`kind: "test_inventory"`):**
 
-**`--format jsonl`**（流式事件，每行一个独立 JSON 对象）：
+```json
+{
+  "schema_version": 1,
+  "kind": "test_inventory",
+  "package": "demo",
+  "ok": true,
+  "total": 3,
+  "filtered_out": 1,
+  "tests": [
+    "math.add",
+    "math.sub",
+    "math.mul"
+  ]
+}
+```
+
+**`--workspace --format json` (`kind: "workspace_test_results"` or `"workspace_test_inventory"`):**
+
+Aggregates package-level counters (`packages_total`, `packages_passed`, `packages_failed`, `total`, `passed`, `failed`, `filtered_out`, `duration_ms`, `ok`) alongside a `packages: [ ... ]` array where each element follows the exact single-package `test_results` (or `test_inventory`) schema:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "workspace_test_results",
+  "ok": false,
+  "packages_total": 2,
+  "packages_passed": 1,
+  "packages_failed": 1,
+  "total": 21,
+  "passed": 20,
+  "failed": 1,
+  "filtered_out": 0,
+  "duration_ms": 74.5,
+  "packages": [
+    {
+      "schema_version": 1,
+      "kind": "test_results",
+      "package": "core",
+      "version": "0.1.0",
+      "ok": true,
+      "total": 12,
+      "passed": 12,
+      "failed": 0,
+      "filtered_out": 0,
+      "duration_ms": 41.2,
+      "cases": [ ... ]
+    },
+    {
+      "schema_version": 1,
+      "kind": "test_results",
+      "package": "json",
+      "version": "0.1.0",
+      "ok": false,
+      "total": 9,
+      "passed": 8,
+      "failed": 1,
+      "filtered_out": 0,
+      "duration_ms": 28.7,
+      "cases": [ ... ]
+    }
+  ]
+}
+```
+
+**Pre-Execution Compilation Failure Under `luna test --format json`:**
+
+If the test target fails to compile before any test case executes, `luna test` exits with code `1` and emits a standard diagnostic envelope (`"kind": "diagnostics"`, `"command": "test"`) rather than an empty `test_results` object:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "diagnostics",
+  "command": "test",
+  "ok": false,
+  "error_count": 1,
+  "warning_count": 0,
+  "truncated_count": 0,
+  "elapsed_ms": 15.8,
+  "diagnostics": [ ... ]
+}
+```
+
+**`--format jsonl` (Streaming Events, One JSON Object per Line):**
 
 ```json
 {"kind":"suite_start","schema_version":1,"package":"demo","total":4,"filtered_out":1}
@@ -313,51 +602,277 @@ test result: ok. 4 passed; 0 failed; 1 filtered out; finished in 14.2ms
 {"kind":"suite_end","package":"demo","ok":false,"total":4,"passed":3,"failed":1,"filtered_out":1,"duration_ms":14.2}
 ```
 
+In `--list --format jsonl` mode, each discovered test emits `{"kind":"inventory_item","package":"demo","name":"math.add"}` followed by `{"kind":"inventory_end","schema_version":1,"package":"demo","total":3,"filtered_out":1}`.
+
 ---
 
-## 4. 语义查询、API 大纲、深度检视与宏展开 CLI
+## 4. Semantic Query, API Outline, Deep Inspection, and Macro Expansion CLI
 
-本节所有子命令共享 `--overlay` / `--overlay-json`、`--sysroot`、`--cache-dir` 等前端选项，并以相同的底层函数同时服务于 CLI 与第 6 节的 MCP 工具。
+All subcommands in this section share `--overlay`, `--overlay-json`, `--sysroot`, and `--cache-dir`, and call directly into `luna::agent::*` service functions that are reused verbatim by the Section 6 MCP server.
 
-### 4.1 `luna outline` — 去实现体的 API 大纲
+### 4.1 `luna outline` — Body-Stripped API Outlines
 
 ```sh
 luna outline <path|pkg|module> [--format flurry|json] [--private] [--max-items <N>] [--no-expand]
 ```
 
-- **用途**：让 Agent 在极小 token 开销下通览单文件、模块或整个包（包括 sysroot 内置包）的完整公开接口，而无需读取数千行函数体实现。
-- **提取范围**：
-  - 默认先运行 `macro_expander::expand_source_file`（可通过 `--no-expand` 关闭），确保派生与宏生成的声明可见；
-  - 提取 `module`、`struct`（含字段可见性与类型）、`enum`（含变体与载荷）、`union`、`newtype`、`typealias`、`trait`（含方法、关联类型/常量、`^attrs.comptime_phase` 两相标记与 `where`/`requires` 约束）、`impl` 与 `comptime impl`（目标类型、trait 与方法签名）、`fn` / `comptime fn` / `pure comptime fn`（完整参数、默认值、子句约束、返回类型、错误行与效应行）、`const`、`static`、`effect`、`error`、文档注释与 `^attrs.*` 属性；
-  - **严格剥离函数体与表达式体**（在 `flurry` 渲染中用 `{ ... }` 或 `;` 占位）。
-- **可见性与裁剪**：默认仅包含公开（`pub`）项及包根导出项，传 `--private` 包含包内与 `private` 项。按文件与源码位置稳定排序；超过 `--max-items` 时截断并在 JSON 中返回 `truncated: true` 与 `total_items`（`flurry` 文本末尾输出注释 `// ... truncated: showing M of N items`）。
+**Purpose.** Enables an agent to inspect the complete public API surface of a file, module, workspace package, or sysroot built-in package (such as `std.collections` or `builtin.types`) at a fraction of the token cost of reading thousands of lines of implementation bodies.
 
-### 4.2 `luna query` — 五类语义查询
+**Extraction Scope:**
 
-统一语法：`luna query <subcommand> [args...] [--format text|json] [--overlay ...]`。
+- **Macro awareness**: Runs `macro_expander::expand_source_file` by default so derived `impl` blocks and macro-generated declarations appear in the outline. Passing `--no-expand` disables expansion and outlines the raw parsed source directly.
+- **Included declaration kinds**:
+  - `module` blocks;
+  - `struct` declarations (including field visibility, names, types, and `where` / `requires` clauses);
+  - `enum` declarations (both ordinary enums with `snake_case` variants and error enums `FooErr` with `PascalCase` variants, including payloads);
+  - `union`, `newtype`, and `typealias` declarations;
+  - `trait` declarations (including supertraits `:-`, methods, `assoc` types/constants, `^attrs.comptime_phase` two-phase annotations, and `where` / `requires` constraints);
+  - `impl` and `comptime impl` blocks (target type, implemented trait if any, `where` / `requires` clauses, and method signatures);
+  - `fn`, `comptime fn`, and `pure comptime fn` declarations (complete parameter lists including optional defaults `.p: T = val`, `implicit` and `quote` clauses, `where` / `requires` / `outcomes` clauses, return type, error row, and effect row);
+  - `const`, `static`, `effect` (including `inline effect` and `effect enum`), error declarations, doc comments, and `^attrs.*` typed attributes.
+- **Strict Body Stripping**: Function bodies and value-expression initializers are stripped completely. In `--format flurry`, stripped bodies are rendered as `{ ... }` (or `;` for signature-only items).
+
+**Visibility, Ordering, and Bounded Truncation:**
+
+- By default, only `pub` items and package-root exports are emitted. Passing `--private` includes package-internal and `private` items.
+- Items are emitted in deterministic order sorted by canonical file path and 1-based source position.
+- When the item count exceeds `--max-items`, output stops at `M` items:
+  - In `--format json`: sets `"truncated": true`, `"shown_items": M`, and `"total_items": N`.
+  - In `--format flurry`: appends a Flurry line comment at the end:
+    ```flurry
+    -- ... truncated: showing 50 of 184 items (pass --max-items to adjust)
+    ```
+
+**Example `--format flurry` Output:**
+
+```flurry
+-- File: src/ring.fl
+pub enum RingErr {
+    Full,
+    Empty,
+}
+
+pub struct RingBuf
+where
+    T,
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl RingBuf<T, .A = A, .allocator = allocator>
+where
+    T,
+    A: Type,
+    requires A :- std.mem.Allocator,
+    quote allocator: lift *A,
+{
+    pub fn push(*self, value: T) -> !DecideAllocErr(allocator) !RingErr void { ... }
+    pub fn pop(*self) -> ?T { ... }
+}
+```
+
+**Example `--format json` Output:**
+
+```json
+{
+  "schema_version": 1,
+  "kind": "outline",
+  "target": "src/ring.fl",
+  "expanded": true,
+  "include_private": false,
+  "shown_items": 3,
+  "total_items": 3,
+  "truncated": false,
+  "items": [
+    {
+      "kind": "enum",
+      "name": "RingErr",
+      "qualified_name": "demo.ring.RingErr",
+      "visibility": "pub",
+      "file": "src/ring.fl",
+      "range": { "line": 1, "col": 1, "end_line": 4, "end_col": 2 },
+      "signature": "pub enum RingErr { Full, Empty, }",
+      "attributes": [],
+      "doc": null
+    },
+    {
+      "kind": "struct",
+      "name": "RingBuf",
+      "qualified_name": "demo.ring.RingBuf",
+      "visibility": "pub",
+      "file": "src/ring.fl",
+      "range": { "line": 6, "col": 1, "end_line": 17, "end_col": 2 },
+      "signature": "pub struct RingBuf where T, .A: Type = std.mem.DefaultAllocator, requires A :- std.mem.Allocator, quote .allocator: lift *A = std.mem.DefaultAllocator.default",
+      "attributes": [],
+      "doc": null
+    },
+    {
+      "kind": "impl",
+      "name": "RingBuf",
+      "qualified_name": "demo.ring.RingBuf",
+      "visibility": "pub",
+      "file": "src/ring.fl",
+      "range": { "line": 19, "col": 1, "end_line": 48, "end_col": 2 },
+      "signature": "impl RingBuf<T, .A = A, .allocator = allocator>",
+      "methods": [
+        "pub fn push(*self, value: T) -> !DecideAllocErr(allocator) !RingErr void",
+        "pub fn pop(*self) -> ?T"
+      ],
+      "attributes": [],
+      "doc": null
+    }
+  ]
+}
+```
+
+### 4.2 `luna query` — Five Semantic Query Subcommands
+
+Unified command shape:
+
+```sh
+luna query <subcommand> [args...] [--format text|json] [--overlay ...] [--overlay-json ...]
+```
 
 #### (1) `luna query symbol <pattern> [<path>] [--max-results <N>]`
-跨工作区与 sysroot 搜索声明符号（支持子串与前缀匹配，复用 `WorkspaceAnalyzer` 与包符号索引）。
-- JSON 返回：`{ schema_version, kind: "query_symbol", pattern, total, truncated, results: [{ name, qualified_name, kind, file, range, signature, visibility, package }] }`。
 
-#### (2) `luna query def <file>:<line>:<col>`
-查询指定 1-based 光标位置标识符或路径引用的定义点（含跨包与 sysroot 跳转）。
-- JSON 返回：`{ schema_version, kind: "query_def", query: { file, line, col }, found, definitions: [{ symbol, qualified_name, kind, file, range, signature, doc }] }`。
+Searches declared symbols across the active workspace and the loaded sysroot (`builtin`, `meta`, `build`, `attrs`, `verification`, `std`), supporting both prefix and substring matching via `anar::WorkspaceAnalyzer` and the package symbol index.
 
-#### (3) `luna query refs <target> [--max-results <N>]`
-查找目标符号在工作区内的全部引用点。`<target>` 同时接受 `<file>:<line>:<col>` 位置或点分限定符号名（如 `std.mem.Allocator`）。
-- JSON 返回：`{ schema_version, kind: "query_refs", target, total, truncated, references: [{ file, range, line_text, is_definition }] }`。
-
-#### (4) `luna query impls <target> [<path>] [--why-not <Trait>]`
-查询某个类型或 trait 的实现关系，专门应对 Flurry 的两相 trait 与约束系统：
-- 当 `<target>` 为类型时，分别列出：
-  - `inherent_impls`：固有 `impl` 及方法签名；
-  - `runtime_trait_impls`：运行时 `impl Trait for Type`；
-  - `comptime_trait_impls`：编译期 `comptime impl Trait for Type` 与 `pure comptime trait` 实现。
-- 当 `<target>` 为 trait 时，反查所有实现该 trait 的类型及 phase。
-- **`--why-not <Trait>` 诊断模式**：当目标类型未实现指定 `<Trait>` 时，对比 trait 定义中的必需方法、关联项、comptime phase 成员与 `where`/`requires` 约束（包括 `Once`/`Copy`、错误行或 allocator 约束），返回结构化原因：
+- **JSON Response Shape**:
   ```json
   {
+    "schema_version": 1,
+    "kind": "query_symbol",
+    "pattern": "DecideAllocErr",
+    "total": 1,
+    "truncated": false,
+    "results": [
+      {
+        "name": "DecideAllocErr",
+        "qualified_name": "std.mem.DecideAllocErr",
+        "kind": "pure_comptime_fn",
+        "file": "library/std/mem/allocator.fl",
+        "range": { "line": 131, "col": 1, "end_line": 131, "end_col": 84 },
+        "signature": "pub pure comptime fn DecideAllocErr(quote allocator: lift Type.vars.Any) -> meta.List<Type>",
+        "visibility": "pub",
+        "package": "std"
+      }
+    ]
+  }
+  ```
+
+#### (2) `luna query def <file>:<line>:<col>`
+
+Resolves the identifier, field, method, or dot-separated path segment at the 1-based `<file>:<line>:<col>` position to its canonical definition site, including cross-package and sysroot definitions.
+
+- **JSON Response Shape**:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "query_def",
+    "query": { "file": "src/main.fl", "line": 22, "col": 14 },
+    "found": true,
+    "definitions": [
+      {
+        "symbol": "push",
+        "qualified_name": "std.collections.Vec.push",
+        "kind": "method",
+        "file": "library/std/collections/vec.fl",
+        "range": { "line": 112, "col": 5, "end_line": 112, "end_col": 78 },
+        "signature": "pub fn push(*self, value: T) -> !DecideAllocErr(allocator) void",
+        "doc": "Appends an element to the back of the vector."
+      }
+    ]
+  }
+  ```
+
+#### (3) `luna query refs <target> [--max-results <N>]`
+
+Finds all workspace references to a symbol bound to the same declaration identity. `<target>` accepts either a 1-based `<file>:<line>:<col>` location or a dot-separated qualified symbol name (such as `std.mem.Allocator`).
+
+- **JSON Response Shape**:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "query_refs",
+    "target": "std.mem.Allocator",
+    "total": 2,
+    "truncated": false,
+    "references": [
+      {
+        "file": "src/buf.fl",
+        "range": { "line": 5, "col": 18, "end_line": 5, "end_col": 35 },
+        "line_text": "    requires A :- std.mem.Allocator,",
+        "is_definition": false
+      },
+      {
+        "file": "src/arena.fl",
+        "range": { "line": 19, "col": 6, "end_line": 19, "end_col": 23 },
+        "line_text": "impl std.mem.Allocator for Arena {",
+        "is_definition": false
+      }
+    ]
+  }
+  ```
+
+#### (4) `luna query impls <target> [<path>] [--why-not <Trait>]`
+
+Inspects inherent and trait implementations, built specifically around Flurry's two-phase trait system and constraint solver:
+
+- **When `<target>` is a type**: Groups implementations into three explicit lists:
+  - `inherent_impls`: Inherent `impl Type` blocks and their method signatures;
+  - `runtime_trait_impls`: Runtime `impl Trait for Type` implementations;
+  - `comptime_trait_impls`: Compile-time `comptime impl Trait for Type` implementations and `pure comptime trait` implementations.
+- **When `<target>` is a trait**: Performs the reverse lookup, listing every implementing type together with its phase (`"runtime"`, `"comptime"`, or `"both"`).
+- **Example JSON Response (Type Target)**:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "query_impls",
+    "target": "demo.Point",
+    "target_kind": "type",
+    "inherent_impls": [
+      {
+        "file": "src/point.fl",
+        "range": { "line": 9, "col": 1, "end_line": 15, "end_col": 2 },
+        "methods": [
+          "pub fn norm_sq(self) -> i64"
+        ]
+      }
+    ],
+    "runtime_trait_impls": [
+      {
+        "trait": "builtin.protocols.eq.Eq",
+        "phase": "runtime",
+        "file": "src/point.fl",
+        "range": { "line": 17, "col": 1, "end_line": 22, "end_col": 2 },
+        "methods": [
+          "fn eq(self, other: Self) -> bool"
+        ]
+      }
+    ],
+    "comptime_trait_impls": [
+      {
+        "trait": "builtin.protocols.eq.ComptimeEq",
+        "phase": "comptime",
+        "file": "src/point.fl",
+        "range": { "line": 24, "col": 1, "end_line": 29, "end_col": 2 },
+        "methods": [
+          "pure comptime fn eq(self, other: Self) -> bool"
+        ]
+      }
+    ]
+  }
+  ```
+- **`--why-not <Trait>` Diagnostic Mode**: When `<target>` does not satisfy `<Trait>`, compares `<Trait>`'s definition against candidate implementations—checking required methods, `assoc` items, `^attrs.comptime_phase` phase obligations, and `where`/`requires` predicates (including `Once`/`Copy`, error rows, and allocator constraints)—and returns a structured explanation:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "query_impls_why_not",
     "satisfied": false,
     "trait": "std.fmt.Display",
     "target": "demo.Point",
@@ -368,11 +883,14 @@ luna outline <path|pkg|module> [--format flurry|json] [--private] [--max-items <
     "candidate_impls_checked": 2
   }
   ```
+  If a runtime `impl` exists when a `comptime` context requires a `comptime impl` (or vice versa), `phase_mismatch` explicitly reports the expected vs. available phase (for example `"required comptime phase, found only runtime impl"`).
 
 #### (5) `luna query type <file>:<line>:<col>`
-查询任意表达式、绑定、参数或调用点的完整静态类型与 Flurry 语义上下文：
-- 优先对所属包执行 FCU elaboration，从 `Fcu` 读取精确语义；若当前文件存在语法或未完成错误导致 FCU elaboration 无法完成，则自动降级至 `anar` 的 HIR / 局部类型推断，并通过 `source` 字段明确标识可信度。
-- JSON 返回核心字段：
+
+Returns the complete static type and Flurry semantic context at any expression, binding, parameter, or call site:
+
+- **Resolution Strategy**: First executes pure-FCU elaboration on the owning package via `prepare_fcu_inspect_snapshot` and reads exact elaborated types, rows, implicit arguments, and dispatch targets from `Fcu`. If syntax or incomplete-edit errors prevent FCU elaboration from finishing, automatically falls back to `anar`'s HIR / local type inference and marks `"source": "hir_fallback"` so the caller knows the exact confidence level.
+- **JSON Response Shape**:
   ```json
   {
     "schema_version": 1,
@@ -385,110 +903,287 @@ luna outline <path|pkg|module> [--format flurry|json] [--private] [--max-items <
     "error_row": [],
     "effect_row": [],
     "implicit_args": [
-      { "name": "allocator", "type": "lift *SystemAllocator", "value": "std.mem.DefaultAllocator.default" }
+      {
+        "name": "allocator",
+        "type": "lift *SystemAllocator",
+        "value": "std.mem.DefaultAllocator.default"
+      }
     ],
     "dispatch_target": "std.collections.Vec.push",
-    "doc": "..."
+    "doc": "Appends an element to the back of the vector."
   }
   ```
-  - `source`：`"fcu_elab"` \| `"hir_fallback"`。
-  - `phase`：`"runtime"` \| `"comptime"` \| `"pure_comptime"` \| `"unknown"`。
-  - `error_row` / `effect_row`：解析后的错误标签集合与效应标签序列（如默认 allocator 下 `DecideAllocErr` 归约后为空列表 `[]`，自定义 allocator 下为 `["std.mem.AllocErr"]`）。
-  - `implicit_args`：隐式传入参数、direct-passing 效应值或运行时依赖（如 allocator）的解析结果。
-  - `dispatch_target`：方法调用解析到的具体固有方法、trait impl 或动态接口槽位。
 
-### 4.3 `luna inspect` — FCU 声明与验证摘要检视
+**Field Semantics:**
+
+| Field | Values / Structure | Meaning |
+|---|---|---|
+| `source` | `"fcu_elab"` \| `"hir_fallback"` | Distinguishes authoritative FCU elaboration from best-effort HIR fallback on broken files. |
+| `phase` | `"runtime"` \| `"comptime"` \| `"pure_comptime"` \| `"unknown"` | Execution phase of the queried expression or resolved callee. |
+| `error_row` | Array of normalized error-type paths | Resolved error labels after comptime evaluation (e.g., `[]` when `DecideAllocErr(allocator)` reduces for `DefaultAllocator.default`, or `["std.mem.AllocErr"]` under a custom arena allocator). |
+| `effect_row` | Ordered array of effect labels | Open algebraic effects preserving scoped-label multiplicity and order. |
+| `implicit_args` | Array of `{ name, type, value }` | Resolved `implicit` parameters, direct-passing effect handlers, and runtime-dependent `quote` arguments (such as `allocator`). |
+| `dispatch_target` | Qualified path or `null` | Resolved inherent method, trait `impl` method, or dynamic interface slot. |
+
+**Comparison: Default Allocator vs. Custom Allocator and Fallback Provenance:**
+
+- On `buf.push(1u8)` where `buf` uses `std.mem.DefaultAllocator.default`, `query type` reports `"source": "fcu_elab"`, `"error_row": []`, and `implicit_args` carrying `std.mem.DefaultAllocator.default`.
+- On `arena_buf.push(1u8)` where `arena_buf` carries `quote .allocator = arena.ref`, `query type` reports `"source": "fcu_elab"`, `"type": "fn(u8) -> ![std.mem.AllocErr] void"`, `"error_row": ["std.mem.AllocErr"]`, and `implicit_args` carrying `arena.ref`.
+- When the file currently has an unclosed brace or syntax error preventing full FCU elaboration, `query type` still answers using `anar`'s HIR / local inference and sets `"source": "hir_fallback"`, signaling to the agent that comptime row reductions (`DecideAllocErr`) and full implicit argument resolution may be incomplete until syntax errors are repaired.
+
+### 4.3 `luna inspect` — FCU Declaration Metadata and Verification Summary
 
 #### `luna inspect item <qualified_path> [<path>] [--format text|json]`
-直接查询纯 FCU elaboration 产出的声明元数据（`DenseDeclTable` / `SemanticPool` / `ColdMetaStore`）：
-- 返回该 `DeclId` 的规范路径、声明种类（`DeclKind`）、标志位与阶段（`DeclFlags` / `ImplPhase`）、属性位与原始属性列表、完整归一化签名、解析后的错误/效应行、所属包与定义位置、以及直接引用的依赖声明列表。
+
+Directly queries declaration metadata emitted by pure-FCU elaboration (`DenseDeclTable`, `SemanticPool`, and `ColdMetaStore`):
+
+- Returns the item's `DeclId`, canonical dot-separated path, `DeclKind`, `DeclFlags` and `ImplPhase`, attribute bitflags plus raw attribute list (`^attrs.*`), fully normalized signature, resolved error and effect rows, owning package and source span, and the list of directly referenced dependency declarations.
+- **Example JSON Payload**:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "inspect_item",
+    "item": "demo.buf.RingBuf.push",
+    "decl_id": 417,
+    "decl_kind": "fn",
+    "phase": "runtime",
+    "flags": ["pub", "method", "has_where_clause"],
+    "attributes": ["attrs.inline.hint"],
+    "signature": "pub fn push(*self, value: T) -> !DecideAllocErr(allocator) !RingErr void",
+    "error_row": ["demo.buf.RingErr"],
+    "effect_row": [],
+    "package": "demo",
+    "span": { "file": "src/ring.fl", "line": 24, "col": 5, "end_line": 39, "end_col": 6 },
+    "dependencies": [
+      "demo.buf.RingBuf",
+      "demo.buf.RingErr",
+      "std.mem.DecideAllocErr"
+    ]
+  }
+  ```
 
 #### `luna inspect verify <qualified_path> [<path>] [--format text|json]`
-直接暴露纯 FCU 资源验证层（`fcu_verify` 与 96B Pod `FnVerificationSummary`）对目标函数的判定结果，使 Agent 能够理解为何触发 `E7xxx` 错误或确认资源契约：
-- JSON 核心字段：
-  - `item`：目标函数限定路径；
-  - `status`：`"verified"` \| `"failed"` \| `"skipped"`；
-  - `safety_level`：`safe` \| `unsafe` \| `verified`；
-  - `purity_tier`：纯度层级（`PurityTier`）；
-  - `memory_effects`：推导/声明的内存效果集合（`MemoryEffect`）；
-  - `verify_flags`：初始化/移动/`Once`/Drop/可达性相关标记；
-  - `continuation_layout` / `stack_bound`：效应 continuation 栈布局与上界信息；
-  - `findings`：按变量/路径列出的初始化、部分移出、移动、Drop 清理计划与可达性检查条目；
-  - `diagnostics`：仅属于该函数的结构化 `E7xxx` 诊断列表。
 
-### 4.4 `luna expand` — 宏与属性展开检视
+Exposes the pure-FCU resource verification layer (`fcu_verify` and the 96-byte Pod `FnVerificationSummary`) directly for any target function, enabling agents to diagnose `E7xxx` failures or confirm safety and purity contracts without guesswork:
+
+| JSON Field | Type / Enum | Description |
+|---|---|---|
+| `item` | `string` | Qualified path of the verified function. |
+| `status` | `"verified"` \| `"failed"` \| `"skipped"` | Overall verification outcome (`"skipped"` when upstream elaboration failed before verification could run). |
+| `safety_level` | `"safe"` \| `"unsafe"` \| `"verified"` | Safety tier matching [Safety Tiers](../program-verification/safety.md). |
+| `purity_tier` | `string` (`PurityTier`) | Inferred/checked runtime purity tier (e.g., P0–P4). |
+| `memory_effects` | `array<string>` (`MemoryEffect`) | Declared and inferred memory effects (`read`, `write`, `kill`, `move`, `connect`, `system`, etc.). |
+| `verify_flags` | `array<string>` | Summary bitflags covering initialization, affine move, `Once`, `Drop` elaboration, and reachability checks. |
+| `continuation_layout` / `stack_bound` | `object \| null` | Algebraic effect continuation frame layout and statically bounded stack depth when applicable. |
+| `findings` | `array<object>` | Per-variable / per-path records of initialization state, partial field moves, move sites, `Drop` cleanup plans, and reachability view checks. |
+| `diagnostics` | `array<StructuredDiagnostic>` | Structured `E7xxx` diagnostics scoped strictly to this function. |
+
+**Example JSON Payload:**
+
+```json
+{
+  "schema_version": 1,
+  "kind": "inspect_verify",
+  "item": "demo.tx.commit_buffer",
+  "status": "failed",
+  "safety_level": "safe",
+  "purity_tier": "P1_local_mutation",
+  "memory_effects": ["read(buf)", "write(buf)", "move(handle)"],
+  "verify_flags": ["tracks_partial_move", "has_drop_glue", "reachability_checked"],
+  "continuation_layout": null,
+  "stack_bound": null,
+  "findings": [
+    {
+      "binding": "tx.handle",
+      "kind": "partial_move",
+      "state": "moved",
+      "span": { "file": "src/tx.fl", "line": 31, "col": 19, "end_line": 31, "end_col": 28 },
+      "detail": "field `handle` moved out of `tx`; whole binding `tx` cannot be used without re-initialization"
+    }
+  ],
+  "diagnostics": [ ... ]
+}
+```
+
+### 4.4 `luna expand` — Macro and Attribute Expansion Inspection
 
 ```sh
 luna expand <path> [--item <qualified_path>] [--line <n>] [--format flurry|json]
 ```
 
-- 调用 `macro_expander::expand_source_file` 展开模板宏、构造宏与派生属性；
-- 支持 `--item <path>` 按生成项名称过滤，或 `--line <n>` 按源文件中触发宏调用的 1-based 行号过滤；
-- `--format flurry` 输出可读的展开后 Flurry 源码并附带来源注释；`--format json` 返回展开前位置、宏名/展开角色（provenance）、展开后代码与展开期间的 `E3xxx` 诊断。
+- Runs `macro_expander::expand_source_file` to expand template macros, construction macros, and derive attributes (`^attrs.*`).
+- Supports narrowing large files via `--item <qualified_path>` (filters by generated declaration name) or `--line <n>` (filters by the 1-based line number of the triggering macro invocation in the source file).
+- **`--format flurry`**: Prints readable expanded Flurry source annotated with provenance comments (`-- expanded from ^attrs.derive(Eq) at src/point.fl:3:1`).
+- **`--format json`**: Returns structured expansion records containing the pre-expansion span, macro name and expansion role (`provenance`), expanded Flurry source text, and any `E3xxx` macro diagnostics produced during expansion:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "expand",
+    "file": "src/point.fl",
+    "filter_item": null,
+    "filter_line": 3,
+    "expansions": [
+      {
+        "macro_name": "attrs.derive.Eq",
+        "provenance": "derive_attribute",
+        "source_span": { "file": "src/point.fl", "line": 3, "col": 1, "end_line": 3, "end_col": 21 },
+        "generated_items": ["demo.point.Point"],
+        "expanded_source": "impl Eq for Point {\n    fn eq(self, other: Point) -> bool {\n        self.x == other.x and self.y == other.y\n    }\n}"
+      }
+    ],
+    "diagnostics": []
+  }
+  ```
 
-### 4.5 `luna dump` — 纯 FCU 精准切片导出
+### 4.5 `luna dump` — Pure-FCU Precision Slicing
 
 ```sh
 luna dump [<input.fl|dir>] [--emit ast|hir|iir|llvm|asm] [--item <qualified_path>] [--with-deps] [--max-lines <N>]
 ```
 
-- 在纯 FCU 架构下，`--emit` 仅接受 `ast`、`hir`、`iir`、`llvm`、`asm`（旧 `--emit nir` 已彻底退役）。
-- **`--item <qualified_path>`**：按限定声明路径精准切片。对 `ast`/`hir`/`iir` 按顶层项/函数块头过滤；对 `llvm`/`asm` 结合 Proposal 0009 的 `fcu_iir::fl3::decode` 反解符号路径，精准提取对应函数及其声明（无需用户手工拼写带哈希的 `_FL3...` 链接名）。
-- **`--with-deps`**：连同该项直接依赖的合成辅助入口（Drop glue、提升的闭包、效应处理器辅助项及直接调用的同包函数）一并导出。
-- **`--max-lines <N>`**：限制输出最大行数；超出时在末尾附加清晰的截断提示（含总行数与被省略行数）。
+- Under the pure-FCU architecture, `--emit` accepts only `ast`, `hir`, `iir`, `llvm`, and `asm`. The legacy `--emit nir` option is permanently retired.
+- **`--item <qualified_path>`**: Extracts only the requested item instead of dumping an entire compilation unit:
+  - For `ast`, `hir`, and `iir`: filters by top-level item or function block header matching `<qualified_path>`.
+  - For `llvm` and `asm`: decodes mangled symbols using Proposal 0009's `fcu_iir::fl3::decode` ([0009-symbol-mangling.md](0009-symbol-mangling.md)), matching the logical dot-separated path directly without forcing users or agents to guess hashed `_FL3...` linkage names.
+- **`--with-deps`**: Expands the slice to include direct synthetic helpers and same-package callees required to understand the item—such as generated `Drop` glue, lifted closure environments, effect-handler thunks, and directly called same-package functions.
+- **`--max-lines <N>`**: Caps the output line count. When clipped, appends an explicit truncation notice reporting shown vs. total lines:
+  ```text
+  ... (truncated: showing 120 of 4820 lines; pass --max-lines to adjust)
+  ```
 
-### 4.6 `luna explain` — 内置错误码百科
+**Example Precision Slicing Workflow:**
+
+```sh
+# Inspect only the lowered LLVM IR for RingBuf.push plus its synthesized Drop glue and helpers,
+# capped to 120 lines so it fits comfortably inside an agent context window:
+luna dump . --emit llvm --item demo.ring.RingBuf.push --with-deps --max-lines 120
+```
+
+Because `fcu_iir::fl3::decode` reverses FL3 mangling on every LLVM `define` / `declare` header and assembly symbol label, `--item demo.ring.RingBuf.push` matches every monomorphized specialization of `demo.ring.RingBuf.push` without requiring the caller to know package hashes or specialization digests ahead of time.
+
+### 4.6 `luna explain` — Built-In Error Code Encyclopedia
 
 ```sh
 luna explain <code_or_num> [--format text|json]
 luna explain --list [--stage <lex|parse|macro|resolve|lowering|elab|verify|backend>] [--format text|json]
 ```
 
-- 接受不区分大小写的错误码格式：`E6001`、`6001`、`W4001`、`e7002` 等。
-- 词条直接对应编译器真实错误码（`E1xxx`–`E8xxx`）与高频 Flurry 语言特有规则（点分路径、无 `Option`/`Result`、错误行与 `DecideAllocErr`、comptime 值引用无指针、`Once` 仿射移动与部分移出、运行时依赖 allocator 参数、范式头不展开）。
-- 每条百科在 `json` 模式下包含：`code`、`stage`、`title`、`summary`、`flurry_rule`、`bad_example`、`good_example`、`related_codes`；`text` 模式渲染为紧凑清晰的终端说明文档。
+- Accepts case-insensitive code inputs: `E6001`, `6001`, `W4001`, `e7002`, etc.
+- Encyclopedia entries cover real compiler diagnostic codes (`E1xxx`–`E8xxx`) and high-frequency Flurry-specific rules:
+  - Dot-separated paths (never `::`);
+  - Native `?T` and `!E T` without `Option`/`Result`;
+  - Error rows and `std.mem.DecideAllocErr(allocator)`;
+  - Compile-time value-reference `self` semantics without comptime pointers;
+  - `Once` affine moves and partial field moves;
+  - Runtime-dependent allocator parameters;
+  - Non-unfolding normal-form heads (e.g., `Identity<T>` does not reduce to `T`).
+- **`--format json` Entry Schema**:
+  ```json
+  {
+    "schema_version": 1,
+    "kind": "explain",
+    "code": "E6012",
+    "stage": "elab",
+    "title": "Unhandled error label in error row",
+    "summary": "A fallible expression produces an error type that is neither handled by `! { ... }` nor declared in the enclosing function's return error row.",
+    "flurry_rule": "Error rows are sets of error enum types (`!E T` or `![E1, E2] T`). Under custom allocators, `std.mem.DecideAllocErr(allocator)` evaluates to `[AllocErr]` and must be propagated or eliminated.",
+    "bad_example": "pub fn alloc_one(quote allocator: lift *A) -> u32 where A :- std.mem.Allocator {\n    -- E6012: unhandled AllocErr\n    let b = std.mem.Box.new(1u32, .allocator = allocator)!;\n    b.*\n}",
+    "good_example": "pub fn alloc_one(quote allocator: lift *A) -> !std.mem.DecideAllocErr(allocator) u32 where A :- std.mem.Allocator {\n    let b = std.mem.Box.new(1u32, .allocator = allocator)!;\n    b.*\n}",
+    "related_codes": ["E6011", "E6013", "E6040"]
+  }
+  ```
+- **`--format text`**: Renders a concise, terminal-readable reference card containing the title, rule explanation, rejected and accepted Flurry examples, and related codes.
+- **`--list`**: Lists all registered encyclopedia codes, optionally filtered by `--stage`.
 
 ---
 
-## 5. 临时求值与确定性重构
+## 5. Ephemeral Evaluation and Deterministic Refactoring
 
-### 5.1 `luna eval` — 无痕临时表达式求值与布局探针
+### 5.1 `luna eval` — Zero-Pollution Expression Evaluation and Layout Probing
 
 ```sh
 luna eval <expr> [--pkg <path>] [--comptime|--runtime] [--layout] [--format text|json] [--overlay ...]
 ```
 
-- **问题背景**：Agent 在编写泛型、comptime 计算、错误行归约（如 `DecideAllocErr`）或底层内存布局代码时，常需要验证某个类型或表达式的真实求值结果，此前只能手动改代码再跑测试。
-- **执行模式**：
-  - `--comptime`（默认）：在隔离的临时覆盖模块中合成 `comptime fn __luna_eval()`（引入 `--pkg` 指定包及默认 prelude 上下文），调用纯 FCU `invoke_comptime_entry_fcu` 求值，不触碰工作区真实文件。
-  - `--layout`：在 comptime / 目标布局上下文中对 `<expr>` 指定的类型表达式求值并回报目标布局（`size`、`align`、与目标 triple），支持 `--build-target` / `--target-cpu` 覆写。
-  - `--runtime`：合成最小原生入口函数，经纯 FCU 后端编译并在临时目录执行，捕获结果与 `stdout`/`stderr`。
-- **JSON 响应**：
-  ```json
-  {
-    "schema_version": 1,
-    "kind": "eval",
-    "ok": true,
-    "mode": "comptime",
-    "expr": "std.mem.is_default_allocator(std.mem.DefaultAllocator.default)",
-    "value": "true",
-    "type": "bool",
-    "diagnostics": [],
-    "duration_ms": 11.6
-  }
-  ```
+**Problem Solved.** When authoring generic code, compile-time computations, conditional error rows (`DecideAllocErr`), or low-level memory layouts, developers and agents frequently need to observe the compiler's exact evaluation result for a single expression or type. Previously, this required editing a source file, writing a temporary test, running `luna test`, and reverting the edit.
 
-### 5.2 `luna refactor rename` — 确定性跨文件语义重命名
+**Execution Modes:**
+
+| Mode | Flag | Execution Mechanism |
+|---|---|---|
+| Compile-time evaluation | `--comptime` (default) | Synthesizes `comptime fn __luna_eval()` inside an isolated temporary overlay module importing `--pkg` and the default preludes, invokes the pure-FCU entry `invoke_comptime_entry_fcu`, and returns the evaluated value and static type without touching real workspace files. |
+| Type layout probe | `--layout` | Evaluates `<expr>` as a type expression in the target layout context and reports exact `size` (bytes), `align` (bytes), and target triple. Supports `--build-target` and `--target-cpu` overrides for cross-target layout inspection. |
+| Native runtime evaluation | `--runtime` | Synthesizes a minimal native entrypoint, compiles it through the pure-FCU LLVM backend into a temporary directory, executes the resulting binary, and captures its result value, exit status, `stdout`, and `stderr`. |
+
+**JSON Response (Comptime Mode):**
+
+```json
+{
+  "schema_version": 1,
+  "kind": "eval",
+  "ok": true,
+  "mode": "comptime",
+  "expr": "std.mem.is_default_allocator(std.mem.DefaultAllocator.default)",
+  "value": "true",
+  "type": "bool",
+  "diagnostics": [],
+  "duration_ms": 11.6
+}
+```
+
+**JSON Response (Layout Mode):**
+
+```json
+{
+  "schema_version": 1,
+  "kind": "eval",
+  "ok": true,
+  "mode": "layout",
+  "expr": "?u64",
+  "size": 16,
+  "align": 8,
+  "target": "x86_64-unknown-linux-gnu",
+  "diagnostics": [],
+  "duration_ms": 9.3
+}
+```
+
+**JSON Response (Runtime Mode):**
+
+```json
+{
+  "schema_version": 1,
+  "kind": "eval",
+  "ok": true,
+  "mode": "runtime",
+  "expr": "demo.math.add(19i32, 23i32)",
+  "value": "42",
+  "type": "i32",
+  "exit_code": 0,
+  "stdout": "",
+  "stderr": "",
+  "diagnostics": [],
+  "duration_ms": 68.4
+}
+```
+
+**Isolation Guarantees:** Every `luna eval` invocation creates its synthetic probe module and any compiled temporary executable inside a private ephemeral directory and removes that directory before returning. Neither the workspace's source tree nor its committed cache indices are modified. When compilation or evaluation fails, `ok` is `false`, `diagnostics` carries the structured `StructuredDiagnostic` entries, and the CLI returns exit code `1`.
+
+### 5.2 `luna refactor rename` — Deterministic Cross-File Semantic Rename
 
 ```sh
 luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|json]
 ```
 
-- 复用 `anar::WorkspaceAnalyzer` 的完整语义符号表与引用解析，只修改绑定到同一声明身份的标识符，不误伤不同作用域同名符号、字符串字面量或注释。
-- 输入 `<file>:<line>:<col>` 为 1-based，内部转换为 0-based `LspPosition` 执行重命名计算。
-- 执行前校验 `<new_name>` 是合法 Flurry 标识符且不与关键字冲突。
-- `--dry-run` 仅计算并输出编辑集合，不写磁盘；未传 `--dry-run` 时按文件逐一应用并原子落盘。
-- **JSON 响应**：
+**Behavioral Contract:**
+
+- **Binding-identity precision**: Powered by `anar::WorkspaceAnalyzer`'s full symbol table and reference resolution. Only occurrences bound to the exact same declaration identity are rewritten; identically named symbols in unrelated scopes, string literals, and comments are never touched.
+- **Coordinate conversion**: Accepts 1-based `<file>:<line>:<col>` and converts to 0-based `LspPosition` internally before computing workspace edits.
+- **Pre-flight validation**: Before computing or applying edits, validates that `<new_name>` is a lexically valid Flurry identifier and does not collide with any reserved Flurry keyword (such as `fn`, `where`, `requires`, `outcomes`, `static`, `comptime`, `match`, `or`). Invalid names are rejected with exit code `1` and a clear error diagnostic.
+- **Preview and Atomic Application**:
+  - Passing `--dry-run` computes and prints the complete edit set without writing to disk (recommended default for agent workflows prior to confirmation).
+  - Without `--dry-run`, edits are sorted in reverse offset order per file, applied in memory, and written atomically per file so partial writes cannot corrupt source files.
+- **JSON Response Shape**:
   ```json
   {
     "schema_version": 1,
@@ -512,58 +1207,93 @@ luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|j
 
 ---
 
-## 6. 原生 MCP 服务端（`luna mcp`）
+## 6. Native MCP Server (`luna mcp`)
 
-### 6.1 启动方式与传输帧协议
+### 6.1 Startup Invocation and Wire Framing Protocol
 
 ```sh
 luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 ```
 
-- **传输层**：基于 `stdin` / `stdout` 的 **换行分隔 JSON-RPC 2.0（NDJSON）**——每条 JSON-RPC 消息独占一行，以 `\n` 结尾（严格遵循 MCP stdio 传输规范，不发送 LSP 的 `Content-Length:` 头部；服务端读取侧可跳过空行，并可选兼容意外带 `Content-Length` 头的客户端，但写出侧一律严格输出单行 NDJSON）。
-- **静默 `stdout` 约束**：服务端生命周期内，任何编译器诊断、缓存日志或内部错误绝不写入 `stdout`，一律输出至 `stderr`。
-- **协议版本协商**：支持 `"2024-11-05"` 与 `"2025-03-26"`。收到 `initialize` 时，若客户端请求的 `protocolVersion` 在支持集合内则原样回显，否则回落到 `"2024-11-05"`。
+- **Transport Framing**: **Newline-delimited JSON-RPC 2.0 (NDJSON)** over `stdin` / `stdout`. Every JSON-RPC message occupies a single line terminated by `\n`, strictly conforming to the MCP stdio transport specification (without LSP `Content-Length:` headers). On the read side, the server skips empty lines and may optionally tolerate clients that inadvertently send `Content-Length` headers, while the write side ALWAYS emits strict single-line NDJSON.
+- **Silent `stdout` Invariant**: Throughout the entire lifetime of `luna mcp`, no compiler diagnostic, cache log, progress banner, or internal panic trace may be written to `stdout`. All non-protocol telemetry is routed exclusively to `stderr`.
+- **Protocol Version Negotiation**: Supports `"2024-11-05"` and `"2025-03-26"`. Upon receiving `initialize`, if the client's requested `protocolVersion` is in the supported set, the server echoes that exact version; otherwise it falls back to `"2024-11-05"`.
 
-### 6.2 JSON-RPC 2.0 生命周期方法
+### 6.2 JSON-RPC 2.0 Lifecycle Methods
 
-| 方法 | 类型 | 响应与行为 |
+| Method | Message Kind | Response and Behavior |
 |---|---|---|
-| `initialize` | Request | 返回 `{ protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "luna", version: <CARGO_PKG_VERSION> } }` |
-| `notifications/initialized` | Notification | 标记客户端就绪，**不返回任何响应** |
-| `ping` | Request | 返回 `{}` |
-| `tools/list` | Request | 返回全部 16 个工具的 `name`、`description` 与标准 JSON Schema `inputSchema` |
-| `tools/call` | Request | 在 `McpSession` 中执行工具，返回 `{ content: [{ type: "text", text: <json_string> }], structuredContent: <json_value>, isError: <bool> }` |
-| `shutdown` | Request | 返回 `{}` 并退出主循环（进程退出码 `0`） |
-| 未知通知 | Notification | 静默忽略 |
-| 未知方法 | Request | 返回 JSON-RPC 错误 `-32601`（`Method not found`） |
-| 非法 JSON / 参数 | Request | 分别返回 `-32700`（`Parse error`）或 `-32602`（`Invalid params`） |
+| `initialize` | Request | Returns `{ protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo: { name: "luna", version: <CARGO_PKG_VERSION> } }`. |
+| `notifications/initialized` | Notification | Marks the session as initialized; **emits no response**. |
+| `ping` | Request | Returns `{}`. |
+| `tools/list` | Request | Returns all 16 tools with `name`, `description`, and standard JSON Schema `inputSchema`. |
+| `tools/call` | Request | Executes the requested tool inside `McpSession` and returns `{ content: [{ type: "text", text: <json_string> }], structuredContent: <json_value>, isError: <bool> }`. |
+| `shutdown` | Request | Returns `{}` and exits the server loop cleanly with process exit code `0`. |
+| Unknown notification | Notification | Silently ignored (per JSON-RPC 2.0). |
+| Unknown method | Request | Returns JSON-RPC error `-32601` (`Method not found`). |
+| Malformed JSON / invalid params | Request | Returns JSON-RPC error `-32700` (`Parse error`) or `-32602` (`Invalid params`), respectively. |
 
-`tools/call` 同时填充 `content[0].text`（序列化后的 JSON 字符串）与 `structuredContent`（同等 JSON 对象），确保同时兼容仅读取文本块的 MCP 客户端与支持结构化结果的新版客户端。工具自身的语义/检查失败（如编译错误或测试失败）通过正常 JSON-RPC 结果配合 `isError: true`（或响应内 `ok: false`）返回，不滥用 JSON-RPC 传输层异常。
+**Dual-Compatibility Tool Result Envelope.** Every `tools/call` response populates BOTH:
+- `content[0]`: `{ "type": "text", "text": "<compact JSON string>" }` for MCP clients that consume text content blocks; and
+- `structuredContent`: the identical parsed JSON value for newer MCP clients that consume typed structured outputs directly.
 
-### 6.3 工具目录与输入 Schema
+**Transport Errors vs. Semantic Failures.** Domain-level compilation errors, verification failures, missing symbols, or failing tests are returned as normal JSON-RPC `result` objects carrying `isError: true` (and `ok: false` inside the JSON payload). JSON-RPC `error` objects are reserved strictly for protocol, framing, method-dispatch, and parameter-schema violations:
 
-全部 16 个内置工具与 CLI 子命令一一对应，共享 `crate::agent::*` 实现：
+```text
+# Protocol error: unknown JSON-RPC method (-32601)
+<- {"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"Method not found: tools/unknown"}}
 
-| # | 工具名 | 对应 CLI | 参数 Schema（`*` 为必填） | 返回摘要 |
+# Protocol error: missing required tool argument (-32602)
+<- {"jsonrpc":"2.0","id":10,"error":{"code":-32602,"message":"Invalid params: missing required field `expr`"}}
+
+# Semantic failure: valid JSON-RPC result with isError: true
+<- {"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"{\"schema_version\":1,\"kind\":\"diagnostics\",\"command\":\"check\",\"ok\":false,\"error_count\":1,\"warning_count\":0,\"truncated_count\":0,\"elapsed_ms\":14.2,\"diagnostics\":[...]}"}],"structuredContent":{"schema_version":1,"kind":"diagnostics","command":"check","ok":false,"error_count":1,"warning_count":0,"truncated_count":0,"elapsed_ms":14.2,"diagnostics":[...]},"isError":true}}
+```
+
+**Example Wire Transcript (Handshake + Speculative Check):**
+
+```json
+-> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"agent","version":"1.0"}}}
+<- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"luna","version":"0.1.0"}}}
+-> {"jsonrpc":"2.0","method":"notifications/initialized"}
+-> {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"flurry_check","arguments":{"path":".","overlays":{"src/buf.fl":"pub fn f() -> u32 { 1u32 }"},"max_diagnostics":20}}}
+<- {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"schema_version\":1,\"kind\":\"diagnostics\",\"command\":\"check\",\"ok\":true,\"error_count\":0,\"warning_count\":0,\"truncated_count\":0,\"elapsed_ms\":12.1,\"diagnostics\":[]}"}],"structuredContent":{"schema_version":1,"kind":"diagnostics","command":"check","ok":true,"error_count":0,"warning_count":0,"truncated_count":0,"elapsed_ms":12.1,"diagnostics":[]},"isError":false}}
+-> {"jsonrpc":"2.0","id":3,"method":"shutdown"}
+<- {"jsonrpc":"2.0","id":3,"result":{}}
+```
+
+### 6.3 Built-In Tool Catalog and Input Schemas
+
+All 16 MCP tools map 1-to-1 onto CLI subcommands and share `crate::agent::*` implementations without duplicating logic:
+
+| # | Tool Name | CLI Counterpart | Parameter Schema (`*` = required) | Return Summary |
 |---|---|---|---|---|
-| 1 | `flurry_check` | `luna check` | `path?: string`, `overlays?: object\|array`, `max_diagnostics?: int` | 结构化诊断信封（`ok`, `error_count`, `diagnostics`） |
-| 2 | `flurry_test` | `luna test` | `path?: string`, `filter?: string`, `list_only?: bool`, `workspace?: bool`, `member?: string` | 新版测试结果/清单 JSON（含各用例状态与失败输出） |
-| 3 | `flurry_outline` | `luna outline` | `path*: string`, `format?: "flurry"\|"json"`, `include_private?: bool`, `max_items?: int`, `overlays?: object\|array` | 剥离函数体的 API 大纲及截断计数 |
-| 4 | `flurry_query_symbol` | `luna query symbol` | `pattern*: string`, `path?: string`, `max_results?: int` | 匹配的工作区与 sysroot 符号列表 |
-| 5 | `flurry_query_def` | `luna query def` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | 1-based 位置对应的定义位置、签名与文档 |
-| 6 | `flurry_query_refs` | `luna query refs` | `target?: string`, `file?: string`, `line?: int`, `col?: int`, `max_results?: int`, `overlays?: object\|array` | 全工作区引用列表（支持符号名或 `file`+`line`+`col`） |
-| 7 | `flurry_query_impls` | `luna query impls` | `target*: string`, `path?: string`, `why_not?: string`, `overlays?: object\|array` | 固有 impl、runtime/comptime trait impl 及 `--why-not` 原因 |
-| 8 | `flurry_query_type` | `luna query type` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | 类型、阶段、错误/效应行、隐式参数、分派目标与 `source` |
-| 9 | `flurry_inspect_item` | `luna inspect item` | `item*: string`, `path?: string`, `overlays?: object\|array` | FCU 声明元数据、归一化签名、属性与依赖项 |
-| 10 | `flurry_inspect_verify` | `luna inspect verify` | `item*: string`, `path?: string`, `overlays?: object\|array` | `FnVerificationSummary`、初始化/移动/`Once`/Drop 摘要 |
-| 11 | `flurry_expand` | `luna expand` | `path*: string`, `item?: string`, `line?: int`, `format?: "flurry"\|"json"`, `overlays?: object\|array` | 宏/派生展开结果与 provenance |
-| 12 | `flurry_dump` | `luna dump` | `path?: string`, `emit?: "ast"\|"hir"\|"iir"\|"llvm"\|"asm"`, `item?: string`, `max_lines?: int` | 按项切片且有界截断的 IR / LLVM / 汇编文本 |
-| 13 | `flurry_eval` | `luna eval` | `expr*: string`, `pkg?: string`, `mode?: "comptime"\|"runtime"`, `layout?: bool`, `overlays?: object\|array` | 无痕临时求值结果或类型目标布局 |
-| 14 | `flurry_explain` | `luna explain` | `code?: string`, `list?: bool`, `stage?: string` | 错误码百科词条或阶段目录 |
-| 15 | `flurry_refactor_rename` | `luna refactor rename` | `file*: string`, `line*: int`, `col*: int`, `new_name*: string`, `dry_run?: bool` | 语义重命名编辑清单（默认建议先 `dry_run: true`） |
-| 16 | `flurry_metadata` | `luna metadata` | `path?: string` | 解析后的包图、目标与 umbrella 工作区元数据 |
+| 1 | `flurry_check` | `luna check` | `path?: string`, `overlays?: object\|array`, `max_diagnostics?: int` | Structured diagnostic envelope (`ok`, `error_count`, `diagnostics`) |
+| 2 | `flurry_test` | `luna test` | `path?: string`, `filter?: string`, `list_only?: bool`, `workspace?: bool`, `member?: string` | Modernized test results or discovery inventory JSON (with per-case status and failure outputs) |
+| 3 | `flurry_outline` | `luna outline` | `path*: string`, `format?: "flurry"\|"json"`, `include_private?: bool`, `max_items?: int`, `overlays?: object\|array` | Body-stripped API outline plus truncation counters |
+| 4 | `flurry_query_symbol` | `luna query symbol` | `pattern*: string`, `path?: string`, `max_results?: int` | Matching workspace and sysroot symbols |
+| 5 | `flurry_query_def` | `luna query def` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | Definition site(s), signature, and doc comment for a 1-based cursor position |
+| 6 | `flurry_query_refs` | `luna query refs` | `target?: string`, `file?: string`, `line?: int`, `col?: int`, `max_results?: int`, `overlays?: object\|array` | Workspace-wide references (accepts qualified symbol name or `file`+`line`+`col`) |
+| 7 | `flurry_query_impls` | `luna query impls` | `target*: string`, `path?: string`, `why_not?: string`, `overlays?: object\|array` | Inherent impls, runtime/comptime trait impls, and structured `--why-not` diagnosis |
+| 8 | `flurry_query_type` | `luna query type` | `file*: string`, `line*: int`, `col*: int`, `overlays?: object\|array` | Type, phase, error/effect rows, implicit args, dispatch target, and `source` |
+| 9 | `flurry_inspect_item` | `luna inspect item` | `item*: string`, `path?: string`, `overlays?: object\|array` | FCU declaration metadata, normalized signature, attributes, and dependencies |
+| 10 | `flurry_inspect_verify` | `luna inspect verify` | `item*: string`, `path?: string`, `overlays?: object\|array` | `FnVerificationSummary` with init/move/`Once`/`Drop` findings and `E7xxx` diagnostics |
+| 11 | `flurry_expand` | `luna expand` | `path*: string`, `item?: string`, `line?: int`, `format?: "flurry"\|"json"`, `overlays?: object\|array` | Macro/derive expansion output, provenance, and `E3xxx` diagnostics |
+| 12 | `flurry_dump` | `luna dump` | `path?: string`, `emit?: "ast"\|"hir"\|"iir"\|"llvm"\|"asm"`, `item?: string`, `max_lines?: int` | Item-sliced and line-bounded AST/HIR/IIR/LLVM/assembly text |
+| 13 | `flurry_eval` | `luna eval` | `expr*: string`, `pkg?: string`, `mode?: "comptime"\|"runtime"`, `layout?: bool`, `overlays?: object\|array` | Zero-pollution expression evaluation result or target type layout |
+| 14 | `flurry_explain` | `luna explain` | `code?: string`, `list?: bool`, `stage?: string` | Error-code encyclopedia entry or stage catalog |
+| 15 | `flurry_refactor_rename` | `luna refactor rename` | `file*: string`, `line*: int`, `col*: int`, `new_name*: string`, `dry_run?: bool` | Semantic rename edit set (agents SHOULD preview with `dry_run: true` first) |
+| 16 | `flurry_metadata` | `luna metadata` | `path?: string` | Resolved package graph, build targets, and umbrella workspace metadata |
 
-### 6.4 共享内存缓存与 `.flimg` 协同架构
+**Recommended Agent Edit-Verify Loop Over MCP:**
+
+1. Orient on unfamiliar modules with `flurry_outline` and `flurry_query_symbol` instead of loading full implementation files.
+2. Check exact error rows, implicit allocator arguments, and two-phase trait satisfaction via `flurry_query_type` and `flurry_query_impls(why_not=...)`.
+3. Validate candidate patches speculatively via `flurry_check(overlays=...)` before touching disk.
+4. When `E7xxx` verification errors arise, inspect `flurry_inspect_verify` and `flurry_explain(code=...)` to see exact partial-move or memory-view findings.
+5. Apply edits (or deterministic `flurry_refactor_rename`) and confirm behavior with `flurry_test`.
+
+### 6.4 Shared In-Memory Cache and `.flimg` Coordination Architecture
 
 ```text
                     ┌──────────────────┐     ┌──────────────────┐
@@ -576,7 +1306,7 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 │  luna mcp        │──▶│     luna::agent::*  (Unified Service)    │
 │  (McpSession)    │   └──────────────┬───────────────┬───────────┘
 └────────┬─────────┘                  │               │
-         │ 持久持有热会话               ▼               ▼
+         │ persistent hot session     ▼               ▼
          │              ┌─────────────────────┐ ┌─────────────────────────┐
          └─────────────▶│ anar::Workspace-    │ │ Pure FCU Driver         │
                         │ Analyzer (in-mem)   │ │ (Fcu / Elab / Verify)   │
@@ -590,33 +1320,45 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
                                 └──────────────────────────────┘
 ```
 
-- **热会话状态（`McpSession`）**：常驻持有 `anar::WorkspaceAnalyzer`、`workspace_root`、`sysroot` 与 `cache_dir`。会话首次请求完成 sysroot（`builtin`、`meta`、`build`、`attrs`、`verification`、`std`）与工作区包图的加载后，后续重复调用 `flurry_outline`、`flurry_query_*`、`flurry_refactor_rename` 直接命中内存符号索引与增量文档缓冲。
-- **磁盘镜像协同**：需要完整 FCU elaboration / verification / codegen 的工具（`flurry_check`、`flurry_inspect_*`、`flurry_test`、`flurry_eval`、`flurry_dump`）直接复用 `cache_dir` 中的零拷贝 `mmap` `.flimg` 包镜像与增量 CGU/共享库缓存，未改动的上游包与 sysroot 零重编译。
-- **请求级覆盖隔离**：MCP 工具收到 `overlays` 参数时，在 `WorkspaceAnalyzer` 中采用事务式临时覆盖——调用前保存受影响文档原状态，调用结束后立即恢复或关闭临时缓冲，确保一次试探性 `flurry_check(overlays)` 不会污染后续无覆盖请求。
-- **可测试接口**：`McpServer` 同时提供 `run_stdio()` 与泛型 `run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W)`，便于在单元测试与集成测试中直接驱动完整 JSON-RPC 生命周期与工具调用。
+- **Hot Session State (`McpSession`)**: Persistently holds `anar::WorkspaceAnalyzer`, `workspace_root`, `sysroot`, and `cache_dir`. After the first request loads the sysroot (`builtin`, `meta`, `build`, `attrs`, `verification`, `std`) and workspace package graph, subsequent `flurry_outline`, `flurry_query_*`, and `flurry_refactor_rename` calls hit the warm in-memory symbol index and incremental document buffers directly.
+- **Disk Image Coordination**: Tools that require full FCU elaboration, verification, or codegen (`flurry_check`, `flurry_inspect_*`, `flurry_test`, `flurry_eval`, `flurry_dump`) reuse zero-copy `mmap` `.flimg` (FLIM v1) package images and incremental CGU/shared-library artifacts inside `cache_dir`. Unmodified upstream packages and sysroot crates require zero recompilation.
+- **Per-Request Overlay Isolation**: Whenever an MCP tool call supplies `overlays`, `McpSession` applies transactional temporary overlays to `WorkspaceAnalyzer`—saving prior document state before invocation and restoring or closing temporary buffers immediately upon completion—so a speculative `flurry_check(overlays)` never leaks state into subsequent non-overlaid tool calls.
+- **On-Disk Staleness Refresh**: Because an external editor or agent file-write tool may modify workspace files between MCP calls, `McpSession` checks file modification metadata before servicing workspace queries and refreshes changed documents in `WorkspaceAnalyzer` while keeping unchanged sysroot and dependency symbols warm in memory.
+- **Testable Transport Interface**: `McpServer` provides both `run_stdio()` for production CLI execution and a generic `run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W)` method, allowing unit and integration tests to drive complete JSON-RPC lifecycles, framing edge cases, and all 16 tools deterministically in memory.
 
 ---
 
-## 7. 分阶段实施路线与兼容性说明
+## 7. Phased Implementation Roadmap and Compatibility
 
-### 7.1 分阶段实施路线
+### 7.1 Phased Delivery Plan
 
-1. **阶段 1 — 结构化诊断、新版测试输出与错误百科**
-   - 在 `compiler/diagnostic/src/structured.rs` 新增 `StructuredDiagnostic` / `StructuredSpan` / `StructuredLabel` / `StructuredSuggestion` 与 `DiagnosticContext::structured_diagnostics()`，保持全部既有诊断 API 向后兼容。
-   - 在 `compiler/luna/src/agent/{format.rs, test_render.rs, explain.rs}` 实现统一 `OutputFormat`（`text|json|jsonl|concise`）、新版 `luna test` 渲染与 `luna explain` 百科。
-   - 将全局 `--format`、`--max-diagnostics`、`--no-ansi`、`--quiet` 接入 `cli` 与 `main.rs`，并全面切换 `luna test` 输出。
-2. **阶段 2 — 虚拟文件覆盖、API 大纲与语义查询**
-   - 实现 `compiler/luna/src/agent/{overlay.rs, outline.rs, query.rs}`，提供 `--overlay` / `--overlay-json`、`luna outline` 与 `luna query symbol|def|refs|impls|type`。
-   - 接入 `anar::WorkspaceAnalyzer` 并在 `fcu_driver` 暴露只读 FCU elaboration 快照接口（`prepare_fcu_inspect_snapshot` / `FcuInspectSnapshot`），支撑精确的两相 trait 查询、`--why-not` 诊断与 `source: "fcu_elab" | "hir_fallback"` 降级机制。
-3. **阶段 3 — 深度检视、宏展开、精准 Dump、临时求值与语义重构**
-   - 实现 `compiler/luna/src/agent/inspect.rs`，接入 `luna inspect item|verify`、`luna expand`、`luna dump --item|--with-deps|--max-lines`、`luna eval` 与 `luna refactor rename`。
-   - 结合 Proposal 0009 的 FL3 反解能力完成 LLVM IR / 汇编的函数级精准切片。
-4. **阶段 4 — 原生 `luna mcp` 服务端与常驻缓存**
-   - 实现 `compiler/luna/src/mcp/{mod.rs, protocol.rs, tools.rs}`，完成 stdio NDJSON JSON-RPC 2.0 帧处理、协议版本协商、全部 16 个工具注册与 `McpSession` 热缓存。
-   - 补充端到端 CLI 与 MCP 协议集成测试（覆盖真实 sysroot、多包工作区、overlay 隔离与错误路径）。
+1. **Phase 1 — Structured Diagnostics, Modernized Test Rendering, and Error Encyclopedia**
+   - Add `StructuredDiagnostic`, `StructuredSpan`, `StructuredLabel`, `StructuredSuggestion`, and `DiagnosticContext::structured_diagnostics()` in `compiler/diagnostic/src/structured.rs`, preserving full backwards compatibility with all existing diagnostic APIs.
+   - Implement unified `OutputFormat` (`text|json|jsonl|concise`), modernized `luna test` rendering, and the `luna explain` encyclopedia in `compiler/luna/src/agent/{format.rs, test_render.rs, explain.rs}`.
+   - Wire global `--format`, `--max-diagnostics`, `--no-ansi`, and `--quiet` into `cli` and `main.rs`, and cut `luna test` over completely to the new renderer.
 
-### 7.2 兼容性与退役说明
+2. **Phase 2 — Virtual File Overlays, API Outlines, and Semantic Queries**
+   - Implement `compiler/luna/src/agent/{overlay.rs, outline.rs, query.rs}` delivering `--overlay` / `--overlay-json`, `luna outline`, and all five `luna query` subcommands (`symbol`, `def`, `refs`, `impls` with `--why-not`, `type`).
+   - Integrate `anar::WorkspaceAnalyzer` and expose a read-only FCU elaboration snapshot API (`prepare_fcu_inspect_snapshot` / `FcuInspectSnapshot`) from `fcu_driver`, powering two-phase trait queries, `--why-not` diagnostics, and explicit `source: "fcu_elab" | "hir_fallback"` provenance reporting.
 
-- **BREAKING CHANGE（`luna test` 输出格式）**：正式移除旧版 S-expression 输出 `(test-results ...)` 与 `(test-inventory ...)`。依赖旧文本格式的外部脚本与测试夹具应迁移至 `luna test --format json`（或 `jsonl`），读取稳定的结构化字段，不再对终端人类文本做脆弱正则解析。
-- **纯 FCU 边界**：本提案不恢复也不兼容已随旧 NIR 管线退役的 `--emit nir`、`--packages-stream-v1`、旧 `interpret` 与旧 `analyze` 子命令；对应使用场景分别由 `luna dump --emit iir|llvm|asm`、`luna eval --runtime`、`luna inspect verify` 与 `luna mcp` 承担。
-- **既有命令兼容**：`luna check`、`build`、`run`、`fmt`、`lsp`、`demangle`、`symbolize`、`init`、`new`、`add`、`tree`、`lock`、`metadata`、`clean` 在未传入新增选项时保持原有默认行为与退出码约定；所有新增 JSON 输出均带 `schema_version: 1`，后续新增字段遵循向后兼容扩展原则。
+3. **Phase 3 — Deep Inspection, Macro Expansion, Precision Slicing, Ephemeral Eval, and Semantic Refactoring**
+   - Implement `compiler/luna/src/agent/inspect.rs` and wire `luna inspect item|verify`, `luna expand`, `luna dump --item|--with-deps|--max-lines`, `luna eval` (`--comptime`, `--layout`, `--runtime`), and `luna refactor rename` (`--dry-run`).
+   - Integrate Proposal 0009's `fcu_iir::fl3::decode` ([0009-symbol-mangling.md](0009-symbol-mangling.md)) for function-level slicing of LLVM IR and assembly output.
+
+4. **Phase 4 — Native `luna mcp` Server and Warm Session Cache**
+   - Implement `compiler/luna/src/mcp/{mod.rs, protocol.rs, tools.rs}` covering NDJSON JSON-RPC 2.0 framing, protocol version negotiation (`"2024-11-05"` and `"2025-03-26"`), registration of all 16 tools, and persistent `McpSession` caching.
+   - Add end-to-end CLI and MCP integration tests exercising the real sysroot, multi-package workspaces, overlay isolation, and diagnostic/error paths.
+
+### 7.2 Compatibility, Breaking Changes, and Retired Interfaces
+
+- **BREAKING CHANGE (`luna test` output format)**: The legacy S-expression formats `(test-results ...)` and `(test-inventory ...)` are permanently removed. External scripts and test harnesses that previously parsed legacy S-expression output MUST migrate to `luna test --format json` (or `--format jsonl`) and consume stable schema fields rather than scraping human terminal text.
+- **Pure-FCU Boundary**: This proposal does not restore or maintain compatibility with interfaces retired alongside the legacy NIR pipeline—specifically `--emit nir`, `--packages-stream-v1`, legacy `interpret`, and legacy `analyze`. Their replacement workflows are:
+
+| Retired Legacy Interface | Pure-FCU Replacement |
+|---|---|
+| `luna dump --emit nir` | `luna dump --emit iir\|llvm\|asm` (with `--item`, `--with-deps`, `--max-lines`) |
+| `luna interpret` | `luna eval --comptime` / `luna eval --runtime` |
+| `luna analyze` | `luna inspect verify` / `luna query *` / `luna mcp` |
+| `--packages-stream-v1` | Zero-copy `.flimg` (FLIM v1) package images managed by `fcu_driver` |
+
+- **Existing Command Compatibility**: `luna check`, `build`, `run`, `fmt`, `lsp`, `demangle`, `symbolize`, `init`, `new`, `add`, `tree`, `lock`, `metadata`, and `clean` retain their existing default behavior and exit-code contracts whenever the new flags are not passed. All new JSON outputs include `"schema_version": 1`; future additions follow additive, backwards-compatible schema evolution within a major `schema_version`.

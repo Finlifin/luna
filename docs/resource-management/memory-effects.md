@@ -1,49 +1,169 @@
-# 内存效果
+# Memory Effects
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/resource-management/memory-effects.md)
 
-一次调用可以只改一个计数器，也可以替换整个缓冲区。调用方需要知道它影响哪里，以及调用后哪些访问仍然成立。
+## Overview
 
-内存效果描述这些行为；前后条件与结果关系补足它们的状态含义。声明一次 write，不等于已经取得任意写入许可。
+A single function call might modify one local counter, mutate a shared field, clear the initialized elements of a vector, or deallocate and replace an entire heap buffer. To reason safely about subsequent reads, writes, aliasing, and cleanup without inspecting every callee body, callers need a precise, modular description of what storage a call can affect and which views remain valid afterward.
 
-## 语法
+**Memory effects** describe those observable state transitions over memory locations and resource lifetimes. Preconditions (`requires`), postconditions (`ensures`), and reachability annotations (`&view T`) complement effect footprints by stating the logical value relationships and validity facts that hold before and after a call. Crucially, declaring a `write` effect states an upper bound on what a function *may* do—it never by itself grants permission to perform an arbitrary write without satisfying mutability, alignment, liveness, and initialization requirements.
 
-~~~text
+## Syntax
+
+Memory effect clauses, conditional outcomes, specification functions, and verification predicates follow these syntactic forms (`expr`, `parameter`, `clauses`, and `block` follow the [global grammar](../grammar/syntax)):
+
+```text
 outcome_clause -> outcomes outcome_expr
 outcome_expr -> outcome_case (',' outcome_case)* ','? | expr
 outcome_case -> case (':' id)? (expr | else) '=>' expr
 spec_function -> spec fn id(parameter*) (-> expr)? clauses? (block | '=' expr)
 requires_clause -> requires (':' id)? expr
 ensures_clause -> ensures (':' id)? expr
-~~~
+```
 
-原子内存效果与组合效果统一通过 **`spec fn`** 表达，而非 `predicate`。区域参数类型为 `verification.MemoryView`，调用处经由[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)中的 `AsCell` 规则自动规约，无需再借助 `quote id: lift Any` 特判。高阶回调的内存效果通过统一后缀 take-view `f(a1, ...)'call_outcomes` 投影为 `verification.MemoryEffect`（内部调用走正常调用类型检查，不执行且不消耗仿射实参）。
+### Uniform `spec fn` Representation and Higher-Order Projections
 
-为提供精确的诊断定位，`case`、`requires`、`ensures`、`asserts`、`assumes`、`invariant`、`decreases` 等验证与契约关键字均支持附加 `:label`（例如 `case:need_realloc`、`requires:in_bounds`、`ensures:preserved`）。
+Atomic memory effects and composite effect combinators are expressed uniformly through **`spec fn`** declarations rather than a separate `predicate` syntactic category:
 
-## 资源规格中的 ghost 字段
+- **Region operand typing**: Region parameters have type `verification.MemoryView`. At specification call sites, arguments are adapted automatically via the [`AsCell` target-guided adaptation rule](../type/receiver-adaptation.md#5-ascell-target-guided-adaptation-for-builtinmemoryview) rather than relying on a special-case `quote id: lift Any` parameter mechanism.
+- **Higher-order callback projection**: The memory effects of invoking a higher-order callback `f` with arguments `a1, ...` are projected through the uniform postfix take-view syntax `f(a1, ...)'call_outcomes`, which yields a value of type `verification.MemoryEffect`. Inside this projection, the call expression undergoes ordinary call type-checking (verifying argument types, arity, and trait bounds), but it is **never executed at runtime** and **never consumes affine arguments**.
 
-DR-0009 将指针和切片的访问能力表示为值上的逻辑事实。`p.ghost.mutability` 表示当前视图的访问权限，指针还提供 `p.ghost.alignment`，表示以字节计的保证对齐下界。这些事实不参与类型身份、布局或 ABI。指针变量自身可以重新绑定与否，和它是否允许改写目标是两个独立问题。
+### Diagnostic Labels (`:label`)
 
-~~~flurry
+To provide precise, stable diagnostic attribution when a contract fails at a call site or inside a function body, verification and contract keywords accept an optional `:label` suffix:
+
+| Keyword | Example with Label | Diagnostic Role |
+|---|---|---|
+| `case` | `case:need_realloc else => ...` | Identifies which conditional `outcomes` branch was selected or violated |
+| `requires` | `requires:in_bounds index < self.length()` | Names the specific entry obligation that failed to prove at a call site |
+| `ensures` | `ensures:preserved self.capacity() >= self.capacity()'old` | Identifies the specific exit guarantee that failed to prove on a return path |
+| `asserts` | `asserts:non_empty count > 0` | Identifies a static assertion obligation inside a function body |
+| `assumes` | `assumes:valid_range value <= 252` | Identifies a checked assumption or runtime guard site |
+| `invariant` | `invariant:cursor_bound i <= limit` | Names a loop invariant obligation |
+| `decreases` | `decreases:remaining limit - i` | Names a termination measure obligation |
+
+## Ghost Fields in Resource Specifications
+
+Per **DR-0009**, access capabilities on pointers and slices are modeled as logical facts attached to values rather than as separate pointer type constructors:
+
+- **`p.ghost.mutability`** states the current access permission carried by the view (initially `.writable` or `.read_only`).
+- **`p.ghost.alignment`** (available on pointers) states the guaranteed lower bound on the address alignment in bytes (a positive power of two).
+
+These ghost facts exist solely in the verification layer: they **do not** participate in nominal or structural type identity, memory layout, or calling-convention ABI. In particular, whether a pointer binding itself can be rebound (`let p` versus `var p`) is completely orthogonal to whether the target referenced through `p` may be mutated (`p.ghost.mutability`).
+
+```flurry
 fn set_value(p: *i32, value: i32)
 where requires:access p.ghost.mutability == .writable and p.ghost.alignment >= 4
 {
     p.* = value;
 }
-~~~
+```
 
-首批原子命题使用 `.writable`、`.read_only` 和大于等于正二次幂的对齐下界。在 HO-DOSL 中，`ghost.mutability` 与 `ghost.alignment` 统一表示为离散能力格 `CapFact(ViewTerm, CapKind)`（`Writable ⊑ ReadOnly`，`Align(M) ⊑ Align(N)` 当 $M \ge N$；不在 NIR `safe` 引入分数权限算术，保留 Flurry `*T` 的顺序可变别名模型）。读写权限可沿 `sub_view(a, b)` 向下继承。对齐约束作用于起始地址。仅凭包含关系无法证明两个视图具有相同的对齐下界，必须另证地址相同或偏移满足目标对齐。签名记录相应义务，调用点逐一证明，函数体使用这些前提。只读前提禁止通过对应资源执行写入、移动或终结。访问足迹和访问权限分别检查。
+In this example, `p` is a `let`-like non-rebindable parameter binding, yet `p.* = value` is legal because the precondition establishes both `.writable` mutability and at least 4-byte alignment on the target view. Conversely, passing a pointer whose ghost mutability is only `.read_only` (such as a pointer derived from an immutable `static`) is statically rejected at the call site:
 
-直接取址的局部存储根据目标槽的可变性提供权限，完整槽的对齐取自编译目标布局。别名沿用资源来源。控制流汇合后，每个可能来源都满足的性质才可使用。间接加载的指针不能从保存该指针的槽继承目标权限。缺少来源证据时，调用点不能假设已有可写权限或足够的对齐。字段偏移的精细对齐推理和用户自定义 ghost 声明仍待接入。
+```flurry
+static LIMIT: i32 = 100;
 
-## 正式定义
+-- Rejected: `LIMIT.ref` carries `.read_only` mutability, violating `requires:access`.
+fn invalid_mutation() {
+    set_value(LIMIT.ref, 200);
+}
+```
 
-### 原子效果与 `spec fn` 抽象
+### The Discrete Capability Lattice (`CapFact`)
 
-六种原子内存效果均由 `verification`（默认 `verification.prelude` 自动导出）以 `spec fn` 提供，返回 `verification.MemoryEffect`；常用组合子（如 `modify` 以及多参形式 `read(a, b)`、`write(a, b)`）同样以普通 `spec fn` 构造（原始 `.mem_*'builtin` 集中绑定于 `verification.bindings`）：
+Within HO-DOSL (the formal foundation of `safe`-tier verification on Normalized IR), `ghost.mutability` and `ghost.alignment` are unified as elements of a discrete capability lattice `CapFact(ViewTerm, CapKind)`:
 
-~~~flurry
+| Capability Dimension | Ordering Relation | Meaning |
+|---|---|---|
+| **Mutability** | `Writable ⊑ ReadOnly` | A writable capability entails read-only access; a read-only capability cannot be upgraded to writable |
+| **Alignment** | `Align(M) ⊑ Align(N)` whenever $M \ge N$ (both positive powers of two) | A stricter alignment guarantee (e.g., 8 bytes) entails every weaker power-of-two alignment (e.g., 4, 2, 1 bytes) |
+
+Importantly, `safe`-tier NIR verification does **not** introduce fractional permission arithmetic. This preserves Flurry's sequential mutable aliasing model for `*T` pointers—multiple live `*T` pointers can alias the same mutable storage while contracts and memory effects track accesses and invalidation explicitly. (Fractional permissions belong to the separate `verified` tier on Instantiated IR.)
+
+### Inheritance, Start-Address Semantics, and Propagation Rules
+
+Capability facts obey strict structural and control-flow rules:
+
+1. **Mutability inherits downward along view containment**: If `sub_view(a, b)` holds, then mutability capabilities on `b` propagate downward to `a`. Thus, a `.writable` view of a struct or slice grants `.writable` access to its contained fields or sub-slices, while a `.read_only` outer view propagates `.read_only` restrictions downward.
+2. **Alignment applies strictly to the starting address**: Containment `sub_view(a, b)` alone **never** proves that `a` shares `b`'s alignment lower bound (for example, a byte slice starting at offset 1 inside an 8-byte-aligned buffer is only 1-byte aligned). Proving an alignment lower bound on `a` requires proving either that `a` and `b` share the same starting address or that the byte offset from `b` satisfies the required alignment divisor.
+3. **Contract boundary discipline**: Function signatures record capability requirements in `requires` clauses. Every call site must discharge each requirement individually; the function body may then assume those facts as entry premises.
+4. **Read-only prohibition**: A `.read_only` premise statically forbids writing through, moving out of, or killing the corresponding resource.
+5. **Footprint and permission orthogonality**: Access footprints (`read`, `write`, `kill`) and access capabilities (`ghost.mutability`, `ghost.alignment`) are checked separately. Declaring `outcomes write(p)` does not grant `.writable` capability, and holding `.writable` capability does not allow a function whose declared `outcomes` is `read(p)` to perform a write.
+
+### Capability Origins and Current Boundaries
+
+Capability evidence enters the analysis from concrete storage origins and degrades conservatively when evidence is absent:
+
+| Source of Pointer / View | Mutability Evidence | Alignment Evidence |
+|---|---|---|
+| **Direct address of local slot** (`x.ref`) | Determined by the target slot's mutability rules | Full slot alignment taken from the compilation target's data layout |
+| **Immutable `static`** (`S.ref`) | `.read_only` | Static symbol layout alignment |
+| **Pointer copy / alias** (`let q = p`) | Inherits from source origin | Inherits from source origin |
+| **Control-flow join** (`if c { p } else { q }`) | Intersection (only capabilities satisfied by **every** possible incoming origin survive) | Minimum guaranteed alignment across all incoming origins |
+| **Indirect load from pointer slot** (`slot.*` where `slot: **T`) | **Not** inherited from the slot storing the pointer; must come from tracked origin evidence or explicit preconditions | **Not** inherited from the slot storing the pointer |
+| **Missing origin evidence** | Unknown (call site cannot assume `.writable`) | Unknown (call site cannot assume alignment beyond target minimum) |
+
+The following examples illustrate the three most important capability boundaries:
+
+```flurry
+static READ_ONLY_VAL: i32 = 10;
+
+-- Control-flow join: one branch is `.writable`, the other is `.read_only`.
+-- After the `if`, `chosen.ghost.mutability` degrades to `.read_only`.
+fn join_degrades_mutability(flag: bool) -> i32 {
+    let local: i32 = 20;
+    let chosen: *i32 = if flag { local.ref } else { READ_ONLY_VAL.ref };
+    -- Valid: `.read_only` permits reading.
+    chosen.*
+}
+
+-- Rejected: attempting to pass `chosen` to `set_value` after the join fails
+-- because `chosen.ghost.mutability` is not provably `.writable` on all paths.
+fn join_write_rejected(flag: bool) {
+    let local: i32 = 20;
+    let chosen: *i32 = if flag { local.ref } else { READ_ONLY_VAL.ref };
+    set_value(chosen, 30);
+}
+```
+
+Similarly, mutability of a pointer-holding slot never implies mutability of the loaded inner pointer, and view inclusion never transfers starting-address alignment by itself:
+
+```flurry
+-- Rejected: `slot` itself is a writable `**i32` slot, yet loading `slot.*`
+-- does not inherit `.writable` or alignment >= 4 without explicit evidence on `slot.*`.
+fn indirect_load_no_inherited_cap(slot: **i32)
+where requires:slot_cap slot.ghost.mutability == .writable
+{
+    let inner: *i32 = slot.*;
+    set_value(inner, 99);
+}
+
+-- Valid: explicitly requiring capabilities on the loaded target `slot.*`.
+fn indirect_load_with_cap(slot: **i32)
+where requires:inner_cap slot.*.ghost.mutability == .writable and slot.*.ghost.alignment >= 4
+{
+    let inner: *i32 = slot.*;
+    set_value(inner, 99);
+}
+```
+
+| Lattice Operation | Input Facts | Resulting Fact in `CapFact` |
+|---|---|---|
+| **Sub-view projection** (`sub_view(a, b)`) | `b: Writable`, `b: Align(8)` | `a: Writable` (inherited); `a`'s alignment requires address/offset proof |
+| **Control-flow join** (`branch1 ⊔ branch2`) | `Writable` and `ReadOnly` | `ReadOnly` (intersection of permitted capabilities) |
+| **Control-flow join** (`branch1 ⊔ branch2`) | `Align(8)` and `Align(4)` | `Align(4)` (weaker power-of-two lower bound) |
+| **Slot-to-pointee load** (`slot.*`) | `slot: Writable, Align(8)` | No capability inherited onto `slot.*` automatically |
+
+Fine-grained alignment inference across arbitrary struct field offsets and user-defined ghost field declarations remain pending integration into the verification pipeline.
+
+## Formal Definition
+
+### Atomic Effects and `spec fn` Abstraction
+
+Flurry defines six atomic memory effects. All six are provided by the `verification` builtin package (automatically exported via `verification.prelude`) as `spec fn` constructors returning `verification.MemoryEffect`. Common effect combinators—such as `modify` and variadic forms `read(a, b)` or `write(a, b)`—are ordinary `spec fn` definitions built on top of the centralized `.mem_*'builtin` bindings in `verification.bindings`:
+
+```flurry
 pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }
 pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }
 pub spec fn kill(...views: MemoryView) -> MemoryEffect { mem_kill(views) }
@@ -52,57 +172,201 @@ pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect { me
 pub spec fn system() -> MemoryEffect { mem_system() }
 
 pub spec fn modify(...views: MemoryView) -> MemoryEffect { read(views) and write(views) }
-~~~
+```
 
-- `spec fn` 处于规格层，构造程序行为规格而非执行对应的 runtime 内存动作，也不受仿射资源消耗限制。
-- 粗粒度来源根（`.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external`）作为 `verification.MemoryView` 上界直接传入同一套 `spec fn` 接口（其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`）。
-- 传入的表达式统一按 `AsCell` 目标引导适配转成 `verification.MemoryView`；未实现 `AsCell` 的类型必须显式写 `e'cell`、`e'reach` 或调用具名 `spec fn` 视图，不隐式默认 `'cell`。
+Three foundational rules govern all `spec fn` effect expressions:
 
-### 两张图上的六种效果
+1. **Pure specification-layer semantics**: Every `spec fn` lives strictly in the specification layer. Calling `read(v)`, `write(v)`, or `modify(v)` constructs a formal specification term describing program behavior; it never performs a runtime memory operation and is never constrained by affine resource consumption.
+2. **Coarse-grained origin roots**: Coarse memory regions—`.constant`, `.global`, `.immortal`, `.heap`, `.local`, `.tls`, and `.external`—are valid `verification.MemoryView` upper bounds that pass directly into the same `spec fn` interface. Their hierarchy satisfies `.constant ⊆ .immortal` and `.global ⊆ .immortal`:
 
-内存副作用不是孤立的标签集合，而是作用在**资源图（Resource Graph）**与**依赖图（Dependency Graph）**两张关联图上的状态操作：
-
-- **资源图 $G_R$** 维护存储/分配实例的生命周期（`Alive`/`Dead`）、包含层级（`contains`，如堆缓冲区包含其元素区间、结构体包含其字段）以及所有权/终结责任（`owns`）与槽位初始化状态。
-- **依赖图 $G_D$** 维护指针、视图与值对目标 `MemoryView` 有效性的依赖边（区分只需存活 `Alive` 与需要外层结构/标签不被覆写 `LayoutStable`）。
-
-| 效果 | 主要操作的图 | 描述的行为 | 不自动提供的保证 |
+| Coarse Root | Scope Represented | Containment Relation | Typical Use in Contracts |
 |---|---|---|---|
-| `read` | 查两张图 | 检查依赖前提与资源存活/初始化，记录读取区域 | 不因声明读就免除存活、初始化与类型合法检查 |
-| `write` | 资源图状态 + 依赖图事实 | 修改指定区域，撤销重叠区域的旧内容事实；覆写外层 `enum`/变体槽位时同时使依赖其内部载荷的 `LayoutStable` 视图失效 | 对普通存活标量槽不自动触发 `kill`，不自动释放对象 |
-| `kill` | **资源图**（触发依赖图失效） | 终结指定资源节点及其 `contains` 子树的当前世代；依赖图中指向它们的边随之失效 | 不沿依赖图递归析构持有其地址的对象 |
-| `connect` | **依赖图** | 建立/传播目标对来源视图的依赖边 | 不取得来源 `owns` 所有权，不使已失效来源复活 |
-| `move` | **资源图**（并迁移依赖图边） | 转移 `owns` 归属与值携带的外部依赖，源槽位变为已移出 | 不自动 `kill` 所拥有的底层堆分配 |
-| `system` | 外部可观察边界 | 标识外部可观察作用（如 I/O、同步事件） | 不替代真实 `read`/`write`/`kill` 或逃逸契约 |
+| `.constant` | Immutable compile-time constants and `.rodata` data | `.constant ⊆ .immortal` | Constant lookup tables (surface `read(.constant)` may be omitted when imposing no validity burden) |
+| `.global` | Static global storage (`static` / `static var`) | `.global ⊆ .immortal` | Global synchronization primitives or static state |
+| `.immortal` | Storage guaranteed to live for the entire process lifetime | Upper bound of `.constant` and `.global` | Views that never dangle for the duration of the program |
+| `.heap` | Dynamically allocated memory managed by allocators | Distinct from `.local` | Coarse upper bound for general heap operations |
+| `.local` | Current stack frame / local storage roots | Never permitted to escape to `.global`, `.immortal`, or `.external` | Local-only accesses hidden at boundary summary publication |
+| `.tls` | Thread-local storage | Bound to the current OS thread | Thread-local state access footprints |
+| `.external` | Unspecified external or caller-opaque storage | Conservative upper bound for external state | Escaping publication sinks (e.g., external queues or FFI sinks) |
 
-当 `src` 的类型为 `**T` 时，`connect(src.*, dst)` 让目标继承读出的 `*T` 所携带的依赖。
-保存该指针的局部槽位可以先于目标离开作用域，指针所指的存储仍须保持有效。
-此契约不允许被调函数把 `src` 自身的地址值写入 `dst`。
+3. **Explicit `AsCell` adaptation without silent fallback**: Every expression supplied where a `verification.MemoryView` is expected is adapted via the single-step shallowest `AsCell` rule. If the expression's shallowest type does not implement `AsCell`, the programmer must explicitly write `e'cell`, `e'reach`, or invoke a named `spec fn` view; the compiler never defaults silently to `'cell`.
 
-若 `src` 指向一个聚合值，且 `item` 字段保存着指针，`connect(src.item.*, dst)` 描述的是
-从字段读出的指针所携带的依赖。调用者可以把指向输入缓冲区的指针先放入局部聚合，再通过
-该字段交给 `dst`。聚合离开作用域后，`dst` 仍须遵守输入缓冲区的生命周期。
-若字段中保存的是另一个局部变量的地址，将它交给生命周期更长的外部存储仍会造成逃逸。
-这项声明也不允许被调函数把字段槽位自身的地址或另一字段的指针写入 `dst`。
+### Six Effects Over the Two Graphs
 
-当 `connect(p'cell, dst)` 的来源是形参 `p` 自身的槽位时，目标继承传入值携带的依赖。
-调用点按实参值的来源传播这些边，形参槽位的地址仍局限于本次调用。
-例如，向外部队列发送纯整数不会引入栈依赖。若发送的结构体含有指向调用者局部变量的指针，
-检查器仍须拒绝将该地址发布到 `.external`。这条规则仅适用于 `connect` 的来源，
-`read(p'cell)` 和 `write(p'cell)` 仍描述形参槽位自身。对于按值分裂、共享堆存储的句柄与容器（如 `Mpsc*`、`Oneshot*`、`Rc<Mutex<T>>`、`Arc<Mutex<T>>`，DR-0011），其共享写入口的外部逃逸契约与非局部视图约束纳入 HO-DOSL 统一治理（见 [HO-DOSL NIR 验证方案](../proposal/0012-ho-dosl-nir-verification.md)）。
+Memory effects in Flurry are not an unstructured bag of tags. They are precise state-transition operators acting over two coupled graphs maintained by the verification engine:
 
-### 分配器批量复位与 `quote .allocator` 隐式视图依赖（DR-0012 B1）
+- **The Resource Graph ($G_R$)** models physical storage and allocation instances: their lifecycle state (`Alive` or `Dead`), hierarchical containment (`contains`, e.g., a heap buffer contains its element range, a struct contains its fields), ownership and cleanup obligations (`owns`), and per-slot initialization state.
+- **The Dependency Graph ($G_D$)** models validity edges from holders (pointers, slice views, closures, or aggregate values) to their target `MemoryView`s. Edges distinguish between **liveness dependencies** (`Alive`: the target allocation/slot must remain live) and **layout-stability dependencies** (`LayoutStable`: the enclosing variant/structural layout must additionally not be overwritten).
 
-携带运行时依赖参数 `quote .allocator: lift *A` 的分配型容器（如 `Box`、`Vec`、`String`、`HashMap`）在其堆资源节点上隐式依赖对应分配器的状态视图 `allocator.alloc_state_view()`。在 HO-DOSL 目标语义下，`ArenaAllocator`、`PoolAllocator`、`FixedBufferAllocator`、`ScratchAllocator` 与 `CursorAllocator` 的批量复位方法（`reset`、`reset_retain`、`rewind`）声明 `outcomes kill(self.alloc_state_view())`：在仍有依赖该分配器的活跃容器或待运行 `Drop` 时调用批量复位会被静态拒绝，而在全部相关容器已退出作用域或完成清理后调用则安全放行。在 `fcu_verify` 与 `library/std/mem/` 完成该 HO-DOSL 分配器视图契约接线之前，批量 `reset` / `reset_retain` / `rewind` 作为过渡安全门禁保持为 `unsafe fn`。
+| Effect | Primary Graph(s) Affected | Semantic Action | Guarantees Explicitly *Not* Provided |
+|---|---|---|---|
+| `read` | Queries $G_R$ and $G_D$ | Checks dependency preconditions, storage liveness, and slot initialization; records read footprint | Declaring `read` does not waive liveness, initialization, capability, or type-validity checks |
+| `write` | $G_R$ state + $G_D$ facts | Modifies the specified region and invalidates stale content facts on overlapping views; overwriting an outer `enum`/variant slot additionally invalidates `LayoutStable` views pointing into its inner payload | Does not automatically `kill` an ordinary live scalar slot and does not automatically deallocate an object |
+| `kill` | **$G_R$** (triggers invalidation in $G_D$) | Terminates the current generation of the specified resource node and its entire `contains` subtree; every edge in $G_D$ targeting them becomes invalid | Does not recursively traverse $G_D$ to destruct objects that merely hold pointers to the killed resource |
+| `connect` | **$G_D$** | Creates or propagates dependency edges from `holder` to the target `MemoryView` | Does not transfer `owns` ownership of the source and cannot revive an already-dead source |
+| `move` | **$G_R$** (and migrates $G_D$ edges) | Transfers `owns` responsibility and external dependencies carried by the moved value; marks the source slot as moved-out | Does not automatically `kill` owned backing heap allocations |
+| `system` | External observable boundary | Marks externally observable effects (such as I/O, OS calls, or synchronization events) | Does not substitute for accurate `read`/`write`/`kill` footprints or escape contracts |
 
-用后缀 take-view `value'reach`（类型为 `verification.MemoryView`）描述传入值已携带的外部依赖的并集。
-它不包含存放这个值的参数槽位，也不凭空建立对值自身存储的借用。已证不含外部依赖的标量/纯值化简为空视图 `empty_view()`；来源未知的不透明泛型、指针或回调保持抽象 `Reach(value)`，绝不静默当空集。
-例如，`p'reach` 对指针描述其指向的区域，`p.*'reach` 描述读出的值携带的依赖。
-`read(x'reach)` 与 `write(x'reach)` 分别声明对这些区域的读写，
-`requires separated(x'reach, dst)` 要求它们与目标分离，
-`requires sub_view(x'reach, bound'reach)` 约束依赖包含关系。
-返回限定 `&x'reach T` 允许结果继承这些依赖。该规格不授予移动、释放或逃逸权限。
+#### Precision Rules for `connect`
 
-高阶接口通过 `f(a1, ...)'call_outcomes` 与 `f(a1, ...)'call_view` 多态转发回调的真实内存效果与返回可达性，避免退化为保守的 `.heap`/`.external`/`system()` 上界；例如 `OptionalOps.map` 写作：
+Because `connect(source, dst)` expresses how dependency edges propagate through pointers, struct fields, and by-value parameters, Flurry specifies three distinct source forms precisely:
+
+1. **Indirect pointer source (`src: **T`, `connect(src.*, dst)`)**:
+   - The destination `dst` inherits the external dependencies carried by the `*T` value loaded from `src.*`.
+   - The local slot holding that `*T` pointer may safely leave scope before `dst` does, provided the underlying storage pointed to by that `*T` remains alive for all uses of `dst`.
+   - This contract **forbids** the callee from storing the address of `src` itself into `dst`.
+2. **Aggregate field pointer source (`connect(src.item.*, dst)`)**:
+   - When `src` points to an aggregate whose `item` field holds a pointer, `connect(src.item.*, dst)` describes the dependencies carried by the pointer read from `src.item`.
+   - A caller can place a pointer to an input buffer inside a temporary local aggregate and hand it to `dst` through `item`; once the local aggregate leaves scope, `dst` remains bound only to the input buffer's lifetime.
+   - However, if `item` holds the address of another local variable, passing it into longer-lived external storage `dst` still constitutes an illegal escape and is rejected.
+   - This declaration **forbids** the callee from writing either the address of the `item` field slot itself or a pointer read from a different sibling field into `dst`.
+3. **By-value parameter slot source (`connect(p'cell, dst)`)**:
+   - When the source of `connect` is the parameter slot `p'cell` itself, `dst` inherits the external dependencies carried inside the incoming argument value.
+   - At the call site, those dependency edges are propagated from the caller's actual argument value, while the address of the parameter slot `p` remains strictly local to the call frame.
+   - Consequently, pushing a pure integer into an external queue introduces no stack dependency, whereas pushing a struct containing a pointer to a caller's local variable is still rejected as an illegal escape to `.external`.
+   - This value-dependency interpretation applies **exclusively** to the source position of `connect`. In `read(p'cell)` and `write(p'cell)`, `p'cell` continues to refer strictly to the parameter slot itself.
+
+The following examples contrast all three `connect` source forms and their exact escape boundaries:
+
+```flurry
+struct PtrEnvelope {
+    item: *u8,
+}
+
+-- Form 1: Indirect pointer source (`src: **u8`)
+-- `dst` inherits the dependencies of `src.*`, NOT the address of `src` itself.
+pub fn forward_ptr(src: **u8, dst: **u8)
+where outcomes read(src) and write(dst) and connect(src.*, dst)
+{
+    dst.* = src.*;
+}
+
+-- Form 2: Aggregate field pointer source (`src.item.*`)
+-- `dst` inherits the dependencies of the pointer stored in `src.item`.
+pub fn extract_envelope(src: *PtrEnvelope, dst: **u8)
+where outcomes read(src.item) and write(dst) and connect(src.item.*, dst)
+{
+    dst.* = src.item.*;
+}
+
+-- Valid: the local `envelope` slot ends before `out` is used,
+-- yet `buf` outlives `out`, so `connect(src.item.*, dst)` succeeds.
+fn valid_envelope_transfer(buf: *u8) -> *u8 {
+    var out: *u8 = buf;
+    do {
+        let envelope = PtrEnvelope { item: buf };
+        extract_envelope(envelope.ref, out.ref);
+    }
+    out
+}
+
+-- Rejected: `local_byte` lives only inside the inner block; storing its address
+-- inside `envelope.item` and connecting `envelope.item.*` into outer `out` escapes.
+fn rejected_envelope_escape(fallback: *u8) -> *u8 {
+    var out: *u8 = fallback;
+    do {
+        let local_byte: u8 = 7;
+        let envelope = PtrEnvelope { item: local_byte.ref };
+        extract_envelope(envelope.ref, out.ref);
+    }
+    out
+}
+
+-- Form 3: By-value parameter slot source (`connect(item'cell, .external)`)
+pub fn publish_external(item: T)
+where
+    T,
+    outcomes write(.external) and connect(item'cell, .external)
+{ ... }
+
+fn valid_publish_scalar() {
+    let count: u32 = 42;
+    -- Valid: `count` carries no external or local pointer dependencies.
+    publish_external(count);
+}
+
+-- Rejected: `env` carries a pointer to `local_byte`, which cannot connect to `.external`.
+fn rejected_publish_local_ptr() {
+    let local_byte: u8 = 9;
+    let env = PtrEnvelope { item: local_byte.ref };
+    publish_external(env);
+}
+```
+
+For split-by-value handles and shared heap containers—such as `Mpsc*`, `Oneshot*`, `Rc<Mutex<T>>`, and `Arc<Mutex<T>>` (**DR-0011**)—their shared-write entry points, external escape contracts, and non-local view constraints are governed uniformly under HO-DOSL (see [HO-DOSL NIR Verification Proposal](../proposal/0012-ho-dosl-nir-verification.md)).
+
+### Allocator Bulk Reset and Implicit `quote .allocator` View Dependencies (DR-0012 B1)
+
+Allocator-parametric containers carrying a runtime-dependent allocator parameter (`quote .allocator: lift *A`), including `Box`, `Vec`, `String`, and `HashMap`, carry an implicit dependency edge from their heap resource node to the corresponding allocator's state view `allocator.alloc_state_view()`.
+
+Under the target HO-DOSL semantics:
+
+- Bulk reset operations (`reset`, `reset_retain`, `rewind`) on arena-style and pooled allocators—specifically `ArenaAllocator`, `PoolAllocator`, `FixedBufferAllocator`, `ScratchAllocator`, and `CursorAllocator`—declare `outcomes kill(self.alloc_state_view())`.
+- Calling a bulk reset while any container or pending `Drop` depending on that allocator is still active is **statically rejected**, because killing `alloc_state_view()` invalidates the live dependency edges of those containers.
+- Calling a bulk reset after all dependent containers have exited scope or completed cleanup is **statically accepted** as safe.
+
+```flurry
+-- Target HO-DOSL contract shape for bulk arena reset:
+-- pub fn reset(*self)
+-- where outcomes modify(self) and kill(self.alloc_state_view())
+
+-- Valid under target HO-DOSL: `items` exits scope and drops before `arena.reset()`.
+fn valid_arena_phase()
+where quote arena: lift *std.mem.ArenaAllocator
+{
+    do {
+        var items = std.collections.Vec<u32, .A = std.mem.ArenaAllocator, .allocator = arena>.new();
+        items.push(10);
+        items.push(20);
+    }
+    -- All containers depending on `arena.alloc_state_view()` have already retired.
+    -- arena.reset();
+}
+
+-- Rejected under target HO-DOSL: `items` is still alive (and has a pending Drop / future use)
+-- when `arena.reset()` issues `kill(arena.alloc_state_view())`.
+fn rejected_arena_reset_while_live() -> u32
+where quote arena: lift *std.mem.ArenaAllocator
+{
+    var items = std.collections.Vec<u32, .A = std.mem.ArenaAllocator, .allocator = arena>.new();
+    items.push(10);
+    -- arena.reset();  -- kills `arena.alloc_state_view()` while `items` depends on it
+    items.length()
+}
+```
+
+**Transitional safety boundary**: Until `fcu_verify` and `library/std/mem/` complete full HO-DOSL allocator-view contract wiring, bulk `reset`, `reset_retain`, and `rewind` methods remain gated as `unsafe fn` so that soundness is never weakened in the interim.
+
+### Reachability (`'reach`), Callback (`'call_outcomes`), and Cleanup (`'drop_outcomes`) Projections
+
+Generic and higher-order APIs cannot hardcode concrete regions or assume conservative worst-case effects without losing precision. Flurry provides three specification projections to preserve exactness polymorphically:
+
+#### 1. Value Reachability Projection (`value'reach`)
+
+The postfix take-view `value'reach` has type `verification.MemoryView` and denotes the union of all external dependencies already carried by `value`:
+
+- It **excludes** the storage slot holding `value` itself and never fabricates a borrow of `value`'s own stack location.
+- Scalars and pure values proven to carry no external dependencies simplify automatically to `empty_view()`.
+- Opaque generic parameters, pointers of unknown origin, and unannotated callbacks remain as an abstract `Reach(value)` term—they are **never** silently collapsed to the empty view.
+
+Common specification forms using `'reach`:
+
+| Specification Form | Meaning |
+|---|---|
+| `p'reach` | For a pointer `p`, the memory region pointed to by `p` |
+| `p.*'reach` | External dependencies carried by the value loaded from `p.*` |
+| `read(x'reach)` / `write(x'reach)` | Declares read or write access over the external regions reachable through `x` |
+| `requires separated(x'reach, dst)` | Requires all external regions reachable from `x` to be disjoint from `dst` |
+| `requires sub_view(x'reach, bound'reach)` | Requires `x`'s external dependencies to be contained within `bound`'s reachability bound |
+| `-> &x'reach T` | Allows the returned value of type `T` to inherit the external dependencies carried by `x` |
+
+Declaring any of the forms above describes dependency or footprint bounds only; it never grants move, deallocation, or escape permission by itself.
+
+#### 2. Higher-Order Callback Projections (`'call_outcomes` and `'call_view`)
+
+Higher-order functions forward the true memory effects and return reachability of callback parameters via `f(a1, ...)'call_outcomes` and `f(a1, ...)'call_view`, preventing higher-order helpers from degrading to conservative `.heap`, `.external`, or `system()` upper bounds.
+
+For example, `OptionalOps.map` specifies its exact branch-dependent effect footprint as:
 
 ```flurry
 outcomes self match {
@@ -111,50 +375,223 @@ outcomes self match {
 }
 ```
 
-`value'drop_outcomes` 是类型为 `verification.MemoryEffect` 的规格投影，表示清理这个值所需的效果。求投影不会移动、调用或析构操作数。无需清理的值对应空效果，已知析构函数使用其实际契约，泛型值在代入时按实际类型和捕获环境实例化。不能从未知的析构行为推断纯度。
+#### 3. Cleanup Effect Projection (`value'drop_outcomes`)
 
-在上例的空分支，函数退出时仍要清理未调用的闭包及其捕获。若同一分支还会清理默认值，可用 `and` 组合效果。每项投影只覆盖相应值在该分支上的清理，不允许额外系统调用，也不允许用另一个分支的许可证明当前分支。
+The projection `value'drop_outcomes` has type `verification.MemoryEffect` and represents the exact memory effects required to drop `value`:
 
-两张图的区分直接消除了两类经典混淆：
-1. **移动容器 vs 扩容重分配**：`let v2 = v1` 在资源图上转移 `owns` 边而不 `kill` 堆分配，因此指向堆缓冲区的视图仍然有效；`v1.push(...)` 扩容则在资源图上 `kill(old_buffer)` 并建立新分配节点，指向旧世代缓冲区的视图立即失效，而扩容后重新获取的视图绑定到新世代节点。
-2. **释放分配 vs 清空元素**：`Vec.push` 扩容 `kill(self.buffer())` 终结整块堆分配；`Vec.clear` 仅 `kill(self.sub_view(0, self.length()))` 终结已初始化元素值而保留堆分配本身。
-3. **覆写 `enum` vs 覆写标量**：无论新值属于哪个变体，整体覆写枚举变量就是 `write(v'cell)`，它会使之前解构出的内部变体载荷指针（依赖 `LayoutStable`）失效；而覆写普通标量 `x = 99` 仅产生 `write(x'cell)`，不终结槽位，指向 `x` 的 `*i32` 仍可读到新值。
+- Evaluating `value'drop_outcomes` is purely static: it never moves, invokes, or destructs `value`.
+- Types requiring no cleanup project to the empty effect.
+- Types with a known `Drop` implementation project to that implementation's actual effect contract.
+- Generic values and closures instantiate `value'drop_outcomes` at substitution time using the concrete type and captured environment.
+- Unknown destructor behavior can **never** be used to infer purity.
 
-常量读取（`read(.constant)`）在对调用者无额外有效性负担时可省略表面标注，但实际操作仍须满足值与布局条件。
+In the `OptionalOps.map` example above, on the `null` branch the closure `f` is never called, yet exiting the function still drops `f` and its captured environment—hence `f'drop_outcomes`. If the same branch also drops a fallback default value, the effects are combined with `and` (e.g., `f'drop_outcomes and default_val'drop_outcomes`). Each projection covers strictly the cleanup of that operand on that specific branch: it never permits extra `system()` calls and never allows using permissions declared in one branch to justify operations in another branch.
 
-### 接口边界、默认规则与写法优化
+```flurry
+-- Combining `'reach`, `'call_outcomes`, `'call_view`, and `'drop_outcomes` on a higher-order helper:
+pub fn map_or_else(
+    input: ?T,
+    on_some: %c fn(T) -> R,
+    on_null: %d fn() -> R,
+) -> &(input match {
+    value? => on_some(value)'call_view,
+    null => on_null()'call_view,
+}) R
+where
+    T,
+    R,
+    c: Type.vars.Closure,
+    d: Type.vars.Closure,
+    outcomes input match {
+        value? => on_some(value)'call_outcomes and on_null'drop_outcomes,
+        null => on_null()'call_outcomes and on_some'drop_outcomes,
+    }
+{
+    input match {
+        value? => on_some(value),
+        null => on_null(),
+    }
+}
+```
 
-为兼顾日常编码负担、模块化编译与公开接口稳定性（SemVer），推导与显式声明按可见性边界严格切分：
+Notice the exact symmetry: whichever callback runs contributes its `'call_outcomes`, while the *unused* callback still contributes its `'drop_outcomes` because it is owned by `map_or_else` and dropped when `map_or_else` exits. When callers pass pure, non-dropping closures, both projections simplify cleanly to the empty effect; when either closure captures a resource whose `Drop` performs I/O or writes memory, those effects appear accurately in the caller's summary without polluting unrelated branches.
 
-- **包内私有函数与局部闭包**：未写显式 `outcomes` 时，编译器直接从函数体与被调用契约自动推导精确的两张图摘要。
-- **接口边界（`pub fn`、`case def`、`trait` 接口）**：**绝不应用基于函数体的自动推导**，契约必须完全由签名自身确定：
-  - **显式写出 `outcomes ...`**：关闭默认上界，严格核验实现（含隐式 `Drop` 与清理路径）处于声明上界之内；不得为通过检查而自动补写遗漏的效果。
-  - **标注 `pure fn`**：直接锁定到 P4 行为契约，无需手写空 `outcomes`。
-  - **完全未写 `outcomes` 且非 `pure`**：按纯签名机械赋予固定的保守上界（允许 `system()`、读取只读视图参数、修改 `*T` 指向的可变对象及其可能重分配的拥有资源；非 `Copy` 按值参数按 `move` 处理）。一旦显式开始标注 `outcomes`，该保守默认立即失效。
-  - **`case def`**：在主声明签名上统一写一次 `outcomes` / `pure` 与返回依赖，各分派分支自动继承并受其核验，无需逐臂重复。
-  - **`trait` 接口**：核心标准库接口（如 `Clone`、`Drop`、`Iterator`）可通过带默认值的关联 `spec fn`（如 `spec fn clone_effect(self) -> builtin.MemoryEffect = modify(self);`）将各实现的精确效果透传给泛型调用方，避免 trait 颜色爆炸。
-- **签名写法减负**：
-  - 在 `*self` 方法签名中，方法调用（如 `self.length()`、`self.buffer()`、`self.at_view(...)`）沿既有[接收者适配](../type/receiver-adaptation.md)自动解引用，而 `modify(self)` 停在最浅层命中 `*T` 的 `AsCell` 指代描述符本身，无需满屏书写 `self.*.`。
-  - 利用多参组合子（`read(a, b, c)`、`modify(a, b)`）减少重复 `and` 拼接。
+### Three Classic Confusions Eliminated by the Two-Graph Model
 
-### 条件与出口
+Explicitly separating $G_R$ (resource generations, containment, and ownership) from $G_D$ (liveness and layout-stability edges) directly resolves three common sources of confusion in systems programming:
 
-`outcomes` 效果合取表达允许足迹上界，不规定执行时序；`read` 与 `kill` 同时出现不能为“先终结、再读取”提供合法性。
+1. **Moving a container versus reallocating its buffer**:
+   - `let v2 = v1` executes a `move` in $G_R$: ownership (`owns`) transfers from `v1` to `v2` without issuing `kill` on the heap allocation node. Views pointing into the heap buffer remain valid.
+   - A reallocating `v1.push(...)` issues `kill(old_buffer)` in $G_R$ and creates a fresh allocation node for the new generation. Views bound to the old generation node are immediately invalidated, while views obtained after the push bind to the new generation node.
+2. **Releasing an allocation versus clearing elements**:
+   - A reallocating `Vec.push` issues `kill(self.buffer())`, terminating the entire heap allocation node and its `contains` subtree.
+   - `Vec.clear` issues `kill(self.sub_view(0, self.length()))`, terminating only the initialized element values while keeping the heap allocation node itself alive for reuse.
+3. **Overwriting an `enum` versus overwriting a scalar**:
+   - Overwriting an entire enum variable (`v = NewVariant(...)`) issues `write(v'cell)` regardless of whether the new value happens to carry the same variant tag or a different one. This invalidates all `LayoutStable` pointers previously destructured from `v`'s inner payload.
+   - Overwriting an ordinary scalar (`x = 99`) issues `write(x'cell)` without killing `x`'s storage slot; existing `*i32` pointers to `x` remain live and read the new value `99`.
 
-条件 `outcomes` 分支（`case:label cond => ...`）按书写顺序依据**入口快照 $\sigma_0$** 选择适用行为；`else` 是前面条件的补集。条件未证真不等于已证假：条件未知时，编译器合并所有未被排除分支的效果（并集），且只保留它们共同保证的性质（交集）。
+```flurry
+-- Confusion 1: Container move preserves heap buffer; reallocating push kills old buffer.
+fn move_vs_realloc() {
+    var s1 = "hello".to_string();
+    let slice = s1.as_str();
+    let s2 = s1;
+    -- Valid: `move` transferred `owns` to `s2` without killing the heap buffer.
+    println("{}", slice);
+    -- `s2` drops after `println`, releasing the buffer safely.
+}
 
-成功、错误（`!E`）、无结果（`?T`）等出口分别检查。容器扩容失败是否保留旧分配，是该操作的显式契约，不能从错误类型或函数名猜测强失败保证。
+-- Confusion 3: Scalar overwrite keeps `*i32` valid; enum overwrite invalidates payload pointer.
+enum TagVal {
+    num(i32),
+    flag(bool),
+}
 
-### 规格的所属层
+fn scalar_vs_enum_overwrite() {
+    var x: i32 = 10;
+    let px: *i32 = x.ref;
+    x = 99;
+    -- Valid: `write(x'cell)` on scalar `i32` does not kill `x`; `px.*` reads `99`.
+    println("{}", px.*);
+}
 
-程序状态、路径条件、两张图状态、区域关系与内存效果全部归属独立的程序验证层，即使出现在限定类型或 `where` 子句中，也不成为 PTC 的类型原子命题。
+-- Rejected: overwriting `v` invalidates `LayoutStable` payload pointer `inner`,
+-- even when the new value happens to use the same `num` variant.
+fn rejected_enum_payload_after_overwrite() {
+    var v = TagVal.num(1);
+    let inner: ?*i32 = v.ref match {
+        .num(p) => p,
+        .flag(_) => null,
+    };
+    v = TagVal.num(2);
+    if inner is p? do {
+        println("{}", p.*);
+    }
+}
+```
 
-## 常见示例
+| Operation | Action on $G_R$ | Action on $G_D$ | Effect on Existing Views |
+|---|---|---|---|
+| `let v2 = v1` (move container) | Transfers `owns` from `v1` to `v2`; marks `v1` moved-out | Migrates carried external dependencies; heap buffer stays `Alive` | Views into heap buffer remain valid; views of `v1'cell` become invalid |
+| `v.push(x)` (reallocating) | `kill(old_buffer)` + fresh allocation node `new_buffer` | All edges targeting `old_buffer` become dead | Pre-push buffer/element views invalidated; post-push views bind to `new_buffer` |
+| `v.clear()` | `kill(sub_view(0, len))`; `buffer` node remains `Alive` | Edges to cleared element slots become dead | Element views invalidated; buffer allocation itself stays live |
+| `x = 99` (scalar overwrite) | `write(x'cell)`; slot stays `Alive` | Invalidates stale value facts on `x`; `Alive` edges survive | `*i32` aliases remain valid and observe `99` |
+| `e = TagVal.num(2)` (enum overwrite) | Drops old payload; `write(e'cell)` | Invalidates all `LayoutStable` edges into `e`'s payload | Previously extracted payload pointers become invalid regardless of new variant |
 
-### 同时声明读取与写入
+Note on constant reads: `read(.constant)` may be omitted from surface `outcomes` annotations when it imposes no additional validity burden on callers, though the underlying access must still satisfy all value and layout requirements.
 
-~~~flurry
-pub spec fn modify(target: builtin.MemoryView) -> builtin.MemoryEffect {
+### Interface Boundaries, Default Rules, and Ergonomic Signature Conventions
+
+To balance everyday authoring ergonomics, modular separate compilation, and semantic versioning (SemVer) stability across package boundaries, Flurry enforces a strict split between inferred private summaries and signature-determined public contracts:
+
+| Declaration Kind | When `outcomes` Is Omitted | When `outcomes` Is Explicit | When Annotated `pure fn` |
+|---|---|---|---|
+| **Package-private `fn` and local closures** | Compiler automatically infers the precise two-graph summary from the body and callee contracts | Verified strictly against the declared upper bound | Verified against P4 runtime purity |
+| **Public `pub fn`** | **Never inferred from body**; assigned a fixed conservative signature-only upper bound | Disables conservative default; body (including implicit `Drop` and error/exit cleanup) must stay strictly within declared bound | Locks directly to P4 contract without writing an empty `outcomes` clause |
+| **`case def`** | Declared once on the main declaration (or takes conservative default if omitted); all dispatch arms inherit and are checked against it | Every dispatch arm inherits and is checked against the main declaration's `outcomes` | Every dispatch arm is checked against P4 |
+| **`trait` interface methods** | Follows signature-determined contract (never inferred from an implementer's body); may forward per-impl effects via associated `spec fn` | Every `impl` method must satisfy the trait's declared upper bound | Every `impl` method must satisfy P4 |
+
+Details of each boundary rule:
+
+- **Conservative default upper bound at unannotated interface boundaries**: When a `pub fn`, `case def`, or `trait` method writes neither `outcomes` nor `pure`, the compiler mechanically assigns a signature-determined conservative upper bound: it permits `system()`, reading read-only view parameters, modifying `*T` pointees together with their owned resources (including possible reallocation), and treats non-`Copy` by-value parameters as `move`. The moment a signature begins declaring an explicit `outcomes` clause, this conservative default is **completely disabled**—the compiler will never silently insert omitted effects just to make an implementation pass.
+- **Avoiding trait color explosion with associated `spec fn`**: Core standard-library traits such as `Clone`, `Drop`, and `Iterator` declare associated `spec fn` effect members with sensible defaults (for example, `spec fn clone_effect(*self) -> verification.MemoryEffect = modify(self);`). Concrete implementations override these associated `spec fn`s to expose their exact effects (including empty effects for pure implementations), allowing generic callers to stay polymorphic over exact implementation effects without duplicating traits into pure/impure variants.
+- **Ergonomic signature shorthand**:
+  - Inside `*self` method signatures, method calls such as `self.length()`, `self.buffer()`, and `self.at_view(...)` automatically dereference `self` through ordinary [receiver adaptation](../type/receiver-adaptation.md).
+  - By contrast, passing `self` directly to an effect combinator like `modify(self)` stops at the shallowest `AsCell` match for `*T`, referring cleanly to the receiver descriptor cell (`self'refcell`) without cluttering signatures with repeated `self.*.` prefixes.
+  - Variadic combinators (`read(a, b, c)`, `modify(a, b)`) consolidate repeated `and` conjunctions into concise lists.
+
+```flurry
+-- Example: Trait interface using an associated `spec fn` with a default effect
+-- to avoid splitting traits into pure/impure variants.
+pub trait Stepper {
+    assoc Item: Type;
+
+    spec fn next_effect(*self) -> verification.MemoryEffect = modify(self);
+
+    fn next(*self) -> ?Self.Item
+    where outcomes self.next_effect();
+}
+
+-- Public function with conservative signature-only default (omits `outcomes` and `pure`):
+-- permits `system()` and modifying `counter` (and any owned resources if applicable).
+pub fn bump_unannotated(counter: *u32) {
+    counter.* += 1;
+}
+
+-- Public function with explicit `outcomes`: conservative default is disabled;
+-- adding an unpermitted `println` or writing another pointer is statically rejected.
+pub fn bump_exact(counter: *u32)
+where outcomes modify(counter)
+{
+    counter.* += 1;
+}
+
+-- Public `pure fn`: locks directly to P4 without needing an empty `outcomes` clause.
+pub pure fn add_one(x: u32) -> u32
+where requires x < 4294967295
+{
+    x + 1
+}
+```
+
+### Conditions and Exits
+
+Effect clauses obey strict rules for ordering, conditional branching, and multi-exit reasoning:
+
+1. **Conjunction is an upper bound, not an execution schedule**: Writing `read(v) and kill(v)` in an `outcomes` clause states that both effects are permitted within the call's footprint; it does **not** specify which happens first and **never** legitimizes reading `v` after `v` has been killed.
+2. **Entry-snapshot conditional branches (`case:label cond => ...`)**:
+   - Conditional `outcomes` cases are evaluated in written source order against the **entry state snapshot $\sigma_0$**.
+   - `else` represents the logical complement of all preceding case conditions.
+   - **Unproved-true is not proved-false**: When a case condition evaluates to `Unknown` at a call site, the compiler conservatively merges all non-excluded branches—taking the **union** of their effect footprints and retaining only the **intersection** of their postcondition guarantees.
+3. **Per-exit verification**: Normal success returns, error exits (`!E`), and empty optional exits (`?T`) are checked separately. Whether a failed container reallocation preserves the old allocation intact is an explicit part of that operation's contract—it is never guessed from the error type name or the function's identifier.
+
+| Condition Result Against $\sigma_0$ | Selected Branches | Resulting Effect Footprint | Resulting Postcondition Guarantee |
+|---|---|---|---|
+| `case_1` proved `True` | `case_1` only | `footprint(case_1)` | `ensures(case_1)` |
+| `case_1` proved `False`, `case_2` proved `True` | `case_2` only | `footprint(case_2)` | `ensures(case_2)` |
+| `case_1` is `Unknown`, `case_2` proved `False` | `case_1` and `else` | `footprint(case_1) ∪ footprint(else)` | `ensures(case_1) ∩ ensures(else)` |
+| All prior cases `Unknown` | All branches including `else` | Union of all branch footprints | Intersection of all branch postconditions |
+
+```flurry
+-- Conditional `outcomes` evaluated against entry snapshot sigma_0:
+pub fn clamp_if_high(target: *u32, limit: u32)
+where outcomes
+    case:in_range target.* <= limit => read(target),
+    case:clamp else => modify(target),
+    ensures:bounded target.* <= limit
+{
+    if target.* > limit {
+        target.* = limit;
+    }
+}
+
+-- Call site 1: `x == 5 <= 10` is proved True at entry -> only `case:in_range` (`read(target)`) applies.
+fn call_proved_read_only() -> u32 {
+    let x: u32 = 5;
+    clamp_if_high(x.ref, 10);
+    x
+}
+
+-- Call site 2: `limit` is unknown -> both `case:in_range` and `case:clamp` remain possible;
+-- footprint merges to `read(target) ∪ modify(target) = modify(target)`,
+-- while the shared guarantee `target.* <= limit` survives.
+fn call_unknown_condition(limit: u32) -> u32 {
+    var x: u32 = 50;
+    clamp_if_high(x.ref, limit);
+    x
+}
+```
+
+### Specification Layer Membership
+
+Program state, path conditions, the two graphs ($G_R, G_D$), view/region relations, and memory effects belong **exclusively** to the independent program verification layer. Even when written inside qualified types (`&view T`) or function `where` clauses (`where outcomes ...`, `where requires ...`), they never become type-level atomic propositions in PTC (Propositional Type Constraints).
+
+## Common Examples
+
+### Declaring Combined Read and Write Effects
+
+```flurry
+pub spec fn modify(target: verification.MemoryView) -> verification.MemoryEffect {
     read(target) and write(target)
 }
 
@@ -165,24 +602,26 @@ where outcomes modify(target)
         target.* = value;
     }
 }
-~~~
+```
 
-`target` 类型为 `*i32`，经 `AsCell` 适配为 `target'refcell`。`modify` 描述目标允许被读取和修改，不隐含 `kill`；对仍存活的 `i32` 槽位写入后，其他合法指针会读到新值。
+Here, `target` has type `*i32`. Passing `target` to `modify(target)` adapts it via `AsCell` to `target'refcell`. `modify` permits reading and writing the pointed-to `i32` slot without implying `kill`; after the write completes on the still-live `i32` slot, any other valid pointer aliasing that slot observes the new value.
 
-### 显式上界不能掩盖实际写入
+### Rejected: Explicit Upper Bound Cannot Hide an Actual Write
 
-~~~flurry
--- 拒绝：实际行为不被只读上界允许。
+```flurry
+-- Rejected: writing through `target.*` exceeds the declared read-only upper bound `read(target)`.
 pub fn wrong_read_only(target: *i32)
 where outcomes read(target)
 {
     target.* = 0;
 }
-~~~
+```
 
-### 读取指针表示与读取目标不同
+Because `wrong_read_only` explicitly declares `outcomes read(target)`, the conservative default upper bound is disabled, and the write `target.* = 0` is statically rejected.
 
-~~~flurry
+### Reading a Pointer Representation vs. Reading Its Target
+
+```flurry
 struct PointerBox {
     pointer: *i32,
 
@@ -193,19 +632,19 @@ struct PointerBox {
     }
 }
 
-test {
+test read_pointer_slot_vs_pointee {
     let number = 6i32;
     let holder = PointerBox { pointer: number.ref }
     let pointer = holder.pointer_value();
     println("{}", pointer.*);
 }
-~~~
+```
 
-`self.pointer` 类型为 `**i32`，走最浅层 `AsCell` 得到 `self.pointer'refcell`（存放 `*i32` 的字段槽位本身），而不解引用到最内层的 `i32`。输出时的 `pointer.*` 才真正读取 `number`。
+Inside `pointer_value`, `self` has type `*PointerBox`, so field projection `self.pointer` yields type `**i32`. Because `AsCell` stops at the shallowest pointer layer (`*T`), `read(self.pointer)` resolves to `self.pointer'refcell`—reading the field slot that *stores* the `*i32` pointer, **not** dereferencing all the way to the inner `i32`. The actual read of `number` occurs later in the caller when `pointer.*` is evaluated inside `println`.
 
-### 条件 `outcomes` 与 `Vec` 的扩容/清空区分
+### Conditional `outcomes` Distinguishing `Vec` Reallocation vs. Clear
 
-~~~flurry
+```flurry
 impl Vec<T, .A = A, .allocator = allocator>
 where
     T,
@@ -228,13 +667,18 @@ where
         ensures:empty self.length() == 0
     { ... }
 }
-~~~
+```
 
-`modify(self)` 指代描述符本身；`self.length()` / `self.buffer()` 沿普通方法接收者适配自动解引用。`case:need_realloc` 终结整块堆分配 `buffer`，而 `clear` 仅终结元素区 `sub_view(0, length)` 并保留堆分配。
+Notice how each specification construct works together cleanly:
 
-### 清理效果属于函数行为
+- `modify(self)` adapts `*Vec<...>` via `AsCell` to the descriptor cell itself (allowing length/pointer/capacity updates).
+- `self.length()`, `self.capacity()`, `self.at_view(...)`, `self.buffer()`, and `self.sub_view(...)` use normal method receiver adaptation to invoke `spec fn` views on the `Vec`.
+- When the caller can statically prove `v.length() < v.capacity()` at entry, `case:within_cap` fires: only the descriptor and the single new slot at `self.length()` are written, so existing views into elements `0..v.length()` remain valid.
+- When capacity may be exceeded, `case:need_realloc` kills `self.buffer()` (invalidating old buffer views), whereas `clear` kills only `self.sub_view(0, self.length())` while preserving the backing allocation.
 
-~~~flurry
+### Cleanup Effects Belong to Function Behavior
+
+```flurry
 struct Trace {
     id: u32,
 }
@@ -248,56 +692,95 @@ impl Drop for Trace {
 fn quiet_body() {
     let value = Trace { id: 7 }
 }
-~~~
+```
 
-`quiet_body` 的完整行为包含 `system()` 输出。只扫描显式函数调用而漏掉清理，会错误地把它当成无外部效果。
+Although `quiet_body` contains no explicit I/O call in its surface statements, its complete behavior includes `system()` because `value` is dropped at scope exit and `Trace.drop` invokes `println`. An analysis that scanned only explicit calls while omitting elaborated cleanups would unsoundly classify `quiet_body` as free of external effects.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+## Comparison with Rust, Zig, C, and C++
 
-这些语言的普通函数签名没有与整套六种效果及两张图关系对等的通用入口。Rust 的引用和生命周期、C 的 `restrict`、C++ 的资源包装以及 Zig 的显式 allocator 参数，分别表达部分访问或责任约束，不能单独代替完整关系契约。
+Mainstream systems languages do not expose a unified, six-effect two-graph contract system directly in ordinary function signatures:
 
-编译器内部也会区分内存读取、写入等效果；LLVM 的相关属性是后端优化契约，不能只按名称与源语言效果互换。[LLVM 函数属性](https://llvm.org/docs/LangRef.html#function-attributes)
+| Language | Related Mechanism | Scope Difference |
+|---|---|---|
+| **Rust** | Shared (`&T`) and exclusive (`&mut T`) references with lifetime parameters | Encodes aliasing exclusivity and borrowing scopes in reference types, rather than separating six explicit graph effects (`read`, `write`, `kill`, `move`, `connect`, `system`) and conditional `outcomes` |
+| **C** | `const` qualifiers and `restrict` pointer annotations | Expresses local non-aliasing or surface read-only intent, without general ownership transfer, generation invalidation, or multi-exit effect contracts |
+| **C++** | RAII wrappers and `const`-qualified member functions | Encapsulates resource cleanup inside classes, without static effect footprints or graph-level dependency tracking across arbitrary calls |
+| **Zig** | Explicit allocator parameters and `const` slice/pointer types | Makes allocation explicit at call sites, without an integrated static effect and dependency-graph verification layer |
 
-## 运行时实现设计引导
+Optimizing compiler backends also track memory read/write summaries internally—for example, [LLVM Function Attributes](https://llvm.org/docs/LangRef.html#function-attributes) such as `memory(...)`. Those attributes express backend optimization contracts over low-level IR memory, and cannot be treated as one-to-one equivalents of Flurry's source-level resource and dependency effects merely by matching names.
 
-效果描述不要求每次 `read`/`write` 都进入运行时日志。静态已验证的行为直接执行；需要动态保持的条件由具体检查或协议承担。
+## Runtime Implementation Guidance
 
-受检调用在取得前置依据后执行，并按实际出口交付后置状态。系统动作和 allocator 行为不能因为没有最终返回值或发生在私有实现中而自动删除。
+Memory effect specifications do **not** require recording a runtime audit log for every `read` or `write`. Statically verified operations execute directly with zero extra instrumentation. Conditions that genuinely depend on dynamic state are enforced through concrete runtime checks (such as checked `assumes`) or explicit runtime protocols.
 
-## 编译器实现引导
+Every checked call executes only after its entry preconditions are established and delivers its post-state according to the exit path actually taken. Observable `system()` actions and allocator effects may never be eliminated merely because a call has no return value or resides inside a private helper.
 
-### 两张图流敏感状态转移与摘要
+## Compiler Implementation Guidance
 
-编译器在单函数控制流上执行前向流敏感分析，维护三元抽象状态 $\Sigma = (G_R,\ G_D,\ \mathcal{F})$，跨函数边界只实例化摘要而不展开函数体：
+### Two-Graph Flow-Sensitive State Transfer and Summaries
 
-~~~text
-G_R (资源图) = 节点(id, kind, gen, Singleton|Summary, Alive|Dead)、contains 层级、owns 边、槽位初始化状态
-G_D (依赖图) = holder -> Set<(MemoryView, Alive|LayoutStable, provenance)> + 按根节点的反向索引
-F   (事实库) = 当前路径上的符号标量关系、区间关系与带版本内存观察
-Contract     = 入口要求、条件足迹上界、各出口状态关系、结果依赖、剩余责任
-~~~
+The compiler performs a forward flow-sensitive analysis over each function's control-flow graph, maintaining a three-component abstract state $\Sigma = (G_R,\ G_D,\ \mathcal{F})$. Across function boundaries, the analyzer instantiates callee summaries rather than inlining or re-analyzing callee bodies:
 
-1. 按语句顺序检查操作前提（区分 `True`、`False` 与 `Unknown`）。
-2. 在 $G_R$ 与 $G_D$ 上同步执行转移：`read` 核验前提；`write` 先清理被覆盖旧值、对 `Singleton` 执行强更新（`Summary`/别名执行弱更新）、查反向索引失效重叠内容事实与 `LayoutStable` 变体载荷视图；`move` 转移 `owns` 与依赖边但不 `kill` 底层堆资源；`kill` 终结节点及其 `contains` 子树并延迟到后续实际使用/逃逸处按 `provenance` 报短因果链。
-3. 控制流合流时，效果足迹与 $G_D$ 依赖边取并集（may），存活/初始化与事实库 $\mathcal{F}$ 取交集（must）。
-4. 在所有出口（正常返回、错误传播、提前退出）展开剩余局部资源的逆序 `Drop`，检查返回值、写入外部的值及逃逸闭包环境在 $G_D$ 中的全部依赖目标仍为 `Alive`。
-5. 隐藏已证明不逃逸的私有局部节点，产出调用摘要；对显式 `outcomes` 或公开边界签名执行上界核验。
+```text
+G_R (Resource Graph)   = Nodes(id, kind, gen, Singleton|Summary, Alive|Dead), contains hierarchy, owns edges, slot initialization state
+G_D (Dependency Graph) = holder -> Set<(MemoryView, Alive|LayoutStable, provenance)> + reverse index by root node
+F   (Fact Store)       = Path-sensitive symbolic scalar relations, interval relations, and versioned memory observations
+Contract               = Entry preconditions, conditional footprint upper bounds, per-exit state relations, result dependencies, remaining responsibilities
+```
 
-### 符号化分析的五条硬边界
+The intraprocedural transfer loop proceeds in five stages:
 
-为保证分析时间可控、诊断稳定，符号化遵循五条硬边界：
+1. **Sequential precondition checking**: At each statement in execution order, verify required liveness, initialization, capability, and contract preconditions, strictly distinguishing `True`, `False`, and `Unknown`.
+2. **Coupled $G_R$ / $G_D$ state transfer**:
+   - `read`: verifies target preconditions and records the read footprint.
+   - `write`: drops any overwritten live old value first; performs a **strong update** on `Singleton` nodes and a **weak update** on `Summary` or potentially aliased nodes; queries the $G_D$ reverse index to invalidate overlapping content facts and any `LayoutStable` payload views when overwriting an outer variant slot.
+   - `move`: transfers `owns` responsibility and carried dependency edges without killing owned backing heap resources.
+   - `kill`: terminates the target node and its `contains` subtree, marking dependent edges invalid and deferring error reporting until an actual subsequent use or escape, where the recorded `provenance` yields a concise causal diagnostic chain.
+3. **Control-flow join**: At CFG merge points, effect footprints and $G_D$ dependency edges combine by **union** (may-analysis), whereas storage liveness, slot initialization, and the fact store $\mathcal{F}$ combine by **intersection** (must-analysis).
+4. **Exit cleanup and escape verification**: Along every exit edge (normal return, error propagation, early return, and effect exit), elaborate reverse-order `Drop` cleanups for remaining local resources, then verify that every dependency target in $G_D$ for the return value, externally written values, and escaping closure environments remains `Alive`.
+5. **Summary publication and boundary verification**: Project away private local nodes proven not to escape to produce the function's reusable summary; verify the inferred summary against any explicit `outcomes` clause or public interface contract.
 
-1. **封装展开边界**：`spec fn` 仅在私有字段可见的模块内展开为物理 `'cell`/`'refcell`；跨私有封装或泛型 trait 边界停留在抽象符号视图，仅凭公开或自动导出的 `lemma` 推理。
-2. **值符号化边界**：仅将整数/布尔 SSA 快照、区间端点和带版本号的纯 `spec fn` 观察纳入 $\mathcal{F}$；浮点算术、外部 I/O、无契约 FFI 与未展开递归结果直接抽象为 `⊤`。
-3. **循环有限抽象**：循环内静态分配点采用 **1-step recency abstraction**（拆为“本次迭代 `Singleton`”+“历史迭代 `Summary`”），避免无限生成节点；计数循环自动提取单调区间，一般循环采用有界轮次 widening 并在超限时保守扩大。
-4. **别名不指数分拆**：不对多指针参数枚举 $2^{k^2}$ 种别名组合；未证分离默认按可能重叠保守处理，仅在需要分离前提时按需查询 `separated(V1, V2)`。
-5. **严格三值语义**：区分证伪（`False`）与超能力/超预算（`Unknown`）；`Unknown` 绝不静默当真，在普通检查处报告精确残余义务，在 `assumes` 处按规则衔接合法 runtime checker。
+#### Step-by-Step Two-Graph State Trace Example
+
+To make the interaction among $G_R$, $G_D$, and $\mathcal{F}$ concrete, consider a small sequence that allocates a string, creates a view, moves the descriptor, and overwrites a scalar:
+
+| Step | Statement | $G_R$ Update | $G_D$ Update | $\mathcal{F}$ Update |
+|---|---|---|---|---|
+| 1 | `let s1 = "abc".to_string();` | Creates local `Singleton` slot `s1` (`Alive`, initialized) and heap node `buf#1` (`Alive`); `owns(s1, buf#1)` | None | `len(s1) == 3` |
+| 2 | `let v = s1.as_str();` | Creates local slot `v` (`Alive`, initialized) | Adds edge `v -> (buf#1, Alive, prov:L2)` | `len(v) == 3` |
+| 3 | `let s2 = s1;` | `move`: transfers `owns(s2, buf#1)`; marks `s1` moved-out; `buf#1` stays `Alive` | `v -> (buf#1, Alive)` remains valid | `len(s2) == 3` |
+| 4 | `println("{}", v);` | `read(buf#1)` + `system()`: verifies `buf#1` is `Alive` via $G_D$ | Unchanged | Unchanged |
+| 5 | Scope exit (`Drop` of `s2`) | `kill(buf#1)` then `kill(s2)` | Marks `buf#1` edges invalid (`v` has no remaining uses, so no error) | Local facts projected out |
+
+### Five Hard Boundaries of Symbolic Analysis
+
+To keep verification compile times predictable and diagnostics stable across edits, symbolic analysis enforces five hard boundaries:
+
+| Boundary | Rule | What Stays Precise | What Abstracts Conservatively |
+|---|---|---|---|
+| **1. Encapsulation expansion** | Unfold `spec fn` to `'cell`/`'refcell` **only** where private fields are visible | Module-internal view proofs | Cross-module / generic trait views reason solely via public or auto-exported `lemma`s |
+| **2. Value symbolization** | Track integer/bool SSA snapshots, interval endpoints, and versioned pure `spec fn` observations in $\mathcal{F}$ | Bounds checks, capacities, tags, pure view predicates | Floating-point arithmetic, external I/O, uncontracted FFI, unexpanded recursion abstract to $\top$ |
+| **3. Finite loop abstraction** | Apply **1-step recency abstraction** at loop allocation sites (`Singleton` current iteration + `Summary` history) | Current-iteration strong updates; monotonic ranges in counted loops | Prior iterations (`Summary`) take weak updates; general loops widen after bounded rounds |
+| **4. No exponential alias splitting** | Never enumerate $2^{k^2}$ aliasing pairs for $k$ pointer parameters | On-demand `separated(V1, V2)` queries where required | Unproven pointer pairs default to potentially overlapping |
+| **5. Strict three-valued logic** | Distinguish `True`, `False` (refuted), and `Unknown` (capability/budget exhausted) | Proved facts discharge checks; `False` gives counterexample diagnostics | `Unknown` never becomes `True`: emits residual obligation or connects to runtime checker at `assumes` |
+
+1. **Encapsulation expansion boundary**: A `spec fn` is unfolded into physical `'cell`/`'refcell` primitives **only** inside the module where its private fields are visible. Across private encapsulation boundaries or generic trait boundaries, the analyzer stops at the abstract symbolic view and reasons exclusively via public or automatically exported `lemma`s.
+2. **Value symbolization boundary**: Only integer/boolean SSA snapshots, interval endpoints, and versioned pure `spec fn` observations enter the fact store $\mathcal{F}$. Floating-point arithmetic, external I/O, uncontracted FFI calls, and unexpanded recursive results abstract directly to $\top$ (unknown).
+3. **Finite loop abstraction**: Static allocation sites inside loops use **1-step recency abstraction**—splitting each allocation site into a `Singleton` node for the current iteration and a `Summary` node representing all prior iterations—preventing unbounded node creation. Counted loops automatically extract monotonic index ranges; general loops perform bounded widening rounds and conservatively over-approximate once the bound is exceeded.
+4. **No exponential alias splitting**: For functions taking $k$ pointer parameters, the analyzer never enumerates all $2^{k^2}$ aliasing combinations. Unproven pointer pairs are treated conservatively as potentially overlapping by default; `separated(V1, V2)` is queried on demand only where an operation or contract requires disjointness.
+5. **Strict three-valued logic**: Verification strictly distinguishes refutation (`False`) from capability/budget exhaustion (`Unknown`). `Unknown` is **never** silently promoted to `True`: at ordinary verification sites it emits a precise residual proof obligation, and at `assumes` sites it connects cleanly to a valid runtime checker.
 
 ---
 
-### 当前编译器实现接线记录
+## Current Compiler Implementation Wiring Record
 
-局部存储的位置身份与参数所指向的位置身份必须分开。将局部字段的地址传给辅助函数后，辅助函数的读写契约仍要在实际位置上检查；只有在生成调用边界摘要时，才能隐藏已确认不逃逸的私有存储访问。不能把局部变量编号当作参数编号，也不能因为外部摘要没有记录某次写入，就跳过所有者可用性、初始化或析构检查。
+The sections below document the exact invariants, supported source patterns, and conservative boundaries currently wired into the compiler's memory-summary, resource-analysis, and program-verification passes. Any limitation explicitly noted here reflects current implementation wiring rather than a language-level prohibition.
+
+### Separating Local Storage Roots from Parameter Pointee Roots
+
+Local storage identity and parameter-pointee storage identity must remain strictly distinct throughout intraprocedural analysis. When the address of a local variable or local field is passed to a helper function, the helper's read/write contract must still be checked against the caller's actual local location. Only when publishing the outer function's boundary summary may accesses to private local storage—proven not to escape—be hidden from callers.
+
+The analyzer must never alias local variable indices onto parameter indices, and must never skip owner availability, initialization, or destructor checks merely because an external summary omits a local write:
 
 ```flurry
 fn flip(pointer: *bool) -> bool {
@@ -311,35 +794,135 @@ fn local_result() -> bool {
 }
 ```
 
-这里 `flip` 的指针访问在调用处落到 `value`；`local_result` 返回的是布尔值，不需要向调用者暴露 `value` 的位置。若改为返回 `value.ref`，则必须拒绝悬垂的局部来源；经过返回实参的辅助函数，也不能消除这一限制。
-
-当前实现已区分这两类根，支持无指针的拥有型局部存储及其字段取址、调用契约重定位，并在发布指针结果时拒绝局部来源。局部指针槽的间接加载／写入还需要额外的存储内容契约，尚未由这套摘要支持；这一实现限制不等于语言禁止局部指针变量。
-
-局部根的布局依据独立于当前表达式的名称绑定环境保存。分析默认实参时，名称查找切换到准备好的形参环境，但这些形参携带的指针仍可指向调用方的局部存储；切换环境不能丢失原有布局，也不能凭布局依据恢复已移动的资源。源代码中读取指针内容的默认表达式还须单独通过 P3 稳定性与有限完成检查。当前支持分析器能够确认 Copy 的读取结果和受检字段投影，并逐个检查所调用的辅助函数；资源层继续检查实际读取位置的有效性，不以纯度结论代替内存安全依据。
-
-立即调用的闭包可以同时携带直接指针捕获与已知代码捕获。内存分析分别保存指针来源、命名函数候选和匿名闭包的环境依据，并在普通实参求值前取得捕获快照；之后给原回调变量赋值，不会改写已经构造的环境。回调实参则在各自求值位置取得依据。相同函数类型不提供代码身份，缺失的回调契约仍保持未知。这是内存摘要能力，不自动使代码捕获通过独立的 P3／P4 检查。
-
-这种调用可以返回不含指针的拥有型聚合，或带有已知代码依据的结果。例如读取指针后构造结构体、元组或枚举，不要求将这些结果变成 Copy；资源层仍跟踪移动和析构。返回代码既保留命名候选，也保留匿名闭包环境，以便后续字段调用和高阶传参继续检查其真实行为。支持的聚合布局也能携带指针结果，按下文的结果字段契约保留来源；直接返回局部地址不会因经过闭包而合法化。
-
-核验已选择的 trait 方法摘要时，接口签名中的关联类型可在同一不可变实现环境中解析后与实现签名比较。这个步骤只取得类型身份依据，不展开 normal-form 头，也不免除调用的程序前提和实际内存检查。查询有独立的预算份额，完成结果仅在当前摘要分析中复用。按值参数内的指针来源需另外经过跨调用映射和存活检查，不能借助关联类型解析跳过这些检查。
-
-直接从泛型定义生成摘要时，类型参数和值参数按声明的种类分别替换，包括 `T, tag:T` 这样的依赖输入。方法签名、主体中的类型、闭包环境及回调候选使用同一组参数身份；不同值实参仍属于不同实例。读取已确定的标量值参数本身不访问运行时存储，但方法对指针的读取、写入和结果来源继续进入摘要。例如：
+In this example:
+- Inside `local_result`, `flip`'s read and write contract relocates onto the local storage root `value`.
+- Because `local_result` returns only a copied `bool`, it hides `value`'s private storage from its own summary.
+- If `local_result` instead returned `value.ref`, the escape check rejects the dangling local root; forwarding `value.ref` through an identity helper function cannot sanitize or erase that local origin.
 
 ```flurry
-struct Cell where T, tag:T { value:T }
-impl Cell<T,tag> where T, tag:T {
+fn identity_ptr(p: *bool) -> *bool {
+    p
+}
+
+-- Rejected: even though `value.ref` passes through `identity_ptr`,
+-- its remapped origin remains the local root `value`, which cannot escape.
+fn rejected_local_escape() -> *bool {
+    let value = false;
+    identity_ptr(value.ref)
+}
+```
+
+| Root Kind | Lifetime Scope | Visibility in Boundary Summary | Legal Return Target? |
+|---|---|---|---|
+| **Local storage root** (`let x = ...; x.ref`) | Current function frame (or enclosing block) | Projected away once proven non-escaping | **No** (always rejected as dangling escape, even after helper forwarding) |
+| **Parameter pointee root** (`fn f(p: *T)`) | Provided by caller across the call | Exported as symbolic parameter path (`param[i]`) | **Yes** (mapped back to caller's argument origin at each call site) |
+| **By-value parameter field pointer** (`fn f(link: Link)`) | Stored pointer inside parameter's field | Exported as `input-fields` path (`param[i].field`) | **Yes** (caller selects argument's field origin before appending callee projections) |
+
+#### Current Root-Tracking Coverage and Default-Argument Environments
+
+- **Supported local roots**: The implementation distinguishes local roots from parameter-pointee roots, supports pointer-free owned local storage and field address-taking, relocates callee contracts onto local roots, and rejects publishing local roots in pointer returns. Indirect loads and writes through local pointer slots require additional stored-content contracts not yet supported across every summary path; this is an implementation boundary, not a language ban on local pointer variables.
+- **Layout preservation across default-argument environments**: Layout evidence for local roots is stored independently of the current lexical name-binding environment. While analyzing a default argument expression, name lookup switches to the callee's prepared-parameter environment, yet pointers carried in those prepared parameters may still refer to the caller's local storage. Switching environments must neither lose the caller's layout evidence nor use layout evidence to resurrect a moved-out resource.
+- **Orthogonality with P3 checks**: Default expressions that read through pointers must separately pass P3 stability and finite-completion checks. Currently, the analyzer supports reads whose result is confirmed `Copy`, checked field projections, and per-helper checks on invoked helper functions. The resource layer continues to verify the liveness and validity of every accessed target—a purity result never substitutes for memory-safety evidence.
+
+### Immediate Closures, Code Captures, and Owned Aggregate Returns
+
+Immediately invoked closures may combine direct pointer captures with known code captures. Memory analysis tracks pointer origins, named-function candidates, and anonymous-closure environments separately:
+
+1. **Pre-argument capture snapshots**: Capture environments are snapshotted *before* ordinary call arguments are evaluated. Reassigning the original callback variable afterward does not retroactively mutate an already-constructed closure environment.
+2. **Per-argument callback evidence**: Callback arguments obtain their code evidence at their own evaluation positions. Sharing a function type never establishes code identity; missing callback contracts remain `Unknown`.
+3. **Summary capability vs. purity**: Tracking code captures in memory summaries does not automatically make those captures pass independent P3 or P4 purity checks.
+4. **Supported return shapes**: Immediate closure calls may return:
+   - Pointer-free owned aggregates (such as structs, tuples, or enums constructed after reading pointers), without requiring those aggregates to become `Copy`—the resource layer still enforces move and drop rules.
+   - Known code results, preserving both named candidates and anonymous closure environments so subsequent field calls and higher-order forwarding check their real effects.
+   - Supported pointer-bearing aggregate layouts, retaining per-field origins under the result-field contract described below. Returning a local address remains illegal even when routed through a closure.
+
+```flurry
+fn read_only_cb(p: *bool) -> bool { p.* }
+fn write_cb(p: *bool) -> bool { p.* = true; true }
+
+-- Pre-argument capture snapshot: the immediate closure captures `cb` (`read_only_cb`)
+-- before ordinary arguments are evaluated; rebinding `cb` afterward does not alter it.
+fn snapshot_before_rebind(flag: *bool) -> bool {
+    var cb: fn(*bool) -> bool = read_only_cb;
+    let invoke = || cb(flag);
+    cb = write_cb;
+    invoke()
+}
+```
+
+| Closure Capture Aspect | Timing / Mechanism | Soundness Invariant |
+|---|---|---|
+| **Direct pointer capture** | Recorded at closure construction | Preserves target origin; never turns a local root into an exportable return target |
+| **Named function / anonymous closure capture** | Snapshotted before ordinary argument evaluation | Later reassignment of the outer callback binding never rewrites an already-built environment |
+| **Callback parameter argument** | Code evidence obtained at argument evaluation site | Identical function types never confer identical code identity; missing contracts remain `Unknown` |
+| **Owned aggregate return** | Layout-checked at return site | Does not require `Copy`; resource layer still enforces affine move and `Drop` |
+
+### Trait Method Summaries and Generic Definition-Site Summaries
+
+#### Trait Method Verification with Associated Types
+
+When verifying a selected trait method's summary against the trait interface signature, associated types appearing in the interface signature may be resolved within the same immutable implementation environment before comparing signatures:
+
+- This resolution supplies **type-identity evidence only**: it never unfolds normal-form heads and never waives program preconditions or actual memory checks at call sites.
+- Associated-type queries draw from an independent budget quota, and completed results are reused strictly within the current summary analysis.
+- Pointer origins inside by-value arguments still require cross-call origin mapping and liveness verification; resolving an associated type never bypasses those checks.
+
+#### Direct Generic Summaries and Dependent Value Parameters
+
+When summarizing a generic definition directly, type parameters and value parameters are substituted according to their declared kinds, including dependent inputs such as `T, tag: T`:
+
+- The method signature, body types, closure environments, and callback candidates share the same parameter identities; distinct value arguments still yield distinct instances.
+- Reading a finalized scalar value parameter does not access runtime memory, whereas reads, writes, and return origins involving pointers continue to enter the memory summary.
+
+```flurry
+struct Cell where T, tag: T { value: T }
+
+impl Cell<T, tag> where T, tag: T {
     fn view(*self) -> *T {
-        let pass = |pointer:*T| pointer;
+        let pass = |pointer: *T| pointer;
         pass(self.*.value.ref)
     }
 }
 ```
 
-已完成的 bool 值参数可以决定 `if` 和布尔短路分支，摘要仅保留实际可达分支的指针来源；普通 runtime 条件仍合并所有可能分支。此判断不调用函数，也不展开 normal-form 头。 嵌套记录值参数中的 bool 字段同样适用：例如 `mode.enabled and not mode.nested.ready`。投影之前检查整个记录的字段名、结构和各字段的声明域，不能用一个合法字段掩盖其他字段的错误。记录仅携带已完成的编译期数据时，读取它不引入运行时存储来源；指针和代码值仍需要各自的来源契约。替换、域检查和投影均受摘要预算限制，预算耗尽不能作为分支已确定的依据。
+#### Compile-Time `bool` Value Parameters and Nested Record Fields
 
-`view` 的返回指针仍指向接收者的 `value` 字段。闭包转发不延长接收者的存活期；已知回调也必须与替换后的实际签名一致，不能因代码身份已知就忽略类型不匹配。这里不把值参数命题交给 PTC，程序内存关系仍由程序验证层检查。
+Finalized `bool` value parameters can statically decide `if` branches and short-circuit boolean operators so the summary retains only the reachable branch's pointer origins; ordinary runtime conditions continue to merge all possible branches:
 
-摘要生成端现在能区分“按值形参内的指针字段”和“沿指针访问的目标字段”。例如下面的读取来源是形参 `link` 的 `target` 字段所保存的指针，不能解释成对 `link` 本身取址后访问字段：
+- This decision step never invokes functions and never unfolds normal-form heads.
+- Nested record value parameters containing `bool` fields are supported identically—for example, `mode.enabled and not mode.nested.ready`.
+- Before projecting any field, the analyzer validates the entire record's field names, structure, and every field's declared domain so one valid field can never mask an error in another field.
+- Reading a record that carries solely finalized compile-time data introduces no runtime storage root; pointers and code values still require their own origin contracts.
+- Substitution, domain validation, and projection are all subject to the summary budget; budget exhaustion can never be treated as proof that a branch was decided.
+
+In `Cell.view` above, the returned pointer still points to the receiver's `value` field. Forwarding through the closure `pass` does not extend the receiver's lifetime, and known callbacks must still match their substituted signatures—known code identity never overrides type mismatches. None of these value-parameter propositions are routed to PTC; program memory relations remain exclusively in the program verification layer.
+
+```flurry
+struct SubMode { ready: bool }
+struct Mode { enabled: bool, nested: SubMode }
+
+-- Finalized record value parameters statically prune unreachable branches in generic summaries
+-- after validating the entire record's field names, structure, and field domains.
+fn select_by_mode(left: *bool, right: *bool) -> *bool
+where mode: Mode
+{
+    if mode.enabled and not mode.nested.ready {
+        left
+    } else {
+        right
+    }
+}
+```
+
+| Branch Condition Source | Branch Pruning in Summary? | Whole-Record Domain Validation Required? | Budget Exhaustion Behavior |
+|---|---|---|---|
+| **Finalized `comptime` `bool` value parameter** | Yes (retains reachable branch only) | N/A (scalar `bool`) | Falls back conservatively to merging all branches |
+| **Nested `comptime` record `bool` fields** (`mode.enabled and not mode.nested.ready`) | Yes (retains reachable branch only) | **Yes** (all fields checked before projection; one valid field never masks another field's error) | Falls back conservatively to merging all branches (never treats exhaustion as proved decision) |
+| **Ordinary runtime `bool` condition** | No (merges all reachable branches) | Standard runtime type-checking | Merges all reachable branches |
+
+### By-Value Parameter Pointer Fields (`input-fields`) and Control-Flow Aggregates
+
+The summary generator strictly distinguishes between **a pointer stored inside a field of a by-value parameter** and **a field accessed through a pointer parameter**. In the following example, the dereference reads through the pointer stored inside `link.target`—it must never be interpreted as taking the address of `link` itself and indexing a pointee field:
 
 ```flurry
 struct Link { target: *bool }
@@ -350,9 +933,18 @@ fn read(link: Link) -> bool {
 }
 ```
 
-此类来源在摘要中保留独立的 `input-fields` 路径，支持嵌套字段、局部绑定、整体赋值以及分支来源合并。赋值替换旧来源；某条路径缺失依据时仍保持未知。摘要之间的调用组合会先用 `input-fields` 选择实参中保存的指针来源，再拼接被调用方的目标路径。形参换位、嵌套字段投影和返回指针都保留这一顺序；默认实参使用已准备好的前序形参来源。字段路径不会被当作指针目标的附加偏移。
+To represent this accurately, summaries record an explicit **`input-fields`** path independently of any downstream pointee projection:
 
-`if` 和 `match` 的聚合结果也保留字段指针来源。分析先在各分支自己的环境中取得结果快照，再合并能正常产生结果的分支；已知失败的 guard 和提前返回的分支不贡献该结果的来源。分支已经执行的访问仍保留。某条可返回路径缺少字段依据时，合并结果保持未知，不能沿用另一分支的已知目标。
+- **Supported intraprocedural propagation**: `input-fields` paths track nested struct fields, local variable bindings, whole-value reassignments, and control-flow branch merges. Reassignment replaces the old origin; if any path lacks origin evidence, the merged origin stays `Unknown`.
+- **Interprocedural composition order**: When composing caller and callee summaries, the analyzer first uses `input-fields` to select the pointer origin stored inside the caller's actual argument, and only afterward appends the callee's subsequent target-field path. Parameter reordering, nested field projection, and returned pointers all preserve this exact order; default arguments draw from the origins of already-prepared preceding parameters. Input field paths are never collapsed into byte/field offsets on the pointed-to target.
+
+#### Aggregate Results Across `if` and `match`
+
+Control-flow expressions (`if` and `match`) that produce aggregates preserve per-field pointer origins:
+
+1. Each branch is analyzed in its own local environment and snapshots its result origins at completion.
+2. Only branches that can actually produce a value contribute to the merged result: branches with guards known to fail and branches that exit early (via `return`, error propagation, etc.) are excluded from the result merge, although any memory accesses they already executed remain in the function's effect footprint.
+3. If **any** value-producing path lacks origin evidence for a field, the merged field origin remains `Unknown`—the analyzer never substitutes another branch's known target.
 
 ```flurry
 fn read_selected(flag: bool, left: *bool, right: *bool) -> bool {
@@ -365,9 +957,34 @@ fn read_selected(flag: bool, left: *bool, right: *bool) -> bool {
 }
 ```
 
-嵌套字段和 newtype 包装保持同样的路径映射；分支内先保存聚合、再改绑原指针变量，不改变已保存的字段来源。
+Nested struct fields and `newtype` wrappers follow the exact same path mapping. Moreover, if a branch constructs and saves an aggregate and subsequently rebinds the original pointer variable, the saved aggregate's field origin remains anchored to the pointer value that was stored at construction time.
 
-普通函数的聚合返回值按结果字段记录来源。例如：
+| Call / Expression Step | Input Origin Representation | Composed Output / Access Path |
+|---|---|---|
+| `make_link(target)` | `param[0]` (`*bool`) | `result.target -> param[0]` |
+| `forward_link(link)` | `input-fields: param[0].target` | `result.target -> param[0].target` |
+| `forward_link(make_link(p))` | Caller arg `p` substituted first into `make_link`, then `input-fields` `.target` selected for `forward_link` | `result.target -> p` |
+| `if flag { Link { target: left } } else { Link { target: right } }` | Branch 1: `left`; Branch 2: `right` | Merged `link.target -> { left, right }` (becomes `Unknown` if either value-producing branch lacks origin evidence) |
+
+```flurry
+-- Branch merge soundness: if one value-producing branch yields an unknown pointer origin,
+-- the merged aggregate field stays Unknown and cannot borrow the known branch's target.
+fn select_with_early_exit(flag: bool, left: *bool, right: *bool) -> bool {
+    let link = if flag {
+        Link { target: left }
+    } else {
+        -- Early return exits before producing a `Link`, so it does NOT contribute
+        -- an unknown origin to `link`, while its read `right.*` still enters the summary.
+        return right.*;
+    };
+    -- Here `link.target` resolves strictly to `left`.
+    link.target.*
+}
+```
+
+#### Aggregate Return Values from Ordinary Functions
+
+Ordinary functions returning pointer-bearing aggregates record origins per result field:
 
 ```flurry
 fn make_link(target: *bool) -> Link {
@@ -384,9 +1001,22 @@ fn read_returned(target: *bool) -> bool {
 }
 ```
 
-`make_link` 的结果字段指向第一个形参所指的存储；`forward_link` 的结果字段来源于第一个形参中保存的指针字段。摘要分别保留结果路径和输入路径，调用方用已求值实参的来源重映射，不能重新求值实参。显式返回、条件返回、嵌套字段和 newtype 包装遵循同样的规则。返回局部变量地址的聚合仍然是非法逃逸；未知来源也不能作为安全读取的依据。当前执行接线覆盖普通函数的直接调用，以及局部函数值指向一个或多个已知普通函数的调用。多个候选分别提供返回契约，来源合并后再映射到同一组已求值实参；读取被调用值本身仍遵守通常的资源规则。临时表达式产生的已知普通函数也保留这些来源，包括条件选择和从临时结构体投影出的函数；临时被调用值的清理责任仍保留到所属完整表达式结束。被调用表达式和实参各按通常顺序求值一次。默认实参也能从已经准备好的前序参数构造含指针字段的聚合。
+Here:
+- `make_link`'s result field `.target` maps to the storage pointed to by parameter 0 (`target`).
+- `forward_link`'s result field `.target` maps to the pointer stored in parameter 0's input field `.target`.
+- Callers remap result paths against the origins of already-evaluated arguments—arguments are never re-evaluated during remapping.
 
-闭包也能从显式指针参数或直接捕获的指针组装返回聚合：
+The same per-field return rules govern:
+- Explicit `return` statements, conditional returns, nested fields, and `newtype` wrappers.
+- Escape checking: returning an aggregate containing the address of a function-local variable remains an illegal escape, and an `Unknown` origin can never justify a safe read.
+- **Direct calls, local function values, and temporary callees**: The current wiring covers direct calls to ordinary functions, calls through local function variables pointing to one or more known ordinary functions (merging return contracts across all candidates before remapping against the single set of evaluated arguments), and temporary callee expressions producing known ordinary functions (including conditional callee selection and functions projected from temporary structs). In all cases, the callee expression and arguments evaluate once in standard source order, reading the callee value obeys ordinary resource rules, and any temporary callee retains its cleanup obligation until the end of the enclosing full expression.
+- **Default arguments**: Default expressions may also construct pointer-bearing aggregates from previously prepared parameters.
+
+### Closure Pointer Captures, Aggregate Captures, and State-Transitioning Environments
+
+#### Direct Pointer Captures via Virtual Input Slots
+
+Closures can construct pointer-bearing return aggregates from either explicit pointer parameters or directly captured pointers:
 
 ```flurry
 fn link_from_closure(target: *bool) -> Link {
@@ -395,9 +1025,15 @@ fn link_from_closure(target: *bool) -> Link {
 }
 ```
 
-闭包摘要用虚拟输入槽描述捕获指针，调用方将结果字段映射回这次调用的参数与捕获来源。不同闭包候选的捕获槽分别映射，不能混为同一个来源；立即调用、保存后调用、显式返回及分支返回保持这一规则。返回闭包局部变量地址仍然非法。
+A closure summary represents each captured pointer using a **virtual input slot**. At each call site, the caller maps result fields back to that call's explicit arguments and that closure instance's captured origins:
 
-局部闭包也可以捕获含指针字段的拥有型聚合：
+- Distinct closure candidates map their virtual capture slots independently and are never conflated into one shared origin.
+- Immediate invocation, deferred invocation after binding, explicit `return`, and conditional returns all follow this rule.
+- Returning the address of a variable local to the closure body remains statically rejected.
+
+#### Capturing Owned Pointer-Bearing Aggregates
+
+Local closures may also capture owned aggregates that contain pointer fields:
 
 ```flurry
 fn captured_link(target: *bool) -> Link {
@@ -407,9 +1043,16 @@ fn captured_link(target: *bool) -> Link {
 }
 ```
 
-捕获时按聚合字段保存指针来源快照，调用时把这些字段作为隐式输入映射回原有存储；嵌套字段和同一聚合中的已知函数字段分别保留依据。读取或写入 `link.target.*` 仍要求目标存储存活；返回 `link.target` 不等于返回闭包环境自身的地址。资源层继续承担聚合捕获的移动和析构责任，内存摘要的虚拟输入不改变运行时传递方式。
+At capture time, the analyzer records a per-field origin snapshot for the captured aggregate; at call time, those fields act as implicit inputs remapped back to the caller's underlying storage:
 
-含指针捕获聚合中的基础标量字段可以更新；已知布局且不含指针或代码的嵌套数据字段也可以整体替换，不必为这些更新重新描述相邻指针字段的来源：
+- Nested pointer fields and known function fields inside the same aggregate preserve their evidence independently.
+- Dereferencing `link.target.*` still requires the underlying target storage to be alive.
+- Returning `link.target` returns the captured external pointer—it is **not** conflated with returning the address of the closure's own environment slot.
+- The resource layer continues to enforce move and drop obligations on the captured aggregate; modeling captured fields as virtual summary inputs does not change runtime calling or storage conventions.
+
+#### Mutating Scalar and Plain-Data Fields Inside Captured Aggregates
+
+When a captured aggregate contains both pointers and plain data, the closure may mutate scalar fields or replace nested pointer-free, code-free data fields without invalidating or re-specifying the origins of sibling pointer fields:
 
 ```flurry
 struct Cursor { target: *bool, flipped: bool }
@@ -427,9 +1070,12 @@ fn toggle_twice(target: *bool) -> bool {
 }
 ```
 
-第二次调用使用更新后的标量状态；指针字段继续保留构造时的来源，且每次访问都检查目标存活。如果标量状态决定返回哪个指针，摘要保留所有可能分支的来源，不把第一次调用的状态固定为后续调用的前提。捕获的拥有值一旦被消费，后续调用也不能恢复其可用性。
+Between calls:
+- The second invocation sees the updated `flipped` scalar state while `cursor.target` retains its construction-time origin, and every dereference verifies that the target remains alive.
+- If mutable scalar state controls which of multiple pointers is returned, the summary conservatively retains all reachable branch origins rather than freezing the first call's scalar state as a permanent precondition.
+- Once a captured owned value is consumed by value, subsequent invocations cannot resurrect its availability.
 
-例如，可以把上例的 `flipped` 包装成独立的数据字段：
+Plain nested data structs (and `newtype`s or enums whose payloads contain neither pointers nor code) may likewise be replaced as a whole:
 
 ```flurry
 struct ToggleState { flipped: bool }
@@ -448,23 +1094,53 @@ fn replace_state(target: *bool) -> bool {
 }
 ```
 
-这个允许条件递归检查数据布局，包括 newtype 表示和枚举载荷；藏在包装或字段中的指针和代码不会被当作普通数据。旧字段值的析构、新值的移动及后续调用的可用性仍由资源层检查，这项布局依据不授予 Copy 权限。
+The plain-data check traverses data layouts recursively—inspecting `newtype` underlying representations and every `enum` payload—so pointers or code values hidden inside wrappers are never misclassified as plain data. Dropping the overwritten old field value, moving the new value, and verifying subsequent availability remain under full resource-layer enforcement; layout eligibility never confers `Copy`.
 
-当前实现允许直接捕获的指针及聚合中的指针字段改绑，也允许整体替换指针字段布局已知的结构体、元组及其 newtype 包装。替换后的字段来源进入下一次调用的环境状态；旧值的析构使用旧来源，新值的后续访问和析构使用新来源。代码字段可以替换为固定定义的函数或满足捕获约束的匿名代码；可复用摘要将所有可达回调身份纳入固定点推导。局部闭包的直接回调捕获及聚合代码字段可以接收本次调用实参提供的已知代码身份，正常返回后按闭包实例更新；未知身份和缺少可导出借用契约的回调环境仍被拒绝。返回闭包等跨调用边界的代码依据继续需要可复用身份约束。带枚举分支的代码捕获连同分支缺席信息参与逐次传递；枚举指针捕获的载荷切换也会更新下一次调用的标签与来源；正常返回、失败和效应退出分别保留自己的标签快照。取得捕获槽自身的地址，以及指向闭包自有存储的返回依赖，也仍需要环境写回与存储契约。携带这些借用来源的闭包跨函数作为代码实参或结果传递，还需扩展可复用的环境契约；局部调用的来源快照不直接作为可导出的代码依据。
+#### Rebinding Captured Pointers, Replacing Aggregates, and Updating Callbacks
 
-资源报告分别记录正常返回、拒绝退出和效应退出时仍可能可用的捕获指针槽及其目标集合，并与各自的退出状态逐项对齐。完全消费的捕获槽不再输出来源；仅在部分路径上保留的槽仍携带供条件清理使用的来源，但不能据此无条件读取或再次移动。缺少某个槽的记录也不表示它一定不含指针，仍须结合布局与可用性检查。
+The implementation supports state-transitioning closure environments across repeated local invocations:
 
-闭包退出时，资源层把调用内部的借用位置映射回实参及捕获环境，核验指针槽和目标类型，再恢复调用方的来源记录。它分别处理三类退出，只合并仍持有该槽的路径；来源缺失保持未知，调用局部存储不能写回为外部捕获的目标，已消费槽的旧来源会移除。目标存活仍由实际访问和清理检查，恢复来源不会使已失效的存储重新有效。S-expression dump 分别显示三类快照，不能用成功返回的来源替代拒绝或效应退出的来源。正常返回的内存摘要也参与局部闭包环境的状态转换，供下一次调用使用。
+| Captured Slot Mutation | Supported Wiring Behavior | Boundaries & Restrictions |
+|---|---|---|
+| **Rebinding a direct captured pointer or pointer field** | New target origin feeds into the next invocation's environment state; old targets are no longer required solely due to stale history | Leaving a call-local address in a capture slot prevents later invocations from reading it as a valid external target; rebinding a capture slot never mutates the caller's original pointer variable |
+| **Whole replacement of known-pointer-layout struct, tuple, or `newtype`** | Old value's `Drop` uses old origins; subsequent accesses and final `Drop` use new origins | Does not grant `Copy`; every overwritten field still undergoes resource-layer cleanup |
+| **Updating captured code fields or direct callback captures** | Accepts fixed named functions, sibling capture slots, conditional choices, known call-argument callbacks, or anonymous closures satisfying capture layout constraints | Reusable summaries include all reachable callback identities via fixed-point iteration; unknown identities and anonymous callbacks lacking exportable borrow contracts remain rejected |
+| **Enum-branch code captures & enum pointer payload switching** | Tracks branch-qualified callback absence and updates active enum tag + pointer origins for subsequent calls | Normal return, failure exit, and effect exit each preserve their own independent tag snapshots |
+| **Taking address of capture slot / returning closure-owned storage** | Not yet enabled without explicit writeback & storage contracts | Passing borrow-carrying closures across function boundaries as arbitrary code arguments/returns still requires reusable environment contracts; local-call origin snapshots are not exported directly as reusable code evidence |
 
-闭包内存摘要现在还记录正常完成时各形参指针槽的来源，dump 使用 `input-pointer-exits`，每项带有形参编号、输入字段路径和目标集合。显式返回与隐式尾部完成共同合并；任何返回路径上的未知来源使相应项保持未知，调用局部地址不会导出其内部位置身份。转换后的聚合捕获保留原有输入字段路径。
+#### Exit Snapshots, `input-pointer-exits`, and `input-code-exits`
 
-代码形参槽也有正常返回后的身份记录，dump 使用 `input-code-exits`。记录区分具名代码、保留环境定义的匿名代码和未知身份；显式返回与尾部完成合并所有可达身份，任一路径未知时结果保持未知。缺少可导出借用环境契约的匿名代码不会在这里丢弃其指针依赖后冒充普通代码。没有正常返回时，不产生正常退出记录。
+Closure resource reports and memory summaries separate exit states with strict path precision:
 
-局部调用已使用这份记录更新直接捕获的回调及聚合中的回调字段。每个闭包实例保留独立状态；相同状态可复用以使循环收敛。普通按值代码实参仍是 callee 的局部槽，不因为记录了最终身份就变成对 caller 的写入。
+1. **Three-way exit alignment in resource reports**:
+   - Resource reports record potentially available captured pointer slots and their target sets separately for **normal return**, **rejection/failure exit**, and **effect exit**, aligned item-for-item with each exit's resource availability state.
+   - Fully consumed capture slots emit no surviving origin.
+   - Slots retained only on a subset of paths still carry origins for conditional cleanup, but those origins can never authorize unconditional reads or repeated moves.
+   - The absence of a slot entry in the report does **not** prove the slot is pointer-free; callers must still consult layout and availability checks.
+2. **Closure exit restoration**:
+   - On closure exit, the resource layer maps internal borrowed locations back to call arguments and the capture environment, validates pointer slots and pointee types, and restores the caller's origin records separately for each of the three exit kinds.
+   - Only paths that still hold a slot contribute to its merged exit origin. Missing origins remain `Unknown`, call-local storage can never be written back as an external capture target, and consumed slots drop their old origins.
+   - Restoring an origin never revives already-dead storage; target liveness is always verified at actual access and cleanup sites.
+   - S-expression diagnostic dumps display all three exit snapshots separately; normal-return origins are never substituted for rejection or effect exits.
+3. **Summary records `input-pointer-exits` and `input-code-exits`**:
+   - **`input-pointer-exits`** records, for normal completion only, each parameter pointer slot's exit origins (parameter index, input field path, and target set), merging explicit `return`s and implicit tail completions. Any `Unknown` on any returning path keeps the entry `Unknown`; call-local addresses never export their internal location identity. Transformed aggregate captures retain their original input field paths.
+   - **`input-code-exits`** records normal-completion code identities for code parameter slots, distinguishing named functions, anonymous code retaining its environment definition, and `Unknown`. Anonymous code lacking an exportable borrow-environment contract never strips its pointer dependencies to masquerade as plain code. If a function has no normal return, no normal-exit record is emitted.
+   - **Per-instance isolation vs. ordinary arguments**: `input-pointer-exits` and `input-code-exits` describe final callee-slot states—they never turn ordinary by-value arguments into writes to the caller's variables. Only capture slots lowered to implicit inputs drive subsequent closure-environment state transitions, and each closure instance maintains an isolated state snapshot (reusing identical states so loops reach a fixed point cleanly) without mutating other instances and without granting closures `Copy`.
 
-这里记录的是调用内部形参槽的最终来源，不能解释成对普通按值实参的写入。只有被转换为隐式输入的捕获槽用于后续环境状态转换；使用前仍要结合资源退出状态核验可用性，并保留各个闭包实例的环境身份。局部调用为更新后的来源建立独立状态，不原地改写其他闭包实例的快照；循环中的相同状态可复用并参与合并。此机制不授予闭包 Copy 权限。
+| Exit Kind | Resource Report Snapshot | Used for Next Local Call? | S-Expression Dump Treatment |
+|---|---|---|---|
+| **Normal return** | Surviving captured pointer slots + merged target sets + active enum tags | **Yes** (via `input-pointer-exits` and `input-code-exits`) | Dedicated normal-exit snapshot; never reused for failure/effect exits |
+| **Rejection / failure exit** | Captured pointer slots still held on failing paths + failure-point tags | **No** (governs failure-path cleanup only) | Dedicated rejection-exit snapshot |
+| **Effect exit** | Captured pointer slots still held on effect-exit paths + effect-point tags | **No** (governs effect-exit cleanup only) | Dedicated effect-exit snapshot |
 
-例如，下列闭包第一次读 `first` 指向的位置，第二次读 `second` 指向的位置：
+| Summary Field | Scope | Path Merging Rule | Special Soundness Guard |
+|---|---|---|---|
+| `input-pointer-exits` | Normal completion only (explicit `return` + implicit tail) | Merges all normal-return paths; any `Unknown` path keeps entry `Unknown` | Call-local addresses never export internal location identity; aggregate captures preserve `input-fields` |
+| `input-code-exits` | Normal completion only | Merges all reachable named / anonymous identities; any `Unknown` path keeps entry `Unknown` | Anonymous closures lacking exportable borrow contracts never drop pointer dependencies to impersonate plain code |
+
+#### Examples of State-Transitioning Closure Environments
+
+**Direct captured pointer rebinding:**
 
 ```flurry
 fn read_then_switch(first: *bool, second: *bool) -> bool {
@@ -479,7 +1155,9 @@ fn read_then_switch(first: *bool, second: *bool) -> bool {
 }
 ```
 
-整体替换也遵循同样的顺序：
+The first invocation reads `first.*` and rebinds `current` to `second`; the second invocation checks liveness on `second` and reads `second.*`, no longer requiring `first` to stay alive solely because of `current`'s past value.
+
+**Whole replacement of a captured pointer-bearing struct:**
 
 ```flurry
 struct Link { target: *bool }
@@ -496,9 +1174,9 @@ fn replace_link(first: *bool, second: *bool) -> bool {
 }
 ```
 
-如果 `Link` 有析构协议，每次赋值先完成右侧求值，再按资源规则析构被替换的旧值；闭包退出作用域时还要清理最终保留的捕获值。能推导字段来源不等于获得 Copy 权限。
+If `Link` implements `Drop`, each assignment completes evaluation of the right-hand side before running `Drop` on the overwritten old `Link` using its old origin (`first`), and closure scope exit drops the final retained `Link` using its latest origin (`second`). Tracking field origins never confers `Copy`.
 
-同一个捕获聚合可以同时保存指针与回调：
+**Combining pointer and callback fields in one captured aggregate:**
 
 ```flurry
 struct Cursor { target: *bool, action: fn(*bool) -> bool }
@@ -518,11 +1196,11 @@ fn switch_action(target: *bool) -> bool {
 }
 ```
 
-运行时第二次调用使用 `set_flag`。可复用内存摘要同时包含可能的读取和写入，不能因为初始回调只读就把整个闭包判定为只读。指针字段的来源恢复与回调身份推导分别进行，两者在调用处共同决定访问义务。
+The second call invokes `set_flag`, writing through `cursor.target`. The reusable memory summary therefore includes both the possible read and the possible write—it never classifies the whole closure as read-only merely because the initial callback `read_flag` is read-only. Pointer origin restoration and callback identity inference proceed independently and jointly determine the access obligations at each call.
 
-替换值也可以来自同一捕获环境中另一个已知回调槽，例如 `cursor.action = cursor.next`，或在这些槽之间做条件选择。分析将各槽中可达的代码身份共同纳入固定点；匿名回调仍需满足其捕获环境的布局约束。取用回调槽遵守正常的移动与复制规则：若要反复从 `next` 取值，必须建立相应的 Copy 许可，代码身份可推导本身不构成复制许可。
+A callback field may likewise be replaced from another known callback slot in the same capture environment (for example, `cursor.action = cursor.next`) or via a conditional selection among known slots. All reachable identities enter the fixed point, anonymous callbacks remain subject to capture-layout checks, and reading a callback slot repeatedly still obeys ordinary move/`Copy` rules—known code identity never implies `Copy`.
 
-也可以在每次调用时交付新的回调：
+**Delivering a new callback on each invocation (aggregate and direct forms):**
 
 ```flurry
 fn install_action(target: *bool) -> bool {
@@ -537,9 +1215,9 @@ fn install_action(target: *bool) -> bool {
 }
 ```
 
-第一次 `step` 只执行当前的 `read_flag`；安装 `set_flag` 不等于执行它。第二次才执行写入，然后换回 `read_flag`。摘要按这个次序传递回调状态，不能把未来写入提前算到安装调用，也不能把其他闭包实例的回调一起替换。通过未知高阶接口传入的回调还需要足够的身份或行为契约，不能仅凭函数类型建立这些访问义务。
+The first `step(set_flag)` executes only `read_flag`; storing `set_flag` into `cursor.action` does not execute it. Only the second call executes `set_flag` (performing the write) and installs `read_flag`. Callbacks passed through unknown higher-order interfaces still require sufficient identity or behavioral contracts; function type alone never establishes access obligations.
 
-不必为了获得这项能力而把回调放进带指针的结构体：
+Callbacks need not be wrapped inside a pointer-bearing struct to use this mechanism:
 
 ```flurry
 fn switch_direct(target: *bool) -> bool {
@@ -554,16 +1232,14 @@ fn switch_direct(target: *bool) -> bool {
 }
 ```
 
-枚举中的回调字段还保留分支限定路径。某分支的代码候选已知为空，表示该分支缺席，不能与未知回调混为一谈。返回闭包的资源依据会把这种信息恢复为条件标签约束；嵌套枚举若所有内层标签都被排除，约束继续向外层传播，已经不可达的子路径约束随之移除。因此，在工厂中先调用一次、改变回调所在分支再返回，不会恢复成调用前的分支，也不会丢掉实际后续目标的存活检查。
+- **Enum callback branch absence**: Callback fields inside enums preserve branch-qualified paths. An explicitly empty candidate set on a variant proves that branch is **absent**, which is kept strictly distinct from an `Unknown` callback. Returning closure evidence restores such absence as conditional tag constraints; if all inner tags of a nested enum are excluded, the absence propagates outward and dead sub-path constraints are pruned. Thus, calling a closure once inside a factory to switch its active callback variant before returning it neither reverts to the pre-call variant nor drops liveness checks for the actual subsequent targets.
+- **Stable input numbering**: Direct callback captures and independent pointer captures restore state separately. Internally, pointer capture input indices remain fixed while additional code captures are placed after them; internal index layout never changes source-level argument evaluation or resource delivery order.
 
-直接回调捕获和独立指针捕获分别恢复其状态。实现保留指针捕获的输入编号，把额外的代码捕获放在其后；内部编号变化不会改变程序里的参数求值和资源交付顺序。
+### Default Aggregate Origins and Owned Struct Destructuring
 
+#### Default Aggregate Origins
 
-
-
-改绑后的实际访问检查新目标存活；旧目标不再因 `current` 的历史来源被保留为必需目标。若闭包把调用局部地址留在捕获槽中，后续调用不能将其当作有效外部目标读取。指针实参仍按普通调用规则求值，改绑捕获槽不会反向改写调用者的指针变量。
-
-默认聚合的字段来源在独立默认值环境中推导，再映射回调用方已经求值的实参：
+Pointer field origins in default-argument aggregates are inferred inside the default-argument environment and then remapped onto the caller's already-evaluated explicit arguments:
 
 ```flurry
 fn read_default(target: *bool, .link: Link = do {
@@ -573,11 +1249,18 @@ fn read_default(target: *bool, .link: Link = do {
 }
 ```
 
-后续默认参数可以继续使用前一个默认聚合的字段。显式实参先按调用求值顺序准备，再按声明顺序求默认值；后续显式实参改绑调用方的指针变量，不会替换已准备参数保存的来源。若后续实参移动了被指向对象，默认值不能用自己的独立借用环境掩盖调用方位置已经失效的事实。
+Key ordering and soundness invariants:
+1. Explicit arguments evaluate first in call-site source order; default arguments then evaluate in declaration order, allowing later defaults (`.pointer`) to project fields from earlier default aggregates (`.link`).
+2. Rebinding the caller's pointer variable in a later explicit argument does not overwrite origins already captured by earlier prepared parameters.
+3. If a later explicit argument moves or invalidates the pointed-to object, the default argument's isolated borrow environment can never mask the fact that the caller's storage is no longer valid.
 
-返回成功不会解除结果字段的指针依赖。结果保存到局部变量后，若源对象被移动，后续通过该字段读取仍须拒绝；若只有析构方法访问该目标，也须在准备执行时依据清理点的状态拒绝，不能仅检查返回发生时目标是否有效。
+#### Result-Field Dependencies Persist Past Return
 
-拥有型结构体的解构也传递字段中保存的指针来源：
+A successful return never discharges pointer dependencies stored inside returned aggregate fields. Once the returned aggregate is bound locally in the caller, moving the underlying source object invalidates any subsequent read through that field—**including** reads performed exclusively inside a `Drop` implementation, which must be checked against the state at the actual cleanup point rather than merely at the moment of return.
+
+#### Owned Struct Destructuring
+
+Destructuring an owned struct propagates the origins stored in its pointer fields:
 
 ```flurry
 fn read_bound(link: Link) -> bool {
@@ -592,32 +1275,89 @@ fn read_matched(link: Link) -> bool {
 }
 ```
 
-两者的读取来源都是形参 `link` 的 `target` 字段。嵌套解构逐层投影来源路径；整值绑定保留整个字段映射。`or` 模式将各分支的绑定重映射到共同绑定时，也合并对应的指针来源。计算模式产生的新指针使用计算结果自身的来源，不能借用被匹配值的来源。以上传播只提供来源依据，是否允许复制、移动以及匹配失败后的状态仍由资源检查决定。
+In both functions, `target.*` resolves back to parameter `link`'s `.target` input field:
+- Nested destructuring projects origin paths layer by layer; whole-value bindings preserve the entire field-origin map.
+- `or` patterns merge pointer origins when remapping alternative sub-patterns into shared bindings.
+- Computed patterns producing a new pointer carry the computed expression's own origin—they never borrow the scrutinee's origin.
+- Origin propagation supplies address provenance only; whether copying, moving, or failure-path cleanup is permitted remains governed by resource checking.
 
-资源调用分析现在会在每个实参求值时保存字段中指针的实际来源，再将摘要中的符号来源映射到这些位置。读写前仍核验位置状态：即使结构体已经交付，指针指向的对象若被后续实参移动，访问仍须拒绝。默认实参和闭包主体使用独立的借用分析环境；其中的假定位置不能替代调用方的实际来源检查。
+| Destructuring / Pattern Form | Pointer Origin Propagation | Resource / Failure-State Rule |
+|---|---|---|
+| **Direct struct destructuring** (`let { target } = link`) | Projects `link.target` origin onto `target` | Moves/copies fields per `Copy`/`Once` rules |
+| **Nested destructuring** (`let { inner: { target } } = outer`) | Projects `outer.inner.target` layer by layer | Each nested field checked for initialization and move status |
+| **Whole binding** (`let saved = link`) | Preserves complete field-origin map of `link` | Transfers ownership of whole struct |
+| **`or` pattern** (`.left(p) or .right(p)`) | Merges origins from all alternatives into shared binding `p` | Shared binding must satisfy every alternative's resource and type rules |
+| **Computed pattern** (`p and compute(p) is q`) | `q` takes the computed expression's own origin (never borrows scrutinee's origin) | Must pass observation legality and non-rejection rules |
+| **`let-else` failure block** | Failure block runs in pre-match environment; preserves its own accesses and return origins | Failed match never commits partial success-path bindings |
 
-当前资源分析用例已覆盖先绑定聚合再传参、直接构造聚合实参、返回字段指针和依赖前序字段的默认指针参数。调用分派会检查实参在当前运行时作用域内求值的子表达式：结构体构造或块内部取得指针时，也须经过内存检查；尚未执行的闭包主体不作为这次实参求值的行为。
+### Call Dispatch, Cleanup Scheduling, and Implicit Destructor Accesses
 
-cleanup 调度现在显式记录字段指针的借用前提：参数槽、拥有型字段路径以及指向类型。生成清理计划前先核验函数的内存摘要，随后核对分析报告中的前提是否一致；普通函数及带具体回调上下文的函数分别核验。入口函数不会仅因参数类型含指针就自动获得这些前提。
+#### Argument Evaluation Snapshots and Call Dispatch
 
-隐式析构也可能通过保存的指针访问调用方存储，因此不能只用函数体中的显式读写描述调用效果。例如：
+At every call site, resource analysis snapshots the concrete origins of all pointer fields inside each argument at the exact moment that argument finishes evaluating, then maps symbolic callee summary origins onto those resolved locations:
+
+- Location state is still verified immediately before any read or write: even if an aggregate argument was already evaluated and delivered, if a *subsequent* argument moves or invalidates the object pointed to by one of its fields, the access is rejected.
+- Default arguments and closure bodies use isolated borrow-analysis environments; hypothetical positions inside those environments never replace actual caller origin checking.
+- Current coverage spans binding an aggregate before passing it, constructing aggregate arguments inline, returning field pointers, and default pointer parameters depending on earlier fields.
+- Call dispatch checks all sub-expressions evaluated within the current runtime scope (such as pointers taken inside inline struct constructors or argument blocks), while unexecuted closure bodies are excluded from the argument-evaluation step and checked when invoked.
+
+#### Cleanup Scheduling and Implicit `Drop` Accesses
+
+Cleanup scheduling records explicit field-borrow preconditions—identifying the parameter slot, owned field path, and pointee type. Before generating an execution cleanup plan, the scheduler validates the function's memory summary and checks that all preconditions recorded in the analysis report match consistently (checking ordinary functions and concrete callback-specialized contexts separately). Entry functions do not automatically receive borrow preconditions merely because a parameter type contains pointers.
+
+Crucially, implicit destructors can access caller storage through stored pointers, so a function's real memory effects cannot be restricted to explicit reads and writes in its surface body:
 
 ```flurry
 struct Watch { target: *bool }
+
 impl Drop for Watch {
     fn drop(*self) { self.target.*.* = true; }
 }
+
 fn mark_on_exit(p: *bool) {
     let watch = Watch { target: p };
 }
 ```
 
-这里 `mark_on_exit` 的调用效果包含对 `p` 指向位置的写入，即使函数体没有显式赋值。生成执行清理计划时，资源报告保留借用位置对应的形参、输入字段和间接加载路径；将已取得的析构访问映射回这些来源后，按完整函数实例身份加入摘要。访问集合增长时，必须重做调用方检查，不能发布依赖旧摘要的清理计划。普通具名调用和具名高阶调用上下文共同参与这一过程；中间函数转发不能省略该写入。
+Although `mark_on_exit` contains no explicit assignment, dropping `watch` on scope exit writes through `p.*`. When building execution cleanup plans:
 
-实现中的这条接线目前发生在执行清理计划生成阶段。它还不能替代所有阶段的完整内存契约：闭包调用已开始把实际执行的清理访问映射回捕获值或实参的位置，并纳入外层函数报告；显式指针实参和直接调用的指针捕获已有检查。捕获指针的局部闭包保存后调用会使用构造时的来源快照；别名和分支选择保留各自的快照。不同候选的捕获输入分开映射，不能把一个候选的字段路径套到另一个候选的目标上。这个来源目前属于局部调用分析，尚不能替代返回、再捕获或任意高阶传递所需的环境契约；局部闭包的指针改绑已接入上述环境状态转换；handler 捕获指针改绑和跨作用域清理来源仍需完善。取得清理信息之前，标量分析对可能运行用户清理的调用采用保守失效：不能仅凭显式摘要没有写入就保留旧内存事实。该标记独立于契约拒绝标记，并通过调用和默认实参传播；调用后的 `assumes` 可以重新建立事实。此阶段尚未按已选析构器证明精确的只读性，因此某些实际不写内存的拥有型调用也可能失去旧事实。
+1. The resource report retains the parameter indices, input-field paths, and indirect load paths corresponding to borrowed locations.
+2. Destructor accesses obtained from resolved `Drop` implementations are mapped back onto those origins and merged into the function's summary keyed by complete function-instance identity.
+3. Whenever a summary's access set grows, dependent callers must be re-checked; no cleanup plan may be published against a stale summary.
+4. Both ordinary named calls and named higher-order call contexts participate, and intermediate forwarding functions cannot strip out destructor writes.
 
+```flurry
+-- Forwarding cannot hide implicit destructor writes:
+fn forward_mark(p: *bool) {
+    mark_on_exit(p);
+}
 
-函数工厂读取字段指针后返回命名函数时，回调结果分析也保留同样的借用前提。中间函数转发结果或将工厂作为回调传入，不会省略调用时的来源检查：
+-- Calling `forward_mark(flag.ref)` still records a write to `flag`
+-- caused by `Watch.drop` executing inside `mark_on_exit`.
+fn observe_forwarded_drop() -> bool {
+    let flag = false;
+    forward_mark(flag.ref);
+    flag
+}
+```
+
+| Analysis Concern | Explicit Body Only | With Cleanup-Plan Destructor Import |
+|---|---|---|
+| `mark_on_exit(p)` write footprint | Appears write-free | Records `write(p)` imported from `Watch.drop` |
+| `forward_mark(p)` summary | Appears write-free | Propagates `write(p)` through forwarding call |
+| Caller scalar facts across unproved user `Drop` | Unsoundly preserved if ignored | Conservatively invalidated until re-established (e.g., via `assumes`) |
+| Caller cleanup plan when callee access set grows | Stale summary if not re-run | Caller check is re-executed before publishing any cleanup plan |
+
+#### Current Scope of Cleanup-Plan Wiring and Scalar Invalidation
+
+This wiring currently operates at the execution cleanup-plan generation stage and has clear boundaries:
+
+- **Closures**: Closure calls map actual cleanup accesses back to captured values or explicit arguments and fold them into the outer function's report. Saved local closures retain construction-time origin snapshots (with separate snapshots across aliases and branch selections, and independent mapping per closure candidate). Local-call snapshots remain local analysis and do not replace reusable environment contracts for returning, re-capturing, or arbitrary higher-order passing; handler-capture pointer rebinding and cross-scope cleanup origins also remain in progress.
+- **Conservative scalar invalidation before cleanup proof**: Before exact cleanup information is obtained, scalar value analysis conservatively invalidates memory facts across any call that might execute a user destructor—an explicit summary showing no direct writes is insufficient on its own to preserve old memory facts. This invalidation flag is tracked independently of contract-rejection flags and propagates across calls and default arguments; a post-call `assumes` may re-establish facts. Because precise destructor read-only proofs are not yet integrated at this stage, some owned-value calls whose destructors happen not to write memory may still conservatively clear prior scalar facts.
+
+#### Function Factories Reading Field Pointers
+
+When a function factory reads a field pointer to choose a named function to return, callback-result analysis preserves the same field-borrow precondition across forwarding and higher-order passing:
 
 ```flurry
 fn enabled() -> bool { true }
@@ -628,9 +1368,13 @@ fn choose(link: Link) -> fn() -> bool {
 }
 ```
 
-这里读取发生在 `choose` 调用期间；返回值是选中的函数，并没有因此捕获 `link.target`。带 `comptime Type` 参数的工厂仍将类型输入与运行时存储分开处理。
+The read of `link.target.*` happens during `choose` itself; the returned function value (`enabled` or `disabled`) does not capture `link.target`. Factories parameterized by `comptime Type` continue to keep compile-time type inputs strictly separate from runtime storage.
 
-只移动聚合、不依赖指针有效性的函数可以使用不带字段借用前提的清理计划。调度先在受限预算内尝试这种分析，不能因为聚合里含指针就强加无关的借用要求。需要字段借用时再取得完整的调用摘要依据，失败的尝试也计入预算。局部枚举在已知标签下的载荷清理已能使用对应字段布局和指针来源；嵌套标签仅在所有外层标签均已确定时成为无条件清理依据。替换枚举时，旧值按旧标签和旧指针来源析构，再安装新值的证据：
+#### Pointer-Free Aggregate Moves and Local Enum Payload Cleanup
+
+Functions that merely move an aggregate without relying on pointer validity can use a cleanup plan with **no** field-borrow preconditions. The scheduler first attempts this lightweight analysis within a bounded budget so that containing a pointer field does not impose unnecessary borrow preconditions on pure moves; only when field borrows are actually needed does it fetch the full call-summary evidence (with the earlier attempt still charged to the budget).
+
+Local enums with statically known active tags use the exact payload layout and pointer origins for that variant. Nested tags become unconditional cleanup evidence only when every enclosing outer tag is known. Overwriting an enum drops the old value using the old tag and old pointer origins before installing the new value's evidence:
 
 ```flurry
 enum Pending {
@@ -644,9 +1388,26 @@ fn mark_both(a: *bool, b: *bool) {
 }
 ```
 
-替换清理写入 `a`，作用域结束清理写入 `b`，两者都要求目标仍存活。资源位置仍使用普通字段路径，选中标签提供该位置的载荷布局；不会将代码身份使用的分支限定路径混入所有权位置。局部控制流合流后，清理计划也保留可达标签集合；集合外的载荷不再要求不存在的指针来源。标签编号不连续时，降码保留显式标签检查，不能压缩编号后按数组下标选择错误的析构分支。嵌套集合若依赖动态外层标签，会保留外层标签限定；清理遍历进入对应分支后才使用内层集合。只有所有外层标签均已确定时，才能将它简化成无条件的物理位置依据。局部控制流合流会查询各分支的类型布局和标签域：查询会递归进入 newtype 的私有表示，包括泛型实例化后的表示，因此包装枚举的条件替换和循环合流遵循同一规则。某个物理字段在该分支不可能是指针时，其缺席不制造未知来源；字段可能存在但没有来源证据时，仍保留未知并拒绝依赖其有效性的访问。相同物理路径上的可能目标取并集，因此仍是保守检查，不保留标签与目标之间的完整关联。更精确的标签与目标关联仍需继续扩展。
+Here, the replacement cleanup writes to `a` and the scope-exit cleanup writes to `b`; both require their respective targets to remain alive. Enum cleanup and join analysis uphold five structural invariants:
 
-枚举指针实参已接入调用摘要：输入路径保留载荷标签，调用点按实参求值时的标签域映射来源。已排除的载荷不产生访问目标；可能活跃但没有来源的字段仍未知。普通函数转发和具名高阶转发保留这些输入路径，例如：
+1. **Ordinary ownership paths**: Resource locations keep ordinary physical field paths with the active tag selecting the payload layout; branch-qualified paths used for code identity are never mixed into ownership locations.
+2. **Reachable tag sets at control-flow joins**: After local joins, cleanup plans retain the set of reachable tags so excluded variants never demand nonexistent pointer origins.
+3. **Non-contiguous tag numbers**: Lowering preserves explicit discriminant checks when tag numbers are non-contiguous, rather than compressing tags into array indices that could dispatch the wrong destructor branch.
+4. **Dynamic outer-tag qualification and `newtype` recursion**: Nested reachable tag sets depending on a dynamic outer tag stay qualified by that outer tag and are consulted only once cleanup enters the matching outer branch (simplifying to unconditional physical locations only when all outer tags are fixed). Control-flow joins inspect type layouts and tag domains recursively through private `newtype` representations—including instantiated generic newtypes—so wrapped enums obey identical replacement and loop-join rules.
+5. **Absent vs. unknown physical fields**: If a physical field cannot hold a pointer on a given branch, its absence never fabricates an `Unknown` origin; if a pointer field may be present yet lacks origin evidence, it stays `Unknown` and rejects accesses depending on its validity. Shared physical paths across variants take a conservative **union** of possible targets (full fine-grained tag-to-target correlation remains future work).
+
+| Enum Cleanup / Join Case | Active Tag Knowledge | Physical Field Origin Treatment | Lowering / Check Outcome |
+|---|---|---|---|
+| **Single known tag** (and all enclosing outer tags known) | Exact single variant | Uses that variant's exact field layout and pointer origins | Unconditional direct payload cleanup on that variant |
+| **Multiple reachable tags at join** | Subset of declared variants | Excluded variants demand no origins; shared physical slots take union of active variants' targets | Explicit tag check preserved (never compresses non-contiguous tag IDs into array indices) |
+| **Nested enum under dynamic outer tag** | Outer tag dynamic, inner set per outer branch | Inner tag sets stay qualified by outer tag until cleanup enters matching branch | Simplifies to unconditional physical evidence only when all outer tags are fixed |
+| **Enum wrapped in `newtype` (including generic instantiations)** | Resolved recursively through private `newtype` repr | Identical replacement, join, and absent-vs-unknown field rules | Uniform handling across raw enums and `newtype`-wrapped enums |
+
+### Enum Pointer Arguments, Enum Returns, and Closure-Environment Return Summaries
+
+#### Enum Pointer Arguments and Returns
+
+Enum arguments carrying pointers enter call summaries with variant-tagged input paths, mapped at call sites against the argument's reachable tag domain at evaluation time:
 
 ```flurry
 enum MaybeAddress {
@@ -666,7 +1427,12 @@ fn forward_address(value: MaybeAddress) -> bool {
 }
 ```
 
-传入 `.some(p)` 时，调用者仍必须证明实际被读目标存活；不能因为外层是拥有型枚举就省略借用检查。来源在各个实参自己的求值点取得，后续实参的副作用不能改写已经准备的输入。返回带指针的枚举也会保留符号输入来源，并在交付时映射回调用方的物理字段。普通转发、闭包调用结果、默认实参及 newtype 包装采用同一布局约定：
+- Excluded variants produce no access targets; potentially active fields lacking origin evidence stay `Unknown`.
+- Ordinary forwarding and named higher-order forwarding preserve variant-tagged input paths.
+- Passing `MaybeAddress.some(p)` still requires the caller to prove the target of `p` is alive—wrapping a pointer inside an owned enum never bypasses borrow checking.
+- Origins are captured at each argument's own evaluation point so later arguments' side effects cannot overwrite already-prepared inputs.
+
+Returning pointer-bearing enums preserves symbolic input origins and remaps them back to caller physical fields across ordinary forwarding, closure call results, default arguments, and `newtype` wrappers:
 
 ```flurry
 fn address_when(p: *bool, enabled: bool) -> MaybeAddress {
@@ -674,9 +1440,13 @@ fn address_when(p: *bool, enabled: bool) -> MaybeAddress {
 }
 ```
 
-不同载荷若共用物理字段编号，来源取并集，不能由后一个载荷覆盖前一个。这是保守近似：它仍可能要求多个候选目标同时存活，不代表已建立完整的标签与目标关联。返回局部地址依旧被拒绝，返回拥有型枚举不会延长其中指针目标的生命周期。局部闭包的只读枚举指针捕获也会保存构造时的标签和来源快照。捕获标签同时进入闭包值的环境字段布局，因此闭包即使从未调用，或被移动到元组等聚合中，其作用域结束清理也能选择正确载荷。调用更新捕获后，清理使用退出点的新标签。分支选择闭包值时，来源合流也会进入闭包环境的字段布局，结合各分支的捕获标签判断指针槽是否存在。标签域证明不存在的载荷不需要指针来源；其余载荷仍按可能目标检查存活。重复调用不会重新从外部同名变量取得来源，动态选择多个载荷时保留所有可能义务。枚举是否可复制仍由 Copy 协议决定，来源分析不授予复制权限。局部捕获环境切换载荷后，下一次调用使用更新后的标签和指针来源。失败与效应退出的清理使用各自退出点的标签，不与正常返回后的标签混合。更精确的跨分支目标关联，以及借用环境跨函数导出的契约仍需完善。
+- When distinct variants share a physical field index, their origins combine by **union** rather than letting one variant overwrite another (a conservative approximation that may require multiple candidates to stay live simultaneously, rather than full tag-target correlation).
+- Returning a local address inside an enum remains rejected, and returning an owned enum never extends the lifetime of pointed-to targets.
+- **Local closure enum captures**: Read-only enum pointer captures in local closures snapshot both active tags and origins at construction. Capture tags enter the closure value's environment field layout so that even if the closure is never invoked—or is moved into a tuple or other aggregate—scope-exit cleanup selects the exact active payload. Updating the capture updates the exit tag; branch-joined closure values inspect each branch's capture tags to decide whether pointer slots exist (excluding absent payloads while checking all remaining candidates). Repeated calls never re-read an outer same-named variable; failure and effect exits use their own exit-point tags without mixing them with normal-return tags; and `Copy` eligibility remains governed solely by the `Copy` trait.
 
-具备明确环境布局的闭包返回值现在也携带指针字段摘要。例如：
+#### Returned Closures with Explicit Environment Layouts
+
+Closures returned with an explicit environment layout carry per-field pointer summaries for their captured environments:
 
 ```flurry
 typealias Reader = %{p: *bool} fn() -> bool;
@@ -692,21 +1462,46 @@ fn example() -> bool {
 }
 ```
 
-这里返回的是闭包拥有的环境，`p` 指向的存储仍属于调用者。摘要将环境字段来源映射到 `make_reader` 的实参；经普通函数转发时继续保留该映射。工厂本身是闭包时，返回的闭包环境也按字段传递来源，包括无捕获工厂的普通指针实参和工厂自身捕获的指针。聚合投影与分支选择保留各自的来源依据，不能把闭包返回值当作不含存储依赖的代码指针。调用前目标失效仍被拒绝，返回捕获函数局部地址的闭包也被拒绝。工厂若先调用闭包并改绑捕获，返回摘要使用调用后的捕获快照，同时更新局部环境字段来源，不能继续使用构造时的旧来源。已知代码候选的闭包也可以作为普通形参传入、转发和调用：
+Here `make_reader` returns an owned closure environment whose `p` field still references storage owned by the caller (`cell`):
 
-```flurry
-fn apply(reader: Reader) -> bool {
-    reader()
-}
+1. **Mapping and forwarding**: Summaries map environment field origins back to `make_reader`'s parameters and preserve that mapping across ordinary forwarding, closure factories (covering both uncaptured factory pointer parameters and pointers captured by the factory itself), aggregate projections, and branch choices—a returned closure is never treated as a storage-independent bare function pointer.
+2. **Escape and pre-return mutation**: Calling a returned closure after its target dies is rejected, as is returning a closure that captures a factory-local variable's address. If a factory invokes the closure once and rebinds its capture before returning it, the return summary reflects the **post-call** snapshot (and updates local environment field origins) rather than reverting to construction time.
+3. **Passing known-candidate closures as ordinary parameters**:
+   ```flurry
+   fn apply(reader: Reader) -> bool {
+       reader()
+   }
 
-fn forwarded(reader: Reader) -> bool {
-    apply(reader)
-}
-```
+   fn forwarded(reader: Reader) -> bool {
+       apply(reader)
+   }
+   ```
+   Call summaries express capture origins via parameter-environment field paths rather than caller lexical bindings. When a function obtains a factory-returned closure, it binds the call-mapped environment origins back to the code candidate before analyzing subsequent invocations.
+4. **Recursive and mutually recursive closure factories**:
+   - Environment fields initialize to empty origins for fixed-point iteration and accumulate all actual return origins.
+   - When bounded resource traversal cannot unroll recursion, code candidates are recovered **only** for copyable capture layouts that provide complete, non-empty return origins for every potentially present pointer field (recovering code identity never proves target liveness and never allows local-address escape).
+   - For enum captures, recovery preserves all reachable tags and unions shared physical fields; in a converged summary, an explicit empty origin on a variant-qualified field proves that payload absent and narrows the recovered capture tag domain (propagating absence outward when all inner tags of a nested enum are excluded). Empty origins on unconditional fields, missing entries, or `Unknown` origins never confer validity.
+5. **Independent return-tag cleanup evidence for affine closures**:
+   - Return-tag evidence is handed separately to cleanup analysis: even when an affine capture fails the `Copy` requirement for recovering callable candidates, an uncalled closure can still be cleaned up using its proven active payload tags (preserved even after moving into an aggregate; empty payloads create no destructor borrows, while live payloads check their `Drop` targets).
+   - Ordinary functions that merely move or return a closure need not recover callable candidates up front—they verify cleanup against incoming tags and environment origins and pass the evidence back to callers. Only actually *calling* the closure requires both code identity and matching environment state.
+6. **Destructor import, per-instance isolation, and nested re-capture**:
+   - If a callee destroys a received closure, destructor accesses from captured payloads import into the call summary via environment field paths (preserving outer struct field prefixes when the closure was wrapped inside a record).
+   - Distinct environment instances created from the same closure definition never share capture snapshots merely because they share code identity; multiple same-type closure arguments, closures nested inside aggregate fields, and variant-qualified enum captures all maintain independent origins and conditional borrow preconditions.
+   - A callee may invoke a received closure, rebind its environment, and return it with the updated return summary.
+   - When an outer closure re-captures an inner closure, conditional borrow preconditions are established for the inner environment's pointer fields while keeping code identity separate (covering local re-capture, factory wrapping and return, repeated calls, inner pointer rebinding across outer calls, and factories invoking the outer closure before returning it).
+   - Exit summaries preserve a borrowed closure's code identity **only** when every corresponding environment field already has a pointer exit slot—identity and updated origins are delivered together so old code is never restored without its updated environment state. Arbitrary higher-order borrow-environment contracts remain beyond this wired subset; candidates missing code identity or environment state cannot gain call permission.
 
-调用摘要把捕获来源表示为形参环境的字段路径，而不引用调用者的词法绑定。普通函数内部取得工厂返回的闭包后，也会把已映射到本次调用的环境来源绑定回代码候选，再分析闭包调用。递归和相互递归工厂也可以返回指针闭包：环境字段以空来源作为不动点初值，随后汇总所有真实返回来源。有限的资源遍历无法展开递归时，只有为每个仍可能存在的指针字段提供完整、非空返回来源的可复制捕获布局才可恢复代码候选；恢复代码身份不证明目标存活，局部地址逃逸仍被拒绝。这也允许枚举捕获：恢复时保留全部可能标签，共用物理字段的目标取并集。已收敛摘要中，变体限定字段的明确空来源可证明该载荷缺席，并恢复相应捕获标签域；嵌套标签全部被排除时，缺席证据继续传向外层。无条件字段的空来源、缺失项和未知来源不能据此获得有效性。仍可能出现的任一目标失效都会被拒绝。这份返回标签证据也独立交给清理分析：即使仿射捕获不能通过 Copy 条件恢复可调用候选，从未调用的闭包仍可按已证明的载荷清理。移入聚合不会丢掉这些标签；空载荷不产生析构借用，实际载荷中的 Drop 则继续检查其目标。此能力不授予仿射环境 Copy，也不替代调用所需的完整环境状态依据。普通函数只移动或返回闭包时，不要求提前恢复可调用候选；它仍按传入的标签与环境来源检查清理，并把结果证据传回调用者。真正调用闭包时才需要代码身份及对应环境状态，转交不能免除这些条件。若被调函数销毁所接收的闭包，捕获载荷的析构访问也通过环境字段路径导入调用摘要；调用者须提供这些访问的有效目标。闭包先装入记录再转交给清理函数时，同样保留外层字段前缀。同一段闭包代码生成的不同环境实例不能仅因代码身份相同而共享捕获来源；各自调用、改绑和返回后仍保留各自的快照。多个同类型闭包实参各自保留来源；嵌套在聚合字段里的闭包加上对应字段前缀，枚举捕获继续使用变体限定路径。资源分析为环境中的指针字段建立条件借用前提，并在调用点对实际目标核验；后续实参使先前目标失效也不能绕过检查。被调函数可以先调用、改绑环境，再将闭包交还，返回摘要使用新来源。外层闭包再捕获内层闭包时，同样为内层环境的指针字段建立条件借用前提；代码身份单独保留，不能替代这些前提。当前已覆盖局部再捕获、工厂包装后返回、重复调用，以及内层指针改绑后下一次外层调用使用新来源的路径。工厂也可以先调用外层闭包、由内层改绑指针，再返回整个外层环境。退出摘要只有在对应环境字段已具备指针退出槽位时才保留借用闭包的代码身份；身份与新来源共同交付，不能只恢复旧代码而遗失环境状态。这仍不等于任意高阶借用环境契约已经完成；缺少代码身份或环境状态的候选不能因此获得调用许可。
+| Recursive Factory Closure Scenario | Callable Candidate Recovered? | Cleanup Tag Evidence Available? | Soundness Guard |
+|---|---|---|---|
+| **Copyable capture layout, all present pointer fields have complete non-empty origins** | **Yes** | **Yes** | Target liveness still checked at call site; local-address escape still rejected |
+| **Enum capture with variant-qualified empty origin** | **Yes** (if remaining copyable fields are complete) | **Yes** (proves that variant absent; propagates outward if all inner tags excluded) | Empty origin on an *unconditional* field never grants validity |
+| **Affine (non-`Copy`) capture layout with proven return tags** | **No** (cannot recover callable candidate without Copy & full env state) | **Yes** (uncalled closure still drops exact proven active payload, even inside aggregates) | Does not grant `Copy` to affine environments |
+| **Ordinary function merely moving or returning closure without calling** | Not required up front | **Yes** (verifies cleanup against incoming tags/origins and forwards evidence) | Actual invocation still requires code identity + matching environment state |
+| **Missing entry or `Unknown` origin on any live pointer field** | **No** | Conservative / rejected on dependent access | Missing/unknown origin never upgrades to valid |
 
-泛型函数和泛型闭包可以在字段布局尚未确定时转发整个聚合：
+#### Generic Forwarding of Opaque Aggregates
+
+Generic functions and generic closures can forward whole aggregates whose field layouts are not yet concrete:
 
 ```flurry
 struct Box where T { value: T }
@@ -717,9 +1512,11 @@ pure fn forward(value: Box<T>) -> Box<T> where T {
 }
 ```
 
-定义阶段按拥有值检查移动次数，不为了转发整个 `Box<T>` 而强求未知 `T` 的指针布局。实例化后再根据具体输入取得字段来源和调用契约。若 `T` 是指针，结果仍指向原有存储；随后移动该存储，再通过结果读取，仍会被拒绝。延后布局查询不允许重复消费同一个泛型值，也不展开类型的 normal-form 头。
+At the definition site, the checker verifies affine move counts on the owned value without demanding pointer-field layouts for an unconstrained type parameter `T`. At instantiation time, concrete field origins and call contracts are resolved against the instantiated type (for instance, if `T` is `*bool`, moving the underlying target before reading through the forwarded result is still rejected). Deferring layout queries neither allows double-consuming a generic value nor unfolds normal-form heads.
 
-候选观察的内存摘要复用普通表达式的求值顺序与代码来源分析。工厂返回、局部计算模式和内层 match 取得的回调，可以继续出现在普通模式或 handler 的 guard 中：
+#### Candidate-Observation Summaries for Pattern and Handler Guards
+
+Pattern guards and handler guards reuse standard expression evaluation order and code-origin analysis rather than relying on a scalar-only bypass:
 
 ```flurry
 trait Copy {}
@@ -740,14 +1537,15 @@ fn inspect(packet: Packet, gate: *bool) -> bool {
 }
 ```
 
-摘要保留 `gate.*` 的真实读取和回调调用契约，计算绑定携带的是 `produce` 结果自己的代码来源。先检查观察结构是否合法，再做普通内存分析，不用一套仅接受标量的旁路代替代码身份传递。局部赋值只能改写该观察块声明的变量，嵌套分支不能隐藏外部写入。内存摘要仍不证明 Copy，也不授权回退：可能拒绝的目标、候选所有者的交付及 handler 转发由资源层单独检查。
+- The summary preserves both the real read of `gate.*` and the callback contract of `action` (carrying `produce`'s return code origin).
+- Observation structural legality is verified first, followed by ordinary memory analysis: local assignments inside an observation block may mutate only variables declared inside that block, and nested branches cannot conceal external writes. Memory summaries still never prove `Copy` or authorize backtracking—potential rejections, candidate-owner delivery, and handler forwarding remain checked by the resource layer.
+- **Non-rejection proofs cover implicit `Drop`**: A helper that explicitly returns only a `bool` may still invoke `Drop` on local values, unused parameters, or captured environments on exit, so lack of explicit checks in the surface body never suffices for guard admission. Rejection analysis combines the `Drop` implementations fixed at responsibility acquisition and verifies every component that could be cleaned up. Standalone memory summaries conservatively mark aggregate constructions and non-empty capture environments without such evidence as potentially rejecting (without blanket-banning existing helpers whose destructors are proven safe). Constructing uncaptured code does not execute its body (body checks occur at call sites). Pointer-free owned locals inside observation blocks and generated return regions are wired into this check, while actual retirement still checks remaining fields, access preconditions, and drop order.
 
-“不会拒绝”的证据也必须覆盖隐式清理。辅助函数即使只显式返回一个布尔值，退出时仍可能调用局部对象、未使用参数或捕获环境的 Drop；不能仅因函数体没有显式检查，就允许它进入 guard。拒绝分析现在结合责任取得时固定的 Drop 选择，逐个检查所有可能清理的组件。独立内存摘要对尚未取得这些证据的聚合构造和非空捕获环境仍保留可能拒绝的结果；安全析构的既有辅助调用不会因此被一概禁止。无捕获代码的构造本身不执行其主体；后续调用再检查主体行为。普通观察块及生成返回区域中的无指针拥有型局部值已接入这项检查，实际退休仍核验剩余字段、访问前提和次序。
+### Pointer Pattern Bindings, Failure Exits, and Multi-Candidate Scalar Pointer Proofs
 
+#### Pointer Pattern Bindings and `let-else` Failure Exits
 
-### 指针模式绑定与失败出口
-
-内存摘要也跟踪以指针为输入的模式绑定。计算模式中的新绑定来自计算结果；`let-else` 的失败出口使用匹配前的环境，并保留失败路径自己的访问及返回来源。
+Memory summaries track pointer-valued pattern bindings, including computed patterns (whose new bindings carry the computed expression's origin) and `let-else` failure exits (which execute in the pre-match environment and preserve their own accesses and return origins):
 
 ```flurry
 fn select(a: *bool, b: *bool) -> *bool {
@@ -759,14 +1557,24 @@ fn select(a: *bool, b: *bool) -> *bool {
 }
 ```
 
-这个函数观察 `a` 指向的值，失败分支写入 `b` 的目标，并可能从两个入口指针中的任意一个返回地址。调用者不能只保留成功分支的来源；任一候选目标在结果读取前被移动或失效，都需要资源检查处理。这些摘要不把函数提升为 P4，也不延长任何目标的存活期。
+Here `select` observes `a.*`, writes `b.*` on the failure path, and may return either `a` or `b`. Callers must retain both candidate origins (not just the success branch); moving or invalidating either target prior to reading the result is caught by resource checking. These summaries neither elevate the function to P4 nor extend any target's lifetime.
 
+#### Result-Binding Origin Association and Multi-Candidate Scalar Proofs
 
-直接返回指针时，程序验证层把该返回路径的存储来源关联到结果绑定，因此 `requires p.* < 255` 可用于验证返回 `p` 的函数所声明的 `ensures result.* < 255`。尾表达式与显式 return 使用相同检查。返回另一函数已经验证过来源的指针时，结果绑定也继承仍有效的地址来源，支持转发链、字段返回和逐分支验证后置条件。关联带有来源和结果绑定的版本信息；返回另一指针、把局部指针改绑到不同或未知来源，或改写目标后，不能把旧观察当作当前事实；若重赋的来源已证明相同且目标未改变，仍可保留该地址的观察。内存摘要也把结果绑定关联到所有可能的返回目标，再分析后置条件中的读取，避免只读函数因新增结果契约而被误判为不透明调用。已知局部地址的范围可跨此类调用保留，真实写入仍使旧事实失效。若调用摘要证明结果直接返回唯一的指针实参，调用分析保留该实参求值时的地址来源；只有来源版本在后续实参与调用执行后仍有效时，返回值及其局部绑定才复用该来源的读取事实。内存写入仍使已有读取事实失效。这一外部地址传递路径也支持返回所指对象的字段地址，以及在返回指针上继续投影字段；路径保留字段所属类型与索引，不能把相邻字段或另一对象的范围事实用于当前读取。返回摘要包含多个候选时，若代入实际参数后所有候选都对应同一个有效地址及字段路径，仍可保留该地址的观察。例如 `choose(flag, p, p)` 不会仅因有两个返回分支就丢失来源。不同地址或不同字段保持为各自独立的候选。对于直接指针实参及所指对象的字段，验证器读取每一个仍有效候选的当前观察，再取范围的并集；只有所有候选都满足约束，才可据此证明后续运算。候选集合可经局部绑定、普通函数转发和继续字段投影传递，并保留调用帧和来源版本。任一候选未知或失效时，不能选取其他候选代替；写入之后也不能沿用写入前的范围。聚合实参已经携带字段来源时，返回摘要也按输入字段路径取得实际指针；嵌套结构体和局部保存的聚合同样保留字段来源，不能把输入字段路径误当成所指对象的字段路径。局部地址恢复为局部存储位置，外部地址保留版本化候选。写入摘要也使用求值时保存的聚合字段来源映射局部目标，完整写入集合确定后才选择性清除这些位置的范围事实。循环扫描也可使用稳定的结构体指针字段来源；间接指针链与未知聚合字段来源仍需进一步完善。
+When a function returns a pointer directly, the verification layer binds that return path's storage origin to the result binding so entry preconditions such as `requires p.* < 255` can discharge postconditions such as `ensures result.* < 255`:
 
+- **Tail expressions, explicit `return`, and forwarding**: Tail returns, explicit `return`s, forwarding chains, field-pointer returns, and subsequent field projections on returned pointers all preserve origin associations along with the field's owning type and index (preventing facts from an adjacent field or unrelated object from leaking across projections).
+- **Version discipline**: Associations carry both origin and result-binding version stamps. Returning a different pointer, rebinding a local pointer to a different or `Unknown` origin, or mutating the target invalidates prior observations (whereas reassigning to a provably identical origin whose target has not changed preserves the observation).
+- **Preserving read-only summaries**: Memory summaries also bind the result identifier to all possible return targets before analyzing postcondition reads, so adding a result contract does not turn a read-only function into an opaque call. Known local-address ranges survive across such read-only calls, while actual writes invalidate stale facts.
+- **Collapsing identical candidates and merging distinct candidates**: If substituting actual arguments makes every return candidate resolve to the exact same live address and field path (for example, `choose(flag, p, p)`), the single address observation is preserved directly. Otherwise, distinct addresses or fields remain separate candidates: the verifier fetches the current valid observation for each candidate and computes the **union** of their value ranges. Subsequent operations succeed only when **every** candidate satisfies the required bound; any unknown or invalidated candidate blocks the proof (and no write-before range may be reused after a write).
 
-多个标量指针读取可用 and、or、not 组合为程序条件。验证器在短路分支前为可静态标识的读取建立无约束符号标识，使组合条件在分支合并后仍能引用同一存储观察；这不执行指针表达式，不执行被跳过的调用，也不提供内存安全许可。真实写入仍使旧观察失效。or 成立只说明至少一侧成立，不能据此取得任意一侧的范围。
+#### Short-Circuit Boolean Combinations of Scalar Pointer Reads
 
+Multiple scalar pointer reads may be combined with `and`, `or`, and `not` inside program conditions. Before entering short-circuit branches, the verifier allocates unconstrained symbolic observation identities for statically identifiable reads so combined conditions can still reference the same storage observation after control-flow merges:
+
+- Creating a symbolic identity never executes the pointer expression, never executes short-circuited calls, and never grants memory-safety permission.
+- Actual memory writes invalidate prior observations.
+- Knowing `A or B` establishes only that at least one disjunct held; it never grants the numeric range of either side individually.
 
 ```flurry
 typealias Byte = u8;
@@ -783,8 +1591,39 @@ where requires p.* <= 250 and q.* <= 252
 }
 ```
 
-这里无需知道运行时选择了哪一个地址：两个候选的读取范围都足以证明加法不会溢出。删去任一输入的范围前提就不足以证明；在选择之后改写任一可能目标，也需要重新建立读取事实。这份标量证明不提供目标存活或访问权限，内存与资源检查仍独立执行。
+Without knowing which branch executes at runtime, both candidates lie within `<= 252`, proving `selected.* + 3` cannot overflow `u8`. Removing either precondition—or mutating either possible target after `choose`—causes the proof to fail. Scalar range proofs remain independent of liveness and capability checks.
 
+```flurry
+-- Logical combination boundaries:
+-- 1. `and` establishes BOTH scalar observations in the true branch.
+fn checked_both(p: *Byte, q: *Byte) -> Byte {
+    if p.* <= 250 and q.* <= 252 {
+        p.* + 3
+    } else {
+        0
+    }
+}
+
+-- 2. Rejected: `or` proves only that at least one disjunct holds;
+--    it does NOT prove `p.* <= 250` on its own.
+fn rejected_disjunction_range(p: *Byte, q: *Byte) -> Byte {
+    if p.* <= 250 or q.* <= 252 {
+        p.* + 3
+    } else {
+        0
+    }
+}
+```
+
+| Boolean Operator on Scalar Reads | Fact Available in True Branch | Short-Circuit Soundness Rule |
+|---|---|---|
+| `A and B` | Both `A` and `B` hold (shared symbolic observation identity across merge) | If `A` is false, `B` never executes; symbolic identity allocation never evaluates `B` |
+| `A or B` | Disjunction `A or B` holds; **neither** `A` nor `B` may be assumed individually | If `A` is true, `B` never executes; cannot borrow `A`'s range to justify `B`-dependent arithmetic |
+| `not A` | Negation of `A` holds | Preserves versioned observation; invalidated immediately upon any conflicting write |
+
+#### Aggregate Field Pointer Proofs, Selective Invalidation, and Loops
+
+Aggregate arguments carrying field origins flow through return summaries and selective write invalidation using the exact same input-field vs. pointee-field distinction:
 
 ```flurry
 struct Links { p: *Byte, q: *Byte }
@@ -801,8 +1640,9 @@ where requires p.* <= 250 and q.* <= 252
 }
 ```
 
-构造 `links` 时保存两个字段各自的指针来源，调用后按 `select_link` 的完整返回候选恢复读取范围。它并不复制或取得指针目标的所有权；聚合交付仍遵守普通资源规则。
+Constructing `links` snapshots both field origins, and `select_link`'s full return candidate set restores the read range without copying or taking ownership of either pointee.
 
+When a complete summary proves a call writes only to a subset of known local targets, unrelated local ranges survive:
 
 ```flurry
 fn write_first(links: Links) {
@@ -817,10 +1657,9 @@ fn unchanged_second() -> Byte {
 }
 ```
 
-这里两个局部值的地址都已暴露，但完整摘要只写入 `p` 对应的 `a`，因此 `b + 3` 仍有范围依据。若改为读取 `a + 3`，旧的 `a = 10` 不能继续用于证明。分支可能写入两个字段时，两个目标都失效；如果任一写入目标无法映射，则不能仅清除已知部分。通过指针写入仍使外部读取缓存失效，因为已知局部目标不等于已证明它与所有外部指针互不别名。
+Even though both `a` and `b` have had their addresses taken, `write_first`'s complete summary writes exclusively through `links.p` (`a`), so `b == 20` remains valid for `b + 3` while `a`'s old range `10` is invalidated. If a branch may write both fields, both targets invalidate; if *any* write target fails to map to a known local location, partial clearing is forbidden and full conservative invalidation applies. Writing through a pointer still invalidates external read caches because knowing a local target does not prove non-aliasing with all external pointers.
 
-
-循环中的聚合指针调用同样区分指针槽与它指向的存储。只有槽在整轮循环中保持稳定，入口来源才可用于计算写入集合：
+Inside loops, aggregate pointer calls rely on slot stability across the entire loop body:
 
 ```flurry
 fn loop_read(flag: bool) -> Byte {
@@ -836,13 +1675,13 @@ fn loop_read(flag: bool) -> Byte {
 }
 ```
 
-`write_first` 改写 `a`，但没有替换 `links.p`，因此循环不会因此抹掉 `b` 的范围。若循环内将 `links.p` 改绑为 `b.ref`，即使改绑出现在调用之后，下一次迭代也可能写入 `b`。扫描对所有可能修改的路径反复计算，直到集合稳定；指针字段或它的父聚合被替换后，不能继续套用入口目标。无法恢复完整目标集合时仍采用保守失效。
+- Because `write_first` writes `a` without replacing `links.p`, `b`'s range survives the loop.
+- If the loop rebinds `links.p` to `b.ref` (even textually *after* the call to `write_first`), the next iteration could write `b`. The fixed-point pre-scan iterates until the set of possibly modified paths stabilizes; replacing a pointer field or its enclosing aggregate revokes the entry origin and falls back to conservative invalidation whenever the complete target set cannot be recovered.
+- Loop arguments selected by `if` or `match` (for example, `write_first(if flag { left } else { right })`) union the recovered field origins from **every** branch (invalidating targets of both `left.p` and `right.p`). If any branch's origin is `Unknown` or its pointer slot is mutated in the loop, the remaining known branches cannot be treated as a complete write set. This static origin pre-scan never executes conditions, guards, or branch code; real side effects are still processed during normal loop traversal.
 
+#### Formal Struct Parameters Without Local Construction
 
-循环调用的聚合实参也可由 `if` 或 `match` 选择。每个分支中所需指针字段的来源分别恢复后取并集；例如 `write_first(if flag { left } else { right })` 必须使 `left.p` 和 `right.p` 的所有可能目标失效，而不是只按第一个分支处理。如果其中任一来源未知，或对应指针槽在循环内被替换，则不能把其余已知分支当作完整写入集合。这个静态来源分析不执行条件、guard 或分支代码，真实副作用仍由循环的表达式遍历处理。
-
-
-结构体形参没有在当前函数中显式构造时，程序验证层仍可从声明取得其已知字段布局，并将字段指针的观察交给转发调用。嵌套结构体和已实例化的泛型结构体遵循相同规则；这一步不展开类型函数的 normal-form 头。
+Even when a struct parameter is never constructed inside the current function, the verifier reads its declared field layout (including nested structs and instantiated generic structs, without unfolding type-function normal-form heads) and forwards field-pointer observations across calls:
 
 ```flurry
 fn read_selected(flag: bool, links: Links) -> Byte
@@ -852,10 +1691,11 @@ where requires links.p.* <= 250 and links.q.* <= 252
 }
 ```
 
-调用前置条件需要读取聚合中的指针目标时，验证器在所有实参求值后导入当前观察：局部地址读取对应局部存储的当前范围；外部地址要求求值时记录的来源版本仍有效。输入字段路径先找到指针槽，后续字段路径再选择所指对象的字段。字段读取参与短路条件的符号观察，但不会因此执行本应跳过的表达式或获得额外访问权限。
+When a call precondition reads through pointer fields of an aggregate, the verifier imports current observations **after** all arguments finish evaluating: local addresses read current local storage ranges, external addresses require their evaluation-time origin versions to remain valid, and input-field paths locate the pointer slot before pointee-field paths select fields on the target. Field reads participate in short-circuit symbolic observations without executing skipped expressions or granting extra permissions.
 
+#### Mixed Local and External Return Candidates
 
-局部地址和外部地址可以出现在同一个返回候选集合中：
+A single return candidate set may combine local addresses and external pointer parameters:
 
 ```flurry
 fn read_mixed(flag: bool, p: *Byte) -> Byte
@@ -867,12 +1707,38 @@ where requires p.* <= 252
 }
 ```
 
-验证器保留两类来源的完整集合，读取时分别取得当前局部存储范围与仍有效的外部观察，再合并范围。局部绑定、分支选择、函数转发、聚合包装和字段投影不丢弃其中一类候选。前置条件也必须由所有候选共同满足；局部值有界不能弥补外部候选缺少范围。
+The verifier retains both categories across local bindings, branch selections, function forwarding, aggregate wrappers, and field projections:
 
-这种混合来源证明不等于完整的别名分离证明。目前通过混合指针写入时仍采用保守失效，不能只清除已知局部候选而保留可能被同次写入影响的外部事实。外部来源的版本失效后，也不能删去该候选、继续使用剩余局部地址的范围。
+- **Reads and preconditions**: Reads merge the current local storage range with still-valid external observations; preconditions must be satisfied by **every** candidate (a bounded local value can never compensate for an unbounded external candidate).
+- **Conservative writes and version expiry**: Mixed-origin proof is not a full alias-separation proof. Writing through a mixed pointer triggers conservative invalidation rather than clearing only the known local candidate. Similarly, once an external candidate's version expires, the verifier never drops that candidate to keep reasoning solely from the remaining local candidate.
 
+```flurry
+-- Rejected: writing through `selected` (which mixes local `local.ref` and external `p`)
+-- triggers conservative invalidation of external observations—even if `p` is distinct from `q`
+-- in some callers, alias separation between `p` and `q` is not proved here.
+fn rejected_mixed_write_keeps_external(flag: bool, p: *Byte, q: *Byte) -> Byte
+where requires q.* <= 252
+{
+    let local: Byte = 10;
+    let selected = choose(flag, local.ref, p);
+    selected.* = 255;
+    -- Old observation `q.* <= 252` is invalidated by the mixed-origin write.
+    q.* + 3
+}
+```
 
-只读函数也可以通过本地指针槽加载返回地址：
+| Mixed-Candidate Operation | Candidate Set `{ local.ref, p }` Behavior | Soundness Rationale |
+|---|---|---|
+| **Read (`selected.*`)** | Merges current local storage range of `local` with valid versioned observation of `p` | Safe only when **every** candidate's range satisfies the downstream bound |
+| **Call precondition (`requires x.* <= 252`)** | Checked independently against both `local` and `p` | Bounded local cannot hide unbounded external candidate |
+| **Write (`selected.* = 255`)** | Conservative invalidation (clears `local` AND external read facts) | Mixed provenance is not a proof that `p` is disjoint from other external pointers |
+| **External version expiry** | Entire candidate set becomes unable to prove external-dependent bounds | Never discards expired external candidate to reason only from `local` |
+
+### Indirect Pointer-Slot Loads (Local and External)
+
+#### Read-Only Functions Loading Return Addresses from Local Pointer Slots
+
+A read-only function may load and return a pointer stored inside a local pointer slot (`**T`), and the verification layer resolves the slot's current origin step by step:
 
 ```flurry
 fn load_pointer(slot: **Byte) -> *Byte {
@@ -890,20 +1756,33 @@ fn read_loaded() -> Byte {
 }
 ```
 
-程序验证层依次读取已知本地槽的当前来源，支持多层槽及结构体字段槽；最终目标可以是局部地址或外部指针。多个返回分支中的每条链都必须完整解析。槽内容在全部实参求值之后取得，后续实参对槽的改绑不能被忽略。
+The step-by-step slot resolution rules are:
 
-当前这条返回来源规则要求 callee 的完整内存摘要不含写入。若 callee 自身可能先写槽再读，或者保存旧指针后再写槽，就需要更细的时序关系，不能直接使用调用入口或退出时的槽内容代替。外部指针槽的加载同样需要单独的版本化存储模型；来源未知的中间链不能从候选集合中丢弃。
+1. **Multi-level and struct-field slots**: Resolution traverses arbitrary chains of known local pointer slots as well as pointer slots stored inside struct fields, resolving to final targets that may be either local addresses or external pointers.
+2. **Complete multi-branch resolution**: When a callee has multiple return paths, every single return chain must resolve completely; an unresolved intermediate chain cannot be dropped from the candidate set.
+3. **Post-argument slot sampling**: Slot contents are sampled **after** all call arguments finish evaluating, so a later argument that rebinds the slot is always reflected in the resolved target.
+4. **Write-free callee requirement**: This return-origin rule strictly requires the callee's complete memory summary to contain **no writes**. If the callee could write the slot before reading it—or save the old pointer before overwriting the slot—more detailed temporal ordering is required, and neither entry-time nor exit-time slot contents may be substituted directly. Loading from an external pointer slot follows the separate versioned storage model below.
 
+#### Memory-Summary Resolution of Local Pointer Slots at Evaluation Points
 
-内存摘要也在当前求值点解析本地指针槽：先取得槽中已建立的来源，再继续剩余的间接路径。因此外层函数经本地槽转交只读访问时，仍可导出实际外部读取，不会仅因中间使用了本地槽就丢失只读摘要。普通绑定或字段替换使用更新后的环境；未知槽来源仍拒绝导出，加载出的局部地址也不能借此逃逸。
+Memory summaries likewise resolve local pointer slots at the current evaluation point: they look up the slot's already-established origin and then continue along the remaining indirection path:
 
+- When an outer function forwards a read-only access through a local pointer variable, it can still export the actual external read in its boundary summary rather than losing read-only precision merely because a local slot sat in the middle.
+- Ordinary variable rebinding or field replacement updates the tracked environment immediately.
+- Unknown slot origins continue to reject summary export, and a local address loaded through a local pointer slot can never escape the function via this mechanism.
 
-循环写入扫描可以沿稳定的本地指针槽继续加载目标，包括直接多次解引用及只读函数返回的间接指针。每一层都检查保存指针的存储位置是否与循环的可能写入集合相交；结构体槽还检查父路径。通过槽写入最终目标只使目标值的事实失效，不会自动把整个槽链视为未知。
+#### Loop Write Scanning Through Stable Local Pointer Slots
 
-如果循环中直接改绑槽、经槽地址写入新指针，或替换包含该槽的结构体，则下一轮可能使用不同目标。扫描会重新计算并在无法恢复完整候选时保守失效。该规则不依赖改绑与使用在源码中的先后位置；循环体内新建但入口尚无来源证据的槽，以及外部未知槽仍需更完整的推导。
+Loop pre-scanning can follow stable local pointer slots across both direct multi-level dereferences and indirect pointers returned by read-only helpers:
 
+- At every indirection level, the scanner verifies that the storage location holding the pointer is disjoint from the loop's possible write set (and for struct-field slots, checks parent paths as well).
+- Writing to the *final pointed-to target* through a stable slot invalidates only the target value's scalar facts—it does **not** automatically mark the entire pointer-slot chain as unknown.
+- Conversely, if the loop directly rebinds the slot, writes a new pointer through the slot's address, or replaces an enclosing struct containing the slot, a later iteration could target a different location. The scanner recomputes until stability and falls back to conservative invalidation whenever complete candidates cannot be recovered.
+- This stability check is independent of textual order inside the loop body (a rebind appearing *after* the use still affects subsequent iterations). Slots newly created inside the loop body without entry origin evidence, as well as unknown external slots, continue to require fuller inference.
 
-外部指针槽也可以建立符号观察。每次有效的槽加载取得独立指针身份，同一未失效观察可重复使用：
+#### Symbolic Observations on External Pointer Slots
+
+External pointer slots (`slot: **Byte`) support versioned symbolic observations: each valid load obtains an independent pointer identity, and an uninvalidated observation can be reused across subsequent expressions:
 
 ```flurry
 fn checked_indirect(slot: **Byte) -> Byte {
@@ -912,12 +1791,16 @@ fn checked_indirect(slot: **Byte) -> Byte {
 }
 ```
 
-`assumes` 保留运行时检查；满足条件之后，范围证明才允许加法。多层加载和短路布尔条件采用同样规则。符号观察不会执行短路跳过的指针工厂，也不授予存储访问权限。
+Key invariants for external-slot observations:
 
-写入使读取缓存失效，重新加载槽取得新的身份。保存下来的旧指针不能借用新加载目标的范围；若旧来源已失效，验证器保持未知，而不是将其重新解释为当前槽内容。函数内观察及其条件推导、跨调用的固定间接读取前置条件传递已接通；精确槽写入仍需继续实现。只读函数返回的外部槽来源采用下面的加载规则。
+1. **Runtime checking preserved**: `assumes` retains its runtime check; only after the check succeeds does the established range prove that `slot.*.* + 3` cannot overflow.
+2. **Multi-level and short-circuit consistency**: Multi-level loads and short-circuit boolean expressions follow the same observation model—symbolic observation never executes short-circuited pointer factories and never grants storage access permissions.
+3. **Write invalidation and fresh load identities**: Any potentially conflicting write invalidates the read cache, and reloading the slot obtains a fresh symbolic identity. A previously saved pointer can **never** borrow the numeric range of a newly loaded target; once an older origin expires, the verifier keeps it `Unknown` rather than silently reinterpreting it as the slot's current contents.
+4. **Current wiring scope**: Intraprocedural observations, conditional derivations, and cross-call fixed indirect-read precondition passing are wired; precise external slot-write tracking remains under development.
 
+#### Read-Only Functions Returning External Slot Pointers
 
-只读函数返回外部槽中的指针时，调用分析按摘要记录的每层加载类型和路径复用这些观察：
+When a read-only function loads and returns a pointer from an external slot, call analysis replays the per-level load types and paths recorded in the callee's summary:
 
 ```flurry
 fn use_loaded(slot: **Byte) -> Byte {
@@ -926,14 +1809,18 @@ fn use_loaded(slot: **Byte) -> Byte {
 }
 ```
 
-摘要必须为每一层间接路径提供对应的指针读取，不能把槽的地址身份当作槽中存储的指针身份。所有实参求值完成后，再按当前来源逐层加载；函数转发、多候选返回和加载后的字段投影保持完整路径。任一候选缺少范围、来源版本失效或槽被写入，都不能借用其他候选的证明。此规则继续要求 callee 的完整内存摘要不含写入，不推断含槽写入函数的入口／出口时序关系。
+- The summary must supply a matching pointer-read entry for every indirection level—the slot's own address identity can never be conflated with the identity of the pointer stored inside the slot.
+- Loads are resolved layer by layer **after** all arguments finish evaluating, preserving full paths across function forwarding, multi-candidate returns, and post-load field projections.
+- If any candidate lacks a range bound, has an expired origin version, or targets a written slot, no other candidate's proof may be borrowed to pass the check.
+- This rule continues to require a write-free complete callee summary; it does not infer entry/exit temporal ordering for functions that mutate pointer slots.
 
+#### Multi-Level Indirect Preconditions Across Calls
 
-调用前置条件可以沿固定的多层指针加载导入调用方事实，包括结构体中保存的指针及两个加载值之间的关系：
+Call preconditions can import caller facts along fixed multi-level pointer loads, including pointers stored inside structs and relational inequalities between two loaded values:
 
 ```flurry
 fn difference(first: **Byte, second: **Byte) -> Byte
-    where requires first.*.* <= second.*.*
+where requires first.*.* <= second.*.*
 {
     second.*.* - first.*.*
 }
@@ -944,31 +1831,58 @@ fn checked_difference(first: **Byte, second: **Byte) -> Byte {
 }
 ```
 
-实际指针来源在各实参求值时保存，指向内容则在全部实参求值后读取；后续实参对槽或目标的写入不能借用写入前的范围。导入按加载深度建立被调用函数的独立观察身份，不混用两个函数的局部绑定编号。
+- Pointer origins are snapshotted as each argument evaluates, while pointed-to contents are sampled after all arguments finish evaluating—so a later argument mutating a slot or target cannot rely on a pre-write range.
+- Importing establishes independent depth-indexed observation identities for the callee without colliding with caller local-binding indices.
+- **Applies even to writing callees**: Unlike read-only return propagation, this entry-precondition check does **not** require a read-only callee body. A callee may require an entry bound on `first.*.*` and later overwrite the slot with a new pointer; the entry proof makes no promise that the fact survives after the call, and unknown writes still conservatively invalidate post-call facts. Arbitrary indirect default computations, full indirect postcondition forwarding for writing callees, and precise slot-write ordering remain incomplete.
 
-这项前置条件检查不要求函数体有只读内存摘要：函数可以要求入口值满足范围，随后写入新指针。该入口证明不承诺调用后仍保留相同事实；未知写入仍使相关事实保守失效。默认实参的任意间接计算、间接后置条件的完整传递和精确槽写入时序仍未全部实现。
+```flurry
+fn bump_slot_target(slot: **Byte) -> **Byte {
+    slot.*.* = 255;
+    slot
+}
 
+-- Rejected: even though `first.*.* <= second.*.*` held before the call expression began,
+-- evaluating the second argument `bump_slot_target(first)` mutates `first.*.*` before
+-- `difference` samples its entry preconditions.
+fn rejected_intervening_arg_write(first: **Byte, second: **Byte) -> Byte {
+    assumes first.*.* <= second.*.*;
+    difference(first, bump_slot_target(first))
+}
+```
 
-默认实参复制已求值参数时，可以携带其明确记录的调用方指针来源：
+| Phase of Call Evaluation | Pointer Origin Tracking | Pointed-To Content Sampling |
+|---|---|---|
+| **Argument `i` completes** | Snapshots concrete pointer origin of argument `i` | Deferred until all arguments complete |
+| **Later argument `j > i` writes memory** | Cannot retroactively rewrite argument `i`'s snapshotted slot address | Invalidates pre-write numeric facts on written targets |
+| **All arguments complete (callee entry)** | Maps caller origins onto depth-indexed callee observation IDs | Samples current valid facts to discharge `requires` clauses |
+| **Callee returns** | Preserved only if callee satisfies read-only or pointer-storage preservation rules | Invalidated conservatively unless callee summary proves untouched |
+
+#### Default Arguments Copying Evaluated Pointer-Slot Parameters
+
+Default arguments that copy an already-evaluated parameter retain its explicitly recorded caller pointer origin:
 
 ```flurry
 fn read_default(source: **Byte, .slot: **Byte = source) -> Byte
-    where requires slot.*.* <= 252
+where requires slot.*.* <= 252
 {
     slot.*.* + 3
 }
 ```
 
-连续默认值复制、条件选择以及默认构造的结构体指针字段遵循相同规则。条件选择要求所有候选满足前置条件；前面的显式实参已经写入目标时，不能恢复写入前的观察。默认值自身必须通过既有的稳定性与内存检查。
+- Chained default copies, conditional selections, and default-constructed struct pointer fields follow the same rule.
+- Conditional selections require **all** candidates to satisfy the precondition; if an earlier explicit argument already wrote the target, pre-write observations cannot be revived.
+- The default expression itself must still pass existing P3 stability and memory checks.
+- Internally, caller and default-argument evaluation environments are strictly separated: only pointer origins explicitly tagged with the caller's environment identifier are accepted, so local binding indices inside a default expression are never misread as caller storage. Fixed-path read-only loads and read-only helper calls pass origins according to the rules below, while expressions lacking explicit origin evidence remain `Unknown`.
 
-实现区分调用方与默认实参的求值环境，只接受附有调用方环境标识的指针来源，不把默认值内部的局部编号解释为调用方存储。固定路径的只读加载也可按下述规则传递；只读辅助调用可按完整内存摘要传递来源；缺少明确来源的表达式仍保持未知。
+### Indirect Postconditions, Default-Argument Helper Loads, and Precise Scalar-Only Indirect Writes
 
+#### Read-Only Indirect Postconditions
 
-只读函数的后置条件可以将返回值与已导入的多层读取关联起来：
+Postconditions on read-only functions may relate the return value to imported multi-level reads:
 
 ```flurry
 fn read_indirect(slot: **Byte) -> result: Byte
-    where ensures result == slot.*.*
+where ensures result == slot.*.*
 {
     slot.*.*
 }
@@ -979,73 +1893,159 @@ fn checked_read(slot: **Byte) -> Byte {
 }
 ```
 
-导出只沿已经建立的指针观察寻找最终标量观察，逐层保持槽地址与加载值身份的区别。这也支持字段投影、函数转发和两个返回值之间由输入关系推导出的算术范围。后置条件本身仍需在被调用函数的每个返回点证明。
+- Postcondition export follows only already-established pointer observations to locate the final scalar observation, preserving the distinction between slot address identity and loaded pointer identity at every level.
+- Field projections, forwarding chains, and arithmetic bounds between two return values derived from input relations are supported under the same mechanism; every postcondition must still be proved at every return point of the callee.
+- Export requires both the call and any default arguments to satisfy read-only and parameter-binding stability conditions; export never executes function calls or synthesizes new read facts. Facts belonging to a different slot, facts observed before a later argument write, or facts observed before a callee write can never be reused. Indirect exit relations for writing functions require a separate temporal model.
 
-这项传递要求调用及默认实参满足现有只读、绑定稳定性条件；它不会在导出时执行函数调用或生成新的读取事实。另一槽的范围、后续实参写入前的范围、被调用函数写入前的范围都不能据此套用。含写入函数的间接出口关系仍需独立的时序模型。
+#### Step-by-Step Default Loads and Read-Only Default Helper Functions
 
-
-默认实参也可从已求值的参数逐层加载指针：
+Default arguments may dereference an already-evaluated pointer-slot parameter directly:
 
 ```flurry
 fn read_loaded(slot: **Byte, .pointer: *Byte = slot.*) -> Byte
-    where requires pointer.* <= 252
+where requires pointer.* <= 252
 {
     pointer.* + 3
 }
 ```
 
-来源分析在显式实参求值时保存槽地址，再按实际默认值求值顺序读取当前槽；连续默认加载和已知结构体字段采用同一规则。较早实参把槽改成另一指针时，默认值使用新指针；不能沿用旧目标的范围。只读且保持参数绑定稳定的默认值才可使用这条传递规则。普通默认表达式检查仍执行，跨环境只交付带来源标识的指针，不搬用默认环境中的标量观察编号。
+Origin analysis captures the slot address when explicit arguments evaluate and reads the current slot in actual default-evaluation order (handling chained default loads and known struct fields uniformly). If an earlier argument rebinds the slot to a different pointer, the default receives the new pointer and cannot inherit the old target's range. Only read-only defaults preserving parameter-binding stability qualify; across environments, only origin-tagged pointers are delivered (never raw scalar observation indices from the default environment).
 
-
-默认表达式可以通过只读辅助函数取得指针，例如：
+Default expressions may also obtain pointers by calling read-only helper functions:
 
 ```flurry
 fn load_pointer(slot: **Byte) -> *Byte { slot.* }
 
 fn read_via_helper(slot: **Byte, .pointer: *Byte = load_pointer(slot)) -> Byte
-    where requires pointer.* <= 252
+where requires pointer.* <= 252
 {
     pointer.* + 3
 }
 ```
 
-编译器推导默认表达式的完整内存摘要，再把每条返回来源映射回已求值实参。函数转发、局部绑定、字段加载和多个可能返回目标采用同一条路径；每层间接加载都需要摘要中的对应读取类型。任何候选缺少来源或范围时，整体不能获得前置条件证明。
+- The compiler derives the default expression's complete memory summary and maps every return origin back to already-evaluated arguments across forwarding, local bindings, field loads, and multi-candidate returns (requiring matching per-level read types in the summary). Any candidate missing an origin or range blocks the precondition proof.
+- This rule requires the summary to have **no writes** and **no unknown cleanups**, while still passing default P3 and parameter-binding stability checks. Note that reading external memory through a helper does **not** grant the P4 commitment required for runtime `pure fn`. Unknown summaries, arbitrary writes, and untraceable return origins stay `Unknown`.
 
-此规则要求摘要无写入、无未知清理，并继续满足默认值的 P3 检查和参数绑定稳定性检查。辅助函数读取外部存储，不因此获得 runtime `pure` 所要求的 P4 承诺。未知调用摘要、任意写入及无法追踪的返回来源仍保持未知。
+#### Aggregate Returns from Read-Only Default Helpers and Ordinary Read-Only Calls
 
-只读默认辅助函数返回聚合值时，各指针字段按摘要中的独立字段路径传递来源，而不是只处理顶层指针结果。嵌套结构体、后续默认值从聚合字段取得指针，以及同一字段的多个可能来源都采用完整候选检查。某个字段的范围不能用于另一字段。
+Both read-only default helpers and ordinary read-only calls returning pointer-bearing aggregates propagate origins **per field** rather than only for top-level pointer returns:
 
-字段来源记录独立于默认值的私有求值环境，不要求把调用方存储复制为默认环境中的标量槽。名义聚合涉及的 Copy／Drop 协议和默认值 P3 证明仍须成立；字段来源已知不等于允许复制或清理该聚合。
+- For example, a function returning `Outer { link: Link { pointer: slot.* } }`—even across forwarding chains—allows callers to associate `outer.link.pointer.*` with the current target range of `slot`, consulting declared struct layout without unfolding type-function normal-form heads and without conflating the returned aggregate with an input aggregate.
+- Each returned field collects its own complete candidate set independently (one field's range never justifies another field, and every candidate must be valid and in range). Pre-call argument writes, post-call target writes, and expired origin versions continue to limit proofs.
+- **Orthogonality with nominal protocols**: Per-field origin records live outside the default's private evaluation environment and do not require copying caller storage into default scalar slots, yet nominal `Copy`/`Drop` obligations and default P3 proofs still apply in full—known field origins never authorize copying or dropping an aggregate.
+- **Selective local write invalidation vs. mixed/external conservative invalidation**:
+  - When **all** candidates for a returned field resolve to known local locations, writing through that field (directly or via a known writing callee) invalidates only those local locations, preserving ranges on unrelated locals. Multiple local candidates merge the untouched old value with the possibly written new value rather than pretending every candidate was overwritten simultaneously.
+  - Whenever **any** candidate is external or unmapped, the local subset is never treated as a complete write set—full conservative invalidation applies so aliased writes cannot be missed.
+- **Default-argument aggregate preparation for precise call writes**: Precise call-write analysis prepares default aggregate pointer fields in declaration order (so a default factory returning `Link { pointer: p }` lets the callee write `link.pointer` or lets a subsequent default read `link.pointer`, selectively invalidating only mapped local targets once all candidates resolve locally; indirect slot-load write paths remain under the scalar-only rule below).
 
-普通只读调用返回的聚合也保留逐字段指针来源。例如，返回 `Outer { link: Link { pointer: slot.* } }` 的函数经过转发后，调用方仍可将 `outer.link.pointer.*` 与槽当前目标的范围关联。实现只取得已知结构布局，不展开类型函数的 normal-form 头，也不把返回聚合认作某个输入聚合本身。
+```flurry
+struct IndirectLink { pointer: *Byte }
+struct OuterLink { link: IndirectLink }
 
-每个返回字段独立收集完整候选。任一候选范围未知，不能靠另一字段或另一候选的范围通过检查；调用前的实参写入、调用后的目标写入及来源版本失效都继续限制证明。当前这条间接来源规则要求函数摘要无写入和未知清理；含写入函数仍需更完整的时序规格。
+fn build_outer(slot: **Byte) -> OuterLink {
+    OuterLink { link: IndirectLink { pointer: slot.* } }
+}
 
-返回字段的来源若全部是已知本地位置，写入分析也保留完整目标集合：直接经字段写入或把聚合传给已知写入函数时，只失效可能受影响的位置，无关本地存储的范围仍可保留。多个候选分别合并“未被选中”的旧值与可能写入的新值，不能把写入当作同时更新所有目标。
+fn forward_outer(slot: **Byte) -> OuterLink {
+    build_outer(slot)
+}
 
-只要来源中含外部候选，就不把其中已知的本地部分当作完整写入集合。完整读取来源与精确本地写入集合保持一致，不能因只保存了本地子集而漏掉可能的别名写入。
+-- Valid: per-field indirect origin flows through `build_outer` and `forward_outer`
+-- so `outer.link.pointer.*` inherits the valid observation of `slot.*.*`.
+fn read_forwarded_outer(slot: **Byte) -> Byte {
+    assumes slot.*.* <= 252;
+    let outer = forward_outer(slot);
+    outer.link.pointer.* + 3
+}
 
-精确调用写入分析也按默认值求值顺序准备聚合指针字段。例如，默认工厂返回 `Link { pointer: p }` 后，callee 可直接经 `link.pointer` 写入，后续默认参数也可继续取得该指针。写入集合映射到调用方的完整本地目标后，只失效可能被写入的位置。
+struct PairLinks { left: IndirectLink, right: IndirectLink }
 
-默认聚合有多个可能来源时必须全部计入；缺少任何来源映射，都不能用已知部分冒充完整写入集合。此规则尚不把含间接槽加载的任意写入路径视为可精确映射，仍保留原有的保守失效边界。
+-- Rejected: a range bound on `left_slot.*.*` applies strictly to `pair.left.pointer.*`
+-- and can never be borrowed to prove arithmetic on `pair.right.pointer.*`.
+fn rejected_cross_field_range(left_slot: **Byte, right_slot: **Byte) -> Byte {
+    assumes left_slot.*.* <= 252;
+    let pair = PairLinks {
+        left: IndirectLink { pointer: left_slot.* },
+        right: IndirectLink { pointer: right_slot.* },
+    };
+    pair.right.pointer.* + 3
+}
+```
 
-循环写入扫描可沿只读聚合工厂的返回字段继续追踪，例如 `write(make(p))` 或 `make(slot).link.pointer.* = value`。返回字段摘要映射到显式实参，间接加载逐层检查本地槽在循环中是否稳定；嵌套字段继续组合路径。因此临时聚合不必先保存到局部变量，才能保留不相交存储的范围。
+#### Loop Pre-Scanning Through Read-Only Aggregate Factories and Saved `Tuple`s
 
-循环中改绑来源指针或经槽地址替换它时，这条证据随可能写入集合的扩大而撤销，源码中改绑出现在使用之前还是之后都不改变这一要求。未知调用、含写入或未知清理的工厂、需要尚未解析默认实参的来源以及无法确定的槽继续保守处理。
+Loop write pre-scanning traces directly through temporary aggregates returned by read-only factories—such as `write(make(p))` or `make(slot).link.pointer.* = value`:
 
-循环中的已保存 Tuple 也可提供其指针元素来源，包含结构体字段内保存的 Tuple。当前程序位置没有元组元素类别，失效分析因此保留元组所在的存储前缀：替换元组或其父聚合会撤销来源；写入父结构体中不相交的兄弟字段不必撤销。此处理不把 Tuple 转成结构体身份，也不展开 Tuple 的 normal-form 头。
+- Returned field summaries map onto explicit arguments, indirect loads verify local slot stability at every level, and nested fields compose paths—so callers need not hoist temporary aggregates into local bindings just to preserve ranges on disjoint storage.
+- If the loop rebinds an origin pointer or overwrites its slot through an address (regardless of textual order relative to the use), expanding the loop's possible write set revokes that evidence. Unknown calls, writing or unknown-cleanup factories, unresolved default origins, and unstable slots remain conservative.
+- **Saved `Tuple`s in loops**: Saved `Tuple` values (including tuples stored inside struct fields) also contribute their pointer element origins. Because the current program-location representation does not assign a dedicated element location kind to tuple positions, invalidation tracks the tuple's enclosing **storage prefix**: replacing the tuple or its parent aggregate revokes the tuple's element origins, whereas writing a disjoint sibling field in the parent struct need not revoke them. This preserves `Tuple`'s normal-form head without reinterpreting `Tuple` as a nominal struct.
 
-含标量写入的函数也可以通过返回聚合保留输入指针的直接地址来源。例如 `set(p)` 写入 `p.*` 后返回 `Link { pointer: p }`，调用方仍知道该字段指向原位置，但写入前的数值范围已经失效；需要当前事实或 checked `assumes` 才能继续证明算术。
+```flurry
+fn make_indirect_link(slot: **Byte) -> IndirectLink {
+    IndirectLink { pointer: slot.* }
+}
 
-直接地址路径不需要读取槽内容；间接路径则需要下述指针存储保持证明，不能直接把含任意写入函数的入口或出口槽内容当作实际加载时的内容。普通指针返回与聚合字段返回复用同一套路径解析和完整候选检查。
+-- Temporary aggregate returned by a read-only factory inside a loop:
+-- `make_indirect_link(p.ref).pointer.* = 255` resolves directly to `a` through stable slot `p`,
+-- preserving `b == 20` without needing to hoist the temporary aggregate into a local variable.
+fn loop_temporary_factory_write(flag: bool) -> Byte {
+    var active = flag;
+    var a: Byte = 10;
+    let p = a.ref;
+    let b: Byte = 20;
+    let exposed = b.ref;
+    while active {
+        make_indirect_link(p.ref).pointer.* = 255;
+        active = false;
+    }
+    b + 3
+}
 
-间接调用写入还有一个可精确处理的子集：完整摘要的所有写入都是 bool 或定宽整数，因而不会替换路径中的指针槽；默认实参也必须保持存储和准备绑定稳定。此时在所有实参求值完成后，沿摘要中有对应读取类型的槽链定位写入目标。只有每个最终目标都解析为本地位置，才采用精确失效。
+struct TupleHost {
+    pair: Tuple<*Byte, *Byte>,
+    counter: Byte,
+}
 
-这支持多层槽和最终字段投影。较后实参把槽改为另一个指针时，以改写后的槽内容定位 callee 写入，不能错误地失效旧目标而保留新目标范围。任一写入目标未知、包含外部候选，或摘要允许替换指针存储／未知清理时，整个调用继续保守失效。该规则不等于支持任意含指针槽改写的时序规格。
+-- Storage-prefix invalidation for saved Tuples inside a struct:
+-- mutating disjoint sibling field `host.counter` preserves `host.pair`'s pointer element origins,
+-- whereas replacing `host.pair` (or `host` as a whole) revokes them.
+fn loop_tuple_sibling_write(flag: bool) -> Byte {
+    var active = flag;
+    var a: Byte = 10;
+    let b: Byte = 20;
+    let exposed = b.ref;
+    var host = TupleHost { pair: (a.ref, b.ref), counter: 0 };
+    while active {
+        host.counter = 1;
+        host.pair.0.* = 255;
+        active = false;
+    }
+    b + 3
+}
+```
 
-循环预扫描也可定位上述标量间接调用写入，但每层本地槽必须与循环的可能写入集合不相交。扫描使用稳定来源并随写入集合扩大重新检查：改绑槽、经槽地址写入，或未知外部候选会使精确映射失效。它不执行 callee，也不把当前一次迭代的槽内容当作整个循环的不变量。
+#### Retaining Direct Input-Pointer Origins Across Scalar-Only Writes
 
-只读默认实参也可沿这些稳定槽取得来源，并把结果传给后续默认实参。例如：
+Functions that perform scalar writes can still preserve **direct input-pointer address origins** in returned aggregates:
+
+- For example, if `set(p)` writes `p.*` and returns `Link { pointer: p }`, the caller retains the knowledge that `result.pointer` still points to `p`'s storage location, **while the pre-write numeric range on `p.*` is invalidated**. Subsequent arithmetic on `result.pointer.*` requires post-call facts or a checked `assumes`.
+- Direct address paths do not read pointer slots; indirect paths require the pointer-storage preservation proof described below. Ordinary pointer returns and aggregate field returns share the same path resolution and complete-candidate checking.
+
+#### Precise Indirect Call Writes and Loop Pre-Scanning for Scalar-Only Summaries
+
+An important subset of indirect call writes admits precise local invalidation:
+
+1. **Preconditions for precise scalar-only indirect writes**:
+   - Every write in the callee's complete memory summary targets only `bool` or fixed-width integer types (proving the call cannot overwrite any pointer slot along the indirection chain), with no unknown cleanups.
+   - Any default arguments preserve both storage and prepared-parameter binding stability.
+   - After all explicit arguments evaluate, resolving every slot chain that has matching per-level read types in the summary yields **exclusively known local final targets**.
+2. **Post-argument slot sampling**: If a later explicit argument rebinds a pointer slot to a different target, the callee's write targets the *rebound* location (invalidating the new target rather than mistakenly invalidating only the old target).
+3. **Conservative fallback**: If any write target is unknown, includes an external candidate, or the summary permits overwriting pointer storage or running unknown cleanups, the entire call falls back to conservative invalidation. This rule does not constitute a general temporal specification for pointer-slot mutation.
+4. **Loop pre-scanning**: Loop pre-scans also resolve scalar-only indirect call writes whenever every local slot level is disjoint from the loop's possible write set. Rebinding a slot, writing through a slot address, or introducing an unknown external candidate immediately revokes the precise mapping on fixpoint re-check; the pre-scan never executes the callee and never mistakes a single iteration's slot contents for a whole-loop invariant.
+
+#### Default Arguments Loading Stable Slots in Loops and Default-Only Field Dependencies
+
+Read-only default arguments may load targets from stable slots and forward them to subsequent default arguments inside loops:
 
 ```flurry
 typealias Byte = u8;
@@ -1068,9 +2068,9 @@ fn checked(flag: bool) -> Byte {
 }
 ```
 
-这里默认参数只读取稳定槽 `p`，写入集合落在 `a`；即使 `b` 已取址，仍可保留它的范围。多层加载和连续默认参数按准备顺序组合；若循环也改绑 `p`，或默认值有多个候选，则必须重新检查并合并全部目标，不能继续只认原来的 `a`。默认表达式修改准备绑定、来源不全或清理未知时仍保守处理。
+Because `.target = slot.*` reads only the stable local slot `p`, the write set resolves strictly to `a`, so `b == 20` remains valid for `b + 3` even though `b.ref` was taken into `exposed`. Multi-level loads and chained defaults compose in preparation order; if the loop mutates `p` or the default has multiple candidates, all candidates are recomputed and unioned. Defaults that mutate prepared bindings, have incomplete origins, or have unknown cleanups stay conservative.
 
-默认表达式使用的聚合字段也是调用依赖，即使 callee 正文不再提及该字段。例如以下接口中，不能只扫描正文的 `target`，还须把 `holder.slot` 映射回调用方：
+Aggregate fields referenced **only** by default expressions still count as real call dependencies even if the callee body never mentions the aggregate parameter directly:
 
 ```flurry
 struct Holder { slot: **Byte }
@@ -1080,9 +2080,7 @@ fn write_holder(holder: Holder, .target: *Byte = holder.slot.*) {
 }
 ```
 
-循环中的 `write_holder(Holder { slot: p.ref })` 因而使用与前例相同的稳定槽检查。默认工厂先把指针包装为聚合、后续默认参数再取出字段时，依赖继续沿准备顺序传递；条件分支选择不同字段时，全部候选都必须计入写入集合。
-
-返回聚合字段也复用这套准备规则，而不是直接把 callee 的参数绑定当作调用方局部位置。例如：
+Calling `write_holder(Holder { slot: p.ref })` inside a loop maps `holder.slot` back to the caller and applies the exact same stable-slot check. The same preparation rules extend to aggregate fields returned by default-assisted factories:
 
 ```flurry
 struct Link { pointer: *Byte }
@@ -1092,15 +2090,52 @@ fn make_link(slot: **Byte, .target: *Byte = slot.*) -> Link {
 }
 ```
 
-循环中的 `make_link(p.ref).pointer.* = 255` 可追踪至稳定槽 `p` 所指向的位置。嵌套返回字段、显式覆盖 `.target` 和默认值的全部条件候选按同样规则映射；callee 自身若只写标量，地址来源可以保留，但标量写入仍须计入循环写入集合。循环改绑 `p` 或经其别名改写槽时，返回字段不能继续使用旧来源。
+In a loop, `make_link(p.ref).pointer.* = 255` resolves cleanly to the target of stable slot `p`, handling nested returned fields, explicit `.target` overrides, and all conditional default candidates uniformly (while still including any scalar writes performed by the callee itself in the loop write set, and revoking the origin if `p` is rebound or overwritten via an alias).
 
-返回的间接指针也可使用指针存储保持证明：完整摘要若仅写 bool／定宽整数、没有未知清理，就不会替换路径中的指针槽。对于能够解析的槽链，先加载指针再写标量与写完标量再加载指针可保留同一地址来源，包括聚合中的指针字段。
+#### Pointer-Storage Preservation Proofs for Returned Indirect Pointers
 
-这项扩展只恢复地址来源，不恢复写入前的值事实。返回指针指向已被写成 255 的 Byte 时，旧的 `<= 252` 范围不能支持加法；调用方必须使用调用后的事实或 checked `assumes`。含指针槽替换或无法证明存储保持的摘要仍不能采用此规则。
+Returned indirect pointers—including pointer fields inside returned aggregates—can likewise leverage **pointer-storage preservation**:
 
-循环中使用这类返回指针时也可复用指针存储保持证明，包括 `set(slot).* = value` 和返回聚合字段的后续写入。callee 的标量写入仍进入循环写入集合，每层来源槽仍须保持稳定；循环内改绑槽会撤销来源，不因 callee 自身只写标量就忽略调用方的改绑。
+- When a callee's complete summary writes exclusively `bool` or fixed-width integers and has no unknown cleanups, it is proved incapable of overwriting any pointer slot along a resolvable slot chain.
+- Consequently, loading the pointer before a scalar write and loading it after a scalar write refer to the same address origin (usable both outside loops and inside loops such as `set(slot).* = value` or writes through returned aggregate fields, subject to per-level loop slot stability).
+- **Address origin only, never stale scalar facts**: Pointer-storage preservation recovers the target *address* only—it never preserves pre-write numeric value facts. If a scalar write sets a `Byte` to `255`, an earlier `<= 252` bound is invalidated and cannot prove `result.* + 3` without fresh post-call facts or a checked `assumes`. Summaries that overwrite pointer slots or lack a storage-preservation proof remain excluded.
 
-对于不含 guard、不会暂停的 direct handler arm，如果完整调用摘要证明每个捕获指针字段在所有完成路径上仍来自原输入字段，可以据此重建整个捕获值，而不要求把整槽赋值一概拒绝。例如保留 `state.target`、更新数据字段：
+```flurry
+fn overwrite_and_return(slot: **Byte) -> *Byte {
+    slot.*.* = 255;
+    slot.*
+}
+
+-- Rejected: pointer-storage preservation proves the returned `*Byte` still points to the same
+-- storage address, but the pre-call bound `<= 252` was invalidated by `slot.*.* = 255`.
+fn rejected_stale_range_after_scalar_write(slot: **Byte) -> Byte {
+    assumes slot.*.* <= 252;
+    let p = overwrite_and_return(slot);
+    p.* + 3
+}
+
+-- Valid: re-establishing a fresh checked bound after the scalar write allows `p.* + 3`.
+fn valid_rechecked_after_scalar_write(slot: **Byte) -> Byte {
+    let p = overwrite_and_return(slot);
+    assumes p.* <= 252;
+    p.* + 3
+}
+```
+
+#### Summary Matrix of Indirect Pointer-Slot Rules
+
+| Analysis Path | Callee Write Allowance | Slot Location | Post-Call Address Origin | Post-Call Scalar Value Facts | Loop Pre-Scan Support |
+|---|---|---|---|---|---|
+| **Read-only local slot return** (`load_pointer(pointer.ref)`) | None (write-free summary) | Known local slot chain | Resolved per level after all args | Preserved for untouched targets | Yes, when every slot level is disjoint from loop writes |
+| **Read-only external slot return** (`load_pointer(slot)`) | None (write-free summary) | External `**T` slot | Replayed via per-level read types in summary | Reuses still-valid versioned observations | No (external unknown slot stays conservative) |
+| **Multi-level indirect precondition** (`difference(first, second)`) | Any (entry facts only) | Local or external fixed chains | Snapshotted per arg; content sampled post-args | No post-call preservation promise if callee writes | N/A (entry check at call site) |
+| **Scalar-only indirect write** (`write(p.ref)` / `write_holder`) | Only `bool` or fixed-width integers; no unknown cleanup | Local slot chains resolving exclusively to local targets | Preserved (pointer storage cannot be overwritten) | Invalidated strictly for mapped local targets | Yes, when every local slot level stays disjoint from loop writes |
+| **Pointer-storage preservation return** (`set(slot).*`) | Only `bool` or fixed-width integers; no unknown cleanup | Resolvable local slot chain | Preserved across scalar writes | Invalidated on written targets (must re-establish) | Yes, when every local slot level stays disjoint from loop writes |
+| **Arbitrary pointer-slot write or unknown cleanup** | Writes pointers or unknown cleanup | Any | Conservative (`Unknown`) | Conservative full invalidation | Conservative full invalidation |
+
+### Origin-Preserving Whole-Slot Reassignment in Direct Handler Arms
+
+For a **guard-free, non-suspending direct handler arm**, whole-slot reassignment of a captured aggregate is permitted when the callee's complete summary proves field by field that every captured pointer field still originates from the exact same input field across all completion paths:
 
 ```flurry
 struct State { target: *bool, next: bool }
@@ -1108,10 +2143,95 @@ struct State { target: *bool, next: bool }
 fn advance(state: State) -> State {
     State { target: state.target, next: not state.next }
 }
+
+-- Contrast: a field-swapping helper does NOT preserve per-field origin identity,
+-- even though both fields share the exact same type `*bool`.
+struct DualState { left: *bool, right: *bool }
+
+fn swap_fields(state: DualState) -> DualState {
+    DualState { left: state.right, right: state.left }
+}
+
+-- Inside a guard-free, non-suspending direct handler arm:
+--   `state = advance(state)`      -> Valid (field `target` originates strictly from `state.target` on all paths).
+--   `dual = swap_fields(dual)`    -> Rejected (`left` originates from `right`, violating per-field identity).
 ```
 
-handler 中的 `state = advance(state)` 可以保留原指针来源；它是否满足 Copy、移动、借用与清理要求，仍由相应资源检查决定。来源保持证明逐字段检查，不能把“字段类型相同”或“退出时还有一个指针”当作证明。字段交换、多个可能来源、局部来源和未决摘要均不满足这项规则。
+Inside a qualifying direct handler arm, `state = advance(state)` preserves `state.target`'s original pointer origin while updating `state.next`. This rule is bounded by strict safety conditions:
 
-这份证据只适用于已检查 arm 内的写入，不授权安装者在 handler 存活期间改绑槽位，也不允许对捕获槽位取址。guard 失败可能在恢复写入之前离开，effect 暂停则可能让另一个 handler 观察中间状态；这两种情况仍需要更强的写回契约。variant 条件下的字段及一般跨暂停写回也不由此规则自动放行。
+| Requirement or Exclusion | Normative Rule |
+|---|---|
+| **Field-by-field origin proof** | Every pointer field must be proved to come from the exact same original input field on **every** completion path; merely having the same field type or "still holding some pointer on exit" is never sufficient |
+| **Disallowed origin patterns** | Swapping two pointer fields, producing multiple candidate origins, introducing a local origin, or relying on an unresolved summary all fail the proof |
+| **Orthogonal resource rules** | Satisfying origin preservation does not waive `Copy`, move, borrow, or `Drop` checks on the reassigned slot |
+| **Restricted to checked arms** | The proof authorizes writes **only** inside checked arms—it never authorizes the handler installer to rebind the capture slot while the handler is active and never authorizes taking the address of the capture slot |
+| **Guards and suspension excluded** | Guard failure may exit before restoring a write, and effect suspension may expose intermediate states to another handler; both require stronger writeback contracts and are excluded here |
+| **Variant-conditioned & cross-suspension writebacks** | Variant-conditioned fields and general cross-suspension writebacks are not automatically admitted by this rule |
+| **Multi-arm installation aggregation** | Multiple arms within the same handler installation (different pattern arms for one effect operation or arms for different operations) may each supply an independent origin-preservation proof. The checker collects all arm proofs before validating the entire installation scope: a valid proof in one arm never legalizes an unknown write in another arm, nor does it grant writeback permission to the installer's body or to any guard |
 
-同一安装中的多个 arm 可以各自提供这份来源保持证明，包括同一操作的不同模式分支和不同操作的 handler。检查器先收齐各 arm 的证明，再核验整个安装范围；某个 arm 的合法写入不会使另一个 arm 的未知写入合法。任一位置缺少所需证据，安装整体仍不能通过检查。安装者的计算和 guard 不因其它 arm 已取得证明而获得写回权限。
+```flurry
+effect tick() -> bool;
+effect reset() -> bool;
+
+fn keep_target(state: State) -> State {
+    State { target: state.target, next: false }
+}
+
+-- Valid multi-arm direct handler installation:
+-- both `tick` and `reset` arms are guard-free, non-suspending, and prove field-by-field
+-- origin preservation (`state.target` originates strictly from `state.target` on all paths).
+fn run_direct_handler(flag: *bool) -> bool {
+    var state = State { target: flag, next: false };
+    do {
+        tick()#
+    }# {
+        tick() => {
+            state = advance(state);
+            state.target.*
+        },
+        reset() => {
+            state = keep_target(state);
+            state.target.*
+        },
+    }
+}
+
+-- Rejected: adding a guard on a handler arm disqualifies the guard-free direct-arm rule
+-- because guard failure can exit or forward before writeback completes.
+fn rejected_guarded_handler(flag: *bool, allow: bool) -> bool {
+    var state = State { target: flag, next: false };
+    do {
+        tick()#
+    }# {
+        tick() if allow => {
+            state = advance(state);
+            state.target.*
+        },
+        tick() => state.target.*,
+    }
+}
+```
+
+#### Checklist for Direct Handler Arm Writeback Admission
+
+Before admitting a whole-slot reassignment `slot = f(slot)` inside a handler installation, the verifier confirms every condition in the following checklist:
+
+1. **No arm guard**: The arm carries no guard expression that could fail after partial evaluation or before writeback restoration.
+2. **No effect suspension**: The arm executes directly to completion without suspending and exposing intermediate captured state to an outer handler.
+3. **Complete per-field identity proof**: Every pointer field in the reassigned slot is proved to originate from the exact same input field on every completion path of `f` (no swaps, no multi-candidate ambiguity, no local origins, and no unresolved summary).
+4. **Installation-wide scope check**: Every other arm in the same handler installation passes its own proof independently, and neither the installer body nor any guard attempts to rebind or take the address of the capture slot.
+5. **Standard resource clearance**: The reassignment still satisfies all `Copy`, move, borrow-liveness, and `Drop` rules independently of origin preservation.
+
+### Cross-Chapter Integration Map
+
+The memory-effect model interacts directly with the surrounding resource-management and verification specifications:
+
+| Related Specification | Interaction with Memory Effects |
+|---|---|
+| [Memory Views](memory-views.md) | Defines `'cell`, `'refcell`, `'reach`, `'call_view`, `AsCell`, and named `spec fn` views consumed as operands by `read`, `write`, `kill`, `move`, and `connect` |
+| [Reachability and Validity](reachability.md) | Governs `&view T` return dependencies, `G_D` edge liveness vs. `LayoutStable`, and invalidation when `kill` or `enum` `write` fires |
+| [Drop Elaboration](drop-elaboration.md) | Supplies the exact cleanup actions whose effects (`'drop_outcomes` and destructor-imported writes) enter every function's complete memory summary |
+| [Contracts, Inference, and Verification](contracts-and-verification.md) | Connects `requires`, `ensures`, `asserts`, `assumes`, and three-valued (`True` / `False` / `Unknown`) checking to the fact store $\mathcal{F}$ |
+| [Runtime Purity](runtime-purity.md) | Maps P0–P4 purity tiers directly onto allowed memory-effect footprints (e.g., `pure fn` / P4 forbidding `system()` and external mutation) |
+| [Receiver Adaptation](../type/receiver-adaptation.md#5-ascell-target-guided-adaptation-for-builtinmemoryview) | Specifies shallowest-layer `AsCell` target-guided adaptation for `MemoryView` operands without implicit dereferencing or `'cell` fallback |
+| [HO-DOSL NIR Verification Proposal](../proposal/0012-ho-dosl-nir-verification.md) | Details the formal HO-DOSL architecture unifying `MemoryView`, `CapFact`, higher-order `CallSpec` projection, and $G_R / G_D$ on Normalized IR |

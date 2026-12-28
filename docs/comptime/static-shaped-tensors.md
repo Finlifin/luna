@@ -1,191 +1,390 @@
-# 案例：静态形状的张量加法
+# Case Study: Statically Shaped Tensor Addition
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/static-shaped-tensors.md)
 
-张量加法可以在编译时决定结果形状，在运行时处理元素。一个矩阵与向量相加时，编译器知道向量应当沿哪一维复用，不需要先读取向量里的数值。
+## Overview
 
-这个例子把类型、可执行命题和按阶数确定的代码结构放在同一次计算中。
+Statically shaped tensor addition illustrates how Flurry's compile-time pillars—type-level computation, executable Propositional Type Constraints (PTC), `ordinary` normalization, and staged runtime code generation—work together in a single, realistic systems and numerical computing problem.
 
-## 语法
+When adding a matrix and a vector (or a matrix and a scalar), the **result shape** and **broadcasting strategy** depend solely on compile-time dimensions, never on the floating-point values stored inside the buffers. Flurry lets the compiler:
 
-本章使用 Tensor 教学接口。`random` 构造相应形状的数据，`zeros` 构造零值张量；其数据来源和存储方式不影响这里的阶段分析。
+1. Verify broadcasting compatibility and compute the resulting tensor shape entirely at compile time.
+2. Check generic tensor operations during `ordinary` normalization using PTC contracts before concrete dimensions are known.
+3. Emit specialized runtime loops and projections that execute element-wise arithmetic directly—without allocating temporary broadcast copies or checking shapes dynamically at runtime.
+
+---
+
+## Syntax
+
+This chapter uses a pedagogical `Tensor` interface where `random()` constructs a tensor of the given shape with arbitrary data and `zeros()` constructs a zero-initialized tensor. Their backing storage and random source do not affect the stage analysis below.
 
 ```text
 tensor_type -> Tensor<expr*>
-              | Tensor<expr, .dims = expr>
-addition -> expr + expr
+             | Tensor<expr, .dims = expr>
+addition    -> expr + expr
 ```
 
-类型调用、普通调用、加法及 `test` 复用[全局语法](../grammar/syntax)。后文的形状算法使用数学伪代码，不是新的 Flurry 语法或标准库函数。
+Type application, ordinary calls, `+` addition, and `test` blocks reuse the [Global Grammar](../grammar/syntax). Algorithmic descriptions later in this chapter use mathematical pseudocode rather than introducing new Flurry syntax or standard library functions.
 
-## 正式定义
+---
 
-### 示例的输入与结果
+## Normative Design and Semantics
 
-本章的形状是有限的正整数列表；空列表表示零阶。列表长度是阶数。以下方括号除 Flurry 代码外均为数学数据表示。
+### Domain of Shapes and Rank-0 Equivalence
 
-对元素类型 T，零阶 Tensor 与 T 相等。这是类型关系：一个零阶值仍可以在 runtime 才取得，并不因为阶数为零就成为 comptime 常量。
+Throughout this chapter, a **shape** is a finite list of positive integers (written in mathematical notation as $[d_0, d_1, \dots, d_{r-1}]$ outside Flurry code blocks):
 
-张量加法要求元素类型支持结果仍为该元素类型的加法。两输入形状从右向左对齐：
+- **Rank:** The length $r$ of the shape list is the tensor's rank.
+- **Rank-0 scalar equivalence:** The empty shape list $[]$ represents rank `0`. For any element type `T`, a rank-0 tensor `Tensor<T>` is **type-equal to `T`**.
+  - **Stage distinction:** Rank-0 type equivalence is purely a *type relationship*. A rank-0 value (a scalar `f64`) can still be produced only at `runtime`; having rank `0` never converts a runtime scalar into a `comptime` constant.
 
-1. 对应维度相同，可以配对。
-2. 某侧维度为 1，可以沿该维复用其唯一切片。
-3. 某侧缺少前导维度，在该维保持整个输入，不实际插入存储。
-4. 其余配对不相容，编译时形状检查失败。
+### Element Contract and Broadcasting Rules
 
-结果类型使用广播后的形状，不能固定为左操作数形状。例如 [128] 与 [128, 128] 相加，结果是 [128, 128]。
+Tensor addition requires the element type `T` to support addition producing `T` (`T + T -> T`). Given two input shapes $A$ and $B$, Flurry aligns their dimensions **from right to left** (trailing dimension to leading dimension):
 
-### 命题与计算
+| Dimension Pairing (Right-to-Left) | Broadcasting Rule | Storage Implication |
+|---|---|---|
+| $d_A = d_B$ | Pair dimensions directly; result dimension is $d_A$. | Standard element-wise traversal along this axis. |
+| $d_A = 1$ (or $d_B = 1$) | Reuse the length-1 operand's single slice across the other operand's extent; result dimension is the larger extent. | Index `0` is reused along that axis; **no physical expansion or buffer copy**. |
+| One side has no remaining leading dimension | Hold the shorter-rank operand intact at this outer axis; result dimension comes from the higher-rank operand. | Virtual leading padding only; **no extra storage inserted**. |
+| $d_A \neq d_B$ and neither is `1` | **Incompatible shapes.** | Compile-time shape check fails immediately. |
 
-`broadcastable` 表达两形状是否相容；它是具有可执行语义的 comptime predicate。`broadcast_shape` 计算结果形状。检查相容性和取得具体结果是相关的两项工作。
+Crucially, the **result type always carries the broadcast shape**—never fixed to the left-hand operand's shape:
 
-在输入尚未知时，ordinary 可以利用相应操作契约检查后续使用。它并不因此已经获得结果形状的每一维；凡是需要具体维度的计算，仍等待输入。
+- $[128, 128] + [128, 128] \Rightarrow [128, 128]$
+- $[128, 128] + [] \Rightarrow [128, 128]$
+- $[128] + [128, 128] \Rightarrow [128, 128]$ (the right-hand operand has higher rank, so the result has shape $[128, 128]$)
+- $[128, 64] + [32] \Rightarrow$ **compile error** (trailing dimensions `64` and `32` are unequal and neither is `1`)
 
-### 检查放置与诊断
+### Separating Predicates from Shape Construction (`broadcastable` vs. `broadcast_shape`)
 
-元素加法能力可以作为 implementation 的适用要求。形状相容性也可以在已选 implementation 内通过 PTC assumes 检查，并在 instantiation 直接执行。
+Two distinct compile-time functions model broadcasting cleanly in PTC:
 
-后者使不相容形状成为该实现内部的具体检查失败，而不只是使实现因形状约束不满足而不可用。失败发生于编译时，不能把不相容张量交给 runtime 加法继续处理。
+1. **`broadcastable(A, B)`:** An executable `comptime predicate` asserting whether shapes $A$ and $B$ satisfy the right-to-left pairing rules.
+2. **`broadcast_shape(A, B)`:** A compile-time function computing the concrete output shape list $S$, requiring `broadcastable(A, B)` as its precondition and guaranteeing structural postconditions (output rank, tail compatibility, etc.) via `ensures`.
 
-### 执行阶段
-
-| 工作 | 阶段与输入 |
-|---|---|
-| 定义中的操作合法性检查 | normalization，使用类型与操作契约 |
-| 相容性验证、结果形状计算 | 输入形状确定后的 comptime 执行 |
-| 填充长度、投影分支、递归实例的确定 | comptime，依赖形状 |
-| 获取元素、执行元素加法、写入结果 | runtime，依赖实际数据 |
-
-按形状确定实例不要求将普通元素循环全部展开，也不要求编译器消除所有函数调用。
-
-## 常见示例
-
-### 相同形状
+When shapes are still symbolic (inside a generic function or an open `impl`), `ordinary` normalization relies on the contracts of `broadcastable` and `broadcast_shape` to validate recursive calls and slice writes—without already knowing the numerical size of every dimension. Any computation that genuinely needs concrete numeric extents waits cleanly for `instantiation`.
 
 ```flurry
-test {
+-- Illustrative contract showing how a PTC predicate inspects shapes
+-- right-to-left using compile-time `meta.List<usize>` values:
+comptime predicate broadcastable(a: meta.List<usize>, b: meta.List<usize>) {
+    let ra = a.len();
+    let rb = b.len();
+    let r = if ra > rb { ra } else { rb };
+    var ok = true;
+    var offset: usize = 1usize;
+    while offset <= r {
+        let x = if offset <= ra { a[ra - offset] } else { 1usize };
+        let y = if offset <= rb { b[rb - offset] } else { 1usize };
+        if not (x == y or x == 1usize or y == 1usize) {
+            ok = false;
+        }
+        offset = offset + 1usize;
+    }
+    ok
+}
+
+pure comptime fn broadcast_shape(
+    a: meta.List<usize>,
+    b: meta.List<usize>
+) -> s: meta.List<usize>
+where
+    requires broadcastable(a, b),
+    ensures s.len() == (if a.len() > b.len() { a.len() } else { b.len() })
+{
+    -- Computes the concrete right-to-left broadcast shape list `s`.
+    compute_broadcast_dims(a, b)
+}
+```
+
+#### Shape Pairing Walkthrough Across Multi-Rank Cases
+
+| Left Shape $A$ | Right Shape $B$ | Aligned Pairs (Left-to-Right) | `broadcastable(A, B)` | Result Shape $S$ |
+|---|---|---|---|---|
+| $[128, 128]$ | $[128, 128]$ | $(128, 128), (128, 128)$ | `true` | $[128, 128]$ |
+| $[128, 128]$ | $[]$ | $(128, 1), (128, 1)$ | `true` | $[128, 128]$ |
+| $[128]$ | $[128, 128]$ | $(1, 128), (128, 128)$ | `true` | $[128, 128]$ |
+| $[4, 1, 64]$ | $[8, 64]$ | $(4, 1), (1, 8), (64, 64)$ | `true` | $[4, 8, 64]$ |
+| $[128, 64]$ | $[32]$ | $(128, 1), (64, 32)$ | `false` | Compile error |
+| $[2, 3]$ | $[3, 2]$ | $(2, 3), (3, 2)$ | `false` | Compile error |
+
+Notice row 3 ($[128] + [128, 128]$) and row 4 ($[4, 1, 64] + [8, 64]$): broadcasting is symmetric across both operands, and singleton dimensions (`1`) can expand on *either* side independently at different axes.
+
+### Check Placement and Diagnostic Quality (`where` vs. `assumes`)
+
+Library authors face a deliberate design choice in where to place preconditions on an `Add` implementation for `Tensor`:
+
+- **Element addability belongs in the `impl` applicability clause (`where`):** Whether `T` supports `+` determines whether the `Add` implementation applies at all.
+- **Shape compatibility may be checked inside the selected `impl` via PTC `assumes broadcastable(A, B);`:** Placing shape checking in `assumes` produces a markedly clearer diagnostic boundary:
+  - If `broadcastable(A, B)` were solely an `impl` selection constraint, adding incompatible tensors would report a generic "no matching `Add` implementation found".
+  - Checking `assumes broadcastable(A, B);` inside the chosen `impl` means trait resolution selects tensor addition cleanly, and instantiation executes `broadcastable(A, B)` directly, diagnosing the exact incompatible shapes at the triggering call site.
+- **Strict compile-time failure:** Incompatible shapes always fail at compile time; an invalid pair of tensors is never passed through to runtime addition.
+
+| Check Placement Strategy | Trait Selection Outcome on Incompatible Shapes | Diagnostic Experience |
+|---|---|---|
+| `requires broadcastable(A, B)` in `impl ... where` | `Add` implementation becomes inapplicable | Generic "no `Add` impl for `Tensor<f64, 128, 64>` and `Tensor<f64, 32>`" |
+| `assumes broadcastable(A, B);` inside `impl` body | `Add` implementation is selected cleanly | Specific PTC `assumes` failure pointing to `broadcastable([128, 64], [32])` and call site |
+
+### Division of Labor Across Compilation Phases and Execution Stages
+
+| Responsibility | Compilation Process / Execution Stage | Required Inputs |
+|---|---|---|
+| Legality check of generic tensor addition body | `normalization` (`ordinary`) | Element trait bounds + PTC contracts of shape & projection ops |
+| Broadcasting compatibility check & result shape computation | `comptime` (upon shape instantiation) | Concrete shapes $A$ and $B$ |
+| Virtual padding counts, projection branch selection, recursion depth | `comptime` (upon shape instantiation) | Concrete shapes $A$, $B$, and $S$ |
+| Element fetching, floating-point addition, writing result buffer | `runtime` | Actual runtime tensor buffers / scalar values |
+
+Specializing by static shape does **not** force the compiler to unroll ordinary runtime loops over large extents (such as `0..128`), nor does it mandate inlining every recursive helper call. Only explicitly `inline` constructs carry mandatory unrolling obligations.
+
+---
+
+## Common Examples
+
+### Same-Shape Matrix Addition
+
+```flurry
+test same_shape_add {
     let xs = Tensor<f64, 128, 128>.random();
     let ys = Tensor<f64, 128, 128>.random();
     let zs = xs + ys;
 }
 ```
 
-两边的每一维对应相加，结果形状为 [128, 128]。
+Both operands share shape $[128, 128]$. Each dimension pairs directly, yielding `zs: Tensor<f64, 128, 128>`.
 
-### 标量广播
+### Scalar Broadcasting
 
 ```flurry
-test {
+test scalar_broadcast_add {
     let zeros = Tensor<f64, 128, 128>.zeros();
     let ones = zeros + 1.0;
 }
 ```
 
-标量按零阶参与形状计算。沿矩阵的各层投影时保持该标量，最终对每个元素执行加法；不必先构造一个同形状的输入张量来保存重复的标量。
+The scalar `1.0` participates as rank-0 shape $[]$. While descending through rows and columns of `zeros`, the scalar operand stays untouched—no temporary $128 \times 128$ buffer of `1.0`s is ever allocated—and each element receives `+ 1.0` directly at the rank-0 base case.
 
-### 向量广播
+### Vector Broadcasting Against a Matrix
 
 ```flurry
-test {
+test vector_broadcast_add {
     let matrix = Tensor<f64, 128, 128>.random();
     let vec = Tensor<f64, 128>.random();
     let matrix_e = matrix + vec;
 }
 ```
 
-向量缺少最左侧的一维。遍历矩阵各行时，向量保持自身；进入行内计算后，两边才一起降阶。
+`vec` lacks the leading outer dimension. While iterating over the `128` rows of `matrix`, `vec` remains whole (`pad_b = 1 > 0`). Once recursion enters a row (`[128]` vs. `[128]`), both operands descend together element by element.
 
-| 输入形状 | 第一层递归 | 结果形状 |
+### Rank-0 Type Equivalence vs. Runtime Value Stage
+
+Because rank-0 `Tensor<f64>` is type-equal to `f64`, functions accepting `f64` interoperate directly with rank-0 tensors without changing execution stage:
+
+```flurry
+fn add_runtime_scalar(matrix: Tensor<f64, 128, 128>, bias: f64) -> Tensor<f64, 128, 128> {
+    -- `bias` is a runtime `f64` (rank-0 `Tensor<f64>`).
+    -- Shape broadcasting resolves `[128, 128] + [] -> [128, 128]` at compile time,
+    -- while `bias`'s actual floating-point bits remain purely runtime data.
+    matrix + bias
+}
+```
+
+### Asymmetric Operand Order (`[128] + [128, 128]`)
+
+The output shape is always the broadcast of both inputs rather than the left operand's shape:
+
+```flurry
+test rhs_higher_rank {
+    let vec = Tensor<f64, 128>.random();
+    let matrix = Tensor<f64, 128, 128>.random();
+    -- Left shape [128] receives virtual leading padding `pad_a = 1`,
+    -- yielding output type `Tensor<f64, 128, 128>`.
+    let combined: Tensor<f64, 128, 128> = vec + matrix;
+}
+```
+
+If an implementation naively fixed its return type to the left operand's shape, `vec + matrix` would either be rejected spuriously or mis-typed as `Tensor<f64, 128>`. Computing `broadcast_shape(A, B)` cleanly handles both operand orders symmetrically.
+
+### Trace of First-Level Recursive Specialization
+
+| Input Shapes ($A$ and $B$) | First-Level Recursive Call | Output Shape ($S$) |
 |---|---|---|
-| [128, 128] 与 [128, 128] | 两行 [128] 相加 | [128, 128] |
-| [128, 128] 与 [] | 行 [128] 与同一标量相加 | [128, 128] |
-| [128, 128] 与 [128] | 行 [128] 与原向量相加 | [128, 128] |
+| $[128, 128]$ and $[128, 128]$ | Row $[128]$ + Row $[128]$ | $[128, 128]$ |
+| $[128, 128]$ and $[]$ | Row $[128]$ + same scalar $[]$ | $[128, 128]$ |
+| $[128, 128]$ and $[128]$ | Row $[128]$ + original vector $[128]$ | $[128, 128]$ |
+| $[128, 1]$ and $[1, 64]$ | Slice $[1]$ (index `i`) + Slice $[64]$ (index `0` reused) | $[128, 64]$ |
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Incompatible Shapes
 
-| 对照语言 | 对应机制与差异 |
+```flurry
+-- Rejected at instantiation when PTC `assumes broadcastable([128, 64], [32])` fails:
+-- Trailing dimensions 64 and 32 are neither equal nor 1.
+-- test bad_broadcast {
+--     let a = Tensor<f64, 128, 64>.zeros();
+--     let b = Tensor<f64, 32>.zeros();
+--     let c = a + b;
+-- }
+```
+
+### Generic Tensor Helper Checked Under `ordinary` Normalization
+
+Because `broadcastable` and `broadcast_shape` carry explicit PTC contracts, higher-level generic numerical helpers check cleanly during `ordinary` normalization before any concrete dimensions are supplied:
+
+```flurry
+-- Generic helper parameterized by compile-time dimension lists `A` and `B`.
+-- `ordinary` normalization verifies `lhs + rhs` and the return type using
+-- `requires broadcastable(A, B)` without yet knowing the numeric extents.
+fn biased_add(
+    lhs: Tensor<f64, .dims = A>,
+    rhs: Tensor<f64, .dims = B>,
+    bias: f64
+) -> Tensor<f64, .dims = defer broadcast_shape(A, B)>
+where A: meta.List<usize>, B: meta.List<usize>, requires broadcastable(A, B)
+{
+    (lhs + rhs) + bias
+}
+```
+
+Trace of `biased_add`:
+1. **`lhs + rhs`** succeeds under `ordinary` normalization because `requires broadcastable(A, B)` is already in scope, yielding `Tensor<f64, .dims = defer broadcast_shape(A, B)>`.
+2. **`... + bias`** pairs `defer broadcast_shape(A, B)` with rank-0 `[]` (scalar `f64`), which is always broadcastable and leaves the output shape unchanged.
+3. At a concrete call site (e.g., `A = [128, 1]`, `B = [1, 64]`), instantiation computes `broadcast_shape([128, 1], [1, 64]) = [128, 64]` and emits specialized runtime loops for `[128, 64]` with zero dynamic shape checks.
+
+### Detailed Multi-Level Recursion Trace (`[4, 1, 64] + [8, 64]`)
+
+To see how virtual leading padding (`pad_b`) and singleton-axis reuse (`head(A) == 1`) cooperate in `AddData`:
+
+| Recursion Depth | Active Output Shape $S$ | Left Operand $(A, \text{pad}_A)$ | Right Operand $(B, \text{pad}_B)$ | Per-Iteration Projection Action |
+|---|---|---|---|---|
+| 0 | $[4, 8, 64]$ | $[4, 1, 64]$, `pad_a = 0` | $[8, 64]$, `pad_b = 1` | Left projects axis `0` at index `i` (`0..4`); right stays whole (`[8, 64]`). |
+| 1 | $[8, 64]$ | $[1, 64]$, `pad_a = 0` | $[8, 64]$, `pad_b = 0` | Left has `head(A) == 1`, so projects index `0` repeatedly; right projects index `i` (`0..8`). |
+| 2 | $[64]$ | $[64]$, `pad_a = 0` | $[64]$, `pad_b = 0` | Both project index `i` (`0..64`) down to rank-0 scalars. |
+| 3 (base) | $[]$ | $[]$ (`f64`) | $[]$ (`f64`) | Performs scalar `element_add(a, b)` directly. |
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | const 参数可把固定尺寸放入类型，但允许的参数类型不包含任意形状列表；实际还可用嵌套数组或类型编码组织阶数。[Rust const generics](https://doc.rust-lang.org/reference/items/generics.html#const-generics) |
-| Zig | comptime 类型函数和参数可生成按形状确定的类型；Flurry 另用 PTC 契约连接未知形状时的检查。[Zig comptime](https://ziglang.org/documentation/master/#comptime) |
-| C11 | 无对等的任意阶数类型计算；实际用多维数组、维度描述数据、宏或生成的专用函数。[C11 草案 §6.7.6.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | 模板参数包可编码不同长度的维度参数，配合模板与 constexpr 计算结果；Flurry 用编译时形状值和 PTC 检查组织计算。[C++ 参数包](https://eel.is/c++draft/temp.variadic) |
+| Rust | `const` generics encode fixed scalar dimensions in types, though arbitrary shape-list values are not native const-generic parameters; higher-rank tensor libraries typically encode ranks via nested arrays or type-level lists. ([Rust Const Generics](https://doc.rust-lang.org/reference/items/generics.html#const-generics)) |
+| Zig | `comptime` type functions and parameters similarly compute shape-indexed tensor types; Flurry additionally uses PTC contracts to check generic operations before concrete shapes are supplied. ([Zig `comptime`](https://ziglang.org/documentation/master/#comptime)) |
+| C11 | Lacks arbitrary-rank compile-time type computation; multidimensional operations rely on fixed arrays, runtime dimension descriptors, macros, or code generators. ([C11 Draft §6.7.6.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | Variadic template parameter packs combine with `constexpr` to encode and compute multi-dimensional shapes; Flurry expresses shapes directly as compile-time values validated via PTC contracts. ([C++ Parameter Packs](https://eel.is/c++draft/temp.variadic)) |
 
-## 运行时实现设计引导
+---
 
-下面是张量接口上的算法，不规定底层布局、借用或分配 API。投影和结果构造必须满足该接口自己的类型与资源契约。
+## Runtime Implementation Guidelines
 
-前置条件：输入形状 A、B 已通过广播检查，结果形状 S 已知；元素加法可用。
+The algorithm below specifies tensor addition over the abstract `Tensor` interface without prescribing a specific memory layout, borrowing strategy, or allocator API. Projection views and output construction must satisfy the concrete `Tensor` type's ownership and initialization contracts.
+
+**Preconditions:** Shapes $A$ and $B$ have passed compile-time broadcasting verification, result shape $S$ is resolved, and element addition `T + T -> T` is available.
 
 ```text
 AddData(a, A, b, B, S):
-    如果 S 为空：
-        对两个标量执行元素加法，返回结果
+    if S is empty:
+        return element_add(a, b)
 
     pad_a = length(S) - length(A)
     pad_b = length(S) - length(B)
-    构造形状为 S 的结果容器
+    result = allocate_tensor_container(S)
 
-    对 i 从 0 到 S 的首维减 1：
-        若 pad_a > 0：保留 a 和 A
-        否则：沿首维投影 a；A 首维为 1 时取索引 0，否则取 i
-              新形状为 A 去掉首维
+    for i in 0 .. head(S):
+        if pad_a > 0:
+            (a_slice, A_next) = (a, A)
+        else:
+            idx_a = 0 if head(A) == 1 else i
+            a_slice = project_leading_axis(a, idx_a)
+            A_next = tail(A)
 
-        对 b 和 B 执行同样的选择
-        递归计算两个片段的加法
-        将返回片段写入结果的第 i 个切片
+        if pad_b > 0:
+            (b_slice, B_next) = (b, B)
+        else:
+            idx_b = 0 if head(B) == 1 else i
+            b_slice = project_leading_axis(b, idx_b)
+            B_next = tail(B)
 
-    返回完整结果
+        sub_result = AddData(a_slice, A_next, b_slice, B_next, tail(S))
+        write_slice(result, i, sub_result)
+
+    return result
 ```
 
-这描述数学递归的零阶终点，不依赖为标量提供 Tensor 索引操作。如何把它组织成具体 implementation，由对应 trait 与 Tensor 接口契约决定。
+This pseudocode captures the mathematical recursion terminating at rank `0` without requiring scalar `T` to expose tensor indexing operations. How rank-0 vs. positive-rank cases are factored across trait implementations is determined by the library's `Tensor` and `Add` contracts.
 
-不变量：
+### Runtime Invariants and Complexity
 
-- 虚拟填充只改变投影选择，不需要给输入增加实际存储。
-- 递归结果形状等于 S 去掉首维。
-- 两输入阶数的最大值在每次递归调用中减少 1。
-- 每个结果切片获得与其形状相符的完整值；最终返回前满足结果初始化要求。
+- **Zero physical padding:** Virtual leading padding (`pad_a > 0` / `pad_b > 0`) alters only projection choices and never allocates expanded copies of either input.
+- **Strict rank descent:** Each recursive call outputs shape $\text{tail}(S)$, and $\max(\text{rank}(A), \text{rank}(B))$ decreases by exactly `1` per recursion level, guaranteeing termination at rank `0`.
+- **Complete initialization:** Every slice index $i \in [0, \text{head}(S))$ receives a fully initialized value matching $\text{tail}(S)$, satisfying output initialization invariants before `result` returns.
+- **Asymptotic cost:** Let $N = \prod_{k=0}^{r-1} S_k$ be the total number of output elements and $r = \text{length}(S)$ be the output rank. The algorithm performs exactly $N$ element additions. Assuming $O(1)$ view projection, naive recursive traversal has conservative upper bound $O(Nr)$ time and $O(r)$ call-stack depth. Concrete strided layouts and loop optimizations (e.g., RVSDG cursor scheduling or SIMD vectorization) can eliminate projection overhead, yet zero-overhead storage cost cannot be inferred solely from the presence of `comptime`.
 
-设结果元素数为 N，阶数为 r。算法执行 N 次元素加法；若投影是常数代价的视图操作，直接递归遍历的保守上界为 O(Nr)，递归深度为 O(r)。具体布局与优化可以降低额外索引代价，但不能从 comptime 本身推导出固定存储成本。
+---
 
-## 编译器实现引导
+## Compiler Implementation Guidelines
 
-### 形状计算
+### Compile-Time Shape Computation Algorithm
 
-以下使用索引扫描避免每一步复制列表前缀。输入为本章定义域内的形状 A、B，输出为结果形状 S 或不相容错误。
+Computing $S = \text{broadcast\_shape}(A, B)$ via right-to-left index scanning avoids copying list prefixes on every step:
 
 ```text
-r = max(length(A), length(B))
-准备 r 个结果维度
-从最右边开始逐维处理：
-    x = A 的对应维度；若该侧已无维度则为 1
-    y = B 的对应维度；若该侧已无维度则为 1
-    若 x == y：结果维度为 x
-    否则若 x == 1：结果维度为 y
-    否则若 y == 1：结果维度为 x
-    否则：形状不相容，失败
-返回 S
+compute_broadcast_shape(A, B):
+    r = max(length(A), length(B))
+    S = array of length r
+    for offset from 1 to r:
+        x = A[length(A) - offset] if offset <= length(A) else 1
+        y = B[length(B) - offset] if offset <= length(B) else 1
+        if x == y:
+            S[r - offset] = x
+        else if x == 1:
+            S[r - offset] = y
+        else if y == 1:
+            S[r - offset] = x
+        else:
+            fail("incompatible tensor shapes", A, B)
+    return S
 ```
 
-复杂度为 O(r) 时间、O(r) 结果空间。相容性谓词可以使用相同扫描而不分配结果列表。
+- **Complexity:** $O(r)$ time and $O(r)$ output space.
+- **Predicate reuse:** The `broadcastable(A, B)` predicate runs the identical right-to-left scan without allocating `S`.
 
-### 支撑 ordinary 检查的性质
+### PTC Properties Supporting `ordinary` Normalization
 
-形状计算和投影操作的契约需要使下列性质可用于相应检查：
+To check the generic recursive tensor-addition body during `ordinary` normalization without concrete dimension numbers, the contracts of shape calculation and slice projection must expose four provable properties:
 
-1. 广播成功时，结果阶数为两输入阶数的最大值。
-2. 对非零阶结果，按上述填充与投影规则得到的两片段仍然相容。
-3. 两片段的广播结果是外层结果形状的尾部。
-4. 元素加法的结果满足对应结果元素要求。
+1. **Rank preservation:** Whenever `broadcastable(A, B)` holds, $\text{length}(\text{broadcast\_shape}(A, B)) = \max(\text{length}(A), \text{length}(B))$.
+2. **Recursive compatibility:** For any non-empty result shape $S$, the two sub-shapes $(A_{\text{next}}, B_{\text{next}})$ chosen by the virtual-padding and axis-projection rules still satisfy `broadcastable(A_next, B_next)`.
+3. **Tail equivalence:** $\text{broadcast\_shape}(A_{\text{next}}, B_{\text{next}}) = \text{tail}(S)$.
+4. **Element result closure:** Adding two elements of type `T` yields a valid value of type `T`.
 
-这些性质可以检查递归调用与切片写入的类型关系。仅知道 `broadcastable` 为真，不等于编译器已经知道任意函数调用的结果契约；合法性检查必须有对应依据。
+Merely knowing `broadcastable(A, B) == true` does **not** automatically inform the compiler about the return contract of an arbitrary user function; every checking step must rest on explicit PTC `ensures` / `requires` evidence.
 
-### 实例化与生成
+#### How Each PTC Property Discharges a Step of `AddData` During Normalization
 
-1. 代入元素类型及两个具体形状。
-2. 执行适用的形状检查；不相容时报告输入形状和触发调用。
-3. 求出结果形状及各层投影选择。
-4. 实例化相应的递归加法操作，确定各层返回形状。
-5. 输出 runtime 元素循环、投影和加法；只有使用 inline 展开的部分承担强制展开要求。
+| Step Inside Generic `AddData` | Obligation Faced by `ordinary` Checker | Discharged By Property |
+|---|---|---|
+| Base case: `S` is empty -> `element_add(a, b)` | Prove both `A` and `B` are also empty (rank `0`), so `a: T`, `b: T`, and `a + b: T` | **Property 1** (rank preservation: $\max(\text{len}(A), \text{len}(B)) = 0 \implies \text{len}(A) = \text{len}(B) = 0$) + **Property 4** |
+| Non-empty `S`: `pad_a = length(S) - length(A)` | Prove subtraction never underflows (`length(A) <= length(S)`) | **Property 1** ($\text{length}(S) = \max(\text{len}(A), \text{len}(B)) \ge \text{len}(A)$) |
+| Recursive call `AddData(a_slice, A_next, b_slice, B_next, tail(S))` | Prove recursive call satisfies precondition `broadcastable(A_next, B_next)` | **Property 2** (recursive compatibility) |
+| Writing `sub_result` into `result[i]` | Prove `sub_result`'s shape `broadcast_shape(A_next, B_next)` equals slice shape `tail(S)` | **Property 3** (tail equivalence) |
 
-不同调用可以使用相同形状计算结果，但 runtime 输入值和运算仍彼此独立。缓存、递归调用复用和普通循环优化不得改变这一点。
+Without these four explicit contracts, `ordinary` normalization would be forced to reject the recursive implementation until instantiation; with them, the generic implementation verifies **once** for all possible ranks and dimension lists.
+
+### Instantiation and Code Generation Pipeline
+
+1. Substitute the concrete element type `T` and concrete shapes $A$ and $B$.
+2. Execute the applicable PTC shape checks (`assumes broadcastable(A, B)`); on mismatch, report both input shapes and the triggering call site.
+3. Compute $S = \text{broadcast\_shape}(A, B)$ together with per-axis padding flags and broadcast-index choices (`0` vs. `i`).
+4. Instantiate the recursive rank-by-rank addition functions down to the rank-0 element-addition base case, resolving each level's concrete return type.
+5. Emit runtime loops, view projections, and element additions; enforce mandatory unrolling strictly where `inline` control flow was written.
+
+#### Specialization Caching vs. Runtime Independence
+
+Distinct call sites operating on the same shapes may safely share cached compile-time shape queries and compiled code instances, while their runtime input buffers and arithmetic executions remain completely independent. Caching, recursion reuse, and loop optimizations must never conflate distinct runtime operands.
+
+| Artifact | Shareable Across Calls with Equal $(T, A, B)$? | Must Stay Per-Call / Per-Operand? |
+|---|---|---|
+| `broadcastable(A, B)` & `broadcast_shape(A, B)` query results | **Yes** (pure comptime shape queries) | — |
+| Specialized machine code for `AddData<T, A, B>` | **Yes** (identical concrete shape specialization) | — |
+| Input tensor buffers `a`, `b` and output container `result` | **No** | Distinct runtime pointers, storage, and ownership lifecycles |
+| Runtime arithmetic execution and side effects | **No** | Executed independently for every runtime call |

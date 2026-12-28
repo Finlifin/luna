@@ -1,67 +1,137 @@
-# 投影声明与类型接口
+# Projected Declarations and Type Interfaces
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/pipeline-projection/declarations-and-interfaces.md)
 
-声明的形状与声明的使用接口可以分开。一个 kernel 需要参数和主体，因此适合用 fn 写出来；宿主使用它时，需要的却是目标入口和启动配置。
+## Overview
 
-投影属性连接这两端：使用者先获得可以检查的类型接口，后端再交付符合接口的代码。
+The syntactic shape of a declaration and the interface through which callers use it do not have to be identical. A GPU kernel naturally requires a typed parameter list and an imperative body, making `fn` the right surface form for authoring it. Yet host code that uses that kernel does not call it through the host C/Flurry calling convention—it needs a typed device entry descriptor paired with a launch configuration.
 
-## 语法
+**Projection attributes** bridge these two sides cleanly:
+
+1. Callers first obtain a deterministic, type-checkable public interface computed by the projection protocol.
+2. The target backend later validates the body and its dependencies, delivering executable code and symbols that strictly fulfill that interface.
+
+---
+
+## Syntax
 
 ```text
 attributed_definition -> ^expr definition
-attribute -> ^expr
-extended_application -> expr { (property | expr)* }
-property -> id: expr
+attribute             -> ^expr
+extended_application  -> expr { (property | expr)* }
+property              -> id: expr
 ```
 
-参数、子句和主体沿用[函数语法](../functions/calls-and-returns.md)。`^cuda.global` 使用普通名称解析；该属性提供的投影配置由相应协议解释。
+Function parameters, `where` clauses, return qualifiers, and bodies reuse Flurry's standard [Calls and Returns](../functions/calls-and-returns.md) syntax.
 
-## 正式定义
+A projection attribute such as `^cuda.global` resolves through ordinary lexical and module name lookup. The attribute evaluates at compile time to a typed configuration value whose projection protocol is then inspected by the compiler.
 
-### 声明接口与主体
+---
 
-投影协议依据声明的签名、属性和必要的编译时输入提供公开类型接口。接口可以保留正常的类型查询依赖，但不要求完整的目标代码生成先完成。
+## Formal Specification
 
-后端必须交付与该接口一致的入口、参数表示和结果协议。不能让同一次声明先以一种接口通过宿主检查，再根据生成结果将其替换为另一种接口。
+### Declaration Interface and Body Separation
 
-源主体中的参数说明目标计算的输入。它们不自动成为宿主普通调用的 ABI。对于 CUDA kernel，直接调用该声明不能替代启动接口；取到一个入口引用也不自动取得宿主函数指针的调用资格。
+When a declaration carries a projection attribute, the selected projection protocol derives the declaration's **public type interface** from three inputs:
 
-普通函数包装、加载、启动和等待由库定义。某个投影协议可以提供普通函数接口，但此能力必须由该协议给出，不能从 fn 的表面形状推断。
+1. The declaration's elaborated signature;
+2. The evaluated projection attribute(s);
+3. Any compile-time inputs explicitly required by the protocol.
 
-### Kernel 与实参的类型联系
+Crucial interface invariants:
 
-CUDA 库可以用 Kernel 的参数描述检查启动实参。例如，约束 F 匹配 `cuda.Kernel<A, Any, any>`，同时令配置中的 args 具有类型 A，便把目标入口和实际参数收集结果联系起来。
+- **No codegen-before-typecheck cycle:** Interface computation may retain normal compile-time query dependencies (such as resolving type parameters or reading package metadata), but it **never** requires full target code generation to complete before surrounding code can type-check.
+- **No post-hoc interface mutation:** The target backend must deliver an entry point, parameter encoding, and result protocol that match the published interface exactly. A compiler must never allow a declaration to pass host type checking under one interface and later replace it with a different interface based on code generation results.
+- **Body parameters are target inputs, not a host ABI:** The parameter list written in the projected `fn` body specifies the inputs to the target computation. It does not automatically create a host-callable function ABI.
+  - For a CUDA kernel, calling the kernel directly as an ordinary function cannot substitute for the library's launch interface.
+  - Taking a reference or handle to a projected entry does not automatically confer host function-pointer callability.
+- **Protocol-defined callable wrappers:** Ordinary wrapper functions, module loading, kernel launch, and completion waiting are defined by the target library. A specific projection protocol *may* choose to expose a host-callable function interface, but that capability must be explicitly supplied by the protocol—never inferred merely because the source declaration used the `fn` keyword.
 
-这里保留的是 F 的实际类型信息。Any/any 出现在某些参数位置，不会使 F 变成可以任意调用的对象，也不取消 A 对 args 的约束。Kernel 的其他参数含义属于库接口。
+#### Protocol-Exposed Callable Wrappers vs. Opaque Entry Handles
 
-拓展变参收集使用既有[参数 elaboration](../functions/parameter-elaboration.md)协议。输入的归属、求值次数和顺序遵循调用规则；协议不能为了检查 kernel 而重复计算普通实参。
+Different target pipelines can expose deliberately different public interfaces for `fn`-shaped declarations:
 
-### Host 配置与目标库配置
+| Interface Style | Example Protocol | Host Callability | Intended Usage Pattern |
+|---|---|---|---|
+| **Opaque device entry descriptor** | `^cuda.global` (GPU kernel) | Not host-callable (direct `k(...)` is a compile error, even in `unsafe`). | Passed to a typed library launch API (`cuda.launch_kernel { kernel: k, args: ... }`) that binds grid/block geometry and parameter types. |
+| **Typed callable wrapper** | Custom RPC / accelerator stub protocol | Host-callable **only** because the protocol explicitly generates and publishes a host function signature. | Invoked through ordinary function call syntax with marshaling, error propagation (`!E T`), and synchronization baked into the published signature. |
+| **Ordinary unprojected helper** | Plain `fn add_values(...)` | Ordinary host function; also usable inside projected bodies if target-compatible. | Called directly on host or pulled into a projected kernel's transitive dependency closure without re-annotation. |
 
-build 中的内容默认描述 host pipeline。这里的 host pipeline 是编译宿主程序的管线，不是“运行编译器的这台机器”的别名。
+#### Step-by-Step Interface Resolution Walkthrough
 
-投影到 CUDA 等其他管线，不会使 `build.target` 隐式改为描述该设备。需要对应库的配置时，显式读取 `build.package_metadata`，再按库定义的类型取得 feature。
+When the front end encounters a projected declaration such as `^cuda.global unsafe fn add_kernel(left: *f32, right: *f32, output: *f32)`:
 
-包元数据的读取仍受[构建实例规则](../code-organization/builtin-packages.md#build-上下文)约束。一个 helper 被调用或内联，不会因此改读调用者的一份动态全局配置。
+1. **Attribute elaboration:** `cuda.global` resolves via ordinary module lookup and evaluates at compile time to an attribute `Object` carrying the projection protocol callback.
+2. **Signature checking:** The parameter list `(left: *f32, right: *f32, output: *f32)`, return type (`void`), and any `where` clauses are checked without touching device code generation.
+3. **Public interface synthesis:** The projection protocol inspects the checked signature and attributes, publishing `add_kernel`'s public interface (matching `cuda.Kernel<Tuple<*f32, *f32, *f32>, Any, any>`).
+4. **Host caller type checking:** Host functions referencing `add_kernel` inside `cuda.launch_kernel { ... }` immediately check argument count, tuple types, and error handling against that published interface.
+5. **Asynchronous/independent target generation:** In parallel or on demand for linking, the target backend validates `add_kernel`'s body and transitive helpers, emits PTX/SASS or object code, and verifies strict conformance with step 3's published interface.
 
-已经由编译时表达式取得的数值按原来的语义使用。后端不能把一次已经完成的布局查询重新解释成另一个结果；设备端表示与已交付接口的关系必须通过目标合规检查。需要设备专属的布局或能力信息时，应从相应目标接口取得，不能把默认 build 查询当作设备查询。
+### Type Relationship Between Kernel and Launch Arguments
 
-### 失败边界
+A target library can tie a kernel's parameter signature directly to the launch configuration's argument bundle using type pattern constraints in `where` clauses.
 
-| 条件 | 结果 |
+For example, constraining a type parameter `F` with `requires F matches cuda.Kernel<A, Any, any>` while giving the configuration's `args` field the type `A` establishes a compile-time link between the target entry and the collected launch arguments:
+
+- **Preservation of concrete identity:** `F` retains its actual concrete entry type. The presence of `Any` or `any` in uninspected type/value argument positions of `cuda.Kernel<...>` does **not** turn `F` into an arbitrarily callable object, nor does it weaken the constraint binding `A` to `args`.
+- **Library-owned parameter semantics:** The meaning of the remaining parameter slots of `cuda.Kernel` belongs strictly to the CUDA library's interface contract.
+- **Standard parameter elaboration:** Extended variadic argument collection reuses Flurry's existing [Parameter Elaboration](../functions/parameter-elaboration.md) protocol. Argument ownership, evaluation count (exactly once per ordinary argument), and left-to-right evaluation order follow standard call rules; a projection or launch protocol may never re-evaluate ordinary arguments in order to check kernel compatibility.
+
+### Host Configuration vs. Target Library Configuration
+
+Flurry draws a hard boundary between the **host pipeline configuration** and **external/device pipeline configurations**:
+
+| Query Mechanism | What It Describes | Visibility and Scoping Rules |
+|---|---|---|
+| `build` (`build.target`, `build.target.arch`, `build.target.features`, etc.) | Always describes the **host pipeline**—the target pipeline compiling the host program itself. Note that "host pipeline" does *not* mean "the machine running the compiler" (which may differ during cross-compilation). | Governed by the package's build instance; never silently overwritten because a declaration carries a device projection attribute. |
+| `build.package_metadata("<pkg>").features` | Explicitly queried configuration for a specific target library or package (such as `"cuda"`). | Retrieved by package name and typed feature key; governed by the build instance rules in [Builtin Packages](../code-organization/builtin-packages.md). |
+
+Important consequences of this separation:
+
+1. **No implicit `build.target` mutation:** Projecting a declaration to CUDA (or any other secondary pipeline) **never** implicitly switches `build.target` inside that declaration or its callees to describe the GPU device. Code that needs CUDA configuration must explicitly query `build.package_metadata("cuda")` and read its library-defined typed features.
+2. **Lexical build-instance scoping:** Package metadata lookups obey [Builtin Packages](../code-organization/builtin-packages.md) build-instance rules. Calling or inlining an ordinary helper function never causes that helper to silently read a caller's dynamic global configuration.
+3. **Immutable compile-time results:** Any numeric or layout value already computed by a compile-time expression retains its original semantics. A target backend cannot silently reinterpret a previously completed host layout query as a device layout result; instead, compatibility between device-side representations and the published interface must be verified by target compliance checks.
+4. **Device-specific layout and capability queries:** Whenever code requires device-specific alignment, register width, or target architecture capabilities, it must query the corresponding target library interface rather than treating default host `build` queries as device queries.
+
+#### Configuration Isolation Matrix
+
+| Scenario | Value Seen by `build.target` | Value Seen by `build.package_metadata("cuda")` | Governing Rule |
+|---|---|---|---|
+| **Ordinary host function** | Host compilation target (e.g., `x86_64-linux-gnu`) | CUDA package metadata (if `"cuda"` is a declared dependency) | Default build instance rules |
+| **Host cross-compiling to ARM64 from x86_64** | `aarch64` (the host program's target, **not** the compiler's CPU) | CUDA package metadata configured for this build | `build` tracks the host target pipeline, never the compiler's own host CPU |
+| **Inside a `^cuda.global` kernel body** | Still the host pipeline's `build.target` | Explicit CUDA device target features (`target_arch`, etc.) | Projection attributes never silently mutate `build.target` |
+| **Ordinary helper called from both host and CUDA kernel** | Helper's own build instance (`build.target`) | Helper's own explicit package metadata queries | Calling or inlining never injects caller's dynamic global config |
+| **Feature omitted in project config** | N/A | `null` (of type `?T`) | Owning library chooses default or emits error; compiler never guesses from local machine |
+
+#### Extended Variadic Argument Evaluation Order
+
+When a launch API uses extended application (`cuda.launch_kernel { kernel: ..., args: (e1, e2, e3) }`) with Flurry's variadic collection protocol:
+
+1. **Single evaluation per argument:** Every ordinary argument expression (`e1`, `e2`, `e3`) is evaluated **exactly once** in strict left-to-right source order before constructing the launch configuration.
+2. **No double evaluation for type checking:** Checking `args` against `A` happens purely at the static type level using `requires F matches cuda.Kernel<A, Any, any>`; the protocol never re-evaluates runtime expressions to inspect argument shapes.
+3. **Affine resource preservation:** If any field in the launch configuration transfers an affine (`Once`) handle (such as a device buffer lease or stream token), move checking and `Drop` elaboration apply to the collected configuration just like any ordinary struct value.
+
+### Failure Boundaries
+
+| Failure Condition | Required Outcome |
 |---|---|
-| 投影属性的值不符合所选协议 | 编译错误 |
-| 宿主按普通函数调用不提供此接口的 kernel | 编译错误 |
-| 启动实参与 kernel 参数接口不匹配 | 类型检查失败 |
-| 必需的目标配置缺失或不受支持 | 相应库或后端报告编译诊断 |
-| 后端产物不能兑现已公开接口 | 编译任务失败 |
+| The evaluated projection attribute value does not conform to the selected protocol | Compile-time error at the attribute site |
+| Host code invokes a projected kernel as an ordinary function when the protocol provides no host-callable interface | Compile-time error at the call site |
+| Launch arguments fail to match the kernel's parameter interface (`A`) | Type-checking error tying launch `args` to the kernel signature |
+| Required target configuration is missing or unsupported | Compile-time diagnostic reported by the owning library or target backend |
+| Backend compilation cannot deliver artifacts matching the already-published public interface | Compilation task fails; no partial or mismatched entry is published |
 
-可选配置查询得到 null 与某个具体配置值不同。是否允许缺省、缺省为何值，由库接口确定，不能由编译器悄悄选取当前机器的值补齐。
+#### Optional Configuration Absence (`null`) vs. Concrete Defaults
 
-## 常见示例
+Querying an optional package feature returns `?T`. Receiving `null` is semantically distinct from receiving a concrete target configuration value. Whether a missing feature is permitted—and what default value applies when it is omitted—is decided **exclusively by the owning library's interface**. The compiler must never silently substitute properties of the machine currently running the compiler to fill in a `null` target configuration.
 
-### 一个普通 helper 被目标主体使用
+---
+
+## Common Examples
+
+### Using an Ordinary Helper Inside a Projected Body
+
+An ordinary pure or runtime helper function does not need to be annotated with `^cuda.global` or a separate device attribute to be called from a projected kernel:
 
 ```flurry
 use cuda;
@@ -77,16 +147,21 @@ unsafe fn add_kernel(left: *f32, right: *f32, output: *f32) {
 }
 ```
 
-add_values 不必重复标记为 kernel。它参与目标主体实际需要的依赖集合，是否能在该目标执行由 pipeline 检查。它若也用于宿主程序，宿主使用仍按普通函数接口进行。
+How this behaves across both pipelines:
 
-### 用配置类型表达 kernel 与参数的联系
+- When compiling `add_kernel`, `add_values` enters the kernel's actual dependency closure and is validated by the CUDA pipeline for target compatibility.
+- If host code also calls `add_values(1.0, 2.0)`, that host usage continues to use `add_values`'s ordinary host function interface completely unaffected by its inclusion in `add_kernel`.
 
-下面定义一个教学用启动配置，其字段采用普通 snake_case 命名。它说明类型关系，并不替换 CUDA 库自身的 LaunchConfig API。
+### Expressing Kernel-to-Argument Coupling in a Configuration Struct
+
+The following pedagogical `LaunchConfig` struct uses standard `snake_case` field names to illustrate the type-level relationship between a kernel entry and its launch arguments (it is an explanatory model and does not replace the CUDA library's own launch API):
 
 ```flurry
 struct LaunchConfig
-where F, A,
-    requires F matches cuda.Kernel<A, Any, any>
+where
+    F,
+    A,
+    requires F matches cuda.Kernel<A, Any, any>,
 {
     kernel: *F,
     grid_dim: Tuple<u32, u32, u32>,
@@ -96,16 +171,21 @@ where F, A,
 }
 
 fn take_arguments(config: LaunchConfig<F, A>) -> A
-where F, A,
-    requires F matches cuda.Kernel<A, Any, any>
+where
+    F,
+    A,
+    requires F matches cuda.Kernel<A, Any, any>,
 {
     config.args
 }
 ```
 
-kernel 与 args 共用类型约束中的 A。收集协议须产出满足该约束的配置；它不能接受任意元组后寄希望于设备执行时碰巧读懂。
+Notice how `kernel` and `args` share the exact same type parameter `A` constrained by `requires F matches cuda.Kernel<A, Any, any>`:
 
-### 显式读取 CUDA 包配置
+- Any collection or construction protocol building a `LaunchConfig` must produce an `args` value matching the exact parameter tuple `A` declared by `F`.
+- It is statically impossible to pass an arbitrary tuple of mismatched arity or types and hope the device runtime happens to decode the raw bytes correctly.
+
+### Explicitly Reading CUDA Package Configuration
 
 ```flurry
 use cuda;
@@ -116,45 +196,144 @@ comptime {
 }
 ```
 
-arch 是按 CUDA 库给出的配置类型读取的可选值。这里没有修改 build.target 的默认含义；读取失败的处理应由使用这份配置的接口决定。
+Here, `arch` preserves the optionality (`?cuda.config.TargetArch`) returned by `features.get(...)`:
 
-### 普通宿主调用不能替代启动
+- Reading CUDA's metadata leaves `build.target` (the host pipeline target) completely untouched.
+- If `arch` is `null`, the consumer or CUDA library explicitly decides whether to select a library-documented default architecture or emit a compile-time diagnostic via `meta.compilation.err(...)`.
 
-接续第一个示例，下面是有意展示的拒绝例：
+For example, a library helper that requires an explicit CUDA architecture setting handles `null` explicitly rather than silently falling back to host properties:
+
+```flurry
+use cuda;
+
+pure comptime fn require_cuda_arch() -> cuda.config.TargetArch {
+    const features = build.package_metadata("cuda").features;
+    features.get(.target_arch, cuda.config.TargetArch) match {
+        resolved? => resolved,
+        null => meta.compilation.err("cuda package requires explicit .target_arch feature"),
+    }
+}
+```
+
+### Rejected Example: Direct Host Call Cannot Replace Kernel Launch
+
+Continuing from the first example above, the following code is intentionally invalid and must be rejected at compile time:
 
 ```flurry
 unsafe fn invalid_host_call(left: *f32, right: *f32, output: *f32) {
+    -- Compile error: `add_kernel` is a CUDA-projected entry without a host-callable interface
     add_kernel(left, right, output);
 }
 ```
 
-unsafe 不会将设备入口变成宿主函数。正确的使用方式见[总览中的启动代码](index.md#常见示例)。
+Even though `invalid_host_call` is marked `unsafe`, `unsafe` never converts a device-projected entry into a host-callable function. To submit the kernel properly, use the library launch interface shown in [Pipeline Projection — Common Examples](index.md#common-examples).
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected Example: Launch Argument Mismatch
 
-| 对照机制 | 差异 |
+```flurry
+unsafe fn invalid_launch_args(left: *f32, right: *f32) -> !CudaErr void {
+    -- Compile error: `add_kernel` expects `Tuple<*f32, *f32, *f32>`,
+    -- so passing a 2-tuple `(left, right)` violates `requires F matches cuda.Kernel<A, Any, any>`.
+    cuda.launch_kernel {
+        kernel: add_kernel,
+        gridDim: (1u32, 1u32, 1u32),
+        blockDim: (1u32, 1u32, 1u32),
+        args: (left, right),
+    }!;
+}
+```
+
+Because the launch protocol ties `kernel` and `args` through `requires F matches cuda.Kernel<A, Any, any>`, passing an `args` tuple with the wrong arity or element types fails type checking immediately at the launch site—without waiting for device code generation.
+
+### Multi-Kernel Orchestration Sharing an Ordinary Helper
+
+A single ordinary helper can be shared across multiple projected kernels with different parameter signatures and also invoked directly on the host—all without duplicating definitions or attaching projection attributes to the helper:
+
+```flurry
+use cuda;
+use cuda.prelude.*;
+
+pure fn clamp_unit(x: f32) -> f32 {
+    if x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+^cuda.global
+unsafe fn bias_and_clamp_kernel(input: *f32, bias: f32, output: *f32) {
+    output.* = clamp_unit(input.* + bias);
+}
+
+^cuda.global
+unsafe fn scale_and_clamp_kernel(input: *f32, factor: f32, offset: f32, output: *f32) {
+    output.* = clamp_unit(input.* * factor + offset);
+}
+
+unsafe fn submit_pipeline(src: *f32, mid: *f32, dst: *f32) -> !CudaErr void {
+    -- Stage 1 checks `args: Tuple<*f32, f32, *f32>` against `bias_and_clamp_kernel`
+    cuda.launch_kernel {
+        kernel: bias_and_clamp_kernel,
+        gridDim: (1u32, 1u32, 1u32),
+        blockDim: (1u32, 1u32, 1u32),
+        args: (src, 0.25f32, mid),
+    }!;
+
+    -- Stage 2 checks `args: Tuple<*f32, f32, f32, *f32>` against `scale_and_clamp_kernel`
+    cuda.launch_kernel {
+        kernel: scale_and_clamp_kernel,
+        gridDim: (1u32, 1u32, 1u32),
+        blockDim: (1u32, 1u32, 1u32),
+        args: (mid, 0.5f32, 0.1f32, dst),
+    }!;
+}
+```
+
+Each `launch_kernel` call checks its own distinct tuple `A` independently against its kernel's published interface, while `clamp_unit` remains a regular host-callable `pure fn` whose device copy is validated inside the CUDA closure.
+
+---
+
+## Key Differences from Rust, Zig, C, and C++
+
+| Reference Mechanism | Comparison with Flurry |
 |---|---|
-| CUDA C++ 的 kernel 与启动配置 | 它通过语言扩展表达入口和启动；Flurry 将投影属性与库的启动接口连接起来。[CUDA kernel](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html) |
-| C/C++ 使用 CUDA Driver API | 实际可以显式加载入口并启动；Flurry 的配置类型还可以把入口的参数描述和 args 的类型联系起来。[CUDA Driver API](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EXEC.html) |
-| Rust、Zig 的普通函数指针 | 它们描述相应函数调用接口；不能用这种对应物替代 Flurry 的设备入口协议。异构编程仍可通过设备编译工具和库完成。[Rust 函数指针](https://doc.rust-lang.org/reference/types/function-pointer.html)、[Zig 函数](https://ziglang.org/documentation/master/#Functions) |
+| **CUDA C++ kernels and launch syntax** | CUDA C++ expresses device entries and launch configurations via compiler-specific language extensions (`__global__`, `<<<...>>>`). Flurry separates these concerns by connecting ordinary typed attributes to projection protocols and expressing launches through typed library structs and extended application. See [Writing CUDA Kernels](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/writing-cuda-kernels.html). |
+| **C/C++ with CUDA Driver API** | The CUDA Driver API allows explicit module loading and kernel execution via `cuLaunchKernel` taking a `void**` parameter array. Flurry's configuration types additionally bind the entry's static parameter description (`A`) directly to the `args` field at compile time. See [CUDA Driver API Execution Control](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__EXEC.html). |
+| **Rust and Zig function pointers** | Function pointers in Rust and Zig represent callable functions for their target ABI rather than a cross-pipeline device entry protocol. Heterogeneous execution in those ecosystems relies on separate device toolchains and runtime bindings. See [Rust Function Pointer Types](https://doc.rust-lang.org/reference/types/function-pointer.html) and [Zig Functions](https://ziglang.org/documentation/master/#Functions). |
 
-## 运行时实现设计引导
+---
 
-启动库应遵循自己的接口契约完成以下步骤：
+## Runtime Implementation Design Guidance
 
-1. 取得属于正确模块、设备或运行环境的入口。
-2. 按该入口的参数接口编码已经求值的实参；核对表示、对齐和目标地址的要求。
-3. 交付网格、线程块及其他显式配置。
-4. 提交工作，并按接口约定交付提交错误、工作状态或完成结果。
-5. 在规定的完成边界之后结束仍被设备工作使用的资源责任。
+A runtime launch library must uphold the contracts promised by its static type interface through five explicit runtime steps:
 
-这不是规定统一的 CUDA 包函数签名，而是入口和实参类型检查必须兑现的运行时关系。不同库可以采用同步调用或显式工作对象；它们各自的返回与清理不能混用。
+1. **Resolve the scoped entry:** Retrieve the compiled device entry belonging to the right binary module, device, and active runtime context.
+2. **Encode evaluated arguments:** Marshal the already-evaluated argument values according to the entry's parameter layout, alignment, and target address-space requirements.
+3. **Supply execution geometry and options:** Pass grid dimensions, thread-block dimensions, shared memory sizes, stream/queue handles, and any other explicit configuration parameters.
+4. **Submit and report status:** Enqueue the work on the target device and deliver submission errors, work handles, or completion status strictly according to the library API contract.
+5. **Enforce resource lifetimes across completion:** Keep any host or device resources referenced by the in-flight operation valid until the library's documented completion boundary is reached, then release those obligations cleanly.
 
-## 编译器实现引导
+This sequence does not mandate one uniform function signature across all CUDA or accelerator libraries. A library may expose synchronous wrappers or explicit asynchronous work objects; however, the return, synchronization, and cleanup contracts of distinct submission modes must never be conflated.
 
-### 属性接入
+#### Asynchronous Resource Lifetime Checklist
 
-属性表达式先按普通名称规则解析并求值得到 Object。CUDA 属性将所选回调编码到 pipeline 接口使用的属性字段中；下面是与前文 kernel 属性对应的显式写法：
+When a launch interface submits work asynchronously, runtime library authors must enforce four resource-safety invariants:
+
+- **Buffer liveness:** Host-pinned or device buffers passed in `args` must remain allocated and unaliased for the entire duration until the library's completion fence (e.g., stream synchronization or event wait) has succeeded.
+- **No premature `Drop`:** Dropping a host wrapper handle whose `Drop` frees device memory must either synchronize first or require the caller to discharge an explicit affine completion token before destruction.
+- **Error-path cleanup:** If argument marshaling or submission returns an error (`!CudaErr`), any temporary staging buffers or parameter arrays created for the failed launch must be freed before returning.
+- **Context affinity:** An entry handle resolved for device context `C1` must never be silently dispatched on an incompatible device context `C2`.
+
+---
+
+## Compiler Implementation Guidance
+
+### Attribute Resolution and Protocol Hookup
+
+Projection attributes are resolved and evaluated as ordinary compile-time expressions producing a structured `Object`. A library-provided attribute such as `^cuda.global` simply constructs an `Object` carrying the callback field expected by the compiler's pipeline projection hook. The explicit equivalent of `^cuda.global` is:
 
 ```flurry
 ^{ __flurry_pipeline_projection: cuda.pipelines.global }
@@ -163,9 +342,15 @@ unsafe fn add_kernel_explicit(left: *f32, right: *f32, output: *f32) {
 }
 ```
 
-编译器从已求值属性读取回调配置，保留属性和声明的来源，并检查回调符合接入协议。不能仅因属性表达式的最后一段名字是 global，就选择 CUDA 后端。
+Compiler rules for attribute hookup:
 
-### 接口与生成的依赖分离
+- Read the projection callback configuration from the **evaluated attribute object**, preserving full source provenance for both the attribute expression and the attributed declaration.
+- Verify that the resolved callback conforms to the compiler's pipeline projection callback protocol.
+- **Never dispatch by syntactic spelling:** The compiler must never select the CUDA backend merely because the trailing identifier of an attribute path happens to be named `global`.
+
+### Separating Interface Queries from Target Generation
+
+The following internal pseudocode (not a public `meta` API) illustrates how interface computation and target code generation remain distinct dependency-graph queries:
 
 ```text
 projection_interface(declaration):
@@ -184,14 +369,27 @@ generate_projection(declaration):
     return result
 ```
 
-以上名称是内部伪代码，不是公开 meta API。接口查询需要的正常依赖不能被省略；代码生成也不能反向修改已被使用的接口。
+Key implementation invariants:
 
-### 配置来源
+- Every compile-time dependency actually consumed by `projection_interface` must be recorded in the incremental query graph—none may be elided.
+- `generate_projection` consumes `interface` as a read-only contract and verifies `check_delivery_matches(interface, result)`; it can never mutate or overwrite the interface already observed by callers.
 
-记录 build 查询所属的构建实例，以及实际读取的包元数据。host pipeline 配置与目标库的配置分别保存来源；不能因为某个函数有投影属性，就替换其所有 build 读取。
+### Configuration Provenance and Invalidation
 
-元数据或接口变化时，使实际依赖它的检查与产物失效。缓存键中的进程内 handle、源码路径相同或后端名称相同，都不能单独证明两次任务语义相同。
+- Track the originating build instance for every `build` query alongside the exact set of `build.package_metadata(...)` keys read.
+- Maintain separate provenance records for host pipeline configuration and target library configuration; the presence of a projection attribute on a declaration must never rewrite its host `build` lookups.
+- Whenever read metadata or a computed projection interface changes, invalidate all downstream checks and compilation artifacts that actually depended on them.
+- In-process memory handles, matching source file paths, or matching backend names alone are **never** sufficient cache keys to establish semantic equivalence between two compilation tasks.
 
-### 检查成本与失败
+### Checking Cost and Diagnostic Clarity
 
-公开接口的处理成本取决于签名和实际读取的元数据；不应为了回答“这组启动实参是否匹配”无条件扫描全部生成代码。接口查询循环、配置计算失败和代码生成失败分别诊断，并保留投影属性、入口声明与调用位置的来源。
+- The cost of computing a public interface scales with the declaration's signature and the metadata actually read. Answering *"do these launch arguments match this kernel?"* must never trigger a scan of generated target code.
+- Diagnose **interface query cycles**, **configuration evaluation failures**, and **target code generation failures** as distinct error classes, always preserving full source spans for the projection attribute, the projected declaration, and the offending call site.
+
+| Diagnostic Class | Triggering Condition | Required Source Spans |
+|---|---|---|
+| **Invalid projection attribute** | Evaluated `^expr` does not produce an `Object` satisfying the projection callback protocol. | Attribute expression `^expr` and attached declaration header. |
+| **Interface query cycle** | Computing `projection_interface(decl)` transitively depends on its own unresolved interface. | Full cycle chain of declaration and attribute spans. |
+| **Configuration failure** | Required `build.package_metadata(...)` feature is missing (`null`) or rejected by the target library. | Metadata query site and originating projected declaration. |
+| **Host usage mismatch** | Direct host call to non-callable kernel, or launch `args` failing `requires F matches cuda.Kernel<A, Any, any>`. | Call / launch site, `args` expression, and projected kernel signature. |
+| **Backend conformance failure** | Backend fails to validate body or cannot honor the already-published public interface. | Failing body operation, dependency path, and projected entry declaration. |

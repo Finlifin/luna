@@ -1,92 +1,212 @@
-# 匹配自动机与位向量合成
+# Matching Automata and BitVector Synthesis
 
-同样是遍历字节，查找下一个转义符只需要首个命中位置，验证 UTF-8 要保留跨块前缀，解码还要拼出码点。三个循环可以共享字节分类，却需要不同的证明和机器代码。**先确定调用方能观察到什么，再合成满足这些观察的最小计算。**
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/program-synthesis/matching-automata.md)
 
-本文分析编译器实现空间，沿用[模式匹配](../control-flow/pattern-matching/index.md)、[位向量模式](../control-flow/pattern-matching/bitvec.md)、[枚举编码](../type/user-defined-types/enums.md)和 [BitVec 代数](bitvec-algebra.md)的语义。下文的自动机、代价模型和块计划均为实现选择。具体代码、复算方法与交付顺序见 [Proposal 0007](../proposal/0007-bitvec-and-matching-automata.md)。
+## Overview
 
-## 两种优化的上限
+Scanning a byte buffer can express three superficially similar tasks that demand fundamentally different proofs and machine code:
 
-**机械优化**使用随编译器交付的通用算法、目标描述与受限预算。给定相同程序和目标，即使没有样本、库专用规则包和长时间搜索，也能生成正确且可解释的计划。它可以用动态规划、有限枚举和求解器，也可以生成 SIMD。
+- **Finding the next escape character** requires only the index of the first matching byte.
+- **Validating UTF-8** requires carrying cross-block prefix legality state across chunk boundaries.
+- **Decoding UTF-8** requires assembling scalar code points and reporting exact error positions.
 
-**后验超优化**利用已经出现的热点、具体机器和失败样例，寻找默认算法没有覆盖的等价分解，把成功结果沉淀为可复用且可核验的规则。样本帮助发现和排序，只有已证前提才能缩小合法输入域。成熟的通用规则可回到机械路径。
+All three loops can share low-level byte classification, yet they expose very different observable outputs. The guiding principle of Flurry's matching and synthesis architecture is: **first determine exactly what the caller can observe, then synthesize the minimal sound computation that satisfies those observations.**
 
-| 问题 | 机械优化可以做到 | 后验搜索增加的选择 | 能证明的最优性 |
+This document analyzes the compiler implementation space for matching automata and bit-vector synthesis while strictly preserving the language semantics specified in [Pattern Matching](../control-flow/pattern-matching/index.md), [BitVector Patterns](../control-flow/pattern-matching/bitvec.md), [Enums](../type/user-defined-types/enums.md), and [BitVec Algebra and Program Synthesis](bitvec-algebra.md). The automata constructions, cost models, and block-scan plans described here are compiler implementation choices rather than extra surface-language rules. Concrete code sketches, reproduction methodology, and delivery milestones are tracked in [Proposal 0007](../proposal/0007-bitvec-and-matching-automata.md).
+
+### Motivating Comparison: Three Byte-Scanning Tasks
+
+| Scanning Task | Caller-Observable Output `O` | Qualifying Block-Scan Regime | Cross-Block State Carried |
 |---|---|---|---|
-| 固定切片、拼接、常量、重复位 | 追溯每个输出位的来源，合并相邻区段，识别换序、旋转、提取与散布 | 联合选择装载顺序、位排列、常量生成和多输出共享 | 固定指令文法和代价内，穷尽所有更便宜方案才能证明最优 |
-| 字节分类与有限匹配 | 穷举 256 个输入，按所需结果分区，生成比较、范围、位集、表或共享决策 DAG | 搜索联合分类、分表、测试顺序和热冷布局 | 可精确求某个表模板的最小尺寸。最小表、最少比较、最小机器码是不同目标 |
-| 只读连续扫描 | 识别单调前进、首事件、有限窗口或可组合的状态转移，生成标量、整字和向量块计划 | 联合选择块宽、展开、跨块状态编码、多个扫描的融合及失败恢复 | 有限识别器可最小化状态数。实际吞吐还受访存、分支和数据分布影响 |
-| 数字、变长输出和带资源的解析 | 分离有限控制、纯计算、提交动作，优化有证明的部分 | 引入分块规约、数值算法和缓冲策略，分别核验其前提 | 只有相应的数值、循环、内存和行为证明才能扩大替换范围 |
+| **Find next escape (`\`)** | First matching offset (or `end`) | Regime 1 (First Event) | None (purely local byte classification) |
+| **Validate UTF-8 buffer** | `bool` validity (or earliest error start) | Regime 2 (Bounded Lookbehind, `k <= 3`) | Trailing `k` bytes or compact prefix-class summary |
+| **Decode UTF-8 to code points** | Sequence of `char` payloads + exact error index | Hybrid (fast ASCII Regime 1 + scalar/grouped decode) | Output buffer cursor, partial code-point accumulator, error offset |
 
-两个层次可以发出完全相同的指令。后验搜索最有价值的产出往往是**发现更合适的中间问题**，例如将“求全部匹配位”缩为“只求首个匹配”，或发现一组分类能共用两张小表。只增加同一棵移位表达式的搜索时间，无法得到跨迭代的变换。
+---
 
-## 从源码到可替换区域
+## Upper Bounds of Two Optimization Tiers
 
-### 保留有序决策
+Flurry separates program synthesis into two distinct but cooperating tiers:
 
-一次匹配先观察主语，再按源码顺序尝试候选。内部守卫失败可以继续下一候选，`or` 首次成功后外层守卫失败则进入下一 arm。两个候选即使落入相同 arm，也可能从不同字段绑定同名变量。优化必须保留绑定来源、后续动作、清理责任和失败续点。
+1. **Mechanical optimization:** Uses general-purpose algorithms, target instruction descriptions, and strictly bounded search budgets shipped with the compiler. Given the same program and target, mechanical optimization deterministically produces a correct, explainable execution plan—requiring no runtime profiling samples, external rule packages, or offline search. Mechanical optimization may employ dynamic programming, bounded enumeration, SMT solvers, and SIMD vectorization.
+2. **Posterior superoptimization:** Uses observed program hot spots, concrete microarchitectural behavior, and recorded counterexamples to discover equivalent decompositions missed by default heuristics, distilling verified winners into reusable, machine-checkable rule packages. Profiling samples guide candidate discovery and cost ranking, while **only formally proved preconditions** may narrow the legal input domain. Once a posterior rule proves broadly useful and clean, it can graduate into the mechanical tier.
 
-可先按模式矩阵拆分纯测试，共享相同的剩余决策。相等性比较包括已知事实、观察的内存版本、候选绑定与后继。未知守卫、`case` 调用、移动或清理处保留原顺序，允许在两侧各自优化。守卫成功后才提交相应交付。静态覆盖近似不能直接用来生成运行时代码。[Maranget 的决策树研究](https://moscova.inria.fr/~maranget/papers/ml05e-maranget.pdf)讨论了选择测试顺序与共享子树的权衡。
+| Problem Domain | What Mechanical Optimization Achieves | What Posterior Search Adds | What Optimality Can Actually Be Proved |
+|---|---|---|---|
+| **Fixed slicing, concatenation, constants, and bit replication** | Tracks exact bit provenance for every output bit, coalesces adjacent runs, and recognizes byte swaps, rotations, extractions, and scatters. | Jointly optimizes load ordering, bit-permutation networks, constant materialization, and multi-output subexpression sharing. | Optimality is provable only within a fixed instruction grammar and cost model after exhausting every cheaper candidate. |
+| **Byte classification and finite matching** | Exhaustively partitions all 256 byte values by required observable result; emits range checks, comparisons, bitsets, lookup tables, or shared decision DAGs. | Searches joint multi-class encodings, split lookup tables (e.g., nibble tables), test ordering, and hot/cold code layout. | Minimum table size can be solved exactly for a fixed template; minimal table size, fewest comparisons, and smallest machine code are distinct objectives. |
+| **Read-only contiguous scanning** | Identifies monotonic cursor advance, first-event stops, bounded lookbehind windows, or composable cross-block state transfers; emits scalar, SWAR (word-at-a-time), and SIMD block plans. | Jointly chooses block width, unroll factor, cross-block state encoding, multi-scan fusion, and fast/slow failure recovery. | Finite recognizers admit minimal state count; actual wall-clock throughput still depends on memory hierarchy, branch prediction, and input distribution. |
+| **Numbers, variable-length outputs, and resource-bearing parsing** | Separates finite control, pure value computation, and effectful commit steps, optimizing each proved sub-region independently. | Introduces chunked reductions, specialized numeric parsers, and buffering strategies, verifying each precondition separately. | Expanding the replacement boundary requires matching numeric, loop, memory, and behavioral proofs. |
 
-对于 `pattern enum`，区分原始输入、接纳某个编码、提取载荷三件事。分组是叶集合，判别必须依据真实编码。对不完备编码，原始输入上的拒绝边必须保留。已有合法枚举值才可以利用排除非法编码的事实。跨元素模式还需要每次读取的可用长度，匹配了首字节不能证明后续元素存在。
+Crucially, both tiers can emit the exact same target machine instructions. The highest-leverage output of posterior search is rarely brute-forcing a slightly shorter shift sequence for one fixed expression tree—it is **discovering a better intermediate problem formulation**, such as narrowing *"compute all matching bit positions"* down to *"find only the first matching bit"*, or noticing that a family of byte classes shares two compact nibble lookup tables. Merely allocating more search time to a single expression tree cannot invent cross-iteration algorithmic transformations.
 
-### 将值与行为分开
+---
 
-每个候选区域都要给出入口前提、已有输入快照、所需输出、出口和边界行为。位映射中 `++` 左高右低，索引从最低位起算。物理字节序只在读写接口处理。固定提取、拼接和补零可规范化为按输出位置排列的来源区间。遇到多源布尔运算保留对应电路，动态起点保留范围依据。零宽结果仍有端点与输入求值义务，跨字映射不能截成宿主整数。
+## From Source Code to Replaceable Regions
 
-对纯值区域，令 `P` 为合法入口条件，`O` 为该使用点实际观察的投影。检查下式的反例。
+### Preserving Ordered Decision Semantics
+
+Pattern matching evaluates the scrutinee once (according to its observation contract) and tests candidate patterns in strict source order:
+
+- If an inner guard fails, matching continues to the next candidate.
+- In an `or` pattern, once the first alternative matches, a failure in an outer arm guard advances to the **next arm** rather than backtracking unpredictably.
+- Two candidates targeting the same arm body may bind the same identifier from different structural fields or bit slices.
+
+Any decision-tree or automaton optimization must preserve **binding provenance**, **arm actions**, **resource cleanup obligations (`Once`/`Drop`)**, and **failure continuations**:
+
+1. **Matrix splitting and residual sharing:** The compiler may split pure structural/value tests using a pattern matrix and share identical residual subtrees. Residual equality must account for all four components: known path facts, observed memory version, candidate bindings, and successor continuations.
+2. **Effect and move barriers:** At any unknown guard, `case` view call, affine move, or `Drop` point, source order is strictly preserved; pure optimization may proceed independently on either side of the barrier. Ownership transfer and side-effect delivery commit **only after** the governing guard succeeds.
+3. **Coverage approximations are not codegen specs:** Conservative static exhaustiveness/coverage approximations must never be used directly to drop runtime checks or generate runtime dispatch code. See [Maranget's decision-tree compilation study](https://moscova.inria.fr/~maranget/papers/ml05e-maranget.pdf) for the trade-offs between test-order heuristics and DAG subtree sharing.
+4. **Representation (`pattern enum`) discipline:** For bit-encoded `enum` types, strictly separate three operations: (a) observing raw input bits, (b) accepting a valid encoding, and (c) extracting payload fields.
+   - Variant groups represent sets of leaf encodings, and runtime dispatch must inspect the actual concrete encoding.
+   - For incomplete encodings (where some raw bit patterns do not correspond to any valid variant), rejection edges on raw input must be retained.
+   - Only when a value is already known to be a valid inhabitant of the `enum` may the optimizer exploit the impossibility of invalid bit patterns.
+   - For cross-element patterns (`^attrs.layout.dst`), every multi-element read requires available-length evidence; matching a leading byte never proves that subsequent continuation bytes exist in the buffer.
+
+### Separating Pure Value Computation from External Behavior
+
+Every candidate synthesis region must declare five explicit components:
+
+1. **Entry precondition `P`** (valid input domain, bounds, alignment, and active path facts);
+2. **Input value snapshots** (fixed logical values captured at region entry);
+3. **Required outputs**;
+4. **Control exits**;
+5. **Boundary behaviors** (side effects, traps, allocations, and resource obligations kept outside the pure core).
+
+Within the pure bit-mapping core:
+
+- Concatenation `++` places the left operand in the more-significant bits and the right operand in the less-significant bits; bit index `0` is always the least-significant bit.
+- Hardware endianness applies **only** at memory read/write boundaries.
+- Fixed extractions, concatenations, and zero-extensions normalize to an output-ordered list of source bit intervals.
+- Multi-source boolean operations retain their circuit structure; dynamic slice offsets retain their range-proof obligations.
+- Zero-width results (`BitVec<0>`) still preserve operand evaluation and endpoint validation obligations; multi-word mappings are never silently truncated to host machine-word integers.
+
+#### Observational Equivalence Proof Obligation
+
+For a pure value region with valid entry precondition `P` and actual caller observation projection `O`, the verifier checks for counterexamples to:
 
 ```text
-P(x) ⇒ defined(candidate, x) ∧ O(candidate(x)) = O(reference(x))
+P(x) => defined(candidate, x) and O(candidate(x)) = O(reference(x))
 ```
 
-使投影变窄需要检查**全部使用者**。某个位串同时用于定位和计数时，仅证明最低置位相等就不够。可以把投影放进待替换区域，使对外输出再次完全相等。不能将只在某条分支或某个投影下成立的等式合并到无条件的全局等价类。
+Strict rules on narrowing the observation projection `O`:
 
-区域外还须保持输入执行、失败、控制转移、写回和资源轨迹。按[运行时纯度](../resource-management/runtime-purity.md)，P3 依赖有效的稳定范围，P4 仍可能发散，P5 也只在合法入口下保证完成。效应行不提供 I/O 合并律。位置写回先保留右侧完整快照，不能把源对象的两个版本当作同一输入。证明位值相等不会解除这些义务。
+- **Check every consumer:** Narrowing `O` requires auditing **all** uses of the region's output. For example, if a bitmask is consumed both to locate the first set bit (`ctz`) and to count total matches (`popcount`), proving only that the lowest set bit agrees is unsound.
+- **Fold `O` inside the region:** Whenever a narrowed observation is exploited, absorb `O` into the candidate region itself so that the external boundary once again satisfies full value equality.
+- **No global merging of conditional equalities:** An equality that holds only under one branch guard or one narrowed observation projection `O` must never be merged into an unconditional global equivalence class.
 
-## 如何机械地得到块扫描
+#### External Purity and Resource Boundaries
 
-先保留普通逐步执行，然后从循环中识别最简单的可证情形。下列三类可以在同一个函数中分段使用。
+Outside the pure core, the compiler must preserve input evaluation order, failure paths, control transfers, memory write-backs, and resource traces. Following [Runtime Purity](../resource-management/runtime-purity.md):
 
-### 1. 首事件
+- `P3` relies on a valid scoped stability region;
+- `P4` values remain pure yet may still diverge;
+- `P5` guarantees termination only on inputs satisfying the declared entry domain;
+- Effect rows never grant implicit I/O coalescing laws;
+- In-place slice write-back captures a complete right-hand snapshot first and never aliases two distinct memory versions of the same location as one input.
 
-设在区间 `[p,end)` 中，遇到普通字节时唯一可见的进展是游标加一，遇到特殊字节时执行对应动作。对于完整可读的 W 字节，按地址递增顺序编号，令位 i 表示第 i 个字节需要停下。
+Proving bit-level value equality never discharges any of these external behavioral obligations.
+
+---
+
+## Mechanically Deriving Block Scans
+
+The compiler always retains a legal step-by-step scalar baseline first, then mechanically identifies provable vector/block-scan patterns within loops. The three regimes below are composable and may be applied to different segments within the same function.
+
+### Regime 1: First Event
+
+Suppose that over a byte interval `[p, end)`, encountering any ordinary byte has only one observable effect—advancing the cursor by `1`—while encountering a special byte triggers an action or exit.
+
+For a fully readable block of `W` bytes indexed `0 .. W` in increasing address order, let bit `i` of mask `m` be `1` iff byte `i` requires stopping:
 
 ```text
 m = classify(block)
-k = W                    if m = 0
+k = W                    if m == 0
 k = index_of_first(m)    otherwise
 ```
 
-无命中时前进 W。否则只跳过前 k 个普通字节，在 `p+k` 进入原分支。若只需要位置，可以重读稳定字节来区分动作。证明分两步，先证明无命中或首位正确，再用“游标前已处理的前缀相同”作循环不变量。事件本身由原分支按原次序处理，避免重放。
+- When `m == 0`, advance `p` by `W` in one step.
+- Otherwise, skip the `k` leading ordinary bytes and enter the original scalar branch at `p + k`. If only the position is carried out of the scan, the stable byte at `p + k` may be re-read to dispatch the exact action.
+- **Two-part soundness proof:** (1) prove that `m == 0` implies all `W` bytes are ordinary and `m != 0` gives the exact smallest special index `k`; (2) establish the loop invariant that the processed prefix `[start, p)` matches the scalar baseline identically. Every special event executes inside the original branch in exact source order—never replayed.
 
-完整块路径要求先证明 `p ≤ end`、`end − p ≥ W`，并确认整个读取范围的来源、初始化、对齐、稳定性以及额外读取不可观察。首事件之后也适用这些条件。默认用标量处理尾部，只有目标确实屏蔽无效访存才用掩码装载。先越界读再清位无效。零掩码时须给出确定结果，不能依赖未定义的计零操作。
+**Mandatory memory-safety preconditions for full-block loads:** Before emitting a `W`-byte block load (both initially and after resuming past a first event), the compiler must prove:
 
-### 2. 有限回看
+1. `p <= end` and `end - p >= W`;
+2. Valid provenance, initialization, alignment, and stability over all `W` bytes;
+3. Extra speculative reads within `[p, p + W)` are completely unobservable (no `volatile`, no race).
 
-有些循环中，每个字节的合法性依赖前缀状态。可以机械地判断**在尚未拒绝的前提下，最近 k 个字节是否足够恢复该状态**。
+Tail bytes with `end - p < W` default to the scalar loop; masked vector loads may be used **only** when the target ISA genuinely suppresses memory faults on masked-off lanes—reading past `end` and subsequently zeroing the excess bits is invalid. On `m == 0`, `index_of_first(m)` must never trigger undefined count-trailing-zeros behavior.
 
-1. 对所需观察构造确定性识别器，去除不可达状态，合并未来行为完全相同的状态。只判断接受时，可按接受性及各输入的后继反复细分。若输出载荷、错误或不同动作，还要比较这些输出。
-2. 取所有不同的可达存活状态的无序对，记为 `D₀`。对每一对施加同一个输入符号，丢弃两边合流或任一边已拒绝的结果，其余去重得到 `D₁`，依此类推。
-3. 首次 `Dₖ` 为空，表示任意长度为 k 的共同后缀至多留下一个存活状态。若达到非空不动点，则存在任意长的歧义后缀。状态对最多 `n(n−1)/2` 个，按预算停止，不能假定一定存在短窗口。
+### Regime 2: Bounded Lookbehind
 
-在可用窗口内，编译器能把下一步合法性化成 k 个历史元素和当前元素的纯函数，跨块传递末尾 k 个元素或等价摘要。开头按初态处理，结尾另检查终态。对任意最早错误，其前缀仍合法，因此该位置必然按原规则判错。后面的无效窗口不能影响首错选择。错误的报告位置可能早于检测位置，还需恢复出错单元的起点。
+In loops such as UTF-8 validation, the legality of each byte depends on prefix automaton state. The compiler can **mechanically decide** whether, assuming no prior rejection has occurred, inspecting the most recent `k` bytes is always sufficient to uniquely recover the automaton's current live state:
 
-这个结果适合验证。若要输出实际码点、跟踪任意长偏移或交付资源，仅恢复识别状态仍然不够。保留所需载荷、位置寄存器及有序动作，或缩小优化区域。
+1. **Construct and minimize the recognizer:** Build a deterministic recognizer for the exact required observation, remove unreachable states, and merge states with identical future behavior. For pure acceptance, partition iteratively by acceptance and per-symbol successors; if the loop also produces payloads, distinct error codes, or distinct actions, include those outputs in the equivalence partition.
+2. **Compute state-pair separation sets (`D_0, D_1, ...`):** Let `D_0` be the set of all unordered pairs `{s, t}` of distinct reachable live states. To form `D_{j+1}` from `D_j`, step every pair `{s, t} in D_j` by every input symbol `c`: discard any resulting pair where the two states merge (`s' == t'`) or where either side enters a reject state, and deduplicate the remaining unordered pairs.
+3. **Check convergence within budget:** The first index `k` with `D_k = empty` proves that every common suffix of length `k` leaves at most one surviving state. Reaching a non-empty fixed point (`D_{j+1} == D_j`) proves that arbitrarily long ambiguous suffixes exist (no finite lookbehind suffices). Because there are at most `n(n - 1) / 2` distinct pairs for `n` live states, the search stops cleanly at a fixed budget and never assumes a short window must exist.
 
-### 3. 跨块转移
+When a bounded window `k` exists:
 
-有限状态也可能需要任意远的历史。例如在 JSON 文本中，任意长的普通字母序列都可能保持“在字符串内”和“在字符串外”两个状态的区别。再宽的固定回看都不能决定下一个引号的含义。
+- Next-step validity reduces to a pure function of the `k` preceding bytes and the current byte, enabling SIMD/SWAR sliding-window validation that carries only the trailing `k` bytes (or an equivalent summary) across block boundaries.
+- Block `0` starts from the automaton's initial state, and end-of-input separately checks final-state acceptance.
+- For the earliest invalid position in any input, its entire prefix is valid—guaranteeing the earliest error is detected by the exact same rule, unaffected by invalid windows further ahead. When an error's reported start position precedes its detection byte (e.g., an incomplete multi-byte UTF-8 sequence), recovery computes the start of the failing unit.
 
-可把只做有限控制的输入块 B 表示为从入口状态到出口状态的函数 `F_B`。相邻块满足 `F_AB = F_B ∘ F_A`。若还要记录首事件，先选择 A 内的事件，否则以 A 的出口进入 B，将 B 的事件偏移加上 A 的长度。空块是恒等元。由此可以按块顺序推进，或对便宜的组合执行并行前缀计算。引号奇偶性和块尾连续反斜杠的奇偶性都可作为这类状态的一部分。
+**Scope boundary:** Bounded lookbehind excels at validation. When the caller also needs decoded scalar payloads, arbitrary long-distance offsets, or resource delivery, recovering recognizer state alone is insufficient—the compiler must preserve payload/position registers and ordered actions, or narrow the vectorized sub-region.
 
-对有限转移可比较参考与候选的可达状态对、每步输出和结束行为。对 W 步展开也可证明一次块转移保持不变量，再归纳到任意长度。任意深度的对象和数组、可观察的栈、分配失败或用户回调继续由原解析器处理。为所有入口枚举完整状态表可能太贵，状态乘积过大时保留标量控制或只提升内部扫描。
+#### Worked State-Pair Trace (`D_0 -> D_1`)
 
-## 后验搜索如何扩展上限
+Consider two contrasting minimal recognizers:
 
-控制层选择分区、状态摘要、循环分段、快慢路径与承诺的观察。纯值层在给定约束下搜索掩码、算术、位排列和 SIMD 指令。目标层检查特性、指令定义域及实际装载、存储与调用约定。应允许多种控制计划分别向值层询价，例如“直接找首位”和“生成全部位并消费多次”。
+- **2-byte prefixed frames (`S0` = ready, `S1` = expecting continuation byte `0x80..=0xBF`):**
+  - `D_0 = { {S0, S1} }`.
+  - On any continuation byte `0x80..=0xBF`, `S0` rejects while `S1 -> S0` (pair discarded because one side rejects).
+  - On any leading byte `0x00..=0x7F`, `S0 -> S0` while `S1` rejects (pair discarded).
+  - Result: `D_1 = empty`! A lookbehind window of `k = 1` byte uniquely recovers the live state before every valid position.
+- **Unescaped quote parity (`S_out` = outside string, `S_in` = inside string):**
+  - `D_0 = { {S_out, S_in} }`.
+  - On any ordinary ASCII letter `'a'`, `S_out -> S_out` and `S_in -> S_in`, yielding `{S_out, S_in}` again.
+  - Result: `D_1 = D_0 = { {S_out, S_in} }` (non-empty fixed point). No finite lookbehind window suffices; the compiler cleanly transitions to Regime 3 (Cross-Block Transfer).
 
-同余饱和可在有限预算内共享很多等价表达式，详见 [egg](https://arxiv.org/abs/2004.03082)。一条规则即使已经证明，应用时仍需核对宽度、值域、路径条件、目标特性和观察。单向的有条件替换只有在得到双向等价的局部域内才允许作等价合并。其他情况保留为单独候选并核验最终区域。
+### Regime 3: Cross-Block Transfer
 
-从图中取出一个实现还要考虑多个输出的共享、依赖链、常量载入、寄存器压力和代码体积。[最优提取研究](https://arxiv.org/abs/2408.17042)给出了受图结构约束的精确算法。实际构建允许有界提取并保留多个候选。证明等价、证明给定模型内最优、在某台机器上测得更快是三件独立的事。
+Some finite-state scans require arbitrarily distant history. For instance, in JSON scanning, an arbitrarily long run of plain ASCII letters preserves the distinction between *inside-string* and *outside-string*, so no fixed lookbehind window `k` can determine the meaning of the next `"` quote.
 
-只要无法证明替换合法，就保留上一个已核验计划或原始基准。优化的 Unknown 不消除语言检查，也不能让原本合法的程序依赖某个规则包才能构建。
+For any finite-control input block `B`, model `B` as a state-transition function `F_B: State -> State` mapping each possible entry state to its exit state:
+
+- **Associative composition:** Adjacent blocks `A` and `B` satisfy `F_AB = F_B ∘ F_A`, with the empty block acting as the identity function.
+- **Composing first-event tracking:** If the scan also records a first event per entry state, choose `A`'s event when `A` triggers one; otherwise feed `A`'s exit state into `B` and add `len(A)` to `B`'s event offset.
+- **Sequential or parallel-prefix execution:** Cheap associative summaries—such as quote parity combined with trailing-backslash run parity—can advance block-by-block or via parallel prefix (scan) algorithms.
+- **Verification and blowup limits:** Finite transfers are verified by comparing reachable state pairs, per-step outputs, and termination behavior against the reference—or by proving a `W`-step unrolling preserves the loop invariant and inducting over arbitrary input length. Unbounded nesting (JSON objects/arrays), observable stacks, allocation errors, and user callbacks remain in the original parser. Whenever the entry-state product grows too large to tabulate cheaply, keep scalar control or lift only inner fast-path scans.
+
+#### Worked Composition of Adjacent Block Transfers
+
+Suppose block `A` (length 16) flips quote parity (`F_A(out) = in`, `F_A(in) = out`) with no structural stop event, and block `B` (length 16) triggers a first structural event at local offset `5` when entered in state `in` (or at offset `11` when entered in state `out`):
+
+```text
+F_AB(out) = F_B(F_A(out)) = F_B(in)
+first_event_AB(out) = 16 + first_event_B(F_A(out)) = 16 + 5 = 21
+```
+
+Because `F_A` and `F_B` are computed independently over disjoint 16-byte chunks and composed associatively, SIMD prefix-XOR (`pclmulqdq` / carryless multiply) or parallel prefix scans can resolve string parity across wide vectors without losing exact event positions.
+
+---
+
+## How Posterior Search Expands the Envelope
+
+Posterior synthesis coordinates three explicit layers:
+
+1. **Control layer:** Selects byte partitions, state summaries, loop segmentation, fast/slow path splits, and committed observation projections.
+2. **Pure-value layer:** Searches bitmasks, integer arithmetic, bit permutations, and SIMD instructions subject to the control layer's domain and observation constraints.
+3. **Target layer:** Validates hardware feature flags, instruction input domains (such as shift bounds and fault-safe loads), storage layouts, and calling conventions.
+
+Multiple control plans should be allowed to request cost quotes from the pure-value layer independently—for example, comparing *"find the first matching byte directly"* against *"materialize a full bitmask consumed across multiple operations."*
+
+### Equality Saturation, Extraction, and Cost Independence
+
+- **Equality saturation (`egg`):** E-graphs share large families of equivalent expressions within bounded budgets (see [egg: Fast and Extensible Equality Saturation](https://arxiv.org/abs/2004.03082)). Even when a rewrite rule is formally proved, applying it still requires verifying bit widths, value domains, path conditions, target features, and active observations. A one-way conditional rewrite may be merged into an e-class **only** inside a local region where the equivalence is proved bidirectional; otherwise, evaluate it as a standalone candidate and verify the full region.
+- **Multi-output extraction:** Extracting a concrete machine plan from an e-graph must weigh shared subexpressions across multiple outputs, critical-path dependency latency, constant materialization cost, register pressure, and code size. Exact algorithms exist for constrained graph structures (see [Optimal E-Graph Extraction](https://arxiv.org/abs/2408.17042)); production builds may run bounded extraction while retaining multiple top candidates.
+- **Three strictly independent properties:** Being *proved semantically equivalent*, being *proved optimal under a cost model*, and *measuring faster on a specific physical CPU* are three separate facts—none implies the others.
+
+### Unconditional Fallback Guarantee
+
+Whenever replacement soundness cannot be formally established within budget, the compiler retains the previous verified plan or the original scalar baseline. An optimizer `Unknown` never relaxes language type/safety checks, and no legal Flurry program may ever depend on an external posterior rule package merely to compile.

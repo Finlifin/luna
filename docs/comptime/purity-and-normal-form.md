@@ -1,95 +1,226 @@
-# Comptime 函数、纯性与范式
+# Comptime Functions, Purity, and Normal Forms
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/comptime/purity-and-normal-form.md)
 
-编译时函数用普通的计算步骤产生编译器需要的结果。结果可以是数值，也可以是类型；它何时能被算出，取决于输入何时具备。
+## Overview
 
-`pure` 表达的是结果对输入的依赖承诺。它不改变函数的执行阶段，也不保证计算一定终止。
+Compile-time functions (`comptime fn`) use ordinary imperative and functional computation to produce values and types needed by the compiler. When a given call evaluates depends on when its required inputs become concrete—not on a separate, restricted expression sub-language.
 
-## 语法
+This chapter specifies three closely linked pillars of Flurry's compile-time function model:
 
-以下复用[全局语法](../grammar/syntax)中的 `parameter`、`result`、`clauses`、`expr` 和 `block`。
+1. **Stage-typed `comptime` functions and `comptime` parameters**, which separate compile-time execution from runtime execution while enabling staged specialization of runtime functions.
+2. **The `pure` commitment on `comptime` functions**, which declares deterministic input-to-output dependence for result reuse without altering execution stage or guaranteeing termination.
+3. **Normal-form head definitions (`pure comptime fn Head<...> -> Type`)**, whose applications preserve nominal head identity and explicit arguments instead of unfolding their function bodies into structural aliases.
+
+---
+
+## Syntax
+
+Non-terminals `parameter`, `result`, `clauses`, `expr`, and `block` reuse the [Global Grammar](../grammar/syntax).
 
 ```text
-comptime_function -> pure? comptime fn id(parameter*) (-> result)? clauses? (block | (= expr))
-normal_form_head_def -> pure comptime fn id<parameter*> (-> result)? clauses? (block | (= expr))
+comptime_function            -> pure? comptime fn id(parameter*) (-> result)? clauses? (block | (= expr))
+normal_form_head_def         -> pure comptime fn id<parameter*> (-> result)? clauses? (block | (= expr))
 normal_form_head_application -> expr<argument*>
-comptime_parameter -> comptime parameter
-optional_decl_clause -> .id : expr = expr
-defer_expr -> defer expr
+comptime_parameter           -> comptime parameter
+optional_decl_clause         -> .id : expr = expr
+defer_expr                   -> defer expr
 ```
 
-普通函数的参数可以单独标为 comptime；这不等于将整个函数声明为 comptime。
+Syntactic distinctions to note:
 
-## 正式定义
+- **Angle brackets in definitions:** In Flurry, `<...>` in a function declaration belongs *exclusively* to normal-form head definitions (`pure comptime fn Name<...> -> Type`). Ordinary generic functions, structs, enums, and traits declare type and value parameters in `where` clauses.
+- **Individual `comptime` parameters:** Prefixing a parameter of an ordinary runtime function with `comptime` requires a compile-time argument for that parameter without converting the whole function into a `comptime fn`.
+- **Optional clause parameters:** Optional parameters take the form `.id: Type = default_expr`; the `= default_expr` initializer is always mandatory.
 
-### Comptime 函数与 comptime 参数
+---
 
-comptime 函数在编译时执行。函数中的运算必须在相应阶段可用；不能通过给 runtime 函数传入常量，绕过函数本身的阶段要求。
+## Normative Semantics
 
-普通 runtime 函数可以接收 comptime 参数。具体输入用于实例化；运行时调用相应实例时不再传递这些参数，其余参数与函数体中的 runtime 工作保留。
+### `comptime` Functions and `comptime` Parameters
 
-comptime 函数的定义采用 loose 检查强度，但仍经过 normalization；其输入确定后的调用完成相应 instantiation 与执行。
+1. **Dedicated execution stage:** A `comptime fn` executes exclusively at compile time. Every operation inside its body must be valid in the `comptime` stage (for instance, pointer types `*T` and `.ref`/`.*` are rejected, and runtime-only functions cannot be invoked). Passing compile-time constants to an ordinary `runtime` function never circumvents the callee's stage requirement.
+2. **Staged runtime functions:** An ordinary `runtime` function may accept one or more `comptime` parameters. Concrete values for those parameters drive instantiation (such as selecting `inline if` branches or unrolling `inline for` loops). In the generated runtime instance, `comptime` parameters are erased from the runtime calling convention while remaining parameters and residual runtime operations are preserved.
+3. **Two-phase checking:** A `comptime fn` body is checked under the `loose` regime during `normalization`, and undergoes concrete `instantiation` and execution once its arguments are supplied.
 
-### Pure 承诺
+### The `pure` Commitment on `comptime` Functions
 
-`pure comptime fn` 的 pure 是开发者提供的可信承诺，编译器不验证函数实现是否确实纯。使用者必须保证参与结果复用的输入足以决定对应结果，不能把未表达的可变环境依赖隐藏在 pure 承诺后面。
+Prefixing a compile-time function with `pure` (`pure comptime fn`) establishes an **author-supplied trust commitment** about result reproducibility:
 
-这一承诺与 PTC 的逻辑命题不同。编译器信任函数的纯性标记，不等于允许用户向 PTC 添加任意逻辑公理。
+- **What `pure` promises:** The declared inputs participating in result reuse completely determine the returned result. The implementation must not hide undeclared mutable environmental dependencies behind a `pure` marker.
+- **Not compiler-verified:** Unlike runtime purity tiers (`P0`–`P5`, checked by the compiler's runtime purity analyzer), `pure` on a `comptime fn` is a trusted contract provided by the developer; the compiler does not prove the body pure.
+- **Distinct from PTC logic:** Trusting a function's `pure` marker permits query-level result reuse when inputs match; it never allows users to inject arbitrary axioms into PTC.
+- **Not a universal requirement:** `comptime` functions are **not** required in general to be `pure`, total, or terminating. Compile-time code may emit programmatic diagnostics or interact with permitted compile-time facilities; whether a computation is eligible for memoization cannot be inferred merely from the fact that it runs at compile time.
 
-comptime 函数并不普遍要求 pure、终止或全定义。编译时计算可以产生程序化诊断；这些操作是否适合复用，不能仅由“发生于编译时”推断。
+| Property | Guaranteed by `pure comptime fn`? | Notes |
+|---|---|---|
+| Executes at `comptime` | Yes | Determined by `comptime fn`, not by `pure`. |
+| Result determined by cacheable inputs | Assumed (author commitment) | Compiler trusts the annotation for query reuse. |
+| Termination / totality | **No** | General recursion is allowed; resource budgets bound execution. |
+| Permission to unfold normal-form head | **No** | Normal-form opacity is invariant regardless of `pure`. |
+| Adds logical axioms to PTC | **No** | PTC accepts only well-formed propositional contracts. |
 
-### 范式头与子句参数
+### Normal-Form Heads, Opacity, and Clause Parameters
 
-范式应用保留头与实参，不通过展开头的函数体化简为返回表达式。类型也可以作为输入或结果；返回类型的定义使用类型命名风格。pure 承诺不授予展开范式的许可。
+Normal-form head definitions (`pure comptime fn Head<...> -> Type`) are the foundation of Flurry's nominal type constructors and opaque type-level applications.
 
-普通 comptime 函数调用具有执行语义：输入具备时执行函数体，取得返回值。范式的尖括号应用与普通调用遵守不同规则；输入全部已知，也不会使范式应用自动变成普通执行。
+1. **Strict head opacity:** A normal-form application `Head<arg1, arg2, ...>` preserves its head identity (`Head`) and evaluated argument values. The compiler **never** unfolds `Head`'s body to simplify `Head<T>` into its return expression. Even when every argument is concrete and `Head` is marked `pure`, angle-bracket application does **not** collapse into ordinary function evaluation.
+2. **Naming convention:** Normal-form heads returning `Type` follow `PascalCase` type naming conventions.
+3. **Contrast with ordinary `comptime` calls:** Calling an ordinary `comptime fn` with parentheses `f(args)` has execution semantics—when inputs are ready, the compiler executes the body and yields the returned value. Angle-bracket application `Head<args>` follows normal-form identity semantics instead.
+4. **Transparency of `typealias`:** A `typealias` introduces another name for its target without changing identity. If `typealias Alias = Identity<i32>`, resolving `Alias` yields `Identity<i32>` with its head intact—it never unfolds `Identity`'s body to `i32`.
+5. **Real expression arguments:** Arguments inside `<...>` are real typed Flurry expressions checked and evaluated under normal stage rules, never raw token substitutions.
+6. **Uniform comptime-value parameters (no special-case NF slots):** Every normal-form parameter receives an ordinary `comptime` value matching its declared type:
+   - `meta.List<Type>` and `meta.List<bool>` obey the exact same parameter binding, type checking, evaluation, substitution, and identity rules; holding `Type` elements does **not** make a parameter a special-case NF category.
+   - Earlier `Type` parameters can determine the element type of subsequent list or dependent parameters, and each element is checked against the substituted element type.
+   - Built-in `Tuple` (`pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin`) follows this exact generic mechanism. Its name and compiler layout view never bypass standard parameter binding, value checking, or normal-form head identity.
+7. **Clause parameters vs. macro expansion:** Parameterization on functions, structs, enums, and traits is expressed with `where` clauses. The compiler validates operations at definition time using clause constraints and substitutes concrete inputs at instantiation; clauses never license textual body duplication that skips definition-site checking.
 
-typealias 只为目标提供另一个名字。目标为范式应用时，别名指向该应用，不改变其头与实参，也不使它展开。
+### Comparing Ordinary `comptime fn` Calls vs. Normal-Form Head Applications
 
-函数、类型及相关定义中的参数化内容以子句参数表达。编译器在定义端依据其约束检查操作，在实例化端代入具体输入。它不是把函数体先复制出来、再完全放弃定义端检查的许可。
+Because both forms start with `pure comptime fn` and may return `Type`, their semantic differences are fundamental and worth contrasting side by side:
 
-范式头的尖括号调用采用真实表达式参数，不能把它当作纯词法替换。
-
-范式参数按其声明类型接收普通 comptime 值。`meta.List<Type>` 与
-`meta.List<bool>` 都遵循这条规则；列表中装的是类型，不会使该参数变成一种
-特殊的 NF 参数。前面的 Type 输入可以决定后续列表的元素类型，代入后仍按
-实际元素类型检查每个值。Tuple 的类型列表输入也不例外，不能因它的名称或
-编译器提供的布局视图而绕过普通参数绑定、值检查和范式身份规则。
-
-### 可选子句参数默认值
-
-可选子句参数的默认值在 normalization 中直接执行，不要求该表达式纯。需要延迟时由 `defer` 包裹；不能仅因默认值依赖未知输入而静默改变这条规则。
-
-[runtime 可选参数](../functions/parameters.md)的默认计算要求 P3 稳定观测和合法入口下有限完成；这一要求不覆盖本节的 comptime 默认计算。
-
-调用点元数据通过独立的 implicit 参数机制传入，不用可选子句默认值代替。默认表达式的合法名称仍由参数与作用域规则决定；defer 不创造可见性。
-
-有括号边界的参数列表中，默认值可以直接使用结构构造表达式。前面的值参数也能决定后续默认值的类型；依赖未知输入的计算需要显式 `defer`：
+| Property | Ordinary Call `f(args)` | Normal-Form Application `Head<args>` |
+|---|---|---|
+| Declaration syntax | `pure? comptime fn f(params) -> R { ... }` | `pure comptime fn Head<params> -> Type { ... }` |
+| Evaluation when inputs are concrete | Executes `f`'s body and returns the computed value (which may be a `Type`). | **Never** unfolds `Head`'s body; preserves `(Head, evaluated_args)` as a nominal normal form. |
+| Type equality | Two calls returning `i32` both equal `i32`. | `Head<i32>` equals `Head<i32>` only; `Head<i32> != i32` even if `Head`'s body returns `i32`. |
+| Effect of `typealias A = ...` | Aliases the returned `Type` value. | Aliases the preserved `Head<args>` application without unfolding `Head`. |
+| Pattern matching (`inline if T is ...`) | Matches against the returned `Type`'s structure. | Matches against `Head` declaration identity and explicit arguments (`Head<X, Y>`). |
+| Role of `pure` | Author trust commitment permitting memoization across identical inputs. | Required syntactically on normal-form heads; does **not** grant permission to unfold the body. |
 
 ```flurry
-struct Config where enabled: bool { flag: bool }
+-- 1. Normal-form head: preserves opaque head identity `Wrapper<i32>`.
+pure comptime fn Wrapper<T: Type> -> Type {
+    T
+}
+
+-- 2. Ordinary comptime function returning `Type`: executes its body to yield `i32`.
+pure comptime fn unwrap_or_i32(comptime use_u64: bool) -> Type {
+    if use_u64 { u64 } else { i32 }
+}
+
+typealias OpaqueInt = Wrapper<i32>;
+typealias PlainInt = unwrap_or_i32(false);
+
+fn accept_plain(x: i32) -> PlainInt {
+    -- Valid: `unwrap_or_i32(false)` executed and produced `i32`.
+    x
+}
+
+-- Rejected: `Wrapper<i32>` is an opaque normal-form head, NOT equal to `i32`.
+-- fn reject_opaque(x: i32) -> OpaqueInt {
+--     x
+-- }
+```
+
+### Uniform Normal-Form Parameters: `meta.List<Type>` and Dependent Lists
+
+Normal-form parameters receive ordinary `comptime` values strictly according to their declared parameter types—never special-cased compiler parameter slots. When an earlier `Type` parameter governs a later list parameter, each element is checked against the substituted element type:
+
+```flurry
+pure comptime fn TaggedList<Elem: Type, values: meta.List<Elem>> -> Type {
+    Elem
+}
+
+typealias BoolFlags = TaggedList<bool, [true, false, true]>;
+typealias TypeRow = TaggedList<Type, [u8, u16, u32]>;
+
+-- Rejected: element `1` does not match `Elem = bool`.
+-- typealias BadFlags = TaggedList<bool, [true, 1]>;
+```
+
+`BoolFlags` and `TypeRow` pass through the exact same parameter binding, value checking, substitution, and normal-form identity machinery. `meta.List<Type>` is simply `meta.List<Elem>` instantiated at `Elem = Type`—it is never given bespoke parsing, special NF slots, or privileged identity rules. Built-in `Tuple` (`pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin`) follows this exact universal mechanism.
+
+### Optional Clause Parameter Defaults
+
+Optional clause parameters (`.name: T = default_expr`) obey a deliberate evaluation rule distinct from runtime optional parameters:
+
+1. **Eager normalization by default:** An optional clause parameter's default expression executes directly during `normalization` and is **not** required to be `pure`.
+2. **Explicit deferral with `defer`:** When a default expression depends on earlier parameters whose values are not known until application/instantiation time, it **must** be wrapped explicitly in `defer`. Depending on an unknown earlier parameter does not silently defer the default without `defer`.
+3. **Contrast with runtime optional parameters:** Runtime optional parameters require `P3` stable observation and finite completion on valid entry (see [Parameters](../functions/parameters.md)). That runtime rule does not override this section's `comptime` default evaluation rule.
+4. **Call-site metadata separation:** Call-site metadata (source location, caller context) is passed through the separate `implicit` parameter mechanism rather than simulated with optional clause defaults.
+5. **Lexical scoping:** Name resolution inside a default expression follows standard parameter and lexical scope rules; `defer` never grants extra visibility.
+6. **Dependent defaults inside parenthesized/bracketed parameter lists:** Within delimited parameter lists, default expressions may directly construct aggregates, and earlier value parameters may determine the type of later defaults:
+
+```flurry
+struct Config where enabled: bool {
+    flag: bool,
+}
 
 pure comptime fn Packet<
     .enabled: bool = true,
     .value: Config<enabled> = defer Config<enabled> { flag: enabled }
-> -> Type { bool }
+> -> Type {
+    bool
+}
 
 typealias DefaultPacket = Packet<>;
 typealias DisabledPacket = Packet<.enabled = false>;
 typealias OverridePacket = Packet<.value = Config<true> { flag: false }>;
 ```
 
-默认值读取本次应用中前面参数的实际值；显式提供 `value` 时不执行它的默认构造。默认路径与显式路径都必须满足对应的 `Config<enabled>` 实例身份。`Packet` 本身仍保留范式头，不执行函数体来取得 `bool`。
+Trace of the three applications above:
 
+- `Packet<>` uses `.enabled = true`, then evaluates the deferred default `Config<true> { flag: true }`.
+- `Packet<.enabled = false>` binds `.enabled = false`, then evaluates the deferred default `Config<false> { flag: false }`, matching the concrete type `Config<false>`.
+- `Packet<.value = Config<true> { flag: false }>` supplies `.value` explicitly, so the default constructor for `.value` is **never executed**; both explicit and default paths must still satisfy the concrete `Config<enabled>` instance identity.
+- In all three cases, `Packet<...>` retains its normal-form head `Packet` and does **not** unfold its body to `bool`.
 
-### 资源失败
+#### Rejected Dependent Default and Override Patterns
 
-允许一般编译时计算，不意味着保证其终止。工具链可以对 interpretation 和 invocation 使用不同预算；必需求值因预算耗尽而失败时，编译不能依靠尚未得到的结果继续生成实例。
+```flurry
+-- Rejected: explicit `.value` has type `Config<true>`, which does not match
+-- the substituted parameter type `Config<false>` when `.enabled = false`.
+-- typealias BadMismatch = Packet<
+--     .enabled = false,
+--     .value = Config<true> { flag: true }
+-- >;
 
-## 常见示例
+-- Rejected: optional clause parameter `.flag: bool` without `= default` is invalid;
+-- optional parameters always require an explicit default expression.
+-- pure comptime fn MissingDefault<.flag: bool> -> Type { bool }
+```
 
-### 返回一个编译时值
+#### Evaluation Rules Summary for Optional Clause Defaults
+
+| Default Expression Kind | Wrapped in `defer`? | When Evaluated | Purity Required? |
+|---|---|---|---|
+| Independent expression (e.g., `true`, `compute_default()`) | No | Directly during `normalization` | **No** |
+| Depends on earlier parameters (e.g., `Config<enabled> { flag: enabled }`) | **Yes** (mandatory) | Upon application/instantiation, only if caller omits that parameter | **No** |
+| Explicitly overridden by caller | Either | **Never evaluated** for that application | N/A |
+| Runtime optional parameter default (for comparison) | N/A | Runtime entry (requires `P3` stable observation & finite completion) | `P3` |
+
+### Resource Budgets and Failure
+
+Because general `comptime` computation permits arbitrary recursion, termination is not guaranteed. Toolchains may enforce distinct resource budgets for comptime interpretation and comptime invocation. Whenever a required evaluation exhausts its budget, compilation must fail cleanly with a diagnostic; the compiler may never continue generating instances from an incomplete or fabricated result.
+
+```flurry
+-- `pure` commits that the result depends solely on `n`; it does NOT prove termination.
+pure comptime fn collatz_steps(n: Integer) -> Integer {
+    var cur = n;
+    var steps: Integer = 0;
+    while cur > 1 {
+        if cur % 2 == 0 {
+            cur = cur / 2;
+        } else {
+            cur = cur * 3 + 1;
+        }
+        steps = steps + 1;
+    }
+    steps
+}
+
+-- Terminates within budget:
+const SMALL_STEPS = collatz_steps(27);
+```
+
+If an input causes a `comptime` function—even one marked `pure`—to loop indefinitely or exceed the step/memory budget, compilation aborts with a budget-exhaustion diagnostic and never caches a partial result or falls back to runtime execution.
+
+---
+
+## Common Examples
+
+### Pure Compile-Time Value Function
 
 ```flurry
 pure comptime fn square(value: Integer) -> Integer {
@@ -99,9 +230,9 @@ pure comptime fn square(value: Integer) -> Integer {
 const AREA = square(12);
 ```
 
-`AREA` 的初始化计算得到 144。pure 描述调用的依赖承诺；乘法和函数调用仍需实际完成。
+`AREA` initializes to `144`. The `pure` annotation commits that `square`'s output depends solely on `value`, enabling memoization across repeated calls with equal inputs while still actually performing the multiplication when uncached.
 
-### 保留类型范式
+### Preserving Normal-Form Type Identity
 
 ```flurry
 pure comptime fn Identity<T: Type> -> Type {
@@ -115,9 +246,18 @@ fn keep_element(value: Element) -> Element {
 }
 ```
 
-Element 指向 Identity<i32>。keep_element 接收并交付同一类型的值，所需关系由签名直接给出。Identity 的函数体返回 T，并不使 Element 成为 i32 的别名；不能据此用 i32 的值或操作满足 Element 的要求。普通调用执行后取得类型值的示例见[返回类型值的函数](../functions/comptime_fn.md#返回类型值的函数)。
+`Element` resolves to the normal-form application `Identity<i32>`. `keep_element` accepts and returns `Element` using the identity relationship declared in its signature. Even though `Identity`'s body returns `T`, `Element` is **not** equal to `i32`:
 
-### 普通函数接收编译时参数
+```flurry
+-- Rejected: `Identity<i32>` does not unfold to `i32`.
+-- fn bad_coerce(x: i32) -> Element {
+--     x
+-- }
+```
+
+For ordinary parenthesized `comptime fn` calls that *do* execute their body to return a computed `Type` value, see [Parameter Stages and Clauses](../functions/comptime_fn.md).
+
+### Runtime Function Parameterized by a `comptime` Parameter
 
 ```flurry
 fn choose(comptime left_side: bool, left: i32, right: i32) -> i32 {
@@ -129,61 +269,123 @@ fn choose(comptime left_side: bool, left: i32, right: i32) -> i32 {
 }
 ```
 
-生成的实例保留普通参数与返回值。comptime 参数决定分支，不把函数整体转成编译时函数。
+Instantiating `choose(true, a, b)` erases `left_side` and produces a runtime function `(i32, i32) -> i32` returning its first argument. Having a `comptime` parameter does not convert `choose` into a `comptime fn`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Normal-Form Application with Named `meta.List<Type>` Arguments
 
-| 对照语言 | 对应机制与差异 |
+When an existing `meta.List<Type>` value is already in hand, pass it directly via named assignment (such as `Tuple<.Es = Es>`) rather than spreading and re-collecting (`Tuple<...Es>`) unless element-wise splicing or concatenation is specifically required:
+
+```flurry
+pure comptime fn RecordRow<...Fields: meta.List<Type>> -> Type {
+    Tuple<.Es = Fields>
+}
+
+pure comptime fn wrap_pair() -> Type {
+    let fields: meta.List<Type> = [u32, bool];
+    RecordRow<.Fields = fields>
+}
+```
+
+Both `RecordRow` and `Tuple` bind `Fields`/`Es` as ordinary `meta.List<Type>` comptime values under the same universal rules.
+
+---
+
+## Design Comparison Across Systems Languages
+
+| Language | Comparable Mechanism and Key Architectural Difference |
 |---|---|
-| Rust | `const fn` 的函数体受常量表达式规则限制；Flurry comptime 的 pure 是另外的可信承诺。[Rust const fn](https://doc.rust-lang.org/reference/const_eval.html#const-functions) |
-| Zig | 同一普通函数可由 comptime 调用解释执行；Flurry 显式区分 comptime 函数与 runtime 函数。[Zig 编译时表达式](https://ziglang.org/documentation/master/#Compile-Time-Expressions) |
-| C11 | 无对等的返回类型的编译时函数；实际可用 typedef、宏或外部生成器组织类型。[C11 草案 §6.7.8、§6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) |
-| C++ | 类型计算可用别名模板及模板中的类型成员；Flurry 的编译时函数可以返回 Type 值。[C++ 别名模板](https://eel.is/c++draft/temp.alias) |
+| Rust | `const fn` bodies are constrained to constant-expression rules verified by the compiler; Flurry's `pure` on `comptime fn` is an explicit author trust commitment for memoization, separate from execution stage. ([Rust `const fn`](https://doc.rust-lang.org/reference/const_eval.html#const-functions)) |
+| Zig | Ordinary functions can be invoked at compile time via `comptime` calls; Flurry explicitly separates `comptime fn` from `runtime` `fn` and adds opaque normal-form heads. ([Zig Compile-Time Expressions](https://ziglang.org/documentation/master/#Compile-Time-Expressions)) |
+| C11 | Lacks type-returning compile-time functions; type construction relies on `typedef`, macros, or external code generators. ([C11 Draft §6.7.8, §6.10](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)) |
+| C++ | Type computations use alias templates and member types inside templates; Flurry's `comptime` functions return first-class `Type` values and preserve normal-form heads explicitly. ([C++ Alias Templates](https://eel.is/c++draft/temp.alias)) |
 
-## 运行时实现设计引导
+---
 
-1. 对普通函数的具体实例，从运行时参数表中去掉 comptime 输入。
-2. 保留剩余参数的传递、返回值与必要的 runtime 操作。
-3. 若编译时函数结果被运行时使用，按目标类型的 [Splice 规则](./quoting-and-splicing.md)处理，而不是默认任意结果都能直接放入常量区。
+## Runtime Implementation Guidelines
 
-不变量：运行时不调用 comptime engine 来补算已经要求确定的子句参数。函数的运行时代价来自实例，不由 pure 标记直接给出。
+1. **Erase `comptime` inputs:** Concrete runtime instances omit `comptime` parameters from their runtime ABI parameter list.
+2. **Preserve runtime signatures and work:** Remaining runtime parameters, return values, and residual runtime operations execute normally.
+3. **Cross-stage delivery via `Splice`:** When a `comptime` function's result enters runtime data flow, handle it according to the target type's [Splice contract](./quoting-and-splicing.md) rather than assuming arbitrary compile-time values can be dropped directly into static read-only memory.
 
-## 编译器实现引导
+### Runtime Invariants
 
-### 范式的保留
+- Target executables never invoke the `comptime` engine at runtime to finish computing required clause arguments.
+- The runtime performance cost of a function comes solely from its compiled runtime instance, never directly from a `pure` marker on a `comptime` helper.
 
-1. 识别范式应用，保存头的身份与实参；实参自身按各自表达式的规则检查和处理。
-2. 在 normalized IR 中保留该应用，不将头的函数体代入，也不因实参具体化而执行头来替换应用。
-3. 消解 alias 时取得它指向的目标；目标是范式应用就保留该项。
-4. 类型检查、模式匹配和实现选择使用保留项及已有契约，不从头的函数体提取额外等式。
+---
 
-例如 Identity<T> 与 T 在 normalized IR 中没有由函数体建立的关系。既不能把两项合并，也不能把 T 的操作能力无条件赋给 Identity<T>。此限制与 pure 调用的结果缓存无关。
+## Compiler Implementation Guidelines
 
-### 函数执行
+### Preserving Normal Forms
 
-以下步骤针对普通函数调用；范式应用按前节保留。
+1. Recognize normal-form head applications (`Head<args>`) and record the head's declaration identity alongside its arguments; type-check and evaluate each argument expression according to normal rules.
+2. Keep the application intact in normalized IR. Never inline or substitute `Head`'s body, even when all arguments are concrete values.
+3. When resolving a `typealias`, unwrap to its target; if the target is a normal-form application, preserve it unchanged.
+4. Type equality, pattern matching, and trait implementation resolution consult the preserved head, explicit arguments, and declared contracts—never ad-hoc equations extracted from the head's body.
 
-1. normalization 检查函数签名、可确定的表达式及相应契约，保留对未知输入的依赖。
-2. 独立 comptime 函数降为 engine 字节码；将输入、返回值和诊断信息连接到 query 图。
-3. 调用时绑定 comptime 输入，执行字节码，取得结果或失败。
-4. 对普通 runtime 函数，绑定 comptime 参数后输出其 runtime 实例，不执行仍需 runtime 参数的主体。
+Consequently, `Identity<T>` and `T` share no implicit equality in normalized IR: the compiler neither merges them nor transfers `T`'s methods or traits onto `Identity<T>`. This opacity rule is entirely independent of whether `pure` call results are cached.
 
-两种执行载体及其语义一致性见[两阶段检查](./normalization-and-instantiation.md#两种执行载体)。
+### Ordinary Function Execution
 
-### 结果复用与 Eq/Hash
+For parenthesized `comptime fn` calls (distinct from preserved normal-form applications):
 
-参与 query 缓存的编译时值，其类型需要 comptime 相的 Eq 和 Hash。缓存设计至少须满足：
+1. During `normalization`, check the function signature, immediately evaluable expressions, and contracts, retaining dependencies on unknown inputs.
+2. Lower standalone `comptime` functions to engine bytecode and wire their inputs, results, and diagnostics into the query graph.
+3. On invocation, bind concrete `comptime` inputs, run the bytecode VM, and return either the resulting value or a structured failure.
+4. For ordinary `runtime` functions with `comptime` parameters, bind the `comptime` inputs and emit the specialized runtime instance without attempting to execute body operations that depend on runtime parameters.
 
-1. 查询身份和输入依赖足以区分所缓存的计算。
-2. Hash 只定位可能命中的条目；发生碰撞时继续按 Eq 判断。
-3. 输入相等必须与被复用结果的含义兼容，不能复用一个实际上能区分这两个输入的计算。
-4. 形成键时执行 Eq/Hash 不能递归要求同一个尚未形成的键；实现应给它们提供相应的特殊处理入口。
-5. pure 承诺不免除诊断、依赖失效与输入绑定的正确管理。
+For the shared semantics of comptime interpretation and invocation, see [Normalization and Instantiation: Two Execution Backends](./normalization-and-instantiation.md#two-execution-backends-with-identical-semantics).
 
-这是一组实现不变量，不规定所有 query 都使用同一物理键格式。包含不纯执行的 query 不能仅凭其函数结果可比较就整体缓存；否则可能丢失必要的求值或诊断。
+### Result Reuse, `ComptimeEq`, and `ComptimeHash`
 
-### 预算与失败路径
+Compile-time values participating in query memoization must have comptime-phase equality and hashing (`meta.ComptimeEq` / `meta.ComptimeHash`). Every query cache must maintain five invariants:
 
-执行器至少区分输入未具备、程序化编译错误和资源耗尽。前者可以依合法的延迟边界等待；后两者不能作为成功结果进入缓存。结果处理与诊断恢复不得把一次失败变成 runtime 回退。
+1. **Sufficient key discrimination:** Query identity and recorded input dependencies must distinguish every distinct cached computation.
+2. **Collision safety:** `hash` locates candidate entries only; collisions must always be resolved with `eq`.
+3. **Semantic compatibility:** Key equality must imply observational equivalence for the cached query—never reuse a cached result across two inputs that the computation can distinguish.
+4. **Non-reentrant key formation:** Executing `eq` or `hash` to form a cache key must not recursively demand the same unformed key; implementations provide dedicated internal entry points for key comparison.
+5. **Complete invalidation and diagnostics:** A `pure` annotation never waives diagnostic replay, dependency invalidation, or accurate input-binding tracking.
 
-字节码执行代价由实际执行步骤决定；存在一般递归时不能给出统一的有限上界。Eq/Hash 的执行代价也要计入预算，不能假设键形成总是常数时间。
+These are architectural invariants rather than a mandate for a single physical key layout. Queries containing impure steps cannot be cached globally merely because their return type implements equality and hashing; doing so would suppress required side effects or diagnostics.
+
+#### Query Lookup Flow and Failure Classification
+
+```text
+lookup_or_eval_pure_query(query_id, args):
+    -- 1. Build cache key via non-reentrant ComptimeHash (charged to budget).
+    h = internal_comptime_hash(query_id, args)
+
+    -- 2. Probe bucket and resolve any hash collision via internal ComptimeEq.
+    for entry in cache.bucket(h):
+        if internal_comptime_eq(entry.key, (query_id, args)):
+            replay_diagnostics(entry.diagnostics)
+            return entry.result
+
+    -- 3. Cache miss: execute comptime invocation under execution budget.
+    outcome = invoke_comptime(query_id, args)
+    match outcome:
+        Success(val, diags) =>
+            cache.insert(h, (query_id, args), val, diags)
+            return Success(val, diags)
+        WaitingForInput(dep) =>
+            -- Never cache incomplete waiting states as final results.
+            return WaitingForInput(dep)
+        CompileError(err) | BudgetExhausted(err) =>
+            -- Never poison the cache with a fabricated success.
+            return Failure(err)
+```
+
+Notice two critical safeguards in this lookup protocol:
+
+- **Impure queries bypass global memoization:** A `comptime fn` without `pure` (or a query whose execution invokes an impure helper) does not share results via `lookup_or_eval_pure_query`, ensuring required diagnostics and compile-time effects are never silently dropped.
+- **Budget accounting includes key operations:** User-defined `ComptimeHash` and `ComptimeEq` implementations execute arbitrary compile-time code and therefore draw from the same invocation budget as the query body itself.
+
+### Budgets and Failure Paths
+
+The executor must distinguish three non-success outcomes:
+
+1. **Input not yet available:** May legitimately wait behind a permitted deferral boundary.
+2. **Programmatic compile error:** Must fail compilation and never enter the cache as a valid result.
+3. **Resource budget exhaustion:** Must fail compilation with diagnostic context and never enter the cache or fall back to runtime execution.
+
+Bytecode execution cost scales with executed steps and has no uniform static upper bound in the presence of general recursion. Time spent computing `eq` and `hash` for cache keys must also be charged against execution budgets rather than assumed $O(1)$.

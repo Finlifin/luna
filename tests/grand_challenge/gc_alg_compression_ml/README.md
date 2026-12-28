@@ -240,3 +240,17 @@ F13 优化属性受[已知诊断](../../../issues/gc-wavelet-pipeline/README.md)
 近零参考向量取 10⁻¹² 为分母下限。另测远距离簇确实经过多极到局部平移、空集、重合和非法输入。
 三分配器与编译期参考对照双体解析值 1020。误差限只覆盖测试输入和相应开角。
 [F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+
+## 参考来源
+
+- **ALG-081**：Jarosław Duda, *Asymmetric Numeral Systems* (2009/2014)；Fabian Giesen, *Interleaved Entropy Coders* (2014)。
+- **ALG-082**：Jacob Ziv & Abraham Lempel (1977)；Jarosław Duda (tANS, 2014)；块架构受 Yann Collet 的 Zstandard / FSE ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)) 启发。
+- **ALG-083**：John G. Cleary & Ian H. Witten (PPM, 1984)；Alistair Moffat (PPMC, 1990)；Paul G. Howard (PPMD, PhD thesis, Brown 1993)；Ian H. Witten, Radford M. Neal & John G. Cleary (*CACM* 1987)。
+- **ALG-084**：Vincent A. Traag, Ludo Waltman & Nees Jan van Eck, *From Louvain to Leiden: Guaranteeing Well-Connected Communities* (*Scientific Reports* 2019)；V. A. Traag, P. Van Dooren & Y. Nesterov (CPM, *Phys. Rev. E* 2011)。
+- **ALG-085**：George Karypis & Vipin Kumar (*SIAM J. Sci. Comput.* 1998，METIS)；Charles M. Fiduccia & Robert M. Mattheyses (DAC 1982)。
+- **ALG-086**：Andrew J. Viterbi (1967)；Leonard E. Baum et al. (1970)；John Lafferty, Andrew McCallum & Fernando Pereira (CRF, ICML 2001)；Dong C. Liu & Jorge Nocedal (L-BFGS, *Math. Program.* 1989)。
+- **ALG-087**：Vladimir Kolmogorov, *Convergent Tree-Reweighted Message Passing for Energy Minimization* (*IEEE TPAMI* 2006)。
+- **ALG-088**：Roy Jonker & Anton Volgenant (*Computing* 1987)；Richard Sinkhorn & Paul Knopp (1967)；Marco Cuturi (NeurIPS 2013)；Gabriel Peyré & Marco Cuturi, *Computational Optimal Transport* (2019)。
+- **ALG-089**：Yury A. Malkov & Dmitry A. Yashunin, *Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs* (*IEEE TPAMI* 2020)。
+- **ALG-090**：Leslie Greengard & Vladimir Rokhlin (FMM, *J. Comput. Phys.* 1987)；Josh Barnes & Piet Hut (*Nature* 1986)；Guy M. Morton (1966)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

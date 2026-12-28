@@ -1,14 +1,18 @@
-# Proposal 0014 — Matching μ-Logic 编译期证明框架
+# Proposal 0014 — Compile-Time Proof Framework Based on Matching μ-Logic
 
-2026-12-20 · **已批准进入阶段 A（纯用户态库独立重放内核与参考检查器）** · 面向普通用户态 Flurry 包（[packages/mml](../../packages/mml/README.md)）的编译期与运行期证明检查框架，无编译器改动、无 sysroot 特权。本文提出架构和验收条件，尚未变更语言规范。
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/proposal/0014-comptime-matching-mu-logic.md)
 
-**提议**　在 Flurry 中用普通编译期函数定义形式语言、操作语义和证明策略。将一次证明构造的结果编译成有限的推导指令，由独立的小内核执行。执行完成时，内核应能回答“在这些前提下，是否确实推出了指定命题”。对于程序验证，由编译器另行核对命题、前提和实例是否对应本次交付。
+2026-12-20 · **Approved for Stage A (Pure User-Space Standalone Replay Kernel and Reference Checker)** · Compile-time and runtime proof-checking framework for ordinary user-space Flurry packages ([packages/mml](../../packages/mml/README.md)), requiring zero compiler modifications and zero sysroot privileges. This document defines the architecture, trust boundaries, and staged acceptance criteria; it does not alter the language specification.
 
-**复审决定**　冻结第 1 轮修订的职责与可信边界。阶段 A 实现全局正片段的独立重放与离线参考检查器。V3 的翻译假设及后续验收条件保持显式，批准范围不含 B–D 的交付。第 8 节保留 R1–R6 的决策依据。
+**Proposal.** Define formal languages, operational semantics, and proof-search strategies directly in Flurry using ordinary compile-time functions. Compile the output of proof construction into a finite sequence of derivation instructions executed by a small, independent replay kernel. Upon completion, the kernel answers a single precise question: *"Given these exact premises, does this derivation legitimately establish the specified proposition?"* For program verification, the compiler separately enforces that the proposition, premises, and monomorphized instance match the artifact being delivered.
 
-## 1. 从一条能执行的证明开始
+**Review Decision.** Round 1 responsibilities and trust boundaries are frozen as specified below. Stage A delivers standalone replay for the global positive fragment together with an offline reference checker. V3 translation-correctness assumptions and downstream acceptance gates remain explicit; the approved scope excludes Stages B–D delivery. Section 8 preserves the decision rationale for review items R1–R6.
 
-设 $T$ 是一组故障状态，$\operatorname{Pre}(X)$ 是能一步进入 $X$ 的状态集合。取候选上界 $I$。下面是一个带两个前提的定理。
+---
+
+## 1. Starting from an Executable Proof
+
+Let $T$ denote a set of fault states, let $\operatorname{Pre}(X)$ denote the set of states that can transition into $X$ in one step, and let $I$ be a candidate inductive upper bound. Consider the following two-premise reachability theorem:
 
 $$
 T \subseteq I,\quad \operatorname{Pre}(I) \subseteq I
@@ -16,9 +20,9 @@ T \subseteq I,\quad \operatorname{Pre}(I) \subseteq I
 \bigl(\mu X.\,T\cup\operatorname{Pre}(X)\bigr) \subseteq I
 $$
 
-左侧两个前提说明 $I$ 包含故障状态，并且对前驱封闭。因此，任何能在有限步内走到故障的状态都属于 $I$。再证明入口与 $I$ 不相交，才能排除从入口触发故障的执行。
+The two premises on the left state that $I$ contains all fault states and is closed under taking predecessors. By Knaster–Tarski least-fixed-point induction, every state capable of reaching a fault in finitely many steps belongs to $I$. To exclude fault executions starting from a program entry point, one must additionally prove that the entry state is disjoint from $I$.
 
-下面节选自[可执行原型](../../tmp/mml-design/demo.fl)。函数构造一棵含集合变量的模式，外层 μ 绑定由 `Goal` 提供。`prove_reach` 从前提中寻找匹配项并构造证据，`require_proof` 在编译期检查证据。
+The snippet below is excerpted from the [executable prototype](../../tmp/mml-design/demo.fl). The function builds a pattern containing a bound set variable whose enclosing $\mu$ binder is supplied by `Goal`. `prove_reach` searches the premise list for matching inclusions and assembles candidate proof code; `require_proof` invokes the kernel at compile time to verify that evidence.
 
 ```flurry
 pure comptime fn reaches(seed: Pattern) -> Pattern {
@@ -38,18 +42,46 @@ let code = prove_reach(target, region, facts);
 require_proof(goal, facts, code);
 ```
 
-**为什么不能让证明程序自行声明验证成功？** 取两个状态，唯一的边为 $0\to1$，入口为 0，令 $T=I=\{1\}$。此时 $\operatorname{Pre}(I)=\{0\}$，第二个数学前提为假。把它列入前提表，仍能合法推出上面的条件定理。真实程序却一步就能走到故障。即使换成全集作为上界让两个前提都成立，入口分离仍会失败。
+### Why Proof Code Cannot Self-Certify Verification Success
 
-由此得到两条独立要求。内核必须核验逻辑推导，编译器必须掌握任务的来源和全部待证前提。两者可以在同一次编译中完成。
+Consider a two-state transition system with a single edge $0 \to 1$, entry state $0$, and sets $T = I = \{1\}$:
 
-## 2. 两类使用者与三种权限
+1. In this model, $\operatorname{Pre}(I) = \{0\}$, so the second mathematical premise $\operatorname{Pre}(I) \subseteq I$ is **false** ($\{0\} \not\subseteq \{1\}$).
+2. If untrusted proof code is allowed to invent its own premise list and insert $\operatorname{Pre}(I) \subseteq I$ into `facts`, the kernel still legally validates the conditional derivation above — because the logical implication holds whenever its premises hold. Yet the actual program enters a fault in one step ($0 \to 1$).
+3. Conversely, replacing $I$ with the universe $\{0, 1\}$ makes both inductive premises true, but the separate entry-disjointness obligation ($0 \notin I$) fails.
 
-| 使用场景 | 谁提供命题与前提 | 成功意味着什么 |
+This simple model separates two orthogonal responsibilities that must never be conflated:
+- **Logical Soundness (Kernel Responsibility)**: Given an authoritative task (fixed premises and root goal) and candidate derivation bytes, verify that the conclusion follows strictly by valid inference rules.
+- **Task Provenance and Completeness (Compiler Responsibility)**: Derive the authoritative premises, goal formulas, and instance closure directly from the concrete program and its specification, ensuring proof strategies cannot fabricate axioms or omit fault edges.
+
+#### Two-State Diagnostic Comparison
+
+| Transition System | Fault Set $T$ | Candidate Bound $I$ | Entry $e$ | $T \subseteq I$ | $\operatorname{Pre}(I) \subseteq I$ | $e \notin I$ | Outcome |
+|---|---|---|---|---|---|---|---|
+| $0 \to 1$ | $\{1\}$ | $\{1\}$ | $0$ | True | **False** ($\operatorname{Pre}(I)=\{0\}$) | True | Conditional theorem holds logically, but second premise is false in the model |
+| $0 \to 1$ | $\{1\}$ | $\{0, 1\}$ | $0$ | True | True | **False** | Inductive step holds, but entry disjointness fails (fault is reachable) |
+| $0 \to 0$ | $\{1\}$ | $\{1\}$ | $0$ | True | True ($\operatorname{Pre}(I)=\varnothing$) | True | Both inductive premises and entry disjointness hold; fault is unreachable |
+
+Both responsibilities can execute within the same compilation session while preserving a clean boundary between untrusted proof construction and trusted verification.
+
+---
+
+## 2. Two User Profiles and Three Authority Roles
+
+The framework serves two distinct classes of users whose trust requirements differ in who authors the task:
+
+| Usage Profile | Who Supplies Propositions and Premises | What Success Certifies |
 |---|---|---|
-| 数学库、领域理论、独立证明 | 作者选择签名、理论与命题 | 可以公布带完整依赖的条件定理 $\Gamma\vdash\varphi$ |
-| `verified` 程序 | 编译器从具体实例及规格生成任务，策略只能读取 | 该实例的一项指定义务已获证明，交付仍须检查全部依赖 |
+| **Mathematical libraries, domain theories, standalone proofs** | The library author selects the signature, theory axioms, and target proposition | A conditional theorem $\Gamma \vdash \varphi$ may be published with its complete, replayable dependency list |
+| **`verified` programs** | The compiler generates authoritative tasks from concrete instances and specifications; strategies receive read-only views | One designated obligation of that concrete instance is proved; final delivery still requires checking all obligations and transitive dependencies |
 
-Flurry 代码可以**提出证据**。内核可以**认可推导**。签发任务的编译器可以**解除义务**。三者的数据接口拟定如下，名称只表达职责。
+### Separation of the Three Authority Roles
+
+Every interaction in the framework decomposes into three strictly separated operations (identifiers below convey role contracts rather than final API spellings):
+
+- **Flurry strategy code proposes evidence** (`construct`);
+- **The small replay kernel certifies derivations** (`replay`);
+- **The task-issuing compiler discharges obligations** (`discharge`).
 
 ```text
 construct(read_only_task, strategy) -> candidate
@@ -57,17 +89,27 @@ replay(authoritative_task, candidate) -> CheckedJudgment
 discharge(instance, required_tasks, checked_judgments) -> delivery_decision
 ```
 
-- 证明策略可以使用编译期循环、模式匹配、宏、反射和已获准的外部工具。返回值、抛出的诊断、缓存中的成功标记、求解器的回答都不能直接解除义务。
-- 理论可引入符号、定义、假设与已证引理。普通定义有可检查的展开，递归定义须有合法的不动点解释或其他已证依据。未经证明的重写规则保留为假设。独立理论即使有矛盾，其结论也不得越过理论边界进入程序证明。
-- 程序任务只允许确定版本的基础理论、明示的外部信任前提、当前作用域内的局部条件及已核验的依赖。局部条件只在对应的状态和路径上使用。跨理论复用须验证符号映射、所用前提及其实例化。局部假设离开作用域前必须消解，或保留在导出判断中并由使用者兑现。
+| Role | Trusted for Soundness? | Permitted Capabilities | Explicitly Prohibited Powers |
+|---|---|---|---|
+| **Strategy (`construct`)** | No (untrusted) | Compile-time loops, pattern matching, macros, reflection, approved external solvers/tools | Cannot mint `CheckedJudgment`, alter authoritative tasks, inject axioms, or discharge obligations via return values, diagnostics, cached success bits, or solver outputs |
+| **Replay Kernel (`replay`)** | Yes (logical TCB) | Decodes wire bytes, checks bindings/polarity/rules, reconstructs exact used premise/theorem set | Cannot consult host callbacks, mutate tasks, or treat untrusted success flags as derivations |
+| **Compiler (`discharge`)** | Yes (program delivery TCB) | Enumerates reachable instances, translates concrete host IIR to tasks, binds `CheckedJudgment`s to delivery | Cannot accept cross-theory unverified axioms or silently bypass missing obligations |
 
-## 3. 编译期 DSL 与内核
+### Normative Rules Governing Strategies, Theories, and Program Tasks
 
-### 3.1 用户写什么
+1. **Untrusted Proof Search**: Proof strategies may freely use compile-time loops, pattern matching, macros, reflection, and authorized external tools. However, a strategy's return value, emitted diagnostics, cached success flags, or raw external solver answers **never** discharge an obligation on their own.
+2. **Theory Isolation and Definitional Discipline**: A theory may introduce symbols, definitions, assumptions, and proved lemmas. Ordinary definitions must have checkable unfoldings; recursive definitions require a valid fixed-point interpretation or another proved foundation. Unproved rewrite rules remain explicit assumptions. Even if an independent user theory is inconsistent, its conclusions must never cross the theory boundary into a program verification task.
+3. **Program Task Hygiene**: Program verification tasks admit only pinned-version base theories, explicitly declared external trusted premises, local path conditions belonging to the current scope, and verified dependencies. Local conditions apply strictly at their corresponding state and path. Cross-theory reuse must verify symbol mappings, used premises, and instantiations. Local assumptions must either be discharged before leaving scope or remain explicit in the exported judgment for downstream consumers to fulfill.
 
-建议把模式、理论和推导组合子放入普通 Flurry 包。模式描述集合，证明对象保存候选推导。证明策略可自由组合这些值。首版复用 [comptime 函数](../functions/comptime_fn.md)和普通模块系统，后续可用[构造宏](../macro/construction-macro.md)提供数学记法。
+---
 
-以下为拟议 API。与第 1 节原型相比，绑定和行号由库管理。`Pattern.mu` 给闭包一个新鲜的集合变量，`either` 表示并，`prev` 构造前驱模式。`Proof.merge` 和 `Proof.park` 组合推导，导出时再为共享节点编号。
+## 3. Compile-Time DSL and Kernel
+
+### 3.1 What Users Write
+
+Patterns, theories, and derivation combinators belong in ordinary user-space Flurry packages. Patterns describe sets of states; proof objects hold candidate derivations; strategies compose these values freely. The initial version builds strictly on ordinary [comptime functions](../functions/comptime_fn.md) and the standard module system; later iterations may layer mathematical notation atop [construction macros](../macro/construction-macro.md).
+
+The snippet below illustrates the proposed high-level DSL. Compared with the Section 1 prototype, binder indices and proof row numbering are managed automatically by the library: `Pattern.mu` supplies a fresh set-variable handle to its trailing closure, `either` builds union, `prev` constructs the existential predecessor pattern, and `Proof.merge` / `Proof.park` compose candidate derivations before exporting shared DAG node indices.
 
 ```flurry
 comptime fn reaches(seed: Pattern) -> Pattern {
@@ -79,13 +121,49 @@ comptime fn prove_reaches(seed: Pattern, region: Pattern, base: Proof, step: Pro
 }
 ```
 
-[verification 内置包](../../library/verification/README.md)在 sysroot 依赖顺序中先于 `meta`。原型依赖 `meta.List`，直接放入该包会产生反向依赖。拟把高层 DSL、OSL 理论和策略放在显式导入的普通包内，需要编译器支持的原语才进入既有集中绑定层。六个内置包、默认 prelude 和 luna 单二进制边界保持不变。
+#### Package Placement and Sysroot Dependency Boundary
 
-构造层为每次绑定分配新鲜的作用域身份。闭包可以把占位符保存到外层变量，因此闭合时和之后每次引用时都要检查它的创建作用域仍有效且在当前祖先链中。允许内层引用外层，拒绝将已结束的绑定带入同深度的兄弟作用域。闭合后的值只含绑定语法。内核独立检查反序列化后的索引、深度和 sort。
+The [verification built-in package](../../library/verification/README.md) precedes `meta` in Flurry's sysroot dependency order. Because the compile-time prototype depends on `meta.List`, placing the high-level DSL inside `library/verification` would introduce a forbidden reverse dependency. Accordingly:
+- High-level DSLs, OSL domain theories, and proof strategies live in explicitly imported ordinary user-space packages (such as `packages/mml`).
+- Only compiler-supported primitives (when eventually required in Stage C) enter the existing centralized binding layer.
+- The six built-in packages, default prelude, and single-binary `luna` CLI boundary remain completely unchanged.
 
-### 3.2 内核检查什么
+#### Lexical Scope Safety in Binder Construction
 
-首个可独立重放的片段取单一状态域、零元符号、存在前驱、并集和一个外层最小不动点。模式解释为状态集合。开放的函数体 $F$ 只允许出现这一个集合变量，前提与上界均封闭。这里的包含式对整个状态域成立，所有前提都是全局前提。并集和存在前驱保持单调性，因此 $F$ 单调。第 1 节的推导可写成以下 S-expression。
+The construction layer assigns a fresh, monotonic scope identity to every opened binder (`open_set` / `open_elem` or `Pattern.mu`). Because a closure can capture or stash a placeholder handle into an outer variable, the builder validates at both closure and every reference that the placeholder's creating scope is still active on the current ancestor chain:
+
+- **Allowed**: An inner scope referencing a placeholder created in an enclosing active ancestor scope (lexical nesting).
+- **Rejected**: Escaping a placeholder from a closed scope and referencing it inside a sibling scope at the same nesting depth (`ReplayErr.LocalScope`).
+
+```flurry
+-- Conceptual illustration of binder scope discipline during compile-time DAG construction:
+-- VALID: inner binder references outer active binder x
+comptime fn nested_valid(seed: Pattern) -> Pattern {
+    Pattern.mu() do |x|
+        Pattern.mu() do |y|
+            seed.either(x.pattern()).either(y.pattern().prev())
+}
+
+-- REJECTED: binder handle escaped from first closed mu-scope into a sibling scope at equal depth
+-- The builder checks active ancestor scope IDs and rejects the stale handle before export;
+-- independently, the kernel validates deserialized de Bruijn indices, binder depths, and sorts.
+```
+
+Closed values retain only pure bound syntax (de Bruijn indices). Independently of the builder, the replay kernel validates every deserialized index, binder depth, and sort from scratch.
+
+#### Pointer-Free `comptime` Scope Management (`CtTheory`)
+
+Because Flurry `comptime` methods operate via value-reference `self` semantics without comptime pointers, the Stage A/B builder (`CtTheory` in `packages/mml`) interns formulas directly in topological `meta.List` / `meta.Map` tables while tracking an active binder stack:
+- Opening a set binder (`open_set`) or element binder (`open_elem`) pushes a unique monotonic scope token onto the active ancestor stack.
+- Referencing a binder (`use_set`, `use_elem`) looks up the token in the active ancestor stack and computes its exact de Bruijn index relative to the current depth; if the token belongs to an already-closed sibling scope, construction fails immediately with `ReplayErr.LocalScope`.
+- Closing the binder (`close_least`, `close_every`) pops the scope token and interns a closed DAG node carrying only normalized de Bruijn syntax.
+- Compile-time proof gates (`require_derived`, `require_replayed_v1`) run the replay checker in `comptime` and invoke `meta.compilation.err` if verification fails, preventing unverified modules from compiling.
+
+### 3.2 What the Kernel Checks
+
+The first independently replayable fragment (Stage A) fixes a single state sort, nullary constant symbols, unary existential predecessor (`prev`), binary union (`join`), and a single outermost least fixed point (`mu`). Patterns denote sets of states. The open body $F$ may reference only this single bound set variable, while all premises and the upper bound $I$ must be closed. Every inclusion holds globally over the entire state domain, so all premises are global premises. Because union and existential predecessor are monotone operators, every well-formed open body $F$ in this fragment is monotone by construction.
+
+The Section 1 derivation serializes in S-expression notation as follows:
 
 ```lisp
 (task
@@ -98,121 +176,294 @@ comptime fn prove_reaches(seed: Pattern, region: Pattern, base: Proof, step: Pro
   (park 2))
 ```
 
-| 指令 | 执行条件 | 结果 |
+#### Stage A Instruction Semantics
+
+| Instruction | Precondition Checked by Kernel | Resulting Row Judgment |
 |---|---|---|
-| `fact i` | i 指向任务允许的前提 | 复制该判断及其依赖 |
-| `refl p` | p 是合法封闭模式 | $p\subseteq p$ |
-| `merge i j` | 先前两行分别为 $A\subseteq I$ 与 $B\subseteq I$，上界结构相同 | $A\cup B\subseteq I$，合并依赖 |
-| `park i` | 对指定目标 $\mu X.F(X)\subseteq I$，先前第 i 行恰为 $F(I)\subseteq I$ | 按最小不动点归纳关闭目标，要求指令流结束 |
+| `fact i` | `i` indexes an authorized premise in the authoritative task | Copies that premise judgment along with its premise dependency tag |
+| `refl p` | `p` is a well-formed closed pattern | Derives $p \subseteq p$ (zero premise dependencies) |
+| `merge i j` | Earlier rows `i` and `j` prove $A \subseteq I$ and $B \subseteq I$ with structurally identical upper bound $I$ | Derives $A \cup B \subseteq I$, taking the union of parent dependencies |
+| `park i` | For the task root goal $\mu X.\, F(X) \subseteq I$, earlier row `i` equals $F(I) \subseteq I$ (computed by kernel substitution) | Closes the root goal via Knaster–Tarski least-fixed-point induction; instruction stream must end immediately |
 
-例中第 0 行取得 $T\subseteq I$，第 1 行取得 $\operatorname{Pre}(I)\subseteq I$。第 2 行把两者合并。最后一条指令由检查器亲自代入 $I$，与第 2 行比较。不需要枚举状态，也不需要运行被证明的程序。
+**Step-by-Step Replay Trace of the Reachability Proof**:
+1. Row `0`: `(fact 1)` copies $T \subseteq I$ with dependency `{fact 1}`.
+2. Row `1`: `(fact 0)` copies $\operatorname{Pre}(I) \subseteq I$ with dependency `{fact 0}`.
+3. Row `2`: `(merge 0 1)` verifies matching right-hand side $I$ and derives $T \cup \operatorname{Pre}(I) \subseteq I$ with dependencies `{fact 0, fact 1}`.
+4. Row `3`: `(park 2)` substitutes the closed upper bound $I$ for `(set 0)` inside the task's root body $T \cup \operatorname{Pre}(X)$, verifies exact structural equality against Row `2`, confirms EOF, and returns `CheckedJudgment` recording `{fact 0, fact 1}`. Neither state enumeration nor program execution occurs.
 
-无前提的对照例为 $(\mu X.\,T\cup X)\subseteq T$。依次执行 `refl T`、`merge 0 0`、`park 1` 即可。这里复用了同一行判断，不依赖外部事实。
+**Zero-Premise Control Derivation**:
+For $(\mu X.\, T \cup X) \subseteq T$, the proof sequence `refl T` (Row `0`: $T \subseteq T$), `merge 0 0` (Row `1`: $T \cup T \subseteq T$), `park 1` (Row `2`: closes goal since $F(T) = T \cup T$) succeeds with an empty premise set, demonstrating row reuse without external facts.
 
-这四条指令只覆盖示例片段。扩展依据为 [Chen 与 Roșu 的 Matching μ-Logic，第 IV 节与图 1](https://fsl.cs.illinois.edu/publications/chen-rosu-2019-lics.pdf)。完整系统需要逐组审查命题推理、量词、符号上下文、集合替换和不动点规则。有效性没有通用的完备自动证明保证。
+#### Stage A Wire Format v1 and Rejection Matrix
 
-阶段 A 直接核验四条指令。阶段 B 拟保留全局前提引用和 Knaster–Tarski 归纳，将 `refl`、`merge` 编译成命题推理与 Modus Ponens 的派生推导。以同一组引理比较可信代码规模、重放步数和字节数。若保留专用快捷规则，须单独论证健全性并给出收益。
+In the standalone Stage A binary wire format (little-endian `u32` fields, zero padding, zero trailing bytes, topological 0-based node indices):
 
-### 3.3 全局有效性与局部假设
+```text
+task        = "MMT1" n facts body upper node[n] (lhs rhs)[facts]
+certificate = "MMP1" task-copy steps row[steps]
+node        = tag a b
+row         = opcode x y
+```
 
-拟采用两层判断 $\Gamma;\Delta\vdash\varphi$。在满足 $\Gamma$ 的每个模型和每个赋值下，只要当前状态匹配 $\Delta$ 中全部模式，就须匹配 $\varphi$。$\Gamma$ 中每条公理对所有赋值均解释为相应 sort 的全集。$\Delta$ 记录当前状态的路径条件、局部假设和作用域，不能直接加入 $\Gamma$。阶段 A 只接受 $\Delta=\varnothing$。
+- **Node tags**: `0 sym 0` (atomic nullary symbol), `1 0 0` (outermost $\mu$-bound set variable), `2 child 0` (existential predecessor), `3 left right` (binary union). Child indices must be strictly smaller than the current node index, and node encodings are structurally canonical.
+- **Row opcodes**: `0 fact_id 0` (`fact`), `1 node_id 0` (`refl`), `2 row_a row_b` (`merge`), `3 row_id 0` (`park`).
 
-| 推理 | 可用的上下文 |
+| Malformed / Adversarial Input | Kernel Rejection Rule |
 |---|---|
-| 局部命题推理与假设消解 | 只在同一状态和作用域中使用局部事实。由 $\Gamma;\Delta,H\vdash P$ 得 $\Gamma;\Delta\vdash H\to P$ |
-| Framing、`park`、集合变量替换 | 输入行须已在空局部上下文下导出，并满足各自的替换、正性和变量侧条件。不能删除输入行的局部依赖后重新标记为全局 |
-| 在局部使用全局引理 | 可弱化到局部上下文。转回全局时必须给出不依赖局部事实的推导，或消解全部局部条件并保留所得蕴含式 |
+| `fact i` with `i >= facts` | Out-of-bounds premise index rejected |
+| `merge i j` where `i >= cur` or `j >= cur` | Forward or self-referential row index rejected |
+| `merge i j` with differing upper bounds $I_1 \neq I_2$ | Structural upper-bound mismatch rejected |
+| `park i` followed by extra instructions | Non-terminal `park` rejected; `park` must close stream |
+| `task-copy` differing from consumer's authoritative task | Tampered premise or swapped goal rejected |
+| Truncated buffer or unconsumed trailing bytes | Framing / exact EOF check rejected |
+| Node / step / substitution count exceeding `Limits` | Reports *incomplete* (never *proved* or *refuted*) |
 
-取唯一边 $0\to1$，令 $P=\{1\}$、$Q=\varnothing$。在状态 0，$P\to Q$ 为真，但 $\operatorname{Pre}(P)\to\operatorname{Pre}(Q)$ 为假。这排除了把局部蕴含直接提升到符号上下文的做法。同一模型也能检验 `park`。取 $F(X)=P\cup\operatorname{Pre}(X)$、$I=\varnothing$。在 0 处 $F(I)\to I$ 为真，但 $\mu X.F(X)$ 包含 0，故归纳结论在 0 处为假。在局部假设 $X$ 下得到 $X$，不能用集合替换将结论改成 $\neg X$ 而保留原假设。
+#### Evolution from Stage A to Stage B
 
-引入定义性符号及其公理后，$\lfloor H\rfloor=\neg\lceil\neg H\rceil$ 表达当前赋值下 $H$ 在全域成立。**从单个状态上的事实 $H$ 推不出 $\lfloor H\rfloor$。** [原论文的定义 6、图 1 与定理 14](https://fsl.cs.illinois.edu/publications/chen-rosu-2019-lics.pdf#page=4) 区分了全局有效性和普通蕴含。定理 14 针对带定义性公理的基础演算及封闭前提。扩展到含 μ 的规则集前，须另证相应的消解规则。首期保留显式上下文。
+These four instructions cover only the Stage A fragment. Extensions follow [Chen and Roșu's Matching μ-Logic, Section IV and Figure 1](https://fsl.cs.illinois.edu/publications/chen-rosu-2019-lics.pdf), auditing propositional reasoning, quantifiers, symbol contexts, set substitution, and fixed-point rules group by group. Because full Matching μ-Logic validity is not generally decidable, proof search stays in untrusted strategies while the kernel remains a simple total checker.
 
-阶段 B 的首版约定全局前提一律封闭。理论参数由签名中的零元符号表示，不留自由变量。集合替换和量词泛化均不得改变前提中的固定参数，泛化另须检查未消解假设的自由变量。若以后允许开放前提，必须先定义并检查对实际使用前提的变量侧条件。
+- **Stage A**: Directly verifies all four instructions (`fact`, `refl`, `merge`, `park`).
+- **Stage B**: Retains global premise lookup and Knaster–Tarski induction as primitive rules, while compiling `refl` and `merge` into derived sequences of propositional reasoning and Modus Ponens. Both designs are benchmarked on the same lemma suite across TCB code size, replay step count, and certificate byte size; keeping any dedicated shortcut rule long-term requires both an explicit soundness proof and demonstrated practical benefit.
 
-### 3.4 重放结果、共享与跨包定理
+### 3.3 Global Validity and Local Assumptions
 
-1. **绑定与替换。** 元素变量和集合变量分别编号，携带 sort。构造闭包只生成语法。闭合时可用 de Bruijn 索引表示绑定，内核独立检查作用域、元数与 sort。替换须避免捕获。任意集合模式不能直接替换要求单元素的变量。
-2. **单调性。** 缩写展开后逐个检查 μ 所绑定变量的极性。否定翻转极性。应拒绝 $\mu X.\neg X$ 和 $\mu X.\mu Y.\neg X$，接受 $\mu X.\neg\neg X$。开放子树在不同绑定环境中的检查结果不能仅按节点编号复用。
-3. **推导闭合。** 每一行只能引用更早的行和当前允许的上下文。证书不能自行增加公理或执行宿主回调。最终结论必须与外部指定的根目标相符。候选证书只带任务引用，实际任务由消费者取得。
-4. **确定性与资源界限。** 检查版本、边界、引用、深度、替换工作量和结束位置。拒绝未知指令、截断和尾随数据。共享节点可复用，但执行器须保留仍有引用的行。预算耗尽报告未完成。只在有已核验反例时报告命题被否证。
+To support both global theory axioms and path-sensitive program reasoning without unsound rule mixing, the calculus uses a two-layer sequent judgment:
 
-阶段 A 起，模式和推导用拓扑有序的 DAG 表示。若 $D_{i+1}=D_i\lor D_i$，深度 $d$ 只需 $d+1$ 个模式节点，按树展开却有 $2^d$ 个叶子。替换按 `(node_id, env_id)` 记忆化，环境含绑定深度、变量类别和替换映射。比较按两侧节点与环境对记忆化，极性检查还需区分正负位置，判断复用还须核对局部上下文。节点身份仅在当前检查会话有效。对不同环境、生成节点、比较工作和内存分别计量，不能从输入 DAG 很小推断检查用量必然很小。
+$$
+\Gamma;\,\Delta \vdash \varphi
+$$
+
+**Semantic Reading**: In every model satisfying all axioms in $\Gamma$ and under every variable valuation, every state that matches all patterns in $\Delta$ must also match $\varphi$. Every axiom in $\Gamma$ denotes the entire carrier of its sort under all valuations. By contrast, $\Delta$ tracks path conditions, local assumptions, and active scopes at the current state and **must never be promoted directly into $\Gamma$**. Stage A accepts strictly $\Delta = \varnothing$.
+
+| Inference Category | Context Discipline and Side Conditions |
+|---|---|
+| **Local propositional reasoning & assumption discharge** | Local facts are valid only at the same state and within their active lexical scope. From $\Gamma;\, \Delta, H \vdash P$, deduction yields $\Gamma;\, \Delta \vdash H \to P$ |
+| **Framing, `park`, and set-variable substitution** | Input rows must be derived under an **empty local context** ($\Delta = \varnothing$) and satisfy all substitution, positivity, and variable side conditions. Stripping local dependencies to relabel a local row as global is strictly prohibited |
+| **Using global lemmas locally** | Global derivations ($\Gamma;\, \varnothing \vdash \psi$) may be weakened into any local context ($\Gamma;\, \Delta \vdash \psi$). Returning to a global judgment requires either a derivation using no local facts or discharging every local assumption into explicit implications |
+
+#### Two-State Semantic Counterexamples (Why Empty-Δ Gates Are Mandatory)
+
+Fix the two-state transition model with sole edge $0 \to 1$, and set $P = \{1\}$ and $Q = \varnothing$:
+
+1. **Refuting Local Framing**: At state $0$, $0 \notin P$, so $P \to Q$ holds locally at state $0$. However, $\operatorname{Pre}(P) = \{0\}$ while $\operatorname{Pre}(Q) = \varnothing$, so $\operatorname{Pre}(P) \to \operatorname{Pre}(Q)$ is **false** at state $0$. Therefore, a local implication under $\Delta$ cannot be lifted across symbol contexts (`prev`).
+2. **Refuting Local `park`**: In the same model, set $F(X) = P \cup \operatorname{Pre}(X)$ and $I = \varnothing$. Then $F(I) = P \cup \varnothing = \{1\}$. At state $0$, $F(I) \to I$ holds locally (since $0 \notin \{1\}$). Yet $\mu X.\, F(X) = \{0, 1\}$, which contains state $0$, so $(\mu X.\, F(X)) \to I$ is **false** at state $0$. Therefore, `park` requires an empty local context.
+3. **Refuting Unconstrained Local Set Substitution**: Under local assumption $X$ we trivially have $\Gamma;\, X \vdash X$. Applying set substitution $[X \mapsto \neg X]$ to the conclusion alone while retaining the original local assumption $X$ would fabricate $\Gamma;\, X \vdash \neg X$, which is unsound.
+
+#### Global Definedness vs. Local Truth
+
+When a theory introduces the definedness symbol $\lceil \cdot \rceil$ and its axiom, the totality operator $\lfloor H \rfloor = \neg \lceil \neg H \rceil$ asserts that $H$ holds globally across the entire sort under the current valuation. **A fact $H$ holding at a single state never implies $\lfloor H \rfloor$.** [Chen and Roșu (Definition 6, Figure 1, and Theorem 14)](https://fsl.cs.illinois.edu/publications/chen-rosu-2019-lics.pdf#page=4) explicitly separate global validity from ordinary implication. Theorem 14 covers the base calculus with definedness axioms and closed premises; before generalizing deduction/discharge across $\mu$-bearing rule sets, the corresponding soundness theorems must be established separately. Phase 1 therefore retains explicit $\Gamma;\,\Delta$ contexts.
+
+#### Closed Global Premises in Stage B v1
+
+Stage B v1 requires all global premises in $\Gamma$ to be **closed**. Theory parameters are modeled as nullary symbols in the signature rather than free variables. Neither set substitution nor quantifier generalization may alter fixed premise parameters, and quantifier generalization must verify that the generalized variable does not occur free in any undischarged local assumption. If open global premises are permitted in a future extension, variable side conditions over actually referenced premises must be specified and enforced first.
+
+### 3.4 Replay Results, Sharing, and Cross-Package Theorems
+
+Every replay kernel implementation must enforce four structural invariants:
+
+1. **Binding and Substitution**: Element variables and set variables occupy separate numbered index spaces and carry explicit sorts. Construction closures emit pure syntax; closed representations use de Bruijn indices, and the kernel independently verifies scopes, arities, and sorts. Substitution avoids variable capture, and an arbitrary set pattern must never substitute for an element variable that requires a singleton denotation.
+2. **Monotonicity (Positivity)**: After expanding abbreviations, the kernel checks the polarity of every $\mu$-bound set variable recursively. Negation flips polarity. The kernel must reject $\mu X.\, \neg X$ and $\mu X.\, \mu Y.\, \neg X$, while accepting $\mu X.\, \neg\neg X$. Positivity results for an open subtree under one binding environment must never be reused under a different environment based on node ID alone.
+3. **Derivation Closure**: Every row may reference only strictly earlier rows and currently permitted contexts. Certificates may never introduce new axioms or trigger host callbacks. The final row must match the externally supplied root goal. Candidate certificates carry only a task reference; the consumer supplies the authoritative task from its own context.
+4. **Determinism and Resource Bounds**: The kernel checks wire version, array bounds, backward references, nesting depth, substitution work, and exact EOF. Unknown opcodes, truncated streams, and trailing bytes are rejected. Shared DAG nodes may be reused while still referenced; the executor retains rows that remain reachable. Exhausting any resource budget reports *incomplete* — the kernel reports *refuted* strictly when a verified counterexample exists.
+
+#### DAG Representation and Complexity Metering
+
+From Stage A onward, patterns and derivations are encoded as topologically ordered DAGs. For example, the chain $D_{i+1} = D_i \lor D_i$ requires only $d + 1$ DAG nodes at depth $d$, whereas tree expansion explodes to $2^d$ leaves.
+
+To prevent exponential blowup while preserving soundness across shared nodes:
+- **Substitution** is memoized by `(node_id, env_id)`, where `env_id` encapsulates binding depth, variable category, and substitution mapping.
+- **Structural equality** is memoized by pairs of `(lhs_node, lhs_env, rhs_node, rhs_env)`.
+- **Polarity checks** additionally track the current polarity sign (`positive` / `negative`).
+- **Judgment reuse** verifies matching local context $\Delta$.
+- **Session-Local Node IDs**: Node identifiers are meaningful only within a single replay session.
+- **Independent Resource Meters**: Distinct budgets meter unique environments, materialized nodes, comparison steps, and memory allocation — because a compact input DAG can still trigger heavy expansion work under nested substitutions.
+
+#### Polarity Check Matrix for μ-Bound Set Variables
+
+| Pattern | Effective Polarity of Outer $X$ | Kernel Decision | Rationale |
+|---|---|---|---|
+| $\mu X.\, T \cup \operatorname{Pre}(X)$ | Positive (`+`) | Accepted | Union and existential predecessor are monotone |
+| $\mu X.\, \neg X$ | Negative (`-`) | **Rejected** | Direct negative self-reference violates Knaster–Tarski monotonicity |
+| $\mu X.\, \mu Y.\, \neg X$ | Negative (`-`) | **Rejected** | Outer $X$ occurs negatively inside nested $\mu Y$ body |
+| $\mu X.\, \neg\neg X$ | Positive (`+`) | Accepted | Double negation restores positive polarity after polarity flip |
+| Open node $N(X)$ shared under `+` and `-` contexts | Context-dependent | Checked per `(node_id, env_id, polarity)` | Memoizing on `node_id` alone would misclassify negative occurrences |
+
+#### Canonical Output and Cross-Package Artifact Records
 
 ```text
 CheckedJudgment = (canonical_task, conclusion, used_assumptions, used_theorems)
 TheoremArtifact = (format_version, canonical_task, certificate, used_dependencies)
 ```
 
-`replay` 在内核中重建 `CheckedJudgment`。从结论行反向取得实际使用的前提和定理，合并父行依赖，扣除按规则消解的局部假设。未引用的行不计入。按身份和实例化记录直接引理引用，并追溯其传递前提。这是推导实际引用集合，无需求解逻辑上最小前提集。交付检查逐项核对依赖，要求根判断无未消解的局部假设。
+`replay` constructs `CheckedJudgment` inside the kernel via backward reachability from the conclusion row:
+- Unions parent-row premise and theorem sets along referenced edges;
+- Subtracts local assumptions discharged by deduction rules;
+- Ignores unreferenced dead rows completely;
+- Records direct lemma references by canonical identity and instantiation and traces transitive premise dependencies.
 
-跨包只导出版本化的 `TheoremArtifact`，拟存入 `.flimg` 独立证书节或同格式缓存。导出前将所需局部条件变成显式蕴含。消费者从自身导入环境取得允许的签名、理论及前提，检查符号映射和实例化，重放证书及依赖，核对声明的依赖集合。缺失证据、伪造依赖、未授权公理或循环引用均不能直接获证。递归组按 §5.1 整体验证。[pure 承诺](../comptime/purity-and-normal-form.md)、私有构造器和跨包传入的 `CheckedJudgment` 值都不能代替本地重放。
+The resulting dependency set is the **exact set actually referenced by the derivation** (no search for a logically minimal premise subset is needed). Delivery checks inspect every dependency and require the root judgment to contain zero undischarged local assumptions.
 
-## 4. 可信基与方案选择
+#### Cross-Package Theorem Export and Consumer Re-Verification
 
-| 版本 | 得到的能力 | 仍然依赖什么 | 建议 |
+Cross-package boundaries export strictly versioned `TheoremArtifact` records (proposed for an independent certificate section inside `.flimg` or a same-format cache). Before export, any required local assumptions are discharged into explicit implications. When a downstream package consumes an exported `TheoremArtifact`:
+1. The consumer retrieves the authorized signature, theory versions, and permitted premises from **its own** import environment;
+2. Verifies symbol mappings and instantiations;
+3. Replays the certificate and its transitive dependencies locally;
+4. Verifies that the reconstructed `used_assumptions` and `used_theorems` match the declared dependency set.
+
+Missing evidence, forged dependency lists, unauthorized axioms, and cyclic theorem references are rejected. Mutually recursive theorem/function groups are validated atomically per Section 5.1. Neither [`pure` promises](../comptime/purity-and-normal-form.md), private constructors, nor serialized `CheckedJudgment` values passed across package boundaries ever substitute for local replay.
+
+#### Cross-Package `TheoremArtifact` Consumer Audit Matrix
+
+| Tampering / Failure Case | Detected By Consumer During Import | Result |
+|---|---|---|
+| Package B binds a colliding symbol name to a different sort or axiom | Consumer signature snapshot check | Import rejected |
+| Package B injects an inconsistent axiom not in consumer's permitted premises | Authoritative premise lookup | Import rejected |
+| Package B omits a used assumption from `used_dependencies` | Kernel backward dependency reconstruction mismatch | Import rejected |
+| Package A and B form an unverified circular lemma dependency | Acyclic import / SCC gate | Import rejected |
+| Package A changes proof strategy without altering task or valid proof steps | Local replay against unchanged canonical task | Import accepted |
+
+---
+
+## 4. Trusted Computing Base and Architectural Options
+
+The architecture supports a deliberate progression across four trust-boundary levels:
+
+| Level | Capability Gained | Remaining Trusted Components | Recommendation |
 |---|---|---|---|
-| V1 在线定理句柄 | 每次调用都可立即诊断 | 会话、VM 值和缓存恢复对身份与作用域的维护 | 保留交互体验 |
-| V2 独立证书重放 | 消费者不执行证明策略即可核验判断 | 内核实现、所采用的逻辑与前提 | 先实现并单独验收 |
-| V3 编译器确定任务 | 将判断绑定到实际程序并控制交付 | 额外信任实例枚举、IIR 到验证条件的翻译及交付检查 | 首个程序验证目标 |
-| V4 在逻辑中解释 IIR | 可用通用定理核验生成验证条件的过程 | 仍依赖程序编码、操作语义与实际执行的对应 | 先对封闭片段比较成本 |
+| **V1 · Online theorem handles** | Immediate interactive diagnostics on each combinator call | Session state, comptime VM values, and cache restoration preserving handle identity and scope | Keep for interactive authoring ergonomics |
+| **V2 · Standalone certificate replay** | Consumers verify judgments without executing proof strategies | Replay kernel implementation, chosen logic rules, and authoritative premises | Build and verify first (Stage A–B) |
+| **V3 · Compiler-determined tasks** | Binds verified judgments to concrete program instances and gates delivery | Additionally trusts instance enumeration, IIR-to-VC translation, and delivery checking | First program verification target (Stage C) |
+| **V4 · Interpreting IIR inside the logic** | Verifies VC generation itself via general soundness theorems inside the logic | Still depends on program encoding, operational semantics fidelity, and execution correspondence | Benchmark cost on a closed fragment first (Stage D) |
 
-**内核的可信范围。** 解码、作用域、替换、规则检查、上下文与结论比较都属于逻辑可信基。策略、宏、求解器和证书生成器可以产生错误数据，检查器须能独立拒绝。检查器完全作为普通用户态 Flurry 库包（[packages/mml](../../packages/mml/README.md)）实现，不进入 sysroot 也不修改编译器；既可在编译期（`comptime`）静态门禁证明，也可编译为原生代码独立消费冻结字节流。其编译与执行环境仍是实现层依赖。同进程模块划分无法隔离任意内存破坏，若要求抵御这种故障，需另行设计隔离和独立复核路径。
+### Scope of the Kernel TCB
 
-**程序保证的范围。** V3 必须披露翻译正确性假设。若翻译器从控制流中漏掉一条故障边，正确的内核仍可能证明错误的模型。V4 将根目标固定为“这份程序编码在给定语义和布局下满足这份契约”，将验证条件生成关系及其正确性定理放进逻辑，逐实例检查推导。若编码本身漏边，仍需从原始冻结 IIR 检出差异。两版都不能据此宣称机器码已获证明。
+Decoding, scope checking, capture-avoiding substitution, rule verification, context tracking, and conclusion comparison constitute the logical TCB. Strategies, macros, external solvers, and certificate generators may emit arbitrary malformed or adversarial bytes; the replay kernel must reject every invalid input independently.
 
-### 4.1 策略挂载与后置求值
+The replay kernel is implemented entirely as an ordinary user-space Flurry library package ([packages/mml](../../packages/mml/README.md)) without entering sysroot or patching the compiler. It runs both at compile time (`comptime`) as a static proof gate and compiled natively to verify frozen byte streams offline. Its compiler and execution runtime remain implementation-layer dependencies. Because in-process module boundaries do not isolate arbitrary memory corruption, deployments requiring defense against in-process corruption must add process isolation and independent external re-checking.
 
-独立数学证明可在普通 comptime 调用中完成。程序验证另设**冻结 host IIR 后的单向求值步骤**。在 elaboration 期间解析策略声明、检查签名并保存引用。实例完成并登记任务之后才调用策略。输入限于只读任务投影及已声明的引理、提示和布局，输出限于候选证书与诊断。禁止回写类型、布局、实例选择、契约、IR 和代码生成配置，禁止通过反射重新启动当前实例的 elaboration。失败只影响证明与交付，不触发另一轮语义选择。
+### Scope of Program Guarantees (V3 vs. V4)
 
-拟在 `verified fn` 上用 `^attrs.verification.strategy(my_proofs.solve)` 选择编译期函数，函数接收一个冻结任务视图，返回候选证书或证明错误。函数级选择优先于包级构建配置中的默认策略，未指定时尝试内置策略或重放已有证据。同一层的冲突选择报错。引理经普通模块显式导入，`asserts`、`invariant`、`decreases` 和折叠提示按源码位置交付。更换策略不得移除这些语义义务。这里的属性及配置是拟议接口，[attrs](../../library/attrs/README.md) 尚未提供该模块。
+- **V3** must explicitly disclose its **translation-correctness assumption**: if the IIR-to-VC translator drops a fault edge from control flow, a mathematically sound replay kernel will still validate a proof of the wrong model.
+- **V4** pins the root goal to *"this encoded program satisfies this contract under the stated operational semantics and layout,"* formalizing the VC-generation relation and its soundness theorem inside the logic and checking each instance derivation. Even in V4, an edge omitted during raw IIR-to-tree encoding must still be detected against the original frozen `IirUnit`.
+- Neither V3 nor V4 alone claims formal verification of emitted native machine code (see Section 6.2 for backend transformation evidence).
 
-按 [Proposal 0002](0002-meta-runtime-invoke-and-layered-execution.md) 区分三类输入。
+### 4.1 Strategy Mounting and Post-Freeze Evaluation
 
-| 层级 | 用途与权限 |
+Standalone mathematical proofs execute inside ordinary `comptime` calls. Program verification introduces a dedicated **one-way evaluation step executed after concrete host IIR freeze**:
+
+1. **During Elaboration**: Strategy declarations are resolved, type-checked against the strategy signature, and stored by reference. No program proof search runs yet.
+2. **After Instance Freeze and Task Registration**: Only once concrete host IIR instances are finalized and all root tasks are registered does the compiler invoke the mounted strategy.
+3. **Strict Input/Output Isolation**: Inputs are restricted to a read-only task projection together with declared lemmas, hints, and layout summaries. Outputs are restricted to candidate certificate bytes and diagnostics.
+4. **Prohibited Side Channels**: Strategies are forbidden from writing back types, layouts, instance selections, contracts, IR, or codegen configuration, and forbidden from re-invoking elaboration on the active instance via reflection. A strategy failure affects only proof/delivery status and never triggers an alternate semantic resolution pass.
+
+#### Proposed Strategy Attribute Interface
+
+```flurry
+-- Proposed surface syntax (library/attrs does not yet provide attrs.verification)
+^attrs.verification.strategy(my_proofs.solve)
+verified fn update_slot(slot: *Slot, ok: bool) -> !WriteErr ()
+where
+    requires slot.is_valid(),
+    outcomes modify(slot),
+    ensures (ok and slot.value.* == 7u64)
+        or (not ok and slot.value.* == slot.value.*'old),
+{
+    ...
+}
+```
+
+- A function-level `^attrs.verification.strategy(...)` takes precedence over package-level build configuration defaults.
+- When omitted, the driver tries built-in strategies or replays cached certificates.
+- Conflicting strategy declarations at the same precedence level produce a compile error.
+- Lemmas are imported through ordinary modules; `asserts`, `invariant`, `decreases`, and `'fold`/`'unfold` hints are delivered by source location. Swapping a strategy must never delete or weaken any semantic obligation.
+- Note: `^attrs.verification.strategy` and associated build configuration are proposed interfaces; [`library/attrs`](../../library/attrs/README.md) does not yet provide `attrs.verification`.
+
+#### Layered Execution Trust Model ([Proposal 0002](0002-meta-runtime-invoke-and-layered-execution.md))
+
+| Tier | Role and Execution Boundary |
 |---|---|
-| Tier 0 | 声明式规则与静态证据，检查时不执行外部代码 |
-| Tier 1 | 扩展策略的重计算默认经 `meta.runtime.invoke` 进入 WASM 沙箱。禁用 WASI I/O，限制燃料、内存和返回长度 |
-| Tier 2 | 工程显式列入白名单的外部子进程，例如独立求解器。执行授权不授予逻辑公理权限 |
+| **Tier 0** | Declarative rules and static certificates; zero external code executes during checking |
+| **Tier 1** | Heavy strategy computation runs by default via `meta.runtime.invoke` inside a WASM sandbox with WASI I/O disabled and hard caps on fuel, memory, and return payload length |
+| **Tier 2** | External subprocesses explicitly whitelisted by the project (such as standalone SMT solvers). Execution authorization grants **zero** logical axiom authority |
 
-跨边界只复制版本化的平坦数据，禁止传递宿主指针。宿主负责核对返回长度、解码和重放。沙箱不可用、超限或异常退出时，不得静默改为宿主原生调用。普通 comptime 包装层和 WASM 策略体的执行隔离须分开报告。阶段 A 同步建立离线参考检查器，供 CI 和高保障构建以同一份任务、证书比较结论和实际依赖。该参考实现不能替代对任务来源的检查。
+Cross-boundary calls copy only flat, versioned byte buffers — passing host pointers is prohibited. The host validates return lengths, decodes bytes, and runs local replay. If the sandbox is unavailable, hits a resource cap, or exits abnormally, the compiler must **never** silently fall back to host native execution. Isolation reports must separate ordinary `comptime` wrapper execution from WASM strategy body execution. Stage A also establishes an offline reference checker so CI and high-assurance builds can compare replay conclusions and actual dependencies on identical tasks and certificates (noting that offline reference replay still does not replace compiler task-provenance checking).
 
-## 5. 具体 host IIR 的验证与交付
+#### Boundary Fault Handling for Sandboxed Strategies
 
-记 $U$ 为具体程序，$C$ 为契约，$A$ 为允许的外部前提，$G(U,C)$ 为编译器签发的全部根命题。V3 依赖翻译器保证以下蕴含，V4 要求对支持的片段提供相应证明。
+| Boundary Event | Required Host Behavior | Prohibited Fallback |
+|---|---|---|
+| Tier-1 WASM sandbox unavailable | Fail strategy execution cleanly with diagnostic | Silently running strategy as host native code |
+| Fuel, memory, or return-length cap hit | Abort sandbox call and report proof *incomplete* | Treating partial buffer or timeout as verified |
+| Malformed certificate bytes returned | Reject in host decoder/replay kernel with zero judgment | Trusting strategy exit code `0` as proof |
+| Tier-2 whitelisted solver returns `unsat` without replayable proof | Cannot discharge MmL kernel proof alone unless explicitly disclosed in separate trust column | Granting solver implicit logical axiom authority |
+
+---
+
+## 5. Concrete Host IIR Verification and Delivery
+
+Let $U$ denote a concrete monomorphized program, $C$ its specification contract, $A$ the set of permitted external premises, and $G(U, C)$ the complete set of root propositions issued by the compiler. V3 relies on translator soundness to guarantee the implication below; V4 requires a formal proof of this implication for its supported fragment:
 
 $$
-\left(\forall g\in G(U,C).\ A\models g\right)
-\Longrightarrow A\models\operatorname{Satisfies}(U,C)
+\left(\forall g \in G(U, C).\ A \models g\right)
+\Longrightarrow A \models \operatorname{Satisfies}(U, C)
 $$
 
-即使内核正确地检查了每个 $g$，漏发任务仍可能使这个蕴含失效。验收时须单独检查任务生成的覆盖范围。
+Even when the replay kernel verifies every individual $g \in G(U, C)$ soundly, omitting a required obligation from $G(U, C)$ invalidates the implication. Acceptance testing must therefore audit task-generation coverage independently of kernel replay.
 
-### 5.1 任务产生与完成
+### 5.1 Task Generation and Completion
 
-1. **保留前置检查。** PTC 只处理类型命题。`safe` 沿用自己的自动检查及预算。[compiler-neo 的 BodyIR 验证](../../compiler-neo/verify/src/pipeline.fl)和[摘要](../../compiler-neo/fcu/src/verify_summary.fl)仍承担泛型阶段职责。公开调用只读取获准公开的契约。
-2. **冻结实例和规格。** 在具体 host IIR 通过结构检查后、[IIR 优化](../../compiler-neo/iir/src/pipeline.fl)前冻结输入。[IirUnit](../../compiler-neo/iir/src/unit.fl) 已有 `verified_hash`、运行时检查与 `instance_drops`，尚无完整实例化规格附表。阶段 C 先从 elaboration 与降码保留只读附表，按逻辑实例和稳定程序点关联 `requires`、`ensures`、`outcomes`、`asserts`、`assumes`、`invariant`、`decreases`、`'unfold`、`'fold`、`:label` 和来源位置。核对原始子句与实例化后义务的对应，缺失或悬空时保持未完成。运行时输入保留为符号。
-3. **先登记交付闭包。** 从主入口、库导出和选定测试入口按逻辑实例追踪下表的边。`IirUnit.callees` 保存物理键，不能单独据此枚举。每个可达 `verified` 实例都要登记根目标。无法封闭的目标集合须有获准的外部契约及其履约依据，否则阻断交付。策略不能删掉失败分支、另选契约或通过空返回逃避任务。任务登记后才按 §4.1 调用策略。
-4. **按义务处理递归。** 在实例图上计算强连通分量（SCC）。只对满足可容许性条件的安全或部分正确性上界允许使用组内共归纳假设。存在性、终止和成本按下文分别处理。禁止将待证结论直接作为公理。全部成员、全部义务和侧条件通过后整组原子发布。
-5. **交付。** `safe` 调用 `verified` 时保留入口检查和被调实现的证明依赖。缺证、超预算、搜索失败或求解未知均不能满足静态证明要求。只有语言已授权的受检前提才能走相应运行时路径。诊断关联实例、规格标签、来源位置、所缺前提和首条无效指令。
+Program verification proceeds through five strictly ordered stages:
 
-| 依赖来源 | 必须追踪的目标 |
+1. **Preserve Prior Verification Layers**: PTC continues handling type propositions exclusively. `safe` functions keep their existing automatic checks and budgets. [`compiler-neo` BodyIR verification](../../compiler-neo/verify/src/pipeline.fl) and [verification summaries](../../compiler-neo/fcu/src/verify_summary.fl) retain generic-phase responsibilities. Public callers observe only published contracts.
+2. **Freeze Concrete Instances and Specifications**: Inputs freeze after structural validation of concrete host IIR and **before** [IIR optimization](../../compiler-neo/iir/src/pipeline.fl). Although [`IirUnit`](../../compiler-neo/iir/src/unit.fl) already records `verified_hash`, runtime checks, and `instance_drops`, it does not yet carry a complete instantiated specification side-table. Stage C retains a read-only side-table from elaboration and lowering indexed by logical instance and stable program points, attaching `requires`, `ensures`, `outcomes`, `asserts`, `assumes`, `invariant`, `decreases`, `'unfold`, `'fold`, `:label`, and source locations. Missing or dangling correspondence between source clauses and instantiated obligations leaves the task incomplete. Runtime inputs remain symbolic.
+3. **Register the Full Delivery Closure First**: Starting from the main entry point, library exports, and selected test entry points, enumerate reachable **logical instances** across every dependency source listed below. Because `IirUnit.callees` stores physical keys, it cannot serve as the sole enumeration source. Every reachable `verified` instance registers its root obligations before any strategy runs. Any unclosed external target requires an authorized external contract and fulfillment basis or blocks delivery. Strategies can neither prune failure branches, swap contracts, nor evade obligations with empty returns.
+4. **Handle Recursion by Obligation Modality**: Compute strongly connected components (SCCs) over the logical instance call graph. Intra-SCC coinductive hypotheses are permitted strictly for admissible safety or partial-correctness upper bounds. Existential witnesses, termination, and cost bounds follow separate rules below. Target conclusions may never be assumed directly as axioms. An SCC publishes atomically only after every member, every obligation, and every side condition passes.
+5. **Enforce Delivery Gates**: When `safe` code invokes a `verified` callee, both entry checks and the callee's proof dependencies remain enforced. Missing certificates, budget exhaustion, search failures, or solver `unknown` results never discharge static proof obligations. Only language-authorized checked premises may take runtime fallback paths. Diagnostics pinpoint the concrete instance, specification label, source span, missing premises, and first invalid proof instruction.
+
+#### Mandatory Dependency Sources in Closure Enumeration
+
+| Dependency Source | Targets That Must Be Tracked |
 |---|---|
-| `call_direct`、`fn_ref`、`closure`、`call_indirect` | 直接被调者、可能被调用或逃逸的函数值、闭包体及其候选目标 |
-| `dyn_cast`、`dyn_call` | 具体虚表项、可达实现和动态析构入口 |
-| `cleanup_scope`、`drop_call`、`drop_call_ptr`、`drop_trait_object` | 所有适用出口的清理计划、析构胶水与实际方法 |
-| `effect_using` 及 direct passing | 已选提供者、主体、回调和清理依赖 |
+| `call_direct`, `fn_ref`, `closure`, `call_indirect` | Direct callees, potentially called or escaping function values, closure bodies, and candidate indirect targets |
+| `dyn_cast`, `dyn_call` | Concrete vtable entries, reachable trait implementations, and dynamic destructor entries |
+| `cleanup_scope`, `drop_call`, `drop_call_ptr`, `drop_trait_object` | Cleanup plans for every applicable exit, drop glue, and concrete destructor methods |
+| `effect_using` and direct passing | Selected effect providers, handler bodies, callbacks, and cleanup dependencies |
 
-**发现依赖与具备执行语义是两个条件。** 阶段 C 的 V3 翻译器须对 [RawIirOp](../../compiler-neo/iir/src/unit.fl) 逐项声明支持范围。首个两出口用例拟从 `unit`、`lit_bool`、`lit_u64`、`local`、`block`、`let_local`、`if_op`、`return_op`、`read_ptr`、`write_ptr`、`error_wrap`、`cleanup_scope` 和已解析的 `drop_call` 开始。入选指令仍需检查具体载荷、类型、布局及出口。未建模的 `intrinsic_op`、`effect_handle`、`effect_resume`、未支持的动态调用及新增未知操作一律未完成，即使已找到所有目标。不得将其翻译成无效果步骤。
+#### Dependency Discovery vs. Operational Semantics Support
 
-**递归反例。** 设 `spin()` 只调用自身。在允许发散的抽象语义中，假设它没有有限终态。此时 `must (result == 42)` 空真，`may` 和 `atom` 均假。若把整个自身契约作为递归假设，就能虚构返回 42 的见证。该例仅说明结果模态，实际栈耗尽或中止仍需建模。
+Discovering a callee and possessing verified execution semantics for an instruction are two independent conditions. Stage C's V3 translator must explicitly declare support for every opcode in [`RawIirOp`](../../compiler-neo/iir/src/unit.fl):
+- **Initial Two-Exit Supported Set**: `unit`, `lit_bool`, `lit_u64`, `local`, `block`, `let_local`, `if_op`, `return_op`, `read_ptr`, `write_ptr`, `error_wrap`, `cleanup_scope`, and resolved `drop_call`.
+- **Payload Validation**: Even supported opcodes must pass checks on concrete payload, type, layout, and exit paths.
+- **Explicit Incomplete Gate**: Unmodeled `intrinsic_op`, `effect_handle`, `effect_resume`, unsupported dynamic calls, and newly added unknown opcodes always evaluate to **incomplete**, even when all call targets are known. They must **never** be translated as no-op steps.
 
-- 对 `must` 的递归上界，须给出单调且可容许的递归规则，证明初始近似、递推保持和极限闭合，或等价的有守卫共归纳论证。空终态不免除故障安全与进展义务。
-- 对 `may`、`atom` 的非空部分和紧确成本见证，须给出实际有限见证，或对**所依赖的递归见证调用**给出 SCC 级良基度量并验证严格下降。可用 `decreases` 提供度量。不能从无下降的循环假设中提取见证。某条有限路径存在不要求其他所有路径也终止。
-- `terminates` 和覆盖所有执行的有限总成本保证须对所有相关递归路径证明良基下降或等价的有限性论证。仅约束已有终态轨迹的 [budget](../../formal/Flurry/Cost.lean) 属于全称上界，不能由此推出终止。`WorstCase` 还要求每个规模存在符合前提的入口和达到上界的实际观察。
+| `RawIirOp` Group | Stage C V3 Translator Status | Handling on Unsupported Payload or Variant |
+|---|---|---|
+| `unit`, `lit_bool`, `lit_u64`, `local`, `block`, `let_local` | Supported (initial two-exit set) | Reject if concrete type or layout is outside modeled scalar/slot subset |
+| `if_op`, `return_op`, `error_wrap` | Supported (initial two-exit set) | Reject if exit tag or error-row structure mismatches task contract |
+| `read_ptr`, `write_ptr` | Supported (initial two-exit set) | Require valid slot/footprint/generation ownership checks |
+| `cleanup_scope`, resolved `drop_call` | Supported (initial two-exit set) | Track ordered cleanup events along every applicable exit |
+| `intrinsic_op`, `effect_handle`, `effect_resume`, unsupported dynamic calls, unknown ops | **Explicitly Incomplete** | Block delivery as incomplete; never emit a no-op transition |
 
-### 5.2 任务身份与缓存
+#### Recursion Counterexample and Modality-Specific Rules
 
-逻辑任务的规范结构拟定如下，磁盘编码另定。
+Consider a diverging function `spin()` whose sole action is calling itself recursively. In an abstract semantics permitting divergence, `spin()` has no finite terminal states:
+- `must (result == 42)` holds vacuously (there are zero finite terminal observations);
+- `may (result == 42)` and `atom (result == 42)` are both **false** (no finite observation exists).
+
+If a verifier blindly admitted the full self-contract as a recursive hypothesis, it could fabricate a spurious witness claiming `spin()` returns `42`. (Note: this example isolates outcome modalities; actual stack exhaustion or runtime aborts still require modeling.)
+
+Accordingly, recursion is governed by three modality-specific rules:
+
+| Obligation Modality | Admissible Recursion Rule | Forbidden Shortcut |
+|---|---|---|
+| **`must` upper bounds** | Monotone, admissible recursion rule proving base approximation, inductive preservation, and limit closure (or equivalent guarded coinduction) | Empty terminal set never waives fault-safety or progress obligations |
+| **`may`, non-empty part of `atom`, and tight cost witnesses** | Actual finite execution witness, or SCC-level well-founded measure (e.g., `decreases`) verified to decrease strictly along **every recursive call relied upon by the witness** (presence of one finite path does not require all other paths to terminate) | Extracting existential witnesses from non-decreasing cyclic hypotheses |
+| **`terminates` and all-execution finite total cost** | Well-founded descent across **all** relevant recursive paths (or equivalent finiteness proof); note [`budget`](../../formal/Flurry/Cost.lean) constrains only existing terminal traces as a universal upper bound and does not imply termination; `WorstCase` additionally requires an admissible input per problem size and an actual observation reaching the upper bound | Inferring termination from a partial-correctness `budget` upper bound |
+
+### 5.2 Task Identity and Caching
+
+The canonical logical task structure is defined by five orthogonal components (wire/disk encoding specified separately):
 
 ```text
 subject   = package and declaration, type and value arguments, runtime identities and substitutions
@@ -223,89 +474,172 @@ context   = signature, theory versions, permitted premises, dependency judgments
 request   = subject, target, semantics, context, expected root, rule version
 ```
 
-[TargetSpec](../../compiler-neo/base/src/effects.fl) 当前含架构、操作系统、环境、对象格式、字节序和指针位宽。完整目标还须另计有效 ABI、布局及 `target_feature`。[InstanceDrop](../../compiler-neo/iir/src/lower_drop.fl) 中的指令、方法、接收类型和实参须按实例规范化，不能持久化局部池编号。保留 `quote` 依赖身份、相等关系和替换，允许无语义变化的绑定改名。
+#### Normalization and Physical-vs-Logical Key Isolation
 
-[PhysicalCodegenKey](../../compiler-neo/iir/src/keys.fl) 已通过 [EnvAbiKind](../../compiler-neo/iir/src/keys.fl) 的[分类逻辑](../../compiler-neo/iir/src/mono.fl) 区分无需交付环境的 `empty_env` 与需要指针槽的 `pointer_slots`。默认分配器和静态自定义分配器都可以没有物理环境槽，二者的逻辑身份与错误行仍须分别检查。行为差异见 [std.mem](../../library/std/mem/allocator.fl)。检验缓存隔离时应固定同一声明、擦除 ABI、环境类别和分派摘要，改变两个 `pointer_slots` 实例中对契约有意义的自定义分配器身份或依赖关系。即使物理键相同，逻辑任务也要区分。对允许共享物理实现但类型不变量不同的实例同理。不能只凭同为 `pointer_slots` 断言物理键相同。
+1. **Complete Target Characterization**: [`TargetSpec`](../../compiler-neo/base/src/effects.fl) currently records architecture, OS, environment, object format, endianness, and pointer width. Task identity additionally includes effective ABI, data layout, and enabled `target_feature` flags.
+2. **Canonical Drop and `quote` Normalization**: Instructions, methods, receiver types, and arguments inside [`InstanceDrop`](../../compiler-neo/iir/src/lower_drop.fl) must be canonicalized per instance without persisting session-local pool IDs. Runtime-dependent `quote` identities, equalities, and substitutions are preserved exactly, while semantically neutral binder alpha-renaming is permitted.
+3. **Physical Key Sharing Must Not Collapse Logical Task Identity**: [`PhysicalCodegenKey`](../../compiler-neo/iir/src/keys.fl) uses [`EnvAbiKind`](../../compiler-neo/iir/src/keys.fl) and its [classification logic](../../compiler-neo/iir/src/mono.fl) to distinguish `empty_env` (no runtime environment delivery needed) from `pointer_slots` (runtime pointer slots required):
+   - Both the default allocator (`std.mem.DefaultAllocator.default`) and a static custom allocator may omit physical environment slots (`empty_env`), yet their logical identities and error rows (`DecideAllocErr`) differ critically (see [`std.mem`](../../library/std/mem/allocator.fl)).
+   - Cache-isolation tests must hold the declaration, erased ABI, `EnvAbiKind`, and dispatch summary fixed while varying contract-significant custom allocator identities or dependencies across two `pointer_slots` instances. Even when two instances share an identical `PhysicalCodegenKey`, their logical verification tasks remain strictly distinct. The same separation applies to instances sharing physical codegen while carrying distinct type invariants. Never assume two instances share a `PhysicalCodegenKey` solely because both classify as `pointer_slots`.
 
-缓存保存可重放的候选证书。消费者重新构造当前任务，摘要只用于查找，最终核对规范结构及依赖。改变目标特征、清理计划、调用契约或前提须重建任务。策略实现变化只影响构造缓存，仍可在相同任务上重放原有证书。旧成功标记永远不能单独解除义务。
+#### Physical Codegen Key vs. Logical Verification Task Isolation
 
-## 6. 与现行语义和相邻提案的关系
+| Instantiation Pair | `EnvAbiKind` | Can Share `PhysicalCodegenKey`? | Must Have Distinct Logical Task? | Reason |
+|---|---|---|---|---|
+| `DefaultAllocator.default` vs. static custom allocator | Both `empty_env` | Potentially same erased physical layout | **Yes** | Distinct `Id<allocator>` and `DecideAllocErr` error rows (`![] T` vs. `![AllocErr] T`) |
+| Two `pointer_slots` custom allocators with different contract invariants | Both `pointer_slots` | Only if decl, erased ABI, env kind, and dispatch summary all match | **Yes** | Distinct runtime `quote` identity and allocator-dependent obligations |
+| Two newtype instances with identical physical representation but different refinements | Same | Yes (erased representation) | **Yes** | Distinct type invariants in `semantics` |
+4. **Replayable Cache Discipline**: Caches persist replayable candidate certificates rather than trusted pass bits. On cache lookup, the consumer rebuilds the current canonical task from scratch, uses digests solely as lookup indices, and verifies exact structural equality and dependencies via replay. Changing target features, cleanup plans, callee contracts, or premises rebuilds the task. Changing a strategy implementation invalidates only the construction cache — existing valid certificates still replay cleanly against unchanged tasks. Stale success flags never discharge an obligation alone.
 
-### 6.1 OSL 与 Proposal 0012
+---
 
-沿用[安全等级](../program-verification/safety.md)、[契约](../resource-management/contracts-and-verification.md)与[程序验证构想](../program-verification/design-vision.md)中的具体 host IIR 和 OSL 语义。MmL 提供表达和检验这些规则的候选基础。将 OSL 编码进 MmL 所需的语义对应尚待证明。
+## 6. Relationship to Existing Semantics and Sibling Proposals
 
-首期选用**入口索引的模态编码**。固定程序 $c$ 和入口快照 $h$，用 $R_c(h,o)$ 表示可经有限执行产生观察 $o$，观察含出口、出口堆和有序事件。在相同入口解释以下三个缩写。
+### 6.1 OSL and Proposal 0012
+
+Program verification follows the concrete host IIR and OSL semantics established in [Safety Tiers](../program-verification/safety.md), [Contracts and Verification](../resource-management/contracts-and-verification.md), and [Program Verification Design Vision](../program-verification/design-vision.md). Matching μ-Logic provides a candidate logical foundation for expressing and checking those rules; full semantic correspondence proofs for encoding OSL into MmL remain an open milestone.
+
+#### Entry-Indexed Modal Encoding
+
+Phase 1 adopts an **entry-indexed modal encoding**. Fix a concrete program $c$ and an entry state snapshot $h$, and let $R_c(h, o)$ denote that $c$ starting from $h$ can finitely produce observation $o$ (comprising exit tag, exit heap, and ordered event trace). At the fixed entry $h$, the three outcome modalities expand as:
 
 $$
 \begin{aligned}
-\operatorname{must}_h(q)&\equiv\forall o.\ R_c(h,o)\to q(o)\\
-\operatorname{may}_h(q)&\equiv\exists o.\ R_c(h,o)\land q(o)\\
-\operatorname{atom}_h(q)&\equiv\operatorname{must}_h(q)\land\operatorname{may}_h(q)
+\operatorname{must}_h(q) &\equiv \forall o.\ R_c(h, o) \to q(o) \\
+\operatorname{may}_h(q)  &\equiv \exists o.\ R_c(h, o) \land q(o) \\
+\operatorname{atom}_h(q) &\equiv \operatorname{must}_h(q) \land \operatorname{may}_h(q)
 \end{aligned}
 $$
 
-这里的模态沿到达终态观察的关系解释，与 §3.3 的全域有效性不同。首期只接纳已证明等价的结果断言片段，暂不为任意结果集合增加幂集或概括公理。
+These modalities quantify over reachable terminal observations along $R_c(h, \cdot)$ and are distinct from the global validity modality of Section 3.3. Phase 1 accepts only outcome-assertion fragments with proved equivalences and avoids introducing powerset or comprehension axioms for arbitrary outcome sets.
 
-- **默认覆盖。** 正常返回、可选缺失及允许的错误出口默认要求所有实际观察满足相应后置条件。按 [Logic.lean](../../formal/Flurry/Logic.lean) 的 `within (casesAt ...)`，`outcomes case` 用同一入口选择首个匹配的效果上界，逐事件检查，包含清理事件。它不会自动产生两个存在性见证。[Proposal 0012](0012-ho-dosl-nir-verification.md) 的结果分解简写需按此区分。例如容量足够且无需分配时，允许返回 `AllocErr` 并不要求该入口存在分配失败路径。
-- **显式见证。** 只有规格要求可达、非空或紧确性时，才生成相应的见证义务。[vc_split](../../formal/Flurry/VC.lean) 对两个 `atom` 的分解在同一入口要求安全、全称覆盖及各自的可达见证。见证允许重叠。一般结果分裂尚须另证编码，不能无条件套用该特例。
-- **空间权限。** 依据已兑现的 `separated`、经布局证明不重叠的区间、已证独立的局部槽位或新分配且未共享的独占块，核对足迹、代际和权限能否组成合法资源分解。普通指针允许顺序别名。两个指针形参不足以推出分离，独占一块也不能单独证明另一视图不指向它。Frame Rule 还要求安全、局部性和帧保持证明。共享一条逻辑推导不能复制仿射资源。
+1. **Default Coverage**: Normal returns, optional absence (`null`), and permitted error exits default to universal coverage — every actual observation must satisfy the corresponding postcondition. Following `within (casesAt ...)` in [`Logic.lean`](../../formal/Flurry/Logic.lean), `outcomes case` selects the first matching effect upper bound at the same entry and checks events in order, including cleanup events. It does **not** automatically require two separate existential witnesses, and the outcome-splitting shorthand in [Proposal 0012](0012-ho-dosl-nir-verification.md) must respect this distinction. For example, when a buffer already has sufficient capacity and never allocates, permitting `AllocErr` in the error row does not demand an allocation-failure witness at that entry.
+2. **Explicit Witnesses**: Existential reachability obligations are emitted only when the specification explicitly demands reachability, non-emptiness, or tightness. [`vc_split`](../../formal/Flurry/VC.lean) decomposes two `atom` outcomes at the same entry into safety, universal coverage, and individual reachability witnesses (witnesses are allowed to overlap). General outcome splitting requires a separate encoding proof and cannot apply this special case unconditionally.
+3. **Spatial Permissions and Aliasing**: Disjoint resource splitting is justified only by fulfilled `separated` predicates, layout-proved non-overlapping ranges, independent local stack slots, or freshly allocated unshared exclusive blocks — checking footprints, generations, and permission fractions together. Ordinary Flurry pointers permit sequential aliasing: two pointer parameters never imply separation on their own, and holding exclusive ownership of one block does not alone prove another view cannot alias it. Applying the Frame Rule additionally requires safety, locality, and frame-preservation proofs. Sharing a DAG node inside a logical derivation never duplicates an affine `Once` resource.
 
-正常返回、缺失、错误返回、验证失败、非法访问和中止要分别建模。区分行为上界、事件顺序、资源交付及失败保持。有限终态的全称命题无法排除卡死或无限执行，故障可达性、进展和终止须各自说明。效应范围沿用现行 direct passing 与受检前提边界。
+Normal returns, optional absence, error returns, verification failures, invalid memory accesses, and runtime aborts are modeled as distinct exit categories, separating behavioral upper bounds, event ordering, resource delivery, and failure preservation. Universal claims over finite terminal states never rule out stuckness or infinite execution; fault reachability, progress, and termination require explicit individual obligations. Algebraic effects follow existing direct-passing and checked-premise boundaries.
 
-### 6.2 Proposal 0013 与变换证据
+#### Spatial Separation and Frame Rule Boundary Examples
 
-[Proposal 0013](0013-pipeline-projection-and-native-compilation-stack.md) 对 `verified` 函数的后续变换提出核验要求。本文的初始根目标只覆盖优化前实例。若要把保证延伸到变换后，须绑定源与目标程序、适用前提、目标特征及所保留的观察关系，并证明变换满足该关系。
+```flurry
+-- REJECTED for Frame Rule: ordinary pointer parameters p and q may alias sequentially;
+-- exclusive ownership of p alone does not prove q points to a disjoint block
+verified fn write_without_separation(p: *u64, q: *u64) -> () {
+    p.* = 7u64;
+    -- Cannot frame q.* unchanged without an established separation fact
+}
 
-现有 [ProofCert](../../compiler-neo/egraph/src/proof_cert.fl) 记录规则、求解器、摘要等信息。仅有这些字段不能在 MmL 内重建推导。可选方案为提供可重放的证明翻译，或将专用判定器及其适用域列入额外可信基。两种路径须分别报告，不能由一个通用的“已验证”标志隐去差异。
+-- VALID for Frame Rule: explicit separation premise justifies disjoint footprint splitting
+verified fn write_with_separation(p: *u64, q: *u64) -> ()
+where
+    requires separated(p, q),
+    ensures p.* == 7u64 and q.* == q'old.*,
+{
+    p.* = 7u64;
+}
+```
 
-建议交付报告将 `source_iir_proof`（如 `MmLReplayed`）与逐变换的 `backend_transform_trust` 分栏。后者区分没有应用该变换、依赖具名专用判定器、已重放精化推导。基准降码自身的信任依赖另列。对 `verified` 实例，未通过适用检查的可选重写不得应用，必需变换缺少所需依据则阻止相应保证的交付。
+### 6.2 Proposal 0013 and Transformation Evidence
 
-接入前须让消费者从实际变换重建规范化的左右项、前提、适用域、目标环境、所保留的观察及求解器版本和参数，逐项对照证据。校验记录自身摘要不足以确认它适用于当前变换。若采用专用判定器，按授权范围重新核验。优先为纯结构变换生成可重放证明，再评估外部求解器轨迹的翻译成本。
+[Proposal 0013](0013-pipeline-projection-and-native-compilation-stack.md) imposes strict verification gates on post-IIR backend optimizations applied to `verified` functions. Initial root goals in Proposal 0014 cover only the frozen pre-optimization host IIR instance. Extending formal guarantees across an optimization pass requires explicitly binding:
+- source and target IR units;
+- applicability preconditions;
+- active target features and ABI environment;
+- the exact preserved observation relation —
+accompanied by a proof that the transformation preserves that relation.
 
-## 7. 证据与分阶段验收
+#### Disclosing `ProofCert` vs. Replayable Derivations
 
-**阶段 A 与 B 纯库级实现。** [packages/mml](../../packages/mml/README.md) 作为无 sysroot 特权、无编译器改动的普通用户态 Flurry 包，同时提供：（1）线格式 v1 全局正片段的运行期独立重放（支持运行时依赖 `Allocator` 与 `DecideAllocErr`）及离线 Python 参考对拍；（2）单状态域类型化演算与同签名定理导入检查；（3）纯编译期无指针作用域构造器 `CtTheory`（自动计算 de Bruijn 索引并拒绝兄弟作用域绑定逃逸）与编译期证明门禁 `require_derived` / `require_replayed_v1`。
+The existing [`ProofCert`](../../compiler-neo/egraph/src/proof_cert.fl) record stores rule identifiers, solver metadata, and digests; those fields alone are insufficient to reconstruct an MmL derivation. Two explicit trust paths are supported and **must always be reported separately** rather than collapsed into a single boolean "verified" flag:
 
-**阶段 C–D 离线语义与用户态模型实验。** 两出口单槽程序在 [packages/mml 用户态测试](../../packages/mml/src/deduction_tests.fl) 中作为纯领域理论建模，不侵入编译器驱动；[D 的 Lean 对照](../../formal/README.md#proposal-0014-阶段-d--两出口单槽片段) 在共享后序程序 `formal/slot-v1.sexp` 上形式化比较 V3 与 V4 的信任边界、故障注入及重放成本。实验不改变复审批准范围，也不代表编译器侧 host IIR 任务签发（§5）或 R1–R6 全量完成。
+| Delivery Report Column | Recorded Values | Trust Interpretation |
+|---|---|---|
+| `source_iir_proof` | e.g., `MmLReplayed` | Root host IIR obligations replayed by the standalone MmL kernel |
+| `backend_transform_trust` (per transform) | `NotApplied` / `NamedDedicatedChecker(domain)` / `ReplayedRefinement` | Separates transforms that did not fire, transforms trusting an explicitly named solver/checker on its authorized domain, and transforms backed by a replayed refinement derivation |
+| `reference_lowering_trust` | Explicit baseline lowering dependency | Discloses trust placed in the unoptimized reference lowering itself |
 
-**早期原型实验。** [原型及脚本](../../tmp/mml-design/README.md) 位于提交 `5630a419`。在仓库根目录使用已有 Stage-0 luna 和真实 sysroot 复现。
+- On `verified` instances, optional rewrites failing applicability validation must not be applied; mandatory transformations missing required evidence block delivery of the corresponding post-transform guarantee.
+- Before accepting transformation evidence, the consumer must reconstruct the canonical LHS, RHS, preconditions, applicability domain, target environment, preserved observation relation, and solver version/parameters directly from the actual transformation and match every field against the evidence (validating only the certificate's self-digest does not bind it to the active transform).
+- Implementation prioritizes generating replayable proofs for pure structural transformations first, then evaluating translation costs for external solver proof traces.
+
+#### Illustrative Multi-Column Delivery Report Comparison (R6)
+
+```text
+-- Case 1: Posterior rewrites disabled on verified fn update_slot
+source_iir_proof        = MmLReplayed(task_digest=0x..., premises=[base_osl_v1])
+backend_transform_trust = [ (egraph_posterior, NotApplied) ]
+reference_lowering_trust = ReferenceLowering(target=x86_64_linux, version=v1)
+
+-- Case 2: Posterior rewrite applied with SMT solver certificate (explicitly separated from MmL replay)
+source_iir_proof        = MmLReplayed(task_digest=0x..., premises=[base_osl_v1])
+backend_transform_trust = [
+    (flow_structural_fold, ReplayedRefinement(cert_digest=0x...)),
+    (egraph_bitvec_rule_42, NamedDedicatedChecker(solver=bitwuzla_0_7, domain=bv64_exact)),
+]
+reference_lowering_trust = ReferenceLowering(target=x86_64_linux, version=v1)
+```
+
+---
+
+## 7. Evidence and Staged Acceptance
+
+### Current Implementation and Experimental Evidence
+
+1. **Stage A and Stage B Pure User-Space Library Implementation**: [`packages/mml`](../../packages/mml/README.md) is implemented as an ordinary user-space Flurry package with zero sysroot privileges and zero compiler modifications, providing:
+   - Wire-format v1 global positive fragment standalone runtime replay (supporting Flurry's runtime-dependent `Allocator` and `DecideAllocErr` paradigm) plus offline Python reference differential checking;
+   - Single-state-sort typed calculus and same-signature theorem import verification;
+   - Pure compile-time pointer-free scoped DAG builder `CtTheory` (automatically computing de Bruijn indices and rejecting sibling-scope binder escapes) and static compile-time proof gates `require_derived` and `require_replayed_v1`.
+2. **Stage C–D Offline Semantic and User-Space Model Experiments**: A two-exit single-slot program is modeled as a pure domain theory in [`packages/mml` user-space tests](../../packages/mml/src/deduction_tests.fl) without modifying the compiler driver; the [Stage D Lean comparison](../../formal/README.md#proposal-0014-阶段-d--两出口单槽片段) formalizes and benchmarks V3 vs. V4 trust boundaries, fault injection, and replay overhead over the shared post-order program `formal/slot-v1.sexp`. These experiments neither expand the approved Stage A delivery scope nor imply completion of compiler-side host IIR task issuance (Section 5) or full R1–R6 acceptance.
+
+   In that Stage D Lean fault-injection matrix over the two-exit single-slot program:
+   - **Valid program + complete certificate**: accepted by both V3 and V4.
+   - **Injected extra write on failure exit (preserved in both program and VC)**: rejected by both V3 and V4.
+   - **Injected write edge omitted only from the failure VC**: accepted by V3 (exposing V3's VC-translation trust assumption), **rejected by V4** (caught by replaying operational steps against the encoded program tree).
+   - **Injected write edge omitted already during raw IIR-to-program-tree encoding**: accepted by both V3 and V4 (showing why raw frozen `IirUnit` encoding fidelity remains an explicit audit boundary in both versions).
+   - **Valid program missing a terminal step in the path certificate**: inapplicable to V3 (no path certificate), **rejected by V4**.
+3. **Early Prototype Experiment**: The [initial prototype and verification scripts](../../tmp/mml-design/README.md) (commit `5630a419`) reproduce at the repository root using Stage-0 `luna` and the real sysroot:
 
 ```sh
 python3 -B tmp/mml-design/verify.py
 ```
 
-原型在同一 comptime VM 中检查了一个条件定理和一个无前提定理。13 个改动后的输入均按预期被拒绝。同时更换目标和相应前提后，同一组指令能证明另一个条件定理。独立枚举的 256 种两状态组合中，112 种满足归纳前提，32 种同时满足入口分离。详见[实验记录](../../tmp/mml-design/evidence.md)。有限枚举无法证明内核实现健全。此实验尚未具备独立重放、通用 MmL 演算或真实程序交付能力。
+The prototype verified one conditional reachability theorem and one zero-premise theorem inside the same `comptime` VM, rejected all 13 adversarial mutations as expected, and proved a distinct conditional theorem with the same proof instructions after swapping both the goal and corresponding premises. Across all 256 independently enumerated two-state transition combinations, 112 satisfy the inductive premises and 32 also satisfy entry disjointness (see [experiment record](../../tmp/mml-design/evidence.md)). Finite enumeration does not establish kernel soundness, and that early prototype lacked standalone replay, the general MmL calculus, and real program delivery integration.
 
-| 阶段 | 应能独立验收的结果 | 必须拒绝或识别的情况 |
+### Staged Acceptance Matrix (Stages A–D)
+
+| Stage | Independently Verifiable Deliverables | Mandatory Rejection / Detection Cases |
 |---|---|---|
-| A · 独立重放 | 不加载策略和 comptime VM，消费任务与证书，重建第 3.2 节两类判断 | 越界引用、篡改前提、换目标、截断、尾随数据、资源耗尽 |
-| B · 可扩展逻辑 | 固定受支持的规则清单及其侧条件，给出相对模型的健全性论证，再用 Flurry 派生引理 | 变量捕获、负递归、混淆两种变量、局部假设泄漏、跨理论偷用公理 |
-| C · 实例交付 | 用有两个出口的具体函数，成功时写一个授权槽，失败时保持旧值和代际。逐入口与有限参考语义对照，验证调用方交付行为 | 漏错误出口、失败时多写、重复清理、错误复用分配器身份、递归自证、缺少依赖证书 |
-| D · 缩小可信基 | 同一封闭 IIR 片段比较 V3 与 V4，公开假设、证书大小、检查步数、峰值内存和耗时 | 分别注入程序编码漏边与验证条件漏边，指出两版各能检出哪一类 |
+| **A · Standalone Replay** | Consume wire task and certificate bytes without loading strategies or the `comptime` VM; reconstruct both Section 3.2 judgment classes | Out-of-bounds references, tampered premises, swapped goal, truncated input, trailing bytes, resource budget exhaustion |
+| **B · Extensible Logic** | Freeze supported rule list and side conditions; supply model-relative soundness argument; derive lemmas in Flurry | Variable capture, negative recursion, element/set variable confusion, local assumption leakage, cross-theory axiom smuggling |
+| **C · Instance Delivery** | Concrete two-exit function writing an authorized slot on success and preserving old value & generation on failure; compare entry-by-entry against finite reference semantics and validate caller delivery | Dropped error exit, extra write on failure, duplicate cleanup, wrong allocator identity reuse, cyclic self-proof, missing dependency certificate |
+| **D · Shrinking the TCB** | Compare V3 and V4 on the identical closed IIR fragment, publishing assumptions, certificate size, checking steps, peak memory, and runtime | Inject program-encoding dropped edge vs. VC-generation dropped edge separately and demonstrate which class each version catches |
 
-复审时用下列对照区分设计选择。这些是后续验收要求，未计入上面的原型实测。
+### Review Contrast Acceptance Suite (R1–R6)
 
-| 编号 | 输入与预期 |
+The following contrast scenarios distinguish design choices during review and define downstream acceptance requirements (distinct from the early prototype results above):
+
+| ID | Adversarial Input and Expected Behavior |
 |---|---|
-| R1 | 用 §3.3 的两态模型拒绝局部 Framing。分别拒绝从未消解的局部假设执行 `park` 与集合替换。检查嵌套负极性、元素变量多值替换、兄弟绑定逃逸和共享 DAG 的重放用量 |
-| R2 | 注入策略超限、畸形返回、译码遗漏错误边或清理边。前两项不得产生判断，后两项应由覆盖检查或与 [Lean 有限语义](../../formal/Flurry/Semantics.lean) 的逐入口对照检出。区分自动拒绝与仅在对照中发现 |
-| R3 | 包 A 导出条件定理，包 B 换同名符号、增加矛盾公理或伪造依赖，包 C 拒绝将它用于原任务。只改变策略而保持判断与证据有效时允许重放 |
-| R4 | 容量足够时不要求错误见证。两个允许别名的指针不能无依据套用 Frame Rule。拒绝 `spin` 用自身产生见证，同时允许独立的有限见证与另一条发散路径共存 |
-| R5 | 仅经函数值、虚表或析构到达的未证明实例仍阻断交付。同物理键不同逻辑身份、改变后置条件、目标特征或清理计划时，旧成功标记均无效 |
-| R6 | 对同一函数分别禁用与启用后验重写，比较分栏报告。更换左右项、前提或目标特征后，即使重新计算记录摘要，旧证据仍不得用于新变换 |
+| **R1** | Reject local Framing using the Section 3.3 two-state model. Separately reject `park` and set substitution from undischarged local assumptions. Verify rejection of nested negative polarity, multi-value substitution for element variables, sibling binder escape, and bounded replay metering on shared DAGs |
+| **R2** | Inject strategy budget exhaustion, malformed return payloads, and omitted error or cleanup edges during translation. The first two must produce zero judgments; the latter two must be caught by coverage auditing or entry-by-entry comparison against [Lean finite semantics](../../formal/Flurry/Semantics.lean). Explicitly distinguish automatic rejection from differential-audit detection |
+| **R3** | Package A exports a conditional theorem; Package B renames colliding symbols, adds inconsistent axioms, or forges dependencies; Package C rejects using Package B's artifact for the original task. Changing only the proof strategy while keeping judgment and evidence valid continues to replay cleanly |
+| **R4** | Sufficient capacity requires no allocation-failure witness. Two potentially aliasing pointer parameters cannot invoke the Frame Rule without separation proof. Reject `spin` self-witnessing while permitting an independent finite witness to coexist with another diverging path |
+| **R5** | Unproved instances reachable solely via function values, vtables, or destructors still block delivery. Identical `PhysicalCodegenKey` with distinct logical identity — or changes to postconditions, target features, or cleanup plans — invalidate stale cached success markers |
+| **R6** | Compare multi-column delivery reports on the same function with posterior rewrites disabled vs. enabled. Changing LHS/RHS, premises, or target features prevents old evidence from certifying the new transform even if the record's own digest is recomputed |
 
-A 到 C 是推荐的首期路线。D 目前只有单槽片段的 Lean 实测，尚无编译器性能结论。本文不引入新的语法关键字、函数 ABI、内置包或独立 CLI。
+**Roadmap Scope Summary**: Stages A through C form the recommended initial program-verification roadmap. Stage D currently has single-slot Lean benchmark data only and no compiler-wide performance conclusions yet. This proposal introduces **no** new syntax keywords, function ABIs, built-in packages, or standalone CLI tools.
 
-## 8. 多方审查问题
+---
 
-下列编号与第 7 节对照验收对应。复审通过了阶段 A 的设计边界，后续阶段仍须独立验收。
+## 8. Multi-Party Review Issues
 
-| 编号 | 待决问题 | 提案倾向 |
-|---|---|---|
-| R1 · 逻辑 | 四条片段指令哪些应保留在长期内核，哪些可从更小的演算派生？ | A 直接检查四条，B 优先派生 `refl`、`merge` |
-| R2 · 可信边界 | 首期能否接受 V3 的翻译正确性假设？是否要求独立进程或第二实现复核？ | V3 限定支持集，扩展策略沿用 0002，另做离线复核 |
-| R3 · 语言与库 | 普通编译期函数是否足以表达带绑定的理论？跨包引理如何携带上下文？ | 显式挂载，导出版本化任务与证书，由消费方重放 |
-| R4 · 资源与结果 | 0012 中每类效果分支何时只需覆盖，何时须给出可达见证？哪些事实支持分离和局部推理？ | 入口索引模态，默认覆盖，显式要求才生成见证 |
-| R5 · 编译与交付 | 如何独立发现缺失实例、遗漏出口和递归依赖？哪些输入改变需重建任务？ | 规格附表与实例闭包分别验收，按模态处理递归 |
-| R6 · 后端 | 0013 的专用变换证据应翻译成 MmL 推导，还是单列可信判定器？ | 分栏披露，专用判定器绑定实际变换，再逐步翻译 |
+The six review items below align 1-to-1 with the R1–R6 acceptance contrasts in Section 7. Round 1 review approved Stage A's architectural boundaries; subsequent stages remain subject to independent acceptance review.
+
+| ID | Open Design Question | Proposal Leaning | Alignment with Staged Gates |
+|---|---|---|---|
+| **R1 · Logic** | Which of the four fragment instructions belong in the long-term kernel, and which should derive from a smaller base calculus? | Stage A checks all four directly; Stage B prefers deriving `refl` and `merge` from propositional reasoning + Modus Ponens | Benchmarked directly on TCB size, steps, and byte length in Stage B |
+| **R2 · Trust Boundary** | Is V3's translation-correctness assumption acceptable for Phase 1? Is an independent process or second implementation required for re-checking? | Restrict V3 to an explicit supported opcode set, follow Proposal 0002 layered sandboxing for strategies, and pair with an offline reference checker | Verified via Stage A offline checker + Stage C coverage audits + Stage D V3/V4 fault injection |
+| **R3 · Language & Libraries** | Are ordinary `comptime` functions sufficient to express theories with binders? How do cross-package lemmas carry context? | Explicit mounting, exporting versioned canonical tasks and certificates replayed locally by consumers against their own import environments | Verified via `CtTheory` scope checks and `GlobalTask.check_import` in Stages A–B |
+| **R4 · Resources & Outcomes** | When does each outcome branch in Proposal 0012 require universal coverage vs. an existential reachability witness? Which facts justify separation and local reasoning? | Entry-indexed modal encoding; default universal coverage; emit witness obligations only when explicitly demanded by spec | Verified against `Logic.lean` / `VC.lean` and Stage C two-exit single-slot tests |
+| **R5 · Compilation & Delivery** | How are missing instances, dropped exits, and recursive dependencies caught independently? Which input changes invalidate a task? | Separate verification of specification side-table and instance closure; modality-aware SCC recursion rules; logical task identity separate from `PhysicalCodegenKey` | Verified via Stage C instance closure, allocator identity isolation, and `spin` counterexamples |
+| **R6 · Backend** | Should Proposal 0013's specialized transformation evidence translate into MmL derivations, or list dedicated trusted checkers separately? | Separate multi-column disclosure binding dedicated checkers to exact canonical transform fields, progressively translating pure structural transforms into replayable proofs | Verified via R6 multi-column delivery reports and tampered-transform rejection tests |

@@ -1,62 +1,128 @@
-# 引用代码与控制生成阶段
+# Quoting Code and Controlling Generation Stages
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/cmtt/quotation-and-stages.md)
 
-引用一个表达式会取得它的代码，而不是执行它。生成器可以在编译时选择这份代码，等接入完成后再由运行时执行其操作。
+## Introduction
 
-这使程序结构能够在编译时确定，同时保留真实输入在运行时才出现的边界。
+Quoting an expression captures its typed program structure as a compile-time value instead of executing it immediately. A compile-time generator can inspect configuration, select among quoted fragments, compose layers of logic, and splice the finished code into a runtime function—where its operations finally execute against real runtime inputs.
 
-## 语法
+This separation lets program structure be decided statically at compile time while preserving the exact boundary where runtime values, effects, and resource lifecycles take place.
 
-~~~text
+## Grammar
+
+```text
 contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
 splice_expr -> ~<expr> | ~[ substitution* ] <expr>
 quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr))?
-~~~
+```
 
-## 正式定义
+In `contextual_expr_type`, the optional `unsafe` prefix marks code whose body contains `unsafe` operations, and `< runtime_binding* |- expr >` specifies the runtime context `Ψ` required by the body and the runtime result type `T` it delivers.
 
-### 引用保存什么
+## Formal Specification
 
-< Ψ |- T > 表示一份表达式代码：当 Ψ 中的绑定得到合法供应时，该表达式按 T 交付 runtime 结果。Ψ 为空只表示没有这些局部绑定需求，不保证代码纯、无全局访问或无效应。
+### What a Quotation Preserves
 
-quote 固定代码中已经解析的声明来源和绑定关系。它可以保留尚待实例化的参数与义务，但接入目标前必须兑现本次需要的检查。
+A contextual expression type `< Ψ |- T >` denotes a compile-time code value representing an expression that, whenever every runtime binding in `Ψ` is validly supplied, evaluates at runtime to deliver a result of type `T`:
 
-普通表达式 quote（`'(...)`）遵循封闭控制边界（DR-0019 选项 1）：禁止在 quote 中引用未在内部闭合的 `return`、`break`、`continue` 或 `resume`，仅保留 quote 内部自建函数、闭包与循环的局部控制目标；未处理的错误传播 `!E` 与代数效应 `#Eff` 完整体现在结果类型 `T`（`< Ψ |- !E #Eff T >`）中，由接入点正常检查。若 quote 内部使用了 `unsafe { ... }` 等不安全操作，代码类型自动携带 `unsafe` 标记（`unsafe < Ψ |- T >`），并要求对应 splice 接入点位于 `unsafe` 上下文中。
+- **Empty context `<>` does not mean pure**: An empty context `< |- T >` means only that the quoted expression requires no local runtime bindings from `Ψ`. It does **not** imply that the expression is pure, free of global state access, free of I/O, or free of algebraic effects.
+- **Lexical provenance and fixed bindings**: Quoting records the already-resolved declaration provenance and lexical binding identities of every referenced symbol. Later shadowing at the splice site never hijacks those bindings.
+- **Pending parametric obligations**: A quotation may retain legitimate uninstantiated compile-time parameters and obligations (such as generic type parameters or trait bounds), provided every obligation required by a concrete splice is discharged before runtime code delivery.
 
-### 两阶段
+#### Closed Control Boundaries and `unsafe` Propagation (DR-0019)
 
-生成器及代码值在 comptime，代码主体在 runtime。splice 的操作数回到 comptime 取得代码，再把主体接到 runtime 位置。操作数中的生成器可以构造另一份 quote，这仍只有两个阶段。
+Ordinary expression quotations `'(...)` enforce a **closed control boundary** (DR-0019 Option 1):
 
-不能生成一个 runtime 通用 quote 值，也不能通过 Any 把只有编译时表示的代码放进运行时对象。类型或 quoted code 用作编译时参数，与真正作为运行时字段交付，是不同要求。
+- **Forbidden escaping control transfers**: A quotation body must not contain a `return`, `break`, `continue`, or `resume` that targets an enclosing function, loop, or effect handler outside the quotation, nor an error (`!`) or optional (`?`) propagation targeting an enclosing function outside the quotation.
+- **Local control targets inside the quotation**: Functions, closures, loops, and handlers declared *inside* the quotation body retain their own internal control targets normally.
+- **Errors and algebraic effects in the result type**: Unhandled error rows `!E` and algebraic effect rows `#Eff` are not silently swallowed; they remain explicitly recorded in the code result type `T`—for example, `< Ψ |- !E #Eff T >`—and are checked normally against the splice site's error and effect environment.
+- **`unsafe` capability propagation**: If a quotation body contains `unsafe { ... }` or any other operation requiring an unsafe context, its contextual code type automatically carries the `unsafe` prefix (`unsafe < Ψ |- T >`). Every splice site `~<code_expr>` consuming that code value must itself reside inside an `unsafe` function or `unsafe { ... }` block. A safe `comptime fn` cannot smuggle `unsafe` operations silently into a safe runtime function.
 
-普通数据通过 Splice 转换为运行时值；代码 splice 接入程序和绑定。为数据实现 Splice，不会自动得到代码类别、上下文或控制接口的合法性。
+| Aspect Inside `'(...)` | Treatment in `< Ψ \|- T >` | Splice-Site Requirement |
+|---|---|---|
+| Local loop `break` / `continue` inside quote | Allowed; targets the inner loop | Standard runtime control flow |
+| Unclosed `return` / `break` / `continue` / `resume` | Rejected at quote construction | N/A (closed control boundary) |
+| Unhandled errors `!E` | Recorded in result type `< Ψ \|- !E T >` | Target site must permit or handle `!E` |
+| Unhandled effects `#Eff` | Recorded in result type `< Ψ \|- #Eff T >` | Target site must permit or handle `#Eff` |
+| `unsafe { ... }` operations | Propagated to `unsafe < Ψ \|- T >` | Target site must be `unsafe` |
 
-### Rank-1
+### Two-Stage Architecture
 
-上下文参数在生成器或模板最外层量化。一次应用确定相应上下文后，代码参数引用这次实例的接口。以下为内部记号：
+Flurry's CMTT model is strictly **two-stage**:
 
-~~~text
-允许：forall Ψ,T. Expr(Ψ,T) -> Expr(Ψ,T)
-不提供：把 forall Ψ. Expr(Ψ,T) 作为普通参数，函数内任意实例化 Ψ
-~~~
+1. **Compile time (`comptime`)**: Generators, contextual code values (`< Ψ |- T >`, `< T -| Ψ >`), types (`Type`), and code-composition metadata live exclusively at compile time.
+2. **Runtime (`runtime`)**: Spliced code bodies execute at runtime against concrete runtime inputs and resources.
 
-第一条可以在不同调用处接受不同上下文；它不允许在某次调用内部凭空改变固定外部对象身份。any 不代表一个新的上下文量化变量。
+When a splice `~<operand>` appears inside a runtime position (or inside a runtime quotation body), its `operand` steps back to `comptime` to compute a code value, and the resulting body is spliced into the surrounding `runtime` position. Even if `operand` invokes a generator that constructs another quotation internally, the system still has only **two** execution stages (`comptime` constructing `runtime`), never a third runtime-generation stage.
 
-### 单洞
+| Value or Construct | Stage Where Value Exists | Allowed in `Ψ` (Runtime Context)? | Allowed in Runtime Struct Field? | Cross-Stage Mechanism |
+|---|---|---|---|---|
+| Ordinary scalar / aggregate (`u32`, `bool`, `struct`) | `comptime` or `runtime` | Yes (at `runtime`) | Yes | Value lifting via `Splice` protocol |
+| `Type` value | `comptime` only | **No** | **No** | Compile-time parameter / `where` clause only |
+| Expression code `< Ψ \|- T >` | `comptime` only | **No** | **No** | Code splice `~<...>` into runtime position |
+| Pattern code `< T -\| Ψ >` | `comptime` only | **No** | **No** | Pattern splice `~<...>` into pattern position |
+| `Any` holding `< Ψ \|- T >` | `comptime` only (witness preserved) | **No** | **No** | Code splice after recovering concrete witness |
 
-每个 quote 的 runtime 主体至多一个接入点。块、lambda 和运行时分支里的接入都属于这份主体；互斥分支各写一次仍是两个。重复使用同一代码值也不抵消次数。
+Consequently:
 
-quote fn 在 quote 内的应用计一个隐式接入；它自己的主体独立检查。通过带 arm 接入协议的 use 聚合规则也计一个接入，而不按最终 arm 数量累计。
+- There is no universal runtime quote value and no runtime JIT/eval object for CMTT code.
+- Widening a quoted code value or a `Type` to `Any` does not make it deliverable as a runtime struct field or runtime local value. Using `Type` or quoted code as a compile-time parameter is fundamentally distinct from delivering a runtime field.
+- **Data `Splice` vs. code splicing**: Ordinary compile-time data crosses from compile time to runtime via the `Splice` value-lifting protocol (see [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md)), whereas CMTT code splicing integrates a program body together with its contextual bindings and control interface. Implementing `Splice` for a data type never grants code-kind validity, contextual binding interfaces, or control-boundary evidence.
 
-splice 操作数中的 comptime 计算不属于外层 runtime 主体。普通 runtime 函数体不是 quote，可有多个独立接入。展开后删除 splice 节点或常量折叠不能补救原本有两个洞的 quote。
+### Stage Boundaries for Generator Inputs and Quotations
 
-## 常见示例
+Because compile-time generators construct runtime code without executing it, every expression inside a generator belongs unambiguously to one of two stages:
 
-### 引用输出动作没有提前输出
+1. **Generator body (`comptime`)**: Evaluates ordinary compile-time control flow (`if`, `when`, `match`, `while`, `inline for`), computes configuration data, checks `requires` / `ensures` contracts on compile-time data, and selects or wraps code values. It cannot read any runtime binding listed in `Ψ` or call runtime-only functions.
+2. **Quotation interior (`runtime`)**: Checked against the virtual runtime bindings in `Ψ` and lexical runtime captures. It may call ordinary runtime functions, manipulate pointers, perform I/O or algebraic effects (`#Eff`), and propagate errors (`!E`), but none of those runtime actions execute while the generator runs.
+3. **Nested splice operand (`~<operand>` inside a quotation)**: Steps back to `comptime` to compute a code value whose body is spliced into the enclosing quotation's single hole. The operand has access to the generator's compile-time bindings, not to the quotation's runtime bindings in `Ψ`.
 
-~~~flurry
+A generator may store a runtime function's declaration identity (`fn(bool) -> bool`) as compile-time data and emit a call to it inside `'(...)`, without invoking that runtime function during generation. Conversely, a `comptime fn` cannot be invoked inside the runtime body of `'(...)` unless it is evaluated in a compile-time context or splice operand.
+
+### Rank-1 Context Polymorphism
+
+Context polymorphism in Flurry is restricted to **rank-1**: context parameters may be quantified only at the outermost level of a generator or template, and each call site instantiates that context interface once for the call. Using internal specification notation:
+
+```text
+Allowed:     forall Ψ, T. Expr(Ψ, T) -> Expr(Ψ, T)
+Not offered: passing (forall Ψ. Expr(Ψ, T)) as an ordinary parameter to be instantiated
+             at arbitrary contexts inside the callee
+```
+
+What rank-1 permits and forbids:
+
+- **Permitted**: A single polymorphic generator can be called at one site with `< x: i32 |- i32 >` and at another site with `< a: bool, b: u64 |- u64 >`, instantiating `Ψ` independently per call.
+- **Forbidden**: Accepting a higher-rank polymorphic code scheme as an argument and instantiating its `Ψ` with multiple unrelated contexts inside one invocation.
+- **No identity fabrication**: Rank-1 polymorphism never allows a callee to alter or invent fixed outer runtime object identities during a call.
+- **`any` is not a context quantifier**: Using `any` or `Any` does not introduce a hidden higher-rank context quantifier variable.
+
+### The Single-Hole Restriction
+
+Every runtime quotation body (`'(...)` or `'<...>`) may contain **at most one** code splice point ("single-hole" discipline):
+
+| Construct Inside a Quote Body | Counts Toward the Quote's Single-Hole Budget? | Rule |
+|---|---|---|
+| Explicit expression splice `~<e>` or `~[...]<e>` | Yes (`+1`) | Counts wherever it appears in the runtime body. |
+| Explicit pattern splice `~<p>` or `~[...]<p>` | Yes (`+1`) | Shares the same single-hole budget as expression splices. |
+| Direct application of a `quote fn` inside a quote body | Yes (`+1`, implicit splice) | The `quote fn`'s own body is checked independently against its own single-hole limit. |
+| Arm aggregation via `use` (arm-splicing protocol) | Yes (`+1`, as one aggregation site) | Counts as one hole regardless of how many arms the protocol expands to. |
+| Mutually exclusive runtime branches (`if c { ~<a> } else { ~<b> }`) | Yes (`+2` total — **rejected**) | Both branches belong to the same quote's runtime body; mutual exclusion does not merge them into one hole. |
+| Splicing the same code variable twice (`~<a> + ~<a>`) | Yes (`+2` total — **rejected**) | Reusing the same code value does not reduce the hole count. |
+| Splices inside a nested block or runtime lambda inside the quote | Yes (`+1` each) | Blocks and runtime lambdas inside the quote belong to that quote's runtime body. |
+| Compile-time computation inside a splice operand (`~<compose(a, b)>`) | No (belongs to `comptime` operand) | Only the outer `~<...>` counts as the quote's hole; `compose` runs at compile time. |
+| Multiple splices in an ordinary runtime `fn` body | N/A (not a quote) | Ordinary runtime functions are not quotations and may contain arbitrarily many independent splices. |
+
+Post-expansion optimization (such as dead-branch elimination or constant folding that later removes a splice node) **never** rescues a quotation that originally contained two holes. The single-hole rule is a static well-formedness property of each source quotation, ensuring linear, local checking without requiring full expansion of generated trees first.
+
+Despite the single-hole limit per individual quotation, generators can build arbitrarily large multi-statement, multi-branch, or multi-state programs by **chaining** quotations iteratively (each step wraps the previously constructed code inside one hole; see [Constructing Finite Programs at Compile Time](program-construction.md)).
+
+## Common Examples
+
+### Quoting an Action Does Not Execute It Early
+
+Quoting delays runtime actions until the spliced body executes at runtime:
+
+```flurry
 pure comptime fn greeting_code() -> < |- void > {
     '(println("hello"))
 }
@@ -68,13 +134,15 @@ test {
     greet();
     println("after");
 }
-~~~
+```
 
-运行时输出 before、hello、after。生成 greeting_code 的代码值不执行 println，因此生成器的 pure 与生成主体的输出并不矛盾。
+Runtime output: `before`, `hello`, `after`. Evaluating `greeting_code()` at compile time constructs only the code value and does not call `println`. Therefore, marking the generator `pure comptime fn` does not conflict with the runtime side effect inside the quoted body.
 
-### 一个洞增加一层计算
+### Adding a Layer of Computation Through a Single Hole
 
-~~~flurry
+Each quotation uses one hole to wrap an existing open code value while preserving its context interface `x: i32`:
+
+```flurry
 pure comptime fn add_one(code: < x: i32 |- i32 >)
     -> < x: i32 |- i32 >
 {
@@ -88,13 +156,15 @@ fn add_two(value: i32) -> i32 {
 }
 
 test { println("{}", add_two(40i32)); }
-~~~
+```
 
-输出 42。两次构造各自满足单洞，最终生成的程序仍可包含两次加法。
+Output: `42`. Both `original` (zero holes) and the quote inside `add_one` (one hole) obey the single-hole rule, while the final generated runtime expression performs two additions (`(value + 1i32) + 1i32`).
 
-### 编译时选择代码
+### Selecting Code at Compile Time
 
-~~~flurry
+When a branch condition is a compile-time parameter, the generator selects one quotation at compile time and splices only the chosen branch into the runtime function:
+
+```flurry
 pure comptime fn chosen_code(first: bool) -> < |- u32 > {
     if first { '(11u32) } else { '(22u32) }
 }
@@ -104,37 +174,134 @@ fn selected(comptime first: bool) -> u32 {
 }
 
 test { println("{} {}", selected(true), selected(false)); }
-~~~
+```
 
-输出 11 22。如果 first 是 runtime 输入，生成器不能提前读取它；应生成包含 runtime 条件的代码。
+Output: `11 22`. If `first` were an ordinary runtime parameter, the generator could not inspect it at compile time; instead, the generator would return a quotation containing a runtime `if` expression referencing `first`.
 
-### 拒绝同一 quote 的两个洞
+### Preserving Error Rows and `unsafe` Across Stages
 
-~~~flurry
+Unhandled errors and `unsafe` capabilities are tracked in the contextual code type and enforced at the splice site:
+
+```flurry
+enum ParseErr {
+    Empty,
+}
+
+pure comptime fn check_non_empty() -> < len: usize |- !ParseErr usize > {
+    '(if len == 0usize { error ParseErr.Empty } else { len })
+}
+
+fn require_len(len: usize) -> !ParseErr usize {
+    const body = check_non_empty();
+    ~[len = len]<body>
+}
+
+unsafe fn deref_generated(ptr: *u32) -> u32 {
+    const load: unsafe < p: *u32 |- u32 > = '(unsafe { p.* });
+    ~[p = ptr]<load>
+}
+```
+
+In `require_len`, the `!ParseErr` row recorded in `< len: usize |- !ParseErr usize >` matches the enclosing function's error return type. In `deref_generated`, splicing `load` is permitted because `deref_generated` is `unsafe`.
+
+### Rejected: Two Holes in One Quotation
+
+The following standalone example is rejected:
+
+```flurry
 pure comptime fn invalid_sum(left: < |- i32 >, right: < |- i32 >)
     -> < |- i32 >
 {
     '(~<left> + ~<right>)
 }
-~~~
+```
 
-这是拒绝例。把两个 splice 分别放进 if 的两支，或通过 Any 传递它们，也不能改变计数。需要一个能接收完整接口的组合协议或模板来承担组合，不能以事后优化作为合法性依据。
+Placing `~<left>` and `~<right>` in opposite branches of a runtime `if`, splicing `~<left>` twice, or passing either code value through `Any` does not change the hole count—all such forms are rejected. When two independent interfaces genuinely must be combined, the composition must go through a protocol or template with an explicit input/output contract rather than relying on post-hoc optimization to eliminate a second splice.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+### Rejected: Unclosed Control Transfer Escaping a Quotation
 
-Zig comptime 和 C++ 模板都可以让编译时输入决定生成结构；C 与 Rust 宏可以先替换 token。Flurry 在这里另外规定代码值的阶段、runtime 上下文和每份 quote 的接入数量，不能直接将这些语言的宏或模板文本当作 quoted code。[Zig comptime](https://ziglang.org/documentation/master/#comptime)、[Rust 声明宏](https://doc.rust-lang.org/reference/macros-by-example.html)
+The following standalone example is rejected:
 
-## 运行时实现设计引导
+```flurry
+fn escaping_return(flag: bool) -> i32 {
+    const bad = '(if flag { return 1i32; } else { 0i32 });
+    ~<bad>
+}
+```
 
-运行时不存在“执行 quote 操作数”的步骤。代码接入后保留普通计算；被编译时选择排除的代码不参与目标执行。生成器内的纯计算不能用于删除已选 runtime 主体中的可观察动作。
+Per DR-0019, `return 1i32` is not enclosed by a function or closure inside the quotation `'(...)` and would hijack the outer function's control flow. Ordinary quotations enforce a closed control boundary and reject escaping `return`, `break`, `continue`, and `resume`.
 
-## 编译器实现引导
+### Rejected: Third-Stage Runtime Quotation
 
-1. 划分当前 quote 的 runtime 主体与 splice 操作数的 comptime 子树。
-2. 根据目标接口建立虚拟 runtime 绑定，检查主体的普通使用。
-3. 在代码接口分类完成后统计显式与隐式接入点；未决应用保留计数义务。
-4. 核验 runtime-only 上下文和 rank-1 实例化，不把未知上下文变成空上下文。
-5. 保存声明来源、主体、绑定、结果契约及未决义务。
-6. 接入前取得具体所需证据，接入后不留无法实现的第三阶段操作。
+The following standalone example is rejected:
 
-逐节点计数对一份源码 quote 线性进行，不需要先完整展开所有生成代码；被接入代码保存自己的检查结果。诊断应指向第二个接入点及所属 quote，而非只报告最终目标类型不匹配。
+```flurry
+fn runtime_quote(value: i32) -> < |- i32 > {
+    '(value)
+}
+```
+
+A runtime function cannot return a contextual code value `< |- i32 >` as a runtime result. Code values exist strictly in the compile-time stage and must be spliced before runtime code delivery.
+
+### Rejected: Two Holes in Mutually Exclusive Branches
+
+Even when only one branch can run at runtime, placing a splice in each branch violates the single-hole rule:
+
+```flurry
+pure comptime fn invalid_branch(
+    left: < flag: bool |- i32 >,
+    right: < flag: bool |- i32 >,
+) -> < flag: bool |- i32 > {
+    '(if flag { ~<left> } else { ~<right> })
+}
+```
+
+Both `~<left>` and `~<right>` belong to the runtime body of the same quotation, so the hole count is `2`. Similarly, splicing the same parameter twice (`'(~<left> + ~<left>)`) also yields a hole count of `2` and is rejected.
+
+### Diagnostic Boundary Summary
+
+| Violation | Stage Detected | Expected Diagnostic Target |
+|---|---|---|
+| Second splice in one quotation | Quote elaboration (linear per-quote check) | Second splice site and its enclosing quotation |
+| Unclosed `return` / `break` / `continue` / `resume` inside `'(...)` | Quote elaboration | Escaping control-transfer statement |
+| Splicing `unsafe < Ψ \|- T >` inside safe runtime code | Splice elaboration | Splice site missing `unsafe` context |
+| Returning `< Ψ \|- T >` from runtime `fn` or storing in runtime struct | Signature / type elaboration | Invalid runtime stage for code type |
+| Reading runtime binding in `Ψ` from compile-time `if` inside generator | Generator elaboration | Cross-stage read of runtime binding |
+
+## Key Differences from Rust, Zig, C, and C++
+
+- **Zig and C++**: Zig `comptime` and C++ templates allow compile-time inputs to select or specialize generated code structure, using each language's monomorphization and evaluation rules ([Zig comptime](https://ziglang.org/documentation/master/#comptime)).
+- **C and Rust**: C preprocessor macros and Rust declarative macros expand syntactic tokens or AST fragments before or during compilation ([Rust Declarative Macros](https://doc.rust-lang.org/reference/macros-by-example.html)).
+- **Flurry CMTT**: Flurry explicitly types code values by execution stage (`comptime` value producing a `runtime` body), explicit ordered runtime context `Ψ`, closed control and `unsafe` boundaries, rank-1 context polymorphism, and the single-hole rule per quotation. Textual macros or template bodies from those languages do not directly correspond to Flurry's typed contextual code values.
+
+## Runtime Implementation Guidance
+
+At runtime, there is no step that evaluates a quotation operand or interprets code descriptors:
+
+- Once spliced, the runtime program executes ordinary compiled instructions for the selected body.
+- Branches excluded by compile-time selection are absent from the runtime artifact and incur no runtime cost or execution.
+- Compile-time purity of a generator (`pure comptime fn`) applies strictly to the code-construction step and must **never** be used to optimize away observable side effects inside the selected runtime body.
+
+## Compiler Implementation Guidance
+
+Checking and lowering a quotation follows six ordered stages:
+
+1. **Stage Partitioning**: Separate the quotation's runtime body from the compile-time subtrees inside any splice operand `~<...>`.
+2. **Virtual Binding Setup**: Populate the local runtime checking scope with virtual runtime bindings derived from the expected contextual interface `Ψ` (or inferred from lexical captures) and check ordinary uses inside the body, enforcing the closed control boundary and recording any `unsafe` capability mark.
+3. **Hole Counting**: Once code interfaces are classified, count all explicit splices and implicit `quote fn` / arm-protocol splices belonging to the quotation's runtime body. Pending polymorphic applications retain a hole-counting obligation until resolved.
+4. **Stage and Rank Checking**: Enforce that `Ψ` contains only runtime-valid bindings and that context polymorphism is instantiated at rank-1. Never silently treat an unknown context as an empty context.
+5. **Witness Recording**: Store declaration provenance, checked body, binding identities, fixed dependencies, safety mark, result contract (including `!E` and `#Eff`), and any pending obligations in the code witness.
+6. **Pre-Lowering Discharge**: Before lowering to runtime IR, discharge every pending obligation and verify that no impossible third-stage operation remains.
+
+Hole counting runs in **linear time** over the nodes of each source quotation, without expanding nested generated code first, because every spliced code value carries its own already-checked witness. Diagnostics for single-hole violations should point directly to the second splice site and its enclosing quotation, rather than surfacing only as a downstream type mismatch.
+
+## Related Specifications
+
+- [CMTT Overview](index.md)
+- [Contexts, Binding Identity, and Substitution](contexts-and-substitution.md)
+- [Pattern Code and Quoted Arms](patterns-and-arms.md)
+- [`Any`, `any`, and Evidence for Code Splicing](any-and-code-evidence.md)
+- [Parameterized Code, Templates, and Rule Splicing](quote-functions-and-templates.md)
+- [Constructing Finite Programs at Compile Time](program-construction.md)
+- [Cross-Stage Value Passing](../comptime/quoting-and-splicing.md)
+- [Purity and Normal Form](../comptime/purity-and-normal-form.md)

@@ -1,36 +1,52 @@
-# optional 类型
+# Optional Type
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/qualified-types/optional-type.md)
 
-?T 表示一个值存在或缺失。每增加一层 optional，就增加一层可观察的缺失位置。这种逐层保持的设计确保嵌套 optional 不会丢失语义——例如在配置更新场景中，"未提交修改"和"清除已有值"是不同状态，如果自动折叠 optional 层次就无法区分二者。
+## Introduction
 
-因此，“外层有值、里面为空”和“外层为空”不能混为同一个状态。
+`?T` represents a value of type `T` that is either **present** or **absent** (`null`). Each layer of `?` adds one distinct, observable level of absence. Preserving every layer without automatic flattening prevents subtle semantic collisions: for instance, in a patch/update API, "no change submitted" (`null: ??u32`) and "explicitly clear the existing setting" (`(null: ?u32)` wrapped in an outer present layer) are fundamentally different states that would become indistinguishable if `??T` silently collapsed into `?T`.
 
-## 语法
+Flurry has no standard-library `Option<T>` enum; `?T` is a native qualified type with explicit layered injection, matching, and representation contracts.
 
-~~~text
+## Syntax
+
+```text
 optional_type -> ?expr
 option_some_pattern -> pattern?
 propagate_option -> expr?
-~~~
+```
 
-null、匹配和传播使用既有表达式与控制流规则。本篇定义类型与注入关系，不额外定义传播目的地。
+- `null` constructs an absent value when guided by a target optional type.
+- `pattern?` matches a present value at the outermost optional layer and binds its inner payload to `pattern`.
+- Postfix `expr?` propagates absence according to the control-flow propagation rules.
 
-## 正式定义
+This document specifies the optional type, layered injection rules, and representation contract; propagation target rules belong to control flow and function returns.
 
-?T 的存在分支保存完整 T，缺失分支为该层 null。已具有具体类型的值注入外层 optional 时保留整个源值，不递归改写内部缺失状态。
+## Formal Specification
 
-无具体源类型的 null 按目标 optional 构造最外层缺失。有目标上下文时先按目标检查分支；无目标时沿用同型/Any 汇合，不自动合成 optional。
+### Layered Presence, Absence, and Injection
 
-消除一层 optional 只区分该层状态。嵌套 optional 不因主体也为 optional 而自动折叠。
+For any type `T`:
 
-类型语义不承诺统一的 tag 大小，也不保证任意主体都能使用空指针编码。
+1. **Two states per layer**: `?T` has a **present** state storing a complete value of type `T`, and an **absent** state representing `null` at that layer.
+2. **Whole-value outer injection**: When an expression already has a concrete type `S` and is injected into `?S`, the **entire** source value is placed inside the outer present layer—the compiler never recursively inspects or rewrites any inner `null` state inside `S`.
+3. **Target-typed `null`**: An untyped `null` literal receives its type from the expected target optional type and constructs absence at the **outermost** layer of that target.
+4. **Branch joining without implicit optional synthesis**:
+   - When an expected optional target type is present (for example, a function return type `?u32`), each branch is checked against that target (allowing one branch to yield `3` and another `null`).
+   - When no optional target type is supplied, branches join via normal same-type / `Any` join rules—the compiler does **not** automatically synthesize `?T` out of thin air.
+5. **Single-layer elimination**: Matching (`x?` / `null`) or propagating (`expr?`) inspects and eliminates **only** the outermost optional layer. Nested optionals `??T` never auto-flatten into `?T`.
 
-## 常见示例
+### Representation Non-Guarantees
 
-先写一个可能找不到结果的配置查询。普通数值按返回目标注入，未找到时返回该层的 `null`：
+The surface type semantics of `?T` promise **neither** a fixed tag size across all types **nor** that every type `T` supports null-pointer or niche encoding. Niche optimizations are strictly opt-in via valid representation contracts such as `builtin.OptionCase`.
 
-~~~flurry
+## Examples
+
+### Distinguishing Valid Zero Values From Absence
+
+In a configuration lookup where `0` is a valid retry count, `?u32` cleanly separates "zero retries" from "profile not found":
+
+```flurry
 fn retry_limit(profile: u32) -> ?u32 {
     profile match {
         0 => 3,
@@ -51,13 +67,27 @@ test {
     show_limit(1);
     show_limit(9);
 }
-~~~
+```
 
-输出依次为 `retry limit: 3`、`retry limit: 0`、`profile not found`。零是有效配置值，不能用它代替缺失状态。
+Output:
 
-嵌套 optional 可以表达一次配置修改：外层空表示没有提交修改，外层有值且内层空表示清除限制，两层有值表示设置新限制：
+```text
+retry limit: 3
+retry limit: 0
+profile not found
+```
 
-~~~flurry
+Because the return type is `?u32`, `3` and `0` inject into the present branch while `null` constructs the absent branch. Zero remains a genuine configuration value rather than an overloaded sentinel.
+
+### Nested Optional (`??u32`) for Three-State Configuration Updates
+
+Nested optional layers naturally model tri-state patch semantics:
+
+- Outer `null` — no update submitted (leave current limit unchanged);
+- Outer present, inner `null` — clear the configured limit;
+- Outer present, inner present (`limit`) — set a new numeric limit.
+
+```flurry
 fn describe_update(update: ??u32) {
     update match {
         inner? => {
@@ -78,30 +108,124 @@ test {
     describe_update(cleared);
     describe_update(configured);
 }
-~~~
+```
 
-输出依次为 `leave unchanged`、`clear limit`、`set limit to 5`。后两次调用已有具体的 `?u32` 源类型，因此整个源值注入外层；内层的 `null` 不会被改成外层缺失。
+Output:
 
-## 与 Rust / Zig / C / C++ 的关键差异
+```text
+leave unchanged
+clear limit
+set limit to 5
+```
 
-Rust Option、C++ optional 与 Zig optional 都提供可选值。C 使用标志、哨兵或指针约定；不能假设这些表示与任意 ?T 等价。Flurry 的嵌套注入保留源值整体。[Rust Option](https://doc.rust-lang.org/std/option/)、[C++ optional](https://eel.is/c++draft/optional)
+Look closely at the three calls to `describe_update`:
 
-## 运行时实现设计引导
+| Call Argument | Source Concrete Type | Outer Layer | Inner Layer | Printed Result |
+|---|---|---|---|---|
+| `null` | Untyped `null` | Absent (`null`) | — | `leave unchanged` |
+| `cleared` | `?u32` (holding `null`) | Present (`inner?`) | Absent (`null`) | `clear limit` |
+| `configured` | `?u32` (holding `5?`) | Present (`inner?`) | Present (`5`) | `set limit to 5` |
 
-为每层保留可区分状态。只有在主体合法值域提供足够空闲编码时，才能复用编码空间；优化不得把不同层的缺失合并。
+Because `cleared` already has concrete type `?u32`, passing `cleared` to a `??u32` parameter injects the entire `?u32` value into the outer present state—it never collapses `cleared`'s inner `null` into outer `null`.
 
-注入既有 optional 时按源表示整体嵌入；禁止把内部 null 当作外层 null 的捷径。
+### Rejected Case: Untyped `null` Without an Optional Target
 
-## 编译器实现引导
+```flurry
+test {
+    -- Rejected: untyped null has no target optional type to determine ?T
+    let x = null;
+}
+```
 
-检查顺序为目标类型、源具体类型、是否已有相同类型、所需外层注入、表示计划。null 的目标定型与一般源值注入分开。
+Without an expected optional type (such as `let x: ?u32 = null;`), `null` cannot determine the subject type `T`.
 
-嵌套验收至少区分外层空、外层有值且内层空、两层有值。优化前后逐状态验证，不只验证一个非空输入。
+### Optional Propagation (`expr?`) and Branch-Join Rules
 
-### OptionCase 的表示契约
+Postfix `?` unwraps a present value at the outermost layer and returns `null` immediately when absent:
 
-`builtin.OptionCase` 是 `unsafe trait`。手工实现通过 `unsafe impl` 承担表示不变量。未证明保留值有效域的派生同样需要显式的 `unsafe derive`。例如，全零派生只适用于所有有效值都排除全零、检查的每个字节都可读且结果不依赖未初始化填充的类型。
+```flurry
+fn doubled_retry_limit(profile: u32) -> ?u32 {
+    let base = retry_limit(profile)?;
+    base * 2
+}
 
-每个合法的 `T` 都必须被判定为存在。`unsafe fn option_case_null() -> Self` 仅为可选存储构造缺席表示，不能通过安全构造器把这个表示作为正常的 `T` 交付。检查时允许接收两种表示，判定必须确定、无副作用、不得改变清理责任。匹配和隐式清理都可以调用该判定。
+test {
+    assumes doubled_retry_limit(0) match {
+        n? => n == 6,
+        null => false,
+    };
+    assumes doubled_retry_limit(9) match {
+        _? => false,
+        null => true,
+    };
+}
+```
 
-`pure fn option_case_is_some(*self) -> bool` 采用[只读接收者值输入](../../resource-management/runtime-purity.md#只读接收者值输入)契约。手写及派生判定都必须通过 P4 检查。判定只观察本次传入的存储，不能假定它一定是合法的非空 `Self`。全零派生逐字节观察受检对象，访问偏移必须小于该对象的布局大小。每个被观察的字节都已初始化、在观察期间稳定且能区分空值，仍由 `unsafe derive` 的使用者保证。
+Notice how target typing governs branch joining:
+
+| Expression Context | Branch 1 | Branch 2 | Resulting Type |
+|---|---|---|---|
+| Expected target `?u32` | `3` | `null` | `?u32` (branch 1 injects `3`, branch 2 constructs outer `null`) |
+| Expected target `??u32` | `cleared` (`?u32`) | `null` | `??u32` (branch 1 injects whole `?u32`, branch 2 constructs outer `null`) |
+| No expected target | `3` (`u32`) | `null` | Rejected (untyped `null` does not trigger automatic `?u32` synthesis) |
+| Expected target `?u32` | `opt` (`?u32`) | `null` | `?u32` (exact type match on branch 1, no double wrapping) |
+
+## Design Comparison with Other Systems Languages
+
+- **Rust**: Uses the generic `Option<T>` enum (`Some(T)` / `None`), with explicit `Some(...)` wrapping for every layer (`Some(None)` vs. `None`). See [Rust `std::option`](https://doc.rust-lang.org/std/option/).
+- **C++**: Provides `std::optional<T>` in `<optional>`. See [C++ `optional`](https://eel.is/c++draft/optional).
+- **Zig**: Provides native `?T` optionals with `null` and payload capture.
+- **C**: Relies on separate validity flags, sentinel values (e.g., `-1`), or nullable pointers; none of these conventions are universally equivalent to an arbitrary `?T`.
+
+Flurry combines native `?T` syntax with strict non-flattening whole-value injection so nested optionals (`??T`) remain unambiguous without requiring wrapper boilerplate on single-layer values.
+
+## Runtime Implementation Guidance
+
+- **Distinct encoding per layer**: Every optional layer must preserve distinguishable present and absent states.
+- **Sound niche reuse**: Compressing `?T` into `T`'s own storage (zero extra tag bytes) is valid **only** when `T`'s legal value domain leaves an unused encoding pattern (a niche) certified by a valid representation contract. Optimization passes must **never** merge the absent state of an inner `?T` with the absent state of an outer `??T`.
+- **Whole-value embedding**: When injecting an already-typed `?T` into `??T`, embed the entire source representation into the outer present payload; never shortcut an inner `null` representation to the outer `null` representation.
+
+## Compiler Implementation Guidance
+
+### Checking Order
+
+Type checking for optional expressions follows a deterministic five-step sequence:
+
+1. Inspect the expected **target type** (if any);
+2. Determine the **source expression's concrete type** (keeping untyped `null` distinct from concrete values);
+3. Check whether source and target already have the **exact same type** (no extra wrapping);
+4. Determine whether **outer-layer injection** (`S -> ?S`) is required;
+5. Produce the **representation plan** (tagged layout vs. niche layout).
+
+Target-typing of bare `null` and whole-value injection of typed expressions must remain separate code paths in elaboration.
+
+### Acceptance Criteria for Nested Optionals
+
+Every test suite covering `?T` and niche optimizations must explicitly verify all three states of `??T`:
+
+1. Outer absent (`null`);
+2. Outer present with inner absent (`cleared`);
+3. Outer present with inner present (`configured`).
+
+Each state must be verified both **before and after** representation optimizations—testing only a single non-null value is insufficient.
+
+### Representation Contract of `builtin.OptionCase`
+
+`builtin.OptionCase` defines the niche-encoding protocol that allows `?T` to share storage with `T` without an external discriminant byte:
+
+| Contract Requirement | Normative Rule |
+|---|---|
+| **Unsafe trait** | `builtin.OptionCase` is an `unsafe trait`. Manual implementations require `unsafe impl` and assume full soundness responsibility for the representation invariant |
+| **Unsafe derivation** | Any derivation that cannot statically prove an unused bit pattern requires explicit `unsafe derive`. For example, all-zero niche derivation is valid *only* for types whose every valid value excludes all-zero bytes, where every inspected byte is readable, and where inspection never depends on uninitialized padding bytes |
+| **Presence completeness** | Every legally inhabited value of `T` **must** be classified as present (`option_case_is_some` returns `true`) |
+| **Absent sentinel construction** | `unsafe fn option_case_null() -> Self` constructs the absent sentinel strictly for optional storage; safe constructors must **never** expose this sentinel value as a normal `T` |
+| **Observer purity & safety** | `option_case_is_some` may receive either a valid `T` or the `option_case_null()` sentinel. It must be deterministic, side-effect-free, and must not alter ownership or cleanup responsibilities. Both pattern matching and implicit drop elaboration may call it |
+
+#### Purity Contract for `option_case_is_some`
+
+`pure fn option_case_is_some(*self) -> bool` follows the read-only receiver value-input contract in [Runtime Purity](../../resource-management/runtime-purity.md):
+
+- Both hand-written `unsafe impl` and derived implementations must pass **P4 purity checking**.
+- The predicate observes only the storage passed in for the current call and must **not** assume that `*self` is already a valid non-null `Self`.
+- The all-zero niche derivation inspects the subject storage byte by byte, with every accessed byte offset strictly less than `Type.size_of(Self)`.
+- The user of `unsafe derive` remains responsible for guaranteeing that every inspected byte is initialized, remains stable throughout observation, and soundly distinguishes the absent sentinel from all valid `Self` values.

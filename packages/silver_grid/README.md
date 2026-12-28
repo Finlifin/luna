@@ -6,4 +6,4 @@
 
 Linux 用 Fontconfig 和 FreeType 提取字形轮廓，Windows 用 GetGlyphOutlineW。CPU 整理几何和实例，计算着色器在 GPU 上积分覆盖率并写入 R8 图集，顶点和片段着色器以一次实例化绘制合成背景、字形、样式与光标。仅上传发生变化的实例区间。图集同时保留 4095 个非空字形，窗口缩放时重建。Windows 当前只查询单个系统等宽字体，超出 BMP 的字符使用替代字形。两端不提供彩色 Emoji 或复杂文字塑形。
 
-在仓库根执行 `packages/silver_grid/native/build.sh /绝对路径/程序目录 [windows]`。需要 glslangValidator，Linux 需要 Silver Wayland 构建依赖、OpenGL、EGL、wayland-egl、fontconfig 和 freetype2。Windows 交叉编译需要 Zig、Python 以及本机 Khronos GL/KHR 头文件。共享库随可执行文件放置。见 `tmp/demos/studio` 的 GPU 读回用例。
+在仓库根执行 `packages/silver_grid/native/build.sh /绝对路径/程序目录 [windows]`。需要 glslangValidator，Linux 需要 Silver Wayland 构建依赖、OpenGL、EGL、wayland-egl、fontconfig 和 freetype2。Windows 交叉编译需要 Zig、Python 以及本机 Khronos GL/KHR 头文件。共享库随可执行文件放置。见 `demos/silver/studio` 的 GPU 读回用例。

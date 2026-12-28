@@ -1,14 +1,26 @@
-# 函数契约与效果
+# Function Contracts and Effects
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/functions/contracts-and-effects.md)
 
-函数签名说明要交付什么值，契约说明这些值在什么条件下可以使用。调用方需要知道入口要求、函数可能改变什么，以及返回后仍能依靠哪些事实。
+## Overview
 
-一个结果类型正确的函数，仍可能用失效指针读取数据，或重复消耗一个资源。类型与程序契约共同约束调用；它们各自提供的证据不能互相冒充。
+A function signature states **what** values cross the call boundary; a contract states **under what conditions** those values may be produced, mutated, and relied upon. Callers must know four things before invoking a function: what preconditions must hold at entry, what observable changes or effects the callee may perform, what resource and memory dependencies travel with the result, and what postconditions remain valid along each exit path.
 
-## 语法
+Type correctness alone does not guarantee memory or resource safety. A function whose return type matches its signature can still dereference an invalidated pointer, divide by zero, or consume an affine resource twice. In Flurry, the type system and the program-contract layer constrain calls **jointly**—and evidence established in one layer can never masquerade as evidence in the other.
 
-~~~text
+This specification defines:
+
+1. The four contract dimensions (`requires`, `ensures`, `outcomes`, and result/environment dependencies) and how they compose across normal, error, effect, and early-exit paths.
+2. The distinction between by-value and pointer parameters with respect to ownership, mutability, and memory-effect bounds.
+3. The strict architectural boundary between **Propositional Type Constraints (PTC)** and **Program Verification**, including associated constants, deferred implementation proofs, and container value parameters.
+4. The verification tiers (`safe`, `verified`, `unsafe`) and behavioral modifiers (`fn`, `pure fn`, `spec fn`, `verified fn`, `unsafe fn`, `comptime pure fn`).
+5. Concrete behavioral, resource, higher-order, closure, factory, loop, affine-replacement, and `BitVec` analysis rules enforced by the compiler.
+
+---
+
+## Syntax
+
+```text
 result -> (id :)? expr
 verification_clause -> requires expr
     | ensures expr
@@ -18,187 +30,469 @@ assumes_statement -> assumes expr
 error_qualified_type -> !expr expr
 effect_qualified_type -> #expr expr
 program_predicate -> predicate id(parameter*) (-> expr)? clauses? block
-~~~
+```
 
-函数、子句、pure、spec 和 verified 的完整形式同[全局语法](../grammar/syntax)。错误／效应限定属于结果类型；处理能力由 [trait 协议配合 elaboration](../traits/protocols.md#处理能力) 提供。
+Complete productions for functions, `where` clauses, `pure`, `spec`, and `verified` declarations are specified in the [Global Syntax](../grammar/syntax).
 
-## 正式定义
+Key structural rules of the syntax:
 
-### 调用方取得的四类信息
+- **Named results (`result: T`)**: Naming the result introduces a specification binder bound to the value delivered along every normal completion path. It is **not** a local variable initialized at function entry.
+- **Error and effect qualifications (`!E T`, `#Eff T`)**: Error rows and effect rows qualify the **result type** itself. Handling capabilities (catching errors, installing effect handlers, elaborating handler environments) are provided by [trait protocols and elaboration](../traits/protocols.md).
+- **Program predicates (`predicate`)**: Declare specification-level boolean or effect predicates usable in `safe` contracts without requiring a `comptime` modifier.
+- **`decreases` clauses**: Express well-founded termination measures for recursive or iterative verification obligations.
 
-| 信息 | 作用 | 不能替代的检查 |
+---
+
+## Formal Definition
+
+### Four Kinds of Information Available to Callers
+
+| Information | Role at the Call Boundary | What It Does **Not** Replace |
 |---|---|---|
-| requires | 调用前必须成立的条件 | 不能在危险操作执行后再补检查 |
-| ensures | 相应完成路径交付的保证 | 不表示函数必定终止或总是成功 |
-| outcomes | 允许的行为范围与规格条件 | 不单独保证读写顺序、所有权或结果内容 |
-| 结果及环境依赖 | 结果需要哪些对象、状态与责任 | 不因返回类型可表示而自动延长局部存储生命 |
+| `requires` | Entry conditions that must hold **before** invoking the callee (or before executing a hazardous operation) | Cannot be deferred and checked retroactively after a hazardous operation runs |
+| `ensures` | Postconditions guaranteed along the corresponding normal completion path | Does **not** imply that the function always terminates or always succeeds |
+| `outcomes` | Upper bound on permitted memory/observable behaviors and specification conditions | Does **not** by itself specify read/write ordering, ownership transfer, or final result contents |
+| Result & environment dependencies | Which objects, memory states, and resource responsibilities the returned value relies upon | Does **not** automatically extend local stack storage lifetimes merely because the return type can represent a pointer or closure |
 
-没有显式 outcomes 时，按主体与被调用操作的契约推导摘要。显式写出行为上界后，实现须在上界以内；不能为通过检查而自动把遗漏的写入补到声明中。
+#### Summary Inference vs. Explicit Upper Bounds
 
-入口和出口需要按实际控制路径组合。显式 return、错误传播、放弃后续实参求值都可能改变退出位置。正常结果保证不能被套用到未正常交付该结果的路径。
+- **Omitted `outcomes`**: When a function does not write an explicit `outcomes` clause, the compiler infers its behavioral summary from the function body and the contracts of all operations it invokes (including implicit adaptations and `Drop` cleanups).
+- **Explicit `outcomes`**: When a function declares an explicit `outcomes` upper bound, the implementation must stay strictly **within** that bound. The compiler never silently widens a declared `outcomes` clause to absorb an omitted write or side effect so that verification will pass.
 
-### 值参数与指针参数
+#### Path-Sensitive Composition
 
-按值参数交付 Copy 副本或非 Copy 责任。指针参数交付访问某个对象的能力及其实际依赖，不隐含 pointee 的独占所有权，也不隐含整个调用期间对象不会变化。
+Entry obligations and exit guarantees compose strictly along **actual control-flow paths**:
 
-read、write 等 memory effect 描述操作涉及的位置。结果是否继续依赖输入、哪些区域保持、哪些责任移出，需要相应的状态与资源关系。通过同一个指针先写后读，和先读后写，可以具有相同的效果上界却有不同结果。
+| Exit Path | `requires` Checked? | Normal `ensures` Applied? | Cleanup / State Effect |
+|---|---|---|---|
+| Normal return (tail expression or `return expr`) | Yes (before entry) | **Yes** (must hold on every normal return path) | Local remaining resources dropped; return ownership transferred |
+| Early error propagation (`!`) or `error e` | Yes (before failing op) | **No** (normal result was never delivered) | Only already-acquired resources dropped; error row propagates |
+| Effect handler lexical `return` | Yes (prior to handler exit) | **No** (suspended computation never completed normally); encloses handler's own function contract instead | Unwound frames clean up along the lexical return edge |
+| Aborted argument preparation | Prior ops only; callee `requires` not reached | **No** (callee never entered) | Only already-evaluated argument temporaries dropped |
 
-### 两类规格系统
+Consider a function that may fail with an error while promising a postcondition on its normal return value:
 
-将类型命题与程序验证分开处理，是因为二者的判定方法和可信边界不同。类型要求，例如类型具有某个 trait、类型参数满足结构条件，属于 PTC。运行时下标、内存状态、访问合法性及回调影响属于程序验证层。两者可共用 requires 等表面形式，不能因此混用求解器。
+```flurry
+enum ParseErr {
+    EmptyInput,
+}
 
-程序 predicate 可以用于 safe 的规格，不需要 comptime 前缀。用于计算真值的可执行规格和描述 memory effect 的规格构造也各有语义；写出 read 不等于立即读取被描述的地址。
+fn parse_positive(count: u32) -> result: !ParseErr u32
+where ensures result > 0
+{
+    if count == 0 {
+        error ParseErr.EmptyInput
+    } else {
+        count
+    }
+}
+```
 
-值依赖可以位于条件分支或局部块内部，不能只检查 `requires` 的最外层运算符。例如：
+- On the normal path (`count > 0`), `ensures result > 0` holds and is available to callers after unwrapping or handling.
+- On the error path (`count == 0`), `parse_positive` exits via `error ParseErr.EmptyInput`; no `result` is delivered, so the caller's error-handler arm **cannot** assume `result > 0` or any normal-exit memory postcondition.
+- Similarly, if a function declares an explicit `outcomes read<target>` while its body drops a local resource whose `Drop` writes through `target`, the implicit cleanup write is still accounted for and rejected against the explicit upper bound.
 
-~~~flurry
+---
+
+### Value Parameters vs. Pointer Parameters
+
+Passing a value versus passing a pointer communicates fundamentally different ownership and mutation contracts:
+
+- **By-value parameters (`x: T`)**: Deliver either a `Copy` duplicate or a non-`Copy` ownership responsibility (`Once`). Inside the callee, a private by-value parameter whose address is never exposed cannot be mutated by external callers or effect handlers.
+- **Pointer parameters (`p: *T`)**: Deliver the capability to access an object together with its provenance/reachability dependencies. A pointer parameter does **not** imply exclusive ownership of the pointee, nor does it guarantee that the pointee remains immutable across the duration of the call.
+
+Memory effects such as `read<p>` and `write<p>` describe **which locations** an operation may touch—not the exact sequence of accesses or the final values stored there:
+
+- Whether the returned value still depends on an input pointer, which memory regions remain unchanged, and which ownership responsibilities move out require explicit state, reachability, and resource relations (`ensures`, memory views, resource contracts).
+- Two implementations that both satisfy `outcomes read<p> and write<p>`—one performing write-then-read and the other performing read-then-write—share the exact same effect upper bound yet produce completely different return values and post-states.
+
+| Parameter Kind | Ownership / Responsibility | Mutability Across Call | What `outcomes` Alone Tells the Caller |
+|---|---|---|---|
+| By-value `Copy` (`x: u32`) | Callee receives an independent copy | External callers / handlers cannot mutate callee's private copy (unless address-taken) | Callee cannot mutate caller's original binding through `x` |
+| By-value affine (`x: Owned`) | Callee assumes `Once` ownership responsibility | Private to callee; must be moved out or cleaned up (`Drop`) before exit | Cleanup (`Drop`) effects are included in callee's `outcomes` |
+| Pointer (`p: *T`) | Access capability + provenance/reachability; **not** exclusive ownership | Pointee may change if `write<p>` (or aliasing write) is permitted | Upper bound on touched locations only; not access order or resulting value |
+
+```flurry
+-- Both functions share the exact same `outcomes` upper bound yet deliver different results.
+fn read_then_write(target: *u32, next: u32) -> previous: u32
+where outcomes read<target> and write<target>,
+      ensures previous == target.*'old and target.* == next
+{
+    let old_value = target.*;
+    target.* = next;
+    old_value
+}
+
+fn write_then_read(target: *u32, next: u32) -> current: u32
+where outcomes read<target> and write<target>,
+      ensures current == next and target.* == next
+{
+    target.* = next;
+    target.*
+}
+```
+
+A caller relying solely on `outcomes read<target> and write<target>` knows only that `target` may be read and written; distinguishing `read_then_write` from `write_then_read` requires the `ensures` postconditions.
+
+---
+
+### Two Specification Systems: PTC vs. Program Verification
+
+Flurry strictly separates **Propositional Type Constraints (PTC)** from **Program Verification** because the two layers use different decision procedures and uphold different trust boundaries:
+
+| Dimension | Propositional Type Constraints (PTC) | Program Verification |
+|---|---|---|
+| **Domain** | Type propositions: trait conformance (`T :- Trait`), type equality (`T == U`), structural type-parameter constraints | Runtime indices, numeric bounds, memory validity, pointer aliasing, access legality, callback behavioral impact |
+| **Surface syntax** | Shares `where requires ...` syntax | Shares `where requires ...`, plus `ensures`, `outcomes`, `decreases`, `assumes`, `predicate` |
+| **Solver & timing** | Type/elaboration solver; participates in type identity and trait resolution | Program verifier on normalized IR (`safe`) and instantiated IR (`verified`) |
+| **Cross-layer rule** | Never consumes runtime value facts or failed program proofs | Never fabricates type equality or trait satisfaction |
+
+Sharing `requires` as surface syntax never merges the two solvers. Classification into PTC vs. program verification happens **before** proving—a failed type equality or trait proof never falls back to a program-verification interpretation, and vice versa.
+
+#### Executable Specifications vs. Memory-Effect Specifications
+
+A program `predicate` can be used in `safe` specifications without a `comptime` prefix. Within the specification layer itself, two constructs have distinct semantics:
+
+- **Executable truth-computing specifications** (such as `spec fn` and boolean `predicate`s): evaluate a finite, deterministic boolean predicate over values.
+- **Memory-effect specification constructs** (such as `read<p>`, `write<p>`): describe permitted memory regions; writing `read<p>` in an `outcomes` clause does **not** eagerly dereference `p`.
+
+#### Deep Value-Dependence Classification
+
+Classification cannot inspect only the outermost operator of a `requires` clause—value dependence may be nested inside conditional branches, local blocks, or call arguments:
+
+```flurry
 fn checked(flag: bool) -> bool
-    where requires do { let selected = flag; selected } {
+where requires do { let selected = flag; selected }
+{
     true
 }
-~~~
+```
 
-这个前置条件属于程序验证；输入 false 时，入口检查拒绝执行主体。调用表达式中的值实参也参与分类，但被归为程序谓词不代表任意函数调用已经具有合法判定器。另一方面，normal-form 类型的 comptime 值索引不使包围它的 trait 约束变成程序谓词：类型形成仍单独检查，类型身份保持原头。
+Here, `flag` is referenced inside a `do { ... }` block, so the entire `requires` clause classifies as a **program precondition**. Calling `checked(false)` is rejected at entry before entering the body.
 
-两个关联标量的 `==` 或 `!=` 也是程序条件，即使表达式没有引用普通函数参数。编译器依据成员声明的类型区分它与关联 Type 的相等；前者进入程序验证，后者仍是类型命题，不以证明失败后的回退来决定含义。
+Additional classification rules:
 
-程序谓词也可以读取已检查的关联常量。其初始化仍属于 comptime invocation，读取常量不等于允许在谓词里调用任意函数：
+1. **Value arguments in calls**: Value arguments inside call expressions participate in classifying a clause as a program predicate. However, being classified as a program predicate does **not** automatically mean that an arbitrary function call inside `requires` is a legal runtime decider.
+2. **Normal-form comptime value indices**: A `comptime` value index embedded in a normal-form type (such as `Holder<true> :- Flags<true>`) does **not** turn the enclosing trait constraint into a program predicate. Type formation is checked independently, and the normal-form type retains its original head identity.
+3. **Associated scalar equality vs. associated `Type` equality**: Comparing two associated scalars with `==` or `!=` is always a **program condition**, even when the expression references no ordinary function parameter. The compiler distinguishes associated scalar equality from associated `Type` equality using the member's declared type—never by attempting PTC first and falling back upon failure.
 
-~~~flurry
+#### Clause Classification Decision Table
+
+| Clause Expression Shape | Target Solver | Reason |
+|---|---|---|
+| `T :- Flip` | **PTC** | Trait conformance proposition over types |
+| `T == Tagged<enabled>` | **PTC** | Type equality; `enabled` is a nominal type index on `Tagged` |
+| `Holder<true> :- Flags<true>` | **PTC** | Normal-form `comptime` value indices do not turn trait bounds into program predicates |
+| `A.as(Tr).Item == B.as(Tr).Item` (where `assoc Item: Type`) | **PTC** | Member declaration type is `Type` |
+| `A.as(Tr).bound == B.as(Tr).bound` (where `assoc bound: u8`) | **Program Verification** | Member declaration type is scalar (`u8`), even with no ordinary function parameters |
+| `do { let selected = flag; selected }` | **Program Verification** | Nested runtime value dependence inside block |
+| `Holder<false>.as(Flags<false>).flag` | **Program Verification** | Associated boolean constant evaluated as a program condition, never a PTC assumption |
+| `denominator != 0` | **Program Verification** | Runtime arithmetic constraint |
+
+---
+
+#### Associated Constants in Program Predicates
+
+Program predicates may read checked **associated constants** from trait implementations. Because an associated constant's initializer is a `comptime` invocation, reading that constant does **not** open predicates to calling arbitrary functions:
+
+```flurry
 comptime fn invert(value: bool) -> bool { not value }
-trait Flags where enabled: bool { assoc flag: bool = invert(enabled); }
+
+trait Flags where enabled: bool {
+    assoc flag: bool = invert(enabled);
+}
+
 struct Holder where enabled: bool {}
 impl Flags<enabled> for Holder<enabled> where enabled: bool {}
 
 comptime fn checked(value: bool) -> bool
-    where requires value or Holder<false>.as(Flags<false>).flag
+where requires value or Holder<false>.as(Flags<false>).flag
 {
     true
 }
+
 fn decide(comptime value: bool) -> bool { value }
 fn example() -> bool { decide(checked(true)) }
-~~~
+```
 
-构建必需 invocation 时，前置和后置条件引用的关联初始化及其辅助函数也进入依赖闭包。程序分析对尚未完成的关联值只保留类型范围，不猜测初始化结果。短路分支合流后，若某个局部观察的身份已经失效，保留布尔结果范围而丢弃旧关系，不能继续利用失效证明。
+Normative rules governing associated constants in contracts:
 
-程序条件不必引用普通形参；使用上例声明，也可以写：
+1. **Invocation dependency closure**: When collecting required compile-time invocations, any associated constant initializer (and its helper functions, such as `invert`) referenced by a `requires` or `ensures` clause enters the dependency closure.
+2. **Uncompleted values**: For any associated constant whose compile-time evaluation has not yet completed, program analysis retains only its **type range** and never guesses the initializer result.
+3. **Short-circuit join invalidation**: After merging short-circuit branches (`and` / `or`), if a local observation's identity has become invalidated along one path, the verifier keeps the boolean result range and drops stale relational facts rather than reusing an invalidated proof.
 
-~~~flurry
+For example, in `flag_a or helper_mutating_b()`, the right-hand side executes only when `flag_a` is `false`. At the join point after `or`:
+- The combined expression has a known `bool` result range.
+- Any local observation invalidated inside the right-hand branch cannot be assumed valid across the merged continuation, even though the left-hand short-circuit edge did not execute that branch.
+
+A program condition need not reference any ordinary parameter at all. Reusing the declarations above:
+
+```flurry
 comptime fn guarded() -> bool
-    where requires Holder<false>.as(Flags<false>).flag
+where requires Holder<false>.as(Flags<false>).flag
 {
     true
 }
-~~~
+```
 
-该条件及其 `not`、与布尔字面量比较、局部块或条件分支形式均保留为程序前置条件。条件的真假由程序验证与调用检查处理，不加入 PTC 的类型假设。分类发生在证明之前，失败的类型相等或 trait 证明不会因此改为另一种程序解释。
+This condition—along with its `not`, comparisons against boolean literals, local blocks, or conditional branches—remains a **program precondition**. Its truth value is handled by program verification and call-site checking; it is never added to PTC type assumptions.
 
-如果调用点还不能静态证明关联条件，可先用受检查的 `assumes` 建立事实：
+When a call site cannot yet prove an associated condition statically, it may establish the checked fact using `assumes`:
 
-~~~flurry
+```flurry
 fn staged() -> bool {
     decide(do {
         assumes Holder<false>.as(Flags<false>).flag;
         guarded()
     })
 }
-~~~
+```
 
-程序验证以接口实例、成员和 Self 共同标识关联标量，向被调用者传递同一常量的事实。换成另一组接口参数、另一个成员或另一种 Self 不能复用该事实。这里的 `assumes` 仍须实际检查；关联条件为假时 invocation 失败，而不是建立无条件的类型假设。
+#### Associated-Scalar Identity Keying and Integer Bounds
 
-同一规则也用于关联整数上界。下面是独立例子，生产者的后置条件可直接用于后续调用：
+Program verification identifies an associated scalar observation by the exact triple:
 
-~~~flurry
+```text
+(TraitInstance, Member, SelfType)
+```
+
+Facts established for one triple transfer to callees expecting the exact same triple. Changing any component—a different trait argument, a different associated member, or a different `Self` type—prevents reusing the fact. Moreover, `assumes` is always actually checked: if the associated condition evaluates to `false`, the invocation fails rather than introducing an unsound assumption.
+
+The same keying rule applies to associated integer bounds, allowing a producer's `ensures` postcondition to discharge a consumer's `requires` precondition directly:
+
+```flurry
 typealias Byte = u8;
+
 comptime fn keep(value: Byte) -> Byte { value }
-trait Limits where maximum: Byte { assoc bound: Byte = keep(maximum); }
+
+trait Limits where maximum: Byte {
+    assoc bound: Byte = keep(maximum);
+}
+
 struct Holder where maximum: Byte {}
 impl Limits<maximum> for Holder<maximum> where maximum: Byte {}
 
 comptime fn produce() -> result: Byte
-    where ensures result < Holder<9>.as(Limits<9>).bound
+where ensures result < Holder<9>.as(Limits<9>).bound
 {
     let value: Byte = 8;
     assumes value < Holder<9>.as(Limits<9>).bound;
     value
 }
+
 comptime fn checked(value: Byte) -> Byte
-    where requires value < Holder<9>.as(Limits<9>).bound { value }
+where requires value < Holder<9>.as(Limits<9>).bound
+{
+    value
+}
+
 fn decide(comptime value: Byte) -> Byte { value }
 fn example() -> Byte { decide(checked(produce())) }
-~~~
+```
 
-关联常量的观察身份不会因普通调用而失效，但可修改的局部值仍有版本：修改实参后不能继续使用修改前的范围证明。后置条件传递的是已经证明的关系，不会在程序分析中重新执行关联初始化，也不会推断另一关联实例具有相同上界。
+Key versioning and transfer invariants:
+- An associated constant's observation identity is immutable and does **not** become invalidated by ordinary function calls.
+- A mutable local variable **does** carry versions: mutating `value` invalidates any range proof established for `value` prior to the mutation.
+- A postcondition transfers the **already-proven relation**; program analysis neither re-executes the associated initializer nor infers that a distinct instance (such as `Holder<10>.as(Limits<10>).bound`) shares the same bound.
 
-泛型成员的程序契约也可以引用由实现提供的关联值，不必重复声明编译器已能从实现证明的 trait 约束。例如：
+```flurry
+-- Rejected: mutating `value` invalidates the range fact established before the write.
+comptime fn invalid_stale_version() -> Byte {
+    var value: Byte = produce();
+    value = value + 1;
+    checked(value)
+}
+
+-- Rejected: a fact keyed on `Holder<9>.as(Limits<9>).bound` does not transfer to `Holder<10>`.
+comptime fn checked_ten(value: Byte) -> Byte
+where requires value < Holder<10>.as(Limits<10>).bound
+{
+    value
+}
+
+comptime fn invalid_cross_instance() -> Byte {
+    checked_ten(produce())
+}
+```
+
+---
+
+#### Deferred Trait Proofs for Generic Member Contracts
+
+A generic member's program contract may read associated values provided by an implementation of its enclosing type without redundantly repeating a `where Self :- Trait` bound that the compiler can prove from the implementation declaration itself:
 
 ```flurry
 typealias Byte = u8;
-trait Bounds where limit: Byte { assoc bound: Byte = limit; }
+
+trait Bounds where limit: Byte {
+    assoc bound: Byte = limit;
+}
+
 struct Holder where limit: Byte {
     pub comptime fn checked(value: Byte) -> result: Byte
-        where requires value < Self.as(Bounds<limit>).bound,
-              ensures result < Self.as(Bounds<limit>).bound
+    where requires value < Self.as(Bounds<limit>).bound,
+          ensures result < Self.as(Bounds<limit>).bound
     {
         value
     }
 }
+
 impl Bounds<limit> for Holder<limit> where limit: Byte {}
 ```
 
-成员契约中的关联读取先保留其接口实例、成员和 Self 身份；实现检查完成后，再在该成员的声明上下文中证明接口成立。实现放在成员之前或之后不影响结果。trait 默认方法与显式实现方法也使用这一规则。调用处的关联标量读取保留相同观察身份，即使初始化器只是字面量，受检查的 `assumes` 仍可向方法契约传递事实。这个延后检查不会增加隐式的公开约束，也不会在检查契约时假定实现成立：即使成员从未被调用，缺少所需实现仍会拒绝整个声明。经由子接口读取继承成员时，必须证明请求的子接口，只有父接口的实现不够。
+Normative rules for deferred member-contract trait proofs:
 
+1. **Identity preservation**: During initial signature inspection, the associated read records its `(TraitInstance, Member, Self)` identity.
+2. **Deferred proof after impl checking**: Once implementation checking completes, the compiler proves that the required trait holds in the member's declaration context. Declaration order (whether `impl Bounds<limit> for Holder<limit>` appears before or after `struct Holder`) does not change the result.
+3. **Uniform applicability**: Trait default methods and explicit `impl` methods follow the exact same rule.
+4. **Call-site identity**: Call-site reads of the associated scalar retain the same observation identity even when the initializer is a plain literal, so a checked `assumes` still transfers facts into the method contract.
+5. **No hidden bounds and no unproved assumptions**: Deferred checking neither injects implicit public trait bounds into the signature nor assumes the implementation exists while checking contracts. If the required implementation is missing, the **entire declaration is rejected even if the member is never called**.
+6. **Subtrait strictness**: Reading an inherited associated member through a subtrait view (`Self.as(SubTrait).member`) requires proving the requested **subtrait**—having an implementation of the supertrait alone is insufficient.
 
-容器的不可变值参数也可以出现在普通方法契约中。定义检查为每个已声明的标量捕获保留独立的符号身份；这不把未知值猜成常量。调用时按参数的 Type／值种类替换契约，并将仍有效的捕获事实和实参事实一起传递。
+```flurry
+trait SuperBounds where limit: Byte {
+    assoc bound: Byte = limit;
+}
+
+trait SubBounds :- SuperBounds<limit> where limit: Byte {}
+
+-- Rejected even if `checked` is never called: `MissingHolder` implements `SuperBounds`
+-- only, not the requested `SubBounds`.
+struct MissingHolder where limit: Byte {
+    pub comptime fn checked(value: Byte) -> Byte
+    where requires value < Self.as(SubBounds<limit>).bound
+    {
+        value
+    }
+}
+
+impl SuperBounds<limit> for MissingHolder<limit> where limit: Byte {}
+```
+
+---
+
+#### Immutable Container Value Parameters in Method Contracts
+
+An immutable value parameter declared on a container may appear directly inside its methods' program contracts. Definition-site verification assigns each declared scalar capture a distinct **symbolic identity** without guessing a concrete constant value. At call sites, contracts substitute parameters strictly according to their `Type` or value kind and forward still-valid capture facts alongside explicit argument facts:
 
 ```flurry
 struct Limit where maximum: u8 {
     pub fn keep(value: u8) -> result: u8
-        where requires value <= maximum,
-              ensures result <= maximum
+    where requires value <= maximum,
+          ensures result <= maximum
     {
         value
     }
 
     pub fn forward(value: u8) -> result: u8
-        where requires value <= maximum,
-              ensures result <= maximum
+    where requires value <= maximum,
+          ensures result <= maximum
     {
         Self.keep(value)
     }
 }
 ```
 
-`Limit<10>.forward(9)` 满足契约，传入 11 则不能通过调用检查。不同的上界参数保持不同身份；只有 `value <= left`，不能据此证明 `value <= right`。短路条件两侧使用同一捕获的身份，条件分支与调用返回继续保留已证明的关系。复用声明自身的值绑定时，其依赖域必须保持不变；替换前面的 Type 输入后，不能把旧域的符号值冒充新域中的值。
+Boundary properties:
 
-
-### 受检前提与证明
-
-safe 在 normalized IR 上完成相应检查。超出自动证明能力且具有合法判定器的条件，可以用 assumes 在依赖动作之前建立受检事实。运行检查只能证明它实际检查的条件，不能复活已移出的责任或已失效的指针。
-
-verified 函数的实现证明在 instantiated IR 完成。调用方按声明契约检查自己的调用；交付程序前，相应证明依赖必须成立。调用 verified 不把调用者整体改成 verified。
-
-### 函数修饰的不同承诺
-
-| 形式 | 本篇关注的承诺 |
+| Scenario | Verification Outcome |
 |---|---|
-| 普通 fn | 按实际契约检查行为；可包含读写和输出 |
-| runtime pure fn | 承诺 P4 值确定计算，仍不自动保证终止 |
-| 可执行 spec fn | P3 稳定观测、确定性及合法入口下全定义 |
-| verified fn | 对所声明契约承担对应实现证明 |
-| unsafe fn | 由明确的 unsafe 边界承担其契约要求 |
-| comptime pure fn | 编译时纯性采用其独立的可信承诺政策 |
+| `Limit<10>.forward(9)` | Accepted (`9 <= 10`) |
+| `Limit<10>.forward(11)` | **Rejected** (`11 <= 10` fails call-site precondition) |
+| Two distinct value parameters `left: u8`, `right: u8` | Keep distinct symbolic identities; knowing `value <= left` never proves `value <= right` |
+| Short-circuit conditions (`and` / `or`), branches, returns | Both sides of a short-circuit operator share the same capture identity; branches and returns preserve proved relations |
+| Dependent value binding after `Type` substitution | Reusing a declaration's own value binding requires its dependent domain to remain unchanged; substituting an earlier `Type` parameter cannot pass off an old-domain symbolic value as a value in the new domain |
 
-完整纯度层级见[运行时纯度](../resource-management/runtime-purity.md)。ABI 和 inline 属性不代替这些行为承诺。
+```flurry
+-- Rejected: `11 <= 10` violates `Limit<10>.forward`'s substituted precondition.
+fn invalid_limit_call() -> u8 {
+    Limit<10>.forward(11)
+}
 
-## 常见示例
+struct Window where left: u8, right: u8 {
+    pub fn check_right(value: u8) -> u8
+    where requires value <= right
+    {
+        value
+    }
 
-### 除法前提与正常结果
+    -- Rejected: `value <= left` does NOT prove `value <= right` because
+    -- `left` and `right` maintain distinct symbolic identities.
+    pub fn invalid_swap(value: u8) -> u8
+    where requires value <= left
+    {
+        Self.check_right(value)
+    }
+}
+```
 
-~~~flurry
+---
+
+### Checked Preconditions and Verification Tiers (`safe` vs. `verified`)
+
+Flurry distinguishes two primary verification modes with clear compilation stages and composition boundaries:
+
+1. **`safe` checking (on Normalized IR)**:
+   - Discharges standard safety obligations (bounds, non-zero divisors, valid field/pointer accesses, resource ownership, and `outcomes`) automatically on normalized IR.
+   - When a condition exceeds automatic proving power yet possesses a **legal runtime decider**, the programmer may establish it prior to the dependent operation via `assumes expr;`.
+   - A runtime check proves **only** the boolean condition it actually evaluates. It can never resurrect a moved-out ownership responsibility or make an invalidated pointer valid again.
+2. **`verified` proofs (on Instantiated IR)**:
+   - A `verified fn` carries a full implementation proof obligation discharged on instantiated IR.
+   - Callers verify their calls against the `verified fn`'s **declared contract** (without re-verifying the callee's body at every call site).
+   - Calling a `verified fn` does **not** turn the caller into a `verified fn`—a `safe` caller remains checked under `safe` rules.
+   - Before a program can be linked and delivered, every transitive `verified` proof obligation it depends on must succeed.
+
+#### Verification Tier Matrix
+
+| Tier | Primary Verification IR | Role of `assumes` | Effect on Caller Tier | Program Delivery Gate |
+|---|---|---|---|---|
+| `safe` | Normalized IR | Establishes checked runtime facts for conditions with legal deciders | Caller remains `safe` | Normalized safety & contract checks must pass |
+| `verified` | Instantiated IR | Discharged inside proof or replaced by static invariants | Caller remains `safe` (checks callee's declared contract) | **All** reachable `verified` proofs must succeed before linking |
+| `unsafe` | Unchecked boundary inside `unsafe` | Caller explicitly assumes unchecked obligations across boundary | Call site must reside inside an explicit `unsafe` scope | Type well-formedness & non-unsafe checks still enforced |
+
+#### Boundary of `assumes`
+
+`assumes` can establish only a **runtime-decidable predicate**; it cannot fabricate ownership or pointer liveness:
+
+```flurry
+struct Handle { id: u32 }
+fn consume(handle: Handle) -> u32 { handle.id }
+
+-- Rejected: `assumes` checks a boolean condition; it can never resurrect a moved-out `Handle`.
+fn invalid_resurrect(handle: Handle) -> u32 {
+    let first = consume(handle);
+    assumes first == first;
+    consume(handle)
+}
+```
+
+---
+
+### Behavioral Commitments of Function Modifiers
+
+Different function modifiers express distinct behavioral guarantees; none should be conflated with calling conventions or optimization hints:
+
+| Modifier / Form | Behavioral Commitment | Key Limitation / Non-Implication |
+|---|---|---|
+| Ordinary `fn` | Checked against its declared/inferred contract; may read/write memory, perform I/O, and use effects | No implicit purity or termination promise |
+| Runtime `pure fn` | Commits to **P4 value-deterministic computation** (no observable external mutation or I/O) | Does **not** automatically guarantee termination (loops or recursion may diverge) |
+| Executable `spec fn` | Commits to **P3 stable observation**, determinism, and **totality (finite completion)** on valid entry | Restricted to specification-safe finite operations |
+| `verified fn` | Undertakes full implementation proof for its declared contract (`requires` / `ensures` / `decreases` / `outcomes`) | Does not upgrade callers to `verified` |
+| `unsafe fn` | Requires an explicit `unsafe` boundary at call sites to assume responsibility for unchecked contract obligations | Does not waive well-formedness of types or non-unsafe checks |
+| `comptime pure fn` | Follows the compile-time purity and trusted-commitment policy | Governed by compile-time policy, distinct from runtime P4 |
+
+For the complete purity hierarchy (`P1`–`P4`), see [Runtime Purity](../resource-management/runtime-purity.md). ABI attributes and `inline` attributes never substitute for behavioral commitments.
+
+---
+
+## Common Examples
+
+### Division Precondition and Normal Result
+
+```flurry
 fn quotient(numerator: u32, denominator: u32) -> result: u32
 where requires denominator != 0,
-    ensures result <= numerator
+      ensures result <= numerator
 {
     numerator / denominator
 }
@@ -211,34 +505,87 @@ fn checked_quotient(numerator: u32, denominator: u32) -> u32 {
 test {
     println("{}", checked_quotient(20, 3));
 }
-~~~
+```
 
-输出 `6`。若调用方尚不能静态证明分母非零，受检事实须在除法之前建立。检查失败路径不进入 quotient。result 是规格中的返回结果名；函数体直接交付除法结果。
+Output: `6`.
+- When the caller cannot statically prove `denominator != 0`, the checked fact `assumes denominator != 0;` must precede the call to `quotient`.
+- If the runtime check fails, execution takes the failure path and **never enters** `quotient`.
+- `result` names the delivered return value solely for specification clauses; the body returns `numerator / denominator` directly.
 
-### 效应完成后的结果保证
+---
 
-~~~flurry
+### Post-Effect Result Guarantees
+
+```flurry
 effect poll() -> bool;
 
 fn keep(flag: bool) -> result: #poll bool
-    where ensures result == flag'old
+where ensures result == flag'old
 {
     poll()#;
     flag
 }
 
-fn checked_keep() -> result: bool where ensures result {
+fn checked_keep() -> result: bool
+where ensures result
+{
     keep(true)# { poll() => false, }
 }
-~~~
+```
 
-checked_keep 返回 true。result 绑定 computation 完成后交付的 bool；poll 的响应是另一个值，不替代 keep 的返回值。函数的私有按值参数不会因外部 handler 执行而自行改变；可被 handler 写入的词法变量、已暴露地址及相关内存观测则不能继续沿用旧事实。
+`checked_keep()` returns `true` and discharges `ensures result`:
 
-相同规则适用于 quote fn 的确定性展开。若 handler 执行词法 return，检查的是它所属函数的返回契约；尚未正常完成的 computation 不提供其 ensures。后置条件仍需逐条返回路径证明，无法证明时须按已有受检前提规则处理。
+- `result` in `keep`'s signature binds the `bool` delivered when the computation **completes normally**. The `false` supplied by the `poll()` handler arm is the response to `poll()`, not the return value of `keep`.
+- A function's private by-value parameter (`flag`) cannot be mutated behind its back by an external effect handler.
+- By contrast, lexical variables writable by the handler, addresses exposed before the effect request, and memory observations reachable from those addresses **cannot** retain stale pre-effect facts across `poll()#`.
+- Identical rules govern deterministic expansion of `quote fn`.
+- If a handler arm performs a lexical `return` out of the enclosing function, the verifier checks the **enclosing function's** return contract; the suspended computation that did not complete normally provides **no** `ensures` guarantee.
+- Postconditions must be proved on **every** normal return path; any path lacking automatic proof must follow the standard checked-precondition rules.
 
-开放函数的结果声明已经给出完整效应行时，定义检查也在该行内检查主体。comptime 参数只决定之后的实例化选择，不能让未选分支绕过效应资格检查：
+#### Handler Exit and Variable-Survival Summary
 
-~~~flurry
+| Item Across `op()#` / Handler Arm | Survives Unchanged? | Contract Checked |
+|---|---|---|
+| Callee's private by-value parameter (`flag`) | **Yes** (unexposed address) | `result == flag'old` remains provable |
+| Handler-writable outer lexical `var` | **No** (invalidated across `op()#`) | Must re-establish facts after handler returns |
+| Exposed pointer / aliased memory observation | **No** (invalidated across `op()#`) | Must re-verify memory state after resumption |
+| Normal resumption of suspended computation | Completes computation | Computation's `ensures` applies to delivered `result` |
+| Lexical `return expr` inside handler arm | Aborts computation | **Enclosing function's** return contract applies; computation's `ensures` does **not** apply |
+
+```flurry
+-- Valid: lexical `return` inside the handler arm exits `early_exit_keep` directly;
+-- the verifier checks `early_exit_keep`'s own return contract (`ensures result == 0`),
+-- NOT `keep`'s normal-completion postcondition.
+fn early_exit_keep() -> result: u32
+where ensures result == 0
+{
+    let _ = keep(true)# {
+        poll() => return 0,
+    };
+    1
+}
+
+-- Rejected: `shared` is mutated by the enclosing handler arm, so pre-effect facts
+-- about `shared` do NOT survive across the handled computation.
+fn invalid_stale_lexical() -> result: bool
+where ensures result
+{
+    var shared = true;
+    let _ = keep(true)# {
+        poll() => do {
+            shared = false;
+            false
+        },
+    };
+    shared
+}
+```
+
+#### Open Functions with Complete Declared Effect Rows
+
+When an open function's signature already declares a complete effect row, definition-site verification checks the body within that row. A `comptime` parameter controls instantiation later—it never lets an unselected branch bypass effect-row eligibility:
+
+```flurry
 effect read() -> bool;
 
 fn selected(comptime enabled: bool) -> #read bool {
@@ -253,13 +600,26 @@ fn forward(comptime enabled: bool) -> #read bool {
 fn run() -> bool {
     forward(true)# { read() => true, }
 }
-~~~
+```
 
-这里 value 是行内完成调用后取得的 bool；效应行保留在 forward 的接口上。声明的行只覆盖函数主体，不自动授权参数默认值或 comptime 选择条件发出请求。返回闭包的开放工厂遵守同一规则：工厂效应、handler 安装及后续闭包调用各自保持原来的执行边界，拥有型捕获仍沿实际完成或提前退出路径清理一次。
+Normative boundaries for open effectful functions:
+- Inside `forward`, `let value = selected(enabled);` executes in-row and yields a plain `bool`, while `#read` remains on `forward`'s public interface.
+- A function's declared effect row authorizes effect requests inside the **function body only**. It does **not** automatically authorize parameter default expressions or `comptime` branch-selection conditions to emit effect requests.
+- Open factory functions that return closures follow the same rules: the factory's own effects, handler installations, and subsequent invocations of the returned closure each preserve their distinct execution boundaries, and owned captures clean up exactly once along either normal completion or early exit.
 
-泛型调用在已声明的行内执行时，结果上下文约束的是调用交付的值，而不是把整个 computation 与普通值类型判为相等：
+```flurry
+-- Rejected: the declared `#read` row authorizes `read()#` in the function body,
+-- NOT inside the parameter default expression.
+fn invalid_effect_in_default(.flag: bool = read()#) -> #read bool {
+    flag
+}
+```
 
-~~~flurry
+#### Generic Calls Inside Declared Effect Rows
+
+When a generic call executes inside an already-declared effect row, the expected result context constrains the **delivered value type** rather than equating the entire effectful computation type to a plain value type:
+
+```flurry
 effect obtain() -> T where T;
 
 fn fetch(comptime enabled: bool) -> #obtain<T> T where T {
@@ -269,17 +629,35 @@ fn fetch(comptime enabled: bool) -> #obtain<T> T where T {
 fn fetch_flag(comptime enabled: bool) -> #obtain<bool> bool {
     fetch(enabled)
 }
-~~~
+```
 
-fetch_flag 的 bool 结果域足以为该次 fetch 推导 T；若还有普通实参或计算型 tuple 包，它们也共同提供依据。之后仍检查具体操作与类型实参是否属于允许的行，不能用 `obtain<char>` 或另一个同结果类型的操作替代 `obtain<bool>`。显式要求完整 computation 类型时保留完整类型，不套用行内结果交付的推断规则。这不表示已支持一等 computation 存储；当前将 computation 保存为局部值再恢复的解释／IIR 路径尚未完整接通。
+- In `fetch_flag`, the expected delivered value domain `bool` suffices to infer `T = bool` for `fetch(enabled)` (alongside any ordinary arguments or computed tuple packs when present).
+- After inferring `T`, the verifier still checks that the concrete effect operation and its type arguments belong to the allowed row: neither `obtain<char>` nor a different effect operation that merely happens to return `bool` can substitute for `obtain<bool>`.
+- When a context explicitly requests a full computation type, the full type is preserved without applying in-row value-delivery inference.
+- **Implementation boundary**: This rule does **not** imply support for first-class stored computations; saving a suspended computation into a local variable and resuming it later is not yet completely wired through the interpreter and IIR paths.
 
+```flurry
+effect other_flag() -> bool;
 
+-- Rejected: `other_flag` returns `bool`, but `#obtain<bool>` does NOT authorize `other_flag`.
+fn invalid_wrong_effect_op() -> #obtain<bool> bool {
+    other_flag()#
+}
 
-### 通过普通结果表达可恢复失败
+-- Rejected: `obtain<char>` does not belong to `#obtain<bool>` even though both instantiate `obtain`.
+fn invalid_wrong_effect_type_arg() -> #obtain<bool> bool {
+    let _ = obtain<char>()#;
+    true
+}
+```
 
-不希望零分母成为入口检查失败时，可以把它放进错误结果：
+---
 
-~~~flurry
+### Expressing Recoverable Failures via Error-Qualified Results
+
+When zero-division should be a recoverable domain outcome rather than an entry-contract violation, model it in the error row using a `PascalCase` `*Err` type and `PascalCase` error variants:
+
+```flurry
 enum DivideErr {
     ZeroDivisor,
 }
@@ -300,22 +678,34 @@ fn half_quotient(numerator: u32, denominator: u32) -> !DivideErr u32 {
 test {
     let first = half_quotient(20, 2)! {
         DivideErr.ZeroDivisor => 0,
-    }
+    };
     let second = half_quotient(20, 0)! {
         DivideErr.ZeroDivisor => 0,
-    }
+    };
     println("{} {}", first, second);
 }
-~~~
+```
 
-输出 `5 0`。第二次在 divide 中产生错误，half_quotient 不继续执行除以 2；调用者在自己的处理位置取得替代值。错误行与成功类型属于接口，具体处理行为由处理位置提供。
+Output: `5 0`.
+- On the second call, `divide(20, 0)` returns `DivideErr.ZeroDivisor`; the `!` propagation operator immediately exits `half_quotient` without executing `value / 2`.
+- The error row (`!DivideErr`) and success type (`u32`) are part of the function's interface; concrete recovery behavior is decided at the handler site.
 
-### 允许修改的范围与结果内容分别表达
+#### Choosing Between `requires`, `!Err T`, and `#Eff T`
 
-~~~flurry
+| Mechanism | When to Use | Caller Obligation | Can Resume After Signaling? |
+|---|---|---|---|
+| `where requires P` | Invariants that callers must establish **before** entry (e.g., index in bounds, non-zero divisor for unchecked fast path) | Prove `P` statically or discharge via `assumes P;` before call | No — check failure aborts before entry |
+| `!Err T` (error row) | Expected, recoverable domain failures (e.g., `DivideErr.ZeroDivisor`, `IoErr`) | Propagate with `!` or handle exhaustively with `! { ... }` | No — unwinds to handler site |
+| `#Eff T` (effect row) | Contextual operations delegated to an enclosing handler (e.g., reading input, logging, state, scheduling) | Propagate in own `#Eff` row or discharge with `# { ... }` | **Yes** — handler may resume computation with a response value or abort |
+
+---
+
+### Separating Allowed Mutation Bounds from Result Contents
+
+```flurry
 fn replace(target: *u32, next: u32) -> previous: u32
 where outcomes read<target> and write<target>,
-    ensures target.* == next
+      ensures target.* == next
 {
     let saved = target.*;
     target.* = next;
@@ -323,26 +713,34 @@ where outcomes read<target> and write<target>,
 }
 
 test {
-    let current: u32 = 4;
+    var current: u32 = 4;
     let previous = replace(current.ref, 9);
     println("{} {}", previous, current);
 }
-~~~
+```
 
-输出 `4 9`。read/write 上界允许访问 target；ensures 说明正常完成时的内容。previous 来自写入前取得的副本。只有 read/write 上界时，调用者不能据此推导最终一定写入 next。
+Output: `4 9`.
+- `outcomes read<target> and write<target>` authorizes reading and writing `*target`.
+- `ensures target.* == next` guarantees the post-state on normal completion.
+- `previous` captures the pre-write value saved into `saved`.
+- Without `ensures target.* == next`, `outcomes read<target> and write<target>` alone would **not** let the caller deduce that `target.*` equals `next` after return.
 
-~~~flurry
--- 拒绝：只读上界不允许主体中的写入。
+Exceeding an explicit `outcomes` upper bound is rejected statically:
+
+```flurry
+-- Rejected: a read-only `outcomes` upper bound forbids writing through `target`.
 fn invalid_read_only(target: *u32)
 where outcomes read<target>
 {
     target.* = 0;
 }
-~~~
+```
 
-### 接口保留效应请求
+---
 
-~~~flurry
+### Preserving Effect Requests on Function Interfaces
+
+```flurry
 effect read_number() -> u32;
 
 fn bounded_input() -> #[read_number] u32 {
@@ -357,18 +755,23 @@ fn bounded_input() -> #[read_number] u32 {
 test {
     let value = bounded_input()# {
         read_number() => 12,
-    }
+    };
     println("{}", value);
 }
-~~~
+```
 
-输出 `10`。处理分支提供操作要求的 u32，主体继续执行截断，再交付自己的结果。操作结果、主体结果和整个 handler 结果是不同位置的要求；更复杂的恢复规则见[handler 的类型与恢复契约](../type/handlers.md)。
+Output: `10`.
+- The handler arm supplies the `u32` expected by `read_number()` (`12`).
+- `bounded_input()` resumes with `value = 12`, clamps it to `10`, and delivers `10` as the handler expression's final result.
+- Operation result type, computation body result type, and handler expression result type are three distinct typing positions; for full resumption and handler typing rules, see [Handler Types and Resumption Contracts](../type/handlers.md).
 
-### Pure 允许内部计算，spec 用于可执行规格
+---
 
-~~~flurry
+### `pure` Permits Private Internal State; `spec` Provides Executable Specifications
+
+```flurry
 pure fn smaller(left: u32, right: u32) -> u32 {
-    let result = left;
+    var result = left;
     if right < result {
         result = right;
     }
@@ -383,16 +786,21 @@ test {
     println("{}", smaller(8, 3));
     assumes within(2usize, 4usize);
 }
-~~~
+```
 
-输出 `3`。pure 的主体可以修改自己的局部计算状态；承诺约束的是可观察行为与结果依赖。within 是有限的比较判定，适合在访问前建立规格事实。pure 并不自动给予任意递归函数这样的有限完成保证。
+Output: `3`.
+- A `pure fn` may allocate and mutate its own private local variables (`var result`), because `pure` (P4) constrains **observable behavior and result determinism**, not internal local mutation.
+- `spec fn within` is a finite, deterministic comparison predicate suitable for establishing specification facts before indexed accesses.
+- Marking an arbitrary recursive function `pure` does **not** grant it a finite-completion guarantee.
 
-### 调用 verified 实现
+---
 
-~~~flurry
+### Calling a `verified` Implementation
+
+```flurry
 verified fn increment(value: u32) -> result: u32
 where requires value < 4294967295u32,
-    ensures result == value + 1
+      ensures result == value + 1
 {
     value + 1
 }
@@ -405,15 +813,34 @@ fn next(value: u32) -> u32 {
 test {
     println("{}", next(41));
 }
-~~~
+```
 
-输出 `42`。next 仍以 safe 的规则使用契约；increment 的证明须保证所有合法输入上的正常结果。若实现改为返回原 value，仅让调用方通过前提检查不足以交付程序。
+Output: `42`.
 
-### Trait 方法中的纯度承诺
+How `safe` and `verified` compose across the call boundary:
 
-接口中的 runtime `pure fn` 承诺 P4。实现即使省略 `pure` 拼写，也必须兑现该接口承诺；默认方法和覆盖方法同样如此。泛型函数可以依据已建立的 trait 接口组合纯度，而不需要在定义时选定具体实现。
+1. Inside `next`, `assumes value < 4294967295u32;` emits a runtime check (unless `value` is already statically known to be below `u32` max) and publishes `value < 4294967295u32` on the success edge.
+2. At `increment(value)`, `next` checks only `increment`'s **declared** `requires` clause, then assumes `increment`'s declared `ensures result == value + 1` on return—without re-verifying `increment`'s body.
+3. Independently, the instantiated-IR verifier proves `increment`'s body satisfies `ensures result == value + 1` for **all** legal inputs satisfying `requires value < 4294967295u32`.
+4. Before linking the final program, the build gate requires every reachable `verified` proof to succeed. If `increment`'s body fails its proof, the build cannot deliver the program even though `next` passed its own `safe` checks:
 
-~~~flurry
+```flurry
+-- Rejected at verification / build gate: body returns `value`, violating `ensures result == value + 1`.
+verified fn broken_increment(value: u32) -> result: u32
+where requires value < 4294967295u32,
+      ensures result == value + 1
+{
+    value
+}
+```
+
+---
+
+### Purity Commitments on Trait Methods
+
+A runtime `pure fn` declared in a `trait` commits every implementation of that method to **P4**. Even if an `impl` omits the `pure` keyword syntactically, the compiler enforces the trait's P4 commitment on the implementation body, on default methods, and on overriding methods. Generic functions can therefore compose purity directly from trait bounds without knowing the concrete implementation type at definition time:
+
+```flurry
 trait Flip {
     pure fn flip(self) -> Self;
 }
@@ -428,64 +855,194 @@ where T :- Flip
     value.flip()
 }
 
-test { println("{}", flipped(false)); }
-~~~
+test {
+    println("{}", flipped(false));
+}
+```
 
-输出 `true`。如果接口没有声明纯度，仅有某一个实现是 pure，不足以证明任意满足该 trait 的泛型调用也纯。接口的 P4 承诺不附带终止性；把方法调用放进 runtime 默认值时，仍需证明供应能有限完成。
+Output: `true`.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+Key boundaries:
+- If `trait Flip` declared `fn flip(self) -> Self;` (without `pure`), then having `impl Flip for bool` happen to be pure would **not** prove `pure fn flipped(value: T) -> T where T :- Flip` legal for arbitrary `T`.
+- A trait method's `pure` (P4) commitment does **not** include termination; using a trait call inside a runtime default expression still requires independent finiteness evidence.
 
-C 程序可用显式条件和断言保护除法；Rust、Zig、C++ 也各有检查与错误表示手段。这里的区别在于，Flurry 的函数契约还参与访问、效果与资源关系的组合，并区分类型命题和程序验证。具体对照见[契约与验证](../resource-management/contracts-and-verification.md#与-rust--zig--c--c-的关键差异)和[错误类型](../type/qualified-types/error-type.md)。
+```flurry
+trait UnmarkedFlip {
+    fn flip(self) -> Self;
+}
 
-## 运行时实现设计引导
+impl UnmarkedFlip for bool {
+    fn flip(self) -> Self { not self }
+}
 
-1. 按调用准备顺序取得实参，在每个危险动作之前兑现其前提。
-2. 将已经证明可消除的检查去掉；保留仍需 runtime 执行的合法判定。
-3. 在成功边发布新事实，失败边进入实际失败路径并清理责任。
-4. 执行主体；沿正常、错误、恢复和提前退出路径应用各自状态变换。
-5. 交付结果及依赖，只清理仍留在本作用域的责任。
+-- Rejected: `UnmarkedFlip.flip` does not commit every `impl` to P4,
+-- so generic `pure fn` cannot assume arbitrary `T :- UnmarkedFlip` is pure.
+pure fn invalid_generic_flip(value: T) -> T
+where T :- UnmarkedFlip
+{
+    value.flip()
+}
+```
 
-规格本身不要求每次调用创建一个运行时契约对象。保留多少检查取决于静态证据与动态验证设施。优化读取时还需考虑内容版本；同一地址不证明两次读取结果相同。
+---
 
-## 编译器实现引导
+## Comparison with Other Languages
 
-在签名检查中分别登记类型要求与程序要求。为具名结果建立结果绑定，所有正常结果出口都与它对应；不要把它登记为入口时已经初始化的变量。
+C programs guard operations like division through explicit runtime conditionals and assertions; Rust, Zig, and C++ each provide combinations of assertions, type wrappers, and error-handling mechanisms. Flurry's distinction is that function contracts actively compose with memory effects, reachability, and affine resource lifecycles across every control-flow path while keeping **type propositions (PTC)** and **program verification** strictly separated. For detailed comparisons, see [Contracts and Verification](../resource-management/contracts-and-verification.md) and [Error Types](../type/qualified-types/error-type.md).
 
-生成调用检查时依次完成：
+---
 
-1. 将形参、环境和调用者实际对象建立对应。
-2. 检查当前状态下的入口要求，包括准备期间实参对对象造成的变化。
-3. 组合 callee 的行为摘要，并使受影响的旧事实失效。
-4. 按实际出口引入结果关系、剩余行及责任状态。
-5. 保留 verified 等跨定义证明依赖，禁止依赖失败的证明交付程序。
+## Runtime Implementation Design Guide
 
-outcomes 检查包含隐式适配和 Drop。PTC 只接收类型命题；程序验证层接收内存状态、runtime 数值及路径事实。safe 算术推导遵守总次数不超过三次的多元多项式片段及资源预算；超出范围报告缺少的关系，不伪造证明。
+At runtime, a verified/safe call executes through five ordered stages:
 
-验收分别覆盖：入口成立而后置条件不成立、上界遗漏隐式清理的写入、错误路径误用正常结果事实、调用后旧版本事实未失效，以及 verified 证明失败却仍被链接交付。
+1. **Argument acquisition and pre-hazard discharge**: Evaluate explicit arguments and omitted defaults in call-preparation order; discharge each hazardous operation's precondition **before** executing that operation.
+2. **Static elimination vs. dynamic retention**: Strip checks already proved statically; retain only legal runtime deciders still needed to guard unproved assumptions (`assumes` or unproved preconditions).
+3. **Branching on check outcomes**: On the **success** edge, publish the newly proved facts for downstream operations; on the **failure** edge, transition to the failure path and clean up all acquired responsibilities.
+4. **Body execution across exit edges**: Run the callee body, applying distinct state transformations along normal return, error propagation, effect resumption, and early-exit paths.
+5. **Result delivery and residual cleanup**: Deliver the return value together with its dependencies, dropping **only** the responsibilities that remain owned inside the leaving scope.
 
-当调用的实现已经具体确定时，也可以从实现体获得比接口更强的行为证据。例如下面的接口没有要求所有实现都纯，但 `bool` 的实现及其默认方法链可以证明值稳定且有限完成，因此能够供应 runtime 默认值：
+Additional runtime design principles:
+- Specifications do **not** require allocating or passing runtime contract objects on each call.
+- How many dynamic checks remain in machine code depends strictly on static proof coverage and the selected verification mode.
+- Read-hoisting and redundant-load optimizations must respect **memory content versions**: knowing two reads target the same address does not prove they observe the same value if an intervening write or effect may have updated that location.
+
+#### Five-Stage Runtime Execution Trace
+
+| Stage | Runtime Action | Statically Proved Case | Dynamically Checked Case (`assumes`) |
+|---|---|---|---|
+| 1. Acquire arguments | Evaluate explicit args in source order, then omitted defaults in dependency order | Same | Same |
+| 2. Pre-hazard checks | Verify `requires` and arithmetic/bounds preconditions before hazardous ops | Check elided completely (zero overhead) | Emits compact branch guarding the hazard |
+| 3. Edge dispatch | Split into success vs. failure control edge | Unconditional fallthrough | Success publishes fact; failure cleans up acquired temps and aborts/unwinds |
+| 4. Body & exits | Execute callee body across normal, error, effect, and early-exit paths | Per-path state & row lowering | Same |
+| 5. Delivery & cleanup | Transfer return ownership and dependencies; drop residual local resources | Only remaining owned locals dropped | Same |
+
+#### Content-Version Read-Optimization Boundary
+
+```flurry
+fn observe_twice(target: *u32, bump: fn(*u32)) -> Tuple<u32, u32> {
+    let before = target.*;
+    bump(target);
+    let after = target.*;
+    (before, after)
+}
+```
+
+Even though `before` and `after` dereference the exact same pointer value `target`, the intervening call `bump(target)` may advance `target`'s content version. An optimizer must not replace `after` with `before` unless `bump`'s `outcomes` contract statically excludes writing to `target` (or any alias of `target`).
+
+---
+
+## Compiler Implementation Guide
+
+### Signature Registration and Call-Check Generation
+
+During signature checking:
+- Register **type requirements** (for PTC) and **program requirements** (for program verification) in separate buckets.
+- Create a specification result binder for any named result (`result: T`) and bind it to every normal return exit. Never register `result` as an initialized variable at function entry.
+
+When lowering and checking a call site, execute five steps in order:
+
+1. **Establish object mapping**: Map callee parameters, captured environments, and implicit arguments to actual caller objects and storage versions.
+2. **Verify entry obligations**: Check all `requires` clauses in the current post-preparation state—accounting for any mutations caused while evaluating earlier arguments.
+3. **Compose behavioral summary & invalidate stale facts**: Apply the callee's `outcomes` summary and invalidate every caller fact whose backing storage is reachable from the callee's write/effect set.
+4. **Apply per-exit post-states**: Along each exit edge (normal, error, effect, early exit), introduce the applicable `ensures` relations, residual error/effect rows, and updated resource-ownership states.
+5. **Track cross-definition proof obligations**: Preserve dependencies on `verified` functions (and deferred proofs) in the build graph; forbid linking or delivering any artifact that depends on a failed proof.
+
+#### Solver Scope and `safe` Arithmetic Budget
+
+- `outcomes` checking always incorporates implicit adaptations and `Drop` cleanups.
+- PTC accepts **only** type propositions.
+- Program verification receives memory state, runtime scalar values, and path-sensitive facts.
+- `safe` arithmetic deduction operates within a **multivariate polynomial fragment of total degree at most 3** subject to a bounded solver budget. When an obligation exceeds that fragment or budget, the compiler reports the missing relation cleanly and never fabricates an unsound proof.
+
+```flurry
+-- Within degree <= 3 polynomial fragment: linear/quadratic/cubic arithmetic relations
+-- (such as `width * height <= limit` or `a * b * c <= bound`) are handled automatically
+-- within solver budget.
+fn bounded_area(width: u32, height: u32, limit: u32) -> result: u32
+where requires width <= 1000 and height <= 1000 and width * height <= limit,
+      ensures result <= limit
+{
+    width * height
+}
+```
+
+When a nonlinear obligation exceeds degree 3 or exhausts the `safe` solver budget, the author either introduces a legal runtime check (`assumes expr;`) before the dependent operation or moves the proof obligation into a `verified fn` discharged on instantiated IR:
+
+```flurry
+-- Beyond degree <= 3 polynomial fragment: caller establishes a legal runtime check
+-- via `assumes` before invoking an operation requiring a quartic bound.
+fn quartic_guarded(side: u32, limit: u32) -> result: u32
+where requires side <= 255
+{
+    let sq = side * side;
+    assumes sq * sq <= limit;
+    sq * sq
+}
+```
+
+The verifier never silently drops an unproved nonlinear obligation or fabricates an unsound algebraic identity when the polynomial budget is exceeded.
+
+#### Critical Acceptance Matrix
+
+Every compiler regression suite covering contracts and effects must verify rejection of five classic soundness holes:
+
+| Soundness Hole | Expected Compiler Behavior |
+|---|---|
+| Entry precondition holds, but a normal exit violates `ensures` | Reject implementation |
+| Explicit `outcomes` upper bound omits a write performed by an implicit `Drop` cleanup | Reject implementation |
+| Error or early-exit path uses a fact from normal-return `ensures` | Reject caller's reliance on that fact |
+| Pre-call memory fact survives a mutating or unknown call without invalidation | Reject stale-fact reuse |
+| Caller checks pass, callee's `verified` proof fails, yet build links and delivers artifact | Block linking and delivery |
+
+---
+
+### Concrete Trait Implementation Behavioral Evidence
+
+When a trait call resolves to a **concrete** implementation, behavioral analysis can extract stronger behavioral guarantees from the selected implementation body than the trait interface itself promises. In the example below, `trait Flip` does not declare `pure`, yet `impl Flip for bool` and the default method `twice` are both proved value-stable and finitely completing, enabling `value.as(Flip).twice()` to supply a runtime default value:
 
 ```flurry
 trait Flip {
     fn flip(self) -> Self;
     fn twice(self) -> Self { self.flip().flip() }
 }
+
 impl Flip for bool {
     fn flip(self) -> Self { not self }
 }
+
 fn choose(value: bool, .same: bool = value.as(Flip).twice()) -> bool {
     same
 }
+
 fn run() -> bool { choose(true) }
 ```
 
-这条路径复用正常调用的实现选择与类型实参替换，仍检查接口的调用前置条件。它不能把具体实现的证据推广给尚未确定实现的泛型调用，也不能因为接口承诺 `pure` 就推定递归或循环会终止。
+Boundaries of concrete-implementation evidence:
+- Reuses standard trait implementation selection and type-argument substitution.
+- Still verifies every precondition declared on the trait interface.
+- **Never** generalizes evidence from one concrete `impl` to an unresolved generic trait call.
+- **Never** infers that a loop or recursive function terminates solely because the interface declares `pure`.
 
-`pure fn` 中的复制同样受资源协议约束。显式绑定 Copy／Drop 语言项后，编译器可以复用资源验证器的表示证据，例如：
+| Trait Call Form | Interface Declares `pure`? | Concrete `impl` Known? | Can Prove P4? | Can Prove Default Finiteness (P3)? |
+|---|---|---|---|---|
+| Generic `x.flip()` (`T :- Flip`) | Yes | No | **Yes** (from trait commitment) | **No** (P4 does not imply termination) |
+| Generic `x.flip()` (`T :- UnmarkedFlip`) | No | No | **No** | **No** |
+| Concrete `b.as(Flip).twice()` (`bool`) | No | Yes (`impl Flip for bool`) | **Yes** (from concrete impl body) | **Yes** (when impl body + call graph prove finiteness) |
+| Concrete `b.as(LoopingFlip).flip()` | Yes | Yes (contains unproved loop) | **Yes** (P4 allows non-termination) | **No** (loop lacks finiteness proof) |
+
+---
+
+### `Copy` and `Drop` Resource Protocols Inside `pure fn`
+
+#### Representation Copying (`Copy`)
+
+Duplicating values inside a `pure fn` is constrained by resource protocols. Once the `Copy` and `Drop` language items are bound by the driver, purity analysis can reuse the resource verifier's representation evidence:
 
 ```flurry
 trait Copy {}
 trait Drop { fn drop(*self); }
+
 struct Flag { value: bool }
 impl Copy for Flag {}
 
@@ -494,9 +1051,26 @@ pure fn duplicate(value: Flag) -> Tuple<Flag, Flag> {
 }
 ```
 
-仅有 `impl Copy` 还不够：嵌套字段和所有枚举分支都必须满足复制条件，复制也不能复制自定义或未确定的 Drop 责任。协议身份由驱动绑定，代码中恰好存在同名 trait 不会自动启用该规则。已选定的用户 Drop 可以另行通过实现体获得清理纯度证据，但这不会解除 Copy 对自定义 Drop 责任的限制，也不把 Clone 当作表示复制。
+Normative constraints on `Copy` inside `pure`:
+1. Writing `impl Copy for Flag {}` alone is insufficient: **every nested field and every enum variant** must also satisfy copyability.
+2. `Copy` can never duplicate a custom or undetermined `Drop` responsibility.
+3. Protocol identity is **driver-bound**: declaring a user trait that merely happens to be named `Copy` or `Drop` does not automatically activate these rules.
+4. Proving that a user `Drop` body is pure does **not** relax `Copy`'s prohibition on custom `Drop`, nor does it treat `Clone` as bitwise representation copying.
 
-清理不等同于复制。绑定 Drop 后，若资源验证器能确定聚合值及其全部字段、枚举分支均没有自定义析构，则退出作用域只结束这些位置的构造责任，可以用于纯函数；该值仍可保持仿射属性。部分移动后的外壳也必须检查，不能因为载荷已经移出就忽略外壳的 Drop。
+```flurry
+struct Resource { id: u32 }
+impl Drop for Resource { fn drop(*self) {} }
+
+struct Wrapper { inner: Resource }
+
+-- Rejected: `Resource` carries a custom `Drop` responsibility; even though its
+-- destructor body is empty (pure), `Copy` cannot duplicate a custom `Drop`.
+impl Copy for Wrapper {}
+```
+
+#### Cleanup Without `Copy` (Affine Values in `pure fn`)
+
+Cleanup is **not** copying. With `Drop` bound, if the resource verifier confirms that an aggregate value and all of its nested fields and enum variants have **no custom destructor**, leaving scope merely retires construction responsibility and is completely legal inside a `pure fn`—while the type remains strictly affine (non-`Copy`):
 
 ```flurry
 struct Owned { value: bool }
@@ -507,59 +1081,112 @@ pure fn first(value: Pair) -> bool {
 }
 ```
 
-这个例子不要求 `Owned` 或 `Pair` 实现 Copy。它需要编译器依据已绑定的 Drop 协议确定剩余清理不调用用户代码；若任一剩余责任可能调用自定义 Drop，编译器继续检查已选定的析构实现及其调用链，而不是仅根据有没有 `pure` 修饰符决定。
+- Neither `Owned` nor `Pair` implements `Copy`.
+- Even after a partial move (e.g., moving a payload out of a struct or enum), the remaining outer shell must still be checked—moving a payload never lets the checker ignore an outer type's `Drop`.
+- If any remaining responsibility may invoke a custom `Drop`, the compiler inspects the **actual selected destructor implementation and its transitive call graph**, rather than checking only for a `pure` modifier.
 
+#### Custom `Drop` Verified via Implementation Body
 
 ```flurry
 struct Ticket {}
+
 impl Drop for Ticket {
     fn drop(*self) { finish() }
 }
+
 fn finish() {
     var complete = false;
     complete = true;
 }
+
 pure fn retire(value: Ticket) {}
 ```
 
-这里 Drop 的辅助函数只修改私有局部值，因此可以证明 P4。泛型析构函数按选中的类型实参分析；嵌套字段和枚举分支的清理也必须满足相同要求。P4 不保证终止，清理的内存访问、调用前置条件和运行时环境取得仍由资源验证层检查。当前行为分析尚不能把通过析构接收者读写字段识别为私有资源操作，因此这类 Drop 仍可能被保守拒绝。
+- `finish()` mutates only its own private local variable `complete`, so `Ticket`'s destructor passes P4 verification and `retire` is accepted.
+- Generic destructors are analyzed at their concrete instantiated type arguments; nested fields and enum variants must satisfy the same requirements.
+- P4 still does **not** guarantee termination; memory accesses, call preconditions, and runtime environment acquisition inside `Drop` remain verified by the resource-verification layer.
+- **Current implementation boundary**: Behavioral analysis cannot yet recognize field reads or writes performed through a destructor's `*self` pointer receiver as private resource operations, so custom `Drop` implementations that mutate or read fields through `self` may still be conservatively rejected.
 
-高阶调用的行为证明可以依赖实际传入的代码身份。例如 `apply` 接受普通函数值，不承诺对任意回调都纯；已知的 `invert` 实现则可以使这个具体调用满足 P4：
+```flurry
+struct AuditTicket {}
+
+impl Drop for AuditTicket {
+    fn drop(*self) {
+        println("retired");
+    }
+}
+
+-- Rejected: dropping `AuditTicket` performs observable output inside `Drop`,
+-- which violates `pure fn`'s P4 guarantee.
+pure fn invalid_retire(value: AuditTicket) {}
+```
+
+---
+
+### Higher-Order Calls, Closures, Factories, Branches, and Loops
+
+#### Named Function Code Identity Through Higher-Order Functions
+
+Behavioral proofs for higher-order calls can rely on the **concrete code identity** passed at the call site. Even though `apply` accepts an ordinary `fn(bool) -> bool` without promising purity for arbitrary callbacks, passing the known `invert` function lets the concrete call satisfy P4:
 
 ```flurry
 fn invert(value: bool) -> bool { not value }
+
 fn apply(callback: fn(bool) -> bool, value: bool) -> bool {
     callback(value)
 }
+
 pure fn run() -> bool {
     let action = invert;
     apply(action, false)
 }
 ```
 
-具名函数身份可经局部别名和多层参数转发，行为检查与资源检查使用同一组代码前提。证明缓存区分实际回调，而不是只按函数类型复用结果。若供应链还可以证明有限完成，这种调用也可用于 runtime 默认值。未知回调仍需要行为契约；回调重新赋值时必须合并可能的代码来源，不能沿用唯一的旧身份。循环中的代码赋值按入口值、赋值来源和局部别名计算有预算的候选闭包；未知来源保持未知。无捕获匿名闭包同样保留完整代码身份及参数前提；按值捕获内建可复制值及其结构聚合、并只读使用的环境可参与 P4 证明；仿射资源捕获也可在传递、消费和清理证据齐全时使用；拥有的按值环境可在资源验证通过后更新自身标量槽位及字段；函数返回的代码身份可依据后述工厂摘要恢复。
+Core tracking rules for callable values:
 
+| Capability / Case | Normative Tracking Rule |
+|---|---|
+| Local aliases & multi-layer forwarding | Named function identity propagates through local bindings and nested parameter passing; behavior and resource checkers share the same code-identity assumptions. |
+| Proof cache keying | Keyed on the concrete callback identity—never reused across distinct callbacks that merely share a function type. |
+| Use in runtime defaults | Eligible when the entire call chain also proves **finite completion**. |
+| Unknown callbacks | Require explicit behavioral contracts on their parameter/interface type. |
+| Reassignment | Reassigning a callback variable merges all possible candidate code sources; stale single-candidate identity cannot survive reassignment. |
+| Loop reassignments | Compute a budgeted candidate fixed-point closure from loop entry values, assignment sources, and local aliases; unknown sources remain `Unknown`. |
+| Capture-free anonymous closures | Preserve full code identity and parameter assumptions just like named functions. |
+| Read-only value-capture closures | By-value captures of built-in copyable values and their structural aggregates used read-only participate in P4 proofs. |
+| Affine resource captures | Usable in P4 when delivery, consumption, and cleanup evidence are complete. |
+| Mutable owned by-value environments | May mutate their own owned scalar capture slots and scalar fields once resource verification passes. |
+| Factory-returned callables | Recovered via callable return summaries (detailed below). |
+
+#### Capture-Free Anonymous Closures
 
 ```flurry
 fn apply(callback: fn(bool) -> bool, value: bool) -> bool {
     callback(value)
 }
+
 pure fn run() -> bool {
     let action = |value: bool| not value;
     apply(action, false)
 }
+
 fn choose(.value: bool = apply(|value| not value, false)) -> bool {
     value
 }
 ```
 
-匿名函数体在调用时检查；把函数值构造出来并不等于执行它。匿名回调自身也可以接收已经确定的代码参数。其内部临时资源的清理继续经过资源分析，不能借闭包边界隐藏 Drop 副作用。默认值中的闭包调用另需有限完成证据，`pure` 的 P4 承诺仍不提供终止性。
+- An anonymous closure's body is checked at **invocation**—constructing a closure value does not execute its body.
+- Anonymous callbacks may themselves receive known code arguments.
+- Cleanup of temporary resources inside an anonymous closure still passes through resource analysis; a closure boundary can never hide a side-effecting `Drop`.
+- Invoking a closure inside a runtime default additionally requires finite-completion evidence (`pure`'s P4 alone does not prove termination).
 
+#### By-Value Snapshot Captures
 
 ```flurry
 fn twice(callback: %{flag: bool} fn() -> bool) -> bool {
     callback() and callback()
 }
+
 pure fn snapshot() -> bool {
     var flag = true;
     let action = || flag;
@@ -568,26 +1195,57 @@ pure fn snapshot() -> bool {
 }
 ```
 
-闭包按值保留 `flag` 的快照，之后修改外层绑定不改变这个环境。只读捕获可被重复调用；环境本身的传递和清理仍需要资源证据，因此当前实现应通过绑定 Copy／Drop 协议的检查入口验证。捕获一个指针只取得其表示，不能据此允许读取目标状态。按值构造或按值交付的拥有环境可以更新自身标量捕获及标量字段，但这份私有性不延伸到捕获指针指向的存储。交付、别名和清理仍由资源验证器检查。带环境的默认值供应仍需后续的有限完成与资源证明衔接。
+- `action` snapshots `flag = true` by value; mutating the outer `flag = false` afterward does not affect `action`'s environment.
+- Read-only captures may be invoked repeatedly (`callback() and callback()`).
+- Environment delivery and cleanup still require resource evidence, so verification runs through the driver-bound `Copy`/`Drop` checking entry.
+- Capturing a pointer copies only the pointer representation—it never authorizes reading the pointed-to target inside `pure`.
+- An owned by-value environment may update its own scalar captures and scalar fields, but that privacy **never** extends through captured pointers to external memory.
+- Delivery, aliasing, and cleanup remain verified by the resource verifier. Using capturing closure environments inside runtime default expressions still awaits complete integration of finiteness and resource proofs.
 
+```flurry
+-- Rejected: capturing `ptr` copies only the pointer value; dereferencing `ptr.*`
+-- inside the closure reads external storage and cannot satisfy `pure fn`'s P4 guarantee.
+pure fn invalid_pointer_capture(flag: *bool) -> bool {
+    let reader = || flag.*;
+    reader()
+}
+```
 
-代码工厂的行为和返回代码的行为分别检查：
+#### Callable Behavioral Proof Matrix
+
+| Callable Form | P4 (`pure fn`) Eligibility | Runtime Default (P3 + Finite) Eligibility | Resource Protocol & Cache Requirements |
+|---|---|---|---|
+| Named function (`invert`) | Yes (when body proves P4) | Yes (when call graph also proves finiteness) | Cache keyed by concrete declaration + type args |
+| Capture-free anonymous closure (`\|v\| not v`) | Yes (body checked at invocation) | Yes (when body + temps prove finiteness) | Internal temp `Drop` still checked |
+| Read-only value-capture closure (`\|\| flag`) | Yes (builtin copyables & structural aggregates) | Pending full finiteness + env resource integration | Driver-bound `Copy`/`Drop` entry checks env delivery & cleanup |
+| Mutable owned-capture closure (`\|\| do { flag = not flag; flag }`) | Yes (own scalar slots & scalar fields only) | Pending full finiteness + env resource integration | Privacy does not extend to captured pointers; resource verifier checks env |
+| Affine non-`Copy` capture closure (`\|\| token`) | Yes (with complete pass/consume/cleanup evidence) | Pending full finiteness + env resource integration | Single consumption enforced; partial moves check remaining fields & shell |
+| Factory-returned callable (`factory()`) | Yes (when factory + every returned candidate prove P4) | Yes (when factory + every returned candidate prove finiteness) | Multi-candidate sets prove **every** candidate; `Unknown` blocks proof |
+
+#### Code Factories and Multi-Candidate Summaries
+
+A code factory's own behavior and the behavior of the code it returns are verified **separately**:
 
 ```flurry
 fn factory() -> fn(bool) -> bool {
     |value| not value
 }
+
 pure fn run() -> bool {
     let action = factory();
     action(false) and factory()(false)
 }
+
 fn choose(.value: bool = factory()(false)) -> bool { value }
 ```
 
-现有 callable 摘要能确定返回代码候选集合时，纯度分析恢复各候选的定义和类型实参，继续检查调用；代码可以是具名函数、无捕获闭包，或已支持的只读值捕获闭包，也可以从工厂的代码参数原样转发。工厂本身必须先通过行为检查，默认值还要求工厂及返回代码均能有限完成。摘要中的 Unknown 和无正常返回不能被当作已知代码。多候选集合保留所有候选并逐一证明，不能任选一个有利的代码身份代替整个集合。
+- When a callable summary determines the set of possible returned code candidates, purity analysis restores each candidate's definition and concrete type arguments and checks every call against all candidates.
+- Supported returned candidates include named functions, capture-free closures, supported read-only value-capture closures, and code parameters forwarded directly by the factory.
+- The factory itself must pass behavioral checking first; for runtime defaults, **both** the factory and every returned candidate must prove finite completion.
+- `Unknown` and no-normal-return outcomes are never treated as known code.
+- Multi-candidate sets must prove **every** candidate individually—never pick one favorable candidate to represent the set.
 
-
-条件分支和 match 的代码结果可以合并后交给高阶函数：
+#### Branch and `match` Candidate Merging
 
 ```flurry
 fn keep(value: bool) -> bool { value }
@@ -600,10 +1258,21 @@ pure fn select(flag: bool) -> bool {
 }
 ```
 
-两个候选都满足 P4，因此整个调用可通过证明；若用于默认值，还必须分别证明有限完成。具名函数、无捕获闭包和已支持的只读值捕获闭包可以组成候选集合。资源分析保留各自的环境证据并检查每个候选的清理。任何 Unknown 分支都使集合不再具有完整代码证据；相同签名不能替代缺失的实现身份。
+- Both `keep` and `invert` satisfy P4, so `apply(action, flag)` passes (and if used in a default, both must also prove finiteness).
+- Candidate sets may freely combine named functions, capture-free closures, and supported read-only value-capture closures.
+- Resource analysis preserves each candidate's environment evidence and verifies cleanup for every candidate.
+- Any `Unknown` branch removes complete code evidence for the merged set; identical function signatures never substitute for a missing implementation identity.
 
+```flurry
+-- Rejected: `unknown_cb` has no concrete code identity; merging `{keep, Unknown}`
+-- prevents proving P4 even though `unknown_cb` has the exact same signature as `keep`.
+pure fn invalid_select(flag: bool, unknown_cb: fn(bool) -> bool) -> bool {
+    let action = if flag { keep } else { unknown_cb };
+    apply(action, flag)
+}
+```
 
-循环可以重复调用具有不变代码身份的回调，P4 仍不承诺这个循环终止：
+#### Loop-Invariant Callbacks and Storage-Reachability Fact Invalidation
 
 ```flurry
 fn repeat(callback: fn(bool) -> bool, value: bool, count: u8) -> bool {
@@ -615,16 +1284,27 @@ fn repeat(callback: fn(bool) -> bool, value: bool, count: u8) -> bool {
     }
     result
 }
+
 pure fn run() -> bool { repeat(|value| not value, true, 2) }
 ```
 
-检查覆盖嵌套循环、分支和参数准备中的赋值；不能因为某个回调在第一轮尚未被修改，就把它的初始身份用于所有后续轮次。循环不变证据同样保留具名与匿名候选集合，但不提供默认值供应所需的有限完成证明。
+Two distinct compiler analyses cooperate here:
 
+1. **Loop-invariant callback checking**: The analyzer scans nested loops, branches, and argument-preparation subexpressions for any assignment to `callback`. It never assumes the first iteration's code identity persists if a later iteration could overwrite it. Loop-invariant candidate sets cover both named and anonymous callables, though they do **not** automatically supply finiteness proofs for runtime defaults.
+2. **Reachability-based post-call fact invalidation**: After a function call, program facts are invalidated by **storage reachability**, not by wiping the entire fact store. Even when `callback` has completely **unknown** behavior (no `pure` modifier required), it cannot mutate a by-value scalar local (`remaining`) whose address has never been exposed. Thus `remaining > 0` survives `callback(result)` and discharges the underflow check on `remaining - 1`. Conversely, any address-taken local, pointer binding, or read through external storage **is** invalidated across an unknown call so required runtime checks are never unsoundly dropped.
 
-调用后的程序事实按存储可达性失效，而不是简单地全部清空。即使回调的行为未知，也不能修改从未暴露地址的按值标量局部值，因此上例中 `remaining > 0` 的事实可跨越回调调用，用于证明之后的减法安全。这不要求回调承诺 `pure`。已取址的局部值、指针绑定和外部目标读取仍按未知调用失效，不能借此消除本应保留的运行时检查。
+#### Post-Call Storage-Reachability Invalidation Table
 
+| Local / Memory Observation | Address Exposed Prior to Call? | Survives Unknown Call? | Rationale |
+|---|---|---|---|
+| Private by-value scalar (`remaining > 0`) | No | **Yes** | Unreachable from any callee pointer or global state |
+| Local whose `.ref` was taken (`counter.ref`) | Yes | **No** | Callee may hold or reach an alias to `counter` |
+| Dereference of pointer parameter (`ptr.* == 5`) | Yes (external storage) | **No** (unless callee `outcomes` excludes `write<ptr>` / aliasing writes) | Unknown call may mutate pointee |
+| Associated constant (`Holder<9>.as(Limits<9>).bound`) | Immutable `comptime` value | **Yes** | Constant identity never changes across runtime calls |
 
-循环中重新绑定回调也可证明 P4：
+#### Loop Callback Rebinding and Factory Updates
+
+Reassigning a callback inside a loop can still satisfy P4 via fixed-point candidate closure:
 
 ```flurry
 pure fn alternate() -> bool {
@@ -640,15 +1320,23 @@ pure fn alternate() -> bool {
 }
 ```
 
-检查在第一轮之前合并入口代码和所有赋值来源，并沿局部别名传播到固定点；随后检验全部候选。候选集合覆盖循环内各位置以及提前退出路径，不只记录语法上最后一次赋值。当前赋值来源支持直接代码、局部别名、条件／match、块结果，以及返回摘要完整的具名工厂调用。工厂本身也可来自已知的函数参数或候选集合；无法确定的来源保持 Unknown。这个分析不执行循环，也不提供终止性证明。
+Before verifying the first iteration, the analyzer merges the entry code identity with all assignment sources inside the loop and propagates across local aliases until reaching a fixed point, then checks **every** candidate across all loop positions and early-exit paths (never just the syntactically last assignment).
 
+Supported assignment sources for the fixed-point closure:
+- Direct named functions and closures;
+- Local aliases;
+- `if` / `match` and block results;
+- Factory calls with complete callable return summaries (where the factory itself may be a known function parameter or candidate set).
 
-工厂调用也可以出现在循环更新中：
+Indeterminate sources remain `Unknown`. This analysis neither executes the loop nor proves termination.
+
+Factory calls may participate directly in loop updates:
 
 ```flurry
 fn next(previous: fn(bool) -> bool, keep: bool) -> fn(bool) -> bool {
     if keep { previous } else { |value| not value }
 }
+
 pure fn rotate() -> bool {
     var action = |value: bool| value;
     var remaining: u8 = 2;
@@ -662,13 +1350,28 @@ pure fn rotate() -> bool {
 }
 ```
 
-候选闭包计算只提取工厂可能返回的代码，之后仍验证工厂、实参求值及返回代码的行为。它不提前执行工厂，也不把未知代码参数假定为某个已知实现；尚未建立的递归代码前提会保守地阻止证明。
+Candidate-closure computation extracts only the set of code identities `next` may return; afterward, the verifier still independently checks `next` itself, its argument evaluations, and every returned candidate. It never speculatively executes `next`, never assumes an unknown code parameter resolves to a known function, and conservatively rejects unestablished recursive code assumptions.
 
+#### Fixed-Point Candidate Closure Walkthrough (`rotate`)
 
-拥有资源的捕获不必实现 Copy。下面的环境将 `Token` 转交给一次调用的结果：
+| Solver Pass | Candidate Set for `action` | New Sources Discovered |
+|---|---|---|
+| Entry | `{ \|v\| v }` | Loop entry binding |
+| Pass 1 | `{ \|v\| v, \|v\| not v }` | `next(action, false)` may return either `previous` (`action`) or `\|v\| not v` |
+| Pass 2 (Fixed Point) | `{ \|v\| v, \|v\| not v }` | No new candidates added; closure stabilizes |
+| Verification | Check `next`, `\|v\| v`, and `\|v\| not v` | All candidates satisfy P4 -> `rotate` accepted (still no termination proof for defaults) |
+
+---
+
+### Owned Non-`Copy` Captures, Mutable Capture Slots, and Affine Field Replacement
+
+#### Owned Non-`Copy` Resource Captures
+
+A closure environment inside `pure fn` does not need its captured resources to implement `Copy`. Below, the environment moves an affine `Token` out when invoked once:
 
 ```flurry
 struct Token { flag: bool }
+
 fn make(token: Token) -> %{token: Token} fn() -> Token { || token }
 fn invoke(action: %{token: Token} fn() -> Token) -> Token { action() }
 
@@ -678,8 +1381,23 @@ pure fn run() -> bool {
 }
 ```
 
-该例需要已绑定的资源协议证明清理行为。纯度检查复用资源验证器对环境交付、捕获消费和剩余清理的证据，不因为捕获类型不是 Copy 就拒绝，也不因为闭包已通过 P4 就允许第二次消费同一资源。部分移走聚合捕获时，剩余字段和外壳的清理仍需验证；有副作用的析构不能借闭包封装绕过检查。
+- Requires the bound resource protocol to verify cleanup behavior.
+- Purity analysis reuses the resource verifier's evidence for environment delivery, capture consumption, and residual cleanup.
+- Passing P4 never permits consuming the moved `Token` a second time, nor does non-`Copy` alone cause P4 rejection.
+- Partially moving fields out of an aggregate capture still verifies cleanup of remaining fields and the enclosing shell; a side-effecting destructor can never hide inside a closure environment.
 
+```flurry
+-- Rejected: `action` moves its affine `Token` capture on the first invocation;
+-- passing P4 never grants a second consumption of the same resource.
+pure fn invalid_double_invoke() -> bool {
+    let action = make(Token { flag: true });
+    let first = action();
+    let second = action();
+    first.flag and second.flag
+}
+```
+
+#### Mutable Owned Capture Slots
 
 ```flurry
 fn twice(callback: %{flag: bool} fn() -> bool) -> bool {
@@ -687,6 +1405,7 @@ fn twice(callback: %{flag: bool} fn() -> bool) -> bool {
     let second = callback();
     first and not second
 }
+
 pure fn toggle() -> bool {
     var flag = false;
     let action = || do { flag = not flag; flag };
@@ -694,9 +1413,14 @@ pure fn toggle() -> bool {
 }
 ```
 
-在资源协议检查通过时，`action` 修改的是自己拥有的捕获槽位，外层 `flag` 仍为 false；`twice` 按值取得环境，两次调用继续使用该环境的更新后状态。分别构造的环境拥有不同槽位。拥有结构捕获的标量字段也可更新；替换一般仿射字段、借用环境和通过指针写入目标还需要各自的资源及内存证据，不能仅凭槽位私有就推导。
+- When resource-protocol verification passes, `action` mutates its **own** owned capture slot while the outer `flag` remains `false`.
+- `twice` receives the environment by value, so the second call observes the updated capture state from the first call (`first = true`, `second = false`, outer `not flag = true`).
+- Independently constructed closures own disjoint capture slots.
+- Scalar fields inside an owned struct capture may likewise be updated. Replacing general affine fields, borrowing environments, or writing through pointers still require their own resource and memory proofs—slot privacy alone does not establish them.
 
-拥有字段的仿射值也可以替换，前提是旧值的退休和新值的交付都通过资源检查：
+#### Replacing Owned Affine Fields
+
+An owned affine field may be replaced inside a `pure fn` when both retiring the old value and delivering the new value pass resource verification:
 
 ```flurry
 struct Token { flag: bool }
@@ -709,16 +1433,35 @@ pure fn update(state: State) -> bool {
 }
 ```
 
-在已绑定的资源协议下，空析构的行为可被证明；换成外部写入的析构则不能保持 P4。赋值先完成右侧求值，再退休尚存的旧值。右侧提前返回时没有替换清理，原责任由退出路径承担；`value = value` 先移出再装回，也不能额外析构被转移的值。丢弃拥有值的语句同样检查其清理；不返回值的 `never` 语句不需要凭空获得 Copy。
+Assignment evaluation and retirement rules:
+1. **Protocol proof**: Under the bound resource protocol, `Token`'s empty `Drop` is provably P4; replacing it with a destructor that writes external state causes `update` to fail P4.
+2. **RHS before retirement**: Assignment always evaluates the right-hand side completely **before** retiring the live old value.
+3. **Early exit in RHS**: If the right-hand side returns or exits early, no replacement cleanup occurs at the assignment site; the old value's responsibility stays on the normal scope-exit cleanup path.
+4. **Self-assignment (`value = value`)**: Moves the value out and places it back without spuriously destroying the transferred value.
+5. **Discards and `never`**: Statements that discard an owned value verify its `Drop` cleanup; statements producing `never` never need to fabricate `Copy`.
 
-BitVec 的动态索引、切片和私有写回同样参与行为分析：
+#### Affine Assignment and Statement Lifecycle Matrix
+
+| Statement Form | Evaluation Sequence | Old-Value `Drop` Behavior | Purity / Resource Check |
+|---|---|---|---|
+| `state.item = new_token;` | Evaluate `new_token` -> retire old `state.item` -> install `new_token` | Runs `Drop` on live old `state.item` once | Both `new_token` and old `Drop` must satisfy P4 & resource checks |
+| `state.item = fallible_token()!;` (error taken) | `fallible_token()` exits early | **No** replacement drop at assignment; scope-exit unwind drops old `state.item` once | Prevents double-drop across early exit |
+| `value = value;` | Move `value` out -> move back into `value` | **No** spurious destructor call | Preserves single live ownership |
+| `make_token();` (discard statement) | Evaluate `make_token()` -> drop temporary | Runs `Drop` on discarded owned value | Discarded `Drop` must satisfy P4 inside `pure fn` |
+| `return expr;` / diverging `never` statement | Transfer control immediately | Unwinds live locals along exit path | Does **not** require fabricating `Copy` for `never` |
+
+---
+
+### `BitVec` Dynamic Indexing, Slicing, and Private Write-Back
+
+Dynamic indexing, slicing, and private write-back on `BitVec` views (`expr'bitvec[...]`) participate fully in behavioral and contract verification:
 
 ```flurry
 typealias Word = u16;
 typealias Byte = u8;
 
 pure fn insert_nibble(word: Word, offset: Byte) -> Word
-    where requires offset <= 12
+where requires offset <= 12
 {
     word'bitvec[offset..(offset + 4)] = 0b1010;
     word
@@ -727,6 +1470,44 @@ pure fn insert_nibble(word: Word, offset: Byte) -> Word
 fn take(.word: Word = insert_nibble(0x1234, 4)) -> Word { word }
 ```
 
-这里修改按值传入的私有存储；拥有字段和闭包拥有的捕获槽位也可使用该规则，但其交付与清理仍须通过资源检查。每层动态选择的端点、右侧值和所调用函数都要独立满足行为要求，不能借位操作隐藏外部访问。程序验证器仍检查位宽、边界和调用前置条件；`pure` 不提供这些事实。
+Normative rules for `BitVec` views in purity and contract checking:
 
-读取先取得值快照，再按顺序计算端点。写回先固定位置、求右侧值，再更新存储的对应位，保留右侧对其余位的合法修改；端点或右侧提前返回就不写回。有限的位运算可以供应默认参数；包含循环的 P4 函数仍不自动获得默认参数所需的有限完成证明。通过指针访问目标的位视图尚不能凭私有指针槽位取得 P4 证据。
+1. **Private storage scope**: `insert_nibble` mutates its private by-value parameter `word`. Owned struct fields and closure-owned capture slots may use the same private write-back rule provided their delivery and cleanup pass resource checks.
+2. **Independent sub-expression checking**: Every dynamically computed index, slice endpoint, right-hand side expression, and nested callee must independently satisfy behavioral requirements; bit operations can never conceal external memory accesses or side effects.
+3. **Contract obligations preserved**: Program verification still checks bit widths, slice bounds (`offset <= 12` ensuring `offset + 4 <= 16`), and call preconditions; `pure` never supplies those arithmetic facts.
+4. **Strict evaluation order**:
+   - **Read (`word'bitvec[lo..hi]`)**: Snapshots the base value first, then evaluates slice endpoints in order.
+   - **Write-back (`word'bitvec[lo..hi] = rhs`)**: Fixes the target location and endpoints first, evaluates `rhs`, and then updates the selected bits while preserving any legal mutations `rhs` made to other bits. If an endpoint or `rhs` exits early, **no write-back occurs**.
+5. **Defaults and pointer boundaries**: Finite bit operations (such as `insert_nibble`) can supply runtime default parameters; a P4 function containing loops still does **not** automatically gain the finite-completion proof required for defaults. Accessing a `BitVec` view through a **pointer** cannot derive P4 purity merely from the pointer binding itself being a private local slot.
+
+#### `BitVec` Evaluation Order and Early-Exit Matrix
+
+| Operation Form | Step 1 | Step 2 | Step 3 | Effect of Early Exit in Endpoint or RHS |
+|---|---|---|---|---|
+| Read: `word'bitvec[lo..hi]` | Snapshot base value `word` | Evaluate `lo`, then `hi` in order | Extract bits `[lo..hi]` after verifying bounds | Abort immediately; no partial result delivered |
+| Write-back: `word'bitvec[lo..hi] = rhs` | Fix target storage location and evaluate `lo`, then `hi` | Evaluate `rhs` (legal mutations by `rhs` to other bits of `word` are preserved) | Write `rhs` into bits `[lo..hi]` of the updated storage | **No write-back occurs**; prior legal side effects remain |
+
+```flurry
+-- Rejected: mutating a `BitVec` view through a pointer writes external storage;
+-- having `ptr` itself be a private local binding does not make `*ptr` private.
+pure fn invalid_pointer_bitvec(ptr: *Word) -> Word {
+    ptr.*'bitvec[0..4] = 0b1010;
+    ptr.*
+}
+```
+
+---
+
+### Diagnostic Anchor Requirements
+
+To make contract and effect failures actionable without forcing callers to inspect lowered IR, compiler diagnostics must anchor directly to the source-level cause:
+
+| Rejection Category | Required Primary Anchor | Required Secondary Context |
+|---|---|---|
+| Unsatisfied `requires` at call site | Call expression (or hazardous op) | The callee's failing `requires` clause and any invalidated/missing fact |
+| Violated `ensures` on a normal return | Returning expression / `return` site | The declared `ensures` clause and the path missing proof |
+| `outcomes` upper-bound overflow | Violating read/write/call or implicit `Drop` site | The explicit `outcomes` clause on the enclosing function |
+| PTC vs. program-clause mismatch | Failing `requires` expression | Member declaration kind (associated `Type` vs. associated scalar) |
+| Missing deferred impl on generic member | Associated read inside member contract | Enclosing type declaration (noting declaration rejected even if uncalled) |
+| Failed P4 / P3 callback or `Drop` proof | Call site, closure invocation, or drop point | Concrete violating candidate (or `Unknown` branch) in the candidate set |
+| Failed `verified` proof blocking delivery | `verified fn` declaration & failing obligation | Downstream artifact / caller blocked from linking |

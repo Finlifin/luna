@@ -1,38 +1,62 @@
-# 参数化、Any 与上下文检查
+# Parameterization, `Any`, and Contextual Checking
 
-## Intro
+**Languages:** English · [简体中文](../../i18n/zh-CN/docs/type/comptime-gradual-dependent-type.md)
 
-编写参数化函数时，作者先规定操作需要什么，再让调用提供具体类型。信息逐步变得精确，但一次操作不能在缺少依据时自行成立。
+## Overview
 
-Any 表示任意类型，any 表示任意 comptime 值。它们参与计算与检查；把一个描述放宽到 Any，并不会自动创建运行时动态分派。这种渐进式类型（gradual typing）设计让程序在精确描述和通用表达之间取得平衡，而不牺牲静态检查的可靠性。
+When authoring parameterized code in Flurry, a signature first specifies what operations and contracts the body requires, and callers supply concrete types and compile-time values at use sites. Type information becomes progressively more precise across elaboration and instantiation, yet an operation is **never** accepted without valid supporting evidence.
 
-## 语法
+Flurry integrates two complementary descriptors into this model:
 
-~~~text
-fn_def -> fn id(parameter*) (-> expr)? clauses? { statement* }
-clauses -> where clause*
-type_decl_clause -> id
-type_bound_decl_clause -> id : expr
-trait_bound_decl_clause -> id :- expr
-requires_clause -> requires expr
+- **`Any`**: the descriptor for an arbitrary type.
+- **`any`**: the descriptor for an arbitrary compile-time value.
+
+Both participate directly in compile-time computation and type checking. Critically, relaxing a type description to `Any` **never** automatically introduces runtime dynamic dispatch, boxing, or type-erased vtables. This gradual-typing design lets programs move smoothly between maximally precise type contracts and highly generic abstractions while preserving full static soundness and predictable zero-overhead delivery.
+
+## Syntax
+
+The grammar subset directly governing parameterized signatures, constraints, and normal-form applications in this chapter is:
+
+```text
+fn_def                       -> fn id(parameter*) (-> expr)? clauses? { statement* }
+clauses                      -> where clause*
+type_decl_clause             -> id
+type_bound_decl_clause       -> id : expr
+trait_bound_decl_clause      -> id :- expr
+requires_clause              -> requires expr
 normal_form_head_application -> expr<argument*>
-~~~
+```
 
-这是与本篇相关的局部语法；参数种类、函数前缀与其他子句见[函数](../functions/index.md)和[comptime](../comptime/purity-and-normal-form.md)。
+For full parameter categories (`comptime`, `.id: T = default`, `quote`, `implicit`, variadics), function prefixes, and additional verification/outcome clauses, see [Functions](../functions/index.md) and [Purity and Normal Form](../comptime/purity-and-normal-form.md).
 
-## 正式定义
+## Formal Definition
 
-### 信息与使用要求
+### Information Availability and Usage Requirements
 
-Any 是任意类型的描述；any 是任意 comptime 值的描述。相容关系允许检查接纳相应未知描述，但不把各具体类型或值合并为同一个东西。
+`Any` describes an arbitrary type; `any` describes an arbitrary compile-time value. Flurry's **compatibility** relation allows type checking to accept an unknown description where permitted, without merging distinct concrete types or values into a single unified type.
 
-只知道 T: Type，不自动获得固定大小、某个 trait 或某个字段。后续操作所需的事实可以来自声明、当前要求、合法结构观察或证明。没有写出一个要求，并不禁止编译器推导它；没有推导出它，也不能默认为真。
+| Fact Available | What Is Authorized | What Is **Not** Authorized |
+|---|---|---|
+| `T: Type` | `T` is a valid compile-time type value | Fixed size, concrete layout, arbitrary fields, or unstated trait implementations |
+| `x: Any` | Passing `x` where `Any` is accepted, or forwarding through unconstrained contracts | Calling methods, reading fields, arithmetic, or assuming a runtime box |
+| `v: any` | Holding/forwarding a compile-time value description | Performing type-specific compile-time operations without domain evidence |
 
-含 Any 的 runtime 参数在调用点实例化。实例获得具体输入之后继续检查；调用点单态化不授权定义端任意使用未知成员。ordinary 与 loose 的边界遵循[normalization](../comptime/normalization-and-instantiation.md)。
+Two rules govern missing vs. derivable requirements:
 
-### 延迟域与后续 comptime 参数
+1. **Unwritten facts may still be proved:** Omitting an explicit `requires` clause does not forbid the compiler from deriving a fact that logically follows from declarations, patterns, or other active constraints.
+2. **Unproved facts are never assumed:** If the compiler cannot derive a fact from valid provenance, it must not default that fact to true.
 
-runtime 参数的类型计算尚未完成，不会吞掉它在签名中的位置，也不要求后续参数全部变为 runtime。当前实现支持在 `defer` runtime 域之后继续声明域已知的 comptime 参数，再用它们形成后续输入和结果类型：
+Runtime parameters containing `Any` are instantiated at call sites. Once an instantiation supplies concrete inputs, checking continues with full type precision. Call-site monomorphization **never** relaxes definition-site checking to allow arbitrary unknown member accesses inside a runtime function body. The exact boundary between **ordinary normalization** and **loose normalization** is defined in [Normalization and Instantiation](../comptime/normalization-and-instantiation.md).
+
+---
+
+### Deferred Domains and Trailing `comptime` Parameters
+
+In Flurry, a parameter whose type expression depends on an earlier `comptime` parameter is annotated with `defer`. A deferred parameter domain does **not** force the rest of the signature into runtime-only mode and does **not** collapse parameter slot positions.
+
+#### 1. Trailing `comptime` Parameters After `defer` Runtime Domains
+
+A runtime parameter whose domain is still deferred retains its original slot in the signature while allowing subsequent `comptime` parameters (with known domains) to appear afterward and drive later parameter and return types:
 
 ```flurry
 comptime fn Pick(flag: bool) -> Type {
@@ -43,7 +67,7 @@ fn select(
     comptime first: bool,
     unused: defer Pick(first),
     comptime second: bool,
-    value: defer Pick(second)
+    value: defer Pick(second),
 ) -> defer Pick(second) {
     value
 }
@@ -55,13 +79,22 @@ fn run() -> bool {
 }
 ```
 
-后置的 `comptime T: Type`、comptime 默认值和依赖这些输入的类型约束也保留原始参数位置。类型计算只能捕获已知域的 comptime 输入；未知 runtime 域不是占位类型，其值不能被 comptime 计算读取。调用在输入齐备后必须完成所有类型约束，不能把尚未取得输入的约束当成成立。
+Key invariants for trailing `comptime` parameters:
 
-comptime 参数自己的域也可以使用 `defer`。调用按声明顺序形成域，再按所得类型检查并求值该参数；不能因为参数处于 comptime 就跳过域检查：
+- Trailing `comptime T: Type` parameters, `comptime` default values, and type constraints referencing those parameters all retain their original declaration slots.
+- Compile-time type computations may capture **only** known-domain `comptime` inputs.
+- An unformed runtime domain is **not** a placeholder type, and a runtime parameter's value can never be read by a compile-time type computation.
+- Once all inputs at a call site are available, every deferred type constraint must be completely discharged; a constraint whose inputs were not yet formed may never be treated as satisfied.
+
+#### 2. `defer` Domains on `comptime` Parameters Themselves
+
+A `comptime` parameter may itself carry a `defer` domain. At a call site, the compiler forms parameter domains in declaration order, then type-checks and evaluates the argument against its newly formed domain. Being in the `comptime` stage never bypasses domain checking:
 
 ```flurry
-fn staged(comptime flag: bool,
-          comptime value: defer Pick(flag)) -> defer Pick(flag) {
+fn staged(
+    comptime flag: bool,
+    comptime value: defer Pick(flag),
+) -> defer Pick(flag) {
     value
 }
 
@@ -69,69 +102,202 @@ fn flag_value() -> bool { staged(true, true) }
 fn byte_value() -> u8 { staged(false, 9) }
 ```
 
-这里沿用前文的 `Pick`。参数默认值同样按实例的域检查；显式实参覆盖默认值。若域计算得到 `Type`，完成后的签名把该参数记为 Type 输入；得到其他类型则记为 comptime 值输入。域尚未形成时只能保留其阶段和位置，不能假定它是 Type，也不能把它捕获进已检查的 comptime 代码。
+Default values on such parameters are likewise checked against the instantiated domain, and explicit call-site arguments override defaults cleanly. Once a deferred `comptime` parameter's domain resolves:
 
-直接引用此前 comptime 输入的 `defer T` 可以继续等待该输入：
+- If the resolved domain is `Type`, the completed signature records the parameter as a **`Type` input**.
+- If the resolved domain is any other type (such as `bool` or `u8`), the completed signature records it as a **compile-time value input**.
+- While the domain remains unformed, the compiler retains only its stage and parameter position; it must never speculatively assume the domain is `Type` or capture the parameter into already-checked `comptime` code.
+
+#### 3. Directly Referencing an Earlier `comptime` Parameter (`defer T`)
+
+A deferred annotation may reference an earlier `comptime` parameter directly, even when that earlier parameter's own domain is deferred:
 
 ```flurry
 comptime fn Domain(flag: bool) -> Type {
     if flag { Type } else { bool }
 }
 
-fn deliver(comptime flag: bool,
-           comptime T: defer Domain(flag),
-           value: defer T) -> defer T {
+fn deliver(
+    comptime flag: bool,
+    comptime T: defer Domain(flag),
+    value: defer T,
+) -> defer T {
     value
 }
 
 fn delivered() -> bool { deliver(true, bool, true) }
 ```
 
-调用先形成 T 的域，再求得 T 的值，确认它是 Type 后才形成 value 的域和返回类型。`deliver(false, true, true)` 虽然给 T 提供了符合 bool 域的值，却仍会因 true 不是 Type 而拒绝。这种依赖可以串联多个 comptime 输入，也适用于默认值；不能引用 runtime 输入或尚在后面的参数。
+Evaluation proceeds strictly left to right:
 
-下游也可以调用 comptime 函数。例如把上例中两处 `defer T` 改为 `defer Identity(T)`，其中 `Identity` 定义为：
+1. Form `T`'s domain from `Domain(flag)`.
+2. Evaluate `T`'s value against that domain.
+3. Verify that `T` delivers a valid `Type` before forming the domains of `value` and the return type.
+
+Calling `deliver(false, true, true)` satisfies `T`'s resolved `bool` domain (`true: bool`), yet is **still rejected** because `true` is not a `Type` and cannot serve as the domain of `value` or the return type. This chaining works across arbitrarily many `comptime` parameters and default values; it may never reference runtime parameters or parameters declared later in the signature.
+
+```flurry
+-- Rejected calls demonstrating exact left-to-right domain staging:
+-- 1. `deliver(false, true, true)`:
+--    Step 1: `Domain(false)` evaluates to `bool`.
+--    Step 2: `T = true` satisfies `bool` (valid comptime value input).
+--    Step 3: Forming `value: defer T` checks that `T` delivers a `Type` -> FAILS (`true` is not a `Type`).
+-- 2. `deliver(true, 42, 42)`:
+--    Step 1: `Domain(true)` evaluates to `Type`.
+--    Step 2: `T = 42` fails `Type` domain check immediately.
+```
+
+| Call | `Domain(flag)` | `T` Domain Check | `defer T` Domain Check | Outcome |
+|---|---|---|---|---|
+| `deliver(true, bool, true)` | `Type` | `bool: Type` (OK) | `bool` is a `Type`; `true: bool` (OK) | **Accepted (`bool`)** |
+| `deliver(false, true, true)` | `bool` | `true: bool` (OK) | `true` is **not** a `Type` | **Rejected** |
+| `deliver(true, 42, 42)` | `Type` | `42` is not a `Type` | Not reached | **Rejected** |
+
+#### 4. Downstream `comptime` Calls and Control Flow Inside `defer`
+
+A deferred annotation may also invoke downstream `comptime` functions—for example, replacing both `defer T` occurrences above with `defer Identity(T)` where:
 
 ```flurry
 pure comptime fn Identity(value: Type) -> Type { value }
 ```
 
-定义端先按 ordinary 描述检查这段调用，不能因此放行 `T.missing` 之类缺少依据的操作。输入尚不完整时保存待恢复的源码位置，而不是把带有未知域的输入捕获到已冻结代码中。调用端取得前置域和值之后，继续 elaboration，再执行通过检查的类型计算。当前路径覆盖普通 comptime 调用、嵌套调用、if/when 分支、match 和带局部绑定的 block；未知域参数也可以是 bool 等 comptime 值，而不只是 Type。match 的选择值和 pattern 仍须在定义端具有匹配依据，带 guard 的匹配仍需满足穷尽性检查；挂起分支结果不会取消这些要求。
+Checking discipline for deferred expressions:
 
-普通函数类型构造也可以出现在待定注解中，例如 `comptime U: defer Domain(flag)` 后面的 `callback: defer fn(U) -> T`。定义端分别检查参数域与结果域表达式必须交付 Type，允许 U 的值保持待定；具体调用若发现 U 不是 Type，或者 callback 的实际函数类型不匹配，仍会拒绝。`fn(true) -> T`、`fn(U) -> true` 及 `fn(U.missing) -> T` 不会借此通过检查。指针与可选类型也逐项要求其内部表达式交付 Type，可在待定函数域中嵌套，例如 `fn(*U) -> T`、`fn(?U) -> T`、`fn(*?U) -> T`。可选类型仍要求驱动绑定有效的 Optional 声明，未知描述不替代这个协议。结构中也可以引用已经解析且不带待应用子句的命名类型，例如 `fn(U, T) -> Result` 中的 Result 别名。恢复时仍由通常的类型表达式检查器解析该名字；别名指向 normal form 时保留其头身份，`Identity<Byte>` 不因函数体返回 Byte 而等于 Byte。当前覆盖普通位置参数的函数类型构造；这提供的是构造结果的 Type 描述，并不允许把未知域的 callback 直接当成已知可调用值。具体调用可以按下面的顺序形成输入域，再从结构类型中取得推断证据。
+- At the definition site, the deferred expression is checked under **ordinary description rules**, which still reject unsupported operations such as `T.missing`.
+- When inputs are incomplete, the compiler records a **resumable source location** rather than capturing unknown-domain inputs into frozen compiled code.
+- At a call site, once upstream domains and values are resolved, elaboration resumes and executes the checked type computation.
+- Supported deferred expression forms include ordinary `comptime` calls, nested calls, `if`/`when` branches, `match` expressions, and blocks with local bindings. Unknown-domain parameters may represent non-`Type` compile-time values (such as `bool`), not just `Type`.
+- Inside `match`, scrutinees and patterns must still have valid matching evidence at the definition site, and guarded matches must still satisfy exhaustiveness checks; suspending branch evaluation never waives these requirements.
+
+#### 5. Deferred Function, Pointer, and Optional Type Constructors
+
+Compound type constructors may appear inside deferred annotations—for example, `callback: defer fn(U) -> T` following `comptime U: defer Domain(flag)`.
+
+At the definition site:
+
+- Every parameter-domain and return-domain expression inside `fn(...) -> ...` is independently checked to ensure it delivers a `Type`, while allowing `U`'s concrete value to remain pending.
+- Invalid type expressions such as `fn(true) -> T`, `fn(U) -> true`, and `fn(U.missing) -> T` are rejected immediately at the definition site.
+- If a concrete call reveals that `U` is not a `Type` or that the supplied `callback` does not match the formed function type, the call is rejected.
+- Pointer (`*U`) and optional (`?U`) constructors similarly require their inner expression to deliver a `Type`, and may nest freely inside deferred function domains (`fn(*U) -> T`, `fn(?U) -> T`, `fn(*?U) -> T`).
+- Optional types still require the compiler driver to bind a valid `Optional` declaration; an unknown description never bypasses that protocol.
+- Deferred compound types may also reference already-resolved named types that carry no unapplied clauses (for example, an alias `Result` in `fn(U, T) -> Result`). Upon resumption, the standard type-expression checker resolves the name; if an alias points to a normal-form application, its normal-form head identity is preserved (`Identity<Byte>` never collapses to `Byte`).
+- This path currently covers ordinary positional parameters in function type constructors. It describes the constructed function `Type` without granting permission to call an unknown-domain `callback` directly inside the generic body.
+
+Forward domain formation allows call sites to recover generic type arguments from structured deferred domains:
 
 ```flurry
 comptime fn Domain(flag: bool) -> Type {
     if flag { Type } else { bool }
 }
-fn number(value: bool) -> Byte { if value { 9 } else { 7 } }
-fn accepts(comptime flag: bool, comptime U: defer Domain(flag),
-    callback: defer fn(U) -> T, value: defer U) -> bool where T {
+
+fn number(value: bool) -> Byte {
+    if value { 9 } else { 7 }
+}
+
+fn accepts(
+    comptime flag: bool,
+    comptime U: defer Domain(flag),
+    callback: defer fn(U) -> T,
+    value: defer U,
+) -> bool
+where T
+{
     false
 }
+
 let accepted = accepts(true, bool, number, true);
 ```
 
-这个例子只检查参数交付：定义端 callback 的完整域未知，主体不能直接调用它。调用端先准备 flag，执行不依赖未决声明参数的 Domain，确认 U 的域为 Type；取得 U 后形成 `fn(bool) -> T`，由 number 推断 T 为 Byte。已形成的参数域随调用准备结果复用，最终调用仍替换声明参数并检查实参。前面无关的 runtime 域可以继续待定，例如插入 `earlier: defer Select(flag, T)`；后面的 U 与 callback 仍可先形成并推断 T，随后才完成 earlier 的域和实参检查。注解恢复使用保持原始位置的可选域表，不压缩未知参数，也不提供伪造的类型。普通描述检查不会执行这些待定计算；提前形成要求全部相关类型义务可先被证明。例如更早的 `comptime S: Type` 配合 `requires S == bool`，可以先取得 S 并证明约束；不成立时拒绝，不执行后面的待定注解计算。仍提及未决声明参数 T 的义务继续等待，不能借定义端假设自证。计算本身须已检查且不实际引用未决声明参数，悬挂源码恢复目前覆盖简单函数、指针及可选类型结构。含未知声明参数的类型计算不做逆向求解，带约束或更复杂待定结构的组合仍需完善。
+Trace how `accepts(true, bool, number, true)` elaborates:
 
-同样的前向形成也适用于返回域，并在实参采用数字默认类型之前利用调用目标：
+1. Prepare `flag = true` and execute `Domain(true)` (which does not depend on any pending declared parameter) to confirm `U`'s domain is `Type`.
+2. Obtain `U = bool`, forming `callback`'s domain as `fn(bool) -> T`.
+3. Match `number: fn(bool) -> Byte` against `fn(bool) -> T` to infer `T = Byte`.
+4. Reuse all already-formed parameter domains in the finalized call preparation, substitute `T = Byte`, and check all arguments.
+
+**Unrelated earlier deferred domains and prerequisites:**
+
+- An unrelated earlier runtime parameter with a deferred domain (for example, inserting `earlier: defer Select(flag, T)` before `U`) does **not** block `U` and `callback` from forming first to infer `T`; once `T` is inferred, `earlier`'s domain and argument are completed and checked.
+- Annotation resumption uses a position-preserving optional domain table: unknown slots remain intact without compacting indices or fabricating placeholder types.
+- Ordinary definition-site checking never executes deferred computations. Early forward formation requires every relevant type obligation to be provable first—for example, if an earlier `comptime S: Type` has `requires S == bool`, the compiler resolves `S` and verifies `S == bool` before running later deferred annotations (rejecting immediately if false).
+- Obligations that still mention an unresolved declared parameter `T` wait; they may never self-justify using definition-site assumptions.
+- Forward-formed computations must already be checked and must not reference unresolved declared parameters. Resumable source restoration currently covers simple function, pointer, and optional type structures; Flurry performs **no inverse solving** on type computations containing unknown declared parameters, and more complex constrained combinations remain an area of ongoing extension.
+
+The table below summarizes definition-site checking for deferred compound type constructors when `U` has pending domain `Domain(flag)`:
+
+| Deferred Annotation | Definition-Site Check | Rationale |
+|---|---|---|
+| `callback: defer fn(U) -> T` | **Accepted (deferred)** | Both `U` and `T` are valid pending type expressions; concrete call verifies `U: Type` |
+| `callback: defer fn(*?U) -> T` | **Accepted (deferred)** | Nested `*` and `?` each verify their inner expression delivers `Type` and require valid `Optional` binding |
+| `callback: defer fn(true) -> T` | **Rejected immediately** | `true` is provably `bool`, never `Type` |
+| `callback: defer fn(U) -> true` | **Rejected immediately** | Return domain `true` is provably not `Type` |
+| `callback: defer fn(U.missing) -> T` | **Rejected immediately** | `U` has no evidence supporting `.missing` |
+| `earlier: defer Select(flag, T)` before `U` and `callback` | **Accepted (slot preserved)** | Optional domain table keeps `earlier`'s slot empty while `U` and `callback` form and infer `T`, then completes `earlier` |
+
+#### 6. Forward Return Domains and Contextual Targets Before Numeric Defaulting
+
+The exact same forward formation applies to **return domains**, allowing an expected return type at the call site to constrain `T` *before* numeric literals fall back to default integer types:
 
 ```flurry
-fn factory(comptime flag: bool, comptime U: defer Domain(flag),
-    callback: defer fn(U) -> T) -> defer fn(U) -> T where T {
+fn factory(
+    comptime flag: bool,
+    comptime U: defer Domain(flag),
+    callback: defer fn(U) -> T,
+) -> defer fn(U) -> T
+where T
+{
     callback
 }
+
 fn make() -> fn(bool) -> Byte {
     factory(true, bool, |value| if value { 9 } else { 7 })
 }
 ```
 
-这里返回目标先约束 T 为 Byte，再为 lambda 的参数和返回值提供上下文。将 lambda 改成返回 bool 或超出 Byte 范围的整数仍会拒绝；不能先默认成 i32，再假装整个函数类型可隐式转换。不同结果目标产生各自正确的实例，新形成的返回域也随准备结果复用。
+Here, the return target `fn(bool) -> Byte` constrains `T = Byte` first, which then supplies the contextual domain for the lambda's parameter (`bool`) and body (`Byte`). Changing the lambda to return `bool` or an integer outside `Byte`'s range (`u8`) is rejected—the checker never defaults `9` and `7` to `i32` and then pretends `fn(bool) -> i32` implicitly converts to `fn(bool) -> Byte`. Distinct expected return targets produce distinct valid instances, and the newly formed return domain is reused by call preparation.
 
-泛型 comptime 调用可以从结果目标或已知实参取得类型信息。例如 `comptime fn identity(value: T) -> T where T { value }` 用于 `defer identity(T)` 时，这里要求产生 Type，可据此推断 identity 的泛型输入类型。未知实参仍保持未确定描述，不能被当作一个叫 Any 的具体类型加入求解。嵌套调用缺少信息时可以等待其它实参；只有缺少上下文的失败允许重试，类型冲突和约束失败直接报告。具体调用仍需重新检查所有实参及泛型约束。当前这条描述推断路径覆盖已形成签名中的普通位置参数、普通默认参数、类型子句默认值和已知的显式类型实参；与依赖签名的完整组合仍需完善。
+#### 7. Generic `comptime` Calls in Deferred Annotations
 
-类型子句默认值复用普通泛型调用的求解规则。例如 `.U: Type = Identity(T)` 等到 T 的推断结果可用之后才计算，再将 U 的结果带入后续实参检查。显式给出 `keep<.T = Type>(value)` 会覆盖对应类型默认值；即使被覆盖的默认表达式不能终止，也不应执行它。不能因为 T 和 U 最终具有相同结构就略过默认 invocation 或展开 normal-form 头。
+A generic `comptime` call inside a deferred annotation can draw type information from its expected result type or known arguments. For example, when `comptime fn identity(value: T) -> T where T { value }` is called inside `defer identity(T)`, the type-annotation context requires a `Type` result, inferring `identity`'s generic parameter accordingly.
 
-带 `defer` 注解的 runtime 函数也可以声明类型子句，并通过显式类型实参完成调用：
+Rules for this description-level inference path:
+
+- Unknown arguments remain undetermined descriptions; they are never fed into the solver as a concrete type literally named `Any`.
+- Nested calls missing context may wait for sibling arguments to resolve; **only** missing-context failures permit retry, whereas genuine type conflicts and constraint violations are reported immediately.
+- Concrete call instantiation re-checks every argument and every generic constraint in full.
+- This path currently covers ordinary positional parameters, ordinary default parameters, default type clauses, and known explicit type arguments within already-formed signatures; full combination with arbitrarily dependent signatures remains under active refinement.
+
+#### 8. Default Type Clauses
+
+Default type clauses reuse standard generic call resolution rules:
+
+- In `where T, .U: Type = Identity(T)`, `U`'s default computation waits until `T` is inferred, then feeds the resulting `U` into subsequent argument checks.
+- Explicitly supplying `keep<.T = Type>(value)` overrides the default completely; **even if the overridden default expression would not terminate, it must never be evaluated**.
+- Structural similarity between `T` and `U` never authorizes skipping a default invocation or unfolding a normal-form head.
+
+```flurry
+pure comptime fn Identity(T: Type) -> Type { T }
+
+fn pair_default(x: T, y: U) -> U
+where T, .U: Type = Identity(T)
+{
+    y
+}
+
+-- `U` waits until `T = u32` is inferred from `x`, then computes `Identity(u32) = u32`.
+fn use_default() -> u32 {
+    pair_default(10u32, 20u32)
+}
+
+-- Explicitly overriding `.U = bool` skips evaluating `Identity(T)` entirely.
+fn override_default() -> bool {
+    pair_default<.U = bool>(10u32, true)
+}
+```
+
+#### 9. Deferred Runtime Functions with `where` Type Clauses and Explicit Type Arguments
+
+A runtime function carrying `defer` annotations may declare `where` type clauses and be invoked with explicit type arguments:
 
 ```flurry
 typealias Byte = u8;
@@ -141,7 +307,9 @@ comptime fn Select(flag: bool, T: Type) -> Type {
 }
 
 fn choose(comptime flag: bool, value: defer Select(flag, T))
-    -> defer Select(flag, T) where T {
+    -> defer Select(flag, T)
+where T
+{
     value
 }
 
@@ -152,18 +320,29 @@ fn alternate() -> bool { choose<Byte>(false, true) }
 fn forward(value: T) -> T where T { choose<T>(true, value) }
 ```
 
-类型子句先通过普通的参数与约束检查，再用于形成各个延迟注解。类型子句默认值与显式覆盖也适用；已知域中的 T、程序主体及输出的类型约束必须使用同一份替换。实例身份同时包含声明参数与普通 comptime 输入，不能因 flag 相同而混用 `choose<Byte>` 与 `choose<bool>`。
+Normative rules:
 
-从 `forward<T>` 转发时，T 仍是调用方的抽象 Type，不是某个猜测的具体类型。类型计算与生成的 runtime 模板分别保留这份绑定，后续具体实例化再替换它。此过程不展开 normal-form 头。当前实现已接通上述显式声明参数路径；抽象声明值捕获、方法和完整高阶组合仍待完善。
+- Type clauses pass ordinary parameter and constraint checking first, then participate in forming each deferred annotation.
+- Default type clauses and explicit overrides apply uniformly; known domains containing `T`, the function body, and output type constraints must all share the **exact same substitution**.
+- **Instance identity** includes both declared type arguments and ordinary `comptime` inputs: `choose<Byte>(true, ...)` and `choose<bool>(true, ...)` are distinct instances and may never be conflated because `flag` matches.
+- **Abstract forwarding:** Inside `forward(value: T)`, `T` remains the caller's abstract `Type` parameter rather than a guessed concrete type. Both the deferred type computation and the generated runtime template preserve that binding for later concrete instantiation, without unfolding normal-form heads. (Abstract declared value capture, method receivers, and full higher-order combinations remain independent ongoing extensions.)
 
-调用方已有足够类型信息时，也可以省略声明类型实参。当前推断使用已形成的参数域和结果域；具体调用可以先替换已准备的普通 comptime 输入：
+#### 10. Implicit Type-Argument Inference from Inputs, Results, and Staged Arguments
+
+When the call site provides enough evidence through already-formed parameter domains or the expected return type, declared type arguments may be omitted:
 
 ```flurry
-fn from_input(comptime flag: bool, value: T)
-    -> defer Select(flag, T) where T { value }
+fn from_input(comptime flag: bool, value: T) -> defer Select(flag, T)
+where T
+{
+    value
+}
 
-fn from_result(comptime flag: bool, value: defer Select(flag, T))
-    -> T where T { value }
+fn from_result(comptime flag: bool, value: defer Select(flag, T)) -> T
+where T
+{
+    value
+}
 
 fn inferred() -> Byte {
     let n: Byte = 9;
@@ -173,186 +352,400 @@ fn inferred() -> Byte {
 fn contextual() -> Byte { from_result(true, 9) }
 ```
 
-前者从 n 的类型推断 T，后者从结果目标 Byte 推断 T，再形成 value 的域。类型子句默认值等到其依赖确定后完成；普通数字默认类型只在其它证据不能继续推进时启用。已经检查的实参保留到调用准备中，runtime 求值仍按源码顺序进行一次。
+- `inferred` infers `T = Byte` from `n`'s type; `contextual` infers `T = Byte` from the expected return type before forming `value`'s domain.
+- Default type clauses wait for their dependencies; numeric literal defaulting triggers **only** when no other contextual evidence can make progress.
+- Already-checked arguments are retained into call preparation, and runtime evaluation occurs **once** in source order.
 
-已形成域的 comptime 实参也可以提供类型证据，但阶段检查不会因此放宽：
+Formed-domain `comptime` arguments can supply inference evidence in the same way, without relaxing stage boundaries:
 
 ```flurry
 comptime fn number() -> Byte { 9 }
 
-fn staged_value(comptime flag: bool, comptime value: T,
-                comptime .other: T = value)
-    -> defer Select(flag, T) where T { other }
+fn staged_value(
+    comptime flag: bool,
+    comptime value: T,
+    comptime .other: T = value,
+) -> defer Select(flag, T)
+where T
+{
+    other
+}
 
 fn staged_byte() -> Byte { staged_value(true, number()) }
 fn staged_bool() -> bool { staged_value(true, true, .other = false) }
 ```
 
-推断先取得 `number()` 的结果类型 Byte，参数准备再完成其 comptime 值并形成输出域。已检查的实参表达式直接交给这一步，不重新 elaboration 同一实参；默认值使用本次调用准备的 value，显式 `.other` 覆盖它。把 `number` 改为 runtime 函数，或直接传入一个 runtime 参数，仍会因缺少合法 comptime 输入而拒绝。
+Inference reads `number()`'s result type (`Byte`), then parameter preparation evaluates its compile-time value and forms the output domain. Checked argument expressions pass straight into preparation without re-elaboration; `.other` defaults to the prepared `value` unless explicitly overridden. Changing `number` to a runtime function or passing a runtime variable is still rejected as an illegal stage crossing.
 
-待定域不作为具体类型参与这一步求解，也不通过逆向执行 `Select` 猜测 T。因此此前的 `choose(true, true)` 仍需要显式 T：它的参数域和结果域都尚未形成。具体调用中，已形成的域若依赖普通 comptime 输入，可以先准备显式提供且域已知的输入，再用替换后的域推断。例如：
+#### 11. Preparing Known-Domain `comptime` Inputs and Default Chains for Inference
+
+Unformed `defer` domains never participate directly as concrete types in this inference step, and the compiler never runs `Select` in reverse to guess `T`. Accordingly, `choose(true, true)` still requires an explicit `T` because neither its parameter domain nor its return domain is formed yet.
+
+However, when an already-formed domain depends on earlier ordinary `comptime` inputs, a concrete call may prepare explicit known-domain `comptime` inputs first and infer from the substituted domain:
 
 ```flurry
-fn apply(comptime U: Type, comptime flag: bool, f: fn(U) -> T, value: U)
-    -> defer Select(flag, T) where T {
+fn apply(
+    comptime U: Type,
+    comptime flag: bool,
+    f: fn(U) -> T,
+    value: U,
+) -> defer Select(flag, T)
+where T
+{
     f(value)
 }
 
-fn number(value: bool) -> Byte { if value { 9 } else { 7 } }
--- 先取得 U = bool，再由 fn(bool) -> Byte 推断 T = Byte。
+fn number(value: bool) -> Byte {
+    if value { 9 } else { 7 }
+}
+
+-- Prepares `U = bool`, then infers `T = Byte` from `fn(bool) -> Byte`.
 let n = apply(bool, true, number, true);
 ```
 
-为这一步准备的 comptime 值与符号由最终调用复用，不重新 invocation 输入供应函数。runtime 值不能用来完成这些输入，错误的函数参数域也不能靠替换蒙混通过。已形成域所需的 staged 输入省略时，也可以准备其默认值，例如把上例 U 改为 `comptime .U: Type = bool`；最终调用复用该默认值，显式 `.U` 覆盖后不执行默认供应函数。默认表达式所读的更早输入会递归加入准备过程，例如 `.seed: bool = true`、`.Base: Type = Domain(seed)`、`.U: Type = Base` 可以依次取得 U。链中值的域也可以依赖更早的 Type 输入，例如 `S: Type`、`seed: S`、`.U: Type = TypeOf(seed)`；先取得 S、检查并准备 seed，再执行默认供应函数。依赖来自已检查表达式中的局部引用与类型引用；被显式覆盖的默认表达式不贡献依赖。默认输入自身的域和实际读取的输入必须具备依据；前面无关的待定 runtime 域不阻塞它，默认值作用域保留这些参数的原始位置和未知域空位。取得声明参数后仍须完成这些待定域并检查实参，不能借此放过错误输入。不从待定注解逆推其输入；需要在推断过程中执行待定注解，以及定义端未知描述的完整组合仍需完善，可先使用显式声明参数。
+Rules for staged preparation and recursive default chains:
 
-未提供普通参数时，默认表达式已经检查过的独立类型描述也可参与推断：
+- Prepared `comptime` values and symbols are **reused** by the final call without re-invoking input provider functions.
+- Runtime values cannot satisfy these staged inputs, and mismatched function domains are still rejected.
+- If a staged input needed by a formed domain is omitted (e.g., `comptime .U: Type = bool`), its default value may be prepared and reused; if explicitly overridden via `.U = ...`, the default provider is never executed.
+- Dependencies of default expressions are prepared recursively in chain order—both across uniform domains (`.seed: bool = true`, `.Base: Type = Domain(seed)`, `.U: Type = Base`) and across dependent value domains (`S: Type`, `seed: S`, `.U: Type = TypeOf(seed)`, which resolves `S`, checks and prepares `seed`, then runs `TypeOf(seed)`).
+- Dependencies are gathered from local and type references inside already-checked expressions; overridden defaults contribute no dependencies.
+- Earlier unrelated deferred runtime domains do **not** block default preparation; default scopes retain original parameter indices and empty slots for unknown domains. Once declared type arguments are resolved, all deferred domains are completed and checked normally.
+- No inverse solving is performed on deferred annotations; patterns requiring evaluation of deferred annotations during inference or full combinations with unknown definition-site descriptions should supply explicit declared arguments.
 
 ```flurry
-fn default_bool(comptime flag: bool, .value: T = true)
-    -> defer Select(flag, T) where T, requires T == bool {
+-- Recursive default chain prepared before inferring `T` (using `Pick` from earlier,
+-- where `Pick(true) == bool` and `Pick(false) == u8`):
+fn apply_chain(
+    comptime .seed: bool = true,
+    comptime .Base: Type = Pick(seed),
+    comptime .U: Type = Base,
+    comptime .flag: bool = true,
+    f: fn(U) -> T,
+    value: U,
+) -> defer Select(flag, T)
+where T
+{
+    f(value)
+}
+-- Omitting `.seed`, `.Base`, and `.U` prepares `seed = true` -> `Base = bool` -> `U = bool`
+-- in dependency order, forming `f: fn(bool) -> T` and `value: bool`; passing `.U = u8`
+-- overrides `.U` without evaluating `.Base` or `.seed`.
+```
+
+#### 12. Omitted Ordinary Parameter Defaults as Inference Evidence
+
+When an ordinary optional parameter is omitted, the checked independent type of its default expression can also supply inference evidence:
+
+```flurry
+fn default_bool(comptime flag: bool, .value: T = true) -> defer Select(flag, T)
+where T, requires T == bool
+{
     value
 }
 
 fn default_result() -> bool { default_bool(true) }
 ```
 
-定义端的约束使默认表达式 true 合法，其 bool 描述为本次调用提供 T 的证据；调用仍须通过类型约束检查。默认值引用此前 bool 参数时，也可以使用该参数的类型描述，而不用读取它的 runtime 值。
+Rules governing default-expression evidence:
 
-该证据只在整个定义检查成功后保存，并且只用于没有被显式实参覆盖的槽。仍含同一未确定 T 的默认值类型不能反过来证明 T，普通输入绑定先用本次准备的符号替换，再作为调用方证据；尚未取得的绑定继续等待。例如 `comptime U: Type`、`comptime seed: U`、`comptime .value: T = seed` 配合 `requires T == U` 时，可以在取得 U 后从 seed 的类型推断 T。该约束必须在定义端支持默认值的交付，并在调用端替换普通输入后再次证明；显式提供不同类型的 value 不能绕过它。推断不会执行默认供应函数：即使 comptime 默认供应函数不能终止，显式覆盖后也不应执行它；如果它的类型仅为未确定的 T，省略实参应报告缺少推断证据，而不是试着运行它寻找答案。
+1. The definition-site constraint (`requires T == bool`) validates `true`, and `true`'s concrete `bool` description is recorded **only after the entire definition checks successfully**, and **only for slots not overridden by an explicit argument**.
+2. A default expression referencing an earlier `bool` parameter may use that parameter's type description without reading its runtime value.
+3. **No circular self-proof:** A default expression whose checked type still contains the undetermined `T` itself cannot prove `T`.
+4. **Substituted dependencies:** Ordinary input bindings are substituted with currently prepared symbols before acting as caller evidence; still-pending bindings wait. For example, with `comptime U: Type`, `comptime seed: U`, `comptime .value: T = seed`, and `requires T == U`, resolving `U` allows `seed`'s type to infer `T`. The constraint must justify delivery of the default at the definition site and be re-proved at the call site after substituting ordinary inputs; supplying an explicit `value` of a different type never bypasses the constraint.
+5. **No speculative evaluation:** Inference never executes default provider functions. Even if a `comptime` default provider would diverge, overriding it skips execution; if its checked type is merely undetermined `T`, omitting the argument reports insufficient inference evidence rather than running the provider to search for an answer.
 
-另一 open 定义可以用已知类型描述进行隐式转发。例如：
+#### 13. Open Forwarding, Unknown-Domain Operands, and Suspended Generic Calls
+
+**Implicit forwarding from known descriptions:**
 
 ```flurry
-fn forward_inferred(comptime flag: bool, value: T)
-    -> defer Select(flag, T) where T {
+fn forward_inferred(comptime flag: bool, value: T) -> defer Select(flag, T)
+where T
+{
     from_input(flag, value)
 }
 ```
 
-定义端从 value 的已知描述 T 推断 callee 的声明参数，不需要执行 flag 或形成待定返回域。调用方的 T 可以保持抽象，随后具体实例化再替换。callee 的约束必须能由当前定义的证据证明；若其 value 是 comptime 参数，runtime value 仍不能传入。只有 Any 描述而没有其它已形成的类型证据时，不凭空指定声明参数。
+At the definition site, `from_input`'s declared parameter is inferred from `value`'s known description `T` without evaluating `flag` or forming the deferred return domain. `T` stays abstract until concrete instantiation. Every callee constraint must be provable from the caller's definition-site evidence, stage rules still forbid passing a runtime `value` to a `comptime` parameter, and a bare `Any` description without formed type evidence never fabricates a declared type argument.
 
-若未知域操作数本身就是明确的推断来源，定义端可以保留待定描述：
+**Retaining pending descriptions when an unknown-domain operand is the inference source:**
 
 ```flurry
-fn forward_unknown(comptime flag: bool, value: defer Pick(flag))
-    -> defer Pick(flag) {
+fn forward_unknown(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag) {
     from_input(true, value)
 }
 ```
 
-`from_input` 的参数域是 T，因此其 T 等待 value 的实际类型；这不同于逆向分析一个待定的 `Select(flag, T)` 域。定义端不确定 T，也不冻结活动求解器状态。具体调用先形成 value 的域，再重新完成这次泛型调用。由该 T 决定的类型子句默认值可一同等待；无来源的 Phantom 参数及默认值依赖环不能因此获得依据。
+Here `from_input`'s parameter domain is directly `T`, so `T` waits on `value`'s actual domain (unlike inverting a deferred `Select(flag, T)`). At the definition site, `T` stays undetermined and active solver state is **never** frozen; concrete instantiation forms `value`'s domain and completes the generic call. Default type clauses depending on `T` wait alongside `T`; phantom parameters with no source and cyclic default dependencies are rejected.
 
-当前挂起路径要求 callee 没有类型约束或 capability 义务，并且所有未确定参数都有上述来源。其余实参仍逐个检查，不能把无效成员访问藏在待定参数域后面。与未确定参数无关的已知结果描述可以保留，例如 bool 结果仍能用于 `and`；待定结果则不能供任意成员操作使用。
+Current constraints on this suspended call path:
 
-转发函数自身也可以有尚未形成的参数域：
+- The callee must carry **no** type constraints or capability obligations, and every undetermined parameter must have an explicit unknown-domain operand source.
+- All other arguments are still checked immediately (invalid member accesses cannot hide behind a pending parameter).
+- Known return descriptions independent of undetermined parameters remain usable (e.g., a `bool` return can drive `and`); pending return descriptions grant no arbitrary member operations.
+
+**Forwarding with deferred parameter domains and explicit type arguments:**
 
 ```flurry
-fn forward_deferred(comptime flag: bool, value: defer Select(flag, T))
-    -> defer Select(flag, T) where T {
+fn forward_deferred(
+    comptime flag: bool,
+    value: defer Select(flag, T),
+) -> defer Select(flag, T)
+where T
+{
     choose<T>(flag, value)
 }
 ```
 
-定义端按显式 T 替换 callee 的已知类型描述，待定参数域和结果仍保持待定；不能为了检查这次调用而执行依赖 flag 的 `Select`。callee 的类型约束仍须由定义端证据支持，例如 callee 要求 `T == bool` 时，未受约束的转发定义不能假定它成立。调用得到的待定结果也不提供 `.missing` 等成员操作的依据。具体实例中才继续形成各个域并检查所有实参。
+At the definition site, explicit `T` substitutes into the callee's known descriptions while deferred parameter and return domains remain pending (never evaluating `Select`). Callee constraints (such as `requires T == bool`) must still be justified by the enclosing definition's evidence; the pending return value supplies no evidence for `.missing`. Concrete instantiation completes all domains and checks every argument.
 
-普通参数默认值也保留声明端绑定。例如 `comptime fn keep(value: T, .other: T = value) -> T where T { other }` 的 other 默认值引用本次调用的 value。描述检查复用已检查的默认表达式；其已确定类型可以提供推断信息，但仍含该声明泛型绑定的类型不能反过来充当确定这些绑定的依据。显式提供 `.other` 会覆盖默认计算；描述推断不能为了补充类型信息而执行被覆盖的默认表达式。
+**Declaration-site bindings in ordinary parameter defaults:**
+In `comptime fn keep(value: T, .other: T = value) -> T where T { other }`, `.other`'s default references the call's `value`. Description checking reuses the checked default expression, obeys the same non-circularity rule (types still mentioning `T` cannot prove `T`), and never evaluates overridden defaults.
 
-后置 Type 参数也可以受 `requires T :- Source` 约束，并用于 trait 方法调用或 `T.as(Source).Item` 关联类型。定义端依赖声明的 trait 证据；调用端仍需取得具体实现。实例化后，参数和结果使用该实现给出的关联类型视图，不把不同实例的关联类型合并。检查局部代码片段时，即使省略了未知 runtime 域，也须同步重映射类型引用及其契约，不能改变后置 Type 的身份。
+#### 14. Trailing Trait-Bounded `Type` Parameters and Type-Constructor Defaults
 
-类型构造器默认参数中的 comptime invocation 也遵循这个规则。例如 `Tagged<T, .Other: Type = Identity(T)>` 的默认值用调用者提供的 T 计算；即使 T 前面存在未知 runtime 参数，也不能丢失其绑定位置。展开默认参数时，名字仍按声明位置解析，代入的类型输入则保留调用者的作用域。嵌套默认参数必须继续携带这份环境。默认输入求值不会展开 `Tagged` 自身的 normal-form 头，也不会使它与返回相同类型的另一个构造器相等。
+- **Trailing trait bounds:** A trailing `Type` parameter may carry `requires T :- Source` and support trait method calls or `T.as(Source).Item` associated types. The definition site relies on declared trait evidence; call sites must resolve a concrete implementation. After instantiation, parameters and results use that implementation's associated-type view without conflating views across distinct instances. When checking local fragments that omit unknown runtime domains, type references and contracts must be remapped synchronously so trailing `Type` identities never shift.
+- **Comptime invocations in type-constructor defaults:** In `Tagged<T, .Other: Type = Identity(T)>`, the default computes using the caller's `T` even when an unknown runtime parameter precedes `T`. Default expansion resolves names lexically at the declaration site while preserving the caller's scope for substituted inputs, propagating that environment through nested defaults. Evaluating the default never unfolds `Tagged`'s own normal-form head and never equates `Tagged` with another constructor returning the same type.
 
-无约束的 runtime 泛型调用也可以利用结果目标描述未知实参。例如：
+#### 15. Unconstrained Generic Forwarding at Runtime and in Suspended `comptime` Blocks
+
+**Result-target description for unconstrained runtime generics:**
 
 ```flurry
 fn identity(value: T) -> T where T { value }
 
-fn choose(comptime flag: bool, value: defer Pick(flag)) -> bool {
+fn choose_bool(comptime flag: bool, value: defer Pick(flag)) -> bool {
     identity(identity(value))
 }
 ```
 
-这里沿用前文的 Pick。定义检查可由 bool 结果目标向内推断两个 identity 的类型参数，但 value 本身仍是未知描述。`choose(true, true)` 可以执行；`choose(false, 9)` 在具体实例检查时拒绝，因为 u8 不能交付 bool。当前 runtime 描述推断只覆盖无类型命题和 capability 约束的普通泛型签名；带约束的调用仍要求定义端已知实参域，不能把结果目标当作未知实参满足 trait 的证据。
+At the definition site, the `bool` return target propagates inward to describe both `identity` calls while `value` stays an unknown description. `choose_bool(true, true)` succeeds; `choose_bool(false, 9)` is rejected at instantiation because `u8` cannot deliver `bool`. This path applies strictly to unconstrained generic signatures (no propositional or capability constraints): a constrained call still requires known argument domains at the definition site and never treats a return target as proof that an unknown argument satisfies a trait.
 
-没有结果目标时，未知值也可以经无约束的泛型调用转发：
+**Target-less forwarding through unconstrained runtime generics:**
 
 ```flurry
-fn forward(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag) {
+fn forward_any(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag) {
     let saved = identity(value);
     identity(saved)
 }
 ```
 
-定义端的 saved 保持 Any 描述，不能由此取得字段、算术或 trait 操作的依据。若泛型函数返回与未知类型参数无关的已知类型，则仍保留该结果描述，例如返回 bool 的函数可以用于后续分支条件。只有未知实参涉及的泛型输入可以暂缓；既无实参依据、也无目标或默认值依据的额外类型参数仍是歧义。这里保存的是描述，不是带活动推断变量的类型或 `BodyIr` 调用。具体实例仍重新完成泛型推断、实参检查和资源检查。
+At the definition site, `saved` holds an `Any` description (granting no fields, arithmetic, or traits). Known return types independent of unknown type parameters (such as `bool`) remain usable; extra generic parameters lacking operand, target, and default evidence remain ambiguous errors. Only the description is saved—never active inference variables or unfinalized `BodyIr` calls—and concrete instantiation re-runs generic inference, argument checking, and resource checking in full.
 
-挂起的 comptime 类型计算同样允许这种无约束泛型转发。例如，以下片段中的 identity 是 comptime 函数：
+**Suspended `comptime` generic forwarding and dependent default chains:**
 
 ```flurry
-comptime fn identity(value: T) -> T where T { value }
+comptime fn comptime_identity(value: T) -> T where T { value }
 
-fn choose(comptime flag: bool, comptime seed: defer Domain(flag),
-          value: defer do { let saved = identity(seed); identity(saved) })
-    -> defer do { let saved = identity(seed); identity(saved) } {
+fn choose_staged(
+    comptime flag: bool,
+    comptime seed: defer Domain(flag),
+    value: defer do { let saved = comptime_identity(seed); comptime_identity(saved) },
+) -> defer do { let saved = comptime_identity(seed); comptime_identity(saved) } {
     value
 }
 ```
 
-这里 Domain 沿用前文按 flag 返回 Type 或 bool 的定义。输入域尚未形成时，saved 只是未知描述；调用端完成 seed 的域和值之后，才重新检查并执行整个块。seed 为 bool 类型值时，块未必产生 Type，因此不能仅凭定义端接受该描述就接受具体调用。runtime 输入、错误阶段的函数调用、未知值的成员操作仍会拒绝；带类型或 trait 约束的未决泛型调用也不能通过这条无约束转发路径跳过证明。
+While `seed`'s domain is pending, `saved` stays an unknown description; once the call resolves `seed`'s domain and value, the entire block is re-checked and executed (rejecting concrete calls where `seed` is `bool` and the block fails to produce a `Type`). Runtime inputs, wrong-stage calls, unknown member operations, and constrained generic calls remain rejected.
 
-默认类型也可以提供待恢复的推导来源。例如 `where T, .U: Type = Identity(T), .V: Type = Identity(U)` 中，若 T 等待未知实参的域，U 和 V 可以随之等待，而不是作为无来源的额外泛型参数报错。此时只沿默认值的依赖关系确认其来源，不执行默认 invocation，也不建立 U、V 与 T 的类型相等关系。具体调用仍须计算所需默认值；即使某个默认类型未出现在结果中，也不能因此省略它。独立且没有推导来源的泛型参数仍然拒绝，默认值依赖分析也消耗 elaboration 预算。
+Default type chains such as `where T, .U: Type = Identity(T), .V: Type = Identity(U)` may also wait together when `T` awaits an unknown argument's domain: dependency analysis confirms their source without executing defaults or equating `U`/`V` with `T`, consumes elaboration budget, and still requires computing every needed default at concrete instantiation even if unused in the return type.
 
-挂起块中已检查的局部值可以继续参与同阶段运算。例如：
+#### 16. Local Values, `match`, `var`, Loops, and Closures in Suspended `comptime` Blocks
+
+Suspended `comptime` blocks support rich local control flow while preserving strict stage and type soundness:
+
+- **Checked local bindings (`let`):**
+  ```flurry
+  fn choose_local(
+      comptime flag: bool,
+      comptime seed: defer Domain(flag),
+      value: defer do {
+          let condition = flag;
+          if not condition { bool } else { seed }
+      },
+  ) -> defer do {
+      let condition = flag;
+      if not condition { bool } else { seed }
+  } {
+      value
+  }
+  ```
+  `condition` has both a known `bool` domain and proven `comptime` provenance, authorizing `not condition`. Nested blocks and checked destructuring bindings preserve provenance and restore outer scopes on exit. Description checking places referenced known locals only in a temporary verification environment (never authorizing capture into frozen code). Unknown-domain locals still cannot enter boolean operations, runtime parameters cannot sneak into `comptime` via local rebinding, and concrete instantiation still checks **every** branch (never ignoring an ill-typed untaken branch).
+
+- **`match` pattern bindings:**
+  In `flag match { condition => if not condition { bool } else { seed } }`, the scrutinee's stage is verified first before pattern bindings inherit that provenance (including nested matches and tuple destructuring). Each arm's bindings live strictly in that arm; guards undergo full verification (no runtime parameter smuggling), and exhaustiveness is preserved.
+  ```flurry
+  fn choose_match(
+      comptime flag: bool,
+      comptime seed: defer Domain(flag),
+      value: defer do {
+          flag match {
+              condition => if not condition { bool } else { seed },
+          }
+      },
+  ) -> defer do {
+      flag match {
+          condition => if not condition { bool } else { seed },
+      }
+  } {
+      value
+  }
+  ```
+
+- **Mutable `var` locals:**
+  A suspended block may write `var saved = seed; saved = comptime_identity(seed); saved`. Assignment targets must be mutable `var` locals established in the same stage (`let` remains non-reassignable). Definition-site checking never guesses a concrete type for `saved`; concrete instantiation checks every assignment against `saved`'s resolved type (so if `seed` has domain `Type`, `saved = bool` succeeds and changes the produced type, whereas `saved = true` is a type error). Stage provenance never replaces type or operation evidence.
+  ```flurry
+  fn choose_var(
+      comptime flag: bool,
+      comptime seed: defer Domain(flag),
+      value: defer do {
+          var saved = seed;
+          saved = comptime_identity(seed);
+          saved
+      },
+  ) -> defer do {
+      var saved = seed;
+      saved = comptime_identity(seed);
+      saved
+  } {
+      value
+  }
+  ```
+
+- **Loops and assignment RHS dependency discovery:**
+  In `defer do { var saved = bool; while flag { saved = seed; break; } saved }`, even though `seed` appears only inside the loop body, dependency discovery detects `seed` and waits for its domain. `saved` has known domain `Type`, so assignments are checked against `Type` at instantiation; local updates, `continue`, and labeled `break` preserve normal control flow, and an unexecuted loop never makes an inner type error valid.
+  ```flurry
+  fn choose_loop(
+      comptime flag: bool,
+      comptime seed: defer Domain(flag),
+      value: defer do {
+          var saved = bool;
+          while flag {
+              saved = seed;
+              break;
+          }
+          saved
+      },
+  ) -> defer do {
+      var saved = bool;
+      while flag {
+          saved = seed;
+          break;
+      }
+      saved
+  } {
+      value
+  }
+  ```
+
+- **Local closures in suspended blocks:**
+  Suspended blocks may create and invoke local closures capturing known-domain `comptime` values. By-value captures take a snapshot at closure creation time (subsequent updates to outer `var` locals do not alter the snapshot), and nested closure factories preserve each layer's environment. Runtime parameters cannot enter `comptime` through closures. Because the `comptime` stage has no source-level pointer types, mutating local state uses `comptime` method `self` value-reference semantics; active value references can never freeze into constants or escape into closure snapshots (see [Comptime Overview](../comptime/index.md)).
+
+  ```flurry
+  fn choose_closure(
+      comptime flag: bool,
+      comptime seed: defer Domain(flag),
+      value: defer do {
+          var current = flag;
+          -- Snapshot `current` by value at closure creation time:
+          let pick = || if current { seed } else { bool };
+          -- Subsequent reassignment to `current` does NOT alter `pick`'s captured snapshot:
+          current = not flag;
+          pick()
+      },
+  ) -> defer do {
+      var current = flag;
+      let pick = || if current { seed } else { bool };
+      current = not flag;
+      pick()
+  } {
+      value
+  }
+  ```
+
+### Trailing Trait Bounds and Type-Constructor Default Environments
+
+To see how trailing `where` / `comptime` `Type` parameters interact with trait associated types and type-constructor default arguments:
 
 ```flurry
-fn choose(comptime flag: bool, comptime seed: defer Domain(flag),
-          value: defer do {
-              let condition = flag;
-              if not condition { bool } else { seed }
-          }) -> defer do {
-              let condition = flag;
-              if not condition { bool } else { seed }
-          } {
-    value
+trait Source {
+    assoc Item: Type;
+    fn read(*self) -> Self.Item;
 }
+
+-- A trailing `comptime T: Type` after a deferred runtime parameter still supports
+-- trait bounds and associated type projection (`T.as(Source).Item`), keeping each
+-- instantiation's associated-type view distinct.
+pure comptime fn Tagged<T: Type, .Other: Type = Identity(T)> -> Type {
+    Tuple<T, Other>
+}
+
+-- Calling `Tagged<u32>` computes `.Other = Identity(u32)` using caller's `u32`,
+-- resolving `Identity` lexically at `Tagged`'s declaration site while preserving
+-- `Tagged`'s own normal-form head (`Tagged<u32, u32>` does not unfold to `Tuple<u32, u32>`).
 ```
 
-condition 的 bool 域和 comptime 来源均有依据，所以可以使用 not。嵌套块和已经检查的解构绑定也保留这种来源；离开作用域后恢复外层环境。描述检查只将被引用的已知局部值放入临时验证环境，不将它们变成可冻结代码的捕获授权。未知域局部值仍不能用于布尔运算，runtime 输入也不能因先绑定到另一个名字而进入 comptime 计算。具体实例仍检查整个类型表达式，不会只凭条件值略过不合法的分支。
+#### Summary: When Declared Type Arguments Infer vs. Require Explicit `<...>`
 
-match 的模式绑定也遵守同一阶段规则。例如在上述挂起类型表达式中，`flag match { condition => if not condition { bool } else { seed } }` 可以使用 condition 的已知 bool 域。必须先验证选择值的阶段，模式绑定才继承该来源；嵌套匹配与元组解构同样适用。每个 arm 的绑定仅在该分支有效。guard 仍参与完整的模式程序验证，不能借模式绑定夹带 runtime 参数；穷尽性要求也不因此放宽。
+| Call Pattern | Can Infer `T` Without `<T>`? | Reason |
+|---|---|---|
+| `from_input(true, n)` where `value: T` | **Yes** | `value`'s parameter domain is already formed (`T`) |
+| `from_result(true, 9)` with return target `Byte` | **Yes** | Return domain `T` is formed and receives target `Byte` |
+| `factory(true, bool, \|v\| ...)` with return target `fn(bool) -> Byte` | **Yes** | Forward-formed return domain `fn(bool) -> T` constrains `T = Byte` before numeric defaulting |
+| `apply(bool, true, number, true)` where `f: fn(U) -> T` | **Yes** | Known-domain `comptime` input `U = bool` prepares first, forming `fn(bool) -> T` |
+| `default_bool(true)` with `.value: T = true` and `requires T == bool` | **Yes** | Checked independent type `bool` of omitted default supplies `T` |
+| `choose(true, true)` where both param & return are `defer Select(flag, T)` | **No** | Neither domain is formed; Flurry never inversely executes `Select` to guess `T` |
+| `forward_unknown(flag, value)` calling unconstrained `from_input(true, value)` | **Deferred to instantiation** | Unknown-domain operand `value` directly feeds `from_input`'s `T` with no constraints on callee |
 
-挂起的 comptime 块可以使用 `var saved = seed; saved = identity(seed); saved` 转发未知域的值。赋值目标必须是在该阶段建立的局部变量；`let` 仍不可重赋值。定义描述不把赋值后的未知域猜成某个具体类型，实例化时仍按局部变量的实际类型检查每次写入。例如 seed 的域为 Type 时，`saved = bool` 是写入另一个 Type 值，最终可改变所生成的类型；`saved = true` 则是类型错误。阶段来源只说明局部值在哪个阶段建立，不代替其类型或操作证据。
+---
 
-循环体和赋值右侧也参与挂起类型计算的依赖发现。例如 `defer do { var saved = bool; while flag { saved = seed; break; } saved }` 中，即使未知域输入 seed 只在循环内出现，也必须先等待其域形成。saved 的域已知为 Type，可以按这个目标描述写入，具体实例再检查 seed 是否真的交付 Type。局部更新、continue 和命名 break 保留正常控制流；循环未执行并不使其内部的类型错误合法。
+### Branch Joins and Target Contexts
 
-挂起块也可创建并调用捕获已知域 comptime 值的局部闭包。按值捕获保留创建时的值，后续更新外层局部变量不改变该快照；嵌套闭包工厂继续保持各层捕获环境。runtime 参数不能借闭包进入 comptime 计算。comptime 阶段没有源语言指针类型；需要更新局部状态时通过 comptime 方法的 `self` 值引用语义完成，活动值引用不能冻结为常量或逃逸进闭包快照，见 [编译时计算](../comptime/index.md)。
+Control-flow joins (`if`/`else`, `when`, `match`) behave differently depending on whether an expected **target type** is supplied by the surrounding context:
 
-### 分支与目标上下文
+| Context | Branch Types | Join Result |
+|---|---|---|
+| **No target context** | All normally completing branches have the **same** proved type `T` | `T` |
+| **No target context** | Normally completing branches have **different** (or unproved-equal) types | `Any` (no automatic union or common supertype synthesis) |
+| **With target type `Target`** | Propagate `Target` into every branch; check each branch against `Target` via defined conversions | `Target` (if all branches validly deliver `Target`) |
 
-无目标上下文时，同型分支汇合为该类型，异型分支汇合为 Any。没有自动合成一般 union 或公共父类型的规则。
+#### `NoReturn` vs. `void` in Branch Joins
 
-汇合只考虑正常完成并交付结果的路径。已确定不正常完成的分支（例如执行 `return`）不把另一条路径的结果放宽到 Any；这条控制流规则不建立 `NoReturn` 与该结果类型相等的命题。`void` 仍是正常完成的结果，不能按相同方式忽略。
+Joins consider **only paths that complete normally** and deliver a value:
 
-存在目标类型时，先把目标要求传入分支，按已定义转换检查各分支，再检查交付。目标类型提供检查方向，不是允许任意强制转换的开关。
+- A branch proven to diverge (for example, via `return`, `break`, or `continue`) does **not** widen a sibling branch's type `T` to `Any`. This control-flow exclusion rule does **not** assert the type equality `NoReturn == T`.
+- **`void` is a normal completion result**, not divergence. If one branch evaluates to `u32` and another evaluates to `void` without a target type, the join widens to `Any` (or fails under a target type that rejects `void`).
 
-Any 可以出现在返回描述中。是否合法取决于具体实例能否交付所需类型、操作与表示，不能只因名字出现便拒绝，也不能因其允许出现便假设通用装箱。
+#### Target Contexts and `Any` in Return Descriptions
 
-### 不同适配分别处理
+- A target type provides **checking direction**, not a switch authorizing arbitrary implicit casts. Every branch must satisfy a formally defined conversion or injection into the target.
+- `Any` is permitted in return type descriptions. Legality depends on whether each concrete instantiation can deliver the required type, operations, and representation—neither rejecting `Any` purely on sight nor assuming universal runtime boxing.
 
-| 输入与目标 | 检查要点 |
+---
+
+### Handling Distinct Adaptations Separately
+
+Different coercions and injections follow distinct semantic and representational rules and must never be conflated:
+
+| Source and Target | Verification & Conversion Requirement |
 |---|---|
-| 普通值进入 optional | 按目标进行成功注入 |
-| 已有 optional 进入更外层 optional | 保留源值整体，再包外层 |
-| 无具体源类型的 null | 构造目标 optional 的外层空值 |
-| 普通成功值进入 error qualified type | 成功注入 |
-| 已有 error 值进入更宽错误行 | 需要独立的行嵌入及载荷映射 |
-| 有成员要求的 Any | 所用操作还需要合法成员来源与签名依据 |
+| Plain value $\to$ optional (`?T`) | Success injection directed by target `?T` |
+| Existing optional (`?T`) $\to$ nested optional (`??T`) | Preserves the entire source `?T` value and wraps an outer layer |
+| Bare `null` (no concrete source type) $\to$ `?T` | Constructs the outer absent state of the target optional |
+| Plain success value $\to$ error-qualified type (`!E T`) | Success injection into the error-qualified return channel |
+| Existing error value (`!E1 T`) $\to$ wider error row (`!E2 T`) | Requires explicit row embedding and error-payload mapping |
+| `Any` with member requirements | Every invoked operation still requires a valid member origin and signature proof |
 
-可接受性检查和实际值转换必须同时成立。单独证明某项性质，不会产生传递该值所需的表示方案。
+Both **acceptability checking** (static proof that the boundary permits the value) and **concrete value conversion** (producing the actual target representation) must hold simultaneously. Proving a propositional property alone never manufactures the representation needed to pass a value.
 
-## 常见示例
+## Common Examples
 
-参数类型的关系可以先由签名说明，具体类型再由调用给出：
+### Generic Identity vs. `Any` Pass-Through
 
-~~~flurry
+Signatures can either preserve an explicit input-to-output type relationship (`T -> T`) or accept/return `Any` with call-site instantiation:
+
+```flurry
 fn identity(value: T) -> T
 where T
 {
@@ -372,13 +765,15 @@ test {
     println("integer: {}", forwarded_integer);
     println("flag: {}", forwarded_flag);
 }
-~~~
+```
 
-输出为 `integer: 7`、`flag: true`。`identity` 明确保持输入与输出的类型关系；`pass_through` 的具体调用也能交付各自的结果。这些调用不要求先把整数和布尔值装入统一运行时盒子。
+Output: `integer: 7`, `flag: true`. `identity` states the equality contract explicitly in its signature; `pass_through` instantiates cleanly at each concrete call site to deliver `u32` and `bool` without boxing either value into a uniform runtime container.
 
-下面让返回目标影响分支检查：
+### Target-Driven Branch Checking with Optional Injection
 
-~~~flurry
+When a return type provides a target context (`?u32`), each branch checks directly against that target:
+
+```flurry
 fn selected_limit(enabled: bool) -> ?u32 {
     if enabled {
         8
@@ -398,41 +793,89 @@ test {
         null => println("disabled"),
     }
 }
-~~~
+```
 
-输出为 `limit: 8`、`disabled`。两个分支检查时已知道目标是 `?u32`，因此数值分支注入成功值，`null` 分支构造缺失。不能把这个结果归因于“任何异型分支都会自动组成 optional”。
+Output: `limit: 8`, `disabled`. Because both branches know the expected target is `?u32`, `8` performs success injection into `?u32` and `null` constructs the absent value. This does **not** mean heterogeneous branches automatically synthesize optional types in the absence of a target context.
 
-给参数一个名字仍不授予未知成员。以下普通函数缺少调用依据：
+### Diverging Branch (`return`) vs. `void` Branch in Target-Free Joins
 
-~~~flurry
+```flurry
+fn clamp_positive(x: i32) -> u32 {
+    -- Branch 1 diverges (`NoReturn`); Branch 2 completes normally with `u32`.
+    -- Join type is `u32` (not widened to `Any`, and without asserting `NoReturn == u32`).
+    let valid: u32 = if x < 0 {
+        return 0;
+    } else {
+        x.as(u32)
+    };
+    valid
+}
+
+fn void_is_normal(flag: bool) {
+    -- Branch 1 completes normally with `u32`; Branch 2 completes normally with `void`.
+    -- Because `void` is NOT divergence, the target-free join widens to `Any`.
+    let joined = if flag {
+        42u32
+    } else {
+        println("nothing")
+    };
+    -- `joined` has description `Any` (cannot be used as `u32` without a valid unified contract).
+}
+```
+
+### Rejected Example: Unconstrained Member Access on `T` or `Any`
+
+Naming a generic type parameter `T` (or writing `Any`) never grants access to arbitrary methods or fields:
+
+```flurry
 fn unspecified_length(value: T) -> usize
 where T
 {
+    -- Compile error: no trait bound or structural contract establishes `len` on `T`.
     value.len()
 }
-~~~
+```
 
-仅有 `T` 不能证明存在 `len` 或确定其来源。应提供实际需要的能力要求，或者采用能合法观察具体输入的编译时计算；把参数改名为 `Any` 不会补出成员契约。
+To make this valid, either constrain `T` with a trait providing `len` (`where T :- HasLen`) or inspect a concrete type via a compile-time function that legally observes its structure. Replacing `T` with `Any` does not supply the missing member contract.
 
-## 与 Rust / Zig / C / C++ 的关键差异
+## Key Differences from Rust, Zig, C, and C++
 
-Rust 的泛型参数和 C++ 的约束模板提供按参数检查操作的实际对应物；C 的 void 指针则必须靠显式协议解释数据，不能对应 Any 的调用点实例化。Zig 的 anytype 可用于比较推导参数类型，但不能据此推导 Flurry 的分支汇合与返回规则。[Rust 泛型](https://doc.rust-lang.org/reference/items/generics.html)、[基础对照](index.md#与-rust--zig--c--c-的关键差异)
+- **Rust generics and C++ constrained templates:** Both check generic operations against declared parameter constraints, providing the closest model for Flurry's `where` bounds. See [Rust Reference: Generic Parameters](https://doc.rust-lang.org/reference/items/generics.html) and [Type System Overview: Key Differences](index.md#key-differences-from-rust-zig-c-and-c).
+- **C `void*`:** C's `void*` erases type information into an untyped pointer requiring manual runtime protocols to reinterpret bytes; it does not correspond to Flurry's `Any`, which instantiates statically at call sites with full representation checking.
+- **Zig `anytype`:** Zig's `anytype` is a useful comparison for call-site-inferred parameter types, but Zig defers body checking until monomorphization and does not share Flurry's bidirectional branch-join rules, `defer` signature staging, or definition-site checking discipline.
 
-## 运行时实现设计引导
+## Runtime Implementation Guide
 
-对已实例化的函数，确定每个参数和返回值的主体表示以及环境。若一个实例仍包含异型运行时分支，必须检查后续路径是否有已定义的统一交付方式。
+For every instantiated function, the backend must determine the concrete primary representation and required runtime environment for each parameter and return value.
 
-例如两个分支都满足某个“可显示”要求，只解决操作能力的一部分；仍需知道调用入口、接收者适配与值的传递形式。实现不能仅据布尔能力事实生成未经定义的动态对象。
+If a specialized instance still contains heterogeneous runtime branches (for example, joined under `Any`), the compiler must verify that downstream uses have a formally defined unified delivery representation:
 
-## 编译器实现引导
+- Proving that both branches implement a `Display` trait satisfies only the **capability** side of the contract; runtime execution still requires a concrete calling convention, receiver adaptation, and value representation (such as an explicit `dyn Display` interface conversion).
+- Implementations must **never** synthesize an unspecified boxed dynamic object solely from a boolean trait satisfaction fact.
 
-使用双向检查时，可将无目标推导和带目标检查分成两个入口，但共享相同语义规则。
+## Compiler Implementation Guide
 
-1. 带目标检查先向子表达式传播目标。
-2. 各分支在自己的事实环境中检查，并记录具体转换。
-3. 无目标汇合只使用同型或 Any 规则；相等未证明不能伪装成同型。
-4. 分支后的事实必须由所有可达前驱支持；类型汇合不能替代事实汇合。
-5. 在实例化边界替换实例参数，保留定义端已确定的成员来源。
-6. 交付前验证必要布局、环境、调用来源及结果契约。
+Structure bidirectional type checking as two entry points—**target-free synthesis** and **target-guided checking**—sharing a single underlying semantic rule set:
 
-诊断应区分“这个操作没有事实依据”和“这些已知分支缺少交付表示”。两者可能都发生在 Any 附近，但修复方式不同。
+1. **Propagate targets downward:** Target-guided checking pushes the expected target type into sub-expressions and branch arms before evaluating numeric defaults.
+2. **Track per-branch facts and conversions:** Check each control-flow branch in its own path fact environment, recording exact conversion/injection actions rather than discarding them.
+3. **Strict target-free joins:** Combine normally completing branches using same-type equality or `Any` fallback; never treat unproved equality (`Unknown`) as same-type.
+4. **Separate fact joins from type joins:** Facts surviving past a control-flow join must hold on **all** reachable predecessor paths; joining branch types never substitutes for intersecting path facts.
+5. **Preserve member origins across instantiation:** Substitute instantiation arguments at instantiation boundaries while retaining every member origin resolved at the definition site.
+6. **Verify full delivery readiness:** Before code generation, validate concrete layouts, runtime environments, call entry points, and postcondition contracts.
+
+Diagnostics must clearly distinguish **"this operation lacks supporting evidence"** (missing trait bound, refinement, or structural fact at the definition site) from **"these known branches lack a unified delivery representation"** (heterogeneous `Any` join reaching a concrete runtime boundary). Both errors can arise near `Any`, yet they require completely different user fixes:
+
+| Diagnostic Class | Typical Trigger | Recommended Fix |
+|---|---|---|
+| **Missing operation evidence** | Calling `value.len()` on unconstrained `T` or `Any` | Add a trait bound (`where T :- HasLen`), refinement, or compile-time structural branch |
+| **Missing unified delivery representation** | Heterogeneous `if`/`match` branches joined to `Any` returning into a concrete runtime slot | Supply an explicit target type (`?T`, `enum`, `dyn Trait`) or unify branch result types |
+| **Stage violation in `defer`** | Referencing a runtime parameter or calling a runtime `fn` inside a `defer` type computation | Move the input to `comptime` or encode runtime identity via `quote` without reading runtime contents |
+| **Missing inference evidence** | Omitting `<T>` when all domains mentioning `T` are still deferred | Pass explicit `<T>` or provide a formed parameter/return context |
+
+### Fact Join vs. Type Join Verification Rule
+
+When merging control-flow paths after an `if` or `match`, type synthesis and propositional fact propagation obey separate lattice operations:
+
+- **Type join:** Same proved type `T` stays `T`; differing normally completing types widen to `Any`; diverging branches (`NoReturn`) do not widen sibling types, whereas `void` counts as a normal result.
+- **Fact join:** Only propositions established on **every** reachable predecessor path survive past the join point. A refinement or pattern fact established inside a single branch never leaks out past the join unless every other normally completing branch establishes it too.

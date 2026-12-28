@@ -1,28 +1,61 @@
-# PTC 组合、证明与诊断
+# PTC Combination, Proof, and Diagnostics
 
-## Intro
+**Languages:** English · [简体中文](../../../i18n/zh-CN/docs/type/propositional-constraints/solver-protocol.md)
 
-一个约束可能同时涉及类型身份、整数参数和实现选择。组合协议规定各求解器怎样共享事实，以及什么时候可以给出最终结论。
+## Introduction
 
-最重要的边界是：没有发现矛盾，不等于已经构造出符合源程序语义的反例。
+Real type-checking obligations rarely stay confined to a single semantic domain: one query may combine nominal type identity (`EUF`), structural fields (`TYPE`), integer bounds (`INT`), row membership (`ROW`), and trait evidence (`TRAIT`). The **combination protocol** specifies how independent theory solvers exchange facts, coordinate backtracking, validate joint models, and decide when a final verdict may be returned.
 
-## 语法
+The single most important soundness boundary in the protocol is asymmetric:
 
-本篇没有新增源码语法。Γ、Q、SAT、UNSAT、activation guard 和下面伪代码均为内部算法记号。
+- A sound proof of unsatisfiability (`UNSAT`) for `Γ and not Q` establishes `Entailed`.
+- Failing to find a contradiction (`SAT` in the Boolean abstraction) does **not** by itself construct a valid source-language counterexample. Every candidate model must be validated against source semantics before reporting `NotEntailed`.
 
-## 正式定义
+## Syntax
 
-查询 Γ 是否蕴含 Q，可检查 Γ 与非 Q 是否不可满足。可靠的不可满足证明足以支持目标；可满足的抽象赋值仍需验证能否代表源语义中的合法输入。
+This document specifies the internal checking protocol and introduces no new Flurry surface syntax. Symbols such as `Γ`, `Q`, `SAT`, `UNSAT`, `activation guard`, and the pseudocode algorithm below are internal specification notation.
 
-结果及阶段处理沿用[PTC 总览](index.md)。局部结论只在其支持前提和依赖有效时成立。分支、实例和实现环境变化后，不能无条件复用旧结论。
+## Formal Specification
 
-用户 ensures 可以支撑 normalization，但其合法兑现必须在依赖实例交付前完成。定义证明或获准具体验证均失败时，依赖该保证的实例不能交付。
+### Refutation-Based Entailment and Asymmetric Model Validation
 
-## 常见示例
+To decide whether context `Γ` entails goal `Q`, PTC tests whether `Γ and not Q` is unsatisfiable:
 
-用一个只有两种选择的类型工厂，展示有限域结果怎样进入后续要求：
+| Refutation Outcome | Condition | Returned PTC Query Result |
+|---|---|---|
+| **Unsatisfiable at base level** | Every theory lemma and propagation used in the conflict is sound under `Γ` | `Entailed(proof)` |
+| **Satisfiable & source-validated** | Complete assignment passes joint model validation as a realizable source witness | `NotEntailed(witness)` |
+| **Satisfiable & unvalidated** | Assignment contains unverified abstract placeholders, missing interpretations, or unsupported fragments | `Unknown(residual)` |
+| **Well-formedness failure** | Context `Γ`, goal `Q`, or a required observation violates its domain precondition | `IllFormed(diagnostic)` |
 
-~~~flurry
+Query outcomes and phase-dependent handling (`ordinary` vs. `loose`, `assumes`) follow the [PTC Overview](index.md).
+
+### Locality of Conclusions and Invalidation
+
+Every local deduction holds **only** while its supporting premises and semantic dependencies remain valid. Whenever any of the following change:
+
+- Active control-flow branch / activation guard;
+- Concrete generic instantiation or staged arguments;
+- Trait implementation environment (`world`);
+- Target configuration (pointer width, endianness, alignment rules);
+
+previously cached conclusions whose dependencies are invalidated must not be reused without re-verification.
+
+### Discharge of User `ensures` Contracts
+
+User-written `ensures` clauses on `comptime` functions may be used during normalization to prove downstream constraints on the call's result. However:
+
+1. An `ensures` contract is **not** an unchecked axiom.
+2. Its valid discharge—either by definition-time proof or by authorized concrete instantiation verification—must complete **before** any instance relying on that guarantee is delivered.
+3. If both definition-time proof and authorized concrete verification fail, every downstream instance that relied on that unfulfilled guarantee is rejected and must never be delivered.
+
+## Examples
+
+### Finite-Domain Postcondition Discharging a Downstream `requires`
+
+Consider a type factory whose `ensures` contract restricts its return type to two concrete possibilities, feeding into a consumer with a matching `requires` clause:
+
+```flurry
 enum StorageKind {
     integer,
     real,
@@ -54,23 +87,32 @@ test {
     println("integer size: {}", INTEGER_SIZE);
     println("real size: {}", REAL_SIZE);
 }
-~~~
+```
 
-输出两个具体类型在目标上的大小。检查 `selected_size` 的内部调用时，工厂保证提供了 `Selected == u32 or Selected == f32`；`supported_size` 据此接纳该类型。保证本身要由工厂的两个分支兑现。
+Output prints the target-specific byte sizes of `u32` and `f32`.
 
-若查询“Selected 能否既不是 u32，也不是 f32”，组合层必须同时保留有限域析取与两个不等式：
+When checking `selected_size`:
 
-~~~text
-已有事实：Selected = u32 OR Selected = f32
-候选反例：Selected != u32 AND Selected != f32
-联合结果：冲突
-~~~
+1. `StorageType(kind)` supplies the postcondition `Selected == u32 or Selected == f32` into `Γ`.
+2. Calling `supported_size(Selected)` queries whether `Γ` entails `Selected == u32 or Selected == f32`.
+3. Negating the goal adds `Selected != u32` and `Selected != f32`.
+4. The Boolean coordination layer combines the finite-domain disjunction with both disequalities:
 
-然而，仅把几个类型项登记到等式表而丢掉析取，会让各模块暂时看不到冲突。这不能成为源程序反例，因为工厂没有产生第三种类型的路径。
+```text
+Premise:             Selected = u32 OR Selected = f32
+Negated Goal:        Selected != u32 AND Selected != f32
+Combined Result:     Conflict (UNSAT) -> Entailed
+```
 
-结果保证也不是作者可以随意填写的公理。下面是有意错误的工厂：
+5. Independently, the body of `StorageType` must discharge its own `ensures` clause across both match arms (`.integer => u32` and `.real => f32`).
 
-~~~flurry
+Notice why Boolean coordination is essential: if a naive solver merely registered `Selected`, `u32`, and `f32` into an equality table (`EUF`) while dropping the finite-domain disjunction, no individual theory module would see a conflict. Yet that missing conflict could never be promoted to a source counterexample, because `StorageType` has no execution path returning a third type.
+
+### Rejected Example: Unsound `ensures` Contract Cannot Be Delivered
+
+An `ensures` clause is never a blank check for the author to invent axioms. Consider an intentionally faulty factory:
+
+```flurry
 pure comptime fn BrokenStorageType(kind: StorageKind) -> result: Type
 where ensures result == u32 or result == f32
 {
@@ -79,29 +121,110 @@ where ensures result == u32 or result == f32
         .real => bool,
     }
 }
-~~~
+```
 
-检查 `real` 路径可以发现保证不成立。若按阶段规则延迟具体验证，调用 `BrokenStorageType(.real)` 时仍必须失败；任何依赖这份保证的实例都不能交付。
+Checking the `.real` arm detects that `bool` violates `result == u32 or result == f32`. Even if phase rules allow deferring verification to concrete instantiation, evaluating `BrokenStorageType(.real)` **must** fail at compile time, and no downstream instance depending on that violated `ensures` contract may ever be delivered.
 
-与这个可复现的失败不同，某个未解释调用的抽象模型给出的返回值，未必有合法源执行可以产生。组合层应验证反例的来源；无法完成验证时保留 Unknown，不能把占位值写进用户诊断冒充实参。
+### Abstract Model Placeholder vs. Source Witness
 
-## 与 Rust / Zig / C / C++ 的关键差异
+In contrast to a reproducible concrete failure like `BrokenStorageType(.real)`, suppose a query involves an uninterpreted pure `comptime` function call `f(x)` whose body was not unfolded:
 
-这里规定的是 Flurry 编译器的证明协议，没有一条对应的 C、C++、Rust 或 Zig 源码构造。实际对照是这些语言的约束检查、常量求值与诊断机制；不得把某个后端的 SAT 状态直接当作语言层接受规则。
+```flurry
+pure comptime fn opaque_step(x: Integer) -> Integer {
+    -- Suppose body is outside the solver's unfolded fragment
+    x * x + 1
+}
 
-## 运行时实现设计引导
+pure comptime fn needs_positive(x: Integer) -> Integer
+where requires 0 < opaque_step(x)
+{
+    x
+}
+```
 
-若证明产物支持删除运行时检查，编译器必须确认该删除原本就属于操作契约允许的优化。证明依赖的目标、对象环境与调用来源不能在代码生成前失效。
+An abstract `EUF` model might assign `opaque_step(x) = 0` because `opaque_step` is treated as an uninterpreted symbol. Because no legal source execution of `x * x + 1` on mathematical integers can return `0`, that abstract assignment fails joint source-model validation. The combination layer **must** return `Unknown` rather than reporting a fabricated counterexample (`NotEntailed`) with bogus placeholder values in user diagnostics.
 
-编译时验证失败不应留下可链接的半成品实例。实例缓存需要区分检查中的条目和已交付条目，避免递归引用误用尚未兑现的保证。
+### Worked Cross-Theory CDCL(T) Trace
 
-## 编译器实现引导
+Consider checking the following multi-domain function, which combines a finite-domain `ensures` contract (`TYPE` + Boolean disjunction), layout size observation (`LAYOUT`), and integer bounds (`INT`):
 
-### 布尔协调层
+```flurry
+enum ScalarChoice {
+    byte,
+    word,
+}
 
-采用 CDCL(T)/DPLL(T) 分工：布尔层负责决策、传播与学习，theory 接收文字并解释冲突。CDCL(T) 源自自动定理证明领域，其核心优势在于将命题搜索与领域推理解耦，使编译器可以按需接入不同 theory 模块而不改变搜索框架。该分工不要求把整门语言编码到某个现成 SMT 产品。[DPLL(T) 原始论文](https://homepage.cs.uiowa.edu/~tinelli/papers/NieOT-JACM-06.pdf)
+pure comptime fn ScalarType(choice: ScalarChoice) -> result: Type
+where ensures result == u8 or result == u32
+{
+    choice match {
+        .byte => u8,
+        .word => u32,
+    }
+}
 
-~~~text
+pure comptime fn within_four_bytes(T: Type) -> usize
+where requires not Type.predicates.is_not_sized(T) and Type.size_of(T) <= 4usize
+{
+    Type.size_of(T)
+}
+
+pure comptime fn checked_scalar_size(choice: ScalarChoice) -> usize {
+    let T = ScalarType(choice);
+    within_four_bytes(T)
+}
+```
+
+Step-by-step execution of `prove(Γ, not NotSized(T, target) and size_of(T) <= 4)`:
+
+1. **Well-formedness & initial formula**:
+   - `Γ` holds `Eq(Type, T, u8) or Eq(Type, T, u32)`.
+   - Negated goal splits into `NotSized(T, target) or size_of(T) > 4`.
+2. **Decision branch 1 (`Eq(Type, T, u8)`)**:
+   - `EUF` shares `T = u8` with `LAYOUT`.
+   - `LAYOUT` propagates `not NotSized(T, target)` and `Eq(Int, size_of(T), 1)`.
+   - `INT` receives `size_of(T) = 1` and `size_of(T) > 4`, deriving a contradiction (`1 > 4`).
+   - CDCL learns the guarded clause `not Eq(Type, T, u8)` and backtracks `EUF`, `LAYOUT`, and `INT` in lockstep.
+3. **Unit propagation (`Eq(Type, T, u32)`)**:
+   - From `Eq(Type, T, u8) or Eq(Type, T, u32)` and `not Eq(Type, T, u8)`, Boolean propagation forces `Eq(Type, T, u32)`.
+   - `EUF` shares `T = u32` with `LAYOUT`, which propagates `not NotSized(T, target)` and `Eq(Int, size_of(T), 4)`.
+   - `INT` derives a contradiction against `size_of(T) > 4` (`4 > 4`).
+4. **Base-level conflict**:
+   - Both disjuncts of `Γ` are refuted at the query base level without any unvalidated model assumptions, returning `Entailed(proof)`.
+
+### Rejected Case: Open Error Row Cannot Prove Inclusion From Visible Labels Alone
+
+```flurry
+enum AuthErr { Denied, }
+enum NetErr { Timeout, }
+
+-- Rejected: open row variable E may contain NetErr or other unknown labels,
+-- so RowSubset(error, extend(AuthErr, E), [AuthErr]) is not entailed.
+fn shrink_error_row(res: !AuthErr !E u32) -> ![AuthErr] u32
+where E: Type.vars.ErrorRow
+{
+    res
+}
+```
+
+Even though `AuthErr` is the only concrete label currently visible in `!AuthErr !E u32`, the open tail `E` could be instantiated with `[NetErr]`. Joint model validation constructs a real source witness (`E = [NetErr]`, error value `error NetErr.Timeout`) and rejects the function with `NotEntailed`.
+
+## Design Comparison with Other Systems Languages
+
+This chapter specifies the internal proof and combination protocol of the Flurry compiler; there is no single corresponding source construct in C, C++, Rust, or Zig. The practical counterparts are each language's trait/concept constraint solver, `constexpr`/`comptime` evaluator, and diagnostic engine. Crucially, the internal `SAT`/`UNSAT` status of a third-party SMT or SAT backend must never be exposed directly as a language-level acceptance rule.
+
+## Runtime Implementation Guidance
+
+- **Contract-authorized check elimination**: If a PTC proof justifies eliminating a runtime check (such as a bounds check or unreachable branch), the compiler must verify that eliminating the check is explicitly authorized by the source operation's contract. Every dependency of the proof—target configuration, object environment, and call origin—must remain intact through code generation.
+- **No linkable half-baked instances**: A compile-time verification failure must never leave behind a linkable partial instance. Instance caches must explicitly distinguish **in-progress (checking)** entries from **verified & delivered** entries so that cyclic or mutually recursive references cannot accidentally consume an unverified `ensures` guarantee.
+
+## Compiler Implementation Guidance
+
+### Boolean Coordination Layer (CDCL(T) / DPLL(T))
+
+PTC adopts a **CDCL(T) / DPLL(T)** architecture: a Boolean SAT core performs decision-making, unit propagation, and conflict-driven clause learning, while domain-specific theory modules receive assigned literals and emit explained propagations or minimal conflict explanations. Decoupling propositional search from domain theories allows new theories or refinements to integrate cleanly without altering the search framework, and does **not** require encoding all of Flurry into an external off-the-shelf SMT solver. See the [original DPLL(T) paper](https://homepage.cs.uiowa.edu/~tinelli/papers/NieOT-JACM-06.pdf).
+
+```text
 prove(context, goal):
     check_well_formed(context, goal)
     scoped_formula := context AND NOT goal
@@ -132,63 +255,150 @@ prove(context, goal):
             return Unknown(joint.missing_interpretations)
 
         make_boolean_decision()
-~~~
+```
 
-良定义检查自身可能产生义务；不适用操作报告 IllFormed，输入未知时按其合法延期方式保留，不能构造非法项混入模型。
+#### Well-Formedness Checking Before Refutation
 
-### 每个 theory 的接口
+`check_well_formed(context, goal)` may itself generate domain preconditions (for example, proving `HasSlot(T, f)` before forming `field_type(T, f)`):
 
-| 接口职责 | 不变量 |
+- An inapplicable or invalid operation immediately reports `IllFormed`.
+- If a domain precondition cannot be decided solely because an input is symbolic/unknown, it is preserved according to legal phase deferral rules—never replaced by an illegal placeholder term inside the solver model.
+
+### Uniform Interface Contract for Theory Modules
+
+Every theory solver (`EUF`, `TYPE`, `MATCH`/`REL`, `TRAIT`, `LAYOUT`, `INT`, `SEQ`, `ROW`, `BV`, `PRED`) must implement the following interface and preserve every invariant:
+
+| Interface Responsibility | Mandatory Soundness Invariant |
 |---|---|
-| 登记项与文字 | sort、前提、语义身份明确 |
-| 接受赋值 | 正负文字含义对称，不能把负文字当查询失败 |
-| 传播 | 每个结论附必要前提 |
-| 冲突解释 | 前提在当前赋值下足以构成矛盾 |
-| 决策层回退 | 项状态、队列、证明和缓存一致恢复 |
-| 模型片段 | 标出完整解释与抽象占位 |
-| 残余报告 | 原操作、缺失前提、受限片段、预算消耗 |
+| **Term & Literal Registration** | Logical sort, domain preconditions, and semantic identity are explicit before registration |
+| **Literal Assertion** | Positive and negative literals have symmetric semantic meaning; a negative literal is never treated as "lookup failed" |
+| **Theory Propagation** | Every propagated literal is accompanied by its exact minimal set of supporting premise literals |
+| **Conflict Explanation** | Returned conflict clause premises are jointly inconsistent under the current partial assignment |
+| **Decision-Level Backtracking** | Term state, propagation queues, proof logs, and internal caches roll back in complete lockstep |
+| **Model Fragment Export** | Clearly distinguishes completely interpreted ground values from abstract/uninterpreted placeholders |
+| **Residual Reporting** | Identifies the originating operation, missing premises, restricted fragment boundary, and budget consumed |
 
-学习子句需要保留局部假设的 activation guard。退出分支可以停用 guard，而不必删除全部学习内容；省略 guard 会让局部结论泄漏到其他分支。
+#### Activation Guards on Learned Clauses
 
-### 跨理论通信
+Every conflict clause learned while a branch-local assumption is active must include that branch's **activation guard** literal. Upon exiting the branch, the solver deactivates the guard rather than flushing the entire clause database. Omitting activation guards is a soundness bug because it allows branch-local lemmas to leak into sibling branches or outer scopes.
 
-共享等式仅在相同语义域内交换。整数与机器位向量、类型身份与头形状、错误行包含与值转换之间需要显式桥接契约。
+### Cross-Theory Communication and Joint Model Validation
 
-对于有限域，需要把必要的穷尽析取交给布尔层。BV 不满足经典无限域组合假设；开放行、类型构造与序列也不能仅凭接口相似宣称符合某个组合完备性定理。
+#### Disciplined Equality Sharing
 
-联合验证至少检查：
+Shared equalities are exchanged **strictly within the same logical sort/domain**:
 
-1. 每个共享项在所有模块解释一致。
-2. 部分函数的前提成立。
-3. 有限域元素满足其合法性约束。
-4. 未解释调用能否由合法源计算实现。
-5. 量词与见证覆盖所声称的范围。
-6. 对象 identity、实现环境和阶段输入一致。
+- Mathematical integers (`Integer`) and fixed-width bitvectors (`BV`) do not share bare equalities; crossing between them requires an explicit, contract-checked bridge (handling width, signedness, and overflow).
+- Semantic type equality (`Eq(Type, A, B)`) and preserved head shape (`HasHeadShape`) are distinct relations and are bridged only under explicit constructor laws.
+- Error-row inclusion (`RowSubset`) does not automatically synthesize runtime value conversions.
 
-无法验证其中必要项时返回 Unknown。抽象 UNSAT 可以可靠证明，但前提是抽象规则全部可靠；抽象 SAT 仅是候选模型。
+#### Finite-Domain and Non-Stably-Infinite Boundaries
 
-### 契约兑现与缓存
+For finite domains (such as bounded enums, `bool`, finite `BV<w>`, or closed `ensures` disjunctions), the relevant exhaustive domain disjunctions must be handed to the Boolean layer. Fixed-width bitvectors (`BV`) do **not** satisfy the classic Nelson-Oppen stably-infinite assumption; likewise, open rows, type constructors, and symbolic sequences cannot claim combination completeness merely by sharing a syntactic interface.
 
-缓存键纳入目标、必要前提、实际绑定、target、阶段、实现环境及其他语义依赖。缓存内容包含依赖证明，不只存 true/false。
+#### Six Mandatory Checks in `validate_joint_model()`
 
-Unknown 只能表示本配置未完成，不是永久否定。已证明结果可以在前提仍有效时复用；实现环境变化必须重新验证相关依赖。
+Before converting a complete Boolean assignment into `NotEntailed(witness)`, the joint model validator must verify all six conditions:
 
-调用前先证明 requires；调用后才能使用合法 ensures。assumes 按规定阶段执行。具体结果检查失败时，所有依赖该未兑现保证的实例都不得交付。
+1. **Cross-theory agreement**: Every shared term receives a consistent interpretation across all participating theory modules.
+2. **Partial-function preconditions**: Every observation term's domain preconditions hold in the candidate model.
+3. **Finite-domain legality**: Every element assigned to a finite or constrained domain (e.g., `char`, discrete-tag enum, `uN`) satisfies its legal encoding constraints.
+4. **Realizability of uninterpreted calls**: Any uninterpreted function or `comptime predicate` value in the model can actually be produced by a legal source-language execution.
+5. **Quantifier and witness coverage**: Every existential witness and universal instantiation covers its claimed domain accurately.
+6. **Environment consistency**: Runtime object identities, trait implementation environment (`world`), target configuration, and stage inputs are mutually consistent.
 
-### 诊断与验收
+If any mandatory check cannot be completed, the validator **must** return `Unknown` (never `NotEntailed`). Summary rule:
 
-诊断按原因分类：非法观察、反例、缺少前提、未支持片段、预算耗尽、非法布局环、具体契约失败。递归求值不终止与递归 predicate 未证目标不是同一种错误。
+- **Abstract `UNSAT`** is sound for proving `Entailed`, provided every abstraction and theory lemma is sound.
+- **Abstract `SAT`** is **only** a candidate model until validated against source semantics.
 
-| 验收案例 | 必须保持的结果 |
+### Contract Discharge and Proof Caching
+
+#### Cache Key Requirements
+
+Every memoized PTC query key must include:
+
+- Target goal `Q`;
+- Relevant premise set `Γ` (normalized with active guards);
+- Actual type/value bindings;
+- Active target configuration;
+- Checking phase (`ordinary` vs. `loose`);
+- Trait implementation environment (`world`) and any other semantic dependencies.
+
+Cache entries store the **dependency-tracked proof or structured outcome**, never a bare `true`/`false` bit.
+
+#### Cache Invalidation and Ordering Rules
+
+- A cached `Unknown` records only that the proof did not complete under that specific configuration and budget; it is **never** a permanent negation.
+- A cached `Entailed` proof may be reused while all of its recorded dependencies remain valid; any change to `world`, target, or lexical bindings requires re-validation of affected dependencies.
+- Call-site lifecycle: prove `requires` *before* the call -> check the call -> admit `ensures` *after* the call -> execute `assumes` at its specified phase -> block delivery of all dependent instances if concrete verification of an `ensures` fails.
+
+#### Cache Key Invalidation Matrix
+
+| Environmental Change | Affected Cache Entries | Required Action |
+|---|---|---|
+| Entering/exiting a control-flow branch | Clauses/results guarded by branch activation guard `g` | Deactivate `g`; keep outer unguarded lemmas |
+| Switching target architecture or pointer width | Any query touching `LAYOUT`, `usize`/`isize`, or C ABI unions | Re-key by new `target`; never reuse across targets |
+| Changing visible `impl` set (`world`) | Any query touching `TRAIT` (`A10`) or associated types | Re-validate trait evidence under new `world` |
+| Instantiating generic or staged parameters | Loose/deferred residuals and polymorphic `EUF`/`TYPE` terms | Re-query under concrete bindings; never reuse `Unknown` as permanent failure |
+| Concrete `ensures` verification failure | All in-progress dependent instances | Abort delivery and evict unverified entries |
+
+### Diagnostic Classification and Acceptance Matrix
+
+Diagnostics must distinguish root causes accurately so users can fix the actual problem:
+
+| Diagnostic Category | PTC Outcome | Typical Trigger | Required Diagnostic Content |
+|---|---|---|---|
+| **Illegal observation** | `IllFormed` | `Type.size_of(Type)`, missing `HasSlot` before field access | Failing observation term and violated domain precondition |
+| **Validated counterexample** | `NotEntailed` | Missing `requires` bound (`index = 3, length = 4`) | Concrete source-valid witness values (never abstract placeholders) |
+| **Missing premise** | `NotEntailed` / `Unknown` | Missing trait bound (`T :- Eq`) or field constraint in scope | Missing requirement and originating callee/operation span |
+| **Unsupported fragment** | `Unknown` | Symbolic nonlinear arithmetic, general sequence concatenation | Unresolved residual formula and fragment boundary explanation |
+| **Budget exhausted** | `Unknown` | Exceeded term, decision, instantiation, or unfolding limit | Specific deterministic counter that hit its cap |
+| **Illegal layout cycle** | `IllFormed` | Direct or indirect by-value recursive struct/union | Minimal cycle of by-value fields forming the illegal representation |
+| **Concrete contract failure** | Compile error | `assumes` or concrete `ensures` evaluated to `false` | Failing expression, concrete arguments, and contract location |
+
+Non-termination of recursive comptime evaluation and failure to prove a goal involving a recursive `comptime predicate` are distinct errors and must not share a misleading diagnostic.
+
+#### Mandatory Acceptance Test Matrix
+
+| Acceptance Scenario | Required Sound Behavior |
 |---|---|
-| a=b 且 f(a)≠f(b)，同余合法 | 冲突有等式链解释 |
-| A≈Any 且 Any≈B | 不合并 A/B |
-| 2x=1 | 不交付有理数作为整数模型 |
-| 未知 pointee 布局 | 指针自身宽度仍可已知 |
-| 两个开放行标签 | 不用当前可见集合证明完整包含 |
-| 已知掩码兼容、guard 未决 | 不宣称完整相交 |
-| 全称只试少量实例 | 不宣称全域成立 |
-| 分支局部结论跨分支复用 | 缺少 guard 时拒绝复用 |
-| ensures 具体验证失败 | 依赖实例不可交付 |
+| `a = b` and `f(a) != f(b)` with valid congruence | Conflict reported with explicit equality-chain explanation |
+| `A ≈ Any` and `Any ≈ B` | Never merge `A` and `B` into the same equivalence class |
+| `2 * x = 1` over `Integer` | Never deliver rational `1/2` as an integer counterexample model |
+| Unknown pointee layout `*T` | Pointer's own width remains known (`size_of(usize)`) without requiring `T`'s layout |
+| Two open rows with visible labels | Never prove full inclusion using only currently visible labels |
+| Compatible bit masks with unresolved guard | Never claim full pattern intersection |
+| Universal quantifier tested on finitely many instances | Never claim universal validity over the full domain |
+| Branch-local conclusion reused in another branch | Reject reuse when activation guard is inactive |
+| Concrete verification of `ensures` fails | No instance relying on that `ensures` may be delivered |
 
-资源预算采用可重复计数，如项数、实例数、决策数与递归深度。时间限制可补充，但不能成为没有解释的随机接受策略。
+#### Deterministic Resource Budgets
+
+Solver resource budgets must be measured in **reproducible deterministic counts**—such as created terms, quantifier instantiations, Boolean decisions, theory propagation steps, and predicate unfolding depth. Wall-clock timeouts may act only as an external safety guard and must **never** turn checking into an unexplained, non-deterministic acceptance policy.
+
+| Budget Counter | Scope | Behavior When Cap Reached |
+|---|---|---|
+| **Term creation cap** | Per query | Halt new term/observation synthesis; emit `Unknown(residual)` naming the originating formula |
+| **Boolean decision cap** | Per CDCL(T) solve | Terminate search cleanly without constructing an unvalidated model; emit `Unknown` |
+| **Theory propagation cap** | Per theory module | Stop iterative fixed-point propagation; retain unpropagated literals in residual |
+| **Predicate unfolding depth** | `PRED` recursive unfolding | Stop unfolding `A19`; allow concrete execution if phase and inputs permit, else `Unknown` |
+| **Quantifier instantiation cap** | Quantifier layer | Preserve uncovered universal/existential formulas in residual without asserting truth |
+
+Because every counter is deterministic with respect to the normalized query IR and target configuration, identical source inputs produce identical proof outcomes and diagnostics across machines and optimization builds.
+
+#### Example Residual Report Structure
+
+When a query terminates with `Unknown` (either from an unsupported theory fragment or a deterministic budget cap), the returned residual report carries structured diagnostic fields rather than an opaque failure string:
+
+```text
+ResidualReport {
+    origin_span:       source location of the requires / assumes / observation,
+    unresolved_goal:   normalized remaining proposition Q',
+    missing_premises:  symbolic parameters or unproved trait/layout assumptions,
+    fragment_boundary: e.g. "INT: nonlinear multiplication" or "ROW: open tail E",
+    budget_consumed:   { terms: N, decisions: M, unfoldings: K, instantiations: J },
+}
+```
+
+This structured report allows both `loose` checking (which stores the residual for later instantiation-time discharge) and `ordinary` diagnostics (which explain to the user which premise to strengthen) to operate on exact, reproducible compiler state.

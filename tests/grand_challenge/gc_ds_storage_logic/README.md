@@ -186,3 +186,13 @@ ROBDD 可用补边取反，ZDD 不提供常数时间取补。
 四环位图、路径和公共边位图顺序，以 257 为基数折叠
 `[35, 0x8c0, 0x8000000, 0x100000000000, 0x2000000000000, 0x40, 0xffff, 0x1842]`，
 得到 `13510596457494091108`。
+
+## 参考来源
+
+- **DS-45**：Gerth Stølting Brodal & Rolf Fagerberg, *Lower Bounds for External Memory Dictionaries* (SODA 2003)；Michael A. Bender et al., *An Introduction to Bε-Trees and Write-Optimization* (*;login:* 2015)。
+- **DS-46**：Prashant Pandey, Michael A. Bender, Rob Johnson & Rob Patro, *A General-Purpose Counting Filter: Making Every Bit Count* (SIGMOD 2017)。
+- **DS-47**：Thomas Mueller Graf & Daniel Lemire, *Xor Filters* (*ACM JEA* 2020) / *Binary Fuse Filters* (*ACM JEA* 2022)；Emmanuel Esposito, Thomas Mueller Graf & Sebastiano Vigna, *RecSplit: Minimal Perfect Hashing via Recursive Splitting* (ALENEX 2020)。
+- **DS-48**：Randal E. Bryant, *Graph-Based Algorithms for Boolean Function Manipulation* (*IEEE Trans. Comput.* 1986)；Shin-ichi Minato, *Zero-Suppressed BDDs for Set Manipulation in Combinatorial Problems* (DAC 1993)；Richard Rudell, *Dynamic Variable Ordering for Ordered Binary Decision Diagrams* (ICCAD 1993)。
+- **DS-49**：Rudi Schneider, Marcus Rossel, Amir Shaikhha, Andrés Goens, Thomas Kœhler & Michel Steuwer, *Slotted E-Graphs: First-Class Support for (Bound) Variables in E-Graphs* (EGRAPHS 2024 / PLDI 2025)。
+- **DS-50**：François Bancilhon, *Naive Evaluation of Recursively Defined Relations* (1985)；Todd L. Veldhuizen, *Leapfrog Triejoin: A Simple, Worst-Case Optimal Join Algorithm* (ICDT 2014)；Albert Atserias, Martin Grohe & Dániel Marx (AGM 界, FOCS 2008 / *SIAM J. Comput.* 2013)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

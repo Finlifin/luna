@@ -8,7 +8,7 @@
 - `Viewport` 对固定行高的索引区间做裁剪。`items` 仅构建可见行，数据由调用者持有。
 - `Month` 支持公历 1 至 9999 年，周一为每周首日。月份偏移越界返回 null。
 
-组件不持有原生窗口和 GPU 设备。Linux 桌面演示见 [Gallery](../../tmp/demos/gallery/)。
+组件不持有原生窗口和 GPU 设备。Linux 桌面演示见 [Gallery](../../demos/silver/gallery/)。
 
 ## 弹层
 

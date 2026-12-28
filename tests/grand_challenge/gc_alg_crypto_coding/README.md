@@ -199,3 +199,17 @@ Fiat–Shamir 依次吸收次数界与各轮根，按偶部加挑战乘奇部折
 固定例对 740 字节的两轮编码逐位注入 5920 个单比特传输错误，全部被拒绝。
 另测 4096 点陪集、错误外部根和边界。三分配器金样例取升幂系数 [1,2,3,4]，
 按编码长度 × 1000 + f(3) 得到 740142。
+
+## 参考来源
+
+- **ALG-071**：NIST [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final)（AES）与 [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)（GCM）；Joan Boyar & René Peralta (SEA 2010 / SEC 2012)；Thomas Pornin ([BearSSL](https://bearssl.org/constanttime.html))。互操作向量对照 Python `cryptography`。
+- **ALG-072**：Daniel J. Bernstein (PKC 2006)；Peter L. Montgomery (1987)；[RFC 7748](https://www.rfc-editor.org/rfc/rfc7748)（X25519）。
+- **ALG-073**：Daniel J. Bernstein et al. (CHES 2011 / *JCEN* 2012)；[RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)（Ed25519）；Nicholas Pippenger (*SIAM J. Comput.* 1980)。
+- **ALG-074**：NIST [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)（ML-KEM / CRYSTALS-Kyber）与 [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)（SHA-3 / SHAKE）。互操作向量对照 Python `cryptography` 与 OpenSSL。
+- **ALG-075**：Irving S. Reed & Gustave Solomon (1960)；Johannes Blömer et al. (ICSI TR-95-048, 1995)；James S. Plank, Kevin M. Greenan & Ethan L. Miller (FAST 2013)。
+- **ALG-076**：Michael Luby, *LT Codes* (FOCS 2002)；Amin Shokrollahi, *Raptor Codes* (*IEEE Trans. Inf. Theory* 2006，失活消元)。
+- **ALG-077**：Alexis Hocquenghem (1959)；R. C. Bose & D. K. Ray-Chaudhuri (1960)；Elwyn R. Berlekamp (1968) & James L. Massey (1969)；Robert T. Chien (1964)；G. David Forney Jr. (1965)。
+- **ALG-078**：Adi Shamir, *How to Share a Secret* (*CACM* 1979)；Lloyd R. Welch & Elwyn R. Berlekamp (1986)；Peter Gemmell & Madhu Sudan (*IPL* 1992)。
+- **ALG-079**：Alex Biryukov, Daniel Dinu & Dmitry Khovratovich (EuroS&P 2016 / [RFC 9106](https://www.rfc-editor.org/rfc/rfc9106.html))；Jean-Philippe Aumasson et al. ([RFC 7693](https://www.rfc-editor.org/rfc/rfc7693.html)，BLAKE2b)。互操作向量另对照 `libargon2`。
+- **ALG-080**：Eli Ben-Sasson, Iddo Bentov, Yinon Horesh & Michael Riabzev, *Fast Reed–Solomon Interactive Oracle Proofs of Proximity* (ICALP 2018)；Amos Fiat & Adi Shamir (CRYPTO 1986)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。
