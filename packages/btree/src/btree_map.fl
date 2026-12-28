@@ -37,7 +37,9 @@ where
 {
     pub spec fn all_buffers(*self) -> MemoryView = union_view(self.nodes.buffer(), self.free_nodes.buffer());
     pub spec fn live_buffers(*self) -> MemoryView = union_view(self.nodes.live_view(), self.free_nodes.live_view());
-    pub spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.all_buffers(), allocator);
+    pub spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, union_view(self.all_buffers(), self.live_buffers()), allocator)
+    }
 
     pub fn with_default_order() -> Self {
         BTreeMap<K, V, .A = A, .allocator = alloc> {
@@ -111,10 +113,13 @@ where
         self
             .nodes
             .replace(id, Node<K, V, .A = A, .allocator = alloc>.empty_leaf())
-            .unwrap_or_else(|| Node<K, V, .A = A, .allocator = alloc>.empty_leaf())
+            .expect("valid node index")
     }
 
-    fn put_node(*self, id: usize, node: Node<K, V, .A = A, .allocator = alloc>) {
+    fn put_node(*self, id: usize, node: Node<K, V, .A = A, .allocator = alloc>)
+    where
+        outcomes realloc_effect(self.nodes, self.nodes.at_view(id), alloc) and modify(node'cell),
+    {
         let _ = self.nodes.set(id, node);
     }
 
@@ -187,47 +192,51 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes modify(self, key, f'cell, .external) and kill(self.nodes.buffer(), .external) and system(),
+        requires nonescaping_args(f),
+        outcomes modify(self, key, f'cell) and system() and
+            f(self.nodes.elements().entries.elements().value)'call_outcomes and f'drop_outcomes,
     {
         let (node_id, entry_idx) = self.locate_key(key) match {
             p? => p,
             null => return null,
         }
-        let np = self.nodes.get_ref(node_id)?;
-        let ep = np.entries.get_ref(entry_idx)?;
-        f(ep.value)
+        let np? = self.nodes.get_ref(node_id) else { return null; }
+        if np.entries.get_ref(entry_idx) is ep? do {
+            let value = ep.value;
+            return f(value);
+        }
+        null
     }
 
     -- ── Insert with top-down node splitting ────────────────────────────────
     fn split_child_raw(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, child_idx: usize) -> !AllocErr void
     where
         requires separated(self, parent),
+        outcomes self.mutate_effect(alloc) and parent.mutate_effect(alloc),
     {
         let t = self.min_degree.*;
         let full_id = parent.children.get(child_idx).ok_or(AllocErr.InvalidLayout)!;
-        var left = self.take_node(full_id);
-        var right = Node<K, V, .A = A, .allocator = alloc>.new_node(left.is_leaf);
-
-        -- Move upper half entries [t .. 2*t - 1) into `right` with zero temp Vec allocation.
-        move_tail_preserve_order(left.entries.ref, right.entries.ref, t - 1)!;
-
-        -- Pop median entry (was at index t - 1).
-        let median = left.entries.pop() match {
-            m? => m,
-            null => {
-                self.put_node(full_id, left);
-                return error AllocErr.InvalidLayout;
-            },
+        -- Prepare both destinations before moving a key. Reserving the
+        -- sibling slot can grow the directory, so reacquire the child by id.
+        let leaf = self.nodes.get_ref(full_id).ok_or(AllocErr.InvalidLayout)!.is_leaf.*;
+        parent.entries.try_reserve(1usize)!;
+        parent.children.try_reserve(1usize)!;
+        var sibling = Node<K, V, .A = A, .allocator = alloc>.new_node(leaf);
+        -- Non-root nodes keep room for a full merge, so deletion and
+        -- ordered leaf insertion can move entries without reallocating.
+        sibling.entries.try_reserve(self.max_keys_per_node())!;
+        if not leaf {
+            sibling.children.try_reserve(self.max_keys_per_node() + 1usize)!;
         }
-
-        -- If internal, move upper `t` children [t .. 2*t) into `right`.
-        if not left.is_leaf {
-            move_tail_preserve_order(left.children.ref, right.children.ref, t)!;
+        let right_id = self.alloc_node_raw(sibling)!;
+        let left = self.nodes.get_ref(full_id).ok_or(AllocErr.InvalidLayout)!;
+        let right = self.nodes.get_ref(right_id).ok_or(AllocErr.InvalidLayout)!;
+        move_tail_preserve_order(left.entries, right.entries, t - 1usize)!;
+        let median = left.entries.pop().ok_or(AllocErr.InvalidLayout)!;
+        if not leaf {
+            move_tail_preserve_order(left.children, right.children, t)!;
         }
-
-        self.put_node(full_id, left);
-        let right_id = self.alloc_node_raw(right)!;
-        vec_insert_at(parent.entries, child_idx, median)!;
+        return error AllocErr.InvalidLayout while not parent.insert_nonfull(child_idx, median);
         vec_insert_at(parent.children, child_idx + 1, right_id)!;
     }
 
@@ -245,6 +254,7 @@ where
 
         if self.root.* == NO_NODE {
             var root_node = Node<K, V, .A = A, .allocator = alloc>.new_node(true);
+            root_node.entries.try_reserve(max_keys)!;
             root_node.entries.push(Entry<K, V>.new(key, value))!;
             self.root.* = self.alloc_node_raw(root_node)!;
             self.len.* = 1;
@@ -261,6 +271,8 @@ where
 
             var new_root = Node<K, V, .A = A, .allocator = alloc>.new_node(false);
             new_root.children.push(root_id)!;
+            -- Both the sibling and new root must fit before the first move.
+            self.nodes.try_reserve(2usize.saturating_sub(self.free_nodes.len()))!;
             self.split_child_raw(new_root.ref, 0)!;
             self.root.* = self.alloc_node_raw(new_root)!;
         }
@@ -273,7 +285,8 @@ where
                 return self.replace_entry(cur_id, hit.index, Entry<K, V>.new(key, value));
             }
             if self.nodes[cur_id].is_leaf.* {
-                vec_insert_at(self.nodes[cur_id].entries, hit.index, Entry<K, V>.new(key, value))!;
+                let entry = Entry<K, V>.new(key, value);
+                return error AllocErr.InvalidLayout while not self.nodes[cur_id].insert_nonfull(hit.index, entry);
                 self.len.* += 1usize;
                 return null;
             }
@@ -305,7 +318,7 @@ where
     where
         requires separated(self.all_buffers(), key'reach),
         requires separated(self.all_buffers(), value'reach),
-        outcomes self.mutate_effect(alloc) and modify(key'cell, value'cell) and connect(key'cell, self) and connect(value'cell, self),
+        outcomes self.mutate_effect(alloc) and modify(key'cell, value'cell, key'reach, value'reach) and connect(key'cell, self) and connect(value'cell, self),
     {
         deliver_alloc<alloc>(self.insert_raw(key, value))
     }
@@ -314,58 +327,55 @@ where
     fn borrow_from_left(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
     where
         requires separated(self, parent),
+        outcomes self.mutate_effect(alloc) and parent.mutate_effect(alloc),
     {
         let left_id = parent.child_at(idx - 1);
         let child_id = parent.child_at(idx);
         return while left_id == NO_NODE or child_id == NO_NODE;
 
-        var left = self.take_node(left_id);
-        var child = self.take_node(child_id);
+        let left? = self.nodes.get_ref(left_id) else { return; }
+        let child? = self.nodes.get_ref(child_id) else { return; }
 
         if left.entries.pop() is moved_up? do {
             if parent.entries.replace(idx - 1, moved_up) is moved_down? do {
-                let _ = vec_insert_at(child.entries.ref, 0, moved_down);
+                std.panic.assert(child.insert_nonfull(0usize, moved_down));
             }
         }
-        if not left.is_leaf {
+        if not left.is_leaf.* {
             if left.children.pop() is moved_child? do {
-                let _ = vec_insert_at(child.children.ref, 0, moved_child);
+                let _ = vec_insert_at(child.children, 0, moved_child);
             }
         }
-
-        self.put_node(left_id, left);
-        self.put_node(child_id, child);
     }
 
     fn borrow_from_right(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
     where
         requires separated(self, parent),
+        outcomes self.mutate_effect(alloc) and parent.mutate_effect(alloc),
     {
         let child_id = parent.child_at(idx);
         let right_id = parent.child_at(idx + 1);
         return while child_id == NO_NODE or right_id == NO_NODE;
 
-        var child = self.take_node(child_id);
-        var right = self.take_node(right_id);
+        let child? = self.nodes.get_ref(child_id) else { return; }
+        let right? = self.nodes.get_ref(right_id) else { return; }
 
-        if vec_remove_at(right.entries.ref, 0) is moved_up? do {
+        if vec_remove_at(right.entries, 0) is moved_up? do {
             if parent.entries.replace(idx, moved_up) is moved_down? do {
                 let _ = child.entries.push(moved_down);
             }
         }
-        if not right.is_leaf {
-            if vec_remove_at(right.children.ref, 0) is moved_child? do {
+        if not right.is_leaf.* {
+            if vec_remove_at(right.children, 0) is moved_child? do {
                 let _ = child.children.push(moved_child);
             }
         }
-
-        self.put_node(child_id, child);
-        self.put_node(right_id, right);
     }
 
     fn merge_children(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
     where
         requires separated(self, parent),
+        outcomes self.mutate_effect(alloc) and parent.mutate_effect(alloc),
     {
         let left_id = parent.child_at(idx);
         return while left_id == NO_NODE;
@@ -378,22 +388,22 @@ where
             null => return,
         }
 
-        var left = self.take_node(left_id);
-        var right = self.take_node(right_id);
+        let left? = self.nodes.get_ref(left_id) else { return; }
+        let right? = self.nodes.get_ref(right_id) else { return; }
 
         let _ = left.entries.push(sep);
-        let _ = left.entries.append(right.entries.ref);
-        if not left.is_leaf {
-            let _ = left.children.append(right.children.ref);
+        let _ = left.entries.append(right.entries);
+        if not left.is_leaf.* {
+            let _ = left.children.append(right.children);
         }
 
-        self.put_node(left_id, left);
         self.retire_node(right_id);
     }
 
     fn ensure_child_has_t_keys(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize) -> usize
     where
         requires separated(self, parent),
+        outcomes self.mutate_effect(alloc) and parent.mutate_effect(alloc),
     {
         let t = self.min_degree.*;
         let child_id = parent.child_at(idx);
@@ -489,8 +499,8 @@ where
         var removed: ?V = null;
 
         while cur_id != NO_NODE {
+            let hit = node_binary_search(self.nodes[cur_id], key);
             var node = self.take_node(cur_id);
-            let hit = node_binary_search(node.ref, key);
             if not hit.found {
                 if node.is_leaf {
                     self.put_node(cur_id, node);
@@ -547,8 +557,9 @@ where
             null => return null,
         }
         self.len.* = self.len.* - 1;
+        let pair = entry.into_pair();
         self.shrink_root_if_empty();
-        entry.into_pair()
+        pair
     }
 
     pub fn pop_max(*self) -> ?Tuple<K, V>
@@ -562,8 +573,9 @@ where
             null => return null,
         }
         self.len.* = self.len.* - 1;
+        let pair = entry.into_pair();
         self.shrink_root_if_empty();
-        entry.into_pair()
+        pair
     }
 
     pub fn clear(*self)
@@ -595,7 +607,10 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
-        outcomes modify(self, f'cell, .external) and kill(self.nodes.buffer(), .external) and system(),
+        requires separated(f'reach, self.nodes.buffer()),
+        requires nonescaping_args(f),
+        outcomes modify(self, f'cell) and system() and
+            f(self.nodes.elements().entries.elements().key, self.nodes.elements().entries.elements().value)'call_outcomes and f'drop_outcomes,
     {
         return while self.root.* == NO_NODE;
         var node_stack = Array<usize, 64>.from_repeat(0usize);
@@ -614,12 +629,11 @@ where
                 sp = sp - 1;
                 continue;
             }
-            var node = self.take_node(nid);
-            let entries_slice = node.entries.as_slice();
-            if entries_slice.get_ref(idx) is ep? do {
-                f(ep.key, ep.value);
+            if np.entries.get_ref(idx) is ep? do {
+                let key = ep.key;
+                let value = ep.value;
+                f(key, value);
             }
-            self.put_node(nid, node);
             let next_idx = idx + 1;
             if idx_stack.get_ref(top) is p? do {
                 p.* = next_idx;
@@ -637,7 +651,7 @@ where
         for i in 1usize..k_len {
             let a? = entries.get_ref(i - 1) else { return false; }
             let b? = entries.get_ref(i) else { return false; }
-            return false while not K.lt(a.key, b.key);
+            return false while not K.as(Ord).lt(a.key, b.key);
         }
         true
     }
@@ -751,6 +765,7 @@ where
     where
         requires separated(out, lo),
         requires separated(out, hi),
+        outcomes modify(self, lo, hi) and out.grow_effect(alloc),
     {
         return while node_id == NO_NODE;
         let np? = self.nodes.get_ref(node_id) else { return; }
@@ -764,7 +779,7 @@ where
             let ep? = current.entries.get_ref(i) else { break; }
             let k_val = ep.key.*;
             return while not key_within_upper(k_val.ref, hi, inclusive_end);
-            if not K.lt(k_val.ref, lo) {
+            if not K.as(Ord).lt(k_val.ref, lo) {
                 out.push(k_val)!;
             }
             i = i + 1;
@@ -821,7 +836,12 @@ where
         hi: *K,
         inclusive_end: bool,
         out: *Vec<KeyValue<K, V>, .A = A, .allocator = alloc>,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        requires separated(out, lo),
+        requires separated(out, hi),
+        outcomes modify(self, lo, hi) and out.grow_effect(alloc),
+    {
         return while node_id == NO_NODE;
         let np? = self.nodes.get_ref(node_id) else { return; }
         let (is_leaf, count, start_i) = (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index);
@@ -835,7 +855,7 @@ where
             let kv = KeyValue<K, V>.new(ep.key.*, ep.value.*);
             let k_val = kv.key();
             return while not key_within_upper(k_val.ref, hi, inclusive_end);
-            if not K.lt(k_val.ref, lo) {
+            if not K.as(Ord).lt(k_val.ref, lo) {
                 out.push(kv)!;
             }
             i = i + 1;

@@ -326,6 +326,42 @@ test btree_affine_drop_strings {
     check(map.with_ref(k15.ref, |sp| sp.equals_str("value-mut")) matches true?);
 }
 
+test btree_affine_median_rotates_through_left_sibling {
+    var map = BTreeMap<i64, String>.new(.min_degree = 2)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    -- Splitting [2, 3, 4] promotes 3, then inserting 1 fills the left child.
+    let four = 4i64;
+    let three = 3i64;
+    let two = 2i64;
+    let one = 1i64;
+    check(map.insert(four, String.from_str("four")) matches null);
+    check(map.insert(three, String.from_str("three")) matches null);
+    check(map.insert(two, String.from_str("two")) matches null);
+    check(map.insert(one, String.from_str("one")) matches null);
+    check(map.height() == 2);
+    check(map.verify_invariants());
+
+    -- Removing 4 first promotes 2 from the left and moves 3 down to the right.
+    let removed = map.remove(four.ref).expect("rightmost value");
+    check(removed.equals_str("four"));
+    check(map.verify_invariants());
+    check(map.with_ref(two.ref, |sp| sp.equals_str("two")) matches true?);
+    check(map.with_ref(three.ref, |sp| sp.equals_str("three")) matches true?);
+
+    -- Both children now hold one entry, so the next deletion merges the root.
+    let first = map.remove(one.ref).expect("leftmost value");
+    check(first.equals_str("one"));
+    check(map.height() == 1);
+    check(map.len() == 2);
+    check(map.verify_invariants());
+    check(map.with_ref(two.ref, |sp| sp.equals_str("two")) matches true?);
+    check(map.with_ref(three.ref, |sp| sp.equals_str("three")) matches true?);
+}
+
 test btree_set_and_custom_arena_allocator {
     -- Default allocator BTreeSet
     var set = BTreeSet<i64>.new(.min_degree = 3)! {

@@ -131,6 +131,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, union_view(self.entries.storage_view(), self.children.storage_view()), allocator)
+    }
+
     pub fn new_node(is_leaf: bool) -> Self {
         Node<
             K,
@@ -145,6 +149,20 @@ where
 
     pub fn empty_leaf() -> Self {
         Self.new_node(true)
+    }
+
+    -- Every destination reserves enough space before the first ownership
+    -- transfer. Rotate only the initialized suffix, keeping the buffer stable.
+    pub fn insert_nonfull(*self, index: usize, entry: Entry<K, V>) -> bool
+    where
+        outcomes modify(self.entries, .heap) and system()
+            and kill(self.entries.sub_view(index, self.entries.length())),
+    {
+        return false while index > self.entries.len();
+        return false while self.entries.push_within_capacity(entry).is_some();
+        let suffix = self.entries.as_slice().subslice_from(index).expect("valid insertion index");
+        suffix.rotate_right(1usize);
+        true
     }
 
     pub fn child_at(*self, idx: usize) -> usize {
@@ -166,6 +184,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(node, needle) and system(),
 {
     var lo: usize = 0;
     var hi = node.entries.len();
