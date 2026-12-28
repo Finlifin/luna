@@ -534,6 +534,9 @@ bitflags! {
         const ABI_WIN64 = 1 << 31;
         const ABI_SYSV64 = 1 << 32;
         const ABI_VARIADIC = 1 << 33;
+        /// The complete return view is a single, unprojected formal.
+        /// Reach(slot, []) alone can summarize a wider target union.
+        const SOLE_PARAMETER_REACH = 1 << 34;
     }
 }
 

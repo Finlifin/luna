@@ -538,6 +538,70 @@ fn literal() {
 }
 
 #[test]
+fn range_borrows_follow_immutable_copies_and_explicit_descriptor_reach() {
+    let dir = fresh_temp_dir("loaded-range-separation");
+    let base = r#"use std.prelude.*;
+fn raw(src: *u8, dst: *u8) where requires separated(src, dst) {}
+fn sink(src: str, dst: *u8) where requires separated(src, dst) {}
+"#;
+    let valid = r#"
+fn copied(text: str, dst: *u8)
+where requires separated(text, dst)
+{
+    let s = text;
+    if s.byte_length() != 0u64 {
+        unsafe { raw(s.ptr(), dst); }
+    }
+}
+fn loaded(text: *str, dst: *u8)
+where
+    requires separated(text, dst),
+    requires separated(text.*'reach, dst),
+{
+    let s = text.*;
+    sink(s, dst);
+    if s.byte_length() != 0u64 {
+        unsafe { raw(s.ptr(), dst); }
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "valid", &format!("{base}{valid}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "slot_only",
+            "fn bad(text: *str, dst: *u8) where requires separated(text, dst) { let s = text.*; unsafe { raw(s.ptr(), dst); } }",
+        ),
+        (
+            "wrong_receiver",
+            "fn bad(text: *str, dst: *u8, other: *u8) where requires separated(text.*'reach, other) { sink(text.*, dst); }",
+        ),
+        (
+            "replaced_descriptor",
+            "fn bad(text: *str, other: str, dst: *u8) where requires separated(text.*'reach, dst) { text.* = other; sink(text.*, dst); }",
+        ),
+        (
+            "extra_result_region",
+            "fn choose(text: str) -> &text &.external *u8 { unsafe { text.ptr() } } fn bad(text: str, dst: *u8) where requires separated(text, dst) { raw(choose(text), dst); }",
+        ),
+        (
+            "loaded_extra_result_region",
+            "fn choose(text: str) -> &text &.global *u8 { unsafe { text.ptr() } } fn bad(text: *str, dst: *u8) where requires separated(text.*'reach, dst) { raw(choose(text.*), dst); }",
+        ),
+        (
+            "copied_pointer_element",
+            "fn bad(text: Slice<*u8>, dst: *u8) where requires separated(text, dst) { let s = text; raw(s[0usize].*, dst); }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn carried_local_allocation_preserves_the_provenance_of_its_elements() {
     let dir = fresh_temp_dir("carried-buffer-elements");
     let independent = r#"use std.prelude.*;

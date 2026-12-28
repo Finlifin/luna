@@ -2306,6 +2306,9 @@ struct MemoryVerifier<'a, 'fcu> {
     // A range's own storage and the dependencies of its elements have
     // distinct proofs. Only an explicit reach precondition covers a load.
     separate_carried_ranges: FxHashSet<(RangeView, u32)>,
+    // The range carried by the descriptor loaded at *slot. Neither
+    // the slot itself nor a pointer stored in its elements is this range.
+    separate_loaded_ranges: FxHashSet<(RangeView, u32)>,
     value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -16638,52 +16641,146 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Follow only exact, unchanged copies. A view read through a
+    // field, element or mutable binding needs its own evidence.
+    fn range_input(&self, state: &TwoGraphState, mut expr: ExprId) -> Option<ExprId> {
+        for _ in 0..24 {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                return None;
+            }
+            let next = match self.body.expr_view(expr) {
+                ExprView::CallPrep { result, .. }
+                | ExprView::UnsafeScope(result)
+                | ExprView::Block { result, .. } => result,
+                ExprView::Local(local)
+                    if local.index() >= self.body.header.param_count as usize =>
+                {
+                    let node = &state.nodes[state.local_nodes[local.index()].0 as usize];
+                    if self.body.locals[local.index()]
+                        .flags
+                        .contains(body_ir::LocalFlags::MUTABLE)
+                        || node.generation != 0
+                        || node.layout_epoch != 0
+                        || node.rebind_generation != 0
+                        || node.decl_expr.is_none()
+                    {
+                        return None;
+                    }
+                    let ExprView::Let { binding, value } = self.body.expr_view(node.decl_expr)
+                    else {
+                        return None;
+                    };
+                    if binding != local {
+                        return None;
+                    }
+                    value
+                }
+                _ => return Some(expr),
+            };
+            if next.is_none() || self.body.ty(next) != self.body.ty(expr) {
+                return None;
+            }
+            expr = next;
+        }
+        None
+    }
+
     /// A declared pointer into the range is distinct from an arbitrary
     /// pointer loaded from one of its elements. Only a direct source with
     /// non-carrying elements can provide this evidence.
-    fn direct_range_borrow(&mut self, mut expr: ExprId, source: u32) -> bool {
-        let Some(element) = self.separation_source(source) else {
-            return false;
-        };
+    fn range_borrow_input(
+        &mut self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        element: TermId,
+    ) -> Option<ExprId> {
         if element == TermId::ANY_TYPE
             || type_may_carry_view(self.pt.fcu, element, &self.view_protocol_traits)
         {
+            return None;
+        }
+        let expr = self.range_input(state, expr)?;
+        let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
+            self.body.expr_view(expr)
+        else {
+            return None;
+        };
+        let args = view_call_args(self.body, expr);
+        let &[(0, arg)] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(self.pt.fcu.pool.view(self.body.ty(expr).core),
+            semantic_pool::TermData::Pointer(t) if t == element)
+        {
+            return None;
+        }
+        let decl = extract_direct_callee_decl(self.body, callee)?;
+        let sig = self.provider.resolve_decl_sig(self.pt, decl)?;
+        if !sig.attrs.contains(fcu::DeclAttrBits::SOLE_PARAMETER_REACH) {
+            return None;
+        }
+        if !SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+            .any(|g| matches!(g, SignatureGuarantee::Reach(0, [])))
+        {
+            return None;
+        }
+        self.range_input(state, arg)
+    }
+
+    fn direct_range_borrow(&mut self, state: &TwoGraphState, expr: ExprId, source: u32) -> bool {
+        let Some(element) = self.separation_source(source) else {
+            return false;
+        };
+        self.range_borrow_input(state, expr, element).is_some_and(
+            |arg| matches!(self.body.expr_view(arg), ExprView::Local(slot) if slot.0 == source),
+        )
+    }
+
+    // A source.*'reach precondition applies to a borrow of that exact
+    // range. Recheck the entry load against writes on either path.
+    fn forwards_loaded_range(
+        &mut self,
+        state: &TwoGraphState,
+        source: u32,
+        expr: ExprId,
+        owner: u32,
+    ) -> bool {
+        let Some(param) = self.body.locals.get(source as usize) else {
+            return false;
+        };
+        let semantic_pool::TermData::Pointer(ty) = self.pt.fcu.pool.view(param.ty.core) else {
+            return false;
+        };
+        let Some(element) = self.separation_element(ty) else {
+            return false;
+        };
+        let input = if self.body.ty(expr).core == ty {
+            self.range_input(state, expr)
+        } else {
+            self.range_borrow_input(state, expr, element)
+        };
+        let Some(input) = input else {
+            return false;
+        };
+        let ExprView::ReadPtr(ptr) = self.body.expr_view(input) else {
+            return false;
+        };
+        if !matches!(self.body.expr_view(ptr), ExprView::Local(slot) if slot.0 == source) {
             return false;
         }
-        for _ in 0..16 {
-            if expr.is_none() || expr.index() >= self.body.node_count() {
-                return false;
-            }
-            match self.body.expr_view(expr) {
-                ExprView::CallPrep { result, .. } | ExprView::UnsafeScope(result) => expr = result,
-                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
-                    let args = view_call_args(self.body, expr);
-                    let &[(0, arg)] = args.as_slice() else {
-                        return false;
-                    };
-                    if !matches!(self.body.expr_view(arg), ExprView::Local(slot) if slot.0 == source)
-                        || !matches!(self.pt.fcu.pool.view(self.body.ty(expr).core),
-                            semantic_pool::TermData::Pointer(t) if t == element)
-                    {
-                        return false;
-                    }
-                    let Some(decl) = extract_direct_callee_decl(self.body, callee) else {
-                        return false;
-                    };
-                    return self
-                        .provider
-                        .resolve_decl_sig(self.pt, decl)
-                        .is_some_and(|sig| {
-                            SignatureGuarantee::decode(
-                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
-                            )
-                            .any(|g| matches!(g, SignatureGuarantee::Reach(0, [])))
-                        });
-                }
-                _ => return false,
-            }
-        }
-        false
+        let loaded = SeparationOperand {
+            slot: source as u16,
+            carried: true,
+            allocation: None,
+            loads: smallvec::smallvec![Projection::Whole],
+        };
+        let output = SeparationOperand {
+            slot: owner as u16,
+            carried: false,
+            allocation: None,
+            loads: SmallVec::new(),
+        };
+        self.stable_separation_loads(state, [&loaded, &output])
     }
 
     // A by-value formal has local storage for its descriptor. Its
@@ -16744,6 +16841,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// the caller's exact declarations, including its actual receiver path.
     fn forwarded_range_separated(
         &mut self,
+        state: &TwoGraphState,
         c: SeparatedCallContext,
         a: u32,
         left: &ViewDep,
@@ -16796,6 +16894,45 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let explicit = [c.arg_a_expr, c.arg_b_expr]
             .iter()
             .all(|e| e.is_some() && e.index() < self.body.node_count());
+        if explicit && !c.carried_a && !c.carried_b && !self.separate_loaded_ranges.is_empty() {
+            for (slot, view, input, formal, out, dest, out_formal) in [
+                (a, left, c.arg_a_expr, c.param_a, b, right, c.param_b),
+                (b, right, c.arg_b_expr, c.param_b, a, left, c.param_a),
+            ] {
+                if view.from_connect
+                    || view.env_witness
+                    || view.abstract_view.is_some()
+                    || view.rebind_generation.is_some()
+                    || !matches!(view.field, Projection::Whole | Projection::DerefValue)
+                    || dest.loaded_ptr
+                    || dest.indirect_deref
+                    || dest.field_aliased
+                    || dest.from_connect
+                    || dest.interior_generation.is_some()
+                    || !self.forwards_loaded_range(state, slot, input, out)
+                {
+                    continue;
+                }
+                return Some(self.check_required_regions(
+                    c.callee,
+                    formal,
+                    out_formal,
+                    false,
+                    RangeSource::Direct,
+                    |verifier, path, nested| {
+                        nested.is_none()
+                            && verifier.separate_loaded_ranges.contains(&(
+                                RangeView {
+                                    slot: out,
+                                    path: dest.field.project(&path.path),
+                                    target: path.target,
+                                },
+                                slot,
+                            ))
+                    },
+                ));
+            }
+        }
         let owned = |dep: &ViewDep| {
             dep.buffer_depth == 1
                 && dep.interior_generation.is_some()
@@ -16864,6 +17001,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 && range.field == Projection::Whole
                 && !range.field_aliased
                 && self.direct_range_borrow(
+                    state,
                     if source == a {
                         c.arg_a_expr
                     } else {
@@ -18144,7 +18282,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     if let Some((a, b)) = slots
                         && a != b
-                        && self.forwarded_range_separated(c, a, ld, b, rd) == Some(true)
+                        && self.forwarded_range_separated(state, c, a, ld, b, rd) == Some(true)
                     {
                         continue;
                     }
@@ -18355,8 +18493,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     && !rd.field_aliased
                                     && !ld.field.is_deref_value()
                                     && !rd.field.is_deref_value();
-                            let exact = call_ctx
-                                .and_then(|c| self.forwarded_range_separated(c, a, ld, b, rd));
+                            let exact = call_ctx.and_then(|c| {
+                                self.forwarded_range_separated(state, c, a, ld, b, rd)
+                            });
                             if exact.unwrap_or_else(|| {
                                 both_buffer_direct
                                     || (both_direct
@@ -19224,6 +19363,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
         let carried = self.carried_view_operand(view);
+        if let Some(value) = carried
+            && let ExprView::ReadPtr(ptr) = self.body.expr_view(value)
+            && let ExprView::Local(source) = self.body.expr_view(ptr)
+            && source.index() < self.body.header.param_count as usize
+            && !has_owned_storage(self.pt.fcu, self.body.ty(value).core, 0)
+            && type_may_carry_view(
+                self.pt.fcu,
+                self.body.ty(value).core,
+                &self.view_protocol_traits,
+            )
+            && self.separation_element(self.body.ty(value).core).is_some()
+        {
+            let mut paths = Vec::new();
+            self.range_views(self.body, allocation, true, 0, &mut paths);
+            for path in paths {
+                self.separate_loaded_ranges.insert((path, source.0));
+            }
+            return;
+        }
         let view = carried.unwrap_or(view);
         let Some((q, Projection::Whole)) =
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
@@ -26148,6 +26306,7 @@ pub fn verify_memory_effects(
         separate_bases: FxHashSet::default(),
         separate_elements: FxHashSet::default(),
         separate_carried_ranges: FxHashSet::default(),
+        separate_loaded_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,

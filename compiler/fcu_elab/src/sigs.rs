@@ -1487,7 +1487,7 @@ fn elaborate_fn_sig_data(
             }
         }
     }
-    if let Some(ret_e) = fn_sig.return_ty {
+    let reach = if let Some(ret_e) = fn_sig.return_ty {
         collect_sig_return_reachability(
             exec,
             pt,
@@ -1499,7 +1499,12 @@ fn elaborate_fn_sig_data(
             trait_members,
             parent_trait,
             &mut guarantee_words,
-        );
+        )
+    } else {
+        ReturnReach::Implicit
+    };
+    if matches!(reach, ReturnReach::Parameter) {
+        attrs |= DeclAttrBits::SOLE_PARAMETER_REACH;
     }
     // Use the same resolved trait member for handwritten implementations and
     // deriver templates. Receiver input semantics cannot be added by an impl.
@@ -1547,6 +1552,9 @@ fn elaborate_fn_sig_data(
                     if !tr_sig.result_guarantees.is_empty() {
                         let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
                         if !has_own_reach {
+                            if matches!(reach, ReturnReach::Implicit) {
+                                attrs |= tr_sig.attrs & DeclAttrBits::SOLE_PARAMETER_REACH;
+                            }
                             for g in SignatureGuarantee::decode(words).filter(|g| is_reach(*g)) {
                                 g.encode(&mut guarantee_words);
                             }
@@ -14927,6 +14935,13 @@ fn collect_sig_return_reach_target_env(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReturnReach {
+    Implicit,
+    Parameter,
+    Other,
+}
+
 fn collect_sig_return_reachability(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -14938,7 +14953,7 @@ fn collect_sig_return_reachability(
     trait_members: &[DeclId],
     parent_trait: Option<DeclId>,
     out: &mut Vec<u32>,
-) {
+) -> ReturnReach {
     let root_env = SigSubstEnv::root(file, params, domains, clauses);
     // Chained and grouped qualifiers are both a single union. Inspect
     // all targets before granting any fact about a whole parameter.
@@ -14969,13 +14984,13 @@ fn collect_sig_return_reachability(
         && Some(decl) == pt.fcu.protocols.empty_view
     {
         SignatureGuarantee::ReachEmpty.encode(out);
-        return;
+        return ReturnReach::Other;
     }
 
     if targets.len() > 1
         && collect_allocation_union(exec, pt, &root_env, targets.iter().copied(), out).is_some()
     {
-        return;
+        return ReturnReach::Other;
     }
     for &t in &targets {
         if let Some((slot, view)) =
@@ -15008,6 +15023,27 @@ fn collect_sig_return_reachability(
             env_param_path_inner(exec, pt, &root_env, *target, SigPathMode::InlineSlot)
     {
         SignatureGuarantee::ReachSlot(slot, &path).encode(out);
+    }
+
+    // A projection, nested allocation, or opaque member of a union
+    // can contribute the very same Reach(slot, []) summary. Certify
+    // the whole source while we still have all the declared targets.
+    match targets.as_slice() {
+        [] => ReturnReach::Implicit,
+        [target]
+            if !target.is_none()
+                && matches!(
+                    &file.expr(*target).kind,
+                    OwnedExprKind::SelfValue
+                        | OwnedExprKind::ResolvedFnParam(..)
+                        | OwnedExprKind::ResolvedLocal(..)
+                        | OwnedExprKind::UnresolvedIdent(_)
+                )
+                && env_root_param(&root_env, *target).is_some() =>
+        {
+            ReturnReach::Parameter
+        }
+        _ => ReturnReach::Other,
     }
 }
 
