@@ -639,6 +639,35 @@ impl:intrinsics FlowLowerer {
             return self.emit_int_unary_bitop(rid, uop, ty, args[0usize].*, w, span, inst);
         }
         if op == .swap_bytes and not args.is_empty() {
+            if wide_integer(ty.term()) {
+                let word = self.ty_u64.*;
+                let lo = self.emit_mem_load(rid, args[0usize].*, 0i32, word, false, span, inst);
+                let hi = self.emit_mem_load(rid, args[0usize].*, 8i32, word, false, span, inst);
+                let aux = [5u32];
+                let new_lo =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .int_unary,
+                            word,
+                            [hi].as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                let new_hi =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .int_unary,
+                            word,
+                            [lo].as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                return self.wide_pair(rid, new_lo, new_hi, span, inst);
+            }
             let w = int_bit_width(ty.term()).unwrap_or(64u32);
             if w <= 8u32 {
                 return args[0usize].*;
@@ -682,8 +711,11 @@ impl:intrinsics FlowLowerer {
             } else {
                 if is_s { FlowCmpKind.sgt } else { FlowCmpKind.ugt }
             }
-            let cmp =
-                self.emit_scalar_cmp(rid, cc, self.ty_bool.*, args[0usize].*, args[1usize].*, span, inst);
+            let cmp = if wide_integer(ty.term()) {
+                self.wide_compare(rid, cc, args[0usize].*, args[1usize].*, span, inst)!
+            } else {
+                self.emit_scalar_cmp(rid, cc, self.ty_bool.*, args[0usize].*, args[1usize].*, span, inst)
+            }
             let t_rid = self.alloc_child_region(rid, .gamma);
             let f_rid = self.alloc_child_region(rid, .gamma);
             self.set_region_results(t_rid, [args[0usize].*].as_slice())!;
@@ -692,6 +724,39 @@ impl:intrinsics FlowLowerer {
             return FlowValId.out_at(gnid.raw_u32()).unwrap();
         }
         if op == .scalar_abs and not args.is_empty() {
+            if wide_integer(ty.term()) {
+                let zero = self.wide_literal(rid, 0u64, 0u64, span, inst);
+                let neg_cond = self.wide_compare(rid, FlowCmpKind.slt, args[0usize].*, zero, span, inst)!;
+                let t_rid = self.alloc_child_region(rid, .gamma);
+                let f_rid = self.alloc_child_region(rid, .gamma);
+                let neg_v =
+                    self
+                        .wide_binary(
+                            t_rid,
+                            FlowIntBinOp.int_sub,
+                            ty,
+                            zero,
+                            args[0usize].*,
+                            false,
+                            span,
+                            inst,
+                        )!;
+                self.set_region_results(t_rid, [neg_v].as_slice())!;
+                self.set_region_results(f_rid, [args[0usize].*].as_slice())!;
+                let gnid =
+                    self
+                        .emit_gamma_branch(
+                            rid,
+                            neg_cond,
+                            t_rid,
+                            f_rid,
+                            false,
+                            span,
+                            inst,
+                            .result_ty = ty,
+                        )!;
+                return FlowValId.out_at(gnid.raw_u32()).unwrap();
+            }
             let zero = self.emit_const_int(rid, ty, 0u64, span);
             let neg_cond =
                 self
@@ -1371,6 +1436,14 @@ impl:intrinsics FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> FlowValId {
+        if wide_integer(ty.term()) {
+            let word = self.ty_u64.*;
+            let lo = self.emit_mem_load(rid, val, 0i32, word, false, span, inst);
+            let hi = self.emit_mem_load(rid, val, 8i32, word, false, span, inst);
+            let new_lo = self.lower_intrinsic_reverse_bits(rid, hi, word, span, inst);
+            let new_hi = self.lower_intrinsic_reverse_bits(rid, lo, word, span, inst);
+            return self.wide_pair(rid, new_lo, new_hi, span, inst);
+        }
         let w = int_bit_width(ty.term()).unwrap_or(64u32);
         if w <= 1u32 {
             return val;
@@ -1438,8 +1511,28 @@ impl:intrinsics FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let w = int_bit_width(ty.term()).unwrap_or(64u32);
         let is_s = is_signed_int_term(ty.term());
+        if wide_integer(ty.term()) {
+            let bop = if is_add { FlowIntBinOp.int_add } else { FlowIntBinOp.int_sub }
+            let (low, high, overflow) = self.wide_add_sub(rid, bop, a, b, is_s, true, span, inst);
+            let sum = self.wide_pair(rid, low, high, span, inst);
+            let ovf = overflow.unwrap();
+            if not is_s {
+                let sat = if is_add {
+                    self.wide_literal(rid, u64.MAX, u64.MAX, span, inst)
+                } else {
+                    self.wide_literal(rid, 0u64, 0u64, span, inst)
+                }
+                return self.emit_scalar_select(rid, ovf, sat, sum, ty, span, inst);
+            }
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let res_neg = self.emit_scalar_cmp(rid, FlowCmpKind.slt, self.ty_bool.*, high, zero, span, inst);
+            let max_w = self.wide_literal(rid, u64.MAX, 0x7FFF_FFFF_FFFF_FFFFu64, span, inst);
+            let min_w = self.wide_literal(rid, 0u64, 0x8000_0000_0000_0000u64, span, inst);
+            let sat = self.emit_scalar_select(rid, res_neg, max_w, min_w, ty, span, inst)!;
+            return self.emit_scalar_select(rid, ovf, sat, sum, ty, span, inst);
+        }
+        let w = int_bit_width(ty.term()).unwrap_or(64u32);
         if not is_s {
             if is_add {
                 let max_u = if w >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(w) - 1u64 }
