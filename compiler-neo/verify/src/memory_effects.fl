@@ -40,7 +40,9 @@ fn with_projection(err: VerifyErr, mismatch: ?passes.CallEvidence) -> VerifyErr 
 }
 
 fn separation_arguments(body: *BodyIr, site: Call, f: Fact) -> ?passes.CallEvidence {
-    return null while f.place.root != .param or f.target.root != .param or f.place.ordinal == f.target.ordinal;
+    return null while f.place.root != .param
+        or f.target.root != .param
+        or f.place.ordinal == f.target.ordinal;
     let left = site.argument(body, f.place.ordinal.as(usize)).ok()?;
     let right = site.argument(body, f.target.ordinal.as(usize)).ok()?;
     passes.CallEvidence.separation { left: left, right: right }
@@ -271,11 +273,18 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
                 }
             }
         }
+        let target = if
+            not ctx.output.resources.interface.*
+                and p.root == .param
+                and p.indirect == 1u32
+                and p.projection.is_none()
+                and graph.projected_result(.register(value), p, .whole_element = true)
+        { Place.WHOLE_ELEMENT } else { Place.EXTERNAL }
         ctx
             .output
             .resources
             .record(
-                Fact { action: .returned, place: p },
+                Fact { action: .returned, place: p, target: target },
                 at,
                 .projected = graph.projected_result(.register(value), p),
                 .created = graph.origin(.register(value), p),
@@ -737,6 +746,32 @@ fn type_can_hold_views(
         }
     }
     false
+}
+
+-- Forward a complete optional payload only when the declared generic
+-- binder returned by value is the one stored in that exact argument.
+-- A callback or a second source keeps its own independent provenance.
+fn forwards_payload(fc: *Fcu, body: *BodyIr, site: Call, slot: u32) -> !VerifyErr bool {
+    let member? = site.callee else { return false; }
+    return true while declaration_forwards_payload(fc, member, slot)!;
+    let witness? = site.witness else { return false; }
+    let row? = body.witness_of(witness) else { return false; }
+    let implementation = row.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
+    }
+    let concrete? = calls.selected_member(fc, site, implementation) else { return false; }
+    concrete != member and (declaration_forwards_payload(fc, concrete, slot)!)
+}
+
+fn declaration_forwards_payload(fc: *Fcu, decl: DeclId, slot: u32) -> !VerifyErr bool {
+    let sig = Signature.declared(fc, decl)!;
+    let result? = sig.result else { return false; }
+    let callable? = sig.function else { return false; }
+    return false while not (fc.pool.tag_of(result) matches .bound or .bound_large or .rigid_type)
+        or slot >= fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    let formal = signatures.term(fc.pool, callable, 2usize + slot.as(usize))!;
+    fc.pool.tag_of(formal) == RawTermTag.optional and fc.pool.data_of(formal) == result.raw_u32()
 }
 
 fn callee_fn_signature(fc: *Fcu, body: *BodyIr, site: Call, d: *Draft) -> !VerifyErr ?TermId {
@@ -2387,7 +2422,21 @@ impl Analysis {
                 if quoted_pointer_target(self.fc.*, self.body.*, id, f.place, p) {
                     path.distinct_payload = true;
                 }
-                self.return_path(graph, id, path, 4u32, .elements = elements, .result_view = result_view)!;
+                var moved = elements;
+                if
+                    not moved
+                        and f.place.root == .param
+                        and f.place.depth == 0u32
+                        and f.place.projection.is_none()
+                        and builtin.math.bit_and(path.indirect, 1u32) != 0u32
+                        and path.field_from_end(0u32) == 0u32
+                {
+                    let input = site.argument(self.body.*, f.place.ordinal.as(usize))!;
+                    moved =
+                        graph.projected_result(.register(input), p, .whole_element = true)
+                            and (forwards_payload(self.fc.*, self.body.*, site, f.place.ordinal)!);
+                }
+                self.return_path(graph, id, path, 4u32, .elements = moved, .result_view = result_view)!;
                 continue;
             }
 
@@ -2821,8 +2870,8 @@ impl Analysis {
                     .output
                     .resources
                     .record(Fact { action: .system_event, place: Place.EXTERNAL }, id, .fc = self.fc.*)! {
-                        err => return error with_projection(err, mismatch),
-                    }
+                    err => return error with_projection(err, mismatch),
+                }
             }
 
             -- A dispatched interface method still has a declared signature.
@@ -3088,17 +3137,17 @@ impl Analysis {
                     fact,
                     pending.ref,
                     .inferred_connection = inferred_connection,
-                    .elements = d.transports_elements,
+                    .elements = d.transports_return(fact),
                     .result_view = result_view,
                     .callee_no_sync = behavior.flags.no_sync,
                 )! {
-                    err => {
-                        let via =
-                            call_projections
-                                .origin(expansions.as_slice(), i, self.body.*, site, self.output.scoped);
-                        return error with_projection(err, via);
-                    },
-                }
+                err => {
+                    let via =
+                        call_projections
+                            .origin(expansions.as_slice(), i, self.body.*, site, self.output.scoped);
+                    return error with_projection(err, via);
+                },
+            }
         }
 
         self.propagate_container_writes(graph, id, site, d.ref, pending.ref)!;

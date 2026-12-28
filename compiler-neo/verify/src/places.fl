@@ -124,6 +124,10 @@ impl Place {
     -- present in that environment. A real write never uses this marker.
     const DEFAULT_ENV_WRITE: Self = Self { root: .external, ordinal: 4u32 }
 
+    -- An inferred return with this target carries a complete element.
+    -- No target in an older certificate makes the same guarantee.
+    const WHOLE_ELEMENT: Self = Self { root: .external, ordinal: 5u32 }
+
     fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
         return error VerifyErr.CfgMalformed while idx.index() >= locals.len();
@@ -485,7 +489,9 @@ impl Fact {
             or (self.target.distinct_payload and not other.target.distinct_payload);
         return false while self.action != other.action or not self.place.covers(other.place);
         if self.action == .returned {
-            return true;
+            -- A less precise path, including a second return of a borrow,
+            -- must survive the join even if its origin is identical.
+            return self.target != Place.WHOLE_ELEMENT or other.target == Place.WHOLE_ELEMENT;
         }
         if
             self.action == .write

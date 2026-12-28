@@ -15880,3 +15880,144 @@ test witness_method_preserves_lexical_safety_of_both_signatures {
         }
     }
 }
+
+test private_element_requires_storage_identity_and_all_return_edges {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let site = ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 0u32 }
+    let allocation = root.project(0u32, site).unwrap().pointee(site).unwrap();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let u = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+
+    -- A published allocation view identifies the one buffer in Store<T>.
+    let store = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(store, [TermId.ty_usize, TermId.ty_usize].as_slice()));
+    let storage = make_nominal(fc, store, [t].as_slice());
+    let owner = fc.decls.add();
+    let member = fc.decls.add();
+    std.panic.assert(fc.decls.mark_spec(member));
+    set_fn_sig(fc, member, [ptr_of(fc, storage).core].as_slice(), TermId.ty_memory_view);
+    var view = Vec<u32>.new();
+    Fact { action: .returned, place: allocation, target: Place.ALLOC_ONLY_KILL }.encode(view.ref);
+    std.panic.assert(fc.decls.set_contract(member, view.as_slice()));
+    std.panic.assert(fc.decls.set_associated(owner, [member].as_slice()));
+    var index = ImplIndexBuilder.new();
+    let entry = ImplEntry {
+        impl_decl: owner,
+        trait_decl: store,
+        subject: storage,
+        phase: .runtime,
+        inherent: true,
+    }
+    std.panic.assert(index.add_for(pool, entry));
+    fc.impl_index.* = index.freeze();
+
+    -- An explicit generic return must come from a replacement of the
+    -- same storage. Neither an observer nor another binder qualifies.
+    let maybe = pool.alloc_term(RawTermTag.optional, t.raw_u32());
+    for i in 0usize..4usize {
+        let op = fc.decls.add(.exported = true);
+        let result = if i == 2usize { pool.alloc_term(RawTermTag.optional, u.raw_u32()) } else { maybe }
+        set_fn_sig(fc, op, [ptr_of(fc, storage).core].as_slice(), result);
+        var effects = Vec<u32>.new();
+        if i == 1usize {
+            Fact { action: .read, place: root }.encode(effects.ref);
+        } else {
+            Fact { action: .write, place: root }.encode(effects.ref);
+            let retired = if i == 3usize {
+                root.project(1u32, site).unwrap().pointee(site).unwrap()
+            } else {
+                allocation
+            }
+            Fact { action: .kill, place: retired }.encode(effects.ref);
+        }
+        std.panic.assert(fc.decls.set_contract(op, effects.as_slice()));
+        var declared = signatures.Signature.declared(fc, op).unwrap();
+        declared.declares_reach = true;
+        declared.returns.push(root.pointee(site).unwrap());
+        let bound = oracle.Draft.from_signature(fc, declared, op).unwrap();
+        std.panic.assert(bound.transports_elements == (i == 0usize));
+    }
+
+    for i in 0usize..2usize {
+        let op = fc.decls.add();
+        set_fn_sig(fc, op, [maybe].as_slice(), if i == 0usize { t } else { u });
+        let forwards = memory_effects.declaration_forwards_payload(fc, op, 0u32).unwrap();
+        std.panic.assert(forwards == (i == 0usize));
+    }
+
+    let item = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(item, [storage].as_slice()));
+    let elem = make_nominal(fc, item, [t].as_slice());
+    let other = make_nominal(fc, item, [u].as_slice());
+    let wrapper = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(wrapper, [ptr_of(fc, t).core].as_slice()));
+    let borrowed = make_nominal(fc, wrapper, [t].as_slice());
+    let buffer = make_nominal(fc, store, [elem].as_slice());
+    let table = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(table, [buffer].as_slice()));
+    let input = ptr_of(fc, make_nominal(fc, table, Slice<TermId>.empty())).core;
+    let caller = fc.decls.add(.exported = true);
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let other_pkg = luna_base.PackageId.new(1u16).unwrap();
+    std.panic.assert(fc.decls.set_source(caller, wave21a_source(pkg, 0u32, caller)));
+    let moved = Fact { action: .returned, place: allocation, target: Place.WHOLE_ELEMENT }
+    let plain = Fact { action: .returned, place: allocation }
+    let capture = Fact { action: .returned, place: Place { root: .env_param, ordinal: 0u32 } }
+    for i in 0usize..9usize {
+        let helper = fc.decls.add();
+        let origin = if i == 6usize { other_pkg } else { pkg }
+        std.panic.assert(fc.decls.set_source(helper, wave21a_source(origin, 1u32, helper)));
+        let result = if i == 2usize {
+            other
+        } else if i == 3usize {
+            borrowed
+        } else {
+            elem
+        }
+        set_fn_sig(fc, helper, [input].as_slice(), result);
+        var draft = oracle.Draft.seed();
+        draft.facts.push(if i == 1usize or i == 5usize { plain } else { moved });
+        if i == 7usize {
+            draft.facts.push(capture);
+        } else if i == 8usize {
+            draft.facts.push(Fact { action: .returned, place: root });
+        }
+        if i == 4usize or i == 5usize {
+            var branch = oracle.Draft.seed();
+            branch.facts.push(if i == 4usize { plain } else { moved });
+            let _ = draft.join(branch.ref);
+        }
+        var words = Vec<u32>.new();
+        for j in 0usize..draft.facts.len() {
+            draft.facts.get(j).unwrap().encode(words.ref);
+        }
+        var live = oracle.Oracle {}
+        let _ = live.indices.insert(helper, 0usize);
+        live.table.push(draft);
+        let inferred = live.resolve(fc, caller, helper).unwrap();
+        std.panic.assert(inferred.transports_elements == (i == 0usize));
+        std.panic.assert(inferred.transports_return(moved) == (i == 0usize or i == 7usize));
+        if i == 7usize {
+            std.panic.assert(not inferred.transports_return(capture));
+        }
+
+        var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        summary.contract_boundary = 0u8;
+        summary.reachability = ExtraSlice.new(0u32, words.len().as(u32)).unwrap();
+        var output = VerifyOutput {
+            summary: summary,
+            effect_members: Vec<u32>.new(),
+            extra_words: words,
+            cleanup_sites: Vec<CleanupSite>.new(),
+            drop_glue_roots: Vec<TermId>.new(),
+        }
+        publish_cert(fc, helper, output.ref);
+        var sealed = oracle.Oracle {}
+        let restored = sealed.resolve(fc, caller, helper).unwrap();
+        std.panic.assert(restored.transports_elements == inferred.transports_elements);
+        std.panic.assert(restored.transports_return(moved) == inferred.transports_return(moved));
+    }
+}

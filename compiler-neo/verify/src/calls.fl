@@ -130,6 +130,13 @@ fn ground_impl_callee(fc: *luna_fcu.Fcu, body: *BodyIr, site: Call) -> ?DeclId {
         _ => return null,
     }
     return null while not witness_is_ground(fc.pool, body, record);
+    selected_member(fc, site, impl_decl)
+}
+
+-- An already selected implementation fixes the relationship between
+-- its own binders, even if an actual type still has open arguments.
+-- Its effect bound remains the interface's until the witness is ground.
+fn selected_member(fc: *luna_fcu.Fcu, site: Call, impl_decl: DeclId) -> ?DeclId {
     let callee = site.callee?;
     if fc.decls.source(callee) is src? do {
         return callee while src.trait_impl == impl_decl;

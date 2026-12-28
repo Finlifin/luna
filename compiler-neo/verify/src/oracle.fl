@@ -91,12 +91,19 @@ struct Draft {
     parametric_returns: bool = false,
     empty_result: bool = false,
     transports_elements: bool = false,
+    mixed_elements: bool = false,
     renewed_results: Vec<Place> = Vec<Place>.new(),
     required_callbacks: Vec<callbacks.Requirement> = Vec<callbacks.Requirement>.new(),
     captured_params: Vec<u32> = Vec<u32>.new(),
 }
 
 impl Draft {
+    -- A complete element can coexist with unrelated callback captures.
+    -- Only a validated local summary can restore these per-origin facts.
+    fn transports_return(*self, fact: Fact) -> bool =
+        self.transports_elements.*
+            or (self.mixed_elements.* and fact.action == .returned and fact.target == Place.WHOLE_ELEMENT);
+
     fn seed() -> Self = Self { behavior: Behavior.identity() }
 
     fn join(*self, next: *Self) -> bool {
@@ -433,6 +440,22 @@ impl Draft {
                 resolved_sig.transports_elements = true;
             }
         }
+        if
+            d.declared_bound
+                and resolved_sig.declares_reach
+                and resolved_sig.views.is_empty()
+                and resolved_sig.returns.len() == 1usize
+                and resolved_sig.result.is_some()
+                and element_origins.is_generic_return(fc.pool, resolved_sig.result.unwrap())
+        {
+            let path = resolved_sig.returns.get(0usize).unwrap();
+            -- Only a checked replacement can move an element out. A
+            -- matching type on an observer is not an ownership proof.
+            resolved_sig.transports_elements =
+                d.replaces(path)
+                    and (element_origins
+                        .exact_storage_element(fc, resolved_sig.ref, path, .effects = d.facts.as_slice())!);
+        }
         d.add_returns(resolved_sig.ref);
 
         -- A closed result cannot transport an open type parameter.
@@ -563,11 +586,45 @@ impl Draft {
     -- An inferred helper can carry an opaque element through an optional
     -- or error result. Only restore that evidence when every inferred
     -- return is an actual element source of its unqualified signature.
-    fn restore_private_elements(*self, fc: *Fcu, sig: *Signature) -> !VerifyErr void {
+    fn restore_private_elements(
+        *self,
+        fc: *Fcu,
+        sig: *Signature,
+        caller: DeclId,
+        callee: DeclId,
+    ) -> !VerifyErr void {
         return while sig.declares_reach.*;
         let callable? = sig.function.* else { return; }
         let result = signatures.term(fc.pool, callable, 0usize)!;
-        return while not element_origins.is_generic_return(fc.pool, result);
+        if not element_origins.is_generic_return(fc.pool, result) {
+            -- An imported summary cannot supply evidence about the body
+            -- of a local helper, even if its physical paths coincide.
+            return while boundary(fc, callee) or not local_scope(fc, caller, callee);
+            -- A fallback may carry an independent captured environment.
+            -- Retain that origin as a borrow. A competing borrow of the
+            -- same storage invalidates the transfer even at a branch join.
+            var found = false;
+            var mixed = false;
+            for i in 0usize..self.facts.len() {
+                let fact = self.facts.get(i).unwrap();
+                continue while fact.action != .returned;
+                if fact.target != Place.WHOLE_ELEMENT {
+                    mixed = true;
+                    continue;
+                }
+                return while not (element_origins.exact_storage_element(fc, sig, fact.place)!);
+                for j in 0usize..self.facts.len() {
+                    let other = self.facts.get(j).unwrap();
+                    return while other.action == .returned
+                        and other.target != Place.WHOLE_ELEMENT
+                        and other.place.overlaps(fact.place);
+                }
+                found = true;
+            }
+            self.transports_elements.* = found and not mixed;
+            self.mixed_elements.* = found and mixed;
+            return;
+        }
         var sources = Vec<Place>.new();
         for i in 0usize..self.facts.len() {
             let fact = self.facts.get(i).unwrap();
@@ -629,12 +686,16 @@ struct Oracle {
 -- group; interface bodies run after the private publication barrier,
 -- and mounted `.flimg` images are already sealed before verification.
 fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
-    let a = fc.metadata(caller)! {
+    let _ = fc.metadata(caller)! {
         _ => return error VerifyErr.CfgMalformed,
     }
-    let b? = fc.decls.metadata(callee) else { return true; }
-    return true while boundary(fc, caller);
-    return false while fc.decls.metadata(caller).is_none();
+    return true while fc.decls.metadata(callee).is_none() or boundary(fc, caller);
+    local_scope(fc, caller, callee)
+}
+
+fn local_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> bool {
+    let a? = fc.decls.metadata(caller) else { return false; }
+    let b? = fc.decls.metadata(callee) else { return false; }
     if fc.decls.source(caller) is owner? do {
         if fc.decls.source(callee) is target? do {
             return owner.pkg == target.pkg;
@@ -697,7 +758,7 @@ impl Oracle {
             let item = self.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
-            d.restore_private_elements(fc, ct_sig.ref)!;
+            d.restore_private_elements(fc, ct_sig.ref, caller, id)!;
             d.collect_private_renewals();
             return d;
         }
@@ -749,17 +810,7 @@ impl Oracle {
                         d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
                         if s.contract_boundary == 0u8 and s.reachability.len() != 0u32 {
                             d.restore_projection(fc, id)!;
-                            let decl_sig = Signature.declared(fc, id)!;
-                            if not decl_sig.declares_reach {
-                                if decl_sig.function is callable? do {
-                                    let qualified = signatures.term(fc.pool, callable, 0usize)!;
-                                    let transported = element_origins.transport(fc, qualified, callable)!;
-                                    if not transported.is_empty() {
-                                        d.transports_elements = true;
-                                    }
-                                }
-                            }
-
+                            d.restore_private_elements(fc, ct_sig.ref, caller, id)!;
                             d.collect_private_renewals();
                         }
                         return d;

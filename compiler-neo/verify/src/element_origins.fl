@@ -352,6 +352,64 @@ fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: *Ve
     false
 }
 
+-- A generic operation may extract a value from storage even when
+-- its explicit result view is the whole contents of the descriptor.
+-- Identify the one declared allocation and its one payload type before
+-- instantiation. Shared type arguments alone cannot prove a transfer.
+fn exact_storage_element(
+    fc: *Fcu,
+    sig: *signatures.Signature,
+    path: Place,
+    .effects: ?Slice<places.Fact> = null,
+) -> !VerifyErr bool {
+    return false while path.root != .param
+        or path.indirect != 1u32
+        or path.field_from_end(0u32) != 0u32
+        or path.carried
+        or path.projection.is_some();
+    let callable? = sig.function.* else { return false; }
+    let result? = sig.result.* else { return false; }
+    let pool = fc.pool;
+    let n = pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    return false while path.ordinal >= n;
+    let formal = term(pool, callable, 2usize + path.ordinal.as(usize))!;
+    let owner? = signatures.project_place_type(fc, TypeRef.pure_core(formal), path) else { return false; }
+    return false while pool.tag_of(owner.core) != RawTermTag.nominal;
+    let allocations = alias_domain.declared_allocations(fc, owner.core)!;
+    return false while allocations.len() != 1usize;
+    if effects is facts? do {
+        -- A descriptor can contain other address-sized fields. A kill
+        -- through one of them cannot stand in for its declared buffer.
+        let at = ExprId.new(0u32).unwrap();
+        let base = path.prefix(path.depth - 1u32, at)!;
+        let storage = allocations.get(0usize).unwrap().rebase(base, at)!;
+        var retired = false;
+        for i in 0usize..facts.len() {
+            let event = facts[i].*;
+            if event.action == .kill and event.place == storage {
+                retired = true;
+                break;
+            }
+        }
+        return false while not retired;
+    }
+    let stored = fields(fc, owner.core)!;
+    return false while stored.is_empty();
+    for i in 0usize..stored.len() {
+        return false while not scalar(pool, stored.get(i).unwrap());
+    }
+    var args = Vec<TermId>.new();
+    var elems = Vec<TermId>.new();
+    return false while not alias_domain
+        .resolve_nominal_args(pool, owner.core, Slice<TermId>.empty(), args.ref)
+        or not alias_domain
+            .collect_buffer_elems(fc, null, owner.core, args.as_slice(), owner.env, elems.ref)
+        or elems.len() != 1usize;
+    let element = elems.get(0usize).unwrap();
+    element == result
+        or (pool.tag_of(result) == RawTermTag.optional and pool.data_of(result) == element.raw_u32())
+}
+
 fn is_generic_return(pool: *SemanticPool, term: TermId) -> bool {
     var cur = term;
     for _ in 0usize..16usize {
