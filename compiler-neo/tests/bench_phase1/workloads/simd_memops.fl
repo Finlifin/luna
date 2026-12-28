@@ -80,7 +80,17 @@ fn simd_fold_digest(bytes: Slice<u8>) -> u64 {
     var h = FNV_OFFSET;
     h = fnv_mix(h, acc_xor.reduce_xor().as(u64));
     h = fnv_mix(h, acc_sum.reduce_sum().as(u64));
-    h = fnv_mix(h, acc_xor.reduce_sum().as(u64));
+
+    -- The sum of per-lane XORs depends on SIMD width. Fold lanes with
+    -- the same byte offset modulo 16 before summing so the checksum
+    -- describes the input even when native vector widths differ.
+    let lanes = acc_xor.to_array();
+    var folded = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..N {
+        let offset = i % 16usize;
+        folded[offset].* = builtin.math.bit_xor(folded[offset].*, lanes[i].*);
+    }
+    h = fnv_mix(h, Simd<u8, 16usize>.from_array(folded).reduce_sum().as(u64));
     h
 }
 
