@@ -1333,3 +1333,35 @@ pub fn main() -> i32 { inspect() }
         42
     );
 }
+
+#[test]
+fn ordinary_generic_inputs_preserve_distinct_local_identities() {
+    let src = r#"
+struct Packet where quote origin: lift *u32 {
+    value: u32,
+}
+
+fn compare(a: T, b: U) -> bool where T, U {
+    T == U
+}
+
+fn forward(a: T, b: U) -> bool where T, U {
+    compare(b, a)
+}
+
+fn main() -> i32 {
+    let x = 7u32;
+    let y = 7u32;
+    let a = Packet<x.ref> { value: 1u32 }
+    let b = Packet<y.ref> { value: 1u32 }
+    let c = Packet<x.ref> { value: 2u32 }
+    if not compare(a, c) { return 1i32; }
+    if compare(Packet<x.ref> { value: 1u32 }, b) { return 2i32; }
+    if forward(Packet<y.ref> { value: 3u32 }, Packet<x.ref> { value: 4u32 }) {
+        return 3i32;
+    }
+    0i32
+}
+"#;
+    assert_runs_same_at_o0_and_o2("ordinary_generic_input_identity", src, 0);
+}

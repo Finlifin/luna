@@ -19812,6 +19812,19 @@ fn finish_decl_call_with_carried_env(
 
     // Clause arguments belong on `FunctionInstance`; `comptime` ordinary parameter values and
     // dependent/variadic argument types are forwarded in exact parameter order by `fcu_iir`.
+    // Ordinary generic functions have no open-instance key. Their
+    // arguments still need the same shared identity scope before only
+    // the cores are stored on FunctionInstance. Carry the resulting
+    // atoms in exactly that order at the call site.
+    if !should_open_specialize && frozen_decl_inputs.iter().any(|t| !t.env.is_empty()) {
+        let mut scope = semantic_pool::OpenInstanceCanonicalizer::new(elab.pool(), elab.tid());
+        let cores: SmallVec<[TermId; 8]> = frozen_decl_inputs
+            .iter()
+            .map(|&arg| scope.canon_type_ref(arg))
+            .collect();
+        call_env = scope.call_site_env();
+        canonical_inputs = Some(elab.pool().alloc_term_slice(elab.tid(), &cores));
+    }
     // Different TypeRefs have independent hole numbers. Use the open
     // instance's common numbering so two Hole(0)s alias only when their
     // runtime atoms actually agree.
