@@ -3734,7 +3734,19 @@ impl:calls FlowLowerer {
             .return_op(maybe_val) => {
                 var val_opt: ?FlowValId = null;
                 if maybe_val is rv? do {
-                    val_opt = self.lower_inst(rid, rv)!;
+                    let val = self.lower_inst(rid, rv)!;
+                    if self.active_loop_guard_slot_for(rv) is active_slot? do {
+                        let active_v =
+                            self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                        let do_rid = self.alloc_child_region(rid, .gamma);
+                        let skip_rid = self.alloc_child_region(rid, .gamma);
+                        self.clear_move_flag(do_rid, rv, val_span, cl.value);
+                        self.emit_cleanup_drops(do_rid, cl.drops)!;
+                        let _ = self.finish_return_expr(do_rid, val, val_span, cl.value)!;
+                        let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, cl.value)!;
+                        return self.emit_const_unit(rid, span);
+                    }
+                    val_opt = val;
                     self.clear_move_flag(rid, rv, val_span, cl.value);
                 }
                 self.emit_cleanup_drops(rid, cl.drops)!;
@@ -3743,7 +3755,19 @@ impl:calls FlowLowerer {
             .break_op(lv) => {
                 var val_opt: ?FlowValId = null;
                 if lv.result is rv? do {
-                    val_opt = self.lower_inst(rid, rv)!;
+                    let val = self.lower_inst(rid, rv)!;
+                    if self.active_loop_guard_slot_for(rv) is active_slot? do {
+                        let active_v =
+                            self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                        let do_rid = self.alloc_child_region(rid, .gamma);
+                        let skip_rid = self.alloc_child_region(rid, .gamma);
+                        self.clear_move_flag(do_rid, rv, val_span, cl.value);
+                        self.emit_cleanup_drops(do_rid, cl.drops)!;
+                        let _ = self.finish_break_expr(do_rid, lv, val, val_ty, val_span, cl.value)!;
+                        let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, cl.value)!;
+                        return self.emit_const_unit(rid, span);
+                    }
+                    val_opt = val;
                     self.clear_move_flag(rid, rv, val_span, cl.value);
                 }
                 self.emit_cleanup_drops(rid, cl.drops)!;
@@ -3755,6 +3779,22 @@ impl:calls FlowLowerer {
             },
             .assign_local(st) => {
                 let rhs = self.lower_inst(rid, st.value)!;
+                if self.active_loop_guard_slot_for(st.value) is active_slot? do {
+                    let active_v =
+                        self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                    let do_rid = self.alloc_child_region(rid, .gamma);
+                    let skip_rid = self.alloc_child_region(rid, .gamma);
+                    self.clear_move_flag(do_rid, st.value, val_span, cl.value);
+                    self.emit_cleanup_drops(do_rid, cl.drops)!;
+                    let _ = self.finish_local_write(do_rid, st, rhs, val_ty, val_span, cl.value);
+                    let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, cl.value)!;
+                    let idx = st.target.index();
+                    return if idx < self.needs_slot.len() and self.needs_slot.get(idx).unwrap() {
+                        self.emit_const_unit(rid, span)
+                    } else {
+                        rhs
+                    }
+                }
                 self.clear_move_flag(rid, st.value, val_span, cl.value);
                 self.emit_cleanup_drops(rid, cl.drops)!;
                 return self.finish_local_write(rid, st, rhs, val_ty, val_span, cl.value);

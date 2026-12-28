@@ -98,15 +98,73 @@ fn subtree_jumps_to_active_loop(
     let next_d = depth + 1u32;
     let view = IirInstView<.unit = unit> { id: inst }
     view match {
-        .break_op(lv) => matches_target_or_outer_loop(lv.label, target_label, outer_loops),
+        .break_op(lv) => {
+            return true while matches_target_or_outer_loop(lv.label, target_label, outer_loops);
+            if lv.result is rv? do {
+                return subtree_jumps_to_active_loop(unit, rv, target_label, outer_loops, next_d);
+            }
+            false
+        },
         .continue_op(lbl) => matches_target_or_outer_loop(lbl, target_label, outer_loops),
+        .return_op(maybe_val) => {
+            if maybe_val is rv? do {
+                return subtree_jumps_to_active_loop(unit, rv, target_label, outer_loops, next_d);
+            }
+            false
+        },
         .loop_op(
             inner,
         ) => subtree_jumps_to_active_loop(unit, inner.body, target_label, outer_loops, next_d),
         .discard(inner)
-        or .unsafe_scope(
+        or .unsafe_scope(inner)
+        or .optional_present(inner)
+        or .int_neg(inner)
+        or .float_neg(inner)
+        or .logical_not(inner)
+        or .read_ptr(inner)
+        or .address_of(inner)
+        or .enum_variant_index(inner)
+        or .effect_resume(
             inner,
         ) => subtree_jumps_to_active_loop(unit, inner, target_label, outer_loops, next_d),
+        .error_wrap(
+            ew,
+        ) => subtree_jumps_to_active_loop(unit, ew.source, target_label, outer_loops, next_d),
+        .unary_conv(
+            cv,
+        ) => subtree_jumps_to_active_loop(unit, cv.source, target_label, outer_loops, next_d),
+        .bit_slice(
+            bs,
+        ) => subtree_jumps_to_active_loop(unit, bs.source, target_label, outer_loops, next_d),
+        .bit_window(bw) =>
+            subtree_jumps_to_active_loop(unit, bw.source, target_label, outer_loops, next_d)
+                or subtree_jumps_to_active_loop(unit, bw.start, target_label, outer_loops, next_d)
+                or subtree_jumps_to_active_loop(unit, bw.end, target_label, outer_loops, next_d),
+        .bit_assign(bs)
+        or .bit_update(
+            bs,
+        ) => subtree_jumps_to_active_loop(unit, bs.source, target_label, outer_loops, next_d),
+        .bit_write_ptr(bw) =>
+            subtree_jumps_to_active_loop(unit, bw.pointer, target_label, outer_loops, next_d)
+                or subtree_jumps_to_active_loop(unit, bw.source, target_label, outer_loops, next_d),
+        .field(proj)
+        or .anon_field(proj)
+        or .ptr_field(proj)
+        or .ptr_anon_field(
+            proj,
+        ) => subtree_jumps_to_active_loop(unit, proj.base, target_label, outer_loops, next_d),
+        .int_binary(b)
+        or .float_binary(b)
+        or .scalar_cmp(b)
+        or .bit_eq(b)
+        or .and_op(b)
+        or .or_op(b)
+        or .bit_concat(b)
+        or .bit_index(b)
+        or .ptr_elem(b)
+        or .write_ptr(b) =>
+            subtree_jumps_to_active_loop(unit, b.left, target_label, outer_loops, next_d)
+                or subtree_jumps_to_active_loop(unit, b.right, target_label, outer_loops, next_d),
         .let_local(st)
         or .assign_local(st)
         or .assign_place(
@@ -160,6 +218,9 @@ fn subtree_jumps_to_active_loop(
                     outer_loops,
                     next_d,
                 ),
+        .effect_request(
+            er,
+        ) => inst_list_jumps_to_active_loop(unit, er.arguments, 0usize, target_label, outer_loops, next_d),
         .error_elim(ec) => {
             return true while subtree_jumps_to_active_loop(
                 unit,
@@ -177,6 +238,41 @@ fn subtree_jumps_to_active_loop(
             );
             inst_list_jumps_to_active_loop(unit, ec.handlers, 0usize, target_label, outer_loops, next_d)
         },
+        .call_direct(c)
+        or .intrinsic(
+            c,
+        ) => inst_list_jumps_to_active_loop(unit, c.arguments, 0usize, target_label, outer_loops, next_d),
+        .call_indirect(ind) =>
+            subtree_jumps_to_active_loop(unit, ind.callee, target_label, outer_loops, next_d)
+                or inst_list_jumps_to_active_loop(
+                    unit,
+                    ind.arguments,
+                    0usize,
+                    target_label,
+                    outer_loops,
+                    next_d,
+                ),
+        .dyn_cast(
+            dc,
+        ) => inst_list_jumps_to_active_loop(unit, dc.arguments, 0usize, target_label, outer_loops, next_d),
+        .dyn_call(
+            dc,
+        ) => inst_list_jumps_to_active_loop(unit, dc.arguments, 0usize, target_label, outer_loops, next_d),
+        .tuple_value(items)
+        or .array_value(
+            items,
+        ) => inst_list_jumps_to_active_loop(unit, items, 0usize, target_label, outer_loops, next_d),
+        .anon_record(
+            ops,
+        ) => inst_list_jumps_to_active_loop(unit, ops.inputs, 0usize, target_label, outer_loops, next_d),
+        .record_value(c)
+        or .variant_value(c)
+        or .union_init(
+            c,
+        ) => inst_list_jumps_to_active_loop(unit, c.fields, 0usize, target_label, outer_loops, next_d),
+        .closure(
+            cl,
+        ) => inst_list_jumps_to_active_loop(unit, cl.captures, 0usize, target_label, outer_loops, next_d),
         _ => false,
     }
 }
@@ -313,6 +409,20 @@ impl:loops FlowLowerer {
         let c = self.emit_const_int(rid, self.ty_u64.*, flag_val, span);
         self.emit_mem_store(rid, cont_slot, c, self.ty_u64.*, 0i32, false, span, origin);
         self.emit_mem_store(rid, iter_active_slot, c, self.ty_u64.*, 0i32, false, span, origin);
+    }
+
+    fn active_loop_guard_slot_for(*self, inst: IirInstId) -> ?FlowValId {
+        return null while self.loops.is_empty();
+        let innermost = self.loops.get(self.loops.len() - 1usize).unwrap();
+        let ias? = innermost.iter_active_slot else { return null; }
+        return ias while subtree_jumps_to_active_loop(
+            self.unit.*,
+            inst,
+            innermost.label,
+            self.loops.as_slice(),
+            0u32,
+        );
+        null
     }
 
     fn find_active_loop_guard_slot(*self, stmts: InstList, start_idx: usize) -> ?FlowValId {
@@ -1922,7 +2032,17 @@ impl:loops FlowLowerer {
     ) -> !LoweringErr FlowValId {
         var val_opt: ?FlowValId = null;
         if lv.result is rv? do {
-            val_opt = self.lower_inst(rid, rv)!;
+            let val = self.lower_inst(rid, rv)!;
+            if self.active_loop_guard_slot_for(rv) is active_slot? do {
+                let active_v = self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                let do_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                self.clear_move_flag(do_rid, rv, span, inst);
+                let _ = self.finish_break_expr(do_rid, lv, val, ty, span, inst)!;
+                let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, inst)!;
+                return self.emit_const_unit(rid, span);
+            }
+            val_opt = val;
             self.clear_move_flag(rid, rv, span, inst);
         }
         self.finish_break_expr(rid, lv, val_opt, ty, span, inst)
@@ -1979,7 +2099,17 @@ impl:loops FlowLowerer {
     ) -> !LoweringErr FlowValId {
         var val_opt: ?FlowValId = null;
         if maybe_val is rv? do {
-            val_opt = self.lower_inst(rid, rv)!;
+            let val = self.lower_inst(rid, rv)!;
+            if self.active_loop_guard_slot_for(rv) is active_slot? do {
+                let active_v = self.emit_mem_load(rid, active_slot, 0i32, self.ty_u64.*, false, span, null);
+                let do_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                self.clear_move_flag(do_rid, rv, span, inst);
+                let _ = self.finish_return_expr(do_rid, val, span, inst)!;
+                let _ = self.emit_gamma_branch(rid, active_v, do_rid, skip_rid, true, span, inst)!;
+                return self.emit_const_unit(rid, span);
+            }
+            val_opt = val;
             self.clear_move_flag(rid, rv, span, inst);
         }
         self.finish_return_expr(rid, val_opt, span, inst)
