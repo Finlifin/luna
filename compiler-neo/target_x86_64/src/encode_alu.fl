@@ -1011,13 +1011,24 @@ where
     where
         outcomes self.emit_fixup_outcomes(alloc),
     {
-        let eff_rhs = if dst == rhs and dst != lhs {
-            self.try_mov_rr64(Gpr64.r11, rhs)!;
-            Gpr64.r11
+        let (eff_rhs, need_mov) = if dst == rhs and dst != lhs {
+            if not is_sub {
+                -- Addition is commutative: `dst` already holds `rhs`, so add `lhs` directly.
+                (lhs, false)
+            } else if lhs == Gpr64.r11 {
+                -- `lhs` occupies scratch `r11` (e.g. reloaded spill); swap `dst` (`rhs`) and `r11` (`lhs`).
+                self.try_xor_rr64(dst, Gpr64.r11)!;
+                self.try_xor_rr64(Gpr64.r11, dst)!;
+                self.try_xor_rr64(dst, Gpr64.r11)!;
+                (Gpr64.r11, false)
+            } else {
+                self.try_mov_rr64(Gpr64.r11, rhs)!;
+                (Gpr64.r11, true)
+            }
         } else {
-            rhs
+            (rhs, dst != lhs)
         }
-        if dst != lhs {
+        if need_mov {
             self.try_mov_rr64(dst, lhs)!;
         }
         if is_sub {
@@ -1063,13 +1074,14 @@ where
     where
         outcomes self.emit_fixup_outcomes(alloc),
     {
-        let eff_rhs = if dst == rhs and dst != lhs {
-            self.try_mov_rr64(Gpr64.r11, rhs)!;
-            Gpr64.r11
+        -- Multiplication is commutative: when `dst == rhs != lhs`, multiply `dst` by `lhs`
+        -- directly without staging through scratch `r11` (which may hold a reloaded `lhs`).
+        let (eff_rhs, need_mov) = if dst == rhs and dst != lhs {
+            (lhs, false)
         } else {
-            rhs
+            (rhs, dst != lhs)
         }
-        if dst != lhs {
+        if need_mov {
             self.try_mov_rr64(dst, lhs)!;
         }
         bits match {

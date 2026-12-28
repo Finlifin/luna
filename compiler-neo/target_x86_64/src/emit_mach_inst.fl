@@ -1204,13 +1204,20 @@ where
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let ptr = resolve_operand_gpr(func, ops[2usize].*)!;
-            let base = if dst == ptr and dst != src {
-                code.try_mov_rr64(Gpr64.r11, ptr)!;
-                Gpr64.r11
+            let (base, need_mov) = if dst == ptr and dst != src {
+                if src == Gpr64.r11 {
+                    code.try_xor_rr64(dst, Gpr64.r11)!;
+                    code.try_xor_rr64(Gpr64.r11, dst)!;
+                    code.try_xor_rr64(dst, Gpr64.r11)!;
+                    (Gpr64.r11, false)
+                } else {
+                    code.try_mov_rr64(Gpr64.r11, ptr)!;
+                    (Gpr64.r11, true)
+                }
             } else {
-                ptr
+                (ptr, dst != src)
             }
-            if dst != src {
+            if need_mov {
                 code.try_mov_rr64(dst, src)!;
             }
             let addr = MemAddr.base(base);
@@ -1232,13 +1239,20 @@ where
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let ptr = resolve_operand_gpr(func, ops[2usize].*)!;
-            let base = if dst == ptr and dst != src {
-                code.try_mov_rr64(Gpr64.r11, ptr)!;
-                Gpr64.r11
+            let (base, need_mov) = if dst == ptr and dst != src {
+                if src == Gpr64.r11 {
+                    code.try_xor_rr64(dst, Gpr64.r11)!;
+                    code.try_xor_rr64(Gpr64.r11, dst)!;
+                    code.try_xor_rr64(dst, Gpr64.r11)!;
+                    (Gpr64.r11, false)
+                } else {
+                    code.try_mov_rr64(Gpr64.r11, ptr)!;
+                    (Gpr64.r11, true)
+                }
             } else {
-                ptr
+                (ptr, dst != src)
             }
-            if dst != src {
+            if need_mov {
                 code.try_mov_rr64(dst, src)!;
             }
             let addr = MemAddr.base(base);

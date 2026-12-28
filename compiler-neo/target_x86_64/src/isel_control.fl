@@ -3350,8 +3350,8 @@ where
             bb.edge_args.clear();
             bb.has_terminator.* = false;
 
-            -- Keep the structural join sealed when both arms returned.
-            if propagate.is_some() and bb.preds.is_empty() {
+            -- Keep the structural join sealed whenever all arms returned/trapped.
+            if bb.preds.is_empty() {
                 self.try_lower_runtime_trap(bb)!;
             }
         }
@@ -4869,6 +4869,9 @@ where
         bb.preds.* = join_preds;
         bb.edge_args.clear();
         bb.has_terminator.* = false;
+        if bb.preds.is_empty() {
+            self.try_lower_runtime_trap(bb)!;
+        }
     }
 
     -- Resolve the edge after the full body is available. Redirect only
