@@ -26,12 +26,14 @@ impl:tagged Writer {
         child: TermId,
         observed: ?Operand,
         site: ?IirInstId,
+        .guards: ?*emit_drop.DropGuards = null,
     ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..info.option_cases.len() {
             let row = info.option_cases.get(i).unwrap();
-            continue while not row.applies(self.frame.unit.*, child, site);
+            let env: ?luna_pool.RuntimeEnvId = if guards is g? do { g.env.* } else { null }
+            continue while not row.applies(self.frame.unit.*, child, site, .projected = env);
             let presence = observed.is_some();
             let key = if presence { row.is_some } else { row.make_null }
             let symbol = m.symbol(key);
@@ -45,7 +47,7 @@ impl:tagged Writer {
             }
             for j in 0usize..row.carriers.len_usize() {
                 let arg = row.carrier(self.frame.unit.*, j).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let value = self.visit(arg)!;
+                let value = if guards is g? do { self.guard_carrier(g, arg)! } else { self.visit(arg)! }
                 continue while kind_of(value) == .unit_type;
                 args.push(value);
                 reps.push(m.abi(self.frame.core(arg)!, kind_of(value), .flurry_fast, false)!);

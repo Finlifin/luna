@@ -24,6 +24,16 @@ struct DropTarget {
     ty: TermId,
 }
 
+-- Optional predicates run inside the cleanup callback, before Drop.
+-- Its environment need not be the same as the destructor's deliveries.
+-- Record the addresses of just the local slots the predicate reads.
+struct DropGuards {
+    record: Operand,
+    first: usize,
+    env: RuntimeEnvId,
+    slots: Vec<usize> = Vec<usize>.new(),
+}
+
 struct DropCell {
     subject: u32,
     field: u32,
@@ -33,6 +43,7 @@ struct DropCell {
     address: PtrRef,
     alive: PtrRef,
     ty: TermId,
+    env: RuntimeEnvId = RuntimeEnvId.empty,
 }
 
 derive Clone, Copy for DropCell;
@@ -160,16 +171,21 @@ impl:drops Writer {
             }
             continue while self.drops.find_cell(subject, field, temporary, path).is_some();
             var ty = TermId.ty_unit;
+            var env = RuntimeEnvId.empty;
             var active = false;
             var is_pattern_scrutinee = false;
             var address: ?PtrRef = null;
             if temporary {
                 is_pattern_scrutinee = self.inst_is_pattern_scrutinee(subject);
-                ty = self.frame.core(IirInstId.new(subject).unwrap())!;
+                let source = IirInstId.new(subject).unwrap();
+                ty = self.frame.core(source)!;
+                env = u.env_of(source).ok_or(LlvmBackendErr.VerificationFailed)!;
                 address = self.temp_storage(subject, ty)!;
             } else {
                 let at = subject.as(usize);
-                ty = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+                let origin = u.locals.get(at).ok_or(LlvmBackendErr.VerificationFailed)!;
+                ty = origin.core;
+                env = origin.env;
                 address = self.frame.slot(at)!.ptr;
                 if unit_params {
                     for j in 0usize..u.params.len() {
@@ -194,6 +210,7 @@ impl:drops Writer {
                         address: address.unwrap(),
                         alive: alive,
                         ty: ty,
+                        env: env,
                     },
                 );
         }
@@ -488,8 +505,7 @@ impl:drops Writer {
         witness: ?DeclId,
         deliveries: ExtraSlice,
         dynamic: bool,
-        frame: PtrRef,
-    ) -> !LlvmBackendErr PtrRef {
+    ) -> !LlvmBackendErr Tuple<PtrRef, PtrRef> {
         let m = self.frame.module.*;
         let u = self.frame.unit.*;
         let cc = m.call_cc(.cold_cc);
@@ -508,7 +524,17 @@ impl:drops Writer {
         thunk.mark(run);
         thunk.ir.store(addr_of(bit), thunk.ir.number(.integer(1u32), 0u64));
 
-        let selected = self.project_drop(thunk.ref, record, cell, done)!;
+        let first = FIRST_DELIVERY.as(usize) + deliveries.len_usize();
+        var guards = DropGuards { record: record, first: first, env: cell.env }
+        let selected = self.project_drop(thunk.ref, record, cell, done, guards.ref)!;
+        let frame = self.effect_array(first + guards.slots.len());
+        self.ir.store(frame, emit_fn.pointer(cell.address));
+        self.ir.store(self.ir.at_offset(frame, LIVE_WORD * WORD_BYTES), emit_fn.pointer(cell.alive));
+        for i in 0usize..guards.slots.len() {
+            let slot = self.frame.slot(guards.slots.get(i).unwrap())!;
+            let pos = (first + i).as(u32) * WORD_BYTES;
+            self.ir.store(self.ir.at_offset(frame, pos), emit_fn.pointer(slot.ptr));
+        }
         let target = selected.address;
         let current = selected.ty;
         let tag = m.pool.*.tag_of(current);
@@ -520,7 +546,42 @@ impl:drops Writer {
         thunk.jump(done);
         thunk.mark(done);
         thunk.finish(null);
-        addr_of(self.ir.function_ptr(callback))
+        (addr_of(self.ir.function_ptr(callback)), frame)
+    }
+
+    -- append_carrier emits a slot read, address, or one field projection.
+    -- Read the slot only after the enclosing live and variant checks pass.
+    fn guard_carrier(*self, guards: *DropGuards, arg: IirInstId) -> !LlvmBackendErr Operand {
+        let u = self.frame.unit.*;
+        let source = IirInstView<.unit = u> { id: arg }
+        let base = source match {
+            .local(_) => arg,
+            .address_of(value) => value,
+            .field(p) or .anon_field(p) => p.base,
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let view = IirInstView<.unit = u> { id: base }
+        let .local(slot) = view else { return error LlvmBackendErr.VerificationFailed; }
+        let index = guards.first.* + guards.slots.len();
+        return error LlvmBackendErr.VerificationFailed while index > (u32.MAX / WORD_BYTES).as(usize);
+        guards.slots.push(slot.index());
+        let offset = index.as(u32) * WORD_BYTES;
+        let ptr = self.ir.load(.pointer, self.ir.at_offset(addr_of(guards.record.*), offset));
+        return ptr while source matches .address_of(_);
+        let value = self.ir.load(self.frame.kind(base)!, addr_of(ptr));
+        source match {
+            .local(_) => value,
+            .field(p)
+            or .anon_field(p) =>
+                self
+                    .project_value(
+                        value,
+                        self.frame.core(base)!,
+                        p.index.as(usize),
+                        self.frame.kind(arg)!,
+                    )!,
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
     }
 
     fn invoke_dynamic_drop(*self, target: Operand, done: cf_builder.BlockRef) -> !LlvmBackendErr void {
@@ -549,12 +610,13 @@ impl:drops Writer {
         record: Operand,
         cell: DropCell,
         done: cf_builder.BlockRef,
+        guards: *DropGuards,
     ) -> !LlvmBackendErr DropTarget {
         let root = thunk.ir.load(.pointer, addr_of(record));
         if cell.path.is_empty() {
             let field = [cell.field];
             let path = if cell.field == u32.MAX { Slice<u32>.empty() } else { field.as_slice() }
-            return thunk.project_drop_path(root, cell.ty, path, done);
+            return thunk.project_drop_path(root, cell.ty, path, done, .guards = guards);
         }
         let path =
             self
@@ -564,7 +626,7 @@ impl:drops Writer {
                 .extra_slice()
                 .slice(cell.path.start_usize(), cell.path.end_usize())
                 .ok_or(LlvmBackendErr.VerificationFailed)!;
-        thunk.project_drop_path(root, cell.ty, path, done)
+        thunk.project_drop_path(root, cell.ty, path, done, .guards = guards)
     }
 
     -- A projected destructor and a dynamic vtable thunk must agree on
@@ -575,15 +637,18 @@ impl:drops Writer {
         ty: TermId,
         path: Slice<u32>,
         done: cf_builder.BlockRef,
+        .guards: ?*DropGuards = null,
     ) -> !LlvmBackendErr DropTarget {
         let m = self.frame.module.*;
         var target = root;
-        var current = ty;
+        let env = if guards is g? do { g.env.* } else { RuntimeEnvId.empty }
+        var projected = TypeRef.with_env(ty, env);
         -- Projecting the receiver can grow the layout world that owns the path.
         var indices = Vec<u32>.new();
         indices.extend_from_slice(path);
         for i in 0usize..indices.len() {
             let index = indices.get(i).unwrap();
+            let current = projected.core;
             let outer = m.pool.*.tag_of(current);
             if
                 outer == RawTermTag.contextual_closure
@@ -603,17 +668,26 @@ impl:drops Writer {
                     current
                 }
                 let first = (outer == RawTermTag.closure_qualified).select(2usize, 1usize);
-                current = m.child(context, first + index.as(usize))!;
+                projected = m.component(projected, m.child(context, first + index.as(usize))!)!;
                 continue;
             }
 
             if outer == RawTermTag.optional {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
-                let tag = self.tag_value(self.ir.load(m.kind(current)!, addr_of(target)), current, 2u32)!;
-                self.expect_drop_tag(tag, 1u64, done);
-                current =
+                let child =
                     TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let inner = m.layout(current)!;
+                projected = m.component(projected, child)!;
+                let inner = m.layout(child)!;
+                let input = self.ir.load(m.kind(current)!, addr_of(target));
+                let tag = if inner.niche == .option_case_custom {
+                    if guards is g? do {
+                        g.env.* = projected.env;
+                    }
+                    self.option_helper(projected.core, input, null, .guards = guards)!
+                } else {
+                    self.tag_value(input, current, 2u32)!
+                }
+                self.expect_drop_tag(tag, 1u64, done);
                 if inner.niche == .none {
                     target = pointer(self.ir.at_offset(addr_of(target), inner.align));
                 }
@@ -624,7 +698,8 @@ impl:drops Writer {
                 let tag = self.ir.load(.integer(self.frame.tag_width(current)), addr_of(target));
                 self.expect_drop_tag(tag, index.as(u64), done);
                 target = pointer(self.ir.at_offset(addr_of(target), m.layout(current)!.align));
-                current = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
+                let part = m.child(current, if index == 0u32 { 0usize } else { index.as(usize) + 1usize })!;
+                projected = m.component(projected, part)!;
                 continue;
             }
             if
@@ -633,11 +708,12 @@ impl:drops Writer {
                     or outer == RawTermTag.refinement
             {
                 return error LlvmBackendErr.VerificationFailed while index != 0u32;
-                current = if outer == RawTermTag.lift_op {
+                let part = if outer == RawTermTag.lift_op {
                     TermId.from_raw(m.pool.*.data_of(current)).ok_or(LlvmBackendErr.VerificationFailed)!
                 } else {
                     m.child(current, 0usize)!
                 }
+                projected = m.component(projected, part)!;
                 continue;
             }
             if m.nominal(current) is decl? do {
@@ -646,7 +722,7 @@ impl:drops Writer {
                     let tag = self.tag_value(value, current, decl.fields.len())!;
                     self.expect_drop_tag(tag, index.as(u64), done);
                     target = pointer(self.ir.at_offset(addr_of(target), m.layout(current)!.align));
-                    current = self.frame.member(current, index.as(usize))!;
+                    projected = m.member_ref(projected, index.as(usize))!;
                     continue;
                 }
             }
@@ -654,9 +730,9 @@ impl:drops Writer {
             let offset = self.frame.field_offset(current, index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             target = pointer(self.ir.at_offset(addr_of(target), offset / 8u32));
-            current = self.frame.member(current, index.as(usize))!;
+            projected = m.member_ref(projected, index.as(usize))!;
         }
-        DropTarget { address: target, ty: current }
+        DropTarget { address: target, ty: projected.core }
     }
 
     fn call_drop(
@@ -754,10 +830,7 @@ impl:drops Writer {
         deliveries: ExtraSlice,
         dynamic: bool,
     ) -> !LlvmBackendErr Operand {
-        let frame = self.effect_array(FIRST_DELIVERY.as(usize) + deliveries.len_usize());
-        self.ir.store(frame, emit_fn.pointer(cell.address));
-        self.ir.store(self.ir.at_offset(frame, LIVE_WORD * WORD_BYTES), emit_fn.pointer(cell.alive));
-        let callback = self.build_drop_thunk(id, cell, witness, deliveries, dynamic, frame)!;
+        let (callback, frame) = self.build_drop_thunk(id, cell, witness, deliveries, dynamic)!;
 
         let ctx = if self.rt.active.*.is_some() { self.rt.active.*.unwrap() } else { self.root_context() }
         var node: ?PtrRef = null;

@@ -171,16 +171,30 @@ impl:types Program {
     }
 
     fn member(*self, core: TermId, index: usize) -> !LlvmBackendErr TermId {
+        self.member_ref(TypeRef.pure_core(core), index)!.core
+    }
+
+    -- Child cores borrow the enclosing hole numbering. Normalize the
+    -- projection before matching a witness keyed by its own environment.
+    fn component(*self, owner: TypeRef, part: TermId) -> !LlvmBackendErr TypeRef {
+        return TypeRef.pure_core(part) while not owner.has_runtime_env();
+        self.pool.*.try_instantiate(TypeRef.with_env(part, owner.env), Slice<TypeRef>.empty())! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+
+    fn member_ref(*self, owner: TypeRef, index: usize) -> !LlvmBackendErr TypeRef {
         let m = self;
         let pool = m.pool.*;
+        let core = owner.core;
         let tag = pool.tag_of(core);
         if tag == RawTermTag.record {
-            return m.child(core, index * 2usize + 2usize);
+            return m.component(owner, m.child(core, index * 2usize + 2usize)!);
         }
 
         let d = m.nominal(core).ok_or(LlvmBackendErr.VerificationFailed)!;
         if d.kind == .array {
-            return m.child(core, 2usize);
+            return m.component(owner, m.child(core, 2usize)!);
         }
         if d.kind == .product {
             var remaining = index;
@@ -188,7 +202,7 @@ impl:types Program {
                 let items = pool.product_items(m.child(core, i)!)! {
                     _ => return error LlvmBackendErr.VerificationFailed,
                 }
-                return items.get(remaining).unwrap() while remaining < items.len();
+                return m.component(owner, items.get(remaining).unwrap()) while remaining < items.len();
                 remaining -= items.len();
             }
             return error LlvmBackendErr.VerificationFailed;
@@ -198,17 +212,17 @@ impl:types Program {
         return error LlvmBackendErr.VerificationFailed while index >= d.fields.len_usize();
         let input =
             info.fields.get(d.fields.start_usize() + index).ok_or(LlvmBackendErr.VerificationFailed)!;
-        return input while tag == RawTermTag.nominal_nullary;
+        return TypeRef.pure_core(input) while tag == RawTermTag.nominal_nullary;
         var args = Vec<TypeRef>.new();
 
         let count = pool.extra_word(core, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..count.as(usize) {
-            args.push(TypeRef.pure_core(m.child(core, 2usize + i)!));
+            args.push(m.component(owner, m.child(core, 2usize + i)!)!);
         }
         let t = pool.try_instantiate(TypeRef.pure_core(input), args.as_slice())! {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        t.core
+        t
     }
 
     fn storage(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {

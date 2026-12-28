@@ -2,9 +2,7 @@ struct Ticket where quote counter: lift *u32 {
     value: u32,
 }
 
-unsafe impl OptionCase for Ticket<counter>
-where quote counter: lift *u32
-{
+unsafe impl OptionCase for Ticket<counter> where quote counter: lift *u32 {
     pure fn option_case_is_some(*self) -> bool {
         self.value.* != 0u32
     }
@@ -14,9 +12,7 @@ where quote counter: lift *u32
     }
 }
 
-impl Drop for Ticket<counter>
-where quote counter: lift *u32
-{
+impl Drop for Ticket<counter> where quote counter: lift *u32 {
     fn drop(*self) {
         std.panic.assert(self.value.* != 0u32);
         counter.* += self.value.*;
@@ -49,4 +45,49 @@ test optional_drop_projects_each_fields_environment {
         let _ = pair;
     }
     std.panic.assert(a == 3u32 and b == 5u32);
+}
+
+struct Routing where quote first: lift *u32, quote second: lift *u32 {
+    debit: u32,
+    credit: u32,
+}
+
+impl Drop for Routing<a, b> where quote a: lift *u32, quote b: lift *u32 {
+    fn drop(*self) {
+        std.panic.assert(self.debit.* != 0u32);
+        a.* += self.debit.*;
+        b.* += self.credit.*;
+    }
+}
+
+struct Batches where quote first: lift *u32, quote second: lift *u32 {
+    repeated: ?Routing<first, first>,
+    split: ?Routing<first, second>,
+    swapped: ?Routing<second, first>,
+    absent: ?Routing<second, second>,
+}
+
+test projected_drop_preserves_shared_and_reordered_origins {
+    var x = 0u32;
+    var y = 0u32;
+    do {
+        let groups = Batches<x.ref, y.ref> {
+            repeated: Routing<x.ref, x.ref> { debit: 1u32, credit: 2u32 },
+            split: Routing<x.ref, y.ref> { debit: 4u32, credit: 8u32 },
+            swapped: Routing<y.ref, x.ref> { debit: 16u32, credit: 32u32 },
+            absent: null,
+        }
+        let _ = groups;
+    }
+    std.panic.assert(x == 39u32 and y == 24u32);
+}
+
+unsafe impl OptionCase for Routing<a, b> where quote a: lift *u32, quote b: lift *u32 {
+    pure fn option_case_is_some(*self) -> bool {
+        self.debit.* != 0u32
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Self { debit: 0u32, credit: 0u32 }
+    }
 }

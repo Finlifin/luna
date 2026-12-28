@@ -237,11 +237,21 @@ pub struct CodegenOptionCase {
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;
 
 impl CodegenOptionCase {
-    pub fn applies(self, unit: *IirUnit, child: TermId, site: ?IirInstId) -> bool {
+    pub fn applies(
+        self,
+        unit: *IirUnit,
+        child: TermId,
+        site: ?IirInstId,
+        .projected: ?luna_pool.RuntimeEnvId = null,
+    ) -> bool {
         return false while self.subject != child;
+        if projected is env? do {
+            return false while env != self.subject_env;
+        }
         return self.env_count == 0u16 while self.caller.is_none();
         return false while self.caller != unit.physical_key.*
             or self.carriers.len() != self.env_count.as(u32);
+        return true while projected.is_some();
         let id? = site else { return false; }
         let view = views.IirInstView<.unit = unit> { id: id }
         let source = view match {
