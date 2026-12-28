@@ -1531,3 +1531,46 @@ impl Encode for T where T :- Emit {
         );
     }
 }
+
+#[test]
+fn spec_replay_preserves_mixed_quote_provenance_across_calls() {
+    let source = r#"
+use std.prelude.*;
+
+const increment: u32 = 9u32;
+
+-- Dynamic quotes have expression slots. The global between them only
+-- contributes an identity. Routing them by raw ordinal mixes up the slots.
+spec fn copy_effects() -> MemoryEffect
+where
+    quote source: lift *u32,
+    quote offset: lift *u32,
+    quote target: lift *u32,
+{
+    read(source, offset) and modify(target)
+}
+
+spec fn forward_copy() -> MemoryEffect
+where
+    quote output: lift *u32,
+    quote input: lift *u32,
+{
+    copy_effects<input, increment.ref, output>()
+}
+
+fn copy_into(dst: *u32, src: *u32)
+where
+    outcomes forward_copy<dst, src>(),
+{
+    dst.* = src.* +% increment;
+}
+
+"#;
+    let valid = check_source("spec_mix_ok", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "spec_mix_write_input",
+        &source.replace("dst.* = src.* +% increment;", "src.* = 1u32;"),
+    );
+    assert_has_error_code(&invalid, 7301, "the source quote must stay read-only");
+}

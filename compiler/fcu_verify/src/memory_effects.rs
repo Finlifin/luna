@@ -47,6 +47,7 @@ type ViewMemo = FxHashMap<(DeclId, SmallVec<[TermId; 2]>), Option<ViewInputs>>;
 struct SpecIrFrame<'a> {
     body: BodyIrRef<'a>,
     parent: Option<&'a SpecIrFrame<'a>>,
+    parent_call: Option<ExprId>,
     param_args: SmallVec<[ExprId; 4]>,
     pat_param_slots: SmallVec<[(LocalIdx, u32); 4]>,
 }
@@ -56,6 +57,7 @@ impl<'a> SpecIrFrame<'a> {
         Self {
             body,
             parent: None,
+            parent_call: None,
             param_args: SmallVec::new(),
             pat_param_slots: SmallVec::new(),
         }
@@ -65,15 +67,22 @@ impl<'a> SpecIrFrame<'a> {
         Self {
             body: self.body,
             parent: self.parent,
+            parent_call: self.parent_call,
             param_args: self.param_args.clone(),
             pat_param_slots,
         }
     }
 
-    fn child(&'a self, body: BodyIrRef<'a>, param_args: SmallVec<[ExprId; 4]>) -> Self {
+    fn child(
+        &'a self,
+        body: BodyIrRef<'a>,
+        param_args: SmallVec<[ExprId; 4]>,
+        call: ExprId,
+    ) -> Self {
         Self {
             body,
             parent: Some(self),
+            parent_call: Some(call),
             param_args,
             pat_param_slots: SmallVec::new(),
         }
@@ -4609,6 +4618,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // A quote occupies a logical slot after the value parameters. Its
+    // delivery belongs to the caller, not the callee. Walk forwarded
+    // rigid identities across nested specs until an actual expression,
+    // the outermost environment, or a global is reached.
+    fn frame_quote_origin<'frame, 'b: 'frame>(
+        &self,
+        mut frame: &'frame SpecIrFrame<'b>,
+        expr: ExprId,
+    ) -> Option<(&'frame SpecIrFrame<'b>, ViewRoot<ExprId>)> {
+        frame.parent?;
+        let mut slot = match frame.body.expr_view(expr) {
+            ExprView::Local(local) => {
+                let index = local.0.checked_sub(frame.body.header.param_count as u32)?;
+                (index < frame.body.header.env_param_count as u32).then_some(index)?
+            }
+            ExprView::ComptimeValue(value) => match self.pt.fcu.pool.view(value.core) {
+                semantic_pool::TermData::Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                } => self.rigid_env_slot_for(frame.body.header.decl, decl)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        while let Some(parent) = frame.parent {
+            let call = frame.parent_call?;
+            let callee = match parent.body.expr_view(call) {
+                ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => callee,
+                _ => return None,
+            };
+            let args = view_call_args(parent.body, call);
+            match self.view_environment(parent.body, call, callee, &args, slot)? {
+                ViewRoot::Env(forwarded) => {
+                    frame = parent;
+                    slot = forwarded;
+                }
+                actual => return Some((parent, actual)),
+            }
+        }
+        Some((frame, ViewRoot::Env(slot)))
+    }
+
     fn resolve_frame_param_slot(
         &self,
         state: &TwoGraphState,
@@ -4629,6 +4680,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     ) -> Option<u32> {
         if depth > 24 || expr.is_none() || expr.index() >= frame.body.node_count() {
             return None;
+        }
+        if let Some((owner, origin)) = self.frame_quote_origin(frame, expr) {
+            return match origin {
+                ViewRoot::Input(actual) => self.resolve_frame_param_slot_with_inits(
+                    state,
+                    owner,
+                    actual,
+                    &mut FxHashMap::default(),
+                    depth + 1,
+                ),
+                ViewRoot::Env(slot) => Some(owner.body.header.param_count as u32 + slot),
+                _ => None,
+            };
         }
         match frame.body.expr_view(expr) {
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
@@ -4730,6 +4794,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let root_frame = SpecIrFrame {
             body: self.body,
             parent: None,
+            parent_call: None,
             param_args: SmallVec::new(),
             pat_param_slots: param_bindings.clone(),
         };
@@ -4980,7 +5045,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args, expr);
                     self.collect_allowed_outcome_branches_frame(
                         state,
                         &child,
@@ -5044,7 +5109,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args, expr);
                     self.collect_allowed_outcome_branches_frame(
                         state,
                         &child,
@@ -5203,6 +5268,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let root_frame = SpecIrFrame {
             body: self.body,
             parent: None,
+            parent_call: None,
             param_args: SmallVec::new(),
             pat_param_slots: param_bindings.clone(),
         };
@@ -5357,7 +5423,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args, expr);
                     self.collect_call_projection_branches_frame(
                         state,
                         &child,
@@ -5379,7 +5445,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args, expr);
                     self.collect_call_projection_branches_frame(
                         state,
                         &child,
@@ -17705,7 +17771,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if args.iter().any(|a| a.is_none()) {
                         return false;
                     }
-                    let child = frame.child(spec.as_ref().as_ref(), args);
+                    let child = frame.child(spec.as_ref().as_ref(), args, expr);
                     stack.push(decl);
                     let ok =
                         self.check_callback_clause(&child, spec.root, c, captured, stack, found);
@@ -19785,7 +19851,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         return;
                     }
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_body, args);
+                    let child = frame.child(spec_body, args, expr);
                     let mut child_inits = FxHashMap::default();
                     self.collect_frame_separated_slots(
                         state,
@@ -19949,6 +20015,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.scan_separation_call_frame(
                     state,
                     frame,
+                    expr,
                     callee,
                     &args,
                     let_inits,
@@ -19962,6 +20029,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.scan_separation_call_frame(
                     state,
                     frame,
+                    expr,
                     callee,
                     &args,
                     let_inits,
@@ -19972,10 +20040,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_separation_call_frame(
         &mut self,
         state: &TwoGraphState,
         frame: &SpecIrFrame<'_>,
+        call_expr: ExprId,
         callee: ExprId,
         args: &[ExprId],
         let_inits: &mut FxHashMap<LocalIdx, ExprId>,
@@ -20057,7 +20127,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.load_spec_callee_body(frame.body, callee, active_stack)
         {
             active_stack.push(target_decl);
-            let child = frame.child(spec_arc.as_ref().as_ref(), args.into());
+            let child = frame.child(spec_arc.as_ref().as_ref(), args.into(), call_expr);
             let mut child_inits = FxHashMap::default();
             self.scan_separation_assumption_frame(
                 state,
@@ -20420,7 +20490,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.load_spec_callee_body(frame.body, callee, active_stack)
         {
             active_stack.push(target_decl);
-            let child = frame.child(spec_arc.as_ref().as_ref(), args.into());
+            let child = frame.child(spec_arc.as_ref().as_ref(), args.into(), call_expr);
             self.collect_frame_outcomes(state, &child, spec_arc.root, active_stack, out);
             active_stack.pop();
         }
@@ -20441,6 +20511,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         if frame.parent.is_none() && frame.pat_param_slots.is_empty() {
             self.collect_spec_view_roots_inner(state, expr, preserve_subview_proj, out);
+            return;
+        }
+        if let Some((owner, origin)) = self.frame_quote_origin(frame, expr) {
+            match origin {
+                ViewRoot::Input(actual) => self.collect_frame_view_roots(
+                    state,
+                    owner,
+                    actual,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                ),
+                ViewRoot::Env(slot) => {
+                    out.push((FootprintRootKind::EnvParam, slot, Projection::Whole))
+                }
+                ViewRoot::GlobalStatic(decl) => {
+                    out.push((FootprintRootKind::GlobalStatic, decl.0, Projection::Whole))
+                }
+                ViewRoot::RootRegion(root) => out.push((
+                    FootprintRootKind::RootRegion,
+                    root as u32,
+                    Projection::Whole,
+                )),
+            }
             return;
         }
         match frame.body.expr_view(expr) {
@@ -20738,7 +20832,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args, expr);
                     self.collect_frame_view_roots(
                         state,
                         &child,
@@ -20958,6 +21052,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .nth(slot as usize)?;
         let term = *fcu.pool.term_slice(arguments).get(index)?;
         match fcu.pool.view(term) {
+            semantic_pool::TermData::RuntimeGlobal(gid) => Some(ViewRoot::GlobalStatic(
+                fcu.pool.global_runtime_info(gid)?.owner,
+            )),
             semantic_pool::TermData::Rigid {
                 decl,
                 sort: fcu::Sort::Runtime,
