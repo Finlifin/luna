@@ -168,6 +168,54 @@ fn record_pattern(body: *BodyIr, bound: *Vec<?usize>, pat: PatId, region: usize,
     }
 }
 
+-- Only a selected arm owns a recovery right. A computation under
+-- another installation still belongs to the surrounding arm.
+fn resume_event(fc: *Fcu, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr Event {
+    var child = id;
+    while graph.parent(child) is parent? do {
+        let view = BodyExprView<.body = body> { id: parent }
+        if view is .effect_op(.handle { computation, handlers, ... }) do {
+            if child != computation {
+                if arm_resume_event(fc, body, handlers, child)! is event? do {
+                    return event;
+                }
+            }
+        }
+        child = parent;
+    }
+    Event {}
+}
+
+fn arm_resume_event(fc: *Fcu, body: *BodyIr, handlers: ExtraSlice, child: ExprId) -> !VerifyErr ?Event {
+    let words = body.extra_slice();
+    var p = handlers.start_usize();
+    while p < handlers.end_usize() {
+        let word = words[p + 2usize].*;
+        let signature = words[p + 4usize].*;
+        let count = words[p + 6usize].*.as(usize);
+        p += 7usize;
+        for _ in 0usize..count {
+            if words[p + 2usize].* == child.raw_u32() {
+                return Event {} while luna_body_ir.handler_abi(word).ok_or(VerifyErr.CfgMalformed)! != 2u32;
+                let sig = TermId.from_raw(signature).ok_or(VerifyErr.CfgMalformed)!;
+                let i = luna_body_ir.handler_catch_index(fc.pool, sig, word).ok_or(VerifyErr.CfgMalformed)!;
+                let pat = PatId.new(words[p].*).ok_or(VerifyErr.CfgMalformed)!;
+                let tuple = pattern_tree.Node.read(body, pat)!;
+                var arg = pattern_tree.Node.read(body, tuple.child(body, i)!)!;
+                -- A wildcard or observation alone leaves the token
+                -- with the dispatcher. Only a binding owns the token.
+                while arg.op == RawPatOp.observe {
+                    arg = pattern_tree.Node.read(body, arg.child(body, 0usize)!)!;
+                }
+                return Event {} while arg.op != RawPatOp.binding;
+                return Event { local: arg.local, action: .move }
+            }
+            p += 3usize;
+        }
+    }
+    null
+}
+
 fn scope_for(body: *BodyIr, graph: *Cfg, id: ExprId, root: ExprId) -> ExprId {
     var p = graph.parent(id);
     while p is node? do {
@@ -841,6 +889,7 @@ impl Program {
             .memory(
                 .store_field { local, field, value: _ },
             ) => Event { local: local, field: field, action: .install },
+            .effect_op(.resume_with(_)) => resume_event(fc, body, graph, id),
             .control_flow(.ret(_)) => Event { returns: true },
             .control_flow(.leave { label, value: _ }) or .control_flow(.repeat(label)) => {
                 var p = graph.parent(id);

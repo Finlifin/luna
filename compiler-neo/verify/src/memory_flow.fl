@@ -420,7 +420,8 @@ impl:origins Analysis {
         }
         var pos = handlers.start_usize();
         while pos < handlers.end_usize() {
-            let abi = self.body.*.extra_slice().get(pos + 2usize).ok_or(VerifyErr.CfgMalformed)!;
+            let word = self.body.*.extra_slice().get(pos + 2usize).ok_or(VerifyErr.CfgMalformed)!;
+            let abi = luna_body_ir.handler_abi(word).ok_or(VerifyErr.CfgMalformed)!;
             let count =
                 self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             pos += 7usize;

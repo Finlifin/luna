@@ -1,0 +1,65 @@
+effect request(n: i32, catch k: Continuation) -> i32;
+effect offset(x: i32) -> i32;
+
+fn ask(n: i32) -> #request i32 {
+    request(n)# + 1i32
+}
+
+fn add(n: i32) -> #offset i32 {
+    offset(n)#
+}
+
+fn handle(n: i32) -> #offset i32 {
+    ask(n)# {
+        request(x, k) =>
+            if x > 0i32 {
+                resume add(x)#;
+            } else {
+                19i32
+            },
+    }
+}
+
+test resume_consumes_only_the_selected_continuation {
+    let resumed = handle(40i32)# {
+        offset(x) => x + 1i32,
+    }
+    std.panic.assert_eq(resumed, 42i32);
+    let abandoned = handle(0i32)# {
+        offset(x) => x + 1i32,
+    }
+    std.panic.assert_eq(abandoned, 19i32);
+}
+
+test nested_resume_preserves_the_outer_continuation {
+    let value = ask(39i32)# {
+        request(x, outer) => {
+            let inner = ask(x)# {
+                request(y, k) => resume y + 1i32,
+            }
+            resume inner
+        },
+    }
+    std.panic.assert_eq(value, 42i32);
+}
+
+effect receive(catch k: Continuation, x: i32) -> i32;
+effect transfer(previous: Continuation, catch k: Continuation, value: i32) -> i32;
+
+fn receive_request() -> #receive i32 {
+    receive(41i32)#
+}
+
+fn continue_inner(prev: Continuation, x: i32) -> #transfer i32 {
+    transfer(prev, x)#
+}
+
+test distinguish_continuations {
+    let result = receive_request()# {
+        receive(outer, x) =>
+            continue_inner(outer, x)# {
+                transfer(previous, inner, y) => resume y + 1i32,
+            },
+    }
+    std.panic.assert_eq(result, 42i32);
+}

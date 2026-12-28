@@ -15,6 +15,7 @@ pub struct EffectSlot {
     pub operation: DeclId,
     pub operation_arguments: u32,
     pub abi: EffectAbi,
+    pub abi_word: u32,
     pub fallback: ?u32,
     pub signature: TypeRef,
     pub arms: ExtraSlice,
@@ -66,7 +67,8 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
             if index == j {
                 let decl = DeclId.new(self.extra.get(at)?)?;
-                let abi = EffectAbi.decode(self.extra.get(at + 2usize)?)?;
+                let abi_word = self.extra.get(at + 2usize)?;
+                let abi = EffectAbi.decode(luna_body_ir.handler_abi(abi_word)?)?;
                 let fallback = self.extra.get(at + 3usize)?;
                 let core = TermId.from_raw(self.extra.get(at + 4usize)?)?;
                 let env = RuntimeEnvId.new(self.extra.get(at + 5usize)?)?;
@@ -75,6 +77,7 @@ impl:slots IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                     operation: decl,
                     operation_arguments: self.extra.get(at + 1usize)?,
                     abi: abi,
+                    abi_word: abi_word,
                     fallback: if fallback == u32.MAX { null } else { fallback },
                     signature: TypeRef.with_env(core, env),
                     arms: ExtraSlice.new((at + 7usize).as(u32), (3usize * n).as(u32))?,

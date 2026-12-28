@@ -61,6 +61,9 @@ pub use view_types.{
     SpliceExpr,
     TypeExpr,
     WitnessCall,
+    handler_abi,
+    handler_abi_word,
+    handler_catch_index,
 }
 pub use views.{BodyExprView, BodyExprViewPayload, BodyExprViewTag, FrozenBodyExprView}
 pub use wire.{BODY_WIRE_MAGIC, BodyWordSink, BodyWordSource}

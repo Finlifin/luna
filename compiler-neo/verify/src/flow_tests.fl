@@ -1274,3 +1274,98 @@ test request_result_remains_uninitialized_while_its_own_handler_suspends {
         std.panic.assert(site.kind != CleanupKind.drop_temporary(request));
     }
 }
+
+test resume_consumes_the_bound_continuation_after_its_payload {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let token = typed(TermId.ty_continuation);
+    let words = [TermId.ty_u32.raw_u32(), 2u32, TermId.ty_u32.raw_u32(), token.core.raw_u32(), 10u32];
+    let signature = typed(unit.ref.pool.intern(.function, 0u32, words.as_slice()));
+    let iface = unit.ref.decls.add();
+    let method = unit.ref.decls.add(.exported = true);
+    std.panic.assert(unit.ref.decls.set_associated(iface, [method].as_slice()));
+    let op = unit.ref.decls.add();
+    std.panic.assert(unit.ref.decls.set_effect_abi(op, 2u8));
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var pt = PerThread<unit.ref>.new(0u16);
+    let result = typed(TermId.ty_u32);
+    let mixed = [TermId.ty_u32.raw_u32(), 2u32, token.core.raw_u32(), token.core.raw_u32(), 10u32];
+    let pair = typed(unit.ref.pool.intern(.function, 0u32, mixed.as_slice()));
+    std.panic.assert(luna_body_ir.handler_catch_index(unit.ref.pool, pair.core, 2u32).is_none());
+    for mode in 0u32..6u32 {
+        var b = BodyIrBuilder.new(unit.ref.decls.add());
+        let _ = b.push_witness(record(token, iface)).unwrap();
+        let k = b.push_local(local(token)).unwrap();
+        let wild = b.push_pattern(.wild, 0u64);
+        let bound = b.push_pattern(.binding, pack2(k.raw_u32(), wild.raw_u32()));
+        let ordinary = b.push_local(local(token)).unwrap();
+        let other = b.push_pattern(.binding, pack2(ordinary.raw_u32(), wild.raw_u32()));
+        let observer = b.push_local(local(token)).unwrap();
+        let observed = b.push_pattern(.observe, pack2(observer.raw_u32(), bound.raw_u32()));
+        let args = when {
+            mode == 3u32 => [other, bound],
+            mode == 4u32 => [bound, other],
+            mode == 5u32 => [wild, observed],
+            else => [wild, bound],
+        }
+        let tuple = b.tuple_pattern(args.as_slice()).unwrap();
+        let mixed_case = mode == 3u32 or mode == 4u32;
+        let role = if mixed_case {
+            luna_body_ir.handler_abi_word(2u32, if mode == 3u32 { 1usize } else { 0usize }).unwrap()
+        } else {
+            2u32
+        }
+        let source = b.push_expr(.lit_u64, 1u64, result);
+        let answer = b.push_expr(.lit_u64, 42u64, result);
+        let value = if mode == 2u32 {
+            let taken = b.local_read(k).unwrap();
+            b.block([taken].as_slice(), answer, result).unwrap()
+        } else {
+            answer
+        }
+        let arm = if mode == 0u32 {
+            value
+        } else {
+            b.push_expr(.effect_resume, value.raw_u32().as(u64), typed(TermId.ty_noreturn))
+        }
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(op),
+            .word(0u32),
+            .word(role),
+            .absent,
+            .ty(if mixed_case { pair } else { signature }),
+            .word(1u32),
+            .pat(tuple),
+            .absent,
+            .expr(arm),
+        ];
+        let root = b.packet_expr(.effect_handle, .expr(source), packet.as_slice(), result).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let checked = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref);
+        if mode == 2u32 {
+            std
+                .panic
+                .assert(
+                    checked
+                        matches error (VerifyErr.UseAfterMove(issue) if issue.id == arm
+                            and issue.local == k),
+                );
+        } else {
+            let plan = checked.unwrap();
+            if mixed_case {
+                std.panic.assert_eq(plan.sites.len(), 1usize);
+                std
+                    .panic
+                    .assert(
+                        plan.sites.get(0usize).unwrap().kind matches .drop_local(loc) if loc == ordinary,
+                    );
+            } else {
+                std.panic.assert_eq(plan.sites.len(), if mode == 0u32 { 1usize } else { 0usize });
+            }
+        }
+    }
+}

@@ -117,6 +117,42 @@ pub enum ErrorExpr {
     },
 }
 
+-- Handler packets keep the operation ABI in the low byte. The high
+-- bits hold the one-based catch position for a capturing declaration.
+-- Zero there denotes the earlier packet without explicit role metadata.
+pub fn handler_abi_word(abi: u32, index: ?usize) -> ?u32 {
+    return abi while abi != 2u32 and abi <= 3u32 and index.is_none();
+    let i = index?;
+    return null while abi != 2u32 or i >= 0x00ff_ffffusize;
+    abi + (i.as(u32) + 1u32).wrapping_shl(8u32)
+}
+
+pub fn handler_abi(raw: u32) -> ?u32 {
+    let abi = raw'bitvec[0..8].as(u32);
+    return null while abi > 3u32 or (abi != 2u32 and raw != abi);
+    abi
+}
+
+-- Older packets only identify the recovery right when exactly one
+-- parameter has the continuation type. Never guess between two owners.
+pub fn handler_catch_index(pool: *SemanticPool, signature: TermId, raw: u32) -> ?usize {
+    return null while handler_abi(raw) != 2u32 or pool.tag_of(signature) != .function;
+    let count = pool.extra_word(signature, 1usize)?.as(usize);
+    let role = raw'bitvec[8..32].as(usize);
+    if role != 0usize {
+        return null while role > count
+            or pool.extra_word(signature, role + 1usize) != TermId.ty_continuation.raw_u32();
+        return role - 1usize;
+    }
+    var found: ?usize = null;
+    for i in 0usize..count {
+        continue while pool.extra_word(signature, i + 2usize)? != TermId.ty_continuation.raw_u32();
+        return null while found.is_some();
+        found = i;
+    }
+    found
+}
+
 pub enum EffectExpr {
     resume_with(ExprId),
     computation { body: ExprId, effects: ExtraSlice },

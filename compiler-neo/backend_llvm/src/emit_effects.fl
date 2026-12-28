@@ -387,12 +387,20 @@ impl:effects Writer {
         let count = raw'bitvec[0..32].as(usize);
         let start = raw'bitvec[32..64].as(usize);
         return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.tuple;
+        let catch_index: ?usize = if slot.abi.captures_continuation() {
+            luna_body_ir
+                .handler_catch_index(self.frame.module.*.pool.*, slot.signature.core, slot.abi_word)
+                .ok_or(LlvmBackendErr.VerificationFailed)!
+        } else {
+            null
+        }
         var ordinary = 0u32;
         for i in 0usize..count {
             let field = self.frame.unit.*.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
-            if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
+            if catch_index == i {
+                return error LlvmBackendErr.VerificationFailed while self.rt.continuation.*.is_none();
                 let token = self.rt.continuation.*.unwrap();
                 let k_val = self.ir.load(.pointer, token);
                 if self.frame.unit.*.continuation_local(arg) is binding? do {
@@ -513,6 +521,10 @@ impl:effects Writer {
     }
 
     fn finish_resumption(*self, cell: PtrRef) {
+        -- Preparation transferred the recovery right. The arm can still
+        -- have a conditional or unwind cleanup sharing the dispatcher's
+        -- live bit. Disarm it before finish flushes those frames.
+        self.ir.store(self.ir.at_offset(cell, 8u32), self.ir.number(.integer(1u32), 0u64));
         self.ir.store(cell, self.ir.number(.pointer, 0u64));
         let unused = self.ir.number(self.frame.returns.*, 0u64);
         self.finish(unused);

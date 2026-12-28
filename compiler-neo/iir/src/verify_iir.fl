@@ -1125,6 +1125,12 @@ where
         types.check(slot.signature)!;
         return error IirVerifyErr.ErrorEffectAbiMismatch while pool.tag_of(slot.signature.core)
             != RawTermTag.function;
+        if slot.abi.captures_continuation() {
+            let _ =
+                luna_body_ir
+                    .handler_catch_index(pool, slot.signature.core, slot.abi_word)
+                    .ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
+        }
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let arm = unit.handler_arm(handler, slot, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
             -- Never replay an arm that returns the worker's value in
