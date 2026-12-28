@@ -49,3 +49,10 @@ assert(not ok);
 同时比对运行期流式结果与独立的 libblake3 金值。
 单个 u64 结果由 `report_word` 在共用函数中创建流式状态并记录，避免每个调用点都构造一次大型局部值。
 多项轨迹仍逐次调用 `record`。两条路径的 `report` 检查完整的 32 字节并输出一行编号和小写十六进制摘要。
+
+## 参考来源
+
+- **BLAKE3**：Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves & Zooko Wilcox-O'Hearn, *BLAKE3: One Function, Fast Everywhere* (2020)。离线金值另以 `libblake3` 独立交叉核对。
+- **Xoshiro256++**：David Blackman & Sebastiano Vigna, *Scrambled Linear Pseudorandom Number Generators* (*ACM TOMS* 2021 / 2018)。
+- **状态机对拍与反例缩减**：Koen Claessen & John Hughes, *QuickCheck: A Lightweight Tool for Random Testing of Haskell Programs* (ICFP 2000)；Andreas Zeller & Ralf Hildebrandt, *Simplifying and Isolating Failure-Inducing Input* (*IEEE TSE* 2002)。
+- 完整外部署名总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

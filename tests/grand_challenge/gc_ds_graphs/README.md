@@ -196,3 +196,15 @@ D 桶的源点由父列给出，J 桶的源点由逐目标位集给出。
 编译期对每个目标的有效简单路径求顶点交集，四种连通状态的大小依次为 34、33、54、00，
 编码为 `34335400`。种子 8 的 500 步对拍逐点禁用顶点，按可达性差集独立计算支配关系，
 每步比较所有点对并自检。另测 130 点多字位桶、非零入口、动态块回收与断连环。
+
+## 参考来源
+
+- **DS-01**：Daniel D. Sleator & Robert Endre Tarjan, *A Data Structure for Dynamic Trees* (*JCSS* 1983)；*Self-Adjusting Binary Search Trees* (*JACM* 1985)。
+- **DS-02**：Stephen Alstrup, Jacob Holm, Kristian de Lichtenberg & Mikkel Thorup, *Maintaining Information in Fully Dynamic Trees with Top Trees* (*ACM TALG* 2005)；Robert E. Tarjan & Renato F. Werneck, *Self-Adjusting Top Trees* (SODA 2005)。
+- **DS-03**：Jacob Holm, Kristian de Lichtenberg & Mikkel Thorup, *Poly-Logarithmic Deterministic Fully-Dynamic Algorithms for Connectivity, Minimum Spanning Tree, 2-Edge, and Biconnectivity* (*JACM* 2001)。
+- **DS-04**：Monika Rauch Henzinger & Valerie King, *Randomized Fully Dynamic Graph Algorithms with Polylogarithmic Time per Operation* (*JACM* 1999)；Robert Endre Tarjan, *Dynamic Trees as Search Trees via Euler Tours* (*Math. Program.* 1997)。
+- **DS-05**：John E. Hopcroft & Robert Endre Tarjan, *Dividing a Graph into Triconnected Components* (*SIAM J. Comput.* 1973)；Giuseppe Di Battista & Roberto Tamassia, *On-Line Planarity Testing* (*SIAM J. Comput.* 1996)；Carsten Gutwenger & Petra Mutzel, *A Linear Time Implementation of SPQR-Trees* (GD 2000) 与 Gutwenger 博士论文 (TU Dortmund, 2010)。
+- **DS-06**：Ralph E. Gomory & Te C. Hu, *Multi-Terminal Network Flows* (*J. SIAM* 1961)；Dan Gusfield, *Very Simple Methods for All Pairs Network Flow Analysis* (*SIAM J. Comput.* 1990)。
+- **DS-07**：Daniel D. Sleator & Robert Endre Tarjan, *A Data Structure for Dynamic Trees* (*JCSS* 1983)。
+- **DS-08**：Vugranam C. Sreedhar, Guang R. Gao & Yong-Fong Lee, *A New Framework for Exhaustive and Incremental Data Flow Analysis Using DJ Graphs* (PLDI 1996)；*Incremental Computation of Dominator Trees* (*ACM TOPLAS* 1997)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

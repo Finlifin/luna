@@ -135,3 +135,14 @@ Hilbert 批建、反向射线与前五个近邻，另测四象限顺序和空树
 
 种子 37 的 500 次操作同时比较版本祖先扫描和点集穷举。另测两个交点、
 分支回滚、极值坐标、连续排序增删与槽位复用。三种分配器覆盖两池创建和分配失败。
+
+## 参考来源
+
+- **DS-31**：Leonidas J. Guibas & Jorge Stolfi, *Primitives for the Manipulation of General Subdivisions and the Computation of Voronoi Diagrams* (*ACM TOG* 1985)。
+- **DS-32**：David G. Kirkpatrick, *Optimal Search in Planar Subdivisions* (*SIAM J. Comput.* 1983)。
+- **DS-33**：Julien Basch, Leonidas J. Guibas & John Hershberger, *Data Structures for Mobile Data* (SODA 1997 / *J. Algorithms* 1999)。
+- **DS-34**：Norbert Beckmann, Hans-Peter Kriegel, Ralf Schneider & Bernhard Seeger, *The R\*-Tree: An Efficient and Robust Access Method for Points and Rectangles* (SIGMOD 1990)；Ibrahim Kamel & Christos Faloutsos, *Hilbert R-Tree* (VLDB 1994)；Gisli R. Hjaltason & Hanan Samet, *Distance Browsing in Spatial Databases* (*ACM TODS* 1999)。
+- **DS-35**：吉如一（Shengyu Ji），*区间最值操作与历史最值问题*（IOI 中国国家集训队论文集，2016）。
+- **DS-36**：Ingo Wald, *On Fast Construction of SAH-Based Bounding Volume Hierarchies* (IEEE RT 2007)；Henri Dammertz, Johannes Hanika & Alexander Keller, *Shallow Bounding Volume Hierarchies for Fast SIMD Ray Tracing* (*CGF* 2008)；Andrew Kensler, *Tree Rotations for Improving Bounding Volume Hierarchies* (IEEE RT 2008)。
+- **DS-37**：李超线段树（Chao Li）；Mark H. Overmars & Jan van Leeuwen, *Maintenance of Configurations in the Plane* (*JCSS* 1981)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

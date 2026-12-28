@@ -189,3 +189,15 @@ DFUDS 的导航可线性扫描，LCA 逐步上移较大编号。固定块宽的�
 
 SIMD 扫描使用 `Simd<u32, 4>.ge`。与 DS-23 相同，
 [局部优化档位](../../../issues/gc-wavelet-pipeline/README.md)尚未接通，F13 仍未通过。
+
+## 参考来源
+
+- **DS-23**：Francisco Claude, Gonzalo Navarro & Alberto Ordóñez, *The Wavelet Matrix: An Efficient Wavelet Tree for Large Alphabets* (SPIRE 2012 / *Information Systems* 2015)。
+- **DS-24**：Paolo Ferragina & Giovanni Manzini, *Opportunistic Data Structures with Applications* (FOCS 2000) / *Indexing Compressed Text* (*JACM* 2005)；Veli Mäkinen & Gonzalo Navarro, *Succinct Suffix Arrays Based on Run-Length Encoding* (*JDA* 2005)。
+- **DS-25**：Takaaki Nishimoto & Yasuo Tabei, *Optimal-Time Queries on BWT-runs Compressed Indexes* (ICALP 2021)；Travis Gagie, Gonzalo Navarro & Nicola Prezza, *Fully Functional Suffix Trees and Optimal Text Searching in BWT-Runs Bounded Space* (*JACM* 2020)。
+- **DS-26**：Esko Ukkonen, *On-Line Construction of Suffix Trees* (*Algorithmica* 1995)；Michael A. Bender & Martin Farach-Colton, *The LCA Problem Revisited* (LATIN 2000)。
+- **DS-27**：Anselm Blumer, Janet Blumer, David Haussler, Andrzej Ehrenfeucht, M. T. Chen & Joel Seiferas, *The Smallest Automaton Recognizing the Subwords of a Text* (*TCS* 1985)；Daniel D. Sleator & Robert Endre Tarjan (*JCSS* 1983)。
+- **DS-28**：Mikhail Rubinchik & Arseny M. Shur, *EERTREE: An Efficient Data Structure for Processing Palindromes in Strings* (IWOCA 2015 / *European J. Combinatorics* 2018)。
+- **DS-29**：Rajeev Raman, Venkatesh Raman & S. Srinivasa Rao, *Succinct Indexable Dictionaries with Applications to Encoding k-ary Trees, Prefix Sums and Multisets* (SODA 2002 / *ACM TALG* 2007)；Guy Jacobson (LOUDS, FOCS 1989)；David Benoit et al. (DFUDS, *Algorithmica* 2005)。
+- **DS-30**：Peter Elias (*JACM* 1974) & Robert M. Fano (1971)；Giuseppe Ottaviano & Rossano Venturini, *Partitioned Elias–Fano Indexes* (SIGIR 2014)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

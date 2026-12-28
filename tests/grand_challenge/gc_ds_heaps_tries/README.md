@@ -122,3 +122,14 @@ Node48 用 256 字节目录定位子槽，Node256 直接索引。升级或缩小
 核对每段的可行性和最大性。测试覆盖 4096 键多层、全宽间隔、静态表的所有间隙及拒绝输入。
 三分配器与编译期枚举核对 64 个查询的秩和 1619。
 [F13 优化属性](../../../issues/gc-wavelet-pipeline/README.md)仍挂起。
+
+## 参考来源
+
+- **DS-09**：Gerth Stølting Brodal, *Worst-Case Efficient Priority Queues* (SODA 1996)。
+- **DS-10**：Gerth Stølting Brodal, George Lagogiannis & Robert Endre Tarjan, *Strict Fibonacci Heaps* (STOC 2012 / *ACM TALG* 2025)。
+- **DS-11**：Peter van Emde Boas, *Preserving Order in a Forest in Less Than Logarithmic Time* (FOCS 1975)；Dan E. Willard, *Log-Logarithmic Worst-Case Range Queries Are Possible in Space Θ(N)* (*IPL* 1983)。
+- **DS-12**：Michael L. Fredman & Dan E. Willard, *Surpassing the Information Theoretic Bound with Fusion Trees* (*JCSS* 1993)。
+- **DS-13**：Alon Itai, Alan G. Konheim & Michael Rodeh, *A Sparse Table Implementation of Priority Queues* (ICALP 1981)；Michael A. Bender, Erik D. Demaine & Martin Farach-Colton, *Cache-Oblivious B-Trees* (FOCS 2000 / *SIAM J. Comput.* 2005)；Harald Prokop, *Cache-Oblivious Algorithms* (MIT 硕士论文, 1999)。
+- **DS-14**：Viktor Leis, Alfons Kemper & Thomas Neumann, *The Adaptive Radix Tree: ARTful Indexing for Main-Memory Databases* (ICDE 2013)。
+- **DS-15**：Paolo Ferragina & Giorgio Vinciguerra, *The PGM-Index: A Fully-Dynamic Compressed Learned Index with Provable Worst-Case Bounds* (*PVLDB* 2020)；A. M. Andrew, *Another Efficient Algorithm for Convex Hulls in Two Dimensions* (*IPL* 1979)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

@@ -102,3 +102,14 @@ x = (a + bt) / (2ᵉ(1+t)) 的变换系数并检查变号数。若切点是根�
 会触发[运行时依赖环境问题](../../../issues/gc-blossom-inline-owner/README.md)。
 种子 40 的 500 组已知根多项式另带重复因子和无实根因子，独立验证顺序和根值。
 另测有理重根、近邻根定点收缩、160 位平方根区间与流的逐字一致性，以及逐分配点失败。
+
+## 参考来源
+
+- **ALG-031**：James W. Cooley & John W. Tukey (1965)；John M. Pollard (*Math. Comp.* 1971)；Peter L. Montgomery (*Math. Comp.* 1985)；Harvey L. Garner (1959)。
+- **ALG-032**：Richard P. Brent & H. T. Kung, *Fast Algorithms for Manipulating Formal Power Series* (*JACM* 1978)；Alin Bostan, Grégoire Lecerf & Éric Schost, *Tellegen's Principle into Practice* (ISSAC 2003)。
+- **ALG-033**：Elwyn R. Berlekamp (1968)；James L. Massey (*IEEE Trans. Inf. Theory* 1969)；Alin Bostan & Ryuhei Mori, *A Simple and Fast Algorithm for Computing the N-th Term of a Linearly Recurrent Sequence* (SOSA 2021)。
+- **ALG-034**：David G. Cantor & Hans Zassenhaus, *A New Algorithm for Factoring Polynomials over Finite Fields* (*Math. Comp.* 1981)；Joachim von zur Gathen & Jürgen Gerhard, *Modern Computer Algebra*。
+- **ALG-035**：Bruno Buchberger (1965 / EUROSAM 1979)；Jean-Charles Faugère, *A New Efficient Algorithm for Computing Gröbner Bases (F4)* (*J. Pure Appl. Algebra* 1999)。
+- **ALG-039**：Erwin H. Bareiss (*Math. Comp.* 1968)；Charles Hermite (1851)；Henry John Stephen Smith (1861)；Henri Cohen, *A Course in Computational Algebraic Number Theory* (1993)。
+- **ALG-040**：Jacques Charles François Sturm (1829)；George E. Collins & Alkiviadis G. Akritas, *Polynomial Real Root Isolation Using Descartes' Rule of Signs* (SYMSAC 1976)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

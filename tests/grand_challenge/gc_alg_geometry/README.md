@@ -250,3 +250,17 @@ DS-09 BrodalQueue 用 u128 键依次比较非负 binary64 代价和两个原顶�
 种子 30 的 500 个独立轴缩放八面体用解析最优值比较首轮代价并检查两轮拓扑。
 三分配器和逐点 OOM 覆盖网格构建、简化和最终拓扑导出。另测非法面、反转法向、
 非边收缩、跨网格句柄拒绝及奇数目标。
+
+## 参考来源
+
+- **ALG-021**：Steven Fortune, *A Sweepline Algorithm for Voronoi Diagrams* (SoCG 1986 / *Algorithmica* 1987)。
+- **ALG-022**：Leonidas J. Guibas & Jorge Stolfi (*ACM TOG* 1985)；Charles L. Lawson (1977)；Jonathan Richard Shewchuk, *Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates* (*DCG* 1997)。
+- **ALG-023**：Jon Louis Bentley & Thomas A. Ottmann, *Algorithms for Reporting and Counting Geometric Intersections* (*IEEE Trans. Comput.* 1979)；Mark de Berg et al., *Computational Geometry* (3rd ed., 2008)。
+- **ALG-024**：Kenneth L. Clarkson & Peter W. Shor, *Applications of Random Sampling in Computational Geometry, II* (*DCG* 1989)；Mark de Berg et al. (2008)。
+- **ALG-025**：Michael R. Garey, David S. Johnson, Franco P. Preparata & Robert Endre Tarjan, *Triangulating a Simple Polygon* (*IPL* 1978)；Mark de Berg et al. (2008)。
+- **ALG-026**：Bala R. Vatti, *A Generic Solution to Polygon Clipping* (*CACM* 1992)；Günther Greiner & Kai Hormann (*ACM TOG* 1998)；Francisco Martínez et al. (*Comput. Geosci.* 2009)。
+- **ALG-027**：Elmer G. Gilbert, Daniel W. Johnson & S. Sathiya Keerthi (*IEEE J. Robot. Autom.* 1988)；Gino van den Bergen, *Proximity Queries and Penetration Depth Computation on 3D Game Objects* (GDC 2001 / 2004)。
+- **ALG-028**：Emo Welzl, *Smallest Enclosing Disks (Balls and Ellipsoids)* (LNCS 555, 1991)；Bernd Gärtner (ESA 1999)；Godfried T. Toussaint, *Solving Geometric Problems with the Rotating Calipers* (IEEE MELECON 1983)。
+- **ALG-029**：Franco P. Preparata & Michael I. Shamos, *Computational Geometry: An Introduction* (1985)。
+- **ALG-030**：Michael Garland & Paul S. Heckbert, *Surface Simplification Using Quadric Error Metrics* (SIGGRAPH 1997)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

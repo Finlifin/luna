@@ -239,3 +239,17 @@ Workers.new(threads) 创建 1 到 16 个 parallel_kit 工作线程，使用池�
 单字 `Value` 把浮点原位模式旋转 16 位，统一 NaN 编码后将预留标签分给布尔、空值、48 位小整数和对象。对象由 24 位槽号和 24 位代数组成，代数耗尽的槽不再复用。编译期生成无碰撞的低半字节调度表并做静态字节码检查，运行时也核对完整操作码。八寄存器机器支持二元对象、数值计算和单捕获读取闭包，显式关闭时将寄存器引用提升到堆。未实现多捕获或任意函数调用栈。
 
 每条指令推进一项标记或清扫工作。以纪元翻转代替清白遍历，线性写凭证保存删除前的旧边，Yuasa 删除屏障和新边着色维持快照和强三色约束。测试在灰父节点扫描前删边，检查本轮存活、下一轮清除与槽位复用。500 步堆链表与数组栈逐步对照。
+
+## 参考来源
+
+- **ALG-091**：Diego Ongaro & John Ousterhout, *In Search of an Understandable Consensus Algorithm* (USENIX ATC 2014)；Diego Ongaro 博士论文 (Stanford, 2014)。
+- **ALG-092**：Michael J. Cahill, Uwe Röhm & Alan D. Fekete, *Serializable Isolation for Snapshot Databases* (SIGMOD 2008 / *ACM TODS* 2009)；Hal Berenson et al. (SIGMOD 1995)。
+- **ALG-093**：C. Mohan, Don Haderle, Bruce Lindsay, Hamid Pirahesh & Peter Schwarz, *ARIES: A Transaction Recovery Method Supporting Fine-Granularity Locking and Partial Rollbacks Using Write-Ahead Logging* (*ACM TODS* 1992)。
+- **ALG-094**：Matthew Weidner & Martin Kleppmann, *The Art of the Fugue: Minimizing Interleaving in Collaborative Text Editing* (arXiv 2023 / *IEEE TPDS* 2025)；Martin Kleppmann, Dominic P. Mulligan, Victor B. F. Gomes & Alastair R. Beresford, *A Highly-Available Move Operation for Replicated Trees* (*IEEE TPDS* 2021/2022)。
+- **ALG-095**：David J. Pearce & Paul H. J. Kelly, *A Dynamic Topological Sort Algorithm for Directed Acyclic Graphs* (*ACM JEA* 2006)。
+- **ALG-096**：Robert D. Blumofe et al. (Cilk, PPoPP 1995)；Guy E. Blelloch, *Prefix Sums and Their Applications* (1990)；Volker Strassen (*Numer. Math.* 1969)。
+- **ALG-097**：K. Mani Chandy & Leslie Lamport (*ACM TOCS* 1985)；Edsger W. Dijkstra & Carel S. Scholten (*IPL* 1980)。
+- **ALG-098**：Maurice P. Herlihy & Jeannette M. Wing (*ACM TOPLAS* 1990)；Jeannette M. Wing & Chun Gong (*JPDC* 1993)；Gavin Lowe, *Testing for Linearizability* (*Concurrency Comput.: Pract. Exper.* 2017)。
+- **ALG-099**：Goetz Graefe (Volcano, *IEEE TKDE* 1994)；Thomas Neumann (Push-based compilation, *PVLDB* 2011)；Peter Boncz, Marcin Zukowski & Niels Nes (MonetDB/X100, CIDR 2005)。
+- **ALG-100**：IEEE 754-2019（NaN-boxing 与旋转指针标签）；Edsger W. Dijkstra et al. (三色标记, *CACM* 1978)；Taichi Yuasa, *Real-Time Garbage Collection on General-Purpose Machines* (*J. Syst. Softw.* 1990)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

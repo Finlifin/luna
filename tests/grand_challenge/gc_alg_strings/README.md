@@ -120,3 +120,17 @@ Kasai 构造相邻后缀的 LCP，以笛卡尔树上的欧拉序把区间最小�
 `1522628699095938`。另用直接枚举验证长度不超过 8 的全部二进制串。
 
 各项金值都用独立模型计算，再用系统 libblake3 对小端 u64 的 8 个字节求摘要。
+
+## 参考来源
+
+- **ALG-011**：Ge Nong, Sen Zhang & Wai Hong Chan, *Two Efficient Algorithms for Linear Time Suffix Array Construction* (DCC 2009 / *IEEE Trans. Comput.* 2011)。
+- **ALG-012**：Toru Kasai, Gunho Lee, Hiroki Arimura, Setsuo Arikawa & Kunsoo Park (CPM 2001)；Johannes Fischer & Volker Heun, *Space-Efficient Preprocessing Schemes for Range Minimum Queries on Static Arrays* (*SIAM J. Comput.* 2011)。
+- **ALG-013**：Hideo Bannai, Tomohiro I, Shunsuke Inenaga, Yuto Nakashima, Masayuki Takeda & Kazuya Tsuruta, *The "Runs" Theorem* (SODA 2015 / *SIAM J. Comput.* 2017)；Roman Kolpakov & Gregory Kucherov (FOCS 1999)。
+- **ALG-014**：Jean-Pierre Duval, *Factorizing Words over an Ordered Alphabet* (*J. Algorithms* 1983)；Frantisek Franek, A. S. M. Sohidull Islam, M. Sohel Rahman & William F. Smyth (Lyndon arrays, PSC 2016)；Hideo Bannai et al. (SODA 2015)。
+- **ALG-015**：Alfred V. Aho & Margaret J. Corasick, *Efficient String Matching: An Aid to Bibliographic Search* (*CACM* 1975)；Jon Louis Bentley & James B. Saxe, *Decomposable Searching Problems I* (*J. Algorithms* 1980)。
+- **ALG-016**：Gene Myers, *A Fast Bit-Vector Algorithm for Approximate String Matching Based on Dynamic Programming* (*JACM* 1999)；Robert A. Wagner & Michael J. Fischer (*JACM* 1974)。
+- **ALG-017**：Jacob Ziv & Abraham Lempel (*IEEE Trans. Inf. Theory* 1977)；Maxime Crochemore & Lucian Ilie, *Computing Longest Previous Factor in Linear Time and Applications* (*IPL* 2008)。
+- **ALG-018**：Michael Burrows & David J. Wheeler (DEC SRC TR 124, 1994)；Jon Louis Bentley, Daniel D. Sleator, Robert Endre Tarjan & Victor K. Wei (MTF, *CACM* 1986)；Peter M. Fenwick (*SPE* 1994)。
+- **ALG-019**：N. Jesper Larsson & Alistair Moffat, *Off-Line Dictionary-Based Compression* (DCC 1999 / *Proc. IEEE* 2000)；Richard M. Karp & Michael O. Rabin (*IBM J. R&D* 1987)。
+- **ALG-020**：Gabriele Fici, Travis Gagie, Juha Kärkkäinen & Dominik Kempa (*JDA* 2014)；Tomohiro I, Shiho Sugimoto, Shunsuke Inenaga, Hideo Bannai & Masayuki Takeda (CPM 2014)；Mikhail Rubinchik & Arseny M. Shur (Eertree, 2015/2018)。
+- 汇总表见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)。

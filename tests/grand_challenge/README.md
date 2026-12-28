@@ -123,3 +123,7 @@ Linux 报告的 `elf.functions` 读取最终 ELF 的静态符号表。
 `distinct_ranges` 是去重后的区间数，`covered_bytes` 对所有区间取并集后计数，
 重叠部分只计一次。未被覆盖的字节可能包含对齐填充或缺少尺寸信息的代码。
 没有静态符号表时报告 `null`。这些静态数字用于定位代码体积变化，不表示执行频率。
+
+## 外部引用与参考来源
+
+本套件中的全部数据结构与算法实现均为依据公开发表论文、标准规范（IETF RFC、NIST FIPS/SP、IEEE 754）与经典参考设计在 Flurry 中独立编写的洁净室实现。逐项外部引用与署名总表见仓库根目录的 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md#6-grand-challenge-benchmark-suite-testsgrand_challenge)，各挑战包的 `README.md` 末尾亦列出该分组内每个编号对应的原始论文与标准来源。
