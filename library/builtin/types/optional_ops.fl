@@ -223,9 +223,9 @@ pub trait OptionalOps where T {
 }
 
 pub trait OptionalUnwrap :- OptionalOps<T> where T {
-    fn unwrap(self) -> T where outcomes system();
-    fn expect(self, message: str) -> T;
-    unsafe fn unwrap_unchecked(self) -> T;
+    fn unwrap(self) -> &self'reach T where outcomes system();
+    fn expect(self, message: str) -> &self'reach T;
+    unsafe fn unwrap_unchecked(self) -> &self'reach T;
 }
 
 impl OptionalOps<T> for ?T where T {
@@ -545,7 +545,7 @@ impl OptionalOps<T> for ?T where T {
 }
 
 impl OptionalUnwrap<T> for ?T where T {
-    fn unwrap(self) -> T
+    fn unwrap(self) -> &self'reach T
     where
         outcomes system() =
         self match {
@@ -553,13 +553,13 @@ impl OptionalUnwrap<T> for ?T where T {
             null => runtime_panic("called unwrap() on an absent optional value"),
         }
 
-    fn expect(self, message: str) -> T =
+    fn expect(self, message: str) -> &self'reach T =
         self match {
             value? => value,
             null => runtime_panic(message),
         }
 
-    unsafe fn unwrap_unchecked(self) -> T =
+    unsafe fn unwrap_unchecked(self) -> &self'reach T =
         self match {
             value? => value,
             null => runtime_abort(),

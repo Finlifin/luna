@@ -1,0 +1,91 @@
+use std.prelude.*;
+
+fn wrap(value: T) -> &value ?T where T { value }
+
+test scalar_optional_unwrap_preserves_values {
+    let scalar: ?u32 = 37u32;
+    std.panic.assert_eq(scalar.unwrap(), 37u32);
+    std.panic.assert_eq(scalar.expect("scalar"), 37u32);
+    std.panic.assert_eq(unsafe { scalar.unwrap_unchecked() }, 37u32);
+    let nested = wrap(scalar);
+    std.panic.assert_eq(nested.unwrap().expect("nested scalar"), 37u32);
+}
+
+fn nested_read(src: Slice<u8>) -> &src Slice<u8> {
+    let nested = wrap(src.slice(1usize, 3usize));
+    nested.unwrap().expect("nested slice")
+}
+
+test nested_optional_view_aliases_source {
+    var input = [1u8, 2u8, 3u8];
+    let got = nested_read(input.as_slice());
+    std.panic.assert_eq(got.len(), 2usize);
+    std.panic.assert_eq(got[0usize].*, 2u8);
+    std.panic.assert_eq(got[1usize].*, 3u8);
+    std.panic.assert_eq(got.as_addr(), input.as_slice().as_addr() + 1usize);
+    let nested = wrap(input.as_slice().slice(0usize, 2usize));
+    let direct = unsafe { nested.unwrap().unwrap_unchecked() }
+    std.panic.assert_eq(direct.as_addr(), input.as_slice().as_addr());
+}
+
+fn index_value(idx: ?usize) -> usize {
+    var entries = Vec<usize>.new();
+    entries.push(19usize);
+    entries.push(27usize);
+    let value = entries[idx.unwrap()].*;
+    var acc = 0usize;
+    for i in idx.unwrap()..entries.len() {
+        acc += entries[i].*;
+    }
+    value + acc
+}
+
+test scalar_optional_index_and_range {
+    std.panic.assert_eq(index_value(0usize), 65usize);
+    std.panic.assert_eq(index_value(1usize), 54usize);
+}
+
+fn indexed_sum(indices: *Vec<usize>, at: usize) -> usize {
+    let values = [3usize, 7usize, 13usize];
+    let idx = indices.get(at);
+    var acc = values[indices.get(at).unwrap()].*;
+    for i in 0usize..idx.expect("end") {
+        acc += values[i].*;
+    }
+    for i in idx.unwrap()..values.len() {
+        acc += values[i].*;
+    }
+    acc
+}
+
+test optional_index_selects_array_protocol_and_infers_each_range_endpoint {
+    var indices = Vec<usize>.new();
+    indices.push(2usize);
+    indices.push(0usize);
+    std.panic.assert_eq(indexed_sum(indices.ref, 0usize), 36usize);
+    std.panic.assert_eq(indexed_sum(indices.ref, 1usize), 26usize);
+}
+
+struct Parser {
+    buffer: Vec<u8>,
+}
+
+fn read_first(p: *Parser, bytes: Slice<u8>) -> u8
+where
+    requires separated(bytes, p.buffer.storage_view()),
+{
+    bytes.get(0usize).unwrap_or(0u8)
+}
+
+test optional_payload_keeps_the_source_buffer_when_passed_to_a_disjoint_sink {
+    let data = String.from_str("abc");
+    var p = Parser { buffer: Vec<u8>.with_capacity(16usize) }
+    for start in 0usize..data.len() {
+        let expected = data.as_bytes()[start].*;
+        let part = data.as_bytes().slice(start, data.len());
+        std.panic.assert_eq(read_first(p.ref, part.unwrap()), expected);
+        std.panic.assert_eq(read_first(p.ref, part.expect("in bounds")), expected);
+        let direct = unsafe { part.unwrap_unchecked() }
+        std.panic.assert_eq(read_first(p.ref, direct), expected);
+    }
+}
