@@ -16740,6 +16740,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         )
     }
 
+    // The caller may already have proved separation for the allocation
+    // underlying a descriptor. Projecting its element pointer through an
+    // exact return view keeps that allocation and all receiver obligations.
+    fn forwards_range_descriptor(&mut self, state: &TwoGraphState, expr: ExprId) -> bool {
+        let ty = self.body.ty(expr).core;
+        if self.separation_element(ty).is_some() {
+            return true;
+        }
+        let semantic_pool::TermData::Pointer(element) = self.pt.fcu.pool.view(ty) else {
+            return false;
+        };
+        let Some(descriptor) = self.range_borrow_input(state, expr, element) else {
+            return false;
+        };
+        self.separation_element(self.body.ty(descriptor).core) == Some(element)
+    }
+
     // A source.*'reach precondition applies to a borrow of that exact
     // range. Recheck the entry load against writes on either path.
     fn forwards_loaded_range(
@@ -16958,9 +16975,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && !owned(right)
                     && (c.carried_a
                         || self.allocation_element_pointer(a, left, c.arg_a_expr)
-                        || self
-                            .separation_element(self.body.ty(c.arg_a_expr).core)
-                            .is_some()) =>
+                        || self.forwards_range_descriptor(state, c.arg_a_expr)) =>
             {
                 (a, left, c.param_a, b, right, c.param_b)
             }
@@ -16970,9 +16985,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && !owned(left)
                     && (c.carried_b
                         || self.allocation_element_pointer(b, right, c.arg_b_expr)
-                        || self
-                            .separation_element(self.body.ty(c.arg_b_expr).core)
-                            .is_some()) =>
+                        || self.forwards_range_descriptor(state, c.arg_b_expr)) =>
             {
                 (b, right, c.param_b, a, left, c.param_a)
             }

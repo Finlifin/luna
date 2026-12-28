@@ -538,6 +538,44 @@ fn literal() {
 }
 
 #[test]
+fn range_borrow_from_allocation_preserves_every_writer_region() {
+    let dir = fresh_temp_dir("allocation-range-borrow");
+    let source = r#"use builtin.fmt.ByteWriter;
+use std.string.String;
+
+fn emit(data: *u8, writer: *W)
+where
+    W :- ByteWriter,
+    requires separated(data, writer),
+    requires separated(data, W.as(ByteWriter).spare_view(writer)),
+{}
+
+fn forward(owner: *String, out: *W)
+where
+    W :- ByteWriter,
+    requires separated(owner.buffer(), out),
+    requires separated(owner.buffer(), W.as(ByteWriter).spare_view(out)),
+{
+    let text = owner.as_str();
+    let copy = text;
+    unsafe { emit(copy.ptr(), out); }
+}
+"#;
+    let (errors, notes) = check_case(&dir, "both", source);
+    assert_eq!(errors, 0, "{notes}");
+    for (name, missing) in [
+        ("missing_slot", "requires separated(owner.buffer(), out),"),
+        (
+            "missing_spare",
+            "requires separated(owner.buffer(), W.as(ByteWriter).spare_view(out)),",
+        ),
+    ] {
+        let (errors, notes) = check_case(&dir, name, &source.replace(missing, ""));
+        assert!(errors > 0 && notes.contains("E7307"), "{notes}");
+    }
+}
+
+#[test]
 fn range_borrows_follow_immutable_copies_and_explicit_descriptor_reach() {
     let dir = fresh_temp_dir("loaded-range-separation");
     let base = r#"use std.prelude.*;
