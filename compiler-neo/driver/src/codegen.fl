@@ -70,6 +70,30 @@ fn restore_for_cleanup(
     }
 }
 
+-- Implicit destructors are not call expressions. Restore concrete local
+-- bodies before discovery reads them, even when their effects alone would
+-- never have selected them as replay roots. Instance-only obligations are
+-- resolved separately after lowering, when their subjects are concrete.
+fn ensure_cleanup_bodies_for_codegen(
+    fc: *Fcu,
+    body: *luna_body_ir.BodyIr,
+    cert: *luna_fcu.Certificate,
+    bindings: *Bindings,
+) -> !DriverErr void {
+    return while not bindings.has_skipped_bodies.*;
+    let count? = luna_iir.certified_cleanup_count(cert) else {
+        return error failure(fc, body.owner.*, "discovery", "invalid cleanup certificate");
+    }
+    for i in 0usize..count {
+        let (method, _)? = luna_iir.certified_cleanup_target(fc, body, cert, i)! {
+            err => return error failure(fc, body.owner.*, "discovery", err.description()),
+        } else {
+            continue;
+        }
+        ensure_local_body_for_codegen(fc, method, bindings)!;
+    }
+}
+
 -- Materialize skipped 1-hop local callees referenced by `body` before `MonoQueue.discover`
 -- computes their `PhysicalCodegenKey` to check `skip_physical`.
 fn ensure_body_callees_for_codegen(
@@ -898,6 +922,7 @@ fn lower_verified(
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
     ensure_body_callees_for_codegen(fc, body, bindings)!;
+    ensure_cleanup_bodies_for_codegen(fc, body, cert, bindings)!;
     let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }

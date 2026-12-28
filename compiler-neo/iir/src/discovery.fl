@@ -438,6 +438,32 @@ fn rename_origins(
     fc.pool.intern_env(atoms.as_slice())
 }
 
+-- Resolve only the witness recorded at each cleanup site. Both lazy body
+-- materialization and discovery may publish declarations between calls, so
+-- keep the certificate's borrowed word slice inside each lookup.
+pub fn certified_cleanup_count(cert: *Certificate) -> ?usize {
+    let words = cert.summary.*.words(cert.words.as_slice(), 3usize)?;
+    luna_verify.cleanup_count(words)
+}
+
+pub fn certified_cleanup_target(
+    fc: *Fcu,
+    body: *BodyIr,
+    cert: *Certificate,
+    index: usize,
+) -> !MonoErr ?Tuple<DeclId, BodyWitnessRecord> {
+    let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
+    let site = cleanup_site(words, index).ok_or(MonoErr.InvalidWitness)!;
+    let slot? = site.witness else { return null; }
+    let witness = body.witness_of(slot).ok_or(MonoErr.InvalidWitness)!;
+    let method? = drop_method(fc, witness)! {
+        _ => return error MonoErr.InvalidWitness,
+    } else {
+        return null;
+    }
+    (method, witness)
+}
+
 impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     fn resolve_call(
         *self,
@@ -683,20 +709,10 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     {
         return error MonoErr.InvalidArgument while parent.key.decl != body.owner.*;
         var out = Discovered { keys: Vec<PhysicalCodegenKey>.new(), indices: Vec<u32>.new() }
-        let words = cert.summary.*.words(cert.words.as_slice(), 3usize).ok_or(MonoErr.InvalidWitness)!;
-        let count = luna_verify.cleanup_count(words).ok_or(MonoErr.InvalidWitness)!;
-
+        let count = certified_cleanup_count(cert).ok_or(MonoErr.InvalidWitness)!;
         for i in 0usize..count {
             out.indices.push(u32.MAX);
-            let site = cleanup_site(words, i).ok_or(MonoErr.InvalidWitness)!;
-            let slot? = site.witness else { continue; }
-            let w = body.witness_of(slot).ok_or(MonoErr.InvalidWitness)!;
-            let d? = drop_method(fc, w)! {
-                _ => return error MonoErr.InvalidWitness,
-            } else {
-                continue;
-            }
-
+            let (d, w)? = certified_cleanup_target(fc, body, cert, i)! else { continue; }
             let t = from_witness(body, d, w)!;
             let start = out.cleanup_origins.len();
             if self.resolve_call(parent, body, t.ref, .origins = out.cleanup_origins.ref)! is instance? do {
