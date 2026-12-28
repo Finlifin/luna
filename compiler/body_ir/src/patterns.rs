@@ -562,6 +562,25 @@ impl<'a> PatternStoreRef<'a> {
         decode_pat(self.ops[id.index()], self.data[id.index()], self.extra)
     }
 
+    /// A capturing arm is normalized to (requester arguments..., catch).
+    /// A wildcard has no local, even when other parameters are continuations.
+    pub fn handler_continuation(&self, pattern: PatId) -> Option<LocalIdx> {
+        if pattern.index() >= self.len() {
+            return None;
+        }
+        let catch = match self.view(pattern) {
+            PatView::Tuple(parts) => parts.iter().next_back()?,
+            _ => pattern,
+        };
+        if catch.index() >= self.len() {
+            return None;
+        }
+        match self.view(catch) {
+            PatView::Binding { local, .. } => Some(local),
+            _ => None,
+        }
+    }
+
     pub fn to_owned(&self) -> PatternStore {
         PatternStore {
             ops: self.ops.to_vec(),

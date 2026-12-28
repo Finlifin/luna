@@ -424,6 +424,22 @@ pub struct OwnedFnSig {
     pub span: SourceSpan,
 }
 
+impl OwnedFnSig {
+    /// Requesters supply ordinary parameters only. Retain the HIR local
+    /// identities for dependent arguments and renumber their call slots.
+    pub(crate) fn request_signature(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.params.iter().any(|p| p.ty.is_catch()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut request = self.clone();
+        request.params.retain(|p| !p.ty.is_catch());
+        for (index, param) in request.params.iter_mut().enumerate() {
+            param.index = index as u32;
+        }
+        std::borrow::Cow::Owned(request)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OwnedFnParam {
     pub local_id: u32,

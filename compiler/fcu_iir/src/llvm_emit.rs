@@ -4357,9 +4357,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let mut arm_k_locals: FxHashSet<LocalIdx> = FxHashSet::default();
                 for arm in &cap_hdl.arms {
-                    if let Some(kl) =
-                        extract_k_local_from_pat(unit, arm.pattern, incoming_args.len())
-                    {
+                    if let Some(kl) = unit.patterns.as_ref().handler_continuation(arm.pattern) {
                         arm_k_locals.insert(kl);
                     }
                 }
@@ -4399,7 +4397,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .initialized_locals
                         .clone_from(&cap_hdl.initialized_locals);
                     hdl_ctx.deferred_osdc_live_locals = Some(smallvec::SmallVec::new());
-                    let k_local = extract_k_local_from_pat(unit, arm.pattern, incoming_args.len());
+                    let k_local = unit.patterns.as_ref().handler_continuation(arm.pattern);
 
                     if incoming_args.len() == 1 {
                         self.emit_pattern_match(
@@ -11770,17 +11768,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     match hd.abi {
                         EffectAbi::DirectPassing => {}
                         EffectAbi::Capturing => {
-                            let (mut arg_terms, y_term) =
+                            // Requester signatures already exclude the control slot.
+                            let (arg_terms, y_term) =
                                 self.extract_effect_sig_terms(hd.signature.core);
-                            // Strip trailing `catch k: builtin.Continuation` from requester args.
-                            if arg_terms.last().is_some_and(|&t| {
-                                matches!(
-                                    self.fcu.pool.view(t),
-                                    TermData::Primitive(Primitive::Continuation)
-                                )
-                            }) {
-                                arg_terms.pop();
-                            }
                             let hdl_sym = helper(
                                 self.fcu,
                                 ctx.unit,
@@ -18629,24 +18619,6 @@ fn collect_pat_locals(unit: &IirUnit, pat: PatId, out: &mut FxHashSet<LocalIdx>)
             }
         }
         _ => {}
-    }
-}
-
-fn extract_k_local_from_pat(unit: &IirUnit, pat: PatId, total_args: usize) -> Option<LocalIdx> {
-    if pat.index() >= unit.patterns.ops.len() {
-        return None;
-    }
-    let k_pat = if total_args <= 1 {
-        pat
-    } else if let PatView::Tuple(subs) = unit.patterns.view(pat) {
-        let list: Vec<PatId> = subs.iter().collect();
-        *list.get(total_args - 1)?
-    } else {
-        return None;
-    };
-    match unit.patterns.view(k_pat) {
-        PatView::Binding { local, .. } => Some(local),
-        _ => None,
     }
 }
 

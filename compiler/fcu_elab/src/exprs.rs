@@ -7792,14 +7792,23 @@ fn extract_effect_op_sig(
 }
 
 /// Determine the [`body_ir::EffectAbi`] for an effect operation declaration (`Async`, `Capturing`,
-/// `DirectPassing`, or `Direct`) by inspecting its HIR modifiers, trailing `catch` parameter,
-/// signature `Continuation` parameter, and `^attrs.effects.direct_passing` attributes.
+/// `DirectPassing`, or `Direct`). The declaration records capture permission
+/// independently of any ordinary parameters with type `Continuation`.
 fn effect_op_abi(
     exec: &FcuElabExecutor,
     elab: &UnitElab<'_, '_, '_>,
     op_decl: DeclId,
-    sig_term: TermId,
 ) -> body_ir::EffectAbi {
+    if elab
+        .pt
+        .fcu
+        .decls
+        .effect_catch_slots
+        .get(op_decl.0)
+        .is_some()
+    {
+        return body_ir::EffectAbi::Capturing;
+    }
     if elab
         .pt
         .fcu
@@ -7811,16 +7820,9 @@ fn effect_op_abi(
     }
     let mut is_direct_passing = false;
     if let Some(early) = exec.with_decl_hir(elab.pt.fcu, op_decl, |op_file, op_item| {
-        if let crate::hir_repr::OwnedItemKind::Effect(fn_sig, mods) = &op_item.kind {
+        if let crate::hir_repr::OwnedItemKind::Effect(_, mods) = &op_item.kind {
             if mods.is_async {
                 return Some(body_ir::EffectAbi::Async);
-            }
-            if fn_sig
-                .params
-                .last()
-                .is_some_and(|p| p.ty.flags & hir::common::TPARAM_CATCH != 0)
-            {
-                return Some(body_ir::EffectAbi::Capturing);
             }
             is_direct_passing = mods.is_direct_passing;
         }
@@ -7840,30 +7842,6 @@ fn effect_op_abi(
     }) && let Some(abi) = early
     {
         return abi;
-    }
-    // Also inspect the canonical signature term (works even for mounted `.flimg` effect decls).
-    let mut cur = sig_term;
-    for _ in 0..4 {
-        match elab.pool().view(cur) {
-            TermData::Function { params, .. } => {
-                if params.into_iter().last().is_some_and(|p| {
-                    matches!(
-                        elab.pool().view(p.ty),
-                        TermData::Primitive(semantic_pool::Primitive::Continuation)
-                    )
-                }) {
-                    return body_ir::EffectAbi::Capturing;
-                }
-                break;
-            }
-            TermData::PureFunction(inner)
-            | TermData::UnsafeFunction(inner)
-            | TermData::ComptimeFunction(inner)
-            | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. }
-            | TermData::RefinedCallback { base: inner, .. } => cur = inner,
-            _ => break,
-        }
     }
     if is_direct_passing {
         body_ir::EffectAbi::DirectPassing
@@ -8897,7 +8875,18 @@ fn elaborate_effect_handle_expr(
         } else {
             subst_term(elab.pool(), elab.tid(), op_sig.sig, 0, &op_args)
         };
-        let op_abi = effect_op_abi(exec, elab, op_decl, inst_sig);
+        let op_abi = effect_op_abi(exec, elab, op_decl);
+        let catch_slot = elab
+            .pt
+            .fcu
+            .decls
+            .effect_catch_slots
+            .get(op_decl.0)
+            .copied()
+            .map(|slot| slot as usize);
+        if let Some(slot) = catch_slot {
+            op_param_tys.insert(slot, TermId::CONTINUATION);
+        }
         let op_is_inline = effect_op_is_inline(exec, elab, op_decl);
         if op_abi == body_ir::EffectAbi::Async && !arm_is_async {
             let diag = elab.emit_error(
@@ -8958,6 +8947,15 @@ fn elaborate_effect_handle_expr(
                     elaborate_pattern(exec, elab, file, sp, TypeRef::from_closed(pty), false)?
                         .pat_id,
                 );
+            }
+            // Bind in source order, then adapt to the handler ABI once.
+            // The requester packet keeps its order and the separately
+            // supplied continuation occupies the final pattern slot.
+            if let Some(slot) = catch_slot
+                && slot < sub_ids.len()
+            {
+                sub_ids[slot..].rotate_left(1);
+                op_param_tys[slot..].rotate_left(1);
             }
             elab.body.pat_tuple(&sub_ids, arm_range)
         };
@@ -16401,10 +16399,15 @@ fn finish_decl_call_with_carried_env(
                     let csig = match &item.kind {
                         crate::hir_repr::OwnedItemKind::Fn(s, _)
                         | crate::hir_repr::OwnedItemKind::Case(s, _)
-                        | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s,
+                        | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
+                        | crate::hir_repr::OwnedItemKind::Effect(s, _) => s,
                         _ => return None,
                     };
-                    let p_idx = csig.params.iter().position(|p| p.name.as_str() == name)?;
+                    let p_idx = csig
+                        .params
+                        .iter()
+                        .filter(|p| !p.ty.is_catch())
+                        .position(|p| p.name.as_str() == name)?;
                     named_slot = Some(p_idx);
                     let &pt = param_tys.get(p_idx)?;
                     if pt == TermId::ANY_TYPE {
@@ -16490,10 +16493,12 @@ fn finish_decl_call_with_carried_env(
         exec.with_decl_hir(elab.pt.fcu, decl, |_, item| match &item.kind {
             crate::hir_repr::OwnedItemKind::Fn(s, _)
             | crate::hir_repr::OwnedItemKind::Case(s, _)
-            | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s
-                .params
-                .iter()
-                .position(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))),
+            | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
+            | crate::hir_repr::OwnedItemKind::Effect(s, _) => {
+                s.params.iter().filter(|p| !p.ty.is_catch()).position(|p| {
+                    matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
+                })
+            }
             _ => None,
         })
         .flatten()
@@ -17343,10 +17348,13 @@ fn finish_decl_call_with_carried_env(
         let callee_sig = match &callee_item.kind {
             crate::hir_repr::OwnedItemKind::Fn(s, _)
             | crate::hir_repr::OwnedItemKind::Case(s, _)
-            | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => Some(s),
+            | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => {
+                Some(std::borrow::Cow::Borrowed(s))
+            }
+            crate::hir_repr::OwnedItemKind::Effect(s, _) => Some(s.request_signature()),
             _ => None,
         };
-        if let Some(csig) = callee_sig {
+        if let Some(csig) = callee_sig.as_deref() {
             let has_leading_optional = csig
                 .params
                 .iter()
@@ -18395,6 +18403,21 @@ fn finish_decl_call_with_carried_env(
     }
     if !handled_positional_interleave {
         pre_args.extend(pos_pairs);
+    }
+
+    if !elab.undo.in_speculative_probe()
+        && meta.is_some_and(|m| matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp))
+        && pre_args.len() != param_tys.len()
+    {
+        return Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2267),
+            format!(
+                "effect request expects {} ordinary argument(s), found {}",
+                param_tys.len(),
+                pre_args.len()
+            ),
+        )));
     }
 
     // Bidirectional return-type inference: unify instantiated `ret_ty` against `expected`
@@ -19750,7 +19773,7 @@ fn finish_decl_call_with_carried_env(
                 &frozen_core_inputs,
             )
         };
-        let op_abi = effect_op_abi(exec, elab, decl, inst_sig);
+        let op_abi = effect_op_abi(exec, elab, decl);
         let (req_sig, req_ret) = if op_abi == body_ir::EffectAbi::Async {
             if elab.pt.fcu.requires_exact_use(eff_ret.core, &[]) {
                 let rt_str = elab.format_type_ref(eff_ret);
@@ -32374,7 +32397,7 @@ fn elaborate_for_impl(
             } else {
                 subst_term(elab.pool(), elab.tid(), op_sig.sig, 0, &op_args)
             };
-            let op_abi = effect_op_abi(exec, elab, op_decl, inst_sig);
+            let op_abi = effect_op_abi(exec, elab, op_decl);
             let op_is_inline = effect_op_is_inline(exec, elab, op_decl);
             if !op_is_inline
                 || op_abi != body_ir::EffectAbi::Direct
@@ -34339,7 +34362,12 @@ fn unify_expected_inner(
                                 | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
                                 | crate::hir_repr::OwnedItemKind::Case(s, _)
                                 | crate::hir_repr::OwnedItemKind::Effect(s, _) => {
-                                    if let Some(p) = s.params.get(call_ctx.param_index) {
+                                    if let Some(p) = s
+                                        .params
+                                        .iter()
+                                        .filter(|p| !p.ty.is_catch())
+                                        .nth(call_ctx.param_index)
+                                    {
                                         let p_name = (!p.name.is_empty()).then(|| p.name.clone());
                                         Some((p_name, p.span))
                                     } else {
@@ -37529,7 +37557,7 @@ fn extract_callable_sig(
     try_extract_callable_sig(pool, sig).unwrap_or_else(|cur| (SmallVec::new(), cur))
 }
 
-fn try_extract_callable_sig(
+pub(crate) fn try_extract_callable_sig(
     pool: &semantic_pool::SemanticPool,
     sig: TermId,
 ) -> Result<(SmallVec<[TermId; 8]>, TermId), TermId> {

@@ -10461,6 +10461,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let mut arm_param_nodes: SmallVec<[(ResourceNodeId, u32); 4]> =
                             SmallVec::new();
                         let mut arm_inner_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+                        let k_local = if h.abi == EffectAbi::Capturing {
+                            self.body.patterns.handler_continuation(arm.pattern)
+                        } else {
+                            None
+                        };
                         for &(ploc, pslot) in &arm_param_bindings {
                             arm_state.declare_local(ploc, arm.body);
                             arm_inner_locals.push(ploc);
@@ -10473,14 +10478,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // iff all reachability dependencies captured by `computation` outlive
                             // the escape target (checked in the post-computation pass below), so
                             // do NOT treat `k` as an unconditionally non-escaping arm parameter.
-                            let is_cont_param = h.abi == EffectAbi::Capturing
-                                && (pty == TermId::CONTINUATION
-                                    || matches!(
-                                        self.pt.fcu.pool.view(pty),
-                                        semantic_pool::TermData::Primitive(
-                                            semantic_pool::Primitive::Continuation
-                                        )
-                                    ));
+                            let is_cont_param = k_local == Some(ploc);
                             // Direct handlers take ownership of by-value requests. A rigid
                             // payload's shape is checked when the body is specialized.
                             let open_direct_payload = h.abi == EffectAbi::Direct
@@ -10977,22 +10975,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 &mut arm_param_bindings,
                             );
                             let mut arm_inner_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+                            let k_local = self.body.patterns.handler_continuation(arm.pattern);
                             for &(ploc, _) in &arm_param_bindings {
                                 arm_state.declare_local(ploc, arm.body);
                                 arm_inner_locals.push(ploc);
-                                let pty = self
-                                    .body
-                                    .locals
-                                    .get(ploc.index())
-                                    .map_or(TermId::VOID, |m| m.ty.core);
-                                let is_cont_param = pty == TermId::CONTINUATION
-                                    || matches!(
-                                        self.pt.fcu.pool.view(pty),
-                                        semantic_pool::TermData::Primitive(
-                                            semantic_pool::Primitive::Continuation
-                                        )
-                                    );
-                                if is_cont_param
+                                if k_local == Some(ploc)
                                     && let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
                                 {

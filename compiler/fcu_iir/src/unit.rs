@@ -1628,8 +1628,7 @@ impl IirUnit {
     }
 
     /// Returns `true` if `self.effect_row` includes any capturing effect operation
-    /// (an effect operation whose signature carries a trailing `builtin.Continuation`
-    /// catch parameter).
+    /// (an operation with a control-supplied `catch` parameter).
     pub fn effect_row_may_capture(&self, fcu: &Fcu) -> bool {
         effect_operations(fcu, self.effect_row).any(|op| effect_decl_is_capturing(fcu, op.decl))
     }
@@ -3707,32 +3706,9 @@ fn hash_bit_selections(sels: &[IirBitSelection], h: &mut Sha256) {
     }
 }
 
-/// Inspect an effect declaration's signature to determine whether it takes a trailing
-/// `builtin.Continuation` (`Primitive::Continuation`) catch parameter.
+/// Ordinary continuation parameters are payload, independent of capture permission.
 pub fn effect_decl_is_capturing(fcu: &Fcu, op_decl: DeclId) -> bool {
-    let Some(sig) = fcu.decls.sigs.get(op_decl.0) else {
-        return false;
-    };
-    let mut cur = sig.sig;
-    loop {
-        match fcu.pool.view(cur) {
-            semantic_pool::TermData::Function { params, .. } => {
-                return params.into_iter().last().is_some_and(|p| {
-                    matches!(
-                        fcu.pool.view(p.ty),
-                        semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation)
-                    )
-                });
-            }
-            semantic_pool::TermData::PureFunction(inner)
-            | semantic_pool::TermData::UnsafeFunction(inner)
-            | semantic_pool::TermData::ComptimeFunction(inner)
-            | semantic_pool::TermData::AbiFunction { inner, .. }
-            | semantic_pool::TermData::NormalFormFunction { inner, .. } => cur = inner,
-            _ => break,
-        }
-    }
-    false
+    fcu.decls.effect_catch_slots.get(op_decl.0).is_some()
 }
 
 /// Canonical effect ABI classification for an effect operation declaration.

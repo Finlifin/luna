@@ -1037,3 +1037,137 @@ pub fn main() -> i32 {
         "{diagnostics}"
     );
 }
+
+#[test]
+fn effect_catch_preserves_ordinary_continuation_payloads() {
+    let src = r#"
+effect receive(catch k: Continuation, value: i32) -> i32;
+effect relay(x: i32, catch k: Continuation, prior: Continuation) -> i32;
+effect retire(x: i32, prior: Continuation) -> i32;
+
+fn ask() -> #receive i32 { receive(40i32)# }
+fn send(n: i32, outer: Continuation) -> #relay i32 { relay(n, outer)# + 1i32 }
+fn finish(n: i32, outer: Continuation) -> #retire i32 { retire(n, outer)# }
+
+fn main() -> i32 {
+    ask()# {
+        receive(outer, x) => send(x, outer)# {
+            relay(n, inner, previous) => {
+                let value = finish(n, previous)# {
+                    retire(y, prior) => y + 1i32,
+                }
+                resume value
+            },
+        },
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("effect_catch_payload", src, opt),
+            42
+        );
+    }
+}
+
+#[test]
+fn effect_request_excludes_only_the_control_slot() {
+    for (case, src, message) in [
+        (
+            "duplicate",
+            "effect bad(catch a: Continuation, n: i32, catch b: Continuation);",
+            "only one",
+        ),
+        (
+            "missing",
+            "effect op(catch k: Continuation, n: i32); fn bad() -> #op void { op()# }",
+            "argument",
+        ),
+        (
+            "extra",
+            "effect op(n: i32, catch k: Continuation); fn bad(k: Continuation) -> #op void { op(1i32, k)# }",
+            "argument",
+        ),
+        (
+            "wrong_payload_type",
+            "effect op(catch k: Continuation, n: i32); fn bad(k: Continuation) -> #op void { op(k)# }",
+            "parameter `n` of `op` expects `i32`",
+        ),
+        (
+            "payload",
+            "effect op(n: i32, previous: Continuation); fn bad() -> #op void { op(1i32)# }",
+            "argument",
+        ),
+    ] {
+        let report = check_source(case, &format!("{src}\nfn main() -> i32 {{ 0i32 }}"));
+        assert!(
+            report.error_count > 0 && report.diagnostics.join("\n").contains(message),
+            "{case}: {:?}",
+            report.diagnostics,
+        );
+    }
+}
+
+#[test]
+fn mounted_effect_retains_its_control_slot() {
+    let dir = temp_case_dir("mounted_effect_catch");
+    let lib = dir.join("signals");
+    let app = dir.join("app");
+    fs::create_dir_all(lib.join("src")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        lib.join("package.fl"),
+        r#"pub const PACKAGE = {
+    namespace: "test.effect",
+    name: "signals",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        lib.join("src/lib.fl"),
+        "pub effect ask(catch k: Continuation, x: i32) -> i32;",
+    )
+    .unwrap();
+    fs::write(
+        app.join("package.fl"),
+        r#"pub const PACKAGE = {
+    namespace: "test.effect",
+    name: "app",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    dependencies: {
+        signals: { namespace: "test.effect", version: ">=0.1.0", path: "../signals" },
+    },
+}
+"#,
+    )
+    .unwrap();
+    let main = app.join("src/main.fl");
+    fs::write(
+        &main,
+        r#"
+use signals.ask;
+fn query() -> #ask i32 { ask(41i32)# }
+pub fn main() -> i32 { query()# { ask(k, x) => resume x + 1i32, } }
+"#,
+    )
+    .unwrap();
+    let cache = dir.join("cache");
+    for warm in [false, true] {
+        let report = check_path_fcu(&main, &sysroot_dir(), &cache, 2).unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        if warm {
+            assert!(
+                report
+                    .mounted_flimg_packages
+                    .iter()
+                    .any(|name| name == "signals"),
+                "{:?}",
+                report.mounted_flimg_packages
+            );
+        }
+    }
+}

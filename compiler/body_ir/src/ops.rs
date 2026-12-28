@@ -2035,6 +2035,8 @@ pub struct MatchArmRef {
 }
 
 /// Input structure for constructing an algebraic effect handler (`0x19 EFFECT_HANDLE`).
+/// The signature describes requester arguments. Capturing arms have one
+/// additional trailing pattern for the control-supplied continuation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectHandlerInput<'a> {
     pub operation: EffectOp,

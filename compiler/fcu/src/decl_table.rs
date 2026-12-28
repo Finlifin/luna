@@ -1038,6 +1038,9 @@ pub struct DenseDeclTable {
 
     pub meta: ChunkedOnceSlab<DeclMeta>,
     pub sigs: ChunkedOnceSlab<DeclSigData>,
+    /// Source position of the control-supplied parameter. Published before
+    /// the operation's requester signature, which excludes this parameter.
+    pub effect_catch_slots: ChunkedOnceSlab<u32>,
     pub nominals: ChunkedOnceSlab<NominalHeaderData>,
     /// True for nominal `struct`/`newtype` declarations carrying `^attrs.mem.volatile` (`__flurry_volatile: true`).
     pub nominal_volatile: ChunkedOnceSlab<bool>,
@@ -1084,6 +1087,7 @@ impl DenseDeclTable {
             stable_hash_map: RwLock::new(FxHashMap::default()),
             meta: ChunkedOnceSlab::new(),
             sigs: ChunkedOnceSlab::new(),
+            effect_catch_slots: ChunkedOnceSlab::new(),
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
             nominal_volatile_fields: ChunkedOnceSlab::new(),

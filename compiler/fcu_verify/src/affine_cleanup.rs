@@ -559,7 +559,8 @@ struct AffineChecker<'a, 'fcu> {
     drop_glue_roots: Vec<TermId>,
     full_roots: rustc_hash::FxHashSet<TermId>,
     loop_stack: Vec<LoopFrame>,
-    active_handler_continuations: Vec<LocalIdx>,
+    // An unnamed or direct inner arm must still mask the outer resume target.
+    active_handler_continuations: Vec<Option<LocalIdx>>,
     /// Minimum scope depth for `return` cleanup inside direct/async effect handler arms.
     /// Outer enclosing scopes are unwound and dropped by the `EffectHandle` site after
     /// the handled computation unwinds, so handler-arm `return` must only drop arm-local scopes.
@@ -3681,7 +3682,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::EffectResume(inner) => {
                 let res = self.check_expr(state, inner);
-                let active_k = self.active_handler_continuations.last().copied();
+                let active_k = self.active_handler_continuations.last().copied().flatten();
                 if let Some(k_local) = active_k {
                     if let Some(track) = state.locals.get(k_local.index()) {
                         if matches!(
@@ -4019,33 +4020,20 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             is_capturing_arm,
                         ));
                         arm_state.push_scope();
-                        let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
-                        self.check_handler_arm_pattern(arm.pattern, h.signature.core, expr);
+                        self.check_handler_arm_pattern(
+                            arm.pattern,
+                            h.signature.core,
+                            is_capturing_arm,
+                            expr,
+                        );
                         let arm_init_site = if arm.body.is_some() { arm.body } else { expr };
                         self.bind_pattern(&mut arm_state, arm.pattern, arm_init_site);
-                        let k_local_opt = if h.abi == body_ir::EffectAbi::Capturing {
-                            arm_state.scopes.last().and_then(|f| {
-                                f.locals[scope_before..].iter().rev().copied().find(|l| {
-                                    let ty = self
-                                        .body
-                                        .locals
-                                        .get(l.index())
-                                        .map_or(TermId::VOID, |m| m.ty.core);
-                                    ty == TermId::CONTINUATION
-                                        || matches!(
-                                            self.pt.fcu.pool.view(ty),
-                                            semantic_pool::TermData::Primitive(
-                                                semantic_pool::Primitive::Continuation
-                                            )
-                                        )
-                                })
-                            })
+                        let k_local = if is_capturing_arm {
+                            self.body.patterns.handler_continuation(arm.pattern)
                         } else {
                             None
                         };
-                        if let Some(kl) = k_local_opt {
-                            self.active_handler_continuations.push(kl);
-                        }
+                        self.active_handler_continuations.push(k_local);
                         if arm.guard.is_some() {
                             self.check_expr(&mut arm_state, arm.guard);
                             // Issue 0259: a handler guard can evaluate to `false` and fall
@@ -4085,9 +4073,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                         }
                         self.check_expr(&mut arm_state, arm.body);
-                        if k_local_opt.is_some() {
-                            self.active_handler_continuations.pop();
-                        }
+                        self.active_handler_continuations.pop();
                         let already_reported = self
                             .capturing_handler_frames
                             .pop()
@@ -6985,11 +6971,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
-    fn check_handler_arm_pattern(&mut self, pat: PatId, op_sig: TermId, site_expr: ExprId) {
+    fn check_handler_arm_pattern(
+        &mut self,
+        pat: PatId,
+        op_sig: TermId,
+        capturing: bool,
+        site_expr: ExprId,
+    ) {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
         }
-        let (op_param_tys, _, _, _, _) = crate::provider::inspect_fn_signature(self.pt.fcu, op_sig);
+        let (mut op_param_tys, _, _, _, _) =
+            crate::provider::inspect_fn_signature(self.pt.fcu, op_sig);
+        if capturing {
+            op_param_tys.push(TermId::CONTINUATION);
+        }
         if op_param_tys.is_empty() {
             return;
         }

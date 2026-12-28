@@ -734,7 +734,11 @@ pub fn elaborate_decl_sig(
     }
 
     // Record deterministic DeclSig fingerprint in `DepGraph` for Early Cutoff!
-    let fp = fingerprint_decl_sig(&pt.fcu.pool, &sig_data);
+    let fp = fingerprint_decl_sig(
+        &pt.fcu.pool,
+        &sig_data,
+        pt.fcu.decls.effect_catch_slots.get(decl.0).copied(),
+    );
     pt.fcu.deps.set_fingerprint(Dependee::DeclSig(decl), fp);
 
     Ok(decl.0)
@@ -987,9 +991,11 @@ fn elaborate_fn_sig_data(
             .meta(decl)
             .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
 
-    for (idx, p) in fn_sig.params.iter().enumerate() {
+    let mut catch_slot = None;
+    for (source_idx, p) in fn_sig.params.iter().enumerate() {
+        let idx = param_specs.len();
         if is_c_variadic_decl
-            && idx + 1 == fn_sig.params.len()
+            && source_idx + 1 == fn_sig.params.len()
             && matches!(p.ty.kind, OwnedTyParamKind::Variadic(..))
         {
             // Trailing C variadic sentinel (`...args: Any`) is represented by
@@ -997,12 +1003,14 @@ fn elaborate_fn_sig_data(
             continue;
         }
         let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, &fn_scope)?;
-        if let Some(ty_expr) = match &p.ty.kind {
-            OwnedTyParamKind::Positional(e)
-            | OwnedTyParamKind::PositionalDependencyCatched(_, e)
-            | OwnedTyParamKind::Optional(_, e, _) => Some(*e),
-            _ => None,
-        } && let OwnedExprKind::RefinedType { requirement, .. } = &file.expr(ty_expr).kind
+        if !p.ty.is_catch()
+            && let Some(ty_expr) = match &p.ty.kind {
+                OwnedTyParamKind::Positional(e)
+                | OwnedTyParamKind::PositionalDependencyCatched(_, e)
+                | OwnedTyParamKind::Optional(_, e, _) => Some(*e),
+                _ => None,
+            }
+            && let OwnedExprKind::RefinedType { requirement, .. } = &file.expr(ty_expr).kind
             && !matches!(pt.fcu.pool.view(pty), TermData::RefinedTrait { .. })
             && !expr_mentions_value_refinement_subject(file, *requirement)
         {
@@ -1059,13 +1067,13 @@ fn elaborate_fn_sig_data(
                     "direct passing effects cannot declare a `catch` continuation parameter",
                 ));
             }
-            if idx + 1 != fn_sig.params.len() {
+            if catch_slot.is_some() {
                 return Err(sig_error(
                     pt.fcu,
                     sig_unit,
                     item_file,
                     p.span,
-                    "`catch` continuation parameter must be the trailing parameter",
+                    "an effect can declare only one `catch` continuation parameter",
                 ));
             }
             if pty != TermId::CONTINUATION {
@@ -1077,6 +1085,10 @@ fn elaborate_fn_sig_data(
                     "`catch` parameter must have type `builtin.Continuation`",
                 ));
             }
+            // The control protocol supplies this slot to the handler. It
+            // neither introduces a requester binder nor shifts later ones.
+            catch_slot = Some(source_idx as u32);
+            continue;
         }
         if matches!(p.ty.kind, OwnedTyParamKind::Optional(..)) {
             default_param_indices.push(idx as u32);
@@ -1101,6 +1113,9 @@ fn elaborate_fn_sig_data(
             .params
             .push((p.name.clone(), None, param_term, pty, sort));
     }
+
+    let request_sig = fn_sig.request_signature();
+    let fn_sig = request_sig.as_ref();
 
     // Extract type-level `requires` clauses (`T :- Trait`, `A :- Allocator`, `T == U`, `T != U`)
     // AFTER ordinary parameters are elaborated so `where requires A :- Trait` can constrain
@@ -1683,6 +1698,9 @@ fn elaborate_fn_sig_data(
         attrs,
     };
 
+    if let Some(index) = catch_slot {
+        pt.fcu.decls.effect_catch_slots.publish(decl.0, index);
+    }
     Ok((sig_data, contract_data))
 }
 
@@ -11148,9 +11166,14 @@ pub fn lookup_module_or_prelude_export(
     None
 }
 
-fn fingerprint_decl_sig(pool: &semantic_pool::SemanticPool, sig: &DeclSigData) -> u128 {
+fn fingerprint_decl_sig(
+    pool: &semantic_pool::SemanticPool,
+    sig: &DeclSigData,
+    catch_slot: Option<u32>,
+) -> u128 {
     let mut h = flurry_hash::Sha256::new();
-    h.update(b"fcu-decl-sig-v2:");
+    h.update(b"fcu-decl-sig-v3:");
+    h.update(&catch_slot.unwrap_or(u32::MAX).to_le_bytes());
     let guarantees = pool.extra_slice(sig.result_guarantees);
     h.update(&(guarantees.len() as u32).to_le_bytes());
     for &word in guarantees {

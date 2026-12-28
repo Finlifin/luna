@@ -43,11 +43,11 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Discard folded layouts from images that capped vector alignment at 64 bytes.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B41; // "FCU_FLKA"
+/// Invalidate images whose effect signatures included control-supplied parameters.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B42; // "FCU_FLKB"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
-/// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+/// full semantic metadata table (`FSMA`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
 const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the compact `FHF2`
@@ -59,7 +59,7 @@ const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 /// and decodes that single file's 64 KiB chunks.
 const PKG_HIR_FILE_BASE_KEY: u32 = u32::MAX - 16;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM9";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSMA";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF2";
 
@@ -103,6 +103,8 @@ const PRES_MEMBER_DEFAULTS: u32 = 1 << 18;
 
 /// Concentrated `.BitVec'builtin` type-constructor binding marker (zero payload bytes).
 const PRES_BUILTIN_BITVEC: u32 = 1 << 19;
+/// An effect's control-supplied parameter is absent from the requester signature.
+const PRES_EFFECT_CATCH: u32 = 1 << 20;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -2022,6 +2024,7 @@ enum RawNormalParams {
 }
 
 struct RawSigExtras {
+    effect_catch_slot: Option<u32>,
     attrs_bits: u64,
     lexical_plan_id: u32,
     type_params: Vec<RawParamDecl>,
@@ -2184,7 +2187,7 @@ fn decode_semantic_meta_blob(
     bytes: &[u8],
 ) -> Result<(Vec<(u32, u32)>, Vec<RawDeclMetaRec>), FlimgError> {
     if bytes.len() < 8 || &bytes[0..4] != &PKG_SEMANTIC_META_MAGIC {
-        return Err(FlimgError::CorruptSection("FSM6 invalid magic"));
+        return Err(FlimgError::CorruptSection("FSMA invalid magic"));
     }
     let mut r = BlobReader::new(&bytes[4..]);
     let modules = r.get_u32()? as usize;
@@ -2211,8 +2214,16 @@ fn decode_semantic_meta_blob(
             return Err(FlimgError::CorruptSection("invalid declaration module"));
         }
         let mask = r.get_u32()?;
+        if mask & PRES_EFFECT_CATCH != 0 && mask & PRES_SIG_EXTRAS == 0 {
+            return Err(FlimgError::CorruptSection(
+                "effect catch without signature metadata",
+            ));
+        }
         let sig_extras = if (mask & PRES_SIG_EXTRAS) != 0 {
             Some(RawSigExtras {
+                effect_catch_slot: (mask & PRES_EFFECT_CATCH != 0)
+                    .then(|| r.get_u32())
+                    .transpose()?,
                 attrs_bits: r.get_u64()?,
                 lexical_plan_id: r.get_u32()?,
                 type_params: r.get_raw_params()?,
@@ -2912,9 +2923,16 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             if fcu.decls.is_builtin_bitvec(decl) {
                 mask |= PRES_BUILTIN_BITVEC;
             }
+            let catch_slot = fcu.decls.effect_catch_slots.get(decl.0).copied();
+            if catch_slot.is_some() {
+                mask |= PRES_EFFECT_CATCH;
+            }
             meta_blob.put_u32(mask);
 
             if let Some(s) = sig_opt {
+                if let Some(slot) = catch_slot {
+                    meta_blob.put_u32(slot);
+                }
                 meta_blob.put_u64(s.attrs.bits());
                 meta_blob.put_u32(s.lexical_plan_id);
                 meta_blob.put_param_decls(&mut encoder, s.type_params);
@@ -3536,8 +3554,27 @@ pub fn mount_upstream_flimg(
         let safety_level = SafetyLevel::from_u8(pod.safety_level).unwrap_or(SafetyLevel::Safe);
         let rec = meta_recs.as_ref().and_then(|recs| recs.get(local_idx));
 
+        let extras = rec.and_then(|r| r.sig_extras.as_ref());
+        if let Some(se) = extras
+            && let Some(slot) = se.effect_catch_slot
+        {
+            let (params, _) = crate::exprs::try_extract_callable_sig(&fcu.pool, sig_term)
+                .map_err(|_| FlimgError::CorruptSection("missing effect request signature"))?;
+            if slot as usize > params.len()
+                || params.len() != se.param_domains.len()
+                || !fcu.decls.meta(decl_id).is_some_and(|m| {
+                    matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp)
+                        && !m
+                            .flags
+                            .intersects(DeclFlags::IS_ASYNC_EFFECT | DeclFlags::IS_DIRECT_PASSING)
+                })
+            {
+                return Err(FlimgError::CorruptSection("invalid effect catch slot"));
+            }
+            fcu.decls.effect_catch_slots.publish(decl_id.0, slot);
+        }
         if pod.sig_term > 0 {
-            let sig_data = if let Some(se) = rec.and_then(|r| r.sig_extras.as_ref()) {
+            let sig_data = if let Some(se) = extras {
                 let param_domains =
                     materialize_term_slice(&se.param_domains, &fcu.pool, &term_table);
                 let normal_params = match &se.normal_params {
