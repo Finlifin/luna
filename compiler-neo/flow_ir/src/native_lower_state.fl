@@ -25,6 +25,7 @@ use native_lower.{
     StateChainsPair,
     discriminant_bytes,
     error_row_max_payload_bytes,
+    flow_storage_size_bytes,
     flow_value_size_bytes,
     is_signed_narrow_int,
     is_void_or_unit_term,
@@ -1008,7 +1009,7 @@ impl:state FlowLowerer {
                 return slot;
             }
         }
-        let sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
+        let sz = flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
         let slot = self.alloc_root_stack_slot(sz, span);
         self.local_slots.set(lidx, slot);
         slot
@@ -1183,12 +1184,46 @@ impl:state FlowLowerer {
     }
 
     fn flush_all_regions(*self) -> !LoweringErr void {
-        for r_idx in 0usize..self.region_nodes.len() {
+        let n_regions = self.region_nodes.len();
+        var bounds = Vec<luna_base.PurityTier>.with_capacity(n_regions);
+        for r_idx in 0usize..n_regions {
+            let rid = FlowRegionId.from_index(r_idx).unwrap();
+            let row? = self.graph.region_row(rid) else {
+                bounds.push(luna_base.PurityTier.p0);
+                continue;
+            }
+            var bound = row.purity_bound;
+            let nodes = self.region_nodes[r_idx];
+            for k in 0usize..nodes.len() {
+                let nid? = FlowNodeId.new(nodes[k].*) else { continue; }
+                let hot? = self.graph.hot_row(nid) else { continue; }
+                continue while hot.flags.is_dead;
+                bound = ops.purity_min(bound, hot.flags.purity());
+            }
+            bounds.push(bound);
+        }
+        -- Propagate tighter child bounds upward so `parent.purity_bound <= child.purity_bound`
+        -- holds everywhere (regions are always appended after their parents).
+        var rev = n_regions;
+        while rev > 0usize {
+            rev -= 1usize;
+            let rid = FlowRegionId.from_index(rev).unwrap();
+            let row? = self.graph.region_row(rid) else { continue; }
+            if row.parent is parent? do {
+                let p_idx = parent.index();
+                if p_idx < n_regions {
+                    let merged = ops.purity_min(bounds[p_idx].*, bounds[rev].*);
+                    bounds.set(p_idx, merged);
+                }
+            }
+        }
+        for r_idx in 0usize..n_regions {
             let rid = FlowRegionId.from_index(r_idx).unwrap();
             let row? = self.graph.region_row(rid) else { continue; }
             let slice = self.graph.push_extra_words(self.region_nodes[r_idx].as_slice());
             var updated = row;
             updated.nodes = slice;
+            updated.purity_bound = bounds[r_idx].*;
             self.graph.try_update_region_row(rid, updated)! {
                 _ => return error LoweringErr.InvalidLowering,
             }

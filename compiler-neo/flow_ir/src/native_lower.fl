@@ -176,6 +176,19 @@ fn unwrap_callable_term(pool: *SemanticPool, term: TermId) -> TermId {
     cur
 }
 
+-- Addressable storage size for stack slots accessed through typed
+-- `emit_mem_load` / `emit_mem_store` (and for addressable locals / `addr_of`).
+-- For non-`error_qualified` types this matches `flow_value_size_bytes`.
+-- For `error_qualified` types `store_row` / `load_stored_row` place the
+-- payload at `layout_tagged_payload_offset` per `PoolLayoutWorld` (e.g.
+-- `!Err i128` has payload at +16 and total size 32B, larger than the 24B
+-- private transport ABI).
+fn flow_storage_size_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
+    let eff = unwrap_effect_term(pool, term);
+    return 0u32 while is_void_or_unit_term(eff);
+    layout_type_size_bytes(world, eff)
+}
+
 -- FlowIR value and private return slot size. Addressable storage,
 -- including array elements, uses PoolLayoutWorld. The typed load and
 -- store paths translate between that layout and the private ABI.
@@ -1629,7 +1642,7 @@ impl FlowLowerer {
 
         -- Repeated alternatives for the same local must share one slot.
         self.slot_states.set(i, SlotState.localized);
-        let bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t);
+        let bytes = flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, t);
         let slot = self.alloc_root_stack_slot(bytes, span);
         self.local_slots.set(i, slot);
     }

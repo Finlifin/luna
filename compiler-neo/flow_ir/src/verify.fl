@@ -160,6 +160,44 @@ where
     error FlowErr.InvalidValId
 }
 
+fn scalar_carrier_class(term: TermId) -> u8 {
+    term match {
+        .ty_bool => 1u8,
+        -- Native lowering canonicalizes all integer/bitvec/pointer scalars into 64-bit GPR
+        -- carriers (narrow unsigned zero-extended, narrow signed sign-extended), so zero-cost
+        -- integer widening (e.g. `u32 -> usize`) reuses the source FlowValId directly.
+        .ty_i8
+            or .ty_u8
+            or .ty_bv1
+            or .ty_bv8
+            or .ty_i16
+            or .ty_u16
+            or .ty_bv16
+            or .ty_i32
+            or .ty_u32
+            or .ty_char
+            or .ty_bv32
+            or .ty_i64
+            or .ty_u64
+            or .ty_isize
+            or .ty_usize
+            or .ty_bv64
+            or .ty_ptr_u8
+            or .ty_ptr_void
+            or .ty_symbol
+            or .ty_continuation
+            or .ty_closure_context
+            or .ty_i128
+            or .ty_u128
+            or .ty_str => 2u8,
+        .ty_f16 => 5u8,
+        .ty_bf16 => 6u8,
+        .ty_f32 => 7u8,
+        .ty_f64 => 8u8,
+        _ => 0u8,
+    }
+}
+
 fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> bool {
     let actual? = actual_opt else { return true; }
     let actual_term = actual.term();
@@ -173,7 +211,13 @@ fn types_compatible(expected_term: TermId, actual_opt: ?luna_pool.TypeId) -> boo
     {
         return true;
     }
-    -- Native lowering lowers compound/optional/aggregate TermIds (>= 52) to physical scalar/pointer carriers.
+    let ec = scalar_carrier_class(expected_term);
+    let ac = scalar_carrier_class(actual_term);
+    if ec != 0u8 and ec == ac {
+        return true;
+    }
+    -- Native lowering lowers compound/optional/aggregate TermIds (>= 52) to
+    -- physical scalar/pointer carriers (<= 51).
     if
         (expected_term.raw_u32() >= 52u32 and actual_term.raw_u32() <= 51u32)
             or (actual_term.raw_u32() >= 52u32 and expected_term.raw_u32() <= 51u32)

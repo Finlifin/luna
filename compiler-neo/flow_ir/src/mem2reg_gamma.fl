@@ -901,6 +901,9 @@ where
     for ai in 0usize..n_arms {
         let arid = arms[ai].*;
         let src = arm_sources[ai].*;
+        if src.kind == .exiting and graph.region_row(arid).unwrap().results.is_empty() {
+            continue;
+        }
         var loaded_vals = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n_fields)!;
         if src.kind == .exiting {
             for fi in 0usize..n_fields {

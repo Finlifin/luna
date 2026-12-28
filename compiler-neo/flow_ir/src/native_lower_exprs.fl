@@ -834,6 +834,10 @@ impl:exprs FlowLowerer {
             let m = self.emit_const_int(rid, ty, mask, span);
             return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, cur, m, span, inst);
         }
+        if src_term == TermId.ty_bool and dst_term != TermId.ty_bool {
+            let m = self.emit_const_int(rid, ty, 1u64, span);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, ty, cur, m, span, inst);
+        }
         cur
     }
 

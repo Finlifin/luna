@@ -452,7 +452,7 @@ where
         let nid = FlowNodeId.new(raw_nid).ok_or(EGraphErr.InvalidNodeId)!;
         let hot = graph.hot_row(nid).ok_or(EGraphErr.InvalidNodeId)!;
         if hot.flags.is_dead {
-            rebuilt_nodes.try_push(raw_nid)!;
+            region_list_changed = true;
             continue;
         }
 
@@ -512,7 +512,12 @@ where
                 region_list_changed = true;
             }
         }
-        rebuilt_nodes.try_push(raw_nid)!;
+        let post_dead = if graph.hot_row(nid) is ph? do { ph.flags.is_dead } else { false }
+        if post_dead {
+            region_list_changed = true;
+        } else {
+            rebuilt_nodes.try_push(raw_nid)!;
+        }
     }
 
     if region_list_changed {

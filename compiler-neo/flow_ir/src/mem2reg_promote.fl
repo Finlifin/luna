@@ -434,29 +434,49 @@ where
                     depth + 1usize,
                 )!;
 
+                let t_exits = graph.arm_always_exits(tr);
+                let e_exits = graph.arm_always_exits(er);
                 var merged_slots = Vec<usize, .A = A, .allocator = alloc>.new();
-                for s in 0usize..ctx.slots.len() {
-                    let sinfo = ctx.slots[s].*;
-                    continue while not sinfo.promotable or not sinfo.has_any_load;
-                    if
-                        read_after[s].*
-                            and sinfo.can_pad_exit()
-                            and t_env[s].*.is_some() != e_env[s].*.is_some()
-                    {
-                        if t_env[s].*.is_none() and graph.arm_always_exits(tr) {
-                            t_tys.set(s, e_tys[s].*);
-                            t_env.set(s, try_pad_exiting_arm(graph, tr, e_tys[s].*)!);
-                        } else if e_env[s].*.is_none() and graph.arm_always_exits(er) {
-                            e_env.set(s, try_pad_exiting_arm(graph, er, t_tys[s].*)!);
+                if t_exits and e_exits {
+                    for s in 0usize..ctx.slots.len() {
+                        slot_env.set(s, null);
+                    }
+                } else if t_exits {
+                    for s in 0usize..ctx.slots.len() {
+                        let sinfo = ctx.slots[s].*;
+                        continue while not sinfo.promotable or not sinfo.has_any_load;
+                        if e_env[s].* is ev? do {
+                            let rev = resolve_val(ctx.node_remap.as_slice(), ev);
+                            let same_as_outer = if slot_env[s].* is ov? do {
+                                resolve_val(ctx.node_remap.as_slice(), ov).raw_u32() == rev.raw_u32()
+                            } else {
+                                false
+                            }
+                            if same_as_outer {
+                                slot_env.set(s, rev);
+                                slot_tys.set(s, e_tys[s].*);
+                            } else if read_after[s].* {
+                                merged_slots.try_push(s)!;
+                                slot_tys.set(s, e_tys[s].*);
+                            } else {
+                                slot_env.set(s, null);
+                            }
+                        } else {
+                            slot_env.set(s, null);
                         }
                     }
-                    let tv_opt = t_env[s].*;
-                    let ev_opt = e_env[s].*;
-                    if tv_opt is tv? do {
-                        if ev_opt is ev? do {
+                } else if e_exits {
+                    for s in 0usize..ctx.slots.len() {
+                        let sinfo = ctx.slots[s].*;
+                        continue while not sinfo.promotable or not sinfo.has_any_load;
+                        if t_env[s].* is tv? do {
                             let rtv = resolve_val(ctx.node_remap.as_slice(), tv);
-                            let rev = resolve_val(ctx.node_remap.as_slice(), ev);
-                            if rtv.raw_u32() == rev.raw_u32() {
+                            let same_as_outer = if slot_env[s].* is ov? do {
+                                resolve_val(ctx.node_remap.as_slice(), ov).raw_u32() == rtv.raw_u32()
+                            } else {
+                                false
+                            }
+                            if same_as_outer {
                                 slot_env.set(s, rtv);
                                 slot_tys.set(s, t_tys[s].*);
                             } else if read_after[s].* {
@@ -468,26 +488,54 @@ where
                         } else {
                             slot_env.set(s, null);
                         }
-                    } else {
-                        slot_env.set(s, null);
+                    }
+                } else {
+                    for s in 0usize..ctx.slots.len() {
+                        let sinfo = ctx.slots[s].*;
+                        continue while not sinfo.promotable or not sinfo.has_any_load;
+                        let tv_opt = t_env[s].*;
+                        let ev_opt = e_env[s].*;
+                        if tv_opt is tv? do {
+                            if ev_opt is ev? do {
+                                let rtv = resolve_val(ctx.node_remap.as_slice(), tv);
+                                let rev = resolve_val(ctx.node_remap.as_slice(), ev);
+                                if rtv.raw_u32() == rev.raw_u32() {
+                                    slot_env.set(s, rtv);
+                                    slot_tys.set(s, t_tys[s].*);
+                                } else if read_after[s].* {
+                                    merged_slots.try_push(s)!;
+                                    slot_tys.set(s, t_tys[s].*);
+                                } else {
+                                    slot_env.set(s, null);
+                                }
+                            } else {
+                                slot_env.set(s, null);
+                            }
+                        } else {
+                            slot_env.set(s, null);
+                        }
                     }
                 }
 
                 if not merged_slots.is_empty() {
                     let trow = graph.region_row(tr).unwrap();
                     let erow = graph.region_row(er).unwrap();
-                    let base_res_len = trow.results.len_usize();
+                    let base_res_len = if t_exits { erow.results.len_usize() } else { trow.results.len_usize() }
                     var t_res =
                         Vec<u32, .A = A, .allocator = alloc>
-                            .try_with_capacity(base_res_len + merged_slots.len())!;
+                            .try_with_capacity(trow.results.len_usize() + merged_slots.len())!;
                     var e_res =
                         Vec<u32, .A = A, .allocator = alloc>
                             .try_with_capacity(erow.results.len_usize() + merged_slots.len())!;
-                    for i in 0usize..trow.results.len_usize() {
-                        t_res.try_push(graph.extra_word(trow.results.start_usize() + i).unwrap())!;
+                    if not t_exits {
+                        for i in 0usize..trow.results.len_usize() {
+                            t_res.try_push(graph.extra_word(trow.results.start_usize() + i).unwrap())!;
+                        }
                     }
-                    for i in 0usize..erow.results.len_usize() {
-                        e_res.try_push(graph.extra_word(erow.results.start_usize() + i).unwrap())!;
+                    if not e_exits {
+                        for i in 0usize..erow.results.len_usize() {
+                            e_res.try_push(graph.extra_word(erow.results.start_usize() + i).unwrap())!;
+                        }
                     }
 
                     let cur_pkt = graph.decode_packet(nid).unwrap();
@@ -519,8 +567,16 @@ where
 
                     for mi in 0usize..merged_slots.len() {
                         let s = merged_slots[mi].*;
-                        let rtv = resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap());
-                        let rev = resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap());
+                        let rtv_opt = if not t_exits {
+                            resolve_val(ctx.node_remap.as_slice(), t_env[s].*.unwrap())
+                        } else {
+                            null
+                        }
+                        let rev_opt = if not e_exits {
+                            resolve_val(ctx.node_remap.as_slice(), e_env[s].*.unwrap())
+                        } else {
+                            null
+                        }
                         let mty = slot_tys[s].*;
 
                         -- Identical pairs represent one SSA value. Sharing the
@@ -529,11 +585,17 @@ where
                         for prev in 0usize..mi {
                             let other = merged_slots[prev].*;
                             continue while slot_tys[other].* != mty;
-                            if
+                            let t_eq = if rtv_opt is rtv? do {
                                 resolve_val(ctx.node_remap.as_slice(), t_env[other].*.unwrap()) == rtv
-                                    and resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap())
-                                        == rev
-                            {
+                            } else {
+                                true
+                            }
+                            let e_eq = if rev_opt is rev? do {
+                                resolve_val(ctx.node_remap.as_slice(), e_env[other].*.unwrap()) == rev
+                            } else {
+                                true
+                            }
+                            if t_eq and e_eq {
                                 shared = slot_env[other].*;
                                 break;
                             }
@@ -542,9 +604,13 @@ where
                             slot_env.set(s, value);
                             continue;
                         }
-                        let out_idx = t_res.len();
-                        t_res.try_push(rtv.raw_u32())!;
-                        e_res.try_push(rev.raw_u32())!;
+                        let out_idx = if t_exits { e_res.len() } else { t_res.len() }
+                        if rtv_opt is rtv? do {
+                            t_res.try_push(rtv.raw_u32())!;
+                        }
+                        if rev_opt is rev? do {
+                            e_res.try_push(rev.raw_u32())!;
+                        }
                         g_vout.try_push(mty.term().raw_u32())!;
 
                         let merged_v =
@@ -560,7 +626,11 @@ where
                         not region_has_live_stateful_or_trap(graph, tr, 0usize)
                             and not region_has_live_stateful_or_trap(graph, er, 0usize);
                     var next_trow = trow;
-                    next_trow.results = graph.try_push_extra_words(t_res.as_slice())!;
+                    next_trow.results = if t_exits {
+                        ExtraSlice.EMPTY
+                    } else {
+                        graph.try_push_extra_words(t_res.as_slice())!
+                    }
                     if arms_now_pure {
                         next_trow.state_in = ExtraSlice.EMPTY;
                         next_trow.state_out = ExtraSlice.EMPTY;
@@ -568,7 +638,11 @@ where
                     graph.try_update_region_row(tr, next_trow)!;
 
                     var next_erow = erow;
-                    next_erow.results = graph.try_push_extra_words(e_res.as_slice())!;
+                    next_erow.results = if e_exits {
+                        ExtraSlice.EMPTY
+                    } else {
+                        graph.try_push_extra_words(e_res.as_slice())!
+                    }
                     if arms_now_pure {
                         next_erow.state_in = ExtraSlice.EMPTY;
                         next_erow.state_out = ExtraSlice.EMPTY;
@@ -639,53 +713,86 @@ where
                         }
                     }
 
+                    var arm_exits = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
+                    var first_live_arm: ?usize = null;
+                    for ai in 0usize..n_arms {
+                        let ex = graph.arm_always_exits(arms[ai].*);
+                        arm_exits.try_push(ex)!;
+                        if not ex and first_live_arm.is_none() {
+                            first_live_arm = ai;
+                        }
+                    }
+
                     var merged_slots = Vec<usize, .A = A, .allocator = alloc>.new();
-                    for s in 0usize..n_slots {
-                        let sinfo = ctx.slots[s].*;
-                        continue while not sinfo.promotable or not sinfo.has_any_load;
-                        var all_some = true;
-                        var all_same = true;
-                        var first_v: ?FlowValId = null;
-                        for ai in 0usize..n_arms {
-                            let pos = ai * n_slots + s;
-                            if
-                                arm_envs[pos].*.is_none()
-                                    and read_after[s].*
-                                    and sinfo.can_pad_exit()
-                                    and graph.arm_always_exits(arms[ai].*)
-                            {
-                                arm_envs.set(pos, try_pad_exiting_arm(graph, arms[ai].*, slot_tys[s].*)!);
-                            }
-                            let av_opt = arm_envs[pos].*;
-                            if av_opt is av? do {
-                                let rav = resolve_val(ctx.node_remap.as_slice(), av);
-                                if first_v is fv? do {
-                                    if rav.raw_u32() != fv.raw_u32() {
-                                        all_same = false;
+                    if first_live_arm.is_none() {
+                        for s in 0usize..n_slots {
+                            slot_env.set(s, null);
+                        }
+                    } else {
+                        for s in 0usize..n_slots {
+                            let sinfo = ctx.slots[s].*;
+                            continue while not sinfo.promotable or not sinfo.has_any_load;
+                            var all_some = true;
+                            var all_same = true;
+                            var first_v: ?FlowValId = null;
+                            for ai in 0usize..n_arms {
+                                continue while arm_exits[ai].*;
+                                let pos = ai * n_slots + s;
+                                let av_opt = arm_envs[pos].*;
+                                if av_opt is av? do {
+                                    let rav = resolve_val(ctx.node_remap.as_slice(), av);
+                                    if first_v is fv? do {
+                                        if rav.raw_u32() != fv.raw_u32() {
+                                            all_same = false;
+                                        }
+                                    } else {
+                                        first_v = rav;
                                     }
                                 } else {
-                                    first_v = rav;
+                                    all_some = false;
+                                    break;
                                 }
-                            } else {
-                                all_some = false;
-                                break;
                             }
-                        }
-                        if not all_some {
-                            slot_env.set(s, null);
-                        } else if all_same {
-                            slot_env.set(s, first_v);
-                        } else if read_after[s].* {
-                            merged_slots.try_push(s)!;
-                        } else {
-                            slot_env.set(s, null);
+                            if not all_some {
+                                slot_env.set(s, null);
+                            } else if all_same {
+                                let same_as_outer = if first_v is fv? do {
+                                    if slot_env[s].* is ov? do {
+                                        resolve_val(ctx.node_remap.as_slice(), ov).raw_u32() == fv.raw_u32()
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if same_as_outer {
+                                    slot_env.set(s, first_v);
+                                } else if read_after[s].* {
+                                    merged_slots.try_push(s)!;
+                                } else {
+                                    slot_env.set(s, null);
+                                }
+                            } else if read_after[s].* {
+                                merged_slots.try_push(s)!;
+                            } else {
+                                slot_env.set(s, null);
+                            }
                         }
                     }
 
                     if not merged_slots.is_empty() {
-                        let base_res_len = graph.region_row(arms[0usize].*).unwrap().results.len_usize();
+                        let live_idx = first_live_arm.unwrap();
+                        let base_res_len = graph.region_row(arms[live_idx].*).unwrap().results.len_usize();
                         for ai in 0usize..n_arms {
                             let arow = graph.region_row(arms[ai].*).unwrap();
+                            if arm_exits[ai].* {
+                                if not arow.results.is_empty() {
+                                    var next_arow = arow;
+                                    next_arow.results = ExtraSlice.EMPTY;
+                                    graph.try_update_region_row(arms[ai].*, next_arow)!;
+                                }
+                                continue;
+                            }
                             var a_res =
                                 Vec<u32, .A = A, .allocator = alloc>
                                     .try_with_capacity(arow.results.len_usize() + merged_slots.len())!;

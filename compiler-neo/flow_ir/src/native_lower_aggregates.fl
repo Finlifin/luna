@@ -44,6 +44,7 @@ use native_lower.{
     discriminant_bytes,
     error_row_tag_for,
     float_bit_width,
+    flow_storage_size_bytes,
     flow_value_size_bytes,
     int_bit_width,
     is_signed_narrow_int,
@@ -370,7 +371,7 @@ impl:aggregates FlowLowerer {
             var args = Vec<FlowValId>.new();
             if observed is v? do {
                 let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
-                let child_sz = flow_value_size_bytes(pool, self.layouts.*, child);
+                let child_sz = flow_storage_size_bytes(pool, self.layouts.*, child);
                 let slot = self.alloc_root_stack_slot(child_sz, span);
                 self.emit_mem_store(rid, slot, v, child_ty, 0i32, false, span, origin);
                 args.push(slot);
@@ -1722,7 +1723,7 @@ impl:aggregates FlowLowerer {
         origin: IirInstId,
     ) {
         if matched_slot is ms? do {
-            let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
             self.emit_mem_store(rid, ms, zero, self.ty_u64.*, 0i32, false, span, origin);
         } else {
             self.emit_runtime_trap(rid, span, origin);
@@ -1872,13 +1873,13 @@ impl:aggregates FlowLowerer {
         return while idx >= total;
         let raw = self.unit.*.pattern_word(hi + idx).ok_or(LoweringErr.InvalidLowering)!;
         let child = self.child_pattern_id(raw, id)!;
-        let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+        let one = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
         self.emit_mem_store(rid, try_slot, one, self.ty_u64.*, 0i32, false, span, origin);
         self.match_pattern_rec(rid, child, v, t, try_slot, span, origin, depth + 1u32)!;
         let got = self.emit_mem_load(rid, try_slot, 0i32, self.ty_u64.*, false, span, origin);
         let hit_rid = self.alloc_child_region(rid, .gamma);
         let miss_rid = self.alloc_child_region(rid, .gamma);
-        let one_hit = self.emit_const_int(hit_rid, self.ty_bool.*, 1u64, span);
+        let one_hit = self.emit_const_int(hit_rid, self.ty_u64.*, 1u64, span);
         self.emit_mem_store(hit_rid, alt_ok_slot, one_hit, self.ty_u64.*, 0i32, false, span, origin);
         if idx + 1usize < total {
             self
@@ -2000,7 +2001,7 @@ impl:aggregates FlowLowerer {
                 return error LoweringErr.InvalidLowering while lo == 0u32;
                 let try_slot = self.alloc_root_stack_slot(8u32, span);
                 let alt_ok_slot = self.alloc_root_stack_slot(8u32, span);
-                let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                 self.emit_mem_store(rid, alt_ok_slot, zero, self.ty_u64.*, 0i32, false, span, origin);
                 self
                     .match_or_alternatives_rec(
@@ -2506,7 +2507,7 @@ impl:aggregates FlowLowerer {
         }
 
         let matched_slot = self.alloc_root_stack_slot(8u32, span);
-        let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+        let one = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
         self.emit_mem_store(rid, matched_slot, one, self.ty_u64.*, 0i32, false, span, inst);
         self.match_pattern_rec(rid, pb.pat, src_val, src_term, matched_slot, span, inst, 0u32)!;
 
@@ -2589,7 +2590,7 @@ impl:aggregates FlowLowerer {
         let slot =
             self
                 .alloc_root_stack_slot(
-                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, tty.term()),
+                    flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, tty.term()),
                     span,
                 );
         self.emit_mem_store(rid, slot, val, tty, 0i32, false, span, inst);

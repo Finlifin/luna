@@ -23,6 +23,7 @@ use native_lower.{
     DecisionSubjectSlot,
     FlowLowerer,
     PendingLoopGuard,
+    flow_storage_size_bytes,
     flow_value_size_bytes,
     is_void_or_unit_term,
     nominal_decl_for_term,
@@ -309,7 +310,7 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) {
-        let c = self.emit_const_int(rid, self.ty_bool.*, flag_val, span);
+        let c = self.emit_const_int(rid, self.ty_u64.*, flag_val, span);
         self.emit_mem_store(rid, cont_slot, c, self.ty_u64.*, 0i32, false, span, origin);
         self.emit_mem_store(rid, iter_active_slot, c, self.ty_u64.*, 0i32, false, span, origin);
     }
@@ -357,7 +358,7 @@ impl:loops FlowLowerer {
         let merge_slot: ?FlowValId = if produces_val {
             self
                 .alloc_root_stack_slot(
-                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, res_ty.term()),
+                    flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, res_ty.term()),
                     span,
                 )
         } else {
@@ -440,7 +441,7 @@ impl:loops FlowLowerer {
             if d.action is .new_subject { value, next: _ } do {
                 if self.find_decision_subject_slot_since(base_len, value).is_none() {
                     let vterm = u.ty_of(value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
-                    let sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, vterm);
+                    let sz = flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, vterm);
                     let slot = self.alloc_root_stack_slot(sz, span);
                     self
                         .decision_subjects
@@ -562,7 +563,7 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let ty = self.ty_u64.*;
+        let ty = self.graph.value_type(tag).unwrap_or(self.ty_u64.*);
         let lo = self.emit_const_int(rid, ty, first.as(u64), span);
         let delta = self.emit_int_binop(rid, .int_sub, .wrapping, ty, tag, lo, span, origin);
         let size = self.emit_const_int(rid, ty, count.as(u64), span);
@@ -685,7 +686,7 @@ impl:loops FlowLowerer {
                 proj_val
             } else {
                 let proj_ty = TypeId.from_term(self.fc.*.pool, proj_term).unwrap_or(self.ty_u64.*);
-                let proj_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, proj_term);
+                let proj_sz = flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, proj_term);
                 let slot = self.alloc_root_stack_slot(if proj_sz == 0u32 { 1u32 } else { proj_sz }, span);
                 if proj_sz > 0u32 {
                     self.emit_mem_store(rid, slot, proj_val, proj_ty, 0i32, false, span, origin);
@@ -846,7 +847,7 @@ impl:loops FlowLowerer {
         let hit_rid = self.alloc_child_region(rid, .gamma);
         let miss_rid = self.alloc_child_region(rid, .gamma);
 
-        let one = self.emit_const_int(hit_rid, self.ty_bool.*, 1u64, span);
+        let one = self.emit_const_int(hit_rid, self.ty_u64.*, 1u64, span);
         self.emit_mem_store(hit_rid, matched_slot, one, self.ty_u64.*, 0i32, false, span, origin);
         self
             .lower_decision_rec(
@@ -958,7 +959,7 @@ impl:loops FlowLowerer {
 
         let tag_v = self.emit_str_match_hash32(rid, proj_v, span, origin)!;
         let matched_slot = self.alloc_root_stack_slot(8u32, span);
-        let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
         self.emit_mem_store(rid, matched_slot, zero, self.ty_u64.*, 0i32, false, span, origin);
 
         let n_cases = bucket_hashes.len();
@@ -1099,7 +1100,7 @@ impl:loops FlowLowerer {
                     }
                 }
                 if handled_slot is hs? do {
-                    let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+                    let one = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
                     self.emit_mem_store(rid, hs, one, self.ty_u64.*, 0i32, false, span, arm_body);
                 }
             },
@@ -1764,7 +1765,7 @@ impl:loops FlowLowerer {
         let merge_slot: ?FlowValId = if produces_val {
             self
                 .alloc_root_stack_slot(
-                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
                     span,
                 )
         } else {
@@ -1794,7 +1795,7 @@ impl:loops FlowLowerer {
         let result_slot: ?FlowValId = if produces_val {
             self
                 .alloc_root_stack_slot(
-                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
                     span,
                 )
         } else {

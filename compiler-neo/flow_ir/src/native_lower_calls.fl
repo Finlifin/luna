@@ -52,6 +52,7 @@ use native_lower.{
     error_row_err_max_payload_bytes,
     error_row_tag_for,
     error_rows_same_tag_map,
+    flow_storage_size_bytes,
     flow_value_size_bytes,
     is_void_or_unit_term,
     layout_field_byte_offset,
@@ -1074,14 +1075,14 @@ impl:calls FlowLowerer {
             self
                 .alloc_region_stack_slot(
                     crid,
-                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
                     span,
                 )
         } else {
             null
         }
         let handled_slot = self.alloc_region_stack_slot(crid, 8u32, span);
-        let zero_v = self.emit_const_int(crid, self.ty_bool.*, 0u64, span);
+        let zero_v = self.emit_const_int(crid, self.ty_u64.*, 0u64, span);
         self.emit_mem_store(crid, handled_slot, zero_v, self.ty_u64.*, 0i32, false, span, inst);
 
         if before != u32.MAX {
@@ -1854,7 +1855,7 @@ impl:calls FlowLowerer {
         for j in 0usize..n_arms {
             let u = self.unit.*;
             let row = u.handler_arm(h, slot, j).ok_or(LoweringErr.InvalidLowering)!;
-            let one = child.ref.emit_const_int(crid, child.ty_bool, 1u64, span);
+            let one = child.ref.emit_const_int(crid, child.ty_u64, 1u64, span);
             child.ref.emit_mem_store(crid, arm_ok_slot, one, child.ty_u64, 0i32, false, span, origin);
 
             let pat_raw = u.pattern_data(row.pattern).ok_or(LoweringErr.InvalidLowering)!;
@@ -3214,7 +3215,7 @@ impl:calls FlowLowerer {
                 } else {
                     let subj_id = IirInstId.new(subject).ok_or(LoweringErr.InvalidLowering)!;
                     let t_term = self.unit.*.ty_of(subj_id).map(|t| t.term()).unwrap_or(TermId.ty_u64);
-                    let t_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t_term).max(8u32);
+                    let t_sz = flow_storage_size_bytes(self.fc.*.pool, self.layouts.*, t_term).max(8u32);
                     temp_slot = self.alloc_root_stack_slot(t_sz, span);
                 }
             } else if unit_params {
@@ -3225,7 +3226,7 @@ impl:calls FlowLowerer {
                     active = active or at == local;
                 }
             }
-            let init_v = self.emit_const_int(root_rid, self.ty_bool.*, active.select(1u64, 0u64), span);
+            let init_v = self.emit_const_int(root_rid, self.ty_u64.*, active.select(1u64, 0u64), span);
             self.emit_mem_store(root_rid, flag_slot, init_v, self.ty_u64.*, 0i32, false, span, null);
             self
                 .drop_cells
@@ -3281,7 +3282,7 @@ impl:calls FlowLowerer {
             let cell = self.drop_cells.get(i).unwrap();
             continue while cell.temporary or cell.subject != target;
             if flag_v.is_none() {
-                flag_v = self.emit_const_int(rid, self.ty_bool.*, val, span);
+                flag_v = self.emit_const_int(rid, self.ty_u64.*, val, span);
             }
             self
                 .emit_mem_store(
@@ -3323,7 +3324,7 @@ impl:calls FlowLowerer {
             }
             if covers {
                 if one_v.is_none() {
-                    one_v = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+                    one_v = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
                 }
                 self
                     .emit_mem_store(
@@ -3386,7 +3387,7 @@ impl:calls FlowLowerer {
                         }
                         if matches_path {
                             if zero_v.is_none() {
-                                zero_v = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+                                zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                             }
                             self
                                 .emit_mem_store(
@@ -3433,7 +3434,7 @@ impl:calls FlowLowerer {
             let cell = self.drop_cells.get(i).unwrap();
             if cell.temporary and cell.subject == src_inst.raw_u32() {
                 if zero_v.is_none() {
-                    zero_v = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+                    zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
                 }
                 self
                     .emit_mem_store(
@@ -3491,7 +3492,7 @@ impl:calls FlowLowerer {
                 }
             }
             if one_v.is_none() {
-                one_v = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+                one_v = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
             }
             self
                 .emit_mem_store(
@@ -4166,7 +4167,7 @@ impl:calls FlowLowerer {
             let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
             let run_rid = self.alloc_child_region(rid, .gamma);
             let skip_rid = self.alloc_child_region(rid, .gamma);
-            let zero = self.emit_const_int(run_rid, self.ty_bool.*, 0u64, span);
+            let zero = self.emit_const_int(run_rid, self.ty_u64.*, 0u64, span);
             self.emit_mem_store(run_rid, cell.flag_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
             let base_ptr = self.ensure_local_slot(lidx, local_ty, span);
             let _ =
@@ -4225,7 +4226,7 @@ impl:calls FlowLowerer {
                 let alive = self.emit_mem_load(rid, cell.flag_slot, 0i32, self.ty_u64.*, false, span, inst);
                 let run_rid = self.alloc_child_region(rid, .gamma);
                 let skip_rid = self.alloc_child_region(rid, .gamma);
-                let zero = self.emit_const_int(run_rid, self.ty_bool.*, 0u64, span);
+                let zero = self.emit_const_int(run_rid, self.ty_u64.*, 0u64, span);
                 self.emit_mem_store(run_rid, cell.flag_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
                 let _ =
                     self

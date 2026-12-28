@@ -1605,8 +1605,8 @@ where
         }
 
         -- 1. 区域前向摄入 SlottedEGraph + 有状态内存 Load-CSE / Store-to-Load Forwarding
-        let n_start = rrow.nodes.start_usize();
-        let n_len = rrow.nodes.len_usize();
+        var n_start = rrow.nodes.start_usize();
+        var n_len = rrow.nodes.len_usize();
         for idx in 0usize..n_len {
             let raw_nid = graph.extra_word(n_start + idx).ok_or(EGraphErr.InvalidNodeId)!;
             let nid = FlowNodeId.new(raw_nid).ok_or(EGraphErr.InvalidNodeId)!;
@@ -1892,19 +1892,49 @@ where
             }
         }
 
-        -- 将通过 Load-CSE / Store-to-Load Forwarding 消去的冗余 mem_load 标死（即使区域无纯算术候选也即时生效！）
-        for mi in 0usize..mem_dead_nids.len() {
-            let mnid = mem_dead_nids[mi].*;
-            let mhot = graph.hot_row(mnid).ok_or(EGraphErr.InvalidNodeId)!;
-            var dead_hot = mhot;
-            dead_hot.flags = mhot.flags.with_dead(true);
-            graph.try_update_hot_row(mnid, dead_hot)! {
+        -- 将通过 Load-CSE / Store-to-Load Forwarding 消去的冗余 mem_load 标死并同步从区域 `.nodes` 移除
+        -- 以保持 `verify_flow_graph` 的存活节点与区域切片严格双射（即使区域无纯算术候选也即时生效！）
+        if not mem_dead_nids.is_empty() {
+            for mi in 0usize..mem_dead_nids.len() {
+                let mnid = mem_dead_nids[mi].*;
+                let mhot = graph.hot_row(mnid).ok_or(EGraphErr.InvalidNodeId)!;
+                var dead_hot = mhot;
+                dead_hot.flags = mhot.flags.with_dead(true);
+                graph.try_update_hot_row(mnid, dead_hot)! {
+                    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                    _ => return error EGraphErr.InvalidNodeId,
+                }
+                let midx = mnid.index();
+                if midx < node_pos_in_region.len() {
+                    node_pos_in_region.set(midx, u32.MAX);
+                }
+                stats.nodes_elided_identity += 1u32;
+                stats.nodes_rewritten += 1u32;
+            }
+            var compacted = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_len)!;
+            for idx in 0usize..n_len {
+                let raw_nid = graph.extra_word(n_start + idx).ok_or(EGraphErr.InvalidNodeId)!;
+                let nid = FlowNodeId.new(raw_nid).ok_or(EGraphErr.InvalidNodeId)!;
+                let hot = graph.hot_row(nid).ok_or(EGraphErr.InvalidNodeId)!;
+                continue while hot.flags.is_dead;
+                let pos = compacted.len();
+                compacted.try_push(raw_nid)!;
+                let nidx = nid.index();
+                if nidx < node_pos_in_region.len() {
+                    node_pos_in_region.set(nidx, pos.as(u32));
+                }
+            }
+            var next_rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
+            let new_slice = graph.try_push_extra_words(compacted.as_slice())!;
+            next_rrow.nodes = new_slice;
+            graph.try_update_region_row(rid, next_rrow)! {
                 AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
                 AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
                 _ => return error EGraphErr.InvalidNodeId,
             }
-            stats.nodes_elided_identity += 1u32;
-            stats.nodes_rewritten += 1u32;
+            n_start = new_slice.start_usize();
+            n_len = new_slice.len_usize();
         }
 
         continue while cands.is_empty();
@@ -2040,9 +2070,13 @@ where
                         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
                         _ => return error EGraphErr.InvalidNodeId,
                     }
+                    let cidx = cand.nid.index();
+                    if cidx < node_pos_in_region.len() {
+                        node_pos_in_region.set(cidx, u32.MAX);
+                    }
                     stats.nodes_elided_identity += 1u32;
                     stats.nodes_rewritten += 1u32;
-                    rebuilt_nodes.try_push(raw_nid)!;
+                    region_list_changed = true;
                     continue;
                 }
             }
@@ -2059,9 +2093,13 @@ where
                         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
                         _ => return error EGraphErr.InvalidNodeId,
                     }
+                    let cidx = cand.nid.index();
+                    if cidx < node_pos_in_region.len() {
+                        node_pos_in_region.set(cidx, u32.MAX);
+                    }
                     stats.nodes_elided_identity += 1u32;
                     stats.nodes_rewritten += 1u32;
-                    rebuilt_nodes.try_push(raw_nid)!;
+                    region_list_changed = true;
                     continue;
                 }
             }

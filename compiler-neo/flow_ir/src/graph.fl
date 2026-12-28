@@ -486,6 +486,37 @@ where
             continue while hot.flags.is_dead;
             return true while hot.op == .early_exit or hot.op == .runtime_trap;
             return true while hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn;
+            if hot.op == .seq_node or hot.op == .handle_scope {
+                let pkt? = self.decode_packet(id) else { continue; }
+                let child? = self.packet_aux(pkt, 0usize).and_then(|x: u32| FlowRegionId.new(x)) else {
+                    continue;
+                }
+                return true while self.arm_always_exits(child, .depth = depth + 1u32);
+                continue;
+            }
+            if hot.op == .gamma_switch {
+                let pkt? = self.decode_packet(id) else { continue; }
+                let n_cases = self.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let def_raw = self.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                continue while def_raw == 0u32 or pkt.aux.len_usize() != 2usize + 2usize * n_cases.as(usize);
+                let def_rid? = FlowRegionId.new(def_raw) else { continue; }
+                var all_exit = self.arm_always_exits(def_rid, .depth = depth + 1u32);
+                if all_exit {
+                    for ci in 0usize..n_cases.as(usize) {
+                        let arm_raw = self.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+                        let arm_rid? = FlowRegionId.new(arm_raw) else {
+                            all_exit = false;
+                            break;
+                        }
+                        if not self.arm_always_exits(arm_rid, .depth = depth + 1u32) {
+                            all_exit = false;
+                            break;
+                        }
+                    }
+                }
+                return true while all_exit;
+                continue;
+            }
             continue while hot.op != .gamma_branch;
             let pkt? = self.decode_packet(id) else { continue; }
             let yes? = self
