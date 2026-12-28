@@ -37,7 +37,7 @@ fn custom_endpoint() -> Endpoint {
 Flurry enforces three strict rules on every `struct` construction:
 
 1. **Always write `field: expr`.** Positional construction and field-name punning (`Endpoint { host, port }`) are not part of Flurry syntax—always write `Endpoint { host: host, port: port }`.
-2. **Every field needs a unique source.** Missing a required field (one without a default), repeating a field name, or naming an unknown field is a compile-time error. Flurry never silently zero-fills omitted fields.
+2. **Every field needs a unique source.** Missing a required field (one without a default), repeating a field name, or naming an unknown field is a compile-time error; omitted fields are not zero-filled.
 3. **Evaluation follows field declaration order, not call-site order.** Even when `custom_endpoint` writes `use_tls` before `host`, the compiler evaluates field expressions in the order declared in `struct Endpoint` (`host`, then `port`, then `use_tls`). When an explicit argument overrides a declared default, the default expression is **not** evaluated at all; when a default is used, it runs freshly for each construction.
 
 ```flurry

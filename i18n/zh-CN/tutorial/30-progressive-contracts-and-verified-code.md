@@ -26,7 +26,7 @@ Flurry 将代码划分为三个显式安全等级，允许它们在同一代码�
 
 ## 行为契约：`requires`、`ensures`、`outcomes`、`invariant`、`decreases`
 
-`verified` 直接复用 `safe` 的 `where` 契约子句与 `verification` 内存视图，并进一步引入行为后置条件、后缀 `'old` 入口快照（绝不写 `old(...)`）、循环不变量以及终止下降量。每条子句与语句都可以附加可选的 `:label` 诊断标签，便于精确指出未满足的义务：
+`verified` 直接复用 `safe` 的 `where` 契约子句与 `verification` 内存视图，并进一步引入行为后置条件、后缀 `'old` 入口快照（不写 `old(...)`）、循环不变量以及终止下降量。每条子句与语句都可以附加可选的 `:label` 诊断标签，便于精确指出未满足的义务：
 
 ```flurry
 verified fn copy_slot(dst: *u64, src: *u64)
@@ -40,7 +40,7 @@ where
 }
 ```
 
-注意其中的 `requires:distinct separated(dst'refcell, src'refcell)`。因为 Flurry 的普通 `*T` 指针允许顺序别名（sequential aliasing），验证器绝不会仅仅因为参数表里出现两个指针就猜测它们互不重叠——空间分离必须显式声明，或由不同结构体字段与互不相交的切片区间推导出来。
+注意其中的 `requires:distinct separated(dst'refcell, src'refcell)`。因为 Flurry 的普通 `*T` 指针允许顺序别名（sequential aliasing），验证器不会仅仅因为参数表里出现两个指针就猜测它们互不重叠——空间分离必须显式声明，或由不同结构体字段与互不相交的切片区间推导出来。
 
 在循环与递归中，`invariant` 声明每次迭代都保持成立的归纳性质，`decreases` 提供良基终止度量：
 
@@ -96,7 +96,7 @@ Flurry 将纯静态证明义务（`asserts`）与受检前提（`assumes`）严�
 | 构造 | 静态已证出时 | 静态为 `Unknown` 时 | 发布构建中是否剥离？ |
 |---|---|---|---|
 | `asserts P;` | 通过；将 `P` 保留在当前事实集中 | **编译期错误** | 不适用（仅静态检查） |
-| `assumes P;` | 可消除冗余的运行期检查 | **在受保护操作前执行强制同步运行期检查** | **绝不剥离**（安全不变量） |
+| `assumes P;` | 可消除冗余的运行期检查 | **在受保护操作前执行强制同步运行期检查** | **不剥离**（安全不变量） |
 
 三条规则确保 `assumes` 的健全性：
 
@@ -234,8 +234,8 @@ where
 ## 本章要点
 
 - Flurry 的三档安全等级（`safe`、`unsafe`、`verified`）在调用边界上清晰协作，不必把整个工程强行划入单一等级。
-- 使用 `where requires`、`outcomes`、`ensures`、`invariant` 与 `decreases` 编写行为契约，配合 `:label` 诊断标签和后缀 `'old` 快照（绝不写 `old(...)`），并用 `separated` 显式声明指针空间分离。
-- `asserts` 要求静态证明通过；`assumes` 提供受检前提，除非静态独立证出否则绝不剥离运行期检查，也是将一般可恢复效应桥接进 `verified` 的健全入口。
+- 使用 `where requires`、`outcomes`、`ensures`、`invariant` 与 `decreases` 编写行为契约，配合 `:label` 诊断标签和后缀 `'old` 快照（不写 `old(...)`），并用 `separated` 显式声明指针空间分离。
+- `asserts` 要求静态证明通过；`assumes` 提供受检前提，除非静态独立证出否则不剥离运行期检查，也是将一般可恢复效应桥接进 `verified` 的健全入口。
 - 用 `template fn` 与 `template test` 复用契约、上下文环境以及基于 `Drop` 的夹具清理，避免重复编写签名与脚手架。
 
 ---

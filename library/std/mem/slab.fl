@@ -55,11 +55,11 @@ const LARGE_CACHE_ENTRIES_OFFSET: usize = LARGE_CACHE_OFFSET + 32usize;
 const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
 const MAX_LARGE_CACHE_ENTRIES: usize = 32;
 const GLOBAL_HEAP_BYTES: usize = LARGE_CACHE_ENTRIES_OFFSET + MAX_LARGE_CACHE_ENTRIES * LARGE_CACHE_ENTRY_STRIDE;
-const MAX_LARGE_CACHE_BLOCK: usize = 4194304; -- 4 MiB max single cached jumbo block
-const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached jumbo-block RSS cap
+const MAX_LARGE_CACHE_BLOCK: usize = 67108864; -- 64 MiB max single cached jumbo block
+const MAX_LARGE_CACHE_BYTES: usize = 134217728; -- 128 MiB total cached jumbo-block cap
 const PAGE_META_BASE_OFFSET: usize = 64;     -- after SegmentHeader
 const PAGE_META_STRIDE: usize = 64;          -- 1 cache line per PageMeta
-const MAX_CACHED_EMPTY_SEGS: usize = 4;
+const MAX_CACHED_EMPTY_SEGS: usize = 16;
 const BASE_WARM_SEGMENTS: usize = 2;
 
 -- Bound eligible data at 155 slices (9.6875 MiB) even during bursts.
@@ -755,6 +755,7 @@ unsafe fn acquire_slices(heap_addr: usize, count: usize, medium: bool) -> !Alloc
         },
         error err => return error err,
     }
+    page.advise_hugepage(seg, SEGMENT_SIZE);
     let hdr = builtin.mem.raw_ptr(SegmentHeader, seg);
     hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, run_bitmask(1, count));
     hdr.used_pages.* = usize_to_u32_raw(count);
@@ -1013,38 +1014,32 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
         }
     }
 
-    var evict_addr: usize = 0;
-    var evict_bytes: usize = 0;
-
-    -- If adding this block would exceed RSS or slot cap, evict oldest slot (index 0)
-    -- or unmap the new block if it wouldn't fit even after one eviction.
-    if hdr.count.* >= MAX_LARGE_CACHE_ENTRIES or hdr.total_cached_bytes.* + added_bytes > MAX_LARGE_CACHE_BYTES {
-        if hdr.count.* > 0 {
-            let oldest = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, 0));
-            let o_addr = oldest.addr.*;
-            let o_bytes = oldest.mapped_bytes.*;
-            let charge = page.reserved_bytes(o_addr, o_bytes);
-            if hdr.total_cached_bytes.* - charge + added_bytes <= MAX_LARGE_CACHE_BYTES {
-                evict_addr = o_addr;
-                evict_bytes = o_bytes;
-                large_cache_remove_at(heap_addr, hdr, 0);
-                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - charge;
-            } else {
-                -- Still over RSS cap: unmap the incoming block directly outside lock.
-                -- Note: if we merged neighbors out of the cache, restore net total first.
-                let removed_from_cache = cur_bytes - mapped_bytes;
-                if hdr.total_cached_bytes.* >= removed_from_cache {
-                    hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - removed_from_cache;
-                }
-                spin_unlock_addr(cache_addr);
-                page.unmap_pages(cur_addr, cur_bytes);
-                return;
-            }
+    -- Evict oldest entries in FIFO order until slot count and total cached bytes fit.
+    -- Unmap evicted entries outside the lock to keep critical sections O(1).
+    while hdr.count.* > 0 and (hdr.count.* >= MAX_LARGE_CACHE_ENTRIES or hdr.total_cached_bytes.* + added_bytes > MAX_LARGE_CACHE_BYTES) {
+        let oldest = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, 0));
+        let o_addr = oldest.addr.*;
+        let o_bytes = oldest.mapped_bytes.*;
+        let charge = page.reserved_bytes(o_addr, o_bytes);
+        large_cache_remove_at(heap_addr, hdr, 0);
+        if hdr.total_cached_bytes.* >= charge {
+            hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - charge;
         } else {
-            spin_unlock_addr(cache_addr);
-            page.unmap_pages(cur_addr, cur_bytes);
-            return;
+            hdr.total_cached_bytes.* = 0;
         }
+        spin_unlock_addr(cache_addr);
+        page.unmap_pages(o_addr, o_bytes);
+        spin_lock_addr(cache_addr);
+    }
+
+    if hdr.count.* >= MAX_LARGE_CACHE_ENTRIES or hdr.total_cached_bytes.* + added_bytes > MAX_LARGE_CACHE_BYTES {
+        let removed_from_cache = cur_bytes - mapped_bytes;
+        if hdr.total_cached_bytes.* >= removed_from_cache {
+            hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - removed_from_cache;
+        }
+        spin_unlock_addr(cache_addr);
+        page.unmap_pages(cur_addr, cur_bytes);
+        return;
     }
 
     let slot_idx = hdr.count.*;
@@ -1054,10 +1049,6 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
     hdr.count.* = slot_idx + 1;
     hdr.total_cached_bytes.* = hdr.total_cached_bytes.* + added_bytes;
     spin_unlock_addr(cache_addr);
-
-    if evict_addr != 0 {
-        page.unmap_pages(evict_addr, evict_bytes);
-    }
 }
 
 -- Try to extend `[addr, addr + old_mapped)` in-place to `new_mapped` by claiming
@@ -1119,6 +1110,11 @@ fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bo
             page.page_allocate(layout)!
         },
         error err => return error err,
+    }
+    if mapped >= SEGMENT_SIZE {
+        unsafe {
+            page.advise_hugepage(fresh.address(), mapped);
+        }
     }
 
     -- Note: kernel anonymous mmap on Linux is already zero-filled; on other targets zero explicitly.

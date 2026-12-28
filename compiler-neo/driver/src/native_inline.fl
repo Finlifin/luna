@@ -79,6 +79,43 @@ fn fail_midend(fc: ?*Fcu, decl: DeclId, stage: str, detail: str) -> DriverErr {
     DriverErr.CompilationFailed
 }
 
+fn parse_inline_scale(s: str) -> u32 {
+    var v = 0u32;
+    var i = 0u64;
+    let n = s.byte_length();
+    while i < n {
+        let b? = s.byte(i) else { break; }
+        if b < 48u8 or b > 57u8 {
+            return 1u32;
+        }
+        v = v.wrapping_mul(10u32).wrapping_add((b - 48u8).as(u32));
+        if v > 16u32 {
+            return 16u32;
+        }
+        i = i.wrapping_add(1u64);
+    }
+    if v == 0u32 { 1u32 } else { v }
+}
+
+fn inline_budget_scale() -> u32 {
+    std.env.env_var("LUNA_INLINE_SCALE") match {
+        val! => parse_inline_scale(val.as_str()),
+        error _ => 1u32,
+    }
+}
+
+fn scaled_site_budget(live: usize, in_loop: bool, discount: bool, scale: u32) -> u32 {
+    return site_budget(live, in_loop, .discount = discount) while scale <= 1u32;
+    let s = scale.as(usize);
+    let base = DEFAULT_INLINE_COST_BUDGET.as(usize).wrapping_mul(s);
+    let growth = CALLER_GROWTH_LIMIT.wrapping_mul(s);
+    let reserve = if in_loop { 0usize } else { base }
+    let left = (growth - reserve).saturating_sub(live);
+    let unit = if in_loop { left / 4usize } else { left }
+    let ceiling = if discount { base + base / 2usize } else { base }
+    unit.min(ceiling).as(u32)
+}
+
 -- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select` + DCE) so callee
 -- `InlineSummary` costs reflect real post-SSA live sizes before cross-CGU inlining runs.
 fn pre_inline_clean_flow(
@@ -105,7 +142,7 @@ fn pre_inline_clean_flow(
     -- Discard unreachable exits and constant-folded branches before
     -- testing the single-return invariant of the structured graph splicer
     -- and re-pricing callers in the next Inline -> Simplify -> Re-inline round.
-    if profile == .max_opt and graph.node_count() <= 2048usize {
+    if profile == .max_opt and graph.node_count() <= 2048usize.wrapping_mul(inline_budget_scale().as(usize)) {
         let _ = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
             e => return error fail_midend(fc, decl, "max-opt pre-inline sccp", e'tag_name),
         }
@@ -161,6 +198,7 @@ where
     let profile = caller_plan.profile.*.unwrap_or(.debug);
     return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
 
+    let scale = inline_budget_scale();
     var round_inlined: u32 = 0u32;
     var frame_est = caller_frame_est;
     let scan_nodes = caller.node_count();
@@ -198,9 +236,9 @@ where
                 and not callee_sum.is_recursive.*
                 and (metas[si].direct_calls.* == 1u32 or has_specializable_argument(caller, nid));
         var available = if profile == .max_opt {
-            site_budget(live, in_loop, .discount = discounted)
+            scaled_site_budget(live, in_loop, discounted, scale)
         } else {
-            DEFAULT_INLINE_COST_BUDGET
+            DEFAULT_INLINE_COST_BUDGET.wrapping_mul(scale)
         }
 
         -- Keep binaries compact outside loops: cap non-loop multi-caller duplication
@@ -213,7 +251,7 @@ where
                 and metas[si].direct_calls.* > 1u32
                 and callee_sum.hint.* != .always
         {
-            let cold_cap = if discounted { 64u32 } else { 48u32 }
+            let cold_cap = (if discounted { 64u32 } else { 48u32 }).wrapping_mul(scale);
             if available > cold_cap {
                 available = cold_cap;
             }
@@ -222,7 +260,7 @@ where
             profile == .max_opt
                 and tiny_hot
                 and not caller_is_cold
-                and live < 2usize * CALLER_GROWTH_LIMIT
+                and live < 2usize.wrapping_mul(CALLER_GROWTH_LIMIT).wrapping_mul(scale.as(usize))
                 and (in_loop or callee_sum.is_tiny_nonloop_leaf());
         continue while available == 0u32 and callee_sum.hint.* != .always and not tiny_priority;
         let cfg = InlineGateConfig {
@@ -256,13 +294,13 @@ where
                             caller_imports.as_slice(),
                             pending,
                             .allow_wrapper = allow_wrapper or is_always,
-                            .call_limit = if is_always {
+                            .call_limit = (if is_always {
                                 4usize
                             } else if in_loop {
                                 3usize
                             } else {
                                 1usize
-                            },
+                            }).wrapping_mul(scale.as(usize)),
                         );
                     if allow_wrapper and profile == .max_opt {
                         splice_res match {

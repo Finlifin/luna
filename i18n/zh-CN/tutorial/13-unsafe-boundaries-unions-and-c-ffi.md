@@ -112,11 +112,11 @@ test union_construction_and_unsafe_access {
 |---|---|---|
 | `Number.integer(12i32)`（构造） | 否（若载荷构造本身安全） | 使用所选成员初始化一片新存储 |
 | 读取 `slot.integer` / `slot.real` | **是** | 由程序员保证该成员当前处于激活且有效状态 |
-| 覆写 `slot.* = Number.real(x)` | **是** | **绝不**对先前成员执行 `Drop.drop` |
-| 获取成员指针或视图 | **是** | `union` 各成员内存重叠，永**不**满足 `separated` |
+| 覆写 `slot.* = Number.real(x)` | **是** | 不对先前成员执行 `Drop.drop` |
+| 获取成员指针或视图 | **是** | `union` 各成员内存重叠，不满足 `separated` |
 | 在 `comptime` 中求值 `union` 实例 | 禁止 | `union` 实例不在编译期虚拟机中执行（`Type.size_of` / `Type.align_of` 仍可用） |
 
-进入 `unsafe` 绝不会让非法位模式变成合法值：把超出有效范围的整数位模式重新解释为 `bool`、`char` 或稀疏离散标签 `enum` 依然属于未定义行为。只要应用代码需要安全的运行时判别，就应直接使用带载荷的 `enum`。
+进入 `unsafe` 不会让非法位模式变成合法值：把超出有效范围的整数位模式重新解释为 `bool`、`char` 或稀疏离散标签 `enum` 依然属于未定义行为。只要应用代码需要安全的运行时判别，就应直接使用带载荷的 `enum`。
 
 ## C 调用约定（`^attrs.abi(.c)`）
 
@@ -178,12 +178,37 @@ fn inspect_c_path(path: str) -> !NulErr usize {
 
 如果 `path` 内部含有 `0u8`，`with_c_ptr` 会返回 `error NulErr.InteriorNul { pos: pos }`。若需要长期持有的 C 字符串，可构造 `std.ffi.CString.new(text)` / `try_new(text)`，或用 `std.ffi.CStr` 包装借用的 NUL 结尾缓冲区。
 
-### 链接外部 C 库（`c.StaticLink` 与 `c.DynamicLib`）
+### 链接外部 C 库（`c.StaticLink`、`c.DynamicLink` 与 `c.DynamicLib`）
 
-`std.ffi.c` 提供编译期静态链接与运行时动态加载两个入口：
+`std.ffi.c` 提供编译期库类型构造器与底层运行时加载句柄：
 
-- **`c.StaticLink("m", .sin = fn(f64) -> f64)`**：在编译期发出链接指令并生成命名空间类型；其中返回 `c.Ptr<T>` / `c.ConstPtr<T>` 的 C 函数默认自动包装为 `?c.Ptr<T>` / `?c.ConstPtr<T>`（除非显式声明 `.non_null_return = true`）。
-- **`c.DynamicLib.open("libm.so.6")`**：在运行时加载共享库（返回 `!LinkErr DynamicLib`），通过 `Drop` 确定性释放句柄，并在 `unsafe` 中解析必需符号（`require_symbol`）或弱符号（`weak_symbol`）。
+- **`c.StaticLink("m") { ... }`**：通过花括号扩展调用语法（`symbol: descriptor`）在编译期发出链接指令（`-l<lib>`）并生成零大小静态命名空间类型（返回 `!LinkErr Type`）。顶层 `const` 绑定需用 `match` 或 `.expect(...)` 显式消去 `LinkErr`。
+- **`c.DynamicLink { ... }`**：在编译期构造带类型的动态库句柄类型（返回 `!LinkErr Type`），在运行时通过 `.instantiate("libm.so.6")` 加载共享库，并将必需符号与弱符号解析为带类型的方法或 `?FnTy` 字段。
+- **`c.func(ret, ...args, ...)`**：在 `StaticLink` / `DynamicLink` 花括号内构造细粒度函数描述符，支持 `.callconv`、`.weak`、`.variadic`、`.link_name` 与 `.non_null_return` 等命名选项。返回 `c.Ptr<T>` / `c.ConstPtr<T>` 的 C 函数默认包装为 `?c.Ptr<T>` / `?c.ConstPtr<T>` 并附带自动判空检查，除非在 `c.func(...)` 中显式传入 `.non_null_return = true`。
+- **`c.DynamicLib.open("libm.so.6")`**：更底层的运行时共享库句柄（返回 `!LinkErr DynamicLib`），通过 `Drop` 确定性释放句柄，并在 `unsafe` 中通过 `require_symbol` 或 `weak_symbol` 解析符号。
+
+```flurry
+use std.ffi.c;
+
+const LibM: Type = c.StaticLink("m") {
+    sin: fn(f64) -> f64,
+    c_cos: c.func(f64, f64, .link_name = "cos"),
+    missing_weak: c.func(i32, .weak = true),
+} match {
+    t! => t,
+    error _ => c.void,
+};
+
+const DynLibC: Type = c.DynamicLink {
+    -- 默认返回 `?c.Ptr<c.void>`；若需关闭自动判空包装，在 `c.func(...)` 中传入 `.non_null_return = true`。
+    malloc: fn(usize) -> c.Ptr<c.void>,
+    free: fn(c.Ptr<c.void>) -> void,
+    getenv: c.func(c.ConstPtr<u8>, c.ConstPtr<u8>),
+} match {
+    t! => t,
+    error _ => c.void,
+};
+```
 
 ## 原始指针契约检查清单
 
@@ -193,7 +218,7 @@ fn inspect_c_path(path: str) -> !NulErr usize {
 2. **已初始化（Initialization）**：读取的每个字节都已初始化，并且构成目标类型 `T` 的合法值。
 3. **对齐（Alignment）**：对于对齐读写，数值地址必须满足 `Type.align_of(T)`。
 4. **边界与无回绕（Bounds and non-overflow）**：地址算术（`addr +% offset` 或 `ptr.add(count)`）必须停留在同一块有效分配内部，不发生回绕越界。
-5. **清理纪律（Cleanup discipline）**：原始写入与 `union` 覆写不会对被覆盖的旧资源隐式运行 `Drop`，对非 `Copy` 类型执行原始读取时也绝不能复制出一份重复的独占 `Drop` 义务。
+5. **清理纪律（Cleanup discipline）**：原始写入与 `union` 覆写不会对被覆盖的旧资源隐式运行 `Drop`，对非 `Copy` 类型执行原始读取时也不能复制出一份重复的独占 `Drop` 义务。
 
 ## 小结
 

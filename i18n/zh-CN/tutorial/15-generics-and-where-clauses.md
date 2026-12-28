@@ -29,7 +29,7 @@ where
 }
 ```
 
-为参数化类型编写 `impl` 块时，在 `impl` 自身的 `where` 子句中绑定参数，并在目标类型头中填入对应实参。`impl` 头部绝不重复书写 `= default`：
+为参数化类型编写 `impl` 块时，在 `impl` 自身的 `where` 子句中绑定参数，并在目标类型头中填入对应实参。`impl` 头部不重复书写 `= default`：
 
 ```flurry
 impl FixedWindow<T, .N = N>
@@ -63,7 +63,7 @@ where
 
 注意 `FixedWindow` 中的两处语法细节：
 
-1. `FixedWindow` 声明为 `struct FixedWindow where T, ...`——绝不写成 `struct FixedWindow<T>`。
+1. `FixedWindow` 声明为 `struct FixedWindow where T, ...`——不写成 `struct FixedWindow<T>`。
 2. 在 `impl` 中，`N: usize` 是不带前导 `.` 也不带 `= 8` 的普通子句参数，而 `.N = N` 负责填充 `FixedWindow` 的可选参数槽位。
 
 ## 声明参数与施加约束
@@ -193,10 +193,10 @@ where
 
 | 语法结构 | 写法 | 核心规则 |
 |---|---|---|
-| 类型参数 | `where T` 或 `where T: Type` | 在 `where` 中声明，绝不写 `struct Foo<T>` 或 `fn f<T>` |
+| 类型参数 | `where T` 或 `where T: Type` | 在 `where` 中声明，不写 `struct Foo<T>` 或 `fn f<T>` |
 | 值参数 | `where N: usize` | 编译期值，可直接用于类型与表达式 |
 | 可选子句参数 | `where .N: usize = 8` | 声明须带 `= default`；`impl` 省略 `= default`；覆盖须用 `.N = val` |
-| Trait 约束 | `where T :- Eq + Clone` 或 `where T, requires T :- Eq` | 绝不写 `where T requires Eq` |
+| Trait 约束 | `where T :- Eq + Clone` 或 `where T, requires T :- Eq` | 不写 `where T requires Eq` |
 | 值约束 | `where N: usize, requires N > 0` | 在每次实例化处即时校验 |
 | 定义端与调用点 | 先归一化（`ordinary`）再实例化 | 缺少约束在定义端即报错，无需调用者触发 |
 

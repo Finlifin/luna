@@ -15,7 +15,7 @@ Flurry 中的每个表达式都明确归属于以下两个执行阶段之一：
 
 两条边界规则保证了阶段划分的可预测性：
 
-1. **常量实参不会改变运行时函数的阶段。** 用字面量调用普通运行时 `fn`，绝不会把它提升为 `comptime fn`，也不能据此在 `comptime` 上下文中调用它。
+1. **常量实参不会改变运行时函数的阶段。** 用字面量调用普通运行时 `fn`，不会把它提升为 `comptime fn`，也不能据此在 `comptime` 上下文中调用它。
 2. **`comptime` 参数不会把运行时函数变成 `comptime fn`。** 在运行时函数上将某个参数标记为 `comptime`，会在编译期按调用点特化该函数，并将该参数从运行时调用约定中擦除；函数体的其余部分仍留在运行时执行。
 
 ```flurry
@@ -153,7 +153,7 @@ fn pick_second_flag(values: Tuple<u32, bool, i64>) -> bool {
 - 在 `comptime` 方法调用期间，`self` 直接指向调用方槽位；执行 `self.field = next;` 会原地更新调用方对应字段。
 - 读取值到新绑定（`let saved = x;`）会得到一份独立的值快照，无需运行时 `Copy` 或 `Clone` 能力。
 - `let` 绑定禁止整体重绑（`self = other;`），但允许更新字段；`var` 绑定两者皆允许。
-- 活跃的值引用仅在当次调用的动态生命周期内有效，绝不能逃逸到闭包、返回值或冻结常量中。
+- 活跃的值引用仅在当次调用的动态生命周期内有效，不能逃逸到闭包、返回值或冻结常量中。
 
 ```flurry
 struct Counter {
@@ -258,7 +258,7 @@ comptime fn read_strict() -> bool {
 
 ## 核心要点
 
-- `comptime` 与 `runtime` 是同一套类型系统下的两个独立执行阶段；传入常量字面量绝不会把运行时 `fn` 变为 `comptime fn`。
+- `comptime` 与 `runtime` 是同一套类型系统下的两个独立执行阶段；传入常量字面量不会把运行时 `fn` 变为 `comptime fn`。
 - 使用 `const` 声明编译期绑定，使用 `comptime` 参数以零 ABI 开销特化运行时函数，使用 `inline if` / `inline when` / `inline for` 实现静态分支选择与循环/元组展开。
 - `build.mode` 与 `build.target` 在编译期提供构建配置与编译目标平台的只读快照。
 - `comptime` 中不存在指针（`*T`、`*self`、`.ref`、`.*`）；`comptime` 方法通过值引用 `self` 原地修改调用方槽位，而普通值读取保持快照独立性。

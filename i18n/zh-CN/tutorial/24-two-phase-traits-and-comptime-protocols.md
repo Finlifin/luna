@@ -19,7 +19,7 @@ Flurry 将两项属性严格解耦：
 | `trait Tr` | `^attrs.comptime_phase` | 编译期相 | `comptime impl Tr for T` / `comptime derive Tr for T` |
 | `pure comptime trait CTr` | *（所有成员隐式归属编译期相）* | 仅编译期相 | `comptime impl CTr for T` / `comptime derive CTr for T` |
 
-在 `comptime impl` 内部（无论是兑现 `^attrs.comptime_phase` 成员还是实现 `pure comptime trait`），每个编译期方法都**必须显式声明 `comptime fn`** 并使用无指针的 `self`（不能写 `*self`）。`comptime impl` 绝不会悄悄把普通 `fn` 改写成 `comptime fn`。
+在 `comptime impl` 内部（无论是兑现 `^attrs.comptime_phase` 成员还是实现 `pure comptime trait`），每个编译期方法都**必须显式声明 `comptime fn`** 并使用无指针的 `self`（不能写 `*self`）。`comptime impl` 不会悄悄把普通 `fn` 改写成 `comptime fn`。
 
 ## 单 Trait 两相协议（`^attrs.comptime_phase`）
 
@@ -74,7 +74,7 @@ test two_phase_codec {
 对于普通 trait，`impl` 与 `comptime impl` 共处**同一个实现世界**：
 
 - 同一实现头的互补 `impl` 与 `comptime impl` 在所有共享的签名级 `assoc` 项上必须求值一致（如果在上面的 `comptime impl` 中写成 `assoc WireWidth: usize = 4usize;`，会直接报编译期错误）。
-- 实现解析先按统一结构精度选出**最特化的实现关系**，再检查该获胜关系是否提供了所请求的相。若存在更特化的运行时 `impl Inspect for Special` 却缺少对应的 `comptime impl Inspect for Special`，在 `Special` 上调用编译期相方法会立即报缺相错误，**绝不会**回退到更宽泛的 `comptime impl Inspect for T`。
+- 实现解析先按统一结构精度选出**最特化的实现关系**，再检查该获胜关系是否提供了所请求的相。若存在更特化的运行时 `impl Inspect for Special` 却缺少对应的 `comptime impl Inspect for Special`，在 `Special` 上调用编译期相方法会立即报缺相错误，不会回退到更宽泛的 `comptime impl Inspect for T`。
 
 ## 双轨 `pure comptime trait`（`Eq` / `ComptimeEq`）
 
@@ -116,9 +116,9 @@ comptime fn comptime_same(a: TagId, b: TagId) -> bool {
 
 在编译期表达式中进行无限定方法查找时，编译器会先检查可见的 `pure comptime trait` 候选（第一优先级），再考虑普通 trait（第二优先级）：
 
-- 若恰好只有一个 `pure comptime trait` 适用，则立即锁定该来源；若后续签名或契约检查失败，编译器直接报告该错误，绝不回退到普通运行时 trait。
+- 若恰好只有一个 `pure comptime trait` 适用，则立即锁定该来源；若后续签名或契约检查失败，编译器直接报告该错误，不回退到普通运行时 trait。
 - 若存在多个 `pure comptime trait` 竞争，查找会报歧义（可用 `value.as(ComptimeEq).eq(other)` 显式消歧）。
-- 运行时表达式绝不会查询 `pure comptime trait` 的实现。
+- 运行时表达式不会查询 `pure comptime trait` 的实现。
 
 ### 双轨设计与单 Trait 两相的选型
 

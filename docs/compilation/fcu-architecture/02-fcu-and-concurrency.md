@@ -357,7 +357,7 @@ In the `Fcu` architecture:
 - `HirStore` holds `files: Vec<Arc<FileHir>>` indexed by `FileId(u32)`.
 - Every `DeclId(u32)` stores its `(FileId, FileLocalItemIdx)` in `DenseDeclTable::meta[decl_id]` (8 bytes inside the 24-byte `DeclMeta`).
 - Reading a declaration's HIR header or body is an O(1), lock-free indexed lookup: `fcu.hir.item(decl_id)` / `fcu.hir.body(decl_id)`.
-- **Closed upstream packages** (`builtin`, `meta`, `build`, `attrs`, `std`, unchanged dependencies) NEVER allocate `FileHir` arenas at all during downstream `luna check`: their declarations are backed directly by `.flimg` `mmap` slices ([04-downstream-no-package.md](04-downstream-no-package.md)), and their HIR bodies are only demand-paged if a transparent `comptime fn`, `inline fn`, `open fn`, or generic monomorphization actually references them.
+- **Closed upstream packages** (`builtin`, `meta`, `build`, `attrs`, `std`, unchanged dependencies) never allocate `FileHir` arenas at all during downstream `luna check`: their declarations are backed directly by `.flimg` `mmap` slices ([04-downstream-no-package.md](04-downstream-no-package.md)), and their HIR bodies are only demand-paged if a transparent `comptime fn`, `inline fn`, `open fn`, or generic monomorphization actually references them.
 - **Generated HIR items** (`derive`, `BuildStruct`/`BuildEnum`/`BuildNewtype`, `PublishLocalDef`) are appended as immutable chunks to `HirStore::generated_chunks: ChunkedSlab<GeneratedHirChunk>` (append-only fixed-size chunks with atomic length — lock-free reads, zero `fork_package`, zero `Package::clone`!).
 
 ```text
@@ -453,7 +453,7 @@ Following [incremental-architecture.md](../incremental-architecture.md) and [dod
     - `BlanketList(trait_id: DeclId)` → compact slice of blanket `DeclId`s (such as `impl Once for T where T {}` in `builtin.resources`).
     - Builtin-type impl exemption for the 6 builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) is indexed cleanly in Wave 0's immutable sysroot `.flimg` SwissTable. User packages do not receive this exemption.
 - **Named `impl:name` / `derive:name`**:
-  - NEVER enter `FrozenImplIndex`.
+  - never enter `FrozenImplIndex`.
   - Live in `ModuleTree::export_slot(module, name)` and are activated only via explicit perspective (`.as(name)` / `impl use`) tracked in `UnitElab::local_defs.mounted_named_impls`.
 
 ```flurry
@@ -508,7 +508,7 @@ Rather than eagerly elaborating all `impl` blocks across the entire sysroot + wo
 
 ##### Block-Local & Dynamically Generated `impl`s
 
-- Local `impl`s published inside a function body or `loose` comptime block stay in `UnitElab::local_defs.local_impl_overlay` (scoped strictly to that unit's visibility frontier, per `development/elaboration-state-and-publication.md` §2) and NEVER mutate `FrozenImplIndex`.
+- Local `impl`s published inside a function body or `loose` comptime block stay in `UnitElab::local_defs.local_impl_overlay` (scoped strictly to that unit's visibility frontier, per `development/elaboration-state-and-publication.md` §2) and never mutate `FrozenImplIndex`.
 - This completely eliminates the legacy `mutated_global_world` single-threaded fallback in `parallel.rs`: a function that defines local types or local `impl`s elaborates in parallel alongside every other function with zero cross-thread interference.
 
 ---
@@ -717,7 +717,7 @@ Every `ensure_*` method follows the **exact same 3-step protocol**:
 
 When `UnitElab` for `FnBody(A)` calls `pt.ensure_decl_sig(B)` and `DeclSig(B)` happens to be `Unstarted`, the same thread claims and executes `DeclSig(B)` inline before returning to `FnBody(A)`:
 - `drive_unit(DeclSig(B))` saves `(prev_unit = FnBody(A), prev_sink = &mut A.dep_sink)` on the Rust call stack, sets `pt.active_unit = DeclSig(B)` and `pt.dep_sink = &mut B.dep_sink`, and pushes `DeclSig(B)` onto `scratch.active_stack`.
-- All queries made while elaborating `DeclSig(B)` (for instance, `ensure_nominal_header(Point)`) record edges on **`B.dep_sink`**, NEVER polluting `A.dep_sink`!
+- All queries made while elaborating `DeclSig(B)` (for instance, `ensure_nominal_header(Point)`) record edges on **`B.dep_sink`**, never polluting `A.dep_sink`!
 - An RAII guard unconditionally restores `(pt.active_unit, pt.dep_sink)` and pops `scratch.active_stack` on both `Ok` and `Err`/unwind.
 - Thus `FnBody(A)` depends ONLY on `DeclSig(B)` (its direct semantic dependency), while `DeclSig(B)` depends on `NominalHeader(Point)`—preserving exact fine-grained Early-Cutoff boundaries (§5.3).
 
@@ -1126,7 +1126,7 @@ Every field below is stack-allocated inside `UnitElab<'pt>`, backed by the unit'
 | 114 | L5526 | `local_def_clause_capture_locals` | `BTreeMap<DeclarationId, LocalId>` | `UnitElab::local_defs.clause_capture_locals` | Reverse map within current unit |
 | 115 | L5527 | `local_def_capture_types` | `BTreeMap<LocalId, Term>` | `UnitElab::local_defs.capture_types` | Capture `LocalIdx` -> `TermId` |
 | 116 | L5528 | `local_def_instantiations` | `Vec<LocalDefInstantiation>` | `UnitElab::local_defs.instantiations` | Committed to `BodyIr` / `Fcu::decls` on unit finish |
-| 117 | L5529 | `published_local_implementations` | `Vec<n::Implementation>` | `UnitElab::local_defs.local_impl_overlay` | Scoped local impls; NEVER mutates `Fcu::impl_index` |
+| 117 | L5529 | `published_local_implementations` | `Vec<n::Implementation>` | `UnitElab::local_defs.local_impl_overlay` | Scoped local impls; never mutates `Fcu::impl_index` |
 | 118 | L5530 | `published_local_method_templates` | `BTreeMap<DeclarationId, OwnerId>` | `UnitElab::local_defs.method_templates` | Scoped to unit's local impl methods |
 | 119 | L5532 | `checking_open_behavior` | `bool` | `UnitElab::modal.flags` (`CHECKING_OPEN_BEHAVIOR`) | 1-bit flag in `UnitModalFlags` |
 | 120 | L5533 | `in_unreachable_open_code` | `bool` | `UnitElab::modal.flags` (`IN_UNREACHABLE_OPEN`) | 1-bit flag in `UnitModalFlags` |
@@ -1373,7 +1373,7 @@ The 24 kinds form four natural dependency strata. Understanding which strata may
 | **Stratum 3: Streaming Verify & Codegen** | `FnVerify`, `CodegenUnit` | `FnBody` / `OpenInstance` of self + `FnVerify` (callee `FnVerificationSummary`) + Stratum 0 layouts/sigs | Only its own `FnBody` / `OpenInstance` | **Yes** (root `FnVerify` / `CodegenUnit` are stealable!) |
 
 **Why this granularity is optimal**:
-- Separating `DeclSig`, `NominalHeader`, `NominalLayout`, `ConstVal`, `ImplHeader`, `FnBody`, and `FnVerify` eliminates artificial whole-world phase barriers (`interfaces_ready`, `bit_packed_validation_ready`, `Phase A -> Phase B`): a function body calling `foo()` only triggers `AnalUnit::DeclSig(foo)` during elaboration and `AnalUnit::FnVerify(foo)` during verification — NEVER waiting on unrelated items in the same package!
+- Separating `DeclSig`, `NominalHeader`, `NominalLayout`, `ConstVal`, `ImplHeader`, `FnBody`, and `FnVerify` eliminates artificial whole-world phase barriers (`interfaces_ready`, `bit_packed_validation_ready`, `Phase A -> Phase B`): a function body calling `foo()` only triggers `AnalUnit::DeclSig(foo)` during elaboration and `AnalUnit::FnVerify(foo)` during verification — never waiting on unrelated items in the same package!
 - Separating `NominalHeader` from `NominalLayout` breaks false cycles between mutually recursive pointer-linked structs (`struct A { b: *B }` and `struct B { a: *A }`) and keeps field-offset layout recomputation isolated from pure type-checking queries that only need field names and types.
 - Separating `FnBody` from `FnVerify` allows `luna check` to run `FnBody(f)` → `FnVerify(f)` → **immediately drop `BodyIr(f)`** on the same worker thread while `BodyIr` is still hot in L2/L3 cache!
 
@@ -1850,7 +1850,7 @@ A parallel compiler that produces different diagnostics, different symbol orders
 | Expansion provenance ranges | Global `Vec<ExpansionSource>` + `exp_shift` | Strictly unit-local `BodyIr::expansion_sources` |
 | Global runtime origins (`&STATIC`, `&CONST`) | Global `next_runtime_id: u32` + `rt_remap` | Content-addressed `Fcu::runtime_origins` keyed by `GlobalRuntimeOrigin` |
 | Diagnostic & warning order | Sequential merge order of `WorkerDelta::warnings` | Per-`AnalUnit` `DiagnosticStore` (modeled on Zig `Compilation.zig:4017-4056`); collected & sorted deterministically at report time by `(FileId, byte_start, byte_end, severity, AnalUnit, msg)` |
-| Interned `TermId` numeric values | Thread-dependent `(tid << shift) \| local_idx` | `TermId` raw integer values are NEVER serialized directly, NEVER hashed into semantic fingerprints (`HirItemHash` / `.flimg` hashes use structural content hashes / `StableDefHash128`), and NEVER used as map sort keys for codegen/diagnostics! |
+| Interned `TermId` numeric values | Thread-dependent `(tid << shift) \| local_idx` | `TermId` raw integer values are never serialized directly, never hashed into semantic fingerprints (`HirItemHash` / `.flimg` hashes use structural content hashes / `StableDefHash128`), and never used as map sort keys for codegen/diagnostics! |
 | `threads=1` vs `threads=N` branch divergence | `if worker_count > 1 { parallel_check... } else { sequential... }` | **ZERO `if parallel` branches!** `threads=1` runs the exact same `Fcu` + `PerThread(tid=0)` + `UnitElab` + `UnitTable` code path as `threads=N` |
 
 #### Strict `TermId` Non-Leakage Rules
@@ -2186,7 +2186,7 @@ When `AnalUnit` U finishes re-analysis with newly observed dependees `new_deps: 
 
 **Why this matters at scale**:
 - **Zero per-edge `malloc`/`free`**: Re-analyzing a function that touches 40 dependees recycles 40 slots straight through `free_entries` with zero OS allocator calls.
-- **Batch Flushing During Parallel Elaboration**: While a thread elaborates an `AnalUnit`, it NEVER locks `DepGraph::inner` on every single `ensure_*` call! Instead, `UnitElab::dep_sink` collects unique `Dependee`s into a thread-local `FxHashSet<Dependee>` (just like Zig's `Sema.dependencies`). Only ONCE, when the `AnalUnit` finishes, does the thread acquire a short write lock on `DepGraph::inner` (~200–400 ns) to flush the batch.
+- **Batch Flushing During Parallel Elaboration**: While a thread elaborates an `AnalUnit`, it never locks `DepGraph::inner` on every single `ensure_*` call! Instead, `UnitElab::dep_sink` collects unique `Dependee`s into a thread-local `FxHashSet<Dependee>` (just like Zig's `Sema.dependencies`). Only ONCE, when the `AnalUnit` finishes, does the thread acquire a short write lock on `DepGraph::inner` (~200–400 ns) to flush the batch.
 - **Zero-Overhead Cold CLI Bypass**: In cold non-incremental CLI runs (`luna check --no-cache`), `DepGraph` edge recording can be bypassed with a single branch (`if fcu.deps.track_edges`), reducing cold-build overhead to zero!
 - **L1-Resident Status Sweeps**: `AtomicBitMap2` packs 4 units per byte (**256 `AnalUnit`s per 64-byte cache line**). A workspace with 32,768 `AnalUnit`s fits its entire status bitmap in **8 KiB** — fitting wholly inside a single core's 32 KiB L1d cache!
 
@@ -2374,7 +2374,7 @@ Suppose `fn helper(x: i32) -> i32` is called by 150 functions `caller_1 .. calle
 1. Push invalidates `SrcBodyHash(helper)`:
    - `outdated_ready = [FnBody(helper)]`
    - `potentially_outdated = { FnVerify(helper): 1, FnVerify(caller_1): 1, ..., FnVerify(caller_150): 1 }`
-   - Notice that `FnBody(caller_1 .. caller_150)` are **NEVER even marked PO** because `helper` is opaque and callers' `FnBody` units subscribe only to `DeclSig(helper)`!
+   - Notice that `FnBody(caller_1 .. caller_150)` are **never even marked PO** because `helper` is opaque and callers' `FnBody` units subscribe only to `DeclSig(helper)`!
 2. Wave 1 runs `FnBody(helper)` → produces new `BodyIr(helper)` → promotes `FnVerify(helper)` to `outdated_ready`.
 3. Wave 2 runs `FnVerify(helper)` → computes new `FnVerificationSummary(helper)` → hashes to the **exact same 128-bit fingerprint** as before!
 4. Case A fires `mark_po_dependee_up_to_date(FnSummary(helper))`: all 150 `FnVerify(caller_i)` decrement `po_deps: 1 -> 0` and flip directly back to `Clean (0b00)` in ~5 µs!
@@ -2511,7 +2511,7 @@ Five subtle incremental-compilation failure modes are explicitly prevented by th
    - A cache hit in `Fcu::comptime_memo.pure_calls` (§2.2.6) copies the stored `PureMemoEntry::deps` slice into the caller's `dep_sink`. Therefore, editing any constant or helper `comptime fn` inside a memoized pure computation invalidates BOTH the unit that populated the memo AND every unit that hit the memo cache.
    - During a quiescent epoch transition, any `pure_calls` entry whose `deps` contains a changed `Dependee` is evicted before the new Pull wave starts.
 5. **Unidirectional Upstream `.flimg` Isolation**:
-   - Upstream packages (`0..upstream_pkg_count`) can NEVER depend on downstream workspace packages ([incremental-architecture.md](../incremental-architecture.md)).
+   - Upstream packages (`0..upstream_pkg_count`) can never depend on downstream workspace packages ([incremental-architecture.md](../incremental-architecture.md)).
    - If an upstream workspace library crate is rebuilt and produces a new `.flimg`, the downstream workspace compares exported `Dependee` fingerprints (`DeclSig`, `NominalHeader`, `NominalLayout`, `ImplSet`, `FnSummary`, `ModuleExport`) between the old and new upstream `.flimg` headers and feeds ONLY the changed exported dependees into Push invalidation—so an upstream body refactor that preserves exported headers and `FnVerificationSummary`s triggers **zero** downstream re-elaboration!
 
 ---

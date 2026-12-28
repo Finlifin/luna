@@ -235,7 +235,7 @@ Every generated `impl` passes the exact same checking pipeline as a hand-written
 
 - **Multi-trait anonymous `derive`:** `derive Copy, Eq, Clone, Debug for MyErr;` expands into independent implementations sharing the target type and `where` clauses.
 - **Named derivation (`derive:name`):** Accepts a single trait expression and keeps the implementation package-private until selected or mounted via `impl use`.
-- **Explicit `.use(...)` never silently falls back:** If a named strategy fails its `requires` clause or applicability check, compilation fails immediately instead of retrying a default strategy.
+- **Explicit `.use(...)` does not fall back:** If a named strategy fails its `requires` clause or applicability check, compilation fails immediately instead of retrying a default strategy.
 - **Strategy identity is erased:** Applying two different strategies for the same `(Trait, Subject, Phase)` at the same specificity still triggers a coherence overlap error.
 - **Safety and stage markers stay explicit:** Deriving an `unsafe trait` requires `unsafe derive`; generating a comptime-phase implementation requires `comptime derive` (covered in Chapter 24).
 

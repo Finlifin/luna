@@ -46,7 +46,7 @@ fn run() -> bool {
 2. **Trait defaults and implementations**: A trait default `quote` method uses the value parameters of the selected trait instance. After expanding an implementation method, the public interface's preconditions and postconditions MUST still be checked—erasing the call boundary never erases the contract.
 3. **Unresolved values and normal-form heads**: Undetermined values are NOT treated as known constants, and expansion MUST NOT unfold normal-form type heads.
 4. **Integer range and polynomial reasoning**: Resolved integer captures may participate in program-contract range and polynomial proofs—for example, when `amount = 3`, proving `value <= 255 - amount` from `value <= 252`.
-5. **Domain validation and prover budgets**: Before establishing any fact, the integer's declared domain MUST be verified (`256` for `u8` or `-129` for `i8` cannot establish a valid input fact). Arbitrary-precision integers are additionally bounded by the prover's compute and size budgets; exhausting a budget NEVER counts as proving a contract valid.
+5. **Domain validation and prover budgets**: Before establishing any fact, the integer's declared domain MUST be verified (`256` for `u8` or `-129` for `i8` cannot establish a valid input fact). Arbitrary-precision integers are additionally bounded by the prover's compute and size budgets; exhausting a budget never counts as proving a contract valid.
 
 ```flurry
 struct Offset where amount: u8 {
@@ -146,7 +146,7 @@ An `inline fn` with `comptime` parameters waits until its comptime inputs are bo
 
 - Plain `inline` direct calls, generic calls, and concrete trait method calls inside its body may continue expanding, followed by closed direct inline handler elimination.
 - Type requirements, interface contracts, single evaluation of arguments, and resource cleanup boundaries are all preserved.
-- Encountering the same declaration in a recursive chain or hitting the depth limit preserves an ordinary call; `inline fn` NEVER acquires `quote fn`'s mandatory-expansion semantics (see [Algebraic Effects](../algebraic-effect-and-delimited-continuation/algebraic-effect.md)).
+- Encountering the same declaration in a recursive chain or hitting the depth limit preserves an ordinary call; `inline fn` never acquires `quote fn`'s mandatory-expansion semantics (see [Algebraic Effects](../algebraic-effect-and-delimited-continuation/algebraic-effect.md)).
 
 #### 4. Concrete Trait Method Selection, Contract Merging, and Associated Type Normalization
 
@@ -154,7 +154,7 @@ When expanding a concrete trait method call:
 
 1. **Checked impl selection**: Retrieve the `inline` method body through checked trait-implementation selection and merge the interface's program contracts before expansion.
 2. **Contract deduplication**: Under the implementation's parameter, result, and entry-snapshot bindings, inherited predicates that are syntactically/semantically identical are not inserted twice. When an implementation relaxes preconditions, inherited guarantees guarded by entry snapshots are recognized and preserved, while distinct predicates declared by the implementation itself are checked separately.
-3. **Pass-local selection cache**: Within one transformation round, selection results are cached by the full representation of `(interface, member, Self, interface_args, method_args)`. Opaque normal-form heads are NEVER unfolded to manufacture cache hits.
+3. **Pass-local selection cache**: Within one transformation round, selection results are cached by the full representation of `(interface, member, Self, interface_args, method_args)`. Opaque normal-form heads are never unfolded to manufacture cache hits.
 4. **Open and indirect calls**: Selections with still-open type inputs and indirect calls remain ordinary calls.
 5. **Associated type normalization**: Once generic type arguments are resolved, candidate expansion normalizes associated type annotations in the signature, body, default values, and contracts using checked implementations (for example, `emit<T.as(Producer).Item>` aligns with `emit<bool>` once `Item` resolves to `bool`). This step neither invokes type functions, nor unfolds normal-form heads, nor treats still-open projections as resolved instances.
 
@@ -339,7 +339,7 @@ Here `return false` exits only the expanded `accepts` call. Scalar or `Copy` cod
 
 #### 8. Owned Local Values, Factories, and Observation Verification in Pattern Guards
 
-Guard verification validates local bindings, loop targets, and the observation contract of every concrete call in the region, then publishes cleanup plans through ordinary resource analysis. Expanding inside a guard NEVER grants permission to mutate caller variables, write through pointers, or move/consume caller-owned resources.
+Guard verification validates local bindings, loop targets, and the observation contract of every concrete call in the region, then publishes cleanup plans through ordinary resource analysis. Expanding inside a guard never grants permission to mutate caller variables, write through pointers, or move/consume caller-owned resources.
 
 Ordinary observation blocks (`do` blocks in guards) and generated return regions share the same checker:
 
@@ -377,8 +377,8 @@ fn select(input: bool) -> bool {
 
 **Transitive `Drop` and factory checking**:
 
-1. **Nested `Drop` locals**: A `Drop` implementation inside an observation region may create and clean up its own local objects. Verification follows the selected `Drop` implementation recursively, instantiating generic calls with their concrete type arguments; safety of one instantiation NEVER substitutes for another. Cyclic cleanup dependencies or exhausted analysis budgets fail verification rather than counting as a non-rejecting proof. All of this belongs to program/resource verification, not PTC.
-2. **Known factories**: Local owned objects may be produced by known factory calls when both the factory call and the returned object's `Drop` carry non-rejecting evidence. Checked observation calls may accept scalars, `Copy` code values, and pointer-free owned values newly created inside the region (temporaries, factory outputs, or local fields)—they MUST NEVER consume preexisting owners from outside the observation region.
+1. **Nested `Drop` locals**: A `Drop` implementation inside an observation region may create and clean up its own local objects. Verification follows the selected `Drop` implementation recursively, instantiating generic calls with their concrete type arguments; safety of one instantiation never substitutes for another. Cyclic cleanup dependencies or exhausted analysis budgets fail verification rather than counting as a non-rejecting proof. All of this belongs to program/resource verification, not PTC.
+2. **Known factories**: Local owned objects may be produced by known factory calls when both the factory call and the returned object's `Drop` carry non-rejecting evidence. Checked observation calls may accept scalars, `Copy` code values, and pointer-free owned values newly created inside the region (temporaries, factory outputs, or local fields)—they MUST never consume preexisting owners from outside the observation region.
 
 ```flurry
 fn make_scratch() -> Scratch { Scratch {} }
@@ -394,7 +394,7 @@ fn select_from_factory(input: bool) -> bool {
 }
 ```
 
-3. **Factory result manipulation**: Factory outputs may be bound, field-projected, or used to overwrite existing local variables. Overwriting evaluates the new value first and cleans up the old value afterward; when a match arm fails, the newly acquired result is cleaned up before trying the next arm. Expanding factory calls MUST preserve these exact orders. A `Copy` function pointer with complete candidate evidence may act as a factory target; an unknown target is NEVER allowed merely because its return type has a pointer-free layout.
+3. **Factory result manipulation**: Factory outputs may be bound, field-projected, or used to overwrite existing local variables. Overwriting evaluates the new value first and cleans up the old value afterward; when a match arm fails, the newly acquired result is cleaned up before trying the next arm. Expanding factory calls MUST preserve these exact orders. A `Copy` function pointer with complete candidate evidence may act as a factory target; an unknown target is never allowed merely because its return type has a pointer-free layout.
 4. **Helper calls consuming region-local owned values**: Ownership transfers once per standard call rules. Default arguments may read scalar fields of already-prepared arguments, but MUST NOT consume an argument that still needs to be delivered to the callee; default expressions still require stability and termination evidence.
 
 ```flurry
@@ -498,7 +498,7 @@ CMTT code in Flurry uses a **rank-1, two-stage, runtime-only** context model:
 - Calling a `quote fn` inside a `quote` counts as **one implicit splice point**.
 - An ordinary runtime function body is **not** automatically a `quote`, so it may contain multiple independent `quote fn` applications.
 - Code transported through `Any`/`any`, containers, or aliases retains its original category (`expr`, `pattern`, or `arm`), context, and splice restrictions. Before its concrete interface is recovered, it CANNOT be assumed callable as an ordinary runtime function pointer.
-- Every `quote fn` application MUST complete expansion. Arbitrary code generation is not guaranteed to terminate; if mandatory splicing fails or exhausts compiler resources, compilation fails with an error—the compiler MUST NEVER silently fall back to emitting an ordinary runtime call to the `quote fn`. Calls to ordinary `fn`s inside the spliced body remain normal runtime calls.
+- Every `quote fn` application MUST complete expansion. Arbitrary code generation is not guaranteed to terminate; if mandatory splicing fails or exhausts compiler resources, compilation fails with an error—the compiler MUST never silently fall back to emitting an ordinary runtime call to the `quote fn`. Calls to ordinary `fn`s inside the spliced body remain normal runtime calls.
 
 #### Splice-Point Counting Table
 
@@ -852,7 +852,7 @@ Parameter slots may later be eliminated by optimization, provided evaluation cou
 ### Contextual Bindings and Logical Scope
 
 - Contextual (`implicit quote`) inputs may bind directly to existing storage locations without copying a runtime object per name; access permissions and content versions still update along actual execution.
-- Compared with a regular call, `quote fn` eliminates the call instruction while preserving identical logical boundaries: prepare inputs -> execute spliced body -> deliver result -> finalize the spliced body's local responsibilities -> resume caller. Expanding a call boundary NEVER merges the callee's semantic scope into the caller's outer scope.
+- Compared with a regular call, `quote fn` eliminates the call instruction while preserving identical logical boundaries: prepare inputs -> execute spliced body -> deliver result -> finalize the spliced body's local responsibilities -> resume caller. Expanding a call boundary never merges the callee's semantic scope into the caller's outer scope.
 
 ## Compiler Implementation Guide
 

@@ -6,14 +6,17 @@
 
 ## Lambda 与捕获语义
 
-Lambda 表达式直接在表达式位置构造匿名可调用值。单表达式函数体紧跟在参数列表之后；多语句函数体则包裹在 `do { ... }` 中：
+Lambda 表达式直接在表达式位置构造匿名可调用值。单表达式函数体紧跟在参数列表之后；多语句函数体使用 `{ ... }`（省略显式 `-> T` 返回类型标注时也可使用 `do { ... }`）：
 
 ```flurry
-let add_one = |x: u32| x + 1;
-let zero_arg = || 42u32;
-let clamp_step = |x: u32, limit: u32| -> u32 do {
-    let next = x + 1;
-    if next > limit { limit } else { next }
+test lambda_forms {
+    let add_one = |x: u32| x + 1;
+    let zero_arg = || 42u32;
+    let clamp_step = |x: u32, limit: u32| -> u32 {
+        let next = x + 1;
+        if next > limit { limit } else { next }
+    };
+    let _ = (add_one(1), zero_arg(), clamp_step(4, 3));
 }
 ```
 
@@ -53,7 +56,7 @@ test capture_value_vs_pointer {
 
 1. 去重后的捕获项按其在 lambda 体中**首次词法出现顺序**建立语义次序。
 2. 当闭包离开作用域时，所有仍然存活的捕获项按语义次序的**逆序**析构——即使该闭包从未被调用。
-3. 在调用过程中已被移出的捕获项会被标记为已移出，清理阶段自动跳过（绝不会二次析构）。
+3. 在调用过程中已被移出的捕获项会被标记为已移出，清理阶段自动跳过（不会二次析构）。
 
 ```flurry
 struct Trace {
@@ -102,7 +105,7 @@ test closure_cleanup_order {
 | `%{a: u32} fn(P) -> R` | 具体闭包环境 | 捕获等价环境结构的 lambda |
 | `%c fn(P) -> R`（`where c: Type.vars.Closure`） | 环境参数化可调用值 | 同时接受有捕获与无捕获可调用值，且零堆分配 |
 
-带捕获的 lambda 绝不会静默转换为普通 `fn(P) -> R`；Flurry 不会在背后偷偷堆装箱来掩盖捕获。高阶接口通过对环境 `c: Type.vars.Closure` 参数化来统一接纳它们。
+带捕获的 lambda 不会静默转换为普通 `fn(P) -> R`；Flurry 不会进行隐式堆装箱。高阶接口通过对环境 `c: Type.vars.Closure` 参数化来统一接纳它们。
 
 ### 回调契约与效果转发
 
@@ -110,7 +113,7 @@ test closure_cleanup_order {
 
 - `requires repeatable(f)`：`f` 的每一条正常返回和错误返回路径都完整保留其捕获项，允许再次调用。
 - `requires nonescaping_args(f)`：`f` 不会在返回值、错误、捕获环境或外部存储中保留实参依赖——调用方因而可以安全借出局部变量的指针。
-- `requires returns_only(f)`：实参依赖只允许沿 `f` 声明的返回路径传出，绝不进入 `f` 的环境或外部内存（`nonescaping_args(f)` 严格蕴含 `returns_only(f)`）。
+- `requires returns_only(f)`：实参依赖只允许沿 `f` 声明的返回路径传出，不进入 `f` 的环境或外部内存（`nonescaping_args(f)` 严格蕴含 `returns_only(f)`）。
 - `f(value)'call_outcomes` 与 `&f(value)'call_view`：在规格层多态转发实际回调的内存效果与返回可达性，而不在规格期真正执行 `f`。
 
 ```flurry
@@ -186,7 +189,7 @@ test dynamic_views {
 | `%c *dyn Trait` | `%c` 载体 + `2 * usize` 视图 | 取决于 `%c` | 否 | 所选 `impl` 依赖运行时上下文的借用视图 |
 | `Box<dyn Trait, .A = A, .allocator = alloc>` | 拥有句柄 + 分派元数据 | 否（`Once`） | 是（经分派表析构并归还给 `alloc`） | 跨作用域传递的拥有型类型擦除值 |
 
-类型擦除绝不削弱可达性检查：若 `local` 位于栈上，从函数返回 `local.ref.dyn(Reading)` 会在编译期被拒绝，因为该借用视图依然依赖 `local`。同理，转发带环境的动态视图会保留 `%c`：
+类型擦除不削弱可达性检查：若 `local` 位于栈上，从函数返回 `local.ref.dyn(Reading)` 会在编译期被拒绝，因为该借用视图依然依赖 `local`。同理，转发带环境的动态视图会保留 `%c`：
 
 ```flurry
 fn relay_reading(reading: %c *dyn Reading) -> %c *dyn Reading
@@ -201,7 +204,7 @@ where
 
 并非每个 trait 成员都能经由运行时分派表调用：
 
-- **允许**：普通具体运行时方法，以及返回 `Self` 的方法（结果会利用分派表中的布局与清理元数据重新封闭回 `dyn Trait`，并安放在调用方提供的存储中——例如显式分配器容器或作用域内的局部结果槽，绝不执行隐式全局堆分配）。
+- **允许**：普通具体运行时方法，以及返回 `Self` 的方法（结果会利用分派表中的布局与清理元数据重新封闭回 `dyn Trait`，并安放在调用方提供的存储中——例如显式分配器容器或作用域内的局部结果槽，不执行隐式全局堆分配）。
 - **禁止通过 `dyn Trait` 调用**：仅编译期方法（`^attrs.comptime_phase` / `comptime fn`）、带开放泛型子句参数的方法（`fn echo(*self, x: U) -> U where U`）、未固定的抽象关联类型，以及接收第二个 `*Self` 参数却无法证明两个 `dyn` 值隐藏相同具体类型的方法。
 
 ## 小结

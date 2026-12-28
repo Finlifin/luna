@@ -49,7 +49,7 @@
 
 | 语法 | 规格类型 | 语义 |
 |---|---|---|
-| `x'reach` | `MemoryView` | 投影值 `x` 当前携带的外部依赖视图并集（不含 `x` 自身的存储槽位）。已证明不含外部视图的标量/纯值化简为 `empty_view()`；未知来源的不透明泛型、指针或回调保持抽象 `Reach(x)`，绝不静默当空集。 |
+| `x'reach` | `MemoryView` | 投影值 `x` 当前携带的外部依赖视图并集（不含 `x` 自身的存储槽位）。已证明不含外部视图的标量/纯值化简为 `empty_view()`；未知来源的不透明泛型、指针或回调保持抽象 `Reach(x)`，不静默当空集。 |
 | `f(a1, ...)'call_outcomes` | `MemoryEffect` | 投影调用表达式 `f(a1, ...)` 的内存效果规格。内部 `f(a1, ...)` 走**完全正常的调用 elaboration 与类型检查**（参数个数、类型、泛型实例化、返回类型零漏洞）；在规格上下文中**不执行** `f`，也**不消耗**任何仿射实参。 |
 | `f(a1, ...)'call_view` | `MemoryView` | 投影调用表达式 `f(a1, ...)` 返回值所携带的外部可达性视图。同样走完全正常的调用类型检查，零运行时执行、零仿射消耗。 |
 
@@ -57,8 +57,8 @@
 
 1. **仅限规格上下文**：`'reach`、`'call_outcomes` 与 `'call_view` 仅允许出现在规格位置（`requires`、`outcomes`、返回可达性 `&(...)`、`refines { ... }`、`spec fn` 体等），不得出现在普通运行时求值表达式中。
 2. **完整定义点类型检查**：对于 `f(a1, ...)'call_outcomes` 与 `f(a1, ...)'call_view`，前端对内部调用 `f(a1, ...)` 执行与运行时调用完全一致的类型检查与重载/约束求解。任何参数数目不匹配、参数类型不兼容、未满足 `where` 约束或不可调用的 `f`，都在 elaboration 阶段直接报错拒绝，不允许借规格上下文绕过类型检查。
-3. **零运行时执行与零仿射消耗**：尽管内部调用走完整类型检查，但在规格上下文中它仅作为“对该调用摘要的符号投影”，绝不会在运行时求值 `f` 或实参，也不会消耗非 `Copy`（`Once`）实参的所有权。因此同一仿射变量可以在函数签名中同时出现在 `f(value)'call_outcomes`、`f(value)'call_view` 与函数体实际调用处而不会触发重复移动错误。
-4. **`x'reach` 的保守不透明原则**：当 `x` 的静态类型被证明不包含任何指针、引用视图或捕获环境（例如 `i32`、`bool`、`u64` 或纯标量结构体）时，`x'reach` 可安全化简为 `empty_view()`；当 `x` 为无界类型参数 `T`、原始指针 `*T`、未知闭包 `%c fn(...)` 或含指针字段的复合类型时，必须保持抽象项 `Reach(x)`，严禁静默折叠为 `empty_view()`。
+3. **零运行时执行与零仿射消耗**：尽管内部调用走完整类型检查，但在规格上下文中它仅作为“对该调用摘要的符号投影”，不会在运行时求值 `f` 或实参，也不会消耗非 `Copy`（`Once`）实参的所有权。因此同一仿射变量可以在函数签名中同时出现在 `f(value)'call_outcomes`、`f(value)'call_view` 与函数体实际调用处而不会触发重复移动错误。
+4. **`x'reach` 的保守不透明原则**：当 `x` 的静态类型被证明不包含任何指针、引用视图或捕获环境（例如 `i32`、`bool`、`u64` 或纯标量结构体）时，`x'reach` 可安全化简为 `empty_view()`；当 `x` 为无界类型参数 `T`、原始指针 `*T`、未知闭包 `%c fn(...)` 或含指针字段的复合类型时，必须保持抽象项 `Reach(x)`，禁止静默折叠为 `empty_view()`。
 
 #### 容器高阶方法的类型安全写法
 
@@ -143,10 +143,10 @@ attrs <- verification <- builtin <- meta <- build <- std
 
 该分层遵循以下五项核心契约：
 
-1. **自动 Prelude 导入与防自注入**：`verification.prelude` 已属于五个默认自动导入的内置 prelude 之一（`builtin`、`meta`、`build`、`attrs`、`verification` 的 prelude 默认导入，`std.prelude` 需显式导入；参见 [内置包组织](../code-organization/builtin-packages.md)），且编译器绝不向 `verification` 自身注入其 prelude。因此 `builtin`、`meta`、`build`、`std` 及所有用户包无需手写 `use verification.*` 即可直接使用全部内存视图、效果与契约原语。
+1. **自动 Prelude 导入与防自注入**：`verification.prelude` 已属于五个默认自动导入的内置 prelude 之一（`builtin`、`meta`、`build`、`attrs`、`verification` 的 prelude 默认导入，`std.prelude` 需显式导入；参见 [内置包组织](../code-organization/builtin-packages.md)），且编译器不向 `verification` 自身注入其 prelude。因此 `builtin`、`meta`、`build`、`std` 及所有用户包无需手写 `use verification.*` 即可直接使用全部内存视图、效果与契约原语。
 2. **集中式原始符号绑定层**：`library/verification/bindings.fl` 作为集中绑定层，唯一合法地承载原始编译器符号 `.MemoryView'builtin`、`.MemoryEffect'builtin`、`.bool'builtin`、`.str'builtin`、`.usize'builtin` 及 `.mem_*'builtin`。其余模块及所有下游包只能通过具名绑定或公开导出使用，禁止在使用处直接写 `.symbol'builtin`。
 3. **内存视图与效果核心（`library/verification/memory.fl`）**：
-   - 承载 `AsCell` 目标引导适配协议及其对 `MemoryView`、`*T`、`str`、`?T`（当 `T :- AsCell`）的 `impl`；不实现 `AsCell` 的类型（如标量与拥有堆内存的 `Vec`/`String`）绝不静默退化到 `'cell`，调用方必须显式写出 `e'cell`、`e'reach` 或命名 `spec fn` 视图；
+   - 承载 `AsCell` 目标引导适配协议及其对 `MemoryView`、`*T`、`str`、`?T`（当 `T :- AsCell`）的 `impl`；不实现 `AsCell` 的类型（如标量与拥有堆内存的 `Vec`/`String`）不静默退化到 `'cell`，调用方必须显式写出 `e'cell`、`e'reach` 或命名 `spec fn` 视图；
    - 承载六种原子内存效果：`read`、`write`、`kill`、`move`、`connect`、`system`；
    - 承载组合子：`modify`（定义为 `read(views) and write(views)`）、`empty_effect`、`empty_view`、`union_view` 以及常用效果快捷组合；
    - 承载两大核心关系原语：`sub_view`、`separated`；
@@ -220,7 +220,7 @@ ViewTerm ::= Empty
    - **向下单调律（Downward Monotonicity）**：
      $$a \subseteq a' \land b \subseteq b' \land a' \perp b' \implies a \perp b$$
    - **具体基底分离**：互异局部槽、互异静态量、直接局部槽与形参或全局根、同一结构体的互异非重叠字段（`s.left` 与 `s.right`）、同一基址下已知不相交子区间（如 `[0, mid)` 与 `[mid, len)`），以及签名假设 `requires separated(p, q)`；
-   - **严格 default-deny**：对未知来源、不透明别名指针或缺乏显式证据的任意视图对，求解器**永不**静默判为分离，维持 `E7307` 的健全性契约。
+   - **严格 default-deny**：对未知来源、不透明别名指针或缺乏显式证据的任意视图对，求解器不静默判为分离，维持 `E7307` 的健全性契约。
 
 #### 多项式时间可判定性保证与闭包推演步骤
 
@@ -336,7 +336,7 @@ CallSpec ::= {
 验证 `OptionalOps.map` 或用户自定义高阶函数时：
 - 函数体对回调形参 `f` 的实际调用 `f(arg)` 直接由签名中声明的 `f(arg)'call_outcomes` 覆盖；
 - 返回值中来自 `f(arg)` 返回结果的外部依赖由签名中的 `f(arg)'call_view` 覆盖；
-- **严格投影边界**：投影**仅**覆盖对应回调与匹配实参的那次调用。包装函数自身执行的任何额外内存读取、写入、终结（`kill`）、依赖连接（`connect`）或系统调用（`system()`），仍然必须在包装函数的 `outcomes` 中独立声明，绝不能借 `f(arg)'call_outcomes` 隐瞒包装函数自身的副作用。
+- **严格投影边界**：投影**仅**覆盖对应回调与匹配实参的那次调用。包装函数自身执行的任何额外内存读取、写入、终结（`kill`）、依赖连接（`connect`）或系统调用（`system()`），仍然必须在包装函数的 `outcomes` 中独立声明，不能借 `f(arg)'call_outcomes` 隐瞒包装函数自身的副作用。
 
 #### 2. HOF 调用点多态实例化
 
@@ -347,7 +347,7 @@ CallSpec ::= {
 | 纯闭包 `\|x: i32\| x + 1` | `empty_effect()` | `empty_view()` | 保持 P4 纯度，零 `.external`/`system()` 污染，可直接用于 `pure fn` |
 | 读取/透传闭包 `\|p: *i32\| p.*` 或 `\|p: *i32\| p` | `read(p)` 或 `empty_effect()` | `empty_view()` 或 `&p` | 精确传播读取效果与返回指针依赖，不夸大副作用 |
 | 捕获外部指针/修改/终结/逃逸的闭包 | 捕获视图与实参视图上的真实 `read`/`write`/`kill`/`connect` | 精确依赖并集 | 违背调用者 `outcomes` 上界或导致局部指针逃逸时健全拒绝 |
-| 不透明未知回调（无更强 `CallSpec`） | 保守回退到安全上界 | 保守回退到安全上界 | 绝不静默放行未经证明的副作用或逃逸 |
+| 不透明未知回调（无更强 `CallSpec`） | 保守回退到安全上界 | 保守回退到安全上界 | 不静默放行未经证明的副作用或逃逸 |
 
 调用点多态替换按四步完成：
 1. **提取回调摘要**：查找实参 `cb` 的 `CallSpec`（来自局部闭包的 body 摘要、具名函数的 `DeclSigData::result_guarantees`，或回调形参上的 `refines` 契约）；
@@ -363,7 +363,7 @@ CallSpec ::= {
   - `repeatable(f)` 即要求 `actual_spec.mode == Repeatable`（每次正常或错误返回后均保持可再次调用状态，不消耗其环境中的 `Once` 资源）。
 - **参数非逃逸与仅返回契约（`nonescaping_args` / `returns_only`）**：
   - `nonescaping_args(f)` 要求 `actual_spec.nonescaping_args == true`：回调的 `outcomes` 不得将任何形参的 `'reach` `connect` 到外部存储或捕获环境，且 `ret_view` 不得包含被约束形参的 `'reach`（同时也不得经错误结果逃逸）；
-  - `returns_only(f)` 要求 `actual_spec.returns_only == true`：回调允许将实参依赖通过**已声明的正常结果或错误结果**返回给调用方，但严禁保留在闭包捕获环境或任何外部存储中；
+  - `returns_only(f)` 要求 `actual_spec.returns_only == true`：回调允许将实参依赖通过**已声明的正常结果或错误结果**返回给调用方，但禁止保留在闭包捕获环境或任何外部存储中；
   - 蕴含关系：`nonescaping_args(f)` 严格强于并蕴含 `returns_only(f)`（即 `nonescaping_args == true` 自动满足 `returns_only == true`）。
 - **前置前提与效果/视图单调性**：
   - 前置条件逆变：`required_spec.req ⊢ actual_spec.req`（实参不能比形参契约要求更多前置能力或分离前提）；
@@ -530,7 +530,7 @@ pub spec fn reach_static(value: T) -> bool where T {
 以下示例展示了 `CallSpec` 子契约核验 `actual_spec ⊑ required_spec` 如何区分作用域回调与允许返回视图的转换回调：
 
 ```flurry
--- 要求回调可重复调用且绝不让指针实参以任何方式逃逸
+-- 要求回调可重复调用且不让指针实参以任何方式逃逸
 pub fn visit_twice(
     p: *i32,
     f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*i32) -> i32),

@@ -63,7 +63,7 @@ unsafe fn bad_launch_args(input: *f32, output: *f32) -> !CudaErr void {
 
 ## 目标 Intrinsic：`^attrs.compilation.intrinsic_enum` 与 `'intrinsic`
 
-目标专属指令声明为带有 `^attrs.compilation.intrinsic_enum` 属性的 `enum` 变体（例如标准库中的 [`std.asm.X86`](../../../library/std/asm/x86.fl) 与 [`std.asm.AArch64`](../../../library/std/asm/aarch64.fl)）。每个变体拥有独立的**名义标签身份**——两个不同 `^attrs.compilation.intrinsic_enum` 声明中即便变体拼写相同，也绝不会发生冲突。
+目标专属指令声明为带有 `^attrs.compilation.intrinsic_enum` 属性的 `enum` 变体（例如标准库中的 [`std.asm.X86`](../../../library/std/asm/x86.fl) 与 [`std.asm.AArch64`](../../../library/std/asm/aarch64.fl)）。每个变体拥有独立的**名义标签身份**——两个不同 `^attrs.compilation.intrinsic_enum` 声明中即便变体拼写相同，也不会发生冲突。
 
 调用 intrinsic 必须在 `unsafe` 上下文中使用后缀 `'intrinsic(args...)`，并遵守一条严格的输出类型规则：
 
@@ -95,10 +95,10 @@ unsafe fn split_u64(value: u64) -> Tuple<u32, u32> {
 
 四条规则杜绝 `'intrinsic` 的隐蔽误用：
 
-1. **不做双向输出类型推导**：外围类型标注（如 `let x: f32 = ...` 或函数返回类型）绝不会代替紧接在调用后的 `.as(T)`。只要未紧接 `.as(T)`，该调用的类型就是 `void`。
+1. **不做双向输出类型推导**：外围类型标注（如 `let x: f32 = ...` 或函数返回类型）不会代替紧接在调用后的 `.as(T)`。只要未紧接 `.as(T)`，该调用的类型就是 `void`。
 2. **链式 `.as(...)`**：在 `Inst.fma'intrinsic(a, b, c).as(f32).as(u32)` 中，**第一个** `.as(f32)` 指定该 intrinsic 的输出类型，而**第二个** `.as(u32)` 则是对所得 `f32` 执行的普通值转换。
 3. **强制 `unsafe` 边界**：在 `unsafe fn` 或 `unsafe { ... }` 之外调用 `'intrinsic(...)` 会在编译期直接被拒绝，即便标签与类型都完全正确。
-4. **对通用优化器不透明**：`void` 绝不意味着“无用死代码”。在目标验证阶段为该操作绑定明确的行为契约之前，通用优化 Pass 不得删除、复制、外提或重排任何 intrinsic 调用。
+4. **对通用优化器不透明**：`void` 并不意味着“无用死代码”。在目标验证阶段为该操作绑定明确的行为契约之前，通用优化 Pass 不得删除、复制、外提或重排任何 intrinsic 调用。
 
 ```flurry
 -- 编译期错误 1：缺少 `.as(f32)` 使该 intrinsic 调用的类型为 `void`，而非 `f32`。
@@ -119,7 +119,7 @@ Flurry 将三类不同的目标特性问题清晰分开，避免把编译期静�
 
 | 查询 / 属性 | 作用域与求值时机 | 用途 |
 |---|---|---|
-| `build.target`（`arch`、`os`、`pointer_bits`、`features`） | 编译期（宿主流水线目标） | 宿主目标静态分派与 `inline if` 剪枝；绝不会被设备投影属性改写 |
+| `build.target`（`arch`、`os`、`pointer_bits`、`features`） | 编译期（宿主流水线目标） | 宿主目标静态分派与 `inline if` 剪枝；不会被设备投影属性改写 |
 | `build.package_metadata("cuda").features` | 编译期（显式依赖包元数据） | 读取设备专属构建配置（返回 `?T`，由库显式处理 `null`） |
 | `^attrs.compilation.target_feature("avx2")` | 编译期代码生成 + `unsafe` 调用门禁 | 生成特定 ISA 宿主函数，供运行期 CPU 探测后动态分派 |
 
@@ -172,7 +172,7 @@ fn dot_dispatch(has_avx2: bool, a: Slice<f32>, b: Slice<f32>) -> f32 {
 
 围绕投影核函数或目标 intrinsic 编写封装接口时，需牢记三条工程规则：
 
-- **`inline fn` 与 `quote fn` 封装**：`inline fn` 传达内联意图并保留普通函数身份；`quote fn` 保证确定性的调用点展开，同时保持每个普通实参只求值一次。**两者都绝不会绕过目标验证**——展开后的每条 intrinsic 与每个可达辅助函数依然由当前目标后端完整校验。
+- **`inline fn` 与 `quote fn` 封装**：`inline fn` 传达内联意图并保留普通函数身份；`quote fn` 保证确定性的调用点展开，同时保持每个普通实参只求值一次。**两者都不会绕过目标验证**——展开后的每条 intrinsic 与每个可达辅助函数依然由当前目标后端完整校验。
 - **宿主与设备元数据隔离**：即使身处 `^cuda.global` 核函数内部，`build.target` 依然描述宿主流水线。设备能力必须始终显式通过 `build.package_metadata("<pkg>").features` 读取。
 - **宿主到设备的生命周期契约**：通过启动 API 提交核函数时，调用点处遵守常规的仿射移动与 `Drop` 规则；而缓冲区在异步设备执行完成前的存活期保障与错误路径清理，则明确归属启动库的同步契约。
 

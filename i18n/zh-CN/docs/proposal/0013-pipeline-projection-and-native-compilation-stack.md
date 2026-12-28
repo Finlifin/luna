@@ -34,7 +34,7 @@
 | 指标维度 | 对比基线 | 一期硬性目标 | 验收范围与纪律 |
 |---|---|---|---|
 | **1. `debug`（`-O0`）编译速度** | 同机 `LLVM -O0`（含后端发射 + 系统链接器） | **快 $\ge 20\times$**（冷启动后 IIR 后端 + 水合链接 $\ge 20\times$；热增量单函数修改达毫秒级原地/局部水合） | 以 `compiler-neo` 17 包自举、`packages/json_kit_neo` 与 6 包 sysroot 为统一标尺；剥离前端复用缓存，同时测全量冷启动与单函数热增量。 |
-| **2. `max-opt` 产物运行性能** | 同机 `LLVM -O3 --native-target` | **综合基准集平均快 $\ge 5\%$；极限/热点靶场场景快 $\ge 20\%$**（不以牺牲栈帧上限或内存安全为代价） | 覆盖固定基准矩阵：`std.text.utf8`、`json_kit_neo`（极限热点靶场）、`compiler-neo` 自举自身编译负载、以及通用容器/算术/状态机基准（综合基准集）；分别报告“默认 `max-opt`”与“挂载后验规则包”两档实测，严禁 cherry-pick。 |
+| **2. `max-opt` 产物运行性能** | 同机 `LLVM -O3 --native-target` | **综合基准集平均快 $\ge 5\%$；极限/热点靶场场景快 $\ge 20\%$**（不以牺牲栈帧上限或内存安全为代价） | 覆盖固定基准矩阵：`std.text.utf8`、`json_kit_neo`（极限热点靶场）、`compiler-neo` 自举自身编译负载、以及通用容器/算术/状态机基准（综合基准集）；分别报告“默认 `max-opt`”与“挂载后验规则包”两档实测，禁止 cherry-pick。 |
 | **3. 链接水合内存伸缩性** | 传统全内存链接器在 Chromium 级超大规模工程下需 30–60 GiB RSS 易触发 OOM | **原生支持有界内存流式水合路径（`--hydrate-mem-budget`）**，峰值 RSS 与总代码/调试体体积解耦 | 除并行与增量路径外，流式路径使超大规模工程在普通 8–16 GiB 内存机器上稳定完成链接（含 GC、哈希 ICF、IPRA、Ext-TSP 与分离/流式 DWARF）。 |
 | **4. 全链路零外部后端依赖** | 依赖 `libLLVM`、`cc`/`ld`/`crt*.o`、`libcompiler_rt.a` | **纯 Flurry 工程构建 100% 零 `libLLVM`、零系统 `cc`/`ld`/`crt`、零外部 `compiler-rt`** | 完成 Stage-1 → Stage-2 → Stage-3 零 LLVM 自举固定点验证；C FFI 仍通过兼容外部 `.o`/`.a`/`.so` 导入器支持。 |
 | **5. 完整适配 Flurry 语言契约** | `LLVM` 下保守估算/metadata 绕路 | **100% 原生承载**：HO-DOSL、P0–P5、`Once`/Drop、分离的 `!E` 与 `#Eff`（零 TLS OSDC + 协作异步链）、`BitVec<N>`、`pattern enum`、属性驱动管线映射与叠加、后端单飞反射（如 `bounded_stack_bytes`）与第三方扩展协议 | 全量语言回归 + 1M `BoundedStackPool` 协程实测 + 第三方方言/规则包/单多文件水合端到端验收；与 `backend_llvm` 执行三方 differential testing（`TPDE == max-opt == LLVM` 行为等价）。 |
@@ -110,7 +110,7 @@ flowchart TD
 1. **Pipeline**：一个原子 CGU 从 `IirUnit` 经由其入口（`Entry`）走过 Pass DAG 直至产出脱水制品并参与水合的完整路径。
 2. **三层 IR 的严格分工（中端只有唯一 `FlowIR`）**：
    - **`IirUnit`（已有）**：前端冻结语义锚点，非 SSA，零目标/优化耦合；
-   - **`FlowIR`（唯一中端 IR）**：**RVSDG + 显式细粒度线性状态/效应/纯度边 + Nesting Tree**。所有中端变换——**第三方新方言、内联前 RVSDG 重写、跨 CGU 内联、内联后重写、SPL-PCSP（LOSPRE）、`Exo 2` Cursor 调度、以及挂载在纯/细状态子图上的 E-Graph 饱和视图**——全部统一发生在 `FlowIR` 上，绝不引入第二套中端 IR；
+   - **`FlowIR`（唯一中端 IR）**：**RVSDG + 显式细粒度线性状态/效应/纯度边 + Nesting Tree**。所有中端变换——**第三方新方言、内联前 RVSDG 重写、跨 CGU 内联、内联后重写、SPL-PCSP（LOSPRE）、`Exo 2` Cursor 调度、以及挂载在纯/细状态子图上的 E-Graph 饱和视图**——全部统一发生在 `FlowIR` 上，不引入第二套中端 IR；
    - **`MachIR`（统一后端 IR）**：**全程保持 SSA 至寄存器着色完成后的扁平 DOD 机器级 IR + 扁平 CSR 依赖图**（Debug 档则由 `TPDE` 直接从 `FlowIR` 单遍直出机器码，不构造重型 `MachIR`）。
 3. **两级优化作用域的物理红线**：
    - **Pass DAG 内优化**：视野为**单 CGU + 只读拉取的冻结摘要（`InlineSummary` / `FnVerificationSummary`）**，100% 无锁函数级并行与精准单原子缓存；
@@ -193,7 +193,7 @@ pub struct CguAtomKey {
 
 1. **第一层——主 Pipeline 路由属性（选走哪条管线）**：
    - `^attrs.compilation.project(protocol)`（以及领域封装如 `^wasm.export`、二期 `^cuda.global` / `^ebpf.map`）：将 `fn`、`static` 或 `mod` 映射到指定 `DomainId` + `EntryRole` + 主 Pass DAG。未标注时默认归属当前包的 Host Pipeline。
-   - **严守“接口先行”红线**（[declarations-and-interfaces.md](../pipeline-projection/declarations-and-interfaces.md)）：公开类型接口在前端由签名、属性与必要 `comptime` 输入一次性确定，绝不等待后端。
+   - **严守“接口先行”红线**（[declarations-and-interfaces.md](../pipeline-projection/declarations-and-interfaces.md)）：公开类型接口在前端由签名、属性与必要 `comptime` 输入一次性确定，不等待后端。
 2. **第二层——Pipeline 叠加属性（往已选 Pipeline 上加哪些东西）**：
    - 可独立叠贴在任意 `fn`、`static` 或 `mod` 上，在所选主 Pipeline 的 Pass DAG 锚点与水合分组上声明式增量挂载：
      - **挂载规则包**：`^attrs.pipeline.with_rules(pkg)` —— 向该原子（或模块闭包）的 `FlowIR`/E-Graph 阶段注入指定后验超优化规则包；
@@ -282,7 +282,7 @@ static BAD_DATA_ATTR: u64 = 42u64;
 
 #### `TargetLayoutSpec` 与 `ComplianceGate` 校验规程
 
-为确保跨目标共享 helper 绝不会把宿主的 64 位小端假设悄悄带入 Wasm32 或二期设备端，`TargetLayoutSpec` 在目标域注册时冻结，并作为只读上下文传入 `ComplianceGate`：
+为确保跨目标共享 helper 不会把宿主的 64 位小端假设悄悄带入 Wasm32 或二期设备端，`TargetLayoutSpec` 在目标域注册时冻结，并作为只读上下文传入 `ComplianceGate`：
 
 ```flurry
 pub enum Endianness {
@@ -334,7 +334,7 @@ pub struct TargetLayoutSpec {
   - `Gamma`（条件分支 / `DecisionDag` 多路判别 $\oplus$）：统一表达 `if`、`when`、`pattern enum` 多路分发与守卫分支，出口通过统一区域结果端口汇合，无需手动维护平铺基本块 Phi 节点；
   - `Theta`（尾条件结构化循环 $^\circledast$）：统一表达循环体、归纳变量与循环携带状态令牌，天然保证单一入口与结构化退出条件；
   - `Lambda`（函数/闭包区域）：封装独立可调用代码与显式捕获自由变量列表；
-  - `Handle`（代数效应与错误行边界）：显式界定 `expr# { ... }` 效应处理器与 `expr! { ... }` 错误收敛域，确保中端优化绝不把带效应或错误的操作越界外提至处理器之外。
+  - `Handle`（代数效应与错误行边界）：显式界定 `expr# { ... }` 效应处理器与 `expr! { ... }` 错误收敛域，确保中端优化不把带效应或错误的操作越界外提至处理器之外。
   - 结构化控制流一直保留到 `MachIR` / 目标发射前——既让循环与分支优化极度简洁，又让 `FlowIR -> target_wasm`（及二期 SPIR-V/WGSL）近乎 1-to-1 无损直译，彻底省去“先打平为 CFG 再用 Relooper/Stackifier 辛苦重构结构化控制流”的往返损耗。
 - **细粒度线性状态/效应边（由 HO-DOSL 驱动）**：
   - 继承前端 `FnVerificationSummary` 与 HO-DOSL `separated` 事实，将互不重叠的内存区域、局部栈槽、只读常量段、`volatile` 访问、代数效应令牌与 `system()` I/O 拆分为**彼此独立的线性状态边**；
@@ -410,7 +410,7 @@ E-Graph 在本栈中**不是**第二套独立中端 IR，而是直接内嵌在 `
 1. **规则准入条件**：所有后验超优化重写规则必须满足：
    $$P(x) \Longrightarrow \operatorname{defined}(\text{rhs}, x) \land \text{rhs}(x) = \text{lhs}(x)$$
    其中前提 $P(x)$ 由 `egglog` 事实库中的 `BitVec` 范围、对齐、纯度与非别名关系静态兑现；规则必须经 SMT 求解器核验并签发 `ProofCert` 后方准入有效规则池。
-2. **基准降码兜底（Reference Lowering）**：任何进入 E-Graph 饱和的 `FlowIR` 区域必须始终保留原始合法基准降码作为零风险候选。当节点数达到硬上限、饱和步数/燃料耗尽、提取阶段 `statewalk width` 超阈值或 SMT 返回 `Unknown` 时，引擎立即安全回退至已验证候选或基准降码，绝不引入未定义行为或不可控编译尾延迟。
+2. **基准降码兜底（Reference Lowering）**：任何进入 E-Graph 饱和的 `FlowIR` 区域必须始终保留原始合法基准降码作为零风险候选。当节点数达到硬上限、饱和步数/燃料耗尽、提取阶段 `statewalk width` 超阈值或 SMT 返回 `Unknown` 时，引擎立即安全回退至已验证候选或基准降码，不引入未定义行为或不可控编译尾延迟。
 3. **与 [Proposal 0014](0014-comptime-matching-mu-logic.md) 的协同**：对于 `verified` 函数，任何后验重写应用均需在交付报告中按变换分栏披露其证据来源（重放推导或具名受信任判定器），未通过适用域校验的可选重写禁止静默应用。
 
 #### `FlowIR` 嵌入式 E-Graph 饱和与安全回退执行流
@@ -438,7 +438,7 @@ E-Graph 在本栈中**不是**第二套独立中端 IR，而是直接内嵌在 `
 
 | 扩展面 | 第三方如何编写 | 安全与信任边界 |
 |---|---|---|
-| **1. 自定义方言（Dialect Vocabulary）** | 借鉴 **POPL '25 `MimIR`** 强类型核思路：用纯 Flurry `enum` + trait 在 `FlowIR` 注册新 Op 族，显式声明纯度上界、所需状态/效应边、输入输出类型约束与降码契约 | 编译器核静态校验每条方言 Op 不违反 `FlowIR` 线性状态守恒与纯度单调性；严禁逃逸未检查任意类型 |
+| **1. 自定义方言（Dialect Vocabulary）** | 借鉴 **POPL '25 `MimIR`** 强类型核思路：用纯 Flurry `enum` + trait 在 `FlowIR` 注册新 Op 族，显式声明纯度上界、所需状态/效应边、输入输出类型约束与降码契约 | 编译器核静态校验每条方言 Op 不违反 `FlowIR` 线性状态守恒与纯度单调性；禁止逃逸未检查任意类型 |
 | **2. RVSDG 结构重写 & 用户态调度（`Exo 2` Cursor）** | 借鉴 **ASPLOS '25 `Exo 2`**，由 `meta.flow` 暴露极小 TCB 的 **`Cursor`** 抽象（安全修改 `Actions` + 性质查询 `Inspection` + 稳定句柄 `References`），支持第三方以普通 Flurry 库编写循环分块、融合、展开、向量化、分支重排与内联后重写策略 | 每个微原语由编译器核依据 HO-DOSL `separated` 与 P0–P5 纯度实时守卫等价性，语义合法性由极小 TCB 担保 |
 | **3. E-Graph 后验超优化规则包** | 沿用 [0001](0001-posterior-superoptimization-and-rule-packages.md) 规则包形态，挂载于 `FlowIR` 的 E-Graph 节点，可附带目标微架构代价覆写 | **Tier 0**：纯声明式 `comptime` 规则 + 必过 SMT 验真（零外部代码执行）；<br>**Tier 1（默认插件）**：经 `target_wasm` 编译的 WASM 沙箱（零 WASI I/O、燃料/内存硬限额、内容哈希缓存）；<br>**Tier 2**：工程显式白名单授权的外部受信任进程（如离线 `z3`/`bitwuzla`） |
 | **4. 自定义 Pass DAG 节点 / 目标后端 / 水合器** | 实现 `PipelinePass` / `TargetEmitter` / `Hydrator` 协议，通过平坦 DOD 快照交换 `FlowIR` / `MachIR` / `CguProduct` | 硬门禁：不得改写 `interface_hash`、不得突破已签发的 `CertifiedBound`、对 `verified` 函数仅允许内核校验或携带 `ProofCert` 的变换 |
@@ -522,7 +522,7 @@ pub trait PipelinePass {
 | 执行层级 | 执行载体 | I/O 与系统访问权限 | 资源与确定性控制 | 失败或超限行为 |
 |---|---|---|---|---|
 | **Tier 0** | 纯声明式 `comptime` 重写规则与静态代价表 | 无外部代码执行 | 必过 SMT 验真并签发 `ProofCert`；规则内容哈希入缓存键 | 未通过验真的规则禁止入池，直接报编译诊断 |
-| **Tier 1（默认插件）** | 经 `target_wasm` 自举编译的 Wasm32 模块 | 严格零 WASI I/O，禁止网络/文件/时钟访问 | 硬燃料（fuel）上限、线性内存上限、返回字节长度上限、全平坦数据复制与内容哈希缓存 | 沙箱不可用、超燃料或异常退出时安全回退基准降码或报错，**绝不静默降级为宿主原生执行** |
+| **Tier 1（默认插件）** | 经 `target_wasm` 自举编译的 Wasm32 模块 | 严格零 WASI I/O，禁止网络/文件/时钟访问 | 硬燃料（fuel）上限、线性内存上限、返回字节长度上限、全平坦数据复制与内容哈希缓存 | 沙箱不可用、超燃料或异常退出时安全回退基准降码或报错，**不静默降级为宿主原生执行** |
 | **Tier 2** | 工程配置显式白名单授权的外部受信任子进程（如离线 `z3` / `bitwuzla`） | 按白名单受限子进程调用 | 独立进程超时控制；结果必须通过宿主规范化解码与独立核验 | 执行授权不等于公理信任；返回 `Unknown`、超时或畸形输出时回退基准降码 |
 
 ---
@@ -637,7 +637,7 @@ pub trait PipelinePass {
 |---|---|---|---|
 | **极限热点靶场** | `std.text.utf8`、`packages/json_kit_neo` | LOSPRE + 三档 RA 消 spill + `^cold`/`Ext-TSP` + 零别名向量化 | 叠加 `pattern enum` AVX2/AVX-512 块扫描与 `vpmaxub+vpshufb` / `BitVec` 同余合成（目标 $\ge +20\%$） |
 | **编译器自举负载** | `compiler-neo` 自身前端与中后端热点 | 私有调用约定 + 水合期 IPRA + 32 KB L1 I-Cache 热链布局 + `flurry_rt` 内联 | 叠加词法/解析状态机与表查找规则包 |
-| **综合通用套件** | 容器（哈希表/树）、算术内核、状态机 | HO-DOSL 去边界检查 + `Statewalk DP` 冗余消去 + 缓存感知局部数据排布 | 仅挂载通用标准规则包，严禁针对单一用例特判（综合几何平均 $\ge +5\%$） |
+| **综合通用套件** | 容器（哈希表/树）、算术内核、状态机 | HO-DOSL 去边界检查 + `Statewalk DP` 冗余消去 + 缓存感知局部数据排布 | 仅挂载通用标准规则包，禁止针对单一用例特判（综合几何平均 $\ge +5\%$） |
 
 ### 3. 一期目标后端矩阵
 
@@ -659,7 +659,7 @@ pub trait PipelinePass {
    - 调度器仅沿被查询目标的静态调用闭包执行轻量化 `FlowIR -> MachIR` 寄存器分配与真实栈帧布局计算，返回**机器级精确指标证书 `CguMetricCert`**。对协程闭包的计算严格遵守 [Proposal 0004](0004-zero-tls-effect-abi-and-osdc-unwinding.md) 的栈切换规则：
      - 在未处理的 `Capturing` / `Async` 效应 `perform` 边界处截断（控制权切回宿主/调度栈，不计入当前协程槽深）；
      - OSDCU 异常展开的 `Drop` 清理链在主栈 `S0` 上执行，不计入受限协程栈槽；
-     - **完整涵盖调用闭包内按需拉取的所有 `flurry_rt` 原子 CGU**（如软件算术或内存原语），绝不因运行期原语隐藏在外部 `.a` 中而漏算栈深；
+     - **完整涵盖调用闭包内按需拉取的所有 `flurry_rt` 原子 CGU**（如软件算术或内存原语），不因运行期原语隐藏在外部 `.a` 中而漏算栈深；
    - **因果环检测**：直接复用 `Fcu` 现有的跨线程 `WaitGraph`。常规跨函数反射（例如 `main` 反射 `worker` 的栈深以实例化 `BoundedStackPool<N>`）天然无环，且查询结果按内容哈希缓存；若用户写出真因果自引用环（`f` 自身的返回类型、栈数组尺寸或函数体依赖 `frame_bytes(f)`），`WaitGraph` 立即精准截获并报告因果环诊断。
 2. **Push 声明式预算约束**：
    - 用户或库可显式向目标函数施加硬预算契约（如 `require_bounded_stack_bytes(f, 1024usize)` 或 `^attrs.codegen.max_frame(512usize)`）；
@@ -703,7 +703,7 @@ pub fn cyclic_frame() -> usize {
 为了杜绝“前端反射时算得 384 字节，后续 `max-opt` 内联或水合期优化把栈帧涨到 512 字节导致运行时溢出”的经典双轨漂移问题，本提案确立不可违背的单调上界契约：
 
 1. **签发即冻结**：任何曾被前端反射读取过的上界指标，一旦签发即作为不可变 **`CertifiedBound`**（对应 `HydrationContract.certified_max_frame`）写入该 CGU 的 `CguProduct.contracts`；
-2. **只降不升红线**：后续任何 Pass DAG 续段或水合期优化（如激进内联、水合期 IPRA、函数冷热重排或局部栈重布局）**只允许让真实栈帧保持不变或更小，严禁突破已签发的 `CertifiedBound`**；若某项激进优化候选会导致真实帧超出上界，优化器必须自动拒绝该候选（或回退至满足上界约束的分配/内联方案）；
+2. **只降不升红线**：后续任何 Pass DAG 续段或水合期优化（如激进内联、水合期 IPRA、函数冷热重排或局部栈重布局）**只允许让真实栈帧保持不变或更小，禁止突破已签发的 `CertifiedBound`**；若某项激进优化候选会导致真实帧超出上界，优化器必须自动拒绝该候选（或回退至满足上界约束的分配/内联方案）；
 3. **单一真相与早截断（Early Cutoff）**：`luna check` 与 `luna build` 共享同一套单飞 `ensure_cgu_facts` 查询入口与内容哈希缓存，彻底消除检查与构建双轨漂移。当被反射函数重编后真实帧变小、且未突破调用方已使用的 Push 约束或已签发上界时，依赖图可安全触发 Early Cutoff，避免无意义的下游重编扩散。
 
 #### Pull 查询与 Push 预算的交互矩阵
@@ -713,7 +713,7 @@ pub fn cyclic_frame() -> usize {
 | **仅 Pull**（如 `bounded_stack_bytes(worker)`） | 单飞计算 `worker` 闭包真实上界 $B$，回传 `CguMetricCert` 并在 `worker` 的 `CguProduct.contracts` 写入 `certified_max_frame { bound_bytes: B }` | 若后续优化企图使帧超过 $B$，拒绝该优化候选；若出现反射自引用环，`WaitGraph` 直接报环错误 |
 | **仅 Push**（如 `^attrs.codegen.max_frame(512usize)`） | 直接将 $512$ 写入 `HydrationContract`，约束 `worker` 的内联、RA 与栈帧布局 | 若即使在保守分配下真实帧仍大于 $512$，报错并列出最大栈槽来源（局部数组、spill、被调闭包） |
 | **Pull + Push 兼容**（Push 上界 $P$，实际算得 $B \le P$） | 同时满足两项约束；若调用方按 Push 契约消费静态上界 $P$，则可打破自限定递归依赖并触发 Early Cutoff | 后续任何 Pass 与水合优化不得突破 $\min(B, P)$（或已签发的契约上界） |
-| **Pull + Push 冲突**（要求 $P$，实测最小合法帧 $B > P$） | 不签发非法 `CertifiedBound`，直接阻断产物发射与水合 | 输出精确超限字节数与调用链栈深分解，绝不静默放宽上限 |
+| **Pull + Push 冲突**（要求 $P$，实测最小合法帧 $B > P$） | 不签发非法 `CertifiedBound`，直接阻断产物发射与水合 | 输出精确超限字节数与调用链栈深分解，不静默放宽上限 |
 
 ---
 
@@ -743,7 +743,7 @@ pub enum ProductPayload {
 
 pub enum HydrationContract {
     interface_match { expected: Digest128 },
-    certified_max_frame { bound_bytes: u32 },      -- 单调上界契约：水合期严禁突破！
+    certified_max_frame { bound_bytes: u32 },      -- 单调上界契约：水合期禁止突破！
     layout_match { type_id: Digest128, bytes: u32, align: u32 },
     target_feature_gate { required_mask: u64 },
 }
@@ -765,7 +765,7 @@ pub struct CguProduct {
 
 1. **Header 区（极小常驻摘要）**：`key`、`digest`、`interface_hash`、`exports`、`imports`、`contracts`、各节区尺寸与对齐要求、`bb_layout` 基本块权重摘要、寄存器破坏位图（供流式 IPRA）以及每节区的规范内容哈希（供零载荷 ICF）；
 2. **Payload 区（按窗流式读取）**：机器码字节流、常量数据、`CompactReloc` 重定位表、OSDC 展开表片段或 `frozen_mach_ir`；
-3. **Debug 区（独立单遍流式读取）**：DWARF DIE 片段、行号表与源码位置索引，物理上与 Payload 解耦，确保超大工程的调试数据绝不进入主体链接工作集内存。
+3. **Debug 区（独立单遍流式读取）**：DWARF DIE 片段、行号表与源码位置索引，物理上与 Payload 解耦，确保超大工程的调试数据不进入主体链接工作集内存。
 
 ### 2. 五大水合原语与单文件 / 多文件统一发射
 
@@ -840,7 +840,7 @@ hydration {
    - 充分利用 Flurry 无 C 静态库扫描顺序与弱符号覆写语义包袱的优势，全核数据并行执行：并行输入载入 → 无锁原子 CAS 符号解析 → 并行 GC 死符号裁剪 → 并行 ICF（相同代码/常量折叠）→ 闭合调用图自底向上 **IPRA** → 零反汇编 **`Ext-TSP` 基本块与函数热冷重排** → 并行重定位计算与直接 ELF 落盘。
 3. **超大规模工程有界内存流式水合路径（`Streaming Hydration Path`，根治 Chromium 级 OOM 链接难题）**：
    - 当输入规模超过 `--hydrate-mem-budget`（或用户显式启用 `--hydrate-streaming`）时自动切入，依托 `CguProduct` 的**头部/载荷/调试严格分节结构**，分三阶段把峰值 RSS 锁死在常数预算内（与项目总代码/调试体体积彻底解耦，普通 8–16 GiB 机器亦可稳定链接数千万行级工程）：
-     - **Phase A — 轻量头部流式扫描（零载荷常驻）**：按有界批次仅读取每个 `CguProduct` 的紧凑 Header（`exports`、`imports`、`contracts`、各节区尺寸与对齐、`bb_layout` 块权重摘要、寄存器破坏位图，以及用于 ICF 的**节区规范内容哈希**），绝不把机器码载荷、重定位体与 DWARF 调试段留驻内存；完成全程序符号消解、GC 可达性、**基于内容哈希的零载荷 ICF**、逆拓扑序流式 **IPRA**（每函数仅存极小寄存器破坏位图）、`Ext-TSP` 块/函数排布、契约校验与精确虚拟地址/文件偏移定址；
+     - **Phase A — 轻量头部流式扫描（零载荷常驻）**：按有界批次仅读取每个 `CguProduct` 的紧凑 Header（`exports`、`imports`、`contracts`、各节区尺寸与对齐、`bb_layout` 块权重摘要、寄存器破坏位图，以及用于 ICF 的**节区规范内容哈希**），不把机器码载荷、重定位体与 DWARF 调试段留驻内存；完成全程序符号消解、GC 可达性、**基于内容哈希的零载荷 ICF**、逆拓扑序流式 **IPRA**（每函数仅存极小寄存器破坏位图）、`Ext-TSP` 块/函数排布、契约校验与精确虚拟地址/文件偏移定址；
      - **Phase B — 固定偏移并行分窗流式发射（Chunked Streaming Relocate & Emit）**：按 Phase A 算定的总尺寸预分配输出文件（`ftruncate`）；工作线程池按 `chunk_budget` 窗口流式读取一小批存活 CGU 的代码/数据与重定位表 → 查只读全局符号地址表原地重定位 → 直接 `pwrite`（或分窗映射）写入目标精确偏移 → 立即释放该窗内存（`MADV_DONTNEED` / Arena 重置），峰值载荷内存严格界定在 $O(\text{threads} \times \text{chunk\_budget})$；
      - **Phase C — DWARF / 调试段独立单遍流式管线**：将占超大规模工程链接内存主要比例（常超 80%）的调试段与主体链接彻底剥离，经由独立单遍流式写入器顺序拼接与建索引（支持直出分离 `.debug` / `.dwp` 或流式追加至输出尾部），全程零全量 DIE 树常驻内存。
 
@@ -862,7 +862,7 @@ hydration {
   1. **零悬空引用**：不存在未消解的 `ImportedRef`（除非经显式动态导入段合法接管）；
   2. **契约全量核验**：全部 `interface_hash`、`layout_match`、`target_feature_gate` 与单调上界 `CertifiedBound` 必须核验通过；
   3. **无环与比特确定性**：水合图必须严格无环，且在相同配置下满足 `threads=1 == threads=N` 以及 `in-memory == streaming` 100% 比特一致；
-  4. **原子发布**：所有产物先写入同文件系统临时文件并落盘校验，最后执行原子 `rename` 发布，任何失败绝不污染既有目标路径。
+  4. **原子发布**：所有产物先写入同文件系统临时文件并落盘校验，最后执行原子 `rename` 发布，任何失败不污染既有目标路径。
 
 ### 4. CGU 原生 `flurry_rt`（彻底取代外部 `compiler-rt.a` 与 `crt*.o`）
 
@@ -894,7 +894,7 @@ hydration {
 
 ### 1. 扩展 `compiler-neo` 无环包依赖图
 
-在现有 17 包结构的 Layer 3–4 之间插入新编译栈，全程严格保持单向无环 DAG 依赖（严禁下游包反向依赖上游，确保增量编译与独立单测速度）：
+在现有 17 包结构的 Layer 3–4 之间插入新编译栈，全程严格保持单向无环 DAG 依赖（禁止下游包反向依赖上游，确保增量编译与独立单测速度）：
 
 ```text
 Layer 3A — 语义锚点与投影核心（零目标细节）
@@ -955,7 +955,7 @@ Layer 4 — 统一驱动与 CLI
 
 1. **`max-opt` 综合 `+5%` / 极限 `+20%` 的真实性与防过拟合**：
    - **风险**：若仅针对单一微基准调优，可能导致综合真实负载（如自举编译器自身或通用状态机）倒退。
-   - **纪律**：严禁以单个微基准宣称达标；M4 验收必须同时覆盖极限热点靶场（`std.text.utf8`、`json_kit_neo`）与综合基准集（`compiler-neo` 自举热点与通用数据结构/算术/状态机套件），并在同硬件同指令集标志下对照 `LLVM -O3 --native-target`，每项收益均须可拆解归因到具体优化层级。
+   - **纪律**：禁止以单个微基准宣称达标；M4 验收必须同时覆盖极限热点靶场（`std.text.utf8`、`json_kit_neo`）与综合基准集（`compiler-neo` 自举热点与通用数据结构/算术/状态机套件），并在同硬件同指令集标志下对照 `LLVM -O3 --native-target`，每项收益均须可拆解归因到具体优化层级。
 2. **SPL DP / `Unison` / E-Graph 饱和的编译时尾延迟失控**：
    - **风险**：组合优化与等式饱和在病态超大函数或深层嵌套表达式上可能出现编译耗时激增或内存爆炸。
    - **纪律**：所有精确/饱和/联合求解引擎必须内置硬节点数、状态数、深度与燃料上限——`Statewalk DP` 依 `statewalk width` 自动控阈，SPL DP 超边界活跃度或标签跳出深度无缝退化至近线性 SSA 弦图，有界 `Unison` 仅对标注或自动识别的小型热内循环启用；任何超时或超预算均零失真退回基准合法实现，且不产生非确定性输出。
@@ -964,7 +964,7 @@ Layer 4 — 统一驱动与 CLI
    - **纪律**：依托 `backend_llvm` 过渡预言机建立自动化三方 differential fuzzing（重点覆盖边界算术、SIMD、`BitVec<N>`、效应恢复/取消、OSDC 栈切换与 C FFI ABI），叠加 `Crocus` 规则级 SMT 验真与 `regalloc2` 风格线性时间事后分配合法性检查，将静默误编译风险压至趋零。
 4. **增量热补丁与流式水合的边界退化**：
    - **风险**：单函数改写后体积超出预留 slack，或流式水合中某阶段意外持有全量载荷/DIE 引用导致内存泄漏。
-   - **纪律**：`Wild` 式 slack 预留仅用于 `debug`/增量模式，单函数改写超 slack 或触发跨节区布局变更时自动退化为局部重排或全并行/流式重布局；流式水合路径在 CI 内存预算压测下必须保证与全内存并行路径产出 100% 比特一致，且超大 DWARF 调试段绝不回流常驻堆内存。
+   - **纪律**：`Wild` 式 slack 预留仅用于 `debug`/增量模式，单函数改写超 slack 或触发跨节区布局变更时自动退化为局部重排或全并行/流式重布局；流式水合路径在 CI 内存预算压测下必须保证与全内存并行路径产出 100% 比特一致，且超大 DWARF 调试段不回流常驻堆内存。
 5. **前端反射导致的隐式重编扩散**：
    - **风险**：若 `ensure_cgu_facts` 依赖粒度过粗，被反射函数的一处微小修改可能触发整个调用方模块链级联重编。
    - **纪律**：`ensure_cgu_facts` 的依赖边严格按被反射目标的静态闭包精细登记，仅当目标真实 `CertifiedBound` 变化时触发调用方重检；若目标优化后帧变小且不破坏调用方已读上界（Push 模式），直接执行 Early Cutoff 截断传播。

@@ -481,20 +481,91 @@ comptime fn plain_unskipped_keys(subject: Type, limit: u64) -> ?meta.List<str> {
     keys
 }
 
+pure comptime fn hash_bits_for_count(n: Integer, wide: bool) -> u64 {
+    if n <= 16 {
+        if wide { 5u64 } else { 4u64 }
+    } else if n <= 32 {
+        6u64
+    } else {
+        7u64
+    }
+}
+
 comptime fn field_hash_mask(subject: Type) -> u64 {
     let fields = subject.fields(.include_private = true);
-    return 0u64 while fields.len() < 5 or fields.len() > 16 or not has_hw_pext();
+    return 0u64 while fields.len() < 5 or fields.len() > 64 or not has_hw_pext();
     return 0u64 while uniform_key_width(subject) != 0u64;
-    let keys? = plain_unskipped_keys(subject, 16u64) else { return 0u64; }
-    key_hash_mask(keys, .prefix = "\"", .suffix = "\"", .max_key_len = 15u64, .max_bits = 4u64)
+    let keys? = plain_unskipped_keys(subject, 28u64) else { return 0u64; }
+    let bits = hash_bits_for_count(fields.len(), false);
+    let m = key_hash_mask(keys, .prefix = "\"", .suffix = "\"", .max_key_len = 30u64, .max_bits = bits);
+    if m != 0u64 or bits >= 8u64 {
+        m
+    } else {
+        key_hash_mask(keys, .prefix = "\"", .suffix = "\"", .max_key_len = 30u64, .max_bits = bits + 1u64)
+    }
 }
 
 comptime fn wide_hash_mask(subject: Type) -> u64 {
     let fields = subject.fields(.include_private = true);
-    return 0u64 while fields.len() < 5 or fields.len() > 16 or not has_hw_pext();
+    return 0u64 while fields.len() < 5 or fields.len() > 64 or not has_hw_pext();
     return 0u64 while uniform_key_width(subject) != 0u64;
     let keys? = plain_unskipped_keys(subject, 28u64) else { return 0u64; }
-    key_hash_mask(keys, .prefix = "\"", .suffix = "\":", .max_key_len = 28u64, .max_bits = 5u64)
+    let bits = hash_bits_for_count(fields.len(), true);
+    let m = key_hash_mask(keys, .prefix = "\"", .suffix = "\":", .max_key_len = 30u64, .max_bits = bits);
+    if m != 0u64 or bits >= 8u64 {
+        m
+    } else {
+        key_hash_mask(keys, .prefix = "\"", .suffix = "\":", .max_key_len = 30u64, .max_bits = bits + 1u64)
+    }
+}
+
+{-
+    Emit the PEXT lookup table for unquoted plain keys (`len <= 28`) as a single
+    contiguous `.rodata` string literal (32 bytes per bucket, zero stack alloca
+    and zero per-bucket branch unrolling). Each 32-byte slot packs:
+    bytes 0..28 = unquoted wire name padded with NULs, byte 28 = wire length
+    (0 = empty bucket), byte 29 = field index, bytes 30..31 = 0.
+-}
+pure comptime fn plain_key_table_rodata(subject: Type, mask: u64) -> str {
+    let fields = subject.fields(.include_private = true);
+    let keys = struct_wire_keys(subject);
+    let slots = key_hash_slots(keys, mask, .prefix = "\"", .suffix = "\"");
+    var table = "";
+    var i: Integer = 0;
+    while i < slots.len() {
+        if slots[i] is index? do {
+            let wire = field_wire_name(fields[index]);
+            let wlen = pack_raw_str_len(wire);
+            table = table.concat(wire).concat("\x{00}".repeat(28u64 - wlen));
+            table = table.concat(ascii_table_byte(wlen.as(u32))).concat(ascii_table_byte(index.as(u32))).concat("\x{00}\x{00}");
+        } else {
+            table = table.concat("\x{00}".repeat(32u64));
+        }
+        i = i + 1;
+    }
+    table
+}
+
+pure comptime fn field_offsets_rodata(subject: Type) -> str {
+    let fields = subject.fields(.include_private = true);
+    var table = "";
+    var i: Integer = 0;
+    while i < fields.len() {
+        let offset = fields[i].byte_offset().unwrap_or(0usize).as(u32);
+        table = table.concat(ascii_table_byte(offset % 128u32)).concat(ascii_table_byte(offset / 128u32));
+        i = i + 1;
+    }
+    table
+}
+
+^inline_always
+fn field_offset_rodata(comptime T: Type, index: usize) -> usize
+where
+    requires Type.predicates.is_struct(T),
+{
+    const table = field_offsets_rodata(T);
+    let p = unsafe { table.ptr().padding_add(index.wrapping_shl(1u32)) }
+    unsafe { p.*.as(usize) + p.padding_add(1usize).*.as(usize) * 128usize }
 }
 
 {-
@@ -530,8 +601,7 @@ where
         }
     }
     inline if mask != 0u64 and not grouped_record(T) {
-        const keys = struct_wire_keys(T);
-        const slots = key_hash_slots(keys, mask, .prefix = "\"", .suffix = "\"");
+        const table = plain_key_table_rodata(T, mask);
 
         -- The span starts after the opening quote. All keys share it,
         -- so the mask never selects bits from that byte.
@@ -541,18 +611,27 @@ where
             unsafe { key.start_ptr() }
         }
         if plain is start? do {
-            if unsafe { reader.end_ptr().byte_diff(start) } >= 8usize {
+            let avail = unsafe { reader.end_ptr().byte_diff(start) }
+            if avail >= 8usize {
                 let word = unsafe { start.read_padding(0, u64, .aligned = false) }
                 const shifted_mask = meta.math.wrapping_shr(mask, 8u32);
                 let hash = pext64_staged(word, shifted_mask);
-                inline for bucket in 0..slots.len() {
-                    const entry = slots.get(bucket).unwrap();
-                    inline if entry is i? do {
-                        if hash == bucket.as(u64) {
-                            const wire = field_wire_name(field_at(fields, i));
-                            return i.as(usize) while reader.key_equals(key, wire)!;
+                let entry = unsafe { table.ptr().padding_add(hash.as(usize).wrapping_shl(5u32)) }
+                let expected_len = unsafe { entry.padding_add(28usize).* }.as(usize);
+                if expected_len != 0usize and key.len == expected_len {
+                    inline if native_lanes(u8) >= 32usize {
+                        if avail >= 32usize {
+                            let actual = unsafe { u8x32.load_unaligned_addr(start.addr()) }
+                            let expected = unsafe { u8x32.load_unaligned_addr(entry.addr()) }
+                            let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+                            if matched >= expected_len {
+                                return unsafe { entry.padding_add(29usize).* }.as(usize);
+                            }
                             return fields.len().as(usize);
                         }
+                    }
+                    if unsafe { builtin.mem.compare_bytes(start.addr(), entry.addr(), expected_len) } == 0i32 {
+                        return unsafe { entry.padding_add(29usize).* }.as(usize);
                     }
                 }
                 return fields.len().as(usize);
@@ -903,8 +982,8 @@ where
 -- homogeneous and grouped decoders for their respective layouts.
 comptime fn extended_record(subject: Type) -> bool {
     let fields = subject.fields(.include_private = true);
-    return false while fields.len() < 2 or fields.len() > 16;
-    var extended = false;
+    return false while fields.len() < 2 or fields.len() > 64;
+    var extended = fields.len() > 16;
     var i: Integer = 0;
     while i < fields.len() {
         let f = fields[i];
@@ -923,8 +1002,8 @@ comptime fn extended_record(subject: Type) -> bool {
 -- dispatch on type masks instead of branching to each field.
 comptime fn wide_record(subject: Type) -> bool {
     let fields = subject.fields(.include_private = true);
-    return false while fields.len() < 9 or fields.len() > 16 or native_lanes(u8) < 32usize;
-    return false while not extended_record(subject) or field_hash_mask(subject) != 0u64;
+    return false while fields.len() < 9 or fields.len() > 64 or native_lanes(u8) < 32usize;
+    return false while uniform_key_width(subject) != 0u64 or grouped_record(subject);
     return false while Type.size_of(subject) > 16383usize or not has_aligned_field_offsets(subject);
     distinct_type_group_count(subject) * 2 <= fields.len() and wide_hash_mask(subject) != 0u64
 }
@@ -1133,7 +1212,7 @@ where
         -- Indexed records without a direct probe can still match a
         -- declared run after whitespace. Bound unrolling as for extended
         -- records, and leave uniform keys to their shared SIMD decoder.
-        inline if extended_record(T) or (not direct and field_count <= 16 and uniform_key_width(T) == 0u64 and struct_can_swar_fast(T)) {
+        inline if (extended_record(T) and field_count <= 16) or (not direct and field_count <= 16 and uniform_key_width(T) == 0u64 and struct_can_swar_fast(T)) {
             if seen_mask.* == 0u64 {
                 ordered_prefix<T>(reader, first, dst, seen_mask, next_depth, max_depth);
                 if seen_mask.* != 0u64 {
@@ -1165,7 +1244,11 @@ where
             wide_record(T) => {
                 if index < field_count.as(usize) {
                     let bit = 1u64.wrapping_shl(index.as(u32));
-                    let offset = field_offset_simd16(T, index);
+                    let offset = inline if field_count <= 16 {
+                        field_offset_simd16(T, index)
+                    } else {
+                        field_offset_rodata(T, index)
+                    }
                     let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
                     decode_typed_field(T, reader, target, seen_mask, bit, next_depth, max_depth)!;
                 }

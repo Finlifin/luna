@@ -198,7 +198,7 @@ test {
 Observable output: `value 10`, `bias`, `total 15`. Even though `bias` is an `implicit` slot, supplying `.bias = make_bias()` enters the unified preparation plan in source order, and `.total`'s default evaluates strictly afterward using both acquired values.
 
 ~~~flurry
--- Rejected: omitting `implicit bias: u32` NEVER falls back to picking a same-named
+-- Rejected: omitting `implicit bias: u32` never falls back to picking a same-named
 -- local variable `bias` from lexical scope, nor steals an element from a tuple packet.
 fn bad_no_lexical_fallback() -> u32 {
     let bias: u32 = 5;

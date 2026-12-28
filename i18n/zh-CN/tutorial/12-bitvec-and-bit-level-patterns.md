@@ -46,7 +46,7 @@ test bitvec_snapshot_and_endian_independence {
 | `a ++ b` | `BitVec<M>`、`BitVec<N>` | `BitVec<M + N>`；`a` 位于高位 `N..(M + N)`，`b` 位于低位 `0..N` |
 | `bits[i]` | `BitVec<N>`，`0 <= i < N` | `BitVec<1>`（下标 `i` 处的单个比特） |
 | `bits[lo..hi]` | `BitVec<N>`，`0 <= lo <= hi <= N` | `BitVec<hi - lo>`；只要 `hi - lo` 在编译期已知，`lo` 与 `hi` 可为运行时值 |
-| `a and b` / `a or b` | 等宽 `BitVec<N>` | 逐位按位与 / 按位或；**两侧操作数始终求值**（永不短路） |
+| `a and b` / `a or b` | 等宽 `BitVec<N>` | 逐位按位与 / 按位或；**两侧操作数始终求值**（不短路） |
 | `not a` | `BitVec<N>` | 仅翻转已定义的 `N` 个比特 |
 | `a << k` / `a >> k` | `BitVec<N>`，`k: u32`（`k < N`） | 逻辑补零左移 / 右移 |
 | `a <<< k` / `a >>> k` | `BitVec<N>`，`k: u32` | 循环左移 / 右移 |
@@ -69,7 +69,7 @@ where requires start <= 12usize
 }
 ```
 
-将 `BitVec<N>` 拓宽到 `uM`（`M >= N`）时，验证器会保留精确的源值域 `0..=(2^N - 1)`。例如，两个 `BitVec<4>.as(u8)` 半字节相加，静态可知结果最大为 `30`，绝不会触发 `u8` 溢出。
+将 `BitVec<N>` 拓宽到 `uM`（`M >= N`）时，验证器会保留精确的源值域 `0..=(2^N - 1)`。例如，两个 `BitVec<4>.as(u8)` 半字节相加，静态可知结果最大为 `30`，不会触发 `u8` 溢出。
 
 ## 从高位到低位的位模式匹配
 
@@ -212,7 +212,7 @@ test bitvec_writeback_and_overlap {
 
 使用位切片写回时需留意两条重要边界：
 
-1. **快照隔离**：对已经提取出来的局部变量（`let b = word'bitvec;`）赋值只会修改 `b`，绝不会回写到 `word`。
+1. **快照隔离**：对已经提取出来的局部变量（`let b = word'bitvec;`）赋值只会修改 `b`，不会回写到 `word`。
 2. **非原子 / 非易失**：局部 bit-slice 写回通常会降级为对更宽机器字（`u16`、`u32`、`u64`）的读-改-写操作。同一个机器字内逻辑上不重叠的两个位段（如 `0..4` 与 `4..8`）不能在无同步措施下并发写入；硬件 MMIO 寄存器（`^attrs.mem.volatile`）则必须使用专用的易失访问契约。
 
 ## 小结

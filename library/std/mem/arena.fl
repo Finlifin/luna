@@ -214,7 +214,7 @@ struct ArenaChunkHeader {
 }
 
 const DEFAULT_ARENA_CHUNK_BYTES: usize = 4096;
-const MAX_ARENA_CHUNK_BYTES: usize = 33554432; -- 32 MiB geometric cap
+const MAX_ARENA_CHUNK_BYTES: usize = 134217728; -- 128 MiB geometric cap
 const MIN_RECYCLE_HOLE_BYTES: usize = 512;
 
 pub struct ArenaMark {
@@ -244,6 +244,7 @@ where
     raw_saved_cursor: usize,
     raw_saved_end: usize,
     raw_saved_data_start: usize,
+    raw_spare_head: usize,
 }
 
 impl Drop for ArenaAllocator<.Backing = Backing, .backing = backing>
@@ -278,6 +279,7 @@ where
             raw_saved_cursor: 0,
             raw_saved_end: 0,
             raw_saved_data_start: 0,
+            raw_spare_head: 0,
         }
     }
 
@@ -295,6 +297,7 @@ where
             raw_saved_cursor: 0,
             raw_saved_end: 0,
             raw_saved_data_start: 0,
+            raw_spare_head: 0,
         }
     }
 
@@ -432,10 +435,12 @@ where
     }
 
     {-
-        Retain the single largest slab while releasing all other slabs back to
-        `backing`, resetting the bump cursor with ZERO syscalls on repeated reuse.
+        Retain enough hot slabs to cover the recent working set while releasing
+        tiny geometric warmup scraps and excess slabs back to `backing`, resetting
+        the bump cursor with ZERO syscalls on repeated reuse.
     -}
     pub unsafe fn reset_retain(*self) {
+        let total_used = self.total_allocated();
         self.raw_saved_cursor.* = 0;
         self.raw_saved_end.* = 0;
         self.raw_saved_data_start.* = 0;
@@ -450,10 +455,11 @@ where
             return;
         }
 
-        -- Fast path: single chunk already retained (the steady-state hot path)
+        -- Fast path: single chunk already retained and no spare chunks (the steady-state hot path)
         let head_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, head) }
         let prev = head_ptr.prev_addr.*;
-        if prev == 0 {
+        let spare = self.raw_spare_head.*;
+        if prev == 0 and spare == 0 {
             let start = head_ptr.data_start.*;
             head_ptr.cursor.* = start;
             self.raw_data_start.* = start;
@@ -464,10 +470,24 @@ where
             return;
         }
 
-        -- Multi-chunk path: retain the largest slab and release all others
+        -- Concatenate spare list onto the end of active list so we can select
+        -- the largest active slab + enough large spare slabs to cover `total_used`.
+        var tail = head;
+        while true {
+            let tail_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, tail) }
+            let next = tail_ptr.prev_addr.*;
+            if next == 0 {
+                tail_ptr.prev_addr.* = spare;
+                break;
+            }
+            tail = next;
+        }
+        self.raw_spare_head.* = 0;
+
+        -- Find the largest slab across all chunks
         var best = head;
         var best_size = head_ptr.block_size.*;
-        var scan = prev;
+        var scan = head_ptr.prev_addr.*;
         while scan != 0 {
             let scan_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, scan) }
             let sz = scan_ptr.block_size.*;
@@ -477,39 +497,57 @@ where
             }
             scan = scan_ptr.prev_addr.*;
         }
+
+        let best_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, best) }
+        let best_start = best_ptr.data_start.*;
+        let best_end = best_ptr.end.*;
+        var retained_cap = if best_end > best_start { best_end - best_start } else { 0 }
+        let min_spare_size = best_size / 4u64;
+        var new_spare_head: usize = 0;
+
         var cur = head;
         while cur != 0 {
             let hdr = unsafe { builtin.mem.raw_read(ArenaChunkHeader, cur) }
             let next_cur = hdr.prev_addr;
             if cur != best {
-                let layout = Layout.new(hdr.block_size, hdr.block_align) match {
-                    found? => found,
-                    null => {
-                        cur = next_cur;
-                        continue;
-                    },
-                }
-                unsafe {
-                    backing.as(Allocator).deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+                let cap = if hdr.end > hdr.data_start { hdr.end - hdr.data_start } else { 0 }
+                if retained_cap < total_used and hdr.block_size >= min_spare_size and cap > 0 {
+                    let cur_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, cur) }
+                    cur_ptr.prev_addr.* = new_spare_head;
+                    cur_ptr.cursor.* = hdr.data_start;
+                    new_spare_head = cur;
+                    retained_cap = builtin.math.wrapping_add(retained_cap, cap);
+                } else {
+                    let layout = Layout.new(hdr.block_size, hdr.block_align) match {
+                        found? => found,
+                        null => {
+                            cur = next_cur;
+                            continue;
+                        },
+                    }
+                    unsafe {
+                        backing.as(Allocator).deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+                    }
                 }
             }
             cur = next_cur;
         }
-        let best_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, best) }
         best_ptr.prev_addr.* = 0;
-        let start = best_ptr.data_start.*;
-        best_ptr.cursor.* = start;
+        best_ptr.cursor.* = best_start;
         self.raw_head_addr.* = best;
-        self.raw_data_start.* = start;
-        self.raw_cursor.* = start;
-        self.raw_end.* = best_ptr.end.*;
+        self.raw_spare_head.* = new_spare_head;
+        self.raw_data_start.* = best_start;
+        self.raw_cursor.* = best_start;
+        self.raw_end.* = best_end;
         self.raw_prev_allocated.* = 0;
         self.raw_chunk_count.* = 1;
     }
 
     pub unsafe fn reset(*self) {
         var cur = self.raw_head_addr.*;
+        var spare = self.raw_spare_head.*;
         self.raw_head_addr.* = 0;
+        self.raw_spare_head.* = 0;
         self.raw_cursor.* = 0;
         self.raw_end.* = 0;
         self.raw_data_start.* = 0;
@@ -530,11 +568,68 @@ where
                 backing.as(Allocator).deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
             }
         }
+        while spare != 0 {
+            let hdr = unsafe { builtin.mem.raw_read(ArenaChunkHeader, spare) }
+            spare = hdr.prev_addr;
+            let layout = Layout.new(hdr.block_size, hdr.block_align) match {
+                found? => found,
+                null => continue,
+            }
+            unsafe {
+                backing.as(Allocator).deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+            }
+        }
     }
 
     ^attrs.compilation.cold
     fn allocate_chunk(*self, min_payload: usize, align: usize) -> !AllocErr void {
         let next_chunks? = builtin.mem.checked_add_usize(self.raw_chunk_count.*, 1) else { return error AllocErr.OutOfMemory; }
+
+        -- Fast reuse path: pop a retained spare slab from `reset_retain()` with ZERO syscalls
+        var prev_spare: usize = 0;
+        var scan_spare = self.raw_spare_head.*;
+        while scan_spare != 0 {
+            let sp = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, scan_spare) }
+            let next_sp = sp.prev_addr.*;
+            let sp_start = sp.data_start.*;
+            let sp_end = sp.end.*;
+            let aligned_start = if align > 8 {
+                fast_align_up(sp_start, align) match {
+                    addr? => addr,
+                    null => sp_end,
+                }
+            } else {
+                sp_start
+            }
+            if aligned_start <= sp_end and min_payload <= builtin.math.wrapping_sub(sp_end, aligned_start) {
+                if prev_spare == 0 {
+                    self.raw_spare_head.* = next_sp;
+                } else {
+                    unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, prev_spare) }.prev_addr.* = next_sp;
+                }
+                let old_head = self.raw_head_addr.*;
+                if old_head != 0 {
+                    let old_hdr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, old_head) }
+                    let old_cur = self.raw_cursor.*;
+                    let old_start = self.raw_data_start.*;
+                    old_hdr.cursor.* = old_cur;
+                    if old_cur > old_start {
+                        self.raw_prev_allocated.* = builtin.math.wrapping_add(self.raw_prev_allocated.*, old_cur - old_start);
+                    }
+                }
+                sp.prev_addr.* = old_head;
+                sp.cursor.* = aligned_start;
+                self.raw_head_addr.* = scan_spare;
+                self.raw_data_start.* = aligned_start;
+                self.raw_cursor.* = aligned_start;
+                self.raw_end.* = sp_end;
+                self.raw_chunk_count.* = next_chunks;
+                return;
+            }
+            prev_spare = scan_spare;
+            scan_spare = next_sp;
+        }
+
         let hdr_layout? = Layout.of(ArenaChunkHeader) else { return error AllocErr.InvalidLayout; }
         let (hdr_size, _) = usize_size_align(hdr_layout)!;
         let hdr_plus_align? = builtin.mem.checked_add_usize(hdr_size, align) else { return error AllocErr.InvalidLayout; }

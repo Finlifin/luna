@@ -81,7 +81,7 @@ test partial_projection_and_override {
 
 由于 `twice_width` 只声明了 `#RenderCfg.width`，调用方只需供应 `width`。在嵌套覆盖中，`RenderCfg.width()` 在安装时读取一次外层的 `5u32` 并安装 `10u32`，而 `RenderCfg.height()` 继续读取外层的 `4u32`。
 
-Direct passing 绝不会削弱所有权规则：`Copy` 值与受可达性追踪的指针（如 `*Config`）可以反复读取，而仅可移动的 `Once` 值不能被移出两次。以下非法形态会在编译期直接被静态拒绝：
+Direct passing 不会削弱所有权规则：`Copy` 值与受可达性追踪的指针（如 `*Config`）可以反复读取，而仅可移动的 `Once` 值不能被移出两次。以下非法形态会在编译期直接被静态拒绝：
 
 ```flurry
 -- 编译期错误 1：direct_passing 效应必须是零参数的。
@@ -196,7 +196,7 @@ test fused_inline_effect {
 `inline effect` 受两条严格不变量约束：
 
 - **回退语义等价**：若融合无法完成（例如跨越递归、遇到未展开的非 `inline` 被调函数，或面对捕获延续 / 异步处理器），编译器回滚试探性融合，并通过标准 evidence 路径保持完全一致的运行语义。
-- **精确求值与清理保序**：请求实参仍只求值一次，非 `Copy` 载荷绝不被提升为 `Copy`，处理器分支内的提前 `return` / `break` 退出依然按确定性的词法逆序执行 `Drop`。
+- **精确求值与清理保序**：请求实参仍只求值一次，非 `Copy` 载荷不被提升为 `Copy`，处理器分支内的提前 `return` / `break` 退出依然按确定性的词法逆序执行 `Drop`。
 
 ## 实战剖析：基于 `inline effect` 的标准 `Iterator` 协议
 

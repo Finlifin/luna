@@ -71,7 +71,7 @@ const FRAME_VERSION: ?Integer = wire_schema_version(WireFrame); -- 2
 
 ### 将结构反射与布局查询解耦
 
-Flurry 刻意把**结构反射**（字段、名称、变体、属性）与**布局及 ABI 反射**（大小、对齐、表示形式、ABI 摘要）分离开来。查询结构体字段名或字段类型绝不会迫使编译器计算目标字节布局，也不依赖目标 ABI 配置就绪：
+Flurry 刻意把**结构反射**（字段、名称、变体、属性）与**布局及 ABI 反射**（大小、对齐、表示形式、ABI 摘要）分离开来。查询结构体字段名或字段类型不会迫使编译器计算目标字节布局，也不依赖目标 ABI 配置就绪：
 
 | 分层 | 代表性 API | 所需前提 |
 |---|---|---|
@@ -104,7 +104,7 @@ comptime fn inspect_header() -> bool {
 使用反射时需要注意以下几条重要边界：
 
 - **指针布局独立性：** `Type.size_of(*T)` 始终等于 `Type.size_of(usize)` 且不展开 `T`，因此通过指针递归的结构体（`next: ?*Node`）具有有限布局，而按值循环嵌套（`next: Node`）会被直接拒绝为非法布局。
-- **不静默回退为空列表：** 对非结构体或未应用泛型调用 `meta.struct_field_types(u32)`、`meta.struct_field_types(UnappliedStruct)` 会产生编译期错误，绝不会悄悄返回 `[]`；只有真正的空结构体才返回 `[]`。
+- **不静默回退为空列表：** 对非结构体或未应用泛型调用 `meta.struct_field_types(u32)`、`meta.struct_field_types(UnappliedStruct)` 会产生编译期错误，不会悄悄返回 `[]`；只有真正的空结构体才返回 `[]`。
 - **仅限编译期的类型没有运行时布局：** `Type.size_of(Type)` 会因违反前置条件而被拒绝（而不会被归类为动态大小类型）。
 - **`meta.type_id(T)` 是 ABI 身份，而非语义相等：** `meta.type_id(T)` 将规范路径、有效版本（可通过 `^attrs.stable_since("...")` 锚定）、目标布局与传递依赖哈希为 128 位摘要，用于跨边界 ABI 校验；编译期类型检查仍以第 22 章的名义 `==` 为准。
 
@@ -235,7 +235,7 @@ derive Checksum for Record;
 
 - **多 trait 匿名 `derive`：** `derive Copy, Eq, Clone, Debug for MyErr;` 会按顺序展开为共享同一目标类型与 `where` 子句的多个独立实现。
 - **具名派生（`derive:name`）：** 仅接受单个 trait 表达式，生成的具名实现在未显式选用或经由 `impl use` 挂载前保持包内私有。
-- **显式 `.use(...)` 绝不静默回退：** 若指定的具名策略未通过 `requires` 子句或适用性检查，编译立即报错，而不会转去尝试默认策略。
+- **显式 `.use(...)` 不静默回退：** 若指定的具名策略未通过 `requires` 子句或适用性检查，编译立即报错，而不会转去尝试默认策略。
 - **策略身份在生成后被擦除：** 对同一 `(Trait, Subject, Phase)` 以相同结构精度应用两个不同策略，同样会触发一致性冲突错误。
 - **安全与阶段标记必须显式写明：** 派生 `unsafe trait` 必须写 `unsafe derive`；生成编译期相实现必须写 `comptime derive`（详见第 24 章）。
 
@@ -244,7 +244,7 @@ derive Checksum for Record;
 - 属性（`^expr` 与内部 `.key value`）在编译期求值为 `meta.Object`，按“内部配置 → 内层前缀 → 外层前缀”的确定顺序合并；官方编译器键一律通过 `^attrs.*` 构造。
 - 结构反射（`meta.struct_field_names`、`meta.struct_field_types`、`Self.fields(...)`）与目标布局（`Type.size_of`、`Type.align_of`、`Type.repr_of`）及 ABI 摘要（`meta.type_id`）分层解耦。
 - `derive fn` 定义可插拔、可参数化的编译期派生策略，同时服务于标准 trait 与开放二层协议 trait，既可由 `^attrs.derivation.default` 自动选中，也可通过 `Trait.use(strategy)` 显式指定。
-- 所有派生出的实现都必须经过完整的一致性、孤儿规则、安全性与契约检查——派生绝不绕过任何类型系统约束。
+- 所有派生出的实现都必须经过完整的一致性、孤儿规则、安全性与契约检查——派生不绕过任何类型系统约束。
 
 ---
 

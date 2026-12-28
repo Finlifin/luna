@@ -58,7 +58,7 @@ concat_pattern -> pattern ++ pattern
    - `a +- b` 中 `+-` 整体两侧均为空白，切分为单个 `SeparatedPlus("-")`；
    - `*%{ ... }` 中 `%` 后紧贴 `{` 而非空白，不构成 separated op。
 2. **后缀字符集与长度上限**：后缀字符只能选自以下 13 个字符：`<>-+/*%^&!#.|`。后缀最多 4 个字符（完整算符总长最多 5 个字符）。超过 4 个后缀字符或包含集合外字符的连续符号序列不会被接纳为合法 separated op。由于 `=` 不在这 13 个字符中，比较符 `<=`、`>=` 与基础复合赋值 `+=`、`-=`、`*=`、`/=`、`%=` 在词法上与 separated op 完全正交。
-3. **保留词法优先项**：以下两类以 `-` 开头的符号序列始终优先于 separated op，绝不解释为 `-` 的后缀算符：
+3. **保留词法优先项**：以下两类以 `-` 开头的符号序列始终优先于 separated op，不解释为 `-` 的后缀算符：
    - `--`（以及任何以 `--` 开头的序列）：始终作为行注释起始；
    - `->`：始终作为箭头 token（`Arrow`，用于函数返回类型、lambda 返回类型与函数类型表达式）。
 4. **CMTT 上下文模式类型的 `-|`**：由于 `|` 位于后缀字符集中，上下文模式类型 `< S -| x: T >` 中的 `-|`（以及紧接闭合尖括号与空白的 `< S -|> `）在词法层可能落入 `SeparatedMinus("|")` 或 `SeparatedMinus("|>")`。语法分析器在 `< ... >` 上下文模式类型语法边界内按 CMTT 分隔符解释 `-|`（并在后者中将 `>` 作为闭合尖括号）；在普通表达式位置 `a -| b` 则按饱和减法解析，二者由外层语法上下文唯一确定，互不冲突。
@@ -545,7 +545,7 @@ pub trait Rem where .Rhs: Type = Self, .postfix: str = "" {
 }
 ```
 
-编译期对应协议 `ComptimeSub`、`ComptimeMul`、`ComptimeDiv`、`ComptimeRem` 均声明为 `pure comptime trait`，其方法均为 `pure comptime fn` 并使用值引用 `self`（绝不使用 `*self` 指针）。
+编译期对应协议 `ComptimeSub`、`ComptimeMul`、`ComptimeDiv`、`ComptimeRem` 均声明为 `pure comptime trait`，其方法均为 `pure comptime fn` 并使用值引用 `self`（不使用 `*self` 指针）。
 
 ---
 
@@ -563,7 +563,7 @@ pub trait Rem where .Rhs: Type = Self, .postfix: str = "" {
 
 1. **内置快路与契约一致性**：内置定宽整数与 `BitVec` 的回绕、饱和、移位、旋转和位拼接在提供完整 trait `impl` 的同时，后端可保留直接降码到目标 LLVM 指令或 intrinsic（如 `add`、`uadd.sat`、`sadd.sat`、`shl`、`lshr`、`ashr`、`fshl`、`fshr`）的快路；快路必须与对应的 `builtin` 实现保持完全一致的溢出、零除、边界夹紧与移位越界语义。
 2. **零后缀运行期开销**：`.postfix` 属于纯编译期字符串参数，在单态化与运行时代码生成阶段完全擦除，不产生任何运行时字符串存储、比较或动态分发开销。
-3. **移位越界安全**：标准 `<<` 与 `>>` 在移位量 `n >= bit_width` 时必须执行确定的越界检查并触发 panic，绝不能直接落入 LLVM 的未定义值（poison）；当静态分析或常量传播已证明 `n < bit_width` 时，允许消除运行时检查。
+3. **移位越界安全**：标准 `<<` 与 `>>` 在移位量 `n >= bit_width` 时必须执行确定的越界检查并触发 panic，不能直接落入 LLVM 的未定义值（poison）；当静态分析或常量传播已证明 `n < bit_width` 时，允许消除运行时检查。
 
 ---
 

@@ -78,8 +78,8 @@ pure comptime fn RowFromList(cols: meta.List<Type>) -> Type {
 Many real interfaces compute a parameter or return type directly from a compile-time input—such as a format specifier deciding what argument type a logging helper expects. Flurry expresses this with transparent type functions and `defer` parameter/return domains, paired with `inline if` / `inline when` branch narrowing:
 
 ```flurry
-pure comptime fn SpecArgType(spec: Symbol) -> Type {
-    spec match {
+pure comptime fn TagArgType(tag: Symbol) -> Type {
+    tag match {
         .int => i64,
         .flag => bool,
         _ => str,
@@ -88,17 +88,17 @@ pure comptime fn SpecArgType(spec: Symbol) -> Type {
 
 fn format_field(
     label: str,
-    comptime spec: Symbol,
-    value: defer SpecArgType(spec),
+    comptime tag: Symbol,
+    value: defer TagArgType(tag),
 ) -> str {
     inline when {
-        spec == .int => do {
-            -- In this branch, `spec == .int`, so `value` is checked as `i64`.
+        tag == .int => do {
+            -- In this branch, `tag == .int`, so `value` is checked as `i64`.
             let _scaled: i64 = value * 2;
             label
         },
-        spec == .flag => do {
-            -- In this branch, `spec == .flag`, so `value` is checked as `bool`.
+        tag == .flag => do {
+            -- In this branch, `tag == .flag`, so `value` is checked as `bool`.
             if value { label } else { "off" }
         },
         else => value,
@@ -116,11 +116,11 @@ test typed_format_fields {
 }
 ```
 
-Here `defer SpecArgType(spec)` delays forming `value`'s type until the call site supplies `comptime spec`. Evaluation proceeds strictly left to right:
+Here `defer TagArgType(tag)` delays forming `value`'s type until the call site supplies `comptime tag`. Evaluation proceeds strictly left to right:
 
-1. `spec` is bound and evaluated at compile time (`.int`, `.flag`, or `.text`).
-2. `SpecArgType(spec)` runs to form `value`'s concrete domain (`i64`, `bool`, or `str`).
-3. Inside the body, `inline when` narrows `spec` branch by branch, unlocking the exact operations valid on that branch's type and emitting only the chosen runtime path.
+1. `tag` is bound and evaluated at compile time (`.int`, `.flag`, or `.text`).
+2. `TagArgType(tag)` runs to form `value`'s concrete domain (`i64`, `bool`, or `str`).
+3. Inside the body, `inline when` narrows `tag` branch by branch, unlocking the exact operations valid on that branch's type and emitting only the chosen runtime path.
 
 ### Gradual Precision with `Any` and `any`
 
@@ -194,7 +194,7 @@ const VALID_SLOT: usize = advance_checked(2, 5).as(usize);
 -- const BAD_SLOT: usize = advance_checked(4, 5).as(usize);
 ```
 
-Refinement checks never silently downgrade to runtime assertions: if a required predicate is false or cannot be proved, compilation stops with a diagnostic.
+Refinement checks are strictly static and do not downgrade to runtime assertions: if a required predicate is false or cannot be proved, compilation stops with a diagnostic.
 
 ## Type Patterns (`T match { ... }`)
 

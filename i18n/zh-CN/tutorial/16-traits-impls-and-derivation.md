@@ -38,7 +38,7 @@ where
 
 另有两类 `derive` 形式用于专门场景：
 
-- **显式选择策略（`.use(strategy)`）**：trait 可以注册默认策略（`^attrs.derivation.default`），你也可以通过 `derive FormatLabel<.json>.use(json_label) for Record;` 显式指定策略。若显式策略不满足前置条件，编译器会立即拒绝，绝不静默回退到默认策略。
+- **显式选择策略（`.use(strategy)`）**：trait 可以注册默认策略（`^attrs.derivation.default`），你也可以通过 `derive FormatLabel<.json>.use(json_label) for Record;` 显式指定策略。若显式策略不满足前置条件，编译器会立即拒绝，不静默回退到默认策略。
 - **`unsafe derive`**：派生 `unsafe trait`（例如自定义安全不变量标记）时必须写成 `unsafe derive TrustedMarker for Handle;`，以显式承担该 trait 的不变量。使用结构反射编写自定义 `derive fn` 生成器将在[23. 属性系统、结构反射与自定义 derive fn](23-attributes-reflection-and-custom-derivers.md)中介绍。
 
 ## 第二阶段：用 `impl Trait for T` 实现已有 Trait
@@ -162,7 +162,7 @@ impl Iterator for Countdown {
 一条 trait 声明由四个核心要素构成精确的行为契约：
 
 - **父接口（`:-`）**：写在 `where` **之前**（例如 `trait Report :- Reading + Named`）。凡实现 `Report` 的类型都必须同时实现 `Reading` 与 `Named`。
-- **关联项（`assoc`）**：可以是类型（`assoc Element: Type;`）或编译期值（`assoc capacity: usize = 1;`）。关联项统一使用 `assoc`（绝不使用 `type`）。如果关联类型本身需要参数，用 `for<S: Type> Type` 将其声明为编译期函数类型（不存在 `assoc Output<S>: Type` 的头形式）。
+- **关联项（`assoc`）**：可以是类型（`assoc Element: Type;`）或编译期值（`assoc capacity: usize = 1;`）。关联项统一使用 `assoc`（不使用 `type`）。如果关联类型本身需要参数，用 `for<S: Type> Type` 将其声明为编译期函数类型（不存在 `assoc Output<S>: Type` 的头形式）。
 - **必需方法与默认方法**：必需方法以 `;` 结尾；默认方法带有 `{ ... }` 函数体，并严格依据 trait 自身成员及父接口进行检查。
 - **`unsafe trait`**：标记带有“仅靠方法签名无法自动证明的语义不变量”的接口（例如 `std.mem.Allocator`）。实现者必须使用 `unsafe impl`，而单个方法本身是否 `unsafe` 仍完全取决于该方法是否声明为 `unsafe fn`。
 

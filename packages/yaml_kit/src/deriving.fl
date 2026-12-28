@@ -374,7 +374,7 @@ pub derive fn deserialize_yaml(
 ) for Deserialize<.yaml> {
     assoc OwnedDecoder: Type = MappingDecoder<deny_unknown_fields, max_depth, max_alias_expansions, resolve_merge_keys>;
 
-    fn deserialize(input: Slice<u8>) -> &empty_view() !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize(input: Slice<u8>) -> &input !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

@@ -37,7 +37,7 @@ fn custom_endpoint() -> Endpoint {
 Flurry 对每一处 `struct` 构造都执行三条严格规则：
 
 1. **必须写成 `field: expr`。** Flurry 不支持按位置构造，也不支持同名省略（如 `Endpoint { host, port }`）——必须显式写成 `Endpoint { host: host, port: port }`。
-2. **每个字段必须有且仅有一个来源。** 遗漏无默认值的必填字段、重复提供同一字段，或写出不存在的字段名，都会触发编译期错误。Flurry 绝不会对缺省字段静默填零。
+2. **每个字段必须有且仅有一个来源。** 遗漏无默认值的必填字段、重复提供同一字段，或写出不存在的字段名，都会触发编译期错误。Flurry 不会对缺省字段静默填零。
 3. **求值顺序遵循字段声明顺序，而非调用点书写顺序。** 即使 `custom_endpoint` 把 `use_tls` 写在 `host` 前面，编译器依然严格按照 `struct Endpoint` 中的声明顺序（先 `host`、再 `port`、最后 `use_tls`）对字段表达式求值。若调用点显式覆盖了某个带默认值的字段，其默认表达式**完全不会**求值；若使用了默认值，则在每次构造时重新求值。
 
 ```flurry
@@ -190,7 +190,7 @@ fn extract_endpoint(ep: Endpoint) -> Tuple<str, u16> {
 | `typealias A = T;` | 同一类型（`A == T`） | 与 `T` 完全一致 | 是（它本身就是 `T`） | 无需转换 |
 | `newtype N = T;` | 独立类型（`N != T`） | 与 `T` 完全一致 | **否** | 显式 `.as(N)` / `.as(T)` |
 
-当值之间允许自由互换、只需提高可读性时使用 `typealias`；当不同领域概念共享底层表示（例如同样以 `u64` 存储的 `UserId` 与 `OrderId`）却绝不能混用时，使用 `newtype`。
+当值之间允许自由互换、只需提高可读性时使用 `typealias`；当不同领域概念共享底层表示（例如同样以 `u64` 存储的 `UserId` 与 `OrderId`）却不能混用时，使用 `newtype`。
 
 ```flurry
 typealias ByteCount = usize;

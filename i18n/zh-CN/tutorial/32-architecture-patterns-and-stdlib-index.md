@@ -131,7 +131,7 @@ attrs <- verification <- builtin <- meta <- build <- std
 ```
 
 - **默认 prelude**：`attrs`、`verification`、`builtin`、`meta` 与 `build` 的 prelude 会自动导入用户包（通过普通通配查找与声明身份去重解析）。
-- **显式导入 `std.prelude`**：`std.prelude` **绝不**隐式导入——面向宿主平台的代码须显式书写 `use std.prelude.*;`。
+- **显式导入 `std.prelude`**：`std.prelude` 不隐式导入——面向宿主平台的代码须显式书写 `use std.prelude.*;`。
 - **没有 `Option` 或 `Result` 枚举**：可选值（`?T`、`null`、`x?`）与错误结果（`!E T`、`error e`、`x!`、`! { ... }`）都是由 `builtin` 提供辅助协议的语言原生类型，而非标准库包装枚举。
 
 ## 内置包与 `std` 速查索引

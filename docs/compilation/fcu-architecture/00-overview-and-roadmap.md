@@ -70,7 +70,7 @@ All four specifications share the following **single canonical naming and memory
 
 | Type Name | Size / Align | Owning Crate | Definition and Semantic Contract |
 |---|---|---|---|
-| `TermId(u32)` / `OptTermId(u32)` | `4 B` / `4` | `semantic_pool` | Immutable canonical type/value/normal-form core interned in `SemanticPool` (strictly forbids call-site-local `RuntimeId` or `MetaId`); `0..64` reserved for pre-interned primitives and hot constants; initially planned as `[lane: 8 \| local_idx: 24]` and unified in `01-semantic-pool.md` §2.2 into a `1+31` paged virtual address space (`u32::MAX` as zero-overhead niche) |
+| `TermId(u32)` / `OptTermId(u32)` | `4 B` / `4` | `semantic_pool` | Immutable canonical type/value/normal-form core interned in `SemanticPool` (forbids call-site-local `RuntimeId` or `MetaId`); `0..64` reserved for pre-interned primitives and hot constants; initially planned as `[lane: 8 \| local_idx: 24]` and unified in `01-semantic-pool.md` §2.2 into a `1+31` paged virtual address space (`u32::MAX` as zero-overhead niche) |
 | `SymId(u32)` / `OptSymId(u32)` | `4 B` / `4` | `semantic_pool` | Immutable symbol/string-literal handle interned in the contiguous UTF-8 string pool (`EMPTY = 0`) |
 | `RuntimeEnvId(u32)` | `4 B` / `4` | `semantic_pool` | Handle interned in the runtime substitution environment pool (`EMPTY = 0`, covering 95%+ types with zero local runtime holes) |
 | `ExtraSlice { start: u32, len: u32 }` | `8 B` / `4` | `semantic_pool` | Unified handle pointing to a contiguous variable-length payload inside `extra: [u32]` (referred to synonymously as `SliceId` in `03-body-ir-and-comptime.md`) |
@@ -82,7 +82,7 @@ All four specifications share the following **single canonical naming and memory
 | `GlobalRuntimeId(u32)` | `4 B` / `4` | `semantic_pool` | Canonical global runtime singleton identity (such as `std.mem.DefaultAllocator.default`), safe to embed directly inside `TermId` so the default-allocator zero-`AllocErr` idiom is preserved |
 | `RawTag(u8)` / `RawOp(u8)` / `RawPatOp(u8)` | `1 B` / `1` | `semantic_pool` / `body_ir` | Zero-copy `mmap`-valid tag column elements (all 256 bit patterns are valid in Rust, preventing invalid-discriminant UB) |
 | `ExprId(u32)` / `PatId(u32)` / `LocalIdx(u32)` | `4 B` / `4` | `body_ir` | Dense per-`BodyIr` indices, completely decoupling expression/binding identity from global monotonic counters |
-| `ComptimeVal(u64)` | `8 B` / `8` | `comptime_vm` | 64-bit `#[repr(transparent)]` tagged comptime value (`0b000` evaluation-local `ArenaHandle`, `0b001` 57-bit Immediate with 4-bit sub-tag, `0b010..=0b111` `RotatedF64`); bit-aligned with the Tier-2 `x86_64` JIT ABI; `ArenaHandle` and `SlotRef` MUST NEVER escape into `SemanticPool` |
+| `ComptimeVal(u64)` | `8 B` / `8` | `comptime_vm` | 64-bit `#[repr(transparent)]` tagged comptime value (`0b000` evaluation-local `ArenaHandle`, `0b001` 57-bit Immediate with 4-bit sub-tag, `0b010..=0b111` `RotatedF64`); bit-aligned with the Tier-2 `x86_64` JIT ABI; `ArenaHandle` and `SlotRef` MUST never escape into `SemanticPool` |
 | `AnalUnit` (`8 B`) / `VerifyKey` | `8 B` | `fcu` | Minimal scheduling and memoization unit for single-flight parallel queries and `DepGraph` dependency tracking |
 | `FnVerificationSummary` | `96 B` Pod | `fcu` | Immutable per-function verification certificate containing `summary_hash`, `flags`, `memory_effect`, `stack_bytes`, error/effect rows, and `ExtraSlice`s |
 
@@ -210,7 +210,7 @@ pure comptime fn Identity<T: Type> -> Type { T }
    - Every `TypeRef` equality and hash check MUST include both `core` and `env`; sharing a `core: TermId` never implies full type equality.
    - `OpenInstanceKey` preserves `GlobalRuntimeId` directly inside `core` (maintaining the default-allocator zero-`AllocErr` idiom) while normalizing every non-global runtime dependency in order of first appearance into positional `Hole(0..k, Runtime)`.
 5. **No comptime pointers, zero `SemanticPool` pollution, and three-tier equivalence**:
-   - `ComptimeVm v2` permits only `ComptimeVal` and local `ComptimeSlots` value references (`IMM_SLOT_REF`). It MUST NEVER expose comptime pointer types or pointer operations, and MUST NEVER require runtime `Copy`/`Clone` implementations to mutate a comptime `self` receiver.
+   - `ComptimeVm v2` permits only `ComptimeVal` and local `ComptimeSlots` value references (`IMM_SLOT_REF`). It MUST never expose comptime pointer types or pointer operations, and MUST never require runtime `Copy`/`Clone` implementations to mutate a comptime `self` receiver.
    - All loop-local and intermediate comptime values allocate exclusively inside the reclaimable `ComptimeArena` (zero writes to `SemanticPool` during iteration; only final results cross `freeze_to_term`, followed by O(1) `ComptimeArena::reset()`).
    - Tier 0 (direct `BodyIr` interpreter), Tier 1 (32-bit `ComptimeBc` VM), and Tier 2 (zero-LLVM W^X `x86_64` Baseline + Loop-OSR JIT) MUST satisfy 100% bit-deterministic equivalence: `Tier0 == Tier1 == Tier2`.
 

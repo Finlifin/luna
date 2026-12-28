@@ -118,7 +118,7 @@
 
 1. **有界输出（Bounded Output）**
    面向 Agent 的诊断、大纲、符号搜索、引用查询、宏展开与 IR dump 均支持显式预算上限（`--max-diagnostics`、`--max-items`、`--max-results`、`--max-lines`）。触发截断时必须满足三条不变量：
-   - 显式返回截断标记（`truncated: true`）或明确截断行提示，绝不静默丢弃信息；
+   - 显式返回截断标记（`truncated: true`）或明确截断行提示，不静默丢弃信息；
    - 保留真实的总量统计（如 `error_count`、`warning_count`、`truncated_count`、`total`、`total_items`），避免上层把被裁剪列表误判为全部结果；
    - 在截断之前先完成确定性排序，确保前 `N` 项始终指向最稳定、最具诊断价值的条目，避免数万行原始 IR 或级联诊断淹没上下文窗口。
 
@@ -177,7 +177,7 @@
    - 输出目标流不是终端（`!stdout.is_terminal()` 或 `!stderr.is_terminal()`）。
 2. **`--quiet` 与结构化格式交互**：
    - 在 `--format text` 下，`--quiet` 抑制编译进度、缓存状态与非关键提示，仅保留错误诊断或最终必要结果；
-   - 在 `--format json` / `--format jsonl` 下，`--quiet` 仅影响 `stderr` 上的辅助进度日志，**绝不删减** `stdout` JSON Schema 中定义的必需字段。
+   - 在 `--format json` / `--format jsonl` 下，`--quiet` 仅影响 `stderr` 上的辅助进度日志，**不删减** `stdout` JSON Schema 中定义的必需字段。
 3. **非法格式取值**：向某子命令传入该命令不支持的 `--format` 取值（例如对 `luna outline` 传入 `--format concise`，或对 `luna check` 传入 `--format flurry`）时，参数解析层立即返回退出码 `2` 并在 `stderr` 给出合法取值集合。
 
 ### 2.2 错误码分区与阶段映射
@@ -422,7 +422,7 @@ luna check . --format json --overlay-json - < batch_overlays.json
 #### 路径安全边界与拒绝情形
 
 - 相对 `<target>` 路径按工作区根目录解析并执行词法归一化；
-- **严格拒绝路径逃逸**：若归一化后的目标路径越出工作区根目录（如 `../outside.fl`、指向工作区外的绝对路径），或目标路径为空/指向目录自身，命令立即报错并终止，绝不读取或构造越界文件；
+- **严格拒绝路径逃逸**：若归一化后的目标路径越出工作区根目录（如 `../outside.fl`、指向工作区外的绝对路径），或目标路径为空/指向目录自身，命令立即报错并终止，不读取或构造越界文件；
 - **合法新增虚拟文件**：若 `<target>` 位于工作区根目录之内且对应磁盘路径尚不存在（例如 Agent 试探性新增一个模块文件 `src/new_mod.fl`），覆盖层允许在虚拟视图中创建该文件及其父目录以参与包扫描，同时保证真实磁盘零新增文件；
 - **异常输入拒绝**：`<source>` 文件不可读、非合法 UTF-8 或 `--overlay-json` 结构非法（既非对象也非 `{path, content}` 数组）时返回明确诊断并退出。
 
@@ -430,7 +430,7 @@ luna check . --format json --overlay-json - < batch_overlays.json
 
 | 非法输入场景 | 期望退出码 | 诊断与保护行为 |
 |---|---|---|
-| `--overlay ../outside.fl=a.fl`（路径逃逸） | `1` 或 `2` | 路径归一化校验立即拒绝，绝不访问工作区外路径 |
+| `--overlay ../outside.fl=a.fl`（路径逃逸） | `1` 或 `2` | 路径归一化校验立即拒绝，不访问工作区外路径 |
 | `--overlay a.fl=- --overlay b.fl=-`（重复 `stdin`） | `2` | CLI 参数解析直接拒绝，明确指出单次调用最多一个 `-` 来源 |
 | `--overlay-json - --overlay a.fl=-`（混用双 `stdin`） | `2` | 同上，按统一 `stdin` 消费计数拒绝 |
 | `--overlay src/a.fl=/no/such/file.fl`（源不存在） | `1` | 返回明确 I/O 错误，不创建临时覆盖工作区 |
@@ -445,7 +445,7 @@ luna check . --format json --overlay-json - < batch_overlays.json
    - 未覆盖的源码与包清单通过硬链接或只读副本复用——**刻意不使用符号链接**，以确保包源码目录遍历、模块路径发现与 `canonicalize` 路径归一行为与真实工作区完全一致；
    - 被覆盖的目标路径以真实文件写入临时副本，彻底与原工作区解耦；
    - 诊断渲染与查询输出中的文件路径反向映射回真实工作区相对路径，不向消费端泄露临时目录前缀；
-   - 命令返回前自动清理临时覆盖目录，且上游未改动包与 sysroot 仍正常命中共享 `cache_dir` 中的 `.flimg` 镜像。任何覆盖操作绝不修改真实工作区中的任何文件或时间戳。
+   - 命令返回前自动清理临时覆盖目录，且上游未改动包与 sysroot 仍正常命中共享 `cache_dir` 中的 `.flimg` 镜像。任何覆盖操作不修改真实工作区中的任何文件或时间戳。
 
 ---
 
@@ -864,7 +864,7 @@ luna query <subcommand> [args...] [--format text|json] [--overlay ...]
 
 查询任意表达式、绑定、参数、字段投影或调用点的完整静态类型与 Flurry 语义上下文：
 
-- **双层可信执行策略**：优先对所属包执行 FCU elaboration，从 `Fcu` 读取精确语义（含范式归约、隐式参数、错误行/效应行与分派目标）；若当前文件存在尚未修复的语法或上游错误导致 FCU elaboration 无法完成，则自动降级至 `anar` 的 HIR / 局部类型推断，并通过 `source` 字段明确标识可信度，绝不将近似结果伪装为完整 elaboration 结论。
+- **双层可信执行策略**：优先对所属包执行 FCU elaboration，从 `Fcu` 读取精确语义（含范式归约、隐式参数、错误行/效应行与分派目标）；若当前文件存在尚未修复的语法或上游错误导致 FCU elaboration 无法完成，则自动降级至 `anar` 的 HIR / 局部类型推断，并通过 `source` 字段明确标识可信度，不将近似结果伪装为完整 elaboration 结论。
 - JSON 返回核心字段：
 
   ```json
@@ -1133,7 +1133,7 @@ luna eval <expr> [--pkg <path>] [--comptime|--runtime] [--layout] [--format text
 luna refactor rename <file>:<line>:<col> <new_name> [--dry-run] [--format text|json]
 ```
 
-- **语义精确性**：复用 `anar::WorkspaceAnalyzer` 的完整语义符号表与引用解析，只修改绑定到同一声明身份的标识符，**绝不误伤**不同作用域的同名绑定、字段名冲突、字符串字面量或注释文本。
+- **语义精确性**：复用 `anar::WorkspaceAnalyzer` 的完整语义符号表与引用解析，只修改绑定到同一声明身份的标识符，**不误伤**不同作用域的同名绑定、字段名冲突、字符串字面量或注释文本。
 - **坐标转换**：输入 `<file>:<line>:<col>` 为 1-based，边界层内部转换为 0-based `LspPosition` 执行重命名计算，输出编辑列表中的 `range` 再次统一为 1-based。
 - **前置校验与拒绝规则**：
   1. 校验 `<new_name>` 符合 Flurry 合法标识符词法规则，且不与语言保留关键字冲突（否则以非零退出码拒绝）；
@@ -1176,10 +1176,10 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 ```
 
 - **传输层**：基于 `stdin` / `stdout` 的 **换行分隔 JSON-RPC 2.0（NDJSON）**——每条 JSON-RPC 消息独占一行，以 `\n` 结尾。服务端严格遵循 MCP stdio 传输规范：
-  - **写出侧**：一律严格输出紧凑单行 JSON 加 `\n`，随后立即 `flush`，绝不发送 LSP 的 `Content-Length:` 头部；
+  - **写出侧**：一律严格输出紧凑单行 JSON 加 `\n`，随后立即 `flush`，不发送 LSP 的 `Content-Length:` 头部；
   - **读取侧**：自动跳过纯空白行；可选兼容意外附带 `Content-Length:` 头的客户端，但不会在响应中回显头部；
   - **EOF 处理**：当 `stdin` 到达 EOF 时优雅结束主循环，释放会话资源并以退出码 `0` 退出。
-- **静默 `stdout` 约束**：服务端生命周期内，任何编译器诊断、缓存加载信息、LLVM 提示或内部错误绝不写入 `stdout`，一律重定向或输出至 `stderr`。
+- **静默 `stdout` 约束**：服务端生命周期内，任何编译器诊断、缓存加载信息、LLVM 提示或内部错误不写入 `stdout`，一律重定向或输出至 `stderr`。
 - **协议版本协商**：支持 `"2024-11-05"` 与 `"2025-03-26"`。收到 `initialize` 请求时，若客户端提供的 `protocolVersion` 位于支持集合内则原样回显，否则回落到 `"2024-11-05"`。
 
 #### 握手帧交互示例
@@ -1209,7 +1209,7 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 - **双载荷同步填充**：`tools/call` 的结果同时填充 `content[0].text`（序列化后的 JSON 字符串）与 `structuredContent`（同等结构的 JSON 对象），确保同时兼容仅解析文本块的传统 MCP 客户端与原生读取 `structuredContent` 的新版客户端。
 - **语义失败 vs 协议错误严格分离**：
   - 协议层错误（非法 JSON 帧、未知工具名、缺失必填参数或参数类型错误）返回 JSON-RPC `error` 对象（`-32700` / `-32602` / `-32601`）；
-  - 工具执行产生的业务/语义失败（如代码存在 `E6012` 编译错误、`flurry_test` 存在失败用例、`flurry_eval` 求值失败）通过正常 JSON-RPC `result` 返回，配合 `isError: true` 与载荷内部的 `ok: false` 及完整 `diagnostics` / `cases`，绝不滥用 JSON-RPC 传输层异常吞掉诊断细节。
+  - 工具执行产生的业务/语义失败（如代码存在 `E6012` 编译错误、`flurry_test` 存在失败用例、`flurry_eval` 求值失败）通过正常 JSON-RPC `result` 返回，配合 `isError: true` 与载荷内部的 `ok: false` 及完整 `diagnostics` / `cases`，不滥用 JSON-RPC 传输层异常吞掉诊断细节。
 
 ```json
 <-- {
@@ -1344,7 +1344,7 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 - **热会话状态（`McpSession`）**：常驻持有 `anar::WorkspaceAnalyzer`、`workspace_root`、`sysroot` 与 `cache_dir`。会话首次请求完成 sysroot（`builtin`、`meta`、`build`、`attrs`、`verification`、`std`；参见 [内置包组织](../code-organization/builtin-packages.md)）与工作区包图的加载后，后续重复调用 `flurry_outline`、`flurry_query_*`、`flurry_refactor_rename` 直接命中内存符号索引与增量文档缓冲，免去进程冷启动开销。
 - **磁盘镜像协同**：需要完整 FCU elaboration / verification / codegen 的工具（`flurry_check`、`flurry_inspect_*`、`flurry_test`、`flurry_eval`、`flurry_dump`）直接复用 `cache_dir` 中的零拷贝 `mmap` `.flimg`（FLIM v1）包镜像与增量 CGU/共享库缓存，未改动的上游包与 sysroot 零重编译。
 - **磁盘变更同步与失效**：当 Agent 或外部编辑器直接修改磁盘上的 `.fl` 文件或包清单后，热会话在下次工具请求前按文件修改时间/内容哈希增量刷新 `WorkspaceAnalyzer` 中对应的文档快照，保证长生命周期会话不返回过期索引。
-- **请求级覆盖隔离**：MCP 工具收到 `overlays` 参数时，在 `WorkspaceAnalyzer` 中采用事务式临时覆盖——调用前保存受影响文档原状态，调用结束（含错误提前返回）后立即恢复或关闭临时缓冲，确保一次试探性 `flurry_check(overlays)` 绝不污染后续无覆盖请求。
+- **请求级覆盖隔离**：MCP 工具收到 `overlays` 参数时，在 `WorkspaceAnalyzer` 中采用事务式临时覆盖——调用前保存受影响文档原状态，调用结束（含错误提前返回）后立即恢复或关闭临时缓冲，确保一次试探性 `flurry_check(overlays)` 不污染后续无覆盖请求。
 - **可测试接口**：`McpServer` 同时提供面向生产进程的 `run_stdio()` 与泛型 `run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W)`，便于在单元测试与集成测试中直接以内存缓冲区驱动完整 JSON-RPC 生命周期、错误码路径、overlay 隔离与全部 16 个工具调用。
 
 ---
@@ -1369,7 +1369,7 @@ luna mcp [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>]
 3. **阶段 3 — 深度检视、宏展开、精准 Dump、临时求值与语义重构**
    - 实现 `compiler/luna/src/agent/inspect.rs`，接入 `luna inspect item|verify`、`luna expand`、`luna dump --item|--with-deps|--max-lines`、`luna eval` 与 `luna refactor rename`；
    - 结合 Proposal 0009 的 `fcu_iir::fl3::decode` 反解能力完成 LLVM IR / 汇编的函数级精准切片。
-   - **验收标准**：`inspect verify` 直接反映 `FnVerificationSummary` 与 `E7xxx` 诊断；`eval` 三模式（`--comptime` / `--layout` / `--runtime`）零工作区污染；`refactor rename` 拒绝非法标识符、关键字与只读 sysroot 符号。
+   - **验收标准**：`inspect verify` 直接反映 `FnVerificationSummary` 与 `E7xxx` 诊断；`eval` 三模式（`--comptime` / `--layout` / `--runtime`）零工作区污染；`refactor rename` 拒并非法标识符、关键字与只读 sysroot 符号。
 
 4. **阶段 4 — 原生 `luna mcp` 服务端与常驻缓存**
    - 实现 `compiler/luna/src/mcp/{mod.rs, protocol.rs, tools.rs}`，完成 stdio NDJSON JSON-RPC 2.0 帧处理、协议版本协商、全部 16 个工具注册与 `McpSession` 热缓存；

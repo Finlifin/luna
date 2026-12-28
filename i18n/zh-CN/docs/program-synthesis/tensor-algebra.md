@@ -28,11 +28,11 @@
 
 ### 2. Normal-Form 头不自动展开
 
-依据 Flurry 类型身份与范式规则，`Tensor<T, ...dims>` 作为 normal-form 类型头，**绝不**因函数体实现或类型别名而自动展开等同于标量 `T`。
+依据 Flurry 类型身份与范式规则，`Tensor<T, ...dims>` 作为 normal-form 类型头，不因函数体实现或类型别名而自动展开等同于标量 `T`。
 
 - 零阶张量 `Tensor<T, .dims = []>` 与标量 `T` 在类型系统中属于不同类型；
 - 两者之间始终通过显式、名义化的转换接口衔接（例如 `from_scalar` / `into_scalar` 或显式标量广播协议）；
-- 核心类型系统**绝不**为 `Tensor` 设立“零阶自动退化为标量”的特判相等规则。
+- 核心类型系统不为 `Tensor` 设立“零阶自动退化为标量”的特判相等规则。
 
 ---
 
@@ -69,7 +69,7 @@ $$
 
 ### 早期静态拒绝诊断
 
-任何违反上述静态形状契约的表达式，在构建张量代数 IR 阶段即刻拒绝，**绝不进入**后续融合优化或代码生成阶段。核心错误分类如下：
+任何违反上述静态形状契约的表达式，在构建张量代数 IR 阶段即刻拒绝，**不进入**后续融合优化或代码生成阶段。核心错误分类如下：
 
 | 诊断错误类别 | 典型触发原因 |
 |---|---|
@@ -107,17 +107,17 @@ $$
 
 #### 2. Volatile 与外部内存严格隔离
 
-凡涉及带有 `^attrs.mem.volatile` 标记的存储位置，或指向尚未证明无别名冲突的外部缓冲写回操作时，融合器严禁跨边界重排、合并读取、缓存复写或减少访存次数。
+凡涉及带有 `^attrs.mem.volatile` 标记的存储位置，或指向尚未证明无别名冲突的外部缓冲写回操作时，融合器禁止跨边界重排、合并读取、缓存复写或减少访存次数。
 
 #### 3. 资源、求值次序与安全初始化守恒
 
-消除中间张量缓冲区绝不得跳过源输入表达式的求值次数、参数求值顺序、错误传播路径或 `Once`/`Drop` 资源清理责任；最终结果缓冲的构造必须采用安全初始化模型（例如借助 `MaybeUninit` 逐槽一次性写入，或在融合循环中直接写入已初始化累加器），绝不使用未受检的裸 `undefined` 蒙混过关。
+消除中间张量缓冲区不得跳过源输入表达式的求值次数、参数求值顺序、错误传播路径或 `Once`/`Drop` 资源清理责任；最终结果缓冲的构造必须采用安全初始化模型（例如借助 `MaybeUninit` 逐槽一次性写入，或在融合循环中直接写入已初始化累加器），不使用未受检的裸 `undefined` 蒙混过关。
 
 ---
 
 ## 已验证的代数融合与重写律
 
-以下七条核心重写规则（`TF-R1` .. `TF-R7`）各自绑定显式的形式化前提与结构化证明证书（`TensorJustification`）；只要对应前提无法被静态证实，**严禁应用**该规则：
+以下七条核心重写规则（`TF-R1` .. `TF-R7`）各自绑定显式的形式化前提与结构化证明证书（`TensorJustification`）；只要对应前提无法被静态证实，**禁止应用**该规则：
 
 | 规则编号 | 重写变换 | 形式化前提与语义边界 |
 |---|---|---|
@@ -125,7 +125,7 @@ $$
 | **TF-R2**（`broadcast-map` 融合） | `Map(f, Broadcast(x, T))` $\to$ `Broadcast(Map(f, x), T)` | `f` 必须满足 **P5**（确定性、必终止、无 trap 且无观察到的调用次数副作用），且元素总数满足 $\prod S_x < \prod T$；将计算量从 $\prod T$ 降至 $\prod S_x$，零广播物化 |
 | **TF-R3**（`transpose` 合并与消去） | `Transpose(p2, Transpose(p1, x))` $\to$ `Transpose(p2 ∘ p1, x)`；当 $p = \text{id}$ 时 `Transpose(id, x)` $\to$ `x` | 排列复合 $(p_2 \circ p_1)[i] = p_1[p_2[i]]$ 恒保持同阶双射性质，纯索引步长重映射，零实际数据搬运 |
 | **TF-R4**（`map-reduce` 单遍融合） | `Reduce(op, axis, Map(f, x))` $\to$ `FusedMapReduce(op, axis, f, x)` | `f` 满足 P4+，且严格按原归约轴的递增索引顺序逐元素计算并汇入累加器；**不改变任何归约累加顺序**，因此同时安全适用于精确整数与 IEEE-754 浮点数 |
-| **TF-R5**（`zipmap` 虚拟广播与映射吸收） | `ZipMap(h, Broadcast(a, T), b)` $\to$ 单遍虚拟索引 `ZipMap`；吸收叶侧纯 `Map` | 广播输入仅在输出坐标反向投影时将尺寸为 `1` 或缺失的前导轴映射至索引 `0`，绝不分配任何中间扩展缓冲区 |
+| **TF-R5**（`zipmap` 虚拟广播与映射吸收） | `ZipMap(h, Broadcast(a, T), b)` $\to$ 单遍虚拟索引 `ZipMap`；吸收叶侧纯 `Map` | 广播输入仅在输出坐标反向投影时将尺寸为 `1` 或缺失的前导轴映射至索引 `0`，不分配任何中间扩展缓冲区 |
 | **TF-R6**（`reshape` 合并与恒等消去） | `Reshape(s2, Reshape(s1, x))` $\to$ `Reshape(s2, x)`；当 $\text{shape}(x) = s$ 时 `Reshape(s, x)` $\to$ `x` | 在连续行优先视图下 $\prod S = \prod s_1 = \prod s_2$，底层扁平元素序列严格不变 |
 | **TF-R7**（收缩结合律与分块代价模型） | `MatMul(MatMul(A, B), C)` $\leftrightarrow$ `MatMul(A, MatMul(B, C))`（按乘加量与中间缓冲代价最小化择优）+ 缓存分块计划 `TileConfig` | **严格算术前提**：仅在元素域满足严格结合律与分配律（如精确整数环、定宽回绕整数环，或获显式结合性代数模式授权）时才允许重排括号；**IEEE-754 浮点默认禁止改变收缩结合顺序** |
 
@@ -243,7 +243,7 @@ pub pure comptime fn can_broadcast_tail(src: List<Integer>, dst: List<Integer>) 
 }
 ```
 
-当 `can_broadcast_tail([128, 64], [128, 64])` 求值为 `true` 时，融合器可安全应用 `TF-R5` 的虚拟广播索引，绝不物化中间扩展张量；而 `can_broadcast_tail([32], [128, 64])` 在编译期即返回 `false`。
+当 `can_broadcast_tail([128, 64], [128, 64])` 求值为 `true` 时，融合器可安全应用 `TF-R5` 的虚拟广播索引，不物化中间扩展张量；而 `can_broadcast_tail([32], [128, 64])` 在编译期即返回 `false`。
 
 ### 正例 3：编译期校验转置双射排列与重塑元素总数守恒
 
@@ -297,7 +297,7 @@ pub pure comptime fn can_reshape(src: List<Integer>, dst: List<Integer>) -> bool
 2. 编译器中端的 `tensor_fusion` 首先在设备无关的通用 IR 层完成静态形状校验、纯度门禁检查与代数融合化简；
 3. 随后，宿主侧的 pipeline 回调通过 `meta.compilation.IIR` 受控句柄与 `meta.runtime.invoke` 将融合后的 IR 交付给 Tier 2 `tensor_protocol` 与目标后端，完成硬件专属的指令选择、共享内存分块与设备代码生成。
 
-这种双层解耦确保了编译器的张量代数合成层始终保持硬件无关，绝不与具体 GPU 厂商的驱动或指令集耦合。
+这种双层解耦确保了编译器的张量代数合成层始终保持硬件无关，不与具体 GPU 厂商的驱动或指令集耦合。
 
 ### 负例（禁止误用与编译期拒绝）
 
@@ -308,7 +308,7 @@ pub pure comptime fn can_reshape(src: List<Integer>, dst: List<Integer>) -> bool
 2. **IEEE-754 浮点静默重结合（禁止未经授权触发 `TF-R7`）**：
    对元素类型为 `f32` 或 `f64` 的矩阵链 `(A @ B) @ C`，由于浮点加法与乘法不满足严格结合律（可能引入舍入误差差异，甚至使原本不溢出的中间结果发生上溢或下溢），融合器默认**禁止**将其重排为 `A @ (B @ C)`，必须保留源码括号规定的收缩顺序。
 3. **Volatile 内存读取融合（禁止触发 `TF-R2` 减少访存次数）**：
-   读取带有 `^attrs.mem.volatile` 修饰的硬件映射缓冲属于 **P0**（每次读取本身都是不可消除的外部观察事件）；融合器严禁借助 `TF-R2` 将其外提至广播之前、减少读取次数或消除表面上“重复”的加载操作。
+   读取带有 `^attrs.mem.volatile` 修饰的硬件映射缓冲属于 **P0**（每次读取本身都是不可消除的外部观察事件）；融合器禁止借助 `TF-R2` 将其外提至广播之前、减少读取次数或消除表面上“重复”的加载操作。
 
 ```flurry
 -- 概念反例示意：含 volatile 读的映射不满足 P5，不得通过 TF-R2 合并读取次数
@@ -335,8 +335,8 @@ unsafe fn read_volatile_bias(reg: *u32) -> u32 {
 
 任何 `tensor_fusion` 规则扩展或代价模型调整均须通过以下验收检查：
 
-1. **形状拒绝完备性**：所有六类非法形状（`ShapeMismatch`、`NonPositiveDimension`、`InvalidRank`、`InvalidPermutation`、`ReshapeElementCountMismatch`、`ContractionAxisMismatch`）在 IR 构建阶段即准确诊断，绝不泄漏至优化器或后端；
-2. **浮点位级保真**：在默认 IEEE-754 模式下，`TF-R1` 与 `TF-R4` 产出的结果与未融合基准逐位一致，且 `TF-R7` 绝不静默重排 `f32`/`f64` 矩阵链的括号顺序；
+1. **形状拒绝完备性**：所有六类非法形状（`ShapeMismatch`、`NonPositiveDimension`、`InvalidRank`、`InvalidPermutation`、`ReshapeElementCountMismatch`、`ContractionAxisMismatch`）在 IR 构建阶段即准确诊断，不泄漏至优化器或后端；
+2. **浮点位级保真**：在默认 IEEE-754 模式下，`TF-R1` 与 `TF-R4` 产出的结果与未融合基准逐位一致，且 `TF-R7` 不静默重排 `f32`/`f64` 矩阵链的括号顺序；
 3. **零中间缓冲与安全初始化**：融合生成的循环不分配多余中间张量，也不引入未受检裸 `undefined` 读取；
 4. **`Unknown` 与预算截断安全**：当 `FusionBudget` 设为极小值或输入包含低纯度算子时，始终返回 `FusionOutcome::FallbackBaseline` 并产出合法、与基准完全等价的代码。
 
@@ -345,6 +345,6 @@ unsafe fn read_volatile_bias(reg: *u32) -> u32 {
 | 关联章节 | 负责的语义层 | 与本章 `tensor-algebra.md` 的边界 |
 |---|---|---|
 | [静态形状的张量加法](../comptime/static-shaped-tensors.md) | 编译时静态形状类型构造与普通泛型算法示例 | 本章在其之上定义通用张量代数 DAG IR 与可验证融合重写律 |
-| [运行时纯度](../resource-management/runtime-purity.md) | P0..P5 纯度等级与可观察副作用边界 | 本章消费 P4+ 与 P5 门禁，绝不放宽或自造纯度豁免 |
+| [运行时纯度](../resource-management/runtime-purity.md) | P0..P5 纯度等级与可观察副作用边界 | 本章消费 P4+ 与 P5 门禁，不放宽或自造纯度豁免 |
 | [BitVec 代数](bitvec-algebra.md) | 有限位向量映射、基准降码与反例核验协议 | 本章沿用相同的“基准保底 + 有界核验 + `Unknown` 回退”契约 |
 | [Pipeline Projection](../pipeline-projection/index.md) | 投影声明、受控 IR handle 与宿主后端产物交付 | 本章在设备无关层完成融合，硬件专属调度与驱动由 Tier 2/3 承接 |

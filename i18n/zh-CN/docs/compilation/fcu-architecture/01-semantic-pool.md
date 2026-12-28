@@ -76,7 +76,7 @@
 所有核心句柄均为 `#[repr(transparent)]` 32-bit Pod 整数（`Copy + Eq + Hash + Ord`，无堆分配、无 `Drop`），`ExtraSlice` 与 `TypeRef` 为无填充 `#[repr(C)]` 64-bit Pod 结构体。跨 `semantic_pool`、`body_ir`、`fcu`、`fcu_ptc`、`fcu_tyres`、`comptime_vm`、`fcu_elab`、`fcu_verify` 与 `fcu_iir` 全部直接复用以下规范定义：
 
 ```rust
-/// 驻留于 SemanticPool 的不可变规范类型/值核心句柄（绝不含调用点局部 RuntimeId 或 MetaId）。
+/// 驻留于 SemanticPool 的不可变规范类型/值核心句柄（不含调用点局部 RuntimeId 或 MetaId）。
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermId(pub u32);
@@ -127,7 +127,7 @@ pub struct ExtraSlice {
 }
 
 /// 完整语义类型引用：不可变带洞 core + 引用端运行时替换（8 bytes, Copy）。
-/// `PartialEq`/`Eq`/`Hash` 同时比较 `core` 与 `env`：共享 `core` 绝不意味着完整类型相等！
+/// `PartialEq`/`Eq`/`Hash` 同时比较 `core` 与 `env`：共享 `core` 并不意味着完整类型相等！
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeRef {
@@ -154,7 +154,7 @@ pub enum Sort {
 
 1. **零开销空值契约**：`OptTermId`、`OptSymId`、`OptDeclId` 统一保留 `u32::MAX`（`0xFFFF_FFFF`）作为哨兵空值 `NONE`。由于虚拟地址空间明确保留 `0xFFFF_FFFF` 不予分配，任何合法驻留句柄都不会与 `NONE` 冲突；在 Rust 与 Flurry 侧均保证 `size_of::<OptTermId>() == 4` 且无额外 tag 字节。
 2. **明确区分 `EMPTY = 0` 与 `NONE = u32::MAX`**：
-   - `SymId::EMPTY = SymId(0)` 表示已存在的空字符串 `""`，而 `OptSymId::NONE = OptSymId(u32::MAX)` 表示“缺失符号”（例如无显式 ABI、匿名参数或无名称字段）。二者绝不可混用。
+   - `SymId::EMPTY = SymId(0)` 表示已存在的空字符串 `""`，而 `OptSymId::NONE = OptSymId(u32::MAX)` 表示“缺失符号”（例如无显式 ABI、匿名参数或无名称字段）。二者不可混用。
    - `RuntimeEnvId::EMPTY = RuntimeEnvId(0)` 表示“零洞空替换环境”（闭合类型或仅依赖全局单例的类型），并非缺失或错误状态。
 3. **`ExtraSlice` 的规范空切片不变量**：当 `len == 0` 时，`start` 必须固定为 `0`。该不变量保证了两个空 `ExtraSlice` 的逐字段 `Eq`/`Hash` 恒等，不会因不同的历史游标偏移破坏哈希驻留唯一性。
 4. **`TypeRef` 不可降格为 `TermId` 做类型相等性判定**：凡涉及运行时依赖类型的语义比较、类型检查、单态化键与方法解析，必须传递完整 `TypeRef`（8B）；只有明确只依赖本体形状的查询（例如非值相关大小的布局计算）才允许显式投影 `ty_ref.core`。
@@ -322,7 +322,7 @@ pub fn decode_term_location(&self, id: TermId) -> TermLocation {
 
 ### 2.4 持久化 `1+31` 位置无关句柄与零拷贝 `mmap` 规范化协议
 
-遵循 [`../dod-and-parallelism.md`](../dod-and-parallelism.md)（§一.1 与 §二），落盘 `.flimg` 文件中**绝不出现**进程内线程号 `lane`、分块分配次序或临时 `DeclId`，而是使用 **`1+31` 位置无关句柄**（`DiskTermId`、`DiskDeclId`、`DiskSymId`、`DiskRuntimeEnvId`）：
+遵循 [`../dod-and-parallelism.md`](../dod-and-parallelism.md)（§一.1 与 §二），落盘 `.flimg` 文件中**不出现**进程内线程号 `lane`、分块分配次序或临时 `DeclId`，而是使用 **`1+31` 位置无关句柄**（`DiskTermId`、`DiskDeclId`、`DiskSymId`、`DiskRuntimeEnvId`）：
 
 ```text
 31  30                                                0
@@ -373,14 +373,14 @@ pub fn resolve_disk_term(&self, img: &MountedImage, raw: DiskTermId) -> TermId {
 当工作线程动态 `intern(key)` 遇到一个引用上游包 `P`（已挂载为 `mmap` 镜像）的项、且在动态 `Shard` 表未命中时：
 - 根据 `key` 中引用声明/子项的最大单调区间宿主 `owner_img`（利用镜像单调递增且互不相交的 `[decl_base, decl_end)` 区间做 **O(log M)** 二分，以及子 `TermId` 的 64K 目录 **O(1)** 定位），在 `owner_img` 的**只读静态 `mmap` SwissTable** 上用确定性 `stable_hash64` 做一次 SIMD 控制字节探测；
 - 若命中，直接返回该 `mmap` 的 `TermId(owner_img.term_base + (idx - 64))`，无需将 `owner_img` 全部条目预热到内存哈希表中！
-- 若未命中（说明这是一个下游首次构造、引用了上游声明的新组合，例如下游首次构造 `Vec<UpstreamType, ...>`），则走常规本地分片写入，新项落入当前可写 `PoolLocal` 空间，绝不修改只读镜像。
+- 若未命中（说明这是一个下游首次构造、引用了上游声明的新组合，例如下游首次构造 `Vec<UpstreamType, ...>`），则走常规本地分片写入，新项落入当前可写 `PoolLocal` 空间，不修改只读镜像。
 
 #### 内存安全与防 `SIGBUS` 契约
 
 由此同时达成三项硬性系统保证：
 1. **冷启动零解码、按页调入（Demand Paging）**：未触及的上游声明与类型甚至不会触发缺页异常进入 RSS。
 2. **全局任意 `TermId` 严格规范唯一（`a == b` O(1) 结构相等）**：无论项来自预驻留表、上游镜像的结构前缀、上游镜像的锚定段，还是本轮动态驻留，其全局 `TermId` 唯一且一致。
-3. **杜绝 `SIGBUS` UB**：所有 `.flimg` 映射严格采用只读 `PROT_READ` 私有/共享不可变映射；写入新镜像时始终写入同目录临时文件、落盘 `fsync` 后以内容寻址 `<hash>.flimg` 执行原子 `rename`，**永不对已存在镜像做原地 `truncate` 或原地覆写**，彻底消除多进程并发读写导致的 `SIGBUS` 未定义行为。
+3. **杜绝 `SIGBUS` UB**：所有 `.flimg` 映射严格采用只读 `PROT_READ` 私有/共享不可变映射；写入新镜像时始终写入同目录临时文件、落盘 `fsync` 后以内容寻址 `<hash>.flimg` 执行原子 `rename`，**不对已存在镜像做原地 `truncate` 或原地覆写**，彻底消除多进程并发读写导致的 `SIGBUS` 未定义行为。
 
 #### 2.4.1 多包 DAG 挂载实例与拒绝边界
 
@@ -393,7 +393,7 @@ pub fn resolve_disk_term(&self, img: &MountedImage, raw: DiskTermId) -> TermId {
 | 3 | `json_kit` | `64..490`（426 项） | `490..9500`（9,010 项） | `[0x8000_4A80, 0x8000_6F5C)` | `< 0.08 ms` / 零拷贝热区 |
 | 4 | `app`（当前编译） | 动态写入本地 16K Slab | 动态写入本地 16K Slab | `0x0000_0040..` 本地可写区 | 仅分析脏文件 |
 
-当镜像加载器遇到以下任意非法或陈旧情况时，**必须直接拒绝挂载**并向上游驱动返回明确的镜像失效原因（触发干净重编，绝不静默容忍或部分加载）：
+当镜像加载器遇到以下任意非法或陈旧情况时，**必须直接拒绝挂载**并向上游驱动返回明确的镜像失效原因（触发干净重编，不静默容忍或部分加载）：
 1. **魔数或格式版本不匹配**：非 `.flimg` v5 / FLIM v8 镜像（例如旧 8+24 镜像或缺少收集位图校验的旧版本）。
 2. **上游导入哈希失配**：`ImportTable` 中记录的 128-bit 上游包内容哈希与当前已挂载上游镜像不一致。
 3. **拓扑序违例或越界引用**：`[64..structural_end)` 中某项引用了索引 `>= 自身索引` 的本地项（破坏单遍前向规范化前提），或 `ImportTable` 下标越界。
@@ -472,7 +472,7 @@ pub struct ExtraChunk {
 /// 每线程私有存储：读侧目录与写侧游标分置不同缓存行。
 #[repr(C, align(64))]
 pub struct PoolLocal {
-    // --- 跨线程只读区（仅通过 Acquire 加载块指针，永不释放旧块直至 SemanticPool::drop）---
+    // --- 跨线程只读区（仅通过 Acquire 加载块指针，不释放旧块直至 SemanticPool::drop）---
     term_chunks: Box<[AtomicPtr<TermChunk>; MAX_TERM_CHUNKS]>,
     extra_chunks: Box<[AtomicPtr<ExtraChunk>; MAX_EXTRA_CHUNKS]>,
     /// 超过 64 KiB（> 16,384 u32）的超大不可变负载专用表（极少数大常量数组/长字符串）。
@@ -503,7 +503,7 @@ struct PoolLocalCursor {
 
 对比旧 AoS（结构体数组）布局，把 `TermChunk` 拆为 `tags`、`data`、`hashes` 三条独立并行数组，直接改变了 L1d 缓存密度：
 - **单 `Sort` / 标签分派**：`pool.tag(id)` 与 `pool.sort(id)` 仅触碰 `tags` 列，单条 64B 缓存行可容纳 **64 个相邻 `Term` 的标签**，完全不把 8B `hash` 和 4B `data` 拉入 L1d。
-- **结构匹配与子节点访问**：`pool.data(id)` 仅在标签匹配后按需读取，单条 64B 缓存行容纳 **16 个内联负载**；而 8B `hashes` 独立占据后续 32 KiB 空间，只有在 `intern_term` 计算父节点哈希或增量指纹计算时才会被触及，绝不污染类型检查与匹配热路径的缓存行。
+- **结构匹配与子节点访问**：`pool.data(id)` 仅在标签匹配后按需读取，单条 64B 缓存行容纳 **16 个内联负载**；而 8B `hashes` 独立占据后续 32 KiB 空间，只有在 `intern_term` 计算父节点哈希或增量指纹计算时才会被触及，不污染类型检查与匹配热路径的缓存行。
 - **读写缓存行物理隔离**：`write: CachePadded<UnsafeCell<PoolLocalCursor>>` 与所有只读 `AtomicPtr` 目录严格分置不同 64B 缓存行，确保写线程递增 `term_len`/`extra_len` 时不会使其他核上正在读 `term_chunks` 的缓存行失效（避免 MESI 乒乓）。
 
 **连续切片与零 UAF 安全证明（Rust 内存模型 / Miri-Sound）**：
@@ -513,7 +513,7 @@ struct PoolLocalCursor {
    - **唯一写者**：仅归属线程 `tid` 向 `PoolLocal[tid]` 追加写入（由 `PerThread<'fcu>` 独占 `&mut` 语义保证，不存在两个线程对同一 `UnsafeCell` 的并发写）。
    - **块发布顺序**：分配新块时，写线程先完成块零初始化，再通过 `chunk_slot.store(ptr, Ordering::Release)` 发布指针。
    - **项发布顺序**：写线程将 `tags`/`data`/`hashes`/`extra` 写完后，通过 `Shard` 槽位 `entry.value.store(id, Ordering::Release)`（或扩容时新表 `table.store(new_ptr, Ordering::Release)`）对外可见；在 `id` 发布之前，其他线程不可能获知该 `id`。
-   - **读侧获取顺序**：任意读线程通过 `Shard` 查表或通过同步边（例如 `UnitSlot` 的 `Acquire`）拿到有效 `TermId` 后，按 `Acquire` 路径加载块指针并只读解引用对应下标；由于 `Release` 写先于 `Acquire` 读构成严格 Happens-Before，且已发布槽位在 `SemanticPool` 整个生命周期内**永不修改、永不重分配、永不搬移**，所有并发读均属于合法的共享不可变读。
+   - **读侧获取顺序**：任意读线程通过 `Shard` 查表或通过同步边（例如 `UnitSlot` 的 `Acquire`）拿到有效 `TermId` 后，按 `Acquire` 路径加载块指针并只读解引用对应下标；由于 `Release` 写先于 `Acquire` 读构成严格 Happens-Before，且已发布槽位在 `SemanticPool` 整个生命周期内**不修改、不重分配、不搬移**，所有并发读均属于合法的共享不可变读。
    - **统一回收屏障**：仅当整个 `SemanticPool` 拥有独占 `&mut self`（`Drop` 或静默 GC 点，此时所有工作线程已汇合，无任何借用存活）时才统一释放所有块。
    - **结论**：在 C++20/Rust 原子内存模型与 Miri Stacked/Tree Borrows 下严格满足 **零数据竞争、零悬空指针、零读写锁、零全局 `malloc` 竞争**。
 
@@ -600,8 +600,8 @@ struct ShardWriteState {
 #### 确定性 `stable_hash64` 组合规则与 `intern_term` 参考实现骨架
 
 为确保内存分片表与磁盘只读 `.flimg` 静态 SwissTable 使用**完全相同的 64-bit 哈希值**，`stable_hash64(key)` 严格遵循两条构造规则：
-1. **域分离与零运行期 ID 混入**：哈希输入流依次喂入 `(RawTag(u8), 固定标量字段, 规范声明/符号稳定哈希, pool.stable_hash(child_i)...)`，**严禁**喂入子项的运行期 `TermId.0`（因为动态分配项的 `TermId.0` 取决于线程分块顺序）或内存地址；
-2. **O(arity) 常量深哈希**：由于每个子项在写入 `TermChunk.hashes`（或 `.flimg` 哈希列）时已预存自身的 `stable_hash64`，父节点仅做 O(子项个数) 次 8 字节读取与 `xxh3_64` 混合，永不递归重算整棵子树。
+1. **域分离与零运行期 ID 混入**：哈希输入流依次喂入 `(RawTag(u8), 固定标量字段, 规范声明/符号稳定哈希, pool.stable_hash(child_i)...)`，**禁止**喂入子项的运行期 `TermId.0`（因为动态分配项的 `TermId.0` 取决于线程分块顺序）或内存地址；
+2. **O(arity) 常量深哈希**：由于每个子项在写入 `TermChunk.hashes`（或 `.flimg` 哈希列）时已预存自身的 `stable_hash64`，父节点仅做 O(子项个数) 次 8 字节读取与 `xxh3_64` 混合，不递归重算整棵子树。
 
 ```rust
 pub fn intern_term(&self, tid: ThreadId, key: &TermKey<'_>) -> TermId {
@@ -649,7 +649,7 @@ pub fn intern_term(&self, tid: ThreadId, key: &TermKey<'_>) -> TermId {
 
 #### 并发安全性与内存界证明
 
-- **为何不出现并发重复插入**：所有写入同一 `shard_idx` 的线程被 `shard.mutate` 串行化，且持锁后必然重载最新 `table` 执行二次探测。如果线程 A 与线程 B 同时对相同的 `key` 在无锁读路径未命中，先获锁的线程 A 会插入 `new_id` 并释放锁；后获锁的线程 B 在二次探测时必定看到线程 A 写入的 `new_id` 并直接返回，绝不会向 `PoolLocal[B]` 重复追加。
+- **为何不出现并发重复插入**：所有写入同一 `shard_idx` 的线程被 `shard.mutate` 串行化，且持锁后必然重载最新 `table` 执行二次探测。如果线程 A 与线程 B 同时对相同的 `key` 在无锁读路径未命中，先获锁的线程 A 会插入 `new_id` 并释放锁；后获锁的线程 B 在二次探测时必定看到线程 A 写入的 `new_id` 并直接返回，不会向 `PoolLocal[B]` 重复追加。
 - **为何读线程在并发扩容时无 UAF**：扩容不会释放旧 `ShardTable`，而是将其指针推入 `retired` 保留至 `SemanticPool::drop`（或全局静默检查点）。仍在旧表上执行线性探测的读线程要么命中已有项，要么读到空槽进入步骤 5 持锁重载新表——两种结果都 100% 安全且最终一致。
 - **退役表内存上界**：因为每次扩容按 `2x` 翻倍，所有历史退役表容量之和构成严格几何级数 `cap/2 + cap/4 + ... + 256 < cap`，总额外内存严格 `< 1.0x` 当前活跃表大小（在 `complex/flurry` 全程序基准下总计 `<= 4 MiB`），换来了零 epoch-reclamation（EBR）开销与零读侧原子写。
 
@@ -666,11 +666,11 @@ pub fn intern_term(&self, tid: ThreadId, key: &TermKey<'_>) -> TermId {
 | `t4` | 将 `T_old` 压入 `state.retired`，执行 `shard.table.store(T_new, Release)` 并解锁 | 抢占获取 `shard.mutate.lock()` | `Release` 发布 `T_new` 及其内全部 `id1` 数据 |
 | `t5` | 返回 `id1` | 重新加载 `table = shard.table.load(Acquire)` 看到 `T_new`，二次探测立即命中 `id1`，解锁返回 `id1` | T1 与 T2 返回完全相同的 `id1`；`PoolLocal[T2]` 零冗余写入 |
 
-如果另一读线程 T3 在 `t0` 加载了 `T_old` 并一直延迟到 `t5` 才完成读探测：因为 `T_old` 被保留在 `retired` 中直至 `SemanticPool::drop`，T3 的读解引用绝无 UAF；它要么在 `T_old` 命中一个早已存在的旧项，要么在 `T_old` 遇到空槽转入慢路径获取锁后在 `T_new` 命中 `id1`。
+如果另一读线程 T3 在 `t0` 加载了 `T_old` 并一直延迟到 `t5` 才完成读探测：因为 `T_old` 被保留在 `retired` 中直至 `SemanticPool::drop`，T3 的读解引用不会发生 UAF；它要么在 `T_old` 命中一个早已存在的旧项，要么在 `T_old` 遇到空槽转入慢路径获取锁后在 `T_new` 命中 `id1`。
 
 ### 3.4 确定性 S-Expression `Display` 适配器（符合 `AGENTS.md` §5）
 
-所有句柄仅携带上下文适配器格式化，输出为标准 Lisp 风格 S-expression，**绝不输出 `tid`/`lane`、哈希值或内存地址**，保证单线程与多线程输出逐字节一致：
+所有句柄仅携带上下文适配器格式化，输出为标准 Lisp 风格 S-expression，**不输出 `tid`/`lane`、哈希值或内存地址**，保证单线程与多线程输出逐字节一致：
 
 ```rust
 pub struct TermDisplay<'a>(pub &'a SemanticPool, pub TermId);
@@ -692,7 +692,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 
 #### 3.4.1 规范 S-Expression 输出格式矩阵
 
-| 语义节点类别 | 规范 S-Expression 格式示例 | 严禁出现的非确定性字段 |
+| 语义节点类别 | 规范 S-Expression 格式示例 | 禁止出现的非确定性字段 |
 |---|---|---|
 | 基础原语 / 位向量 | `(primitive u8)`、`(bitvec 32)` | 内存地址、原始 `TermId` 数字 |
 | 名义类型 | `(nominal (head (decl 412)) (arguments (primitive u8)))` | `lane` 编号、分块索引 |
@@ -707,7 +707,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 ## 4. 全部 62 种 `nir::Term` 变体的完整 SoA 编码表
 
 > **严格遵守 `AGENTS.md` §5 语义禁令**：
-> 1. **零特判原则**：`Tuple` 与 `meta.List<Type>` **绝不**拥有专用 `RawTag`、专用参数槽或特殊展开规则！`Tuple<...Es: meta.List<Type>>` 与所有用户定义的 normal-form 类型一样，统一编码为 `RawTag::NormalFormType { head: TupleDeclId, args: [ValNominal { ty: NormalFormType(ListDeclId, [TYPE]), variant: NONE, fields: [...] }] }`，normal-form 头永不展开。
+> 1. **零特判原则**：`Tuple` 与 `meta.List<Type>` 不拥有专用 `RawTag`、专用参数槽或特殊展开规则！`Tuple<...Es: meta.List<Type>>` 与所有用户定义的 normal-form 类型一样，统一编码为 `RawTag::NormalFormType { head: TupleDeclId, args: [ValNominal { ty: NormalFormType(ListDeclId, [TYPE]), variant: NONE, fields: [...] }] }`，normal-form 头不展开。
 > 2. **禁止调用点 `RuntimeId` 入池**：旧 `Term::Runtime(RuntimeId)` 被拆分为规范全局单例 `RawTag::RuntimeGlobal(GlobalRuntimeId)` 与抽象模板洞 `RawTag::Hole(index, Runtime)`（具体局部绑定移至 `TypeRef.env: RuntimeEnvId`）。
 > 3. **安全零拷贝**：`RawTag(u8)` 仅使用 `0..=71`（72 个标签，184 个编码保留），所有 `extra` 字段均为无填充 little-endian `u32`。
 
@@ -720,7 +720,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 1a | `Primitive(Type..F64)` (30 种) | `0` `Primitive` | `prim_id: u32 (0..29)` | `0` | 全部预驻留于 `TermId(0..30)` |
 | 1b | `Primitive(BitVec(w))` | `1` `PrimitiveBitVec` | `width: u32` | `0` | `w ∈ {1,8,16,32,64}` 预驻留于 `35..39` |
 | 17-21 | `ClosureContextType` / `EffectRowType` / `ErrorRowType` / `ReachabilityType` / `AnyType` | `2` `DomainMarker` | `kind: u32 (0..4)` | `0` | 预驻留于 `TermId(30..35)` |
-| 33 | `Optional(Box<Term>)` | `3` `Optional` | `inner: TermId` | `0` | 单层可观测，绝不扁平化 |
+| 33 | `Optional(Box<Term>)` | `3` `Optional` | `inner: TermId` | `0` | 单层可观测，不扁平化 |
 | 34 | `Pointer(Box<Term>)` | `4` `Pointer` | `inner: TermId` | `0` | `Pointer(U8/Void)` 预驻留 |
 | 35 | `Lift(Box<Term>)` | `5` `Lift` | `inner: TermId` | `0` | 运行时依赖域包装 |
 | 36 | `ComptimeFunction(Box<Term>)` | `6` `ComptimeFunction` | `inner: TermId` | `0` | `inner` 必为 `Function` |
@@ -730,7 +730,7 @@ pub struct RuntimeEnvDisplay<'a>(pub &'a SemanticPool, pub RuntimeEnvId);
 | 14a | `Nominal { decl, args: [] }` | `11` `NominalNullary` | `decl: DeclId` | `0` | **高频零 extra 快路径**（`Layout`/`AllocErr` 等） |
 | 14b | `Nominal { decl, args }` (`len>0`) | `12` `Nominal` | `extra_idx` | `[decl: DeclId, len: u32, args: TermId[len]]` | 结构体/枚举/Newtype 通用实例化 |
 | 15a | `TraitObject { iface, args: [] }` | `13` `TraitObjNullary` | `interface: DeclId` | `0` | `dyn Trait` 零参数快路径 |
-| 15b | `TraitObject { iface, args }` | `14` `TraitObj` | `extra_idx` | `[interface: DeclId, len: u32, args: TermId[len]]` | 永不展开，固定 2-word 表示 |
+| 15b | `TraitObject { iface, args }` | `14` `TraitObj` | `extra_idx` | `[interface: DeclId, len: u32, args: TermId[len]]` | 不展开，固定 2-word 表示 |
 | 16a | `NormalForm { head, Type, args }` | `15` `NormalFormType` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | **通用 NF 头（含 `Tuple`/`List`/`Array` 及用户 NF）** |
 | 16b | `NormalForm { head, ComptimeValue, args }` | `16` `NormalFormValue` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
 | 16c | `NormalForm { head, Runtime, args }` | `17` `NormalFormRuntime` | `extra_idx` | `[head: DeclId, len: u32, args: TermId[len]]` | 头不展开 |
@@ -810,34 +810,34 @@ extra 布局（RawTag::Function）:
    - 没有显式 ABI 且没有收集入口（亦无 C 省略号）时，**完全省略尾部**，零额外空间开销。
    - 仅有显式 ABI 且无收集入口与 C 省略号时，尾部只包含 `abi: SymId` 一个字。
    - 只有收集入口（或 C 省略号）而无显式 ABI 时，`abi` 槽位固定写入 `SymId.empty`（`SymId(0)`）。
-   - 镜像挂载/重定位阶段对尾部的符号重定位**仅处理 `abi` 符号**，绝不把位图字或 `flags` 误当作 `DiskSymId` 重定位。
+   - 镜像挂载/重定位阶段对尾部的符号重定位**仅处理 `abi` 符号**，不把位图字或 `flags` 误当作 `DiskSymId` 重定位。
 2. **位图与 `flags` 形状校验（构造与挂载完全一致）**：
    - 尾部包含位图或 C 省略号时，最后一个 `u32` 为 `flags`：第 0 位（`flags & 1`）表示是否存在 C 省略号，第 1 位（`flags & 2`）表示是否存在收集位图；**两位互相独立**（可单独为 C 省略号、单独为收集位图、或同时启用）。
    - 当第 1 位置位时，收集位图紧接在 `abi` 之后、`flags` 之前，占 `ceil(param_len / 32)` 个标量 `u32` 字；第 `i` 个形参（`0 <= i < param_len`）对应第 `i / 32` 个字中的第 `i % 32` 位。
-   - **严格拒绝非规范位图**：禁止空位图（即 `flags` 声明存在位图但所有位全为 `0`），并禁止索引 `>= param_len` 的高位填充位置 `1`。构造期 `intern_term` 与 `.flimg` 挂载校验必须执行**完全相同的形状检查**；旧版不兼容镜像（FLIM v8 之前）必须拒绝加载并触发重新构建。
+   - **严格拒并非规范位图**：禁止空位图（即 `flags` 声明存在位图但所有位全为 `0`），并禁止索引 `>= param_len` 的高位填充位置 `1`。构造期 `intern_term` 与 `.flimg` 挂载校验必须执行**完全相同的形状检查**；旧版不兼容镜像（FLIM v8 之前）必须拒绝加载并触发重新构建。
 3. **Flurry 收集形参与 C 省略号的语义边界**：
    - Flurry 收集形参（如 `...Es: meta.List<Type>`）保留完整的形参域与 `Sort` 槽位（计入 `param_len`、`param_tys` 与 `packed_sorts`），并在位图中置对应位；C 省略号（`...`）不占用固定形参槽位（不计入 `param_len`），仅由 `flags` 第 0 位表达。
    - 类型实例化（`instantiate` / 替换）**保留所有收集位**，不会因替换类型参数而抹去某形参的收集属性。
    - 调用点依据实例化后的形参域动态选择位置收集入口或属性收集入口；函数签名本身**不预先规定属性入口的顺序**。
    - **普通函数 vs NF 头的调用分派差异**：对普通函数，尖括号应用（`<...>`）只绑定声明子句（`where` 子句参数），圆括号调用（`(...)`）再处理位置输入；对 NF 头（`NormalFormFunction`），尖括号应用（`<...>`）直接提供位置形参。
-   - **常量绑定 NF 头保留签名**：由常量绑定提供的 NF 头（例如 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`）同样完整保留其声明签名，挂载 `.flimg` 时按该声明签名识别收集入口，绝不依赖名称硬编码。
+   - **常量绑定 NF 头保留签名**：由常量绑定提供的 NF 头（例如 `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`）同样完整保留其声明签名，挂载 `.flimg` 时按该声明签名识别收集入口，不依赖名称硬编码。
 
 #### 4.1.2 关键标签族的规范化不变量与边界条件
 
-除上述函数签名规则外，其余关键标签族在 `intern_term` 构造期必须严格维护以下规范化不变量，确保结构相等与语义不变量永不漂移：
+除上述函数签名规则外，其余关键标签族在 `intern_term` 构造期必须严格维护以下规范化不变量，确保结构相等与语义不变量保持稳定：
 
 - **单目类型包装与互斥校验（标签 `3..=9`）**：
-  - `Optional(inner)` 保持单层可观测性，`??T` 编码为 `Optional(Optional(T))`，绝不自动扁平化为 `?T`。
-  - `ComptimeFunction(inner)` 要求 `inner` 必为 `RawTag::Function`；`UnsafeFunction` 与 `PureFunction` 互斥，绝不允许二者嵌套组合。
+  - `Optional(inner)` 保持单层可观测性，`??T` 编码为 `Optional(Optional(T))`，不自动扁平化为 `?T`。
+  - `ComptimeFunction(inner)` 要求 `inner` 必为 `RawTag::Function`；`UnsafeFunction` 与 `PureFunction` 互斥，不允许二者嵌套组合。
 - **错误行与效应行严格分离（标签 `19`、`20`、`21`）**：
   - `ErrorResult { errors, result }` 在构造期立即展开嵌套 `ErrorResult`、去除重复错误类型并按规范声明/结构顺序排序；若归一化后错误集为空（`err_len == 0`），直接退化返回 `result`，不构造空错误行节点。
   - `DeferredErrorResult { errors_list, result }` 用于编译期错误行尚未闭合（如依赖类型参数或 `DecideAllocErr` 残余）的情形；其中已确定的已知错误层必须外提至外层 `ErrorResult`。
-  - `Computation { effects, result }` **严禁**像错误行一样随意排序或无证据去重，必须保留 handler 嵌套的精确操作层次顺序，因为代数效应处理器的求值顺序与状态语义对层次敏感。
+  - `Computation { effects, result }` **禁止**像错误行一样随意排序或无证据去重，必须保留 handler 嵌套的精确操作层次顺序，因为代数效应处理器的求值顺序与状态语义对层次敏感。
 - **投影与关联成员（标签 `27..=32`）**：
   - `FieldType { subject, field }` 在 `subject` 为闭合 `Record` 且 `field` 为 `ValSymbol` 时立即归约为对应字段类型，仅在残余未闭合时保留节点。
-  - `AssociatedType`、`AssociatedValue`、`AssociatedTypeCall` 与 `ValMethod` 均只记录“接口 + 成员 + 主题 + 参数”的查询身份，绝不把当前上下文选中的具体 `impl` 块写入规范类型核心，以保持一致性（coherence）与跨单元复用。
+  - `AssociatedType`、`AssociatedValue`、`AssociatedTypeCall` 与 `ValMethod` 均只记录“接口 + 成员 + 主题 + 参数”的查询身份，不把当前上下文选中的具体 `impl` 块写入规范类型核心，以保持一致性（coherence）与跨单元复用。
 - **数值与常量值规范化（标签 `45..=65`）**：
-  - 整数值只要落在 `i32::MIN..=i32::MAX` 范围内，**强制**编码为 `ValIntI32`（零 `extra`），绝不允许用单 limb 的 `ValIntBig` 表示小整数；`ValIntBig` 必须使用小端基 2³²、剥离全部高位零 limb、且 `0` 恒为正（实际上 `0` 已落入 `TermId::VAL_INT_0` 预驻留槽）。
+  - 整数值只要落在 `i32::MIN..=i32::MAX` 范围内，**强制**编码为 `ValIntI32`（零 `extra`），不允许用单 limb 的 `ValIntBig` 表示小整数；`ValIntBig` 必须使用小端基 2³²、剥离全部高位零 limb、且 `0` 恒为正（实际上 `0` 已落入 `TermId::VAL_INT_0` 预驻留槽）。
   - `ValFloat16`、`ValBFloat16`、`ValFloat32`、`ValFloat64` 按精确 IEEE 754 位模式驻留（区隔 `-0.0` 与 `+0.0` 及不同 NaN payload 的比特保真）；`ValDecimal` 同时保留 `-0.0` 符号位（`b31`）与精确十进制指数符号（`b30`）。
   - `ValBitVec` 在驻留前强制将超出 `width` 的高位填充位清零，避免脏高位破坏哈希与相等判断。
   - `ValListConcat` 在所有片段均已闭合为 `ValNominal` 列表值时立即归一化合并为单一 `ValNominal`。
@@ -877,7 +877,7 @@ effect metric(name: str, delta: u64) -> void;
 -- 错误行在 SemanticPool 构造期自动扁平化、去重并按规范序排序：
 --   ![IoErr, DecodeErr] (!IoErr u64)  ==>  ErrorResult { errors: [DecodeErr, IoErr], result: u64 }
 --   ![] u64                           ==>  直接退化为预驻留 U64（不产生空 ErrorResult）
--- 代数效应行严格保留 handler 层次顺序，绝不排序或无证据去重：
+-- 代数效应行严格保留 handler 层次顺序，不排序或无证据去重：
 --   #log #metric u64  与  #metric #log u64  驻留为两个不同的 Computation TermId！
 fn read_and_decode() -> #log #metric ![IoErr, DecodeErr] u64 {
     log("start")#;
@@ -887,7 +887,7 @@ fn read_and_decode() -> #log #metric ![IoErr, DecodeErr] u64 {
 ```
 
 **示例 3 — 数值边界规范化（`ValIntI32` / `ValIntBig` / `ValDecimal` / `ValBitVec`）**：
-- 整数 `42` → 强制 `RawTag::ValIntI32`（`data = 42`，零 `extra`）；整数 `2^32` → `RawTag::ValIntBig`，`extra = [0x0000_0002, 0x0000_0000, 0x0000_0001]`（`sign_len`: 非负 + 2 个小端 limb；绝不允许末尾出现冗余零 limb `[..., 0]`）。
+- 整数 `42` → 强制 `RawTag::ValIntI32`（`data = 42`，零 `extra`）；整数 `2^32` → `RawTag::ValIntBig`，`extra = [0x0000_0002, 0x0000_0000, 0x0000_0001]`（`sign_len`: 非负 + 2 个小端 limb；不允许末尾出现冗余零 limb `[..., 0]`）。
 - 十进制 `-0.0` → `RawTag::ValDecimal`，`digits = SymId("0")`，`flags_exp_len` 置 `bit31 = 1`（保负零符号），与 `+0.0` 拥有不同哈希与 `TermId`。
 - 5 位位向量 `bv5(0b1_0101)` → `RawTag::ValBitVec`，`extra = [5, 0x0000_0015]`；若输入脏高位 `0xFFFF_FF15`，构造器在哈希计算前强制执行 `& ((1u32 << 5) - 1)` 掩码清零，保证规范唯一。
 
@@ -937,7 +937,7 @@ pure comptime fn TaggedRow<...Fields: meta.List<Type>> -> Type {
 --    => NormalFormType { head: DeclId(builtin.Tuple), args: [ValNominal(meta.List<Type>, [I32, BOOL])] }
 -- 2. TaggedRow<i32, bool>
 --    => NormalFormType { head: DeclId(TaggedRow), args: [ValNominal(meta.List<Type>, [I32, BOOL])] }
--- 两者具有不同 head，NF 头永不展开，因此 TaggedRow<i32, bool> != Tuple<i32, bool>！
+-- 两者具有不同 head，NF 头不展开，因此 TaggedRow<i32, bool> != Tuple<i32, bool>！
 -- 已有完整参数列表时优先具名赋值 Tuple<.Es = Fields>，避免多余的展开再收集。
 ```
 
@@ -975,7 +975,7 @@ pub struct RuntimeAtom {
 | `0` | `Global` | `GlobalRuntimeId` / `0` | 规范全局单例（如 `std.mem.DefaultAllocator.default` 或模块 `static`）；在大多数场景下直接以 `RawTag::RuntimeGlobal` 嵌入 `core`，仅当作为实参填入带 `Hole` 的复用模板 `core` 时出现在 `env` 中 |
 | `1` | `Rigid` | `DeclId` / `0` | 当前泛型定义体的刚性 `quote` 运行时依赖形参（定义侧不可被具体值替换） |
 | `2` | `Bound` | `depth` / `param_index` | 函数签名望远镜（telescope）内部被外层 `Function` 绑定的 `quote` 形参 |
-| `3` | `Local` | `owner_unit_or_instance` / `local_slot` | 函数体内部局部绑定或局部默认表达式对应的运行时对象身份，绝不允许进入 `TermId` core |
+| `3` | `Local` | `owner_unit_or_instance` / `local_slot` | 函数体内部局部绑定或局部默认表达式对应的运行时对象身份，不允许进入 `TermId` core |
 | `4` | `Field` | `base_hole_or_atom_idx` / `field_index` | 对同一 `env` 中前置原子项执行字段地址投影得到的子对象身份，要求严格引用同 `env` 内更小索引以防环 |
 
 #### 核心语义规则与工程收益
@@ -989,13 +989,13 @@ pub struct RuntimeAtom {
     - `first_vec`：`env = env_pool.intern([RuntimeAtom::Local(fn_a, slot_arena1)])` → `RuntimeEnvId(101)`
     - `second_vec`：`env = env_pool.intern([RuntimeAtom::Local(fn_a, slot_arena2)])` → `RuntimeEnvId(102)`
   - **结构相等判定**：
-    - `first_vec == second_vec` 即 `(first_vec.core == second_vec.core) && (first_vec.env == second_vec.env)` → **`false`**（即使 `core` 完全相同，也绝不误判为同一类型！）。
+    - `first_vec == second_vec` 即 `(first_vec.core == second_vec.core) && (first_vec.env == second_vec.env)` → **`false`**（即使 `core` 完全相同，也不误判为同一类型！）。
     - 同函数内两个引用同一 `arena1` 的 `Vec<u8, .A = Arena, .allocator = arena1.ref>` 具有相同 `core` 与相同 `RuntimeEnvId(101)` → **单条 64-bit 比较 `true`**！
-    - `first_vec != other`（结构不等）**绝不直接断言语义永久不等**；需按 [`../runtime-dependent-types.md`](../runtime-dependent-types.md) 交由 PTC / 关联类型规约处理（例如存在显式路径等价约束或关联类型归约后可证相等的情形）。
+    - `first_vec != other`（结构不等）**不直接断言语义永久不等**；需按 [`../runtime-dependent-types.md`](../runtime-dependent-types.md) 交由 PTC / 关联类型规约处理（例如存在显式路径等价约束或关联类型归约后可证相等的情形）。
 - **同源重复依赖保真与不越界合并**：
-  - `SensorPair<calibration>` 内部含 `first: Sensor<calibration>, second: Sensor<calibration>`：同一外部身份在 `core` 中映射至**同一个 `Hole(0)`**；两个不同对象（`a1`, `a2`）必映射至**不同槽位 `Hole(0)` 与 `Hole(1)`**，严禁为了提高共享率合并不同外部对象。
+  - `SensorPair<calibration>` 内部含 `first: Sensor<calibration>, second: Sensor<calibration>`：同一外部身份在 `core` 中映射至**同一个 `Hole(0)`**；两个不同对象（`a1`, `a2`）必映射至**不同槽位 `Hole(0)` 与 `Hole(1)`**，禁止为了提高共享率合并不同外部对象。
 - **惰性替换组合（`compose_env`）**：
-  - 当外层 `TypeRef { core, env: σ }` 跨越 binder 替换 `θ` 时，**永不展开修改 `core`**，只对长度通常为 1–2 的 `σ` 逐项施加无捕获替换得到新 `env' = compose(σ, θ)`，返回 `TypeRef { core, env: env' }`（复杂度为 **O(`|env|`)** 而非 **O(`|core|`)**！）。
+  - 当外层 `TypeRef { core, env: σ }` 跨越 binder 替换 `θ` 时，**不展开修改 `core`**，只对长度通常为 1–2 的 `σ` 逐项施加无捕获替换得到新 `env' = compose(σ, θ)`，返回 `TypeRef { core, env: env' }`（复杂度为 **O(`|env|`)** 而非 **O(`|core|`)**！）。
   - 唯一需要改写 `core` 的情形是替换结果将一个原本的局部洞替换为 `RuntimeGlobal` 且触发了新的编译期等式折叠（如把泛化的 `quote allocator` 实例化为 `DefaultAllocator.default` 时，需要求值 `DecideAllocErr(allocator)`），此时在冻结边界重新规范化 `core`。
 - **环境交付计划（`EnvironmentPlan`）独立保活**：
   - `TypeRef` 仅回答“依赖身份是谁”；操作点是否可合法取得、初始化、生命周期世代及清理责任仍由 `BodyIr` / `FnVerify` 独立记录与验证（见 [`03-body-ir-and-comptime.md`](03-body-ir-and-comptime.md) 与 [`04-downstream-no-package.md`](04-downstream-no-package.md)）。
@@ -1018,7 +1018,7 @@ fn reject_cross_arena_assign(a1: *Arena, a2: *Arena) -> !std.mem.AllocErr void {
 
     -- 非法（类型检查必须拒绝）：
     -- 尽管 v1 与 v2 的 TypeRef.core 相同，但 env(a1) != env(a2)，
-    -- 绝不允许将属于 a2 的 Vec 赋值给属于 a1 的绑定！
+    -- 不允许将属于 a2 的 Vec 赋值给属于 a1 的绑定！
     -- v1 = v2;
 }
 ```
@@ -1028,7 +1028,7 @@ fn reject_cross_arena_assign(a1: *Arena, a2: *Arena) -> !std.mem.AllocErr void {
 当泛型签名中的带洞类型 `TypeRef { core, env: σ }` 跨越外层 binder 替换 `θ` 时，传统树形 IR 必须递归克隆并遍历整棵 `core` 树（复杂度 `O(|core|)`）；而在 `SemanticPool` 中，`core` 永远原封不动，`compose_env` 仅以 **O(`|σ|`)**（通常 `|σ| <= 2`）遍历替换表 `σ`：
 
 ```rust
-/// 惰性组合环境：对 σ 中的每条 RuntimeAtom 施加外层替换 θ，绝不遍历/克隆 core。
+/// 惰性组合环境：对 σ 中的每条 RuntimeAtom 施加外层替换 θ，不遍历/克隆 core。
 /// 若结果中出现可折叠的新 RuntimeGlobal（如将 quote allocator 实例化为 DefaultAllocator.default），
 /// 通过返回的 `needs_core_recheck` 标志提示调用方在冻结边界重新求值条件错误行。
 pub fn compose_env(
@@ -1087,7 +1087,7 @@ pub fn compose_env(
   - 在实例 `SensorPair<c1.ref>` 中，`first` 与 `second` 均引用外部同一对象 `c1`，其类型 `core` 共享同一个 `Hole(0, Runtime)`，`env = [Local(fn_x, c1)]`。
   - 相对地，对于双校准源结构 `struct DualSensor where quote c_a: lift *Calibration, quote c_b: lift *Calibration { a: Sensor<c_a>, b: Sensor<c_b>, }`：
     - 当调用点传入相同对象 `DualSensor<c1.ref, c1.ref>` 时，`core` 中两个槽位对应 `Hole(0)` 与 `Hole(0)`（同源保留）；
-    - 当调用点传入不同对象 `DualSensor<c1.ref, c2.ref>` 时，`core` 中两个槽位对应 `Hole(0)` 与 `Hole(1)`，`env = [Local(fn_x, c1), Local(fn_x, c2)]`；**严禁**为了提高 `core` 复用率而把两个不同对象折叠为同一洞号，否则 `a` 与 `b` 会被误判为同类型。
+    - 当调用点传入不同对象 `DualSensor<c1.ref, c2.ref>` 时，`core` 中两个槽位对应 `Hole(0)` 与 `Hole(1)`，`env = [Local(fn_x, c1), Local(fn_x, c2)]`；**禁止**为了提高 `core` 复用率而把两个不同对象折叠为同一洞号，否则 `a` 与 `b` 会被误判为同类型。
 - **`EnvironmentPlan` 交付责任分离**：`TypeRef` 只刻画“依赖对象身份”，并不保证调用时刻该对象仍处于可访问或未移动状态。具体在调用点如何把 `c1.ref` 或 `arena.ref` 交付给被调函数及 `Drop` 钩子、对象是否已初始化或是否跨越生命周期边界，由 `BodyIr` 与 `FnVerify` 维护独立的 `EnvironmentPlan` 校验，确保身份等价与可达性/存活期安全严格解耦。
 
 ### 5.2 `OpenInstanceKey` 规范化：将开函数缓存命中率从 ~2% 提升至 >90%
@@ -1124,7 +1124,7 @@ pub struct OpenInstanceKey {
 
 1. **初始化空映射表**：`seen: SmallVec<[(RuntimeAtom, u16); 4]>` 与 `domains: SmallVec<[TermId; 4]>`。
 2. **固定顺序扫描**：严格依次扫描 `decl_inputs`（按形参声明序）→ `ordinary_inputs`（按位置序）→ `signature`；对每个出现的 `TypeRef { core, env }` 展开查看其 `env` 中的 `RuntimeAtom`。
-3. **全局单例穿透**：凡 `RuntimeAtom::Global(gid)`（如 `DefaultAllocator.default`），**绝不**抽象为 `Hole`，直接以 `RawTag::RuntimeGlobal(gid)` 保留在键中，确保编译期针对默认分配器的特化分支（如 `is_default_allocator`）被精确命中。
+3. **全局单例穿透**：凡 `RuntimeAtom::Global(gid)`（如 `DefaultAllocator.default`），不抽象为 `Hole`，直接以 `RawTag::RuntimeGlobal(gid)` 保留在键中，确保编译期针对默认分配器的特化分支（如 `is_default_allocator`）被精确命中。
 4. **非全局依赖按首次出现编号**：遇到非全局 `atom`（`Local`、`Rigid`、`Bound` 或其 `Field` 投影）时：
    - 若 `atom` 已在 `seen` 中出现过，直接复用既有洞号 `Hole(k, Runtime)`（完整保留调用点别名等价类）；
    - 否则分配下一个洞号 `k = seen.len()`，记录 `(atom, k)`，同时将其依赖域规范化后压入 `domains[k]`；
@@ -1146,7 +1146,7 @@ pub struct OpenInstanceKey {
 3. **场景 C — 双容器别名区分 `transfer(src: *Vec<u8, .A = Arena, .allocator = a1>, dst: *Vec<u8, .A = Arena, .allocator = a2>)`**：
    - 若调用点 `a1 == a2`（同一 arena）：规范化为 `(Hole(0), Hole(0))`，`hole_domains = [Lift(*Arena)]`；
    - 若调用点 `a1 != a2`（不同 arena）：规范化为 `(Hole(0), Hole(1))`，`hole_domains = [Lift(*Arena), Lift(*Arena)]`；
-   - 别名关系被完整编码在键内，绝不破坏依赖等式证明或内存效应别名检查！
+   - 别名关系被完整编码在键内，不破坏依赖等式证明或内存效应别名检查！
 
 | 调用场景 | 规范化 `decl_inputs` 中的 allocator | `hole_domains` | `DecideAllocErr` 结果 | 缓存复用行为 |
 |---|---|---|---|---|
@@ -1244,7 +1244,7 @@ fn scenario_c_aliasing(a1: *Arena, a2: *Arena) -> !std.mem.AllocErr void {
 
 ## 6. 临时推导与持久池边界（`InferenceArena` → `SemanticPool`）
 
-严格隔离**分析单元内临时状态**与**进程级不可变驻留池**，确保活动推导元变量（`MetaId`）、未决 waiter 与候选试探事务**绝对不可能**泄漏到 `SemanticPool`（遵循 [`../staging-and-freezing.md`](../staging-and-freezing.md) 中“冻结稳定残余和契约，不冻结活动推断变量、等待者或候选事务”的铁律）：
+严格隔离**分析单元内临时状态**与**进程级不可变驻留池**，确保活动推导元变量（`MetaId`）、未决 waiter 与候选试探事务**不可能**泄漏到 `SemanticPool`（遵循 [`../staging-and-freezing.md`](../staging-and-freezing.md) 中“冻结稳定残余和契约，不冻结活动推断变量、等待者或候选事务”的铁律）：
 
 ```rust
 /// 严格局部于单个 `UnitElab<'pt>` 生命周期的密集推导变量 ID（无全局原子计数器！）。
@@ -1298,7 +1298,7 @@ pub struct InferenceArena<'bump> {
 1. **零争用局部变量分配**：`infer.fresh_meta(sort, flags)` 仅向 `self.vars` 尾部追加一个 8 字节 `MetaSlot`，返回从 `0` 开始连续递增的 `MetaId`；不再触碰任何全局 `AtomicU64`，消除多核缓存行乒乓并保证单线程与多线程下 `MetaId` 编号 100% 一致。
 2. **零分配候选试探（`checkpoint` / `rollback` / `commit`）**：
    - **建立检查点**：`let cp = infer.checkpoint();` 仅记录二元组 `(undo_log.len(), vars.len(), terms.len())`，**0 字节堆分配**。
-   - **路径写入**：每次 `assign(meta, term_id)` 仅将 `(meta, prev_assigned)`（8 字节）压入 `undo_log` 并原地覆盖 `vars[meta].assigned = term_id.0`；绝不触发旧版 `Arc::make_mut(&mut BTreeMap)` 的整表拷贝。
+   - **路径写入**：每次 `assign(meta, term_id)` 仅将 `(meta, prev_assigned)`（8 字节）压入 `undo_log` 并原地覆盖 `vars[meta].assigned = term_id.0`；不触发旧版 `Arc::make_mut(&mut BTreeMap)` 的整表拷贝。
    - **失败回滚**：`infer.rollback(cp)` 从 `undo_log` 尾部逆序弹出至 `cp.undo_len`，逐条恢复 `vars[meta].assigned = prev_assigned`，再将 `vars` 与 `terms` 截断回 `cp.vars_len` / `cp.terms_len`（严格 **O(本分支写入数)**）。嵌套试探天然按栈序严格可组合。
    - **提交成功**：外层试探确认唯一合法候选后直接丢弃 `cp`（**0 周期**）；若处于最外层非试探上下文，`undo_log` 可在确认提交后清空。
 3. **一次性冻结屏障（`freeze`）**：
@@ -1417,7 +1417,7 @@ pub trait PtcWorld {
 - **证明与反例契约（`Proof` / `Witness`）**：
   - 每次证明或反例生成仅记录本次查询实际触及的 `(DeclId, DeclFingerprint)` 列表（或 `Fcu` 版本戳），不再复制全包 `ConstructorContracts` 的 7 张 `BTreeMap`/`BTreeSet`；
   - 独立重放（replay）契约完整保留：给定相同的 `SemanticPool` 与声明指纹集合，证明检查器可在不运行完整搜索的情况下 O(步数) 重放并独立验证任意证明对象。
-- **与 `Tuple` / `NormalForm` 通用原则一致**：PTC 仅通过 `PtcWorld::normal_form_role(decl)` 获取声明的角色元数据（例如是否为积类型布局），绝不硬编码名称或绕过 `NormalForm` 头部不可展开规则。
+- **与 `Tuple` / `NormalForm` 通用原则一致**：PTC 仅通过 `PtcWorld::normal_form_role(decl)` 获取声明的角色元数据（例如是否为积类型布局），不硬编码名称或绕过 `NormalForm` 头部不可展开规则。
 
 ### 7.2 `layout` 直接消费 `TermId` + 按 `core: TermId` 共享缓存
 
@@ -1447,7 +1447,7 @@ pub trait LayoutWorld {
   - `Fcu` 维护并发缓存 `layout_cache: ShardedMap<(TermId, TargetId), LayoutWithNiche>`：所有 `Vec<u8, Arena, a1.ref>` 与 `Vec<u8, Arena, a2.ref>` 共享同一个 `TermId` 键，**O(1) 单次计算、全程序复用**！
 - **彻底消除 O(N) 整包扫描**：
   - 旧 `PackageLayoutWorld` 的 6 处 `O(N)` 线性扫描（`structs.iter().find`、`normal_forms.iter().any`、`implementations.iter()` 等）全部降为 `Fcu.decls[decl_id]` 密集数组索引与 `FrozenImplIndex` 的 **O(1)** 查表。
-- **燃料（`fuel`）与递归类型护栏**：`nominal_layout` / `nominal_implements_drop` / `nominal_field_index` 继续携带 `&mut usize` 燃料计数器，在遇到非法无限尺寸递归结构体时确定性返回 `Err(LayoutError)`，绝不陷入死循环或栈溢出。
+- **燃料（`fuel`）与递归类型护栏**：`nominal_layout` / `nominal_implements_drop` / `nominal_field_index` 继续携带 `&mut usize` 燃料计数器，在遇到非法无限尺寸递归结构体时确定性返回 `Err(LayoutError)`，不陷入死循环或栈溢出。
 
 ### 7.3 `type_id`（128-bit Merkle ABI 摘要）直接消费 `TypeRef`
 
@@ -1586,7 +1586,7 @@ fn type_id_boundary(local_arena: *Arena) -> void {
 | `TypeRef` | `#[repr(C)] { core: TermId, env: RuntimeEnvId }`（8B `Copy`） | `02` (`UnitElab`), `03` (`BodyIr.tys`), `04` (`FnVerify`/`Iir`/`type_id`) |
 | `RawTag(u8)` | `#[repr(transparent)]`, 值域 `0..=71`（256 位模式全合法） | `01`, `04` (`.flimg` `TermSection`) |
 | `OpenInstanceKey` | `#[repr(C)] { owner, decl_inputs, ordinary_inputs, signature, hole_domains }` | `02` (`OpenInstanceTable` / `AnalUnit::OpenInstance`) |
-| `InferenceArena<'bump>`, `MetaId(u32)`, `InferTermId(u32)` | 每 `UnitElab` 局部 Bump Arena + `LocalUndoLog`，绝不入 `SemanticPool` | `02` (`UnitElab<'pt>`) |
+| `InferenceArena<'bump>`, `MetaId(u32)`, `InferTermId(u32)` | 每 `UnitElab` 局部 Bump Arena + `LocalUndoLog`，不入 `SemanticPool` | `02` (`UnitElab<'pt>`) |
 | `SemanticPool::get_memoized_call` / `put_memoized_call` | `(DeclId, ExtraSlice) -> Option<TermId>` | `03` (`ComptimeVm`) |
 | `PtcWorld`, `LayoutWorld`, `TypeIdWorld` | 无 `&nir::Package` 的只读 Trait（基于 `TermId`/`TypeRef`/`DeclId`/`SymId`） | `02` (`PerThread`), `03` (VM), `04` (`FnVerify`/`Iir`) |
 | `DiskTermId` / `DiskDeclId` / `DiskSymId` / `DiskRuntimeEnvId` | `1+31` 位置无关磁盘句柄 + `[64..structural_end)` 规范化分区 + 静态 SwissTable | `04` (`.flimg` 格式与加载器) |
@@ -1596,7 +1596,7 @@ fn type_id_boundary(local_arena: *Arena) -> void {
 任何接入 `semantic_pool` 的下游 crate 在提交前应逐项确认：
 1. **无 `Term` 树回退**：不得引入向旧 `nir::Term` 的双向转换桥，不得在签名、索引或缓存键中持有 `String` / `Vec<Term>`。
 2. **完整 `TypeRef` 语义传递**：所有涉及运行时依赖类型相等性、方法分派、类型检查与 `type_id` 计算的入口必须消费 `TypeRef` 而非裸 `TermId`；仅布局缓存允许按 `core` 建键。
-3. **FLIM v8 构造/挂载双侧校验**：凡构造或挂载 `RawTag::Function` 尾部收集位图与 C 省略号的代码，必须调用统一的形状校验函数，严禁跳过空位图或越界位校验。
+3. **FLIM v8 构造/挂载双侧校验**：凡构造或挂载 `RawTag::Function` 尾部收集位图与 C 省略号的代码，必须调用统一的形状校验函数，禁止跳过空位图或越界位校验。
 4. **S-Expression 与磁盘确定性**：所有诊断快照、golden 测试与 `.flimg` 写入必须完全脱离进程内 `tid`/分块分配次序与指针地址，并通过 `threads = 1` 与 `threads = N` 逐字节比对测试。
 
 ### 9.2 跨文档边界禁止模式（Anti-Patterns）
