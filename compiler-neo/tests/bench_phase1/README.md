@@ -150,3 +150,24 @@ probe's `report.json`, including `complete` and `failures`, and the per-build
 logs. The standalone comparator checks two distinct executable files
 and sorted relative manifests of nonempty caches containing `.flimg`,
 `.flobj`, `.flbc` or `.o` artifacts. It does not run the bootstrap itself.
+
+### Verify worker scaling on Linux
+
+Use a frozen tree for the compiler, sysroot and package dependencies. Run
+this long measurement without competing builds. Each check queues through
+the same 1200 MiB wrapper as the incremental probe.
+
+```bash
+python3 -B compiler-neo/tests/bench_phase1/bench_verify.py \
+  --luna "$LUNA" --out target/verify-scaling --rounds 3
+```
+
+The P1 comparison checks the verify package with caching disabled. Each
+round rotates the starting worker count among 1, 4 and 16. A run requires
+identical ordered diagnostics, warning counts and total task counts per
+verification phase. The report retains raw samples, median elapsed time,
+median child CPU time including the wrapper, and peak sampled process-tree
+RSS. At 16 workers the elapsed median must be no worse than at 4 and the CPU
+median must decrease. Per-member timing is enabled at all worker counts.
+The probe compares these measurements with each other only. It does not
+check certificate equality or measure generated code execution.
