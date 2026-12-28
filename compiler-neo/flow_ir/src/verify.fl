@@ -240,7 +240,10 @@ where
 {
     let n_out = pkt.val_out_tys.len_usize();
     let arm_res_n = arm_row.results.len_usize();
-    if arm_res_n == 0usize and (not any_arm_has_results or graph.arm_always_exits(arm_rid)) {
+    if arm_res_n == 0usize and not any_arm_has_results {
+        return;
+    }
+    if graph.arm_always_exits(arm_rid) and (arm_res_n == 0usize or arm_res_n == n_out) {
         return;
     }
     if n_out == 0usize {
