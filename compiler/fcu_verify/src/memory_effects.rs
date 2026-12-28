@@ -2233,6 +2233,9 @@ struct SeparatedCallContext {
 struct SeparationOperand {
     slot: u16,
     carried: bool,
+    // A whole allocation is not the descriptor itself. Retain its typed
+    // projection when matching a forwarded precondition.
+    allocation: Option<ElementBase>,
     // Each path is relative to the pointer read by the preceding step.
     loads: SmallVec<[Projection; 2]>,
 }
@@ -17361,7 +17364,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn separation_loads(
-        &self,
+        &mut self,
         body: BodyIrRef<'_>,
     ) -> SmallVec<[(SeparationOperand, SeparationOperand); 2]> {
         let mut result = SmallVec::new();
@@ -17388,14 +17391,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let Some((l, r)) = self.range_condition(body, condition) else {
                 continue;
             };
-            let operand = |expr| {
+            let loaded = [l, r].into_iter().any(|expr| {
+                self.carried_view_operand_in(body, expr)
+                    .is_some_and(|v| matches!(body.expr_view(v), ExprView::ReadPtr(_)))
+            });
+            let mut operand = |expr| {
                 let reach = self.carried_view_operand_in(body, expr);
+                if loaded
+                    && reach.is_none()
+                    && let Some(base) = self.element_base(body, expr, true)
+                {
+                    return Some(SeparationOperand {
+                        slot: base.slot.try_into().ok()?,
+                        allocation: Some(base),
+                        carried: false,
+                        loads: SmallVec::new(),
+                    });
+                }
                 let mut value = reach.unwrap_or(expr);
                 let mut loads = SmallVec::new();
                 loop {
                     match body.expr_view(value) {
+                        // The outermost load in a carried view reads a value
+                        // of any type. Only intermediate reads must be pointers.
                         ExprView::ReadPtr(mut ptr)
-                            if type_is_pointer(self.pt.fcu, body.ty(value).core) =>
+                            if (reach.is_some() && loads.is_empty())
+                                || type_is_pointer(self.pt.fcu, body.ty(value).core) =>
                         {
                             let mut path = SmallVec::<[u32; 4]>::new();
                             while let ExprView::PtrField { pointer, index, .. }
@@ -17416,6 +17437,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             return Some(SeparationOperand {
                                 slot: local.0 as u16,
                                 carried: reach.is_some(),
+                                allocation: None,
                                 loads,
                             });
                         }
@@ -17559,6 +17581,43 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         let body = arc.as_ref().as_ref();
         for (a, b) in self.separation_loads(body) {
+            // Recover the loaded type from the actual argument. The formal
+            // may be open even when the caller supplies a concrete scalar
+            // or record. Unknown, address-bearing and quoted results must
+            // still be checked against their provenance.
+            let empty_load = |operand: &SeparationOperand| {
+                if !operand.carried || operand.loads.is_empty() {
+                    return false;
+                }
+                let Some(&actual) = exprs.get(operand.slot as usize) else {
+                    return false;
+                };
+                if actual.is_none() || actual.index() >= self.body.node_count() {
+                    return false;
+                }
+                let mut ty = self.body.ty(actual);
+                for load in &operand.loads {
+                    let semantic_pool::TermData::Pointer(inner) = self.pt.fcu.pool.view(ty.core)
+                    else {
+                        return false;
+                    };
+                    let Some(next) = load
+                        .indices()
+                        .and_then(|fields| projected_field_type(self.pt, inner, fields, false))
+                    else {
+                        return false;
+                    };
+                    ty.core = next;
+                }
+                crate::provider::type_is_proven_noncarrying(
+                    self.pt.fcu,
+                    ty,
+                    &self.view_protocol_traits,
+                )
+            };
+            if empty_load(&a) || empty_load(&b) {
+                continue;
+            }
             // An unchanged caller precondition can be forwarded, but
             // neither a root-only bound nor a different field suffices.
             let entry = |operand: &SeparationOperand| {
@@ -17583,6 +17642,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 Some(SeparationOperand {
                     slot: slot as u16,
+                    allocation: operand
+                        .allocation
+                        .clone()
+                        .map(|base| ElementBase { slot, ..base }),
                     ..operand.clone()
                 })
             };
@@ -17609,6 +17672,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         d.field = d.field.project(path);
                     }
                     pointers = self.loaded_view_deps(state, &pointers);
+                }
+                // Literal text names its own immutable bytes, not a pointer
+                // loaded from those bytes. Preserve that direct origin after
+                // reading a single descriptor stored in a local slot.
+                if operand.carried && operand.loads.len() == 1 {
+                    for dep in &mut pointers {
+                        if dep.node == state.constant_node
+                            && !dep.loaded_ptr
+                            && !dep.from_connect
+                            && !dep.field_aliased
+                            && dep.origin_expr.is_some()
+                            && dep.origin_expr.index() < self.body.node_count()
+                            && matches!(self.body.expr_view(dep.origin_expr), ExprView::LitStr(_))
+                        {
+                            dep.indirect_deref = false;
+                        }
+                    }
                 }
                 Some((pointers, actual))
             };

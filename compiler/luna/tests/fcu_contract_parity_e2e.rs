@@ -7032,3 +7032,118 @@ fn main() -> i32 {
         &["type mismatch"],
     );
 }
+
+#[test]
+fn separation_checks_loaded_reach_instead_of_the_input_slot() {
+    assert_check_ok(
+        "loaded_reach_values",
+        r#"
+use std.prelude.*;
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+fn require_independent(value: *T, buf: *Vec<u8>)
+where
+    T,
+    requires separated(value.*'reach, buf.buffer()),
+{
+    buf.push(123u8);
+}
+
+fn loaded_scalar_product() {
+    let pair = Point { x: 3.0, y: 4.0 }
+    var bytes = Vec<u8>.new();
+    require_independent(pair.ref, bytes.ref);
+    std.panic.assert_eq(bytes.len(), 1usize);
+}
+
+fn loaded_literal() {
+    let text = "abc";
+    var bytes = Vec<u8>.new();
+    require_independent(text.ref, bytes.ref);
+    std.panic.assert_eq(bytes.len(), 1usize);
+}
+
+pub fn main() { loaded_scalar_product(); loaded_literal(); }
+"#,
+    );
+    assert_rejects_semantic(
+        "loaded_reach_cross",
+        r#"
+use std.prelude.*;
+
+fn transfer(value: *T, dst: *u32)
+where
+    T,
+    requires separated(value.*'reach, dst),
+{
+    dst.* = 42u32;
+}
+
+fn reject(p: *u32) {
+    transfer(p.ref, p);
+}
+
+pub fn main() {
+    var item = 3u32;
+    reject(item.ref);
+}
+"#,
+        &["E7307"],
+    );
+    assert_rejects_semantic(
+        "loaded_reach_negative",
+        r#"
+use std.prelude.*;
+
+fn require_independent(value: *T, buf: *Vec<u8>)
+where
+    T,
+    requires separated(value.*'reach, buf.buffer()),
+{
+    buf.push(123u8);
+}
+
+fn reject_alias(out: *Vec<u8>) {
+    let view = out.as_slice();
+    require_independent(view.ref, out);
+}
+
+pub fn main() {
+    var output = Vec<u8>.new();
+    output.push(1u8);
+    reject_alias(output.ref);
+}
+"#,
+        &["E7307"],
+    );
+    assert_rejects_semantic(
+        "loaded_reach_negptr",
+        r#"
+use std.prelude.*;
+
+fn require_independent(value: *T, buf: *Vec<u8>)
+where
+    T,
+    requires separated(value.*'reach, buf.buffer()),
+{
+    buf.push(123u8);
+}
+
+fn reject_alias(out: *Vec<u8>) {
+    let view = out.get_ref(0usize).unwrap();
+    require_independent(view.ref, out);
+}
+
+pub fn main() {
+    var output = Vec<u8>.new();
+    output.push(1u8);
+    reject_alias(output.ref);
+}
+"#,
+        &["E7307"],
+    );
+}
