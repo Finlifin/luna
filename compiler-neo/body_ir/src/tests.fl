@@ -1440,6 +1440,48 @@ test integer_guards_require_direct_immutable_bindings_and_pure_operands {
     }
 }
 
+test borrowed_literals_share_coverage_only_for_their_own_direct_read {
+    for (mutable, call, other) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        var b = BodyIrBuilder.new(owner());
+        let boolean = TypeRef.pure_core(TermId.ty_bool);
+        let x = b.push_expr(RawOp.lit_i64, 1u64, num());
+        let mutability = LocalMeta {
+            name: SymId.empty,
+            ty: num(),
+            is_mutable: mutable,
+            is_env_param: false,
+            is_comptime: false,
+            is_param: false,
+        }
+        let foreign = b.push_local(mutability).unwrap();
+        var rows = Vec<MatchArm>.new();
+        for tag in [0u32, 1u32] {
+            let local = b.push_local(mutability).unwrap();
+            let wild = b.push_pattern(RawPatOp.wild, 0u64);
+            let obs = b.bind_pattern(local, wild, .observe = true).unwrap();
+            let read = b.local_read(if other { foreign } else { local }).unwrap();
+            let value = if call {
+                let slot = b.push_witness(implementation()).unwrap();
+                b.call_witness(slot, Slice<ExprId>.empty(), boolean).unwrap()
+            } else {
+                b.push_expr(RawOp.read_ptr, read.raw_u32().as(u64), boolean)
+            }
+            let lit = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, tag));
+            let step = b.then_pattern(obs, value, lit).unwrap();
+            rows.push(MatchArm { pattern: step, body: x });
+        }
+        let id = b.compile_match(num(), rows.as_slice()).unwrap();
+        let plan = b.body.plan_of(id).unwrap();
+        std.panic.assert(b.body.validate_plan(plan));
+        std.panic.assert_eq(plan.is_exhaustive, not mutable and not call and not other);
+    }
+}
+
 test then_call_is_retained_before_a_contradictory_guard {
     let ty = TypeRef.pure_core(TermId.ty_u8);
     var b = BodyIrBuilder.new(owner());

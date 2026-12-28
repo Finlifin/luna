@@ -142,6 +142,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         subject: TypeRef,
         domains: *PatternDomains,
         selected: ?expr_errors.ErrorCase,
+        projected_address: bool,
     ) -> !ElabErr PatId
     where
         requires separated(
@@ -161,7 +162,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
         return error ElabErr.InvalidPattern while first == n.children.len_usize();
-        parts.push(self.pattern(self.child(n, first)!, subject, domains, .selected = selected)!);
+        parts
+            .push(
+                self
+                    .pattern(
+                        self.child(n, first)!,
+                        subject,
+                        domains,
+                        .selected = selected,
+                        .projected_address = projected_address,
+                    )!,
+            );
 
         let end = self.unit.*.slots.len();
         let locals = self.unit.*.body.body.locals_slice();
@@ -182,7 +193,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if selected is scope? do {
                 continue while not self.accepts_pattern(child, scope, 0u32)!;
             }
-            let part = self.pattern(child, subject, domains, .selected = selected)!;
+            let part =
+                self
+                    .pattern(
+                        child,
+                        subject,
+                        domains,
+                        .selected = selected,
+                        .projected_address = projected_address,
+                    )!;
             return error ElabErr.InvalidPattern while self.unit.*.slots.len() - end != end - start;
             self.unit.*.slots.truncate(end);
             parts.push(part);
@@ -823,7 +842,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     self.partial_move(shape, t, child)!;
                 }
                 let field = if borrowed and not is_dst_encoded { self.pointer_to(t) } else { t }
-                fields[at].* = self.pattern(child, field, domains)!;
+                fields[at].* =
+                    self
+                        .pattern(
+                            child,
+                            field,
+                            domains,
+                            .projected_address = borrowed and not is_dst_encoded,
+                        )!;
             }
         }
 
@@ -1000,7 +1026,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
             let payload = self.component(subject, label);
             let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
-            let result = self.pattern(child, value, domains, .selected = selected);
+            let result =
+                self
+                    .pattern(
+                        child,
+                        value,
+                        domains,
+                        .selected = selected,
+                        .projected_address = borrowed.is_some(),
+                    );
             self.alternatives.* = outer;
             let inner = result!;
             if alternatives.is_empty() {
@@ -1086,7 +1120,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if success {
             let payload = self.component(subject, self.signature_term(subject.core, 0usize)!);
             let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
-            let inner = self.pattern(child, value, domains)!;
+            let inner = self.pattern(child, value, domains, .projected_address = borrowed.is_some())!;
 
             return self.result_pattern(n, subject.core, inner, u32.MAX, domains);
         }
@@ -3906,13 +3940,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
-    fn negated_pattern(*self, n: HirNode, t: TypeRef) -> !ElabErr PatId {
+    fn negated_pattern(*self, n: HirNode, t: TypeRef, projected_address: bool) -> !ElabErr PatId {
         let (binding, value) = self.observed_input(n, t)!;
         let mark = self.unit.*.slots.len();
         let alternatives = self.alternatives.*;
         self.alternatives.* = null;
         var domains = PatternDomains {}
-        let probe = self.pattern(self.child(n, 0usize)!, t, domains.ref);
+        let probe =
+            self.pattern(self.child(n, 0usize)!, t, domains.ref, .projected_address = projected_address);
         self.alternatives.* = alternatives;
         self.unit.*.slots.truncate(mark);
         let probe = probe!;
@@ -3946,6 +3981,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         subject: TypeRef,
         domains: *PatternDomains,
         .selected: ?expr_errors.ErrorCase = null,
+        .projected_address: bool = false,
     ) -> !ElabErr PatId
     where
         requires separated(
@@ -3958,6 +3994,40 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let n = self.node(id);
         let .pattern(p) = n.element else { return error ElabErr.InvalidPattern; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
+        -- Borrowed fields bind their address, but a literal compares the
+        -- field value. Consume only the projection's implicit pointer.
+        if kind == .ref_pat or (kind == .const_pat and projected_address) {
+            let inner? = self.pointee(subject) else {
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2226,
+                        "a `ref` pattern requires a pointer scrutinee",
+                        .at = self.input.*.span(id),
+                    );
+            }
+
+            if self.needs_move(inner) {
+                return error self
+                    .reject(
+                        .InvalidPattern,
+                        luna_base.diag_codes.E2227,
+                        "a `ref` pattern cannot move a non-`Copy` pointee",
+                        .hint = "bind the pointer instead",
+                        .at = self.input.*.span(id),
+                    );
+            }
+
+            return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+            let (base, address) = self.observed_input(n, subject)!;
+            let value = self.emit(n, RawOp.read_ptr, address.raw_u32().as(u64), inner);
+            let inner_id = if kind == .ref_pat { self.child(n, 0usize)! } else { id }
+            let child = self.pattern(inner_id, inner, domains)!;
+            return self.unit.*.body.then_pattern(base, value, child, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+        }
+
         kind match {
             .async_pat =>
                 error self
@@ -3967,37 +4037,6 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         "async patterns are only supported on asynchronous effect handler arms",
                         .at = self.input.*.span(id),
                     ),
-            .ref_pat => {
-                let inner? = self.pointee(subject) else {
-                    return error self
-                        .reject(
-                            .InvalidPattern,
-                            luna_base.diag_codes.E2226,
-                            "a `ref` pattern requires a pointer scrutinee",
-                            .at = self.input.*.span(id),
-                        );
-                }
-
-                if self.needs_move(inner) {
-                    return error self
-                        .reject(
-                            .InvalidPattern,
-                            luna_base.diag_codes.E2227,
-                            "a `ref` pattern cannot move a non-`Copy` pointee",
-                            .hint = "bind the pointer instead",
-                            .at = self.input.*.span(id),
-                        );
-                }
-
-                return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
-                let (base, address) = self.observed_input(n, subject)!;
-                let value = self.emit(n, RawOp.read_ptr, address.raw_u32().as(u64), inner);
-                let child = self.pattern(self.child(n, 0usize)!, inner, domains)!;
-                self.unit.*.body.then_pattern(base, value, child, .span = n.span)! {
-                    _ => return error ElabErr.InvalidPattern,
-                }
-            },
-
             .wild => self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span),
             .binding or .as_bind => {
                 let name? = n.name else { return error ElabErr.InvalidPattern; }
@@ -4005,7 +4044,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let inner = if n.children.is_empty() {
                     self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span)
                 } else {
-                    self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!
+                    self
+                        .pattern(
+                            self.child(n, 0usize)!,
+                            subject,
+                            domains,
+                            .selected = selected,
+                            .projected_address = projected_address,
+                        )!
                 }
 
                 self.unit.*.body.bind_pattern(slot, inner, .span = n.span)! {
@@ -4029,7 +4075,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
                 let payload = self.operand_type(shape).ok_or(ElabErr.InvalidType)!;
                 let field = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
-                let inner = self.pattern(self.child(n, 0usize)!, field, domains)!;
+                let inner =
+                    self
+                        .pattern(
+                            self.child(n, 0usize)!,
+                            field,
+                            domains,
+                            .projected_address = borrowed.is_some(),
+                        )!;
                 self
                     .unit
                     .*
@@ -4096,9 +4149,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .concat_pat => self.concat_pattern(n, subject, domains)!,
             .range_pat => self.range_pattern(n, subject)!,
             .bitvec_pat => self.bitvec_pattern(n, subject, domains)!,
-            .not_pat => self.negated_pattern(n, subject)!,
+            .not_pat => self.negated_pattern(n, subject, projected_address)!,
             .then_pat => {
-                let first = self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!;
+                let first =
+                    self
+                        .pattern(
+                            self.child(n, 0usize)!,
+                            subject,
+                            domains,
+                            .selected = selected,
+                            .projected_address = projected_address,
+                        )!;
                 let value = self.check(self.child(n, 1usize)!, null)!;
 
                 -- The second expression is a fresh subject and can be
@@ -4109,9 +4170,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 }
             },
 
-            .or_pat => self.alternatives_pattern(n, subject, domains, selected)!,
+            .or_pat => self.alternatives_pattern(n, subject, domains, selected, projected_address)!,
             .guard_pat => {
-                let inner = self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!;
+                let inner =
+                    self
+                        .pattern(
+                            self.child(n, 0usize)!,
+                            subject,
+                            domains,
+                            .selected = selected,
+                            .projected_address = projected_address,
+                        )!;
                 let guard = self.check(self.child(n, 1usize)!, ty(TermId.ty_bool))!;
                 self
                     .unit
@@ -4123,7 +4192,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .typed_pat => {
                 let declared = self.type_at(self.child(n, 1usize)!)!;
                 return error ElabErr.TypeMismatch while subject.core != declared;
-                self.pattern(self.child(n, 0usize)!, subject, domains, .selected = selected)!
+                self
+                    .pattern(
+                        self.child(n, 0usize)!,
+                        subject,
+                        domains,
+                        .selected = selected,
+                        .projected_address = projected_address,
+                    )!
             },
 
             _ => error ElabErr.InvalidPattern,
@@ -5671,6 +5747,25 @@ test encoded_variant_lookup_sees_the_nominal_under_reachability {
         "fn run(x:*i32) -> &x *i32 { borrow(x) match { .some(p) => p, .none => x, } }";
     let body = expr_tests.program(text, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+}
+
+test borrowed_fields_compare_literals_without_changing_binding_types {
+    var code = 0u16;
+    let through_enum =
+        "enum Flag { enabled(bool), level { value: i32 }, } "
+        "fn run(f:*Flag) -> i32 { f match { .enabled(true) => 1, .enabled(false) => 0, "
+        ".level { value: -2i32 } => 2, .level { value } => value.*, } }";
+    let body = expr_tests.program(through_enum, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    let opt = "fn run(f:*?bool) -> i32 { f match { true? => 1, false? => 2, null => 0, } }";
+    std.panic.assert(expr_tests.program(opt, code.ref) matches _!);
+    let missing = "fn run(f:*?bool) -> i32 { f match { true? => 1, null => 0, } }";
+    std.panic.assert(expr_tests.program(missing, code.ref) matches error ElabErr.NotExhaustive);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
+    let pointer = "fn run(x:*bool) -> bool { x matches true }";
+    std.panic.assert(expr_tests.program(pointer, code.ref) matches error ElabErr.InvalidPattern);
+    let nested = "enum Flag { enabled(*bool), } fn run(x:*Flag) -> bool { x matches .enabled(true) }";
+    std.panic.assert(expr_tests.program(nested, code.ref) matches error ElabErr.InvalidPattern);
 }
 
 test matching_borrowed_optionals_keeps_the_address_of_the_payload {

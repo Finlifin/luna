@@ -25,8 +25,6 @@ use native_lower.{
     PendingLoopGuard,
     flow_value_size_bytes,
     is_void_or_unit_term,
-    layout_field_byte_offset,
-    layout_member_term,
     nominal_decl_for_term,
 }
 use native_lower_aggregates.compute_str_match_hash32;
@@ -505,15 +503,11 @@ impl:loops FlowLowerer {
                     continue;
                 }
                 if op == RawPatOp.variant_op {
-                    let owner_term = if self.fc.*.pool.tag_of(t) == RawTermTag.pointer {
-                        TermId.from_raw(self.fc.*.pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)!
-                    } else {
-                        t
-                    }
-                    let member = layout_member_term(self.fc.*, self.info.*, owner_term, tag.as(usize));
-                    v = self.emit_variant_payload(rid, v, t, tag, member, span, origin)!;
+                    let (payload, member, direct) = self
+                        .emit_variant_payload(rid, v, t, tag, span, origin)!;
+                    v = payload;
                     t = member;
-                    if self.fc.*.pool.tag_of(t) != RawTermTag.record {
+                    if direct {
                         return error LoweringErr.InvalidLowering while field != 0usize;
                         continue;
                     }
@@ -523,9 +517,8 @@ impl:loops FlowLowerer {
             } else {
                 at += 1usize;
             }
-            let child = layout_member_term(self.fc.*, self.info.*, t, field);
-            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, t, field.as(u32));
-            v = self.emit_extract_value(rid, v, t, foff, child, span, origin, .field_idx = field.as(u32));
+            let (value, child) = self.emit_pattern_field(rid, v, t, field, span, origin)!;
+            v = value;
             t = child;
         }
         (v, t)

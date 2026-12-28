@@ -78,7 +78,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or not b.stable
             or a.choice
             or b.choice
-            or a.scope != b.scope
+            or a.observed_load != b.observed_load
             or a.kind != b.kind
             or a.domain != b.domain
             or a.witness != b.witness
@@ -88,7 +88,10 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let q? = b.pattern else { return false; }
             return false while self.body.*.pat_op(p) != self.body.*.pat_op(q);
         }
-        self.same_path(a.path, b.path)
+        if a.observed_load {
+            return a.domain_scope == b.domain_scope and self.same_path(a.domain_path, b.domain_path);
+        }
+        a.scope == b.scope and self.same_path(a.path, b.path)
     }
 
     fn current_int_remaining(
@@ -509,7 +512,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     .emit(
                         DecisionNode {
                             kind: .test_literal,
-                            path: probe.path,
+                            path: column.path,
                             pattern: probe.pattern,
                             value: probe.value,
                             yes: targets.get(n).unwrap(),
@@ -604,7 +607,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     .emit(
                         DecisionNode {
                             kind: .test_literal,
-                            path: probe.path,
+                            path: column.path,
                             pattern: probe.pattern,
                             value: probe.value,
                             yes: targets.get(n).unwrap(),

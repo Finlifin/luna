@@ -5,7 +5,7 @@
     A view without a stability proof may observe a different tag on retry.
 -}
 use body.{BodyIr, CompactMatchPlan}
-use body_ids.{ExprId, MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
+use body_ids.{ExprId, MatchPlanIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
 use domain_prove.{BitCubeSet, DomainEvidence, IntDomain, IntervalSet, ScalarDomain, extract_bit_slice_expr}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
@@ -65,6 +65,7 @@ struct Probe {
     count: u32 = 0u32,
     domain_path: ExtraSlice = ExtraSlice.EMPTY,
     domain_scope: usize = 0usize,
+    observed_load: bool = false,
     int_domain: ?IntDomain = null,
     int_guard_local: ?u32 = null,
     bit_width: u32 = 0u32,
@@ -151,18 +152,37 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- Only a direct, immutable binding to this occurrence proves that a
     -- read sees the tested value. Nonzero scopes are fresh observations
     -- made by unstable views or by arbitrary then-pattern expressions.
-    fn guard_binding(*self, raw: u32, limit: usize) -> ?Tuple<u32, IntDomain> {
+    fn direct_binding(*self, raw: u32, limit: usize, observe_only: bool) -> ?u32 {
         return null while self.scope.* != 0usize or raw.as(usize) >= limit;
         let pat = PatId.new(raw)?;
         let op = self.body.*.pat_op(pat)?;
-        return null while not (op matches .observe or .binding);
+        return null while op != RawPatOp.observe and (observe_only or op != RawPatOp.binding);
         let data = self.body.*.pat_data(pat)?;
         let inner = PatId.new(data'bitvec[32..64].as(u32))?;
         return null while inner.index() >= pat.index() or self.body.*.pat_op(inner) != RawPatOp.wild;
         let local = data'bitvec[0..32].as(u32);
         let meta = self.body.*.locals.get(local.as(usize))?;
         return null while meta.is_mutable or meta.is_param or meta.is_env_param;
+        local
+    }
+
+    fn guard_binding(*self, raw: u32, limit: usize) -> ?Tuple<u32, IntDomain> {
+        let local = self.direct_binding(raw, limit, false)?;
+        let meta = self.body.*.locals.get(local.as(usize))?;
         (local, self.local_domain(local.as(usize), meta.ty.core).integer?)
+    }
+
+    -- A ref pattern loads exactly the address observed by its own prefix.
+    -- Keep the executable path arm-local. Only literal coverage can refer
+    -- to the common source, and never through a call or unstable view.
+    fn observed_path(*self, prefix: u32, limit: usize, value: u32, path: ExtraSlice) -> ?ExtraSlice {
+        let read = ExprId.new(value)?;
+        return null while self.body.*.op_of(read)? != RawOp.read_ptr;
+        let source = ExprId.new(self.body.*.raw_data_of(read)?.as(u32))?;
+        return null while source.index() >= read.index() or self.body.*.op_of(source)? != RawOp.local;
+        let local = self.direct_binding(prefix, limit, true)?;
+        return null while self.body.*.raw_data_of(source)? != local.as(u64);
+        path
     }
 
     -- Slice tests share a domain only when this occurrence's own prefix
@@ -221,6 +241,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         path: ExtraSlice,
         tail: ?usize,
         depth: usize,
+        .observed_path: ?ExtraSlice = null,
     ) -> ![AllocErr, BodyErr] ?usize {
         self.burn(depth)!;
         let idx = raw.as(usize);
@@ -285,7 +306,12 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     probe.bit_is_slice = true;
                     probe.domain_path = slice.origin_path;
                     probe.domain_scope = slice.origin_scope;
-                } else if self.scope.* == 0usize {
+                } else if self.scope.* == 0usize or observed_path.is_some() {
+                    if observed_path is origin? do {
+                        probe.observed_load = true;
+                        probe.domain_scope = 0usize;
+                        probe.domain_path = origin;
+                    }
                     let shape = self.literal_domain(pat, path);
                     probe.int_domain = shape.integer;
                     probe.bit_width = shape.bit_width.unwrap_or(0u32);
@@ -316,10 +342,12 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     }
                 }
 
+                let source = self.observed_path(lo, idx, value, path);
                 let saved_scope = self.scope.*;
                 self.scope.* = subject.start_usize() + 1usize;
                 self.active_bit_slice.* = next_slice;
-                let lowered_next = self.lower(next, idx, subject, tail, depth + 1usize);
+                let lowered_next =
+                    self.lower(next, idx, subject, tail, depth + 1usize, .observed_path = source);
                 self.active_bit_slice.* = saved_slice;
                 self.scope.* = saved_scope;
                 probe.next = lowered_next!;

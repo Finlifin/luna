@@ -990,48 +990,77 @@ impl:aggregates FlowLowerer {
         self.emit_dst_tag_chain(rid, ptr, repr, unit_bits, unit_bytes, unit_ty, 0usize, count, span, origin)
     }
 
+    -- A borrowed structural payload denotes a place, even when its value
+    -- would fit in a register. Only the inner pattern may read that place.
+    fn emit_pattern_address(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        child: TermId,
+        offset: u64,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !LoweringErr Tuple<FlowValId, TermId> {
+        return error LoweringErr.InvalidLowering while offset > i32.MAX.as(u64);
+        let pool = self.fc.*.pool;
+        let ptr = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
+        let ty = TypeId.from_term(pool, ptr).ok_or(LoweringErr.InvalidLowering)!;
+        (self.emit_ptr_offset(rid, base, offset.as(i32), ty, span, origin), ptr)
+    }
+
     fn emit_variant_payload(
         *self,
         rid: FlowRegionId,
         input: FlowValId,
         owner: TermId,
         tag: u32,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !LoweringErr Tuple<FlowValId, TermId, bool> {
+        let enum_term = self.pattern_row(owner)!;
+        let decl =
+            nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(LoweringErr.InvalidLowering)!;
+        return error LoweringErr.InvalidLowering while decl.kind != .enumeration
+            or tag >= decl.fields.len();
+        let member = layout_member_term(self.fc.*, self.info.*, enum_term, tag.as(usize));
+        let direct = self.fc.*.pool.tag_of(member) != RawTermTag.record;
+        let borrowed = enum_term != owner;
+        let repr? = decl.encoding else {
+            let layout = self.layouts.*.layout_of(enum_term)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
+            let offset = layout.tagged_payload_offset();
+            return error LoweringErr.InvalidLowering while offset.as(u64) > layout.size
+                or offset > i32.MAX.as(u32);
+            if borrowed {
+                let (addr, ptr) =
+                    self.emit_pattern_address(rid, input, member, offset.as(u64), span, origin)!;
+                return (addr, ptr, direct);
+            }
+            let value =
+                self.emit_extract_value(rid, input, enum_term, offset.as(i32), member, span, origin);
+            return (value, member, direct);
+        }
+
+        -- Encoded captures are decoded values, not addressable fields.
+        let value =
+            self.emit_encoded_payload(rid, input, enum_term, borrowed, repr, tag, member, span, origin)!;
+        (value, member, direct)
+    }
+
+    fn emit_encoded_payload(
+        *self,
+        rid: FlowRegionId,
+        input: FlowValId,
+        enum_term: TermId,
+        is_ptr: bool,
+        repr: EnumRepr,
+        tag: u32,
         member: TermId,
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
-        let is_ptr = pool.tag_of(owner) == RawTermTag.pointer;
-        let enum_term = if is_ptr {
-            TermId.from_raw(pool.data_of(owner)).ok_or(LoweringErr.InvalidLowering)!
-        } else {
-            owner
-        }
-        let decl =
-            nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(LoweringErr.InvalidLowering)!;
-        let repr? = decl.encoding else {
-            let pay_off = layout_tagged_payload_offset(self.layouts.*, enum_term).as(i32);
-            if is_ptr {
-                let m_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, member);
-                if m_sz > 8u32 {
-                    let off_v = self.emit_const_int(rid, self.ty_u64.*, pay_off.as(u64), span);
-                    return self
-                        .emit_int_binop(
-                            rid,
-                            .int_add,
-                            .wrapping,
-                            self.ty_u64.*,
-                            input,
-                            off_v,
-                            span,
-                            origin,
-                        );
-                }
-                let m_ty = TypeId.from_term(self.fc.*.pool, member).unwrap_or(self.ty_u64.*);
-                return self.emit_mem_load(rid, input, pay_off, m_ty, false, span, origin);
-            }
-            return self.emit_extract_value(rid, input, enum_term, pay_off, member, span, origin);
-        }
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
         var bits_val = input;
         var bits_owner = enum_term;
@@ -1700,6 +1729,46 @@ impl:aggregates FlowLowerer {
         }
     }
 
+    fn emit_pattern_field(
+        *self,
+        rid: FlowRegionId,
+        base: FlowValId,
+        kind: TermId,
+        field: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !LoweringErr Tuple<FlowValId, TermId> {
+        let owner = self.pattern_row(kind)!;
+        let elem = layout_member_term(self.fc.*, self.info.*, owner, field);
+        if owner != kind {
+            return error LoweringErr.InvalidLowering while self.packed_record(owner);
+            let record = self.layouts.*.layout_of(owner)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
+            let offset = self.layouts.*.field_offset(record, field).ok_or(LoweringErr.InvalidLowering)!;
+            return error LoweringErr.InvalidLowering while offset > record.size;
+            return self.emit_pattern_address(rid, base, elem, offset, span, origin);
+        }
+        let value = if self.packed_record(kind) {
+            let ty = TypeId.from_term(self.fc.*.pool, elem).ok_or(LoweringErr.InvalidLowering)!;
+            self.packed_read(rid, base, kind, field, ty, span, origin)!
+        } else {
+            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, kind, field.as(u32));
+            self
+                .emit_extract_value(
+                    rid,
+                    base,
+                    kind,
+                    foff,
+                    elem,
+                    span,
+                    origin,
+                    .field_idx = field.as(u32),
+                )
+        }
+        return (value, elem);
+    }
+
     fn match_aggregate_fields_rec(
         *self,
         rid: FlowRegionId,
@@ -1727,15 +1796,10 @@ impl:aggregates FlowLowerer {
         let raw = u.pattern_word(cur).ok_or(LoweringErr.InvalidLowering)!;
         cur += 1usize;
         let child = self.child_pattern_id(raw, id)!;
-        let elem = if direct { kind } else { layout_member_term(self.fc.*, self.info.*, kind, field) }
-        let value = if direct {
-            base
-        } else if self.packed_record(kind) {
-            let ty = TypeId.from_term(self.fc.*.pool, elem).ok_or(LoweringErr.InvalidLowering)!;
-            self.packed_read(rid, base, kind, field, ty, span, origin)!
+        let (value, elem) = if direct {
+            (base, kind)
         } else {
-            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, kind, field.as(u32));
-            self.emit_extract_value(rid, base, kind, foff, elem, span, origin, .field_idx = field.as(u32))
+            self.emit_pattern_field(rid, base, kind, field, span, origin)!
         }
         self.match_pattern_rec(rid, child, value, elem, matched_slot, span, origin, depth + 1u32)!;
         return while field_idx + 1usize >= count;
@@ -1952,8 +2016,10 @@ impl:aggregates FlowLowerer {
                 let _ = self.emit_gamma_branch(rid, any_ok, yes_rid, no_rid, true, span, origin)!;
             },
             op == RawPatOp.variant_unit or op == RawPatOp.variant_op => {
+                let owner = self.pattern_row(t)!;
                 let decl =
-                    nominal_decl_for_term(self.fc.*, self.info.*, t).ok_or(LoweringErr.InvalidLowering)!;
+                    nominal_decl_for_term(self.fc.*, self.info.*, owner)
+                        .ok_or(LoweringErr.InvalidLowering)!;
                 let tag_v = self.emit_tag_value(rid, v, t, decl.fields.len(), span, origin)!;
                 let target = if op == RawPatOp.variant_unit {
                     hi
@@ -1966,9 +2032,8 @@ impl:aggregates FlowLowerer {
                 let yes_rid = self.alloc_child_region(rid, .gamma);
                 let no_rid = self.alloc_child_region(rid, .gamma);
                 if op == RawPatOp.variant_op {
-                    let member = layout_member_term(self.fc.*, self.info.*, t, target.as(usize));
-                    let direct = self.fc.*.pool.tag_of(member) != RawTermTag.record;
-                    let payload = self.emit_variant_payload(yes_rid, v, t, target, member, span, origin)!;
+                    let (payload, member, direct) =
+                        self.emit_variant_payload(yes_rid, v, t, target, span, origin)!;
                     let count =
                         self
                             .unit

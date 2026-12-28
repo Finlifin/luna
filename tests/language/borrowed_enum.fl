@@ -1,0 +1,52 @@
+use std.prelude.*;
+
+enum Packet {
+    empty,
+    flag(bool),
+    pair { a: u16, b: u32 },
+}
+
+fn score(x: *Packet) -> u32 {
+    x match {
+        .empty => 0,
+        .flag(b) => if b.* { 1 } else { 2 },
+        .pair { a, b } => a.*.as(u32) + b.*,
+    }
+}
+
+fn second(x: *Packet) -> u32 {
+    let .pair { a: _, b } = x else { return 0; }
+    b.*
+}
+
+test borrowed_payloads_retain_addresses_in_match_and_let_else {
+    var a = Packet.empty;
+    var b = Packet.flag(true);
+    var c = Packet.pair { a: 9u16, b: 23u32 }
+    std.panic.assert_eq(score(a.ref), 0u32);
+    std.panic.assert_eq(score(b.ref), 1u32);
+    std.panic.assert_eq(score(c.ref), 32u32);
+    std.panic.assert_eq(second(b.ref), 0u32);
+    std.panic.assert_eq(second(c.ref), 23u32);
+}
+
+fn tagged(x: *Packet) -> u32 {
+    x match {
+        .empty => 0,
+        .flag(true) => 1,
+        .flag(false) => 2,
+        .pair { a: 9u16, b } => b.*,
+        .pair { a, b } => a.*.as(u32) + b.*,
+    }
+}
+
+test borrowed_literals_split_coverage_but_bindings_keep_the_address {
+    var off = Packet.flag(false);
+    var on = Packet.flag(true);
+    var hit = Packet.pair { a: 9u16, b: 23u32 }
+    var other = Packet.pair { a: 10u16, b: 5u32 }
+    std.panic.assert_eq(tagged(off.ref), 2u32);
+    std.panic.assert_eq(tagged(on.ref), 1u32);
+    std.panic.assert_eq(tagged(hit.ref), 23u32);
+    std.panic.assert_eq(tagged(other.ref), 15u32);
+}
