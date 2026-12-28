@@ -2059,6 +2059,47 @@ impl Analysis {
         element_origins.dependency_free(self.fc.*, ty)
     }
 
+    -- An unmodified incoming value cannot already contain the address of
+    -- a private local in this frame. This proves separation of the local
+    -- slot only, never a pointer or an allocation stored in that slot.
+    fn incoming_disjoint_from_local(
+        *self,
+        graph: *DependencyGraph,
+        site: Call,
+        source: Place,
+        target: Place,
+        paths: Slice<Place>,
+    ) -> !VerifyErr bool {
+        return false while not source.carried
+            or source.root != .param
+            or source.depth != 0u32
+            or source.projection.is_some()
+            or target.carried
+            or target.root != .param
+            or target.depth != 0u32
+            or target.projection.is_some()
+            or paths.is_empty();
+        let body = self.body.*;
+        let input = site.argument(body, source.ordinal.as(usize))!;
+        let v = BodyExprView<.body = body> { id: input }
+        let .local_read(local) = v else { return false; }
+        let meta? = body.locals_slice().get(local.index()) else { return false; }
+        return false while not meta.is_param or meta.is_comptime or meta.is_mutable or meta.is_env_param;
+        if self.bindings.is_empty() {
+            self.bindings.* = index_bindings(body);
+        }
+        let binding? = self.bindings.get(local.index()) else { return false; }
+        return false while binding.exposed;
+        for i in 0usize..paths.len() {
+            let p = paths.get(i).unwrap();
+            return false while p.root != .stack or p.depth != 0u32 or p.carried
+                or p.projection.is_some() or not graph.is_isolated_direct(p);
+            let owner? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
+            return false while owner.is_param or owner.is_env_param;
+        }
+        true
+    }
+
     -- A global address carried by a closed value remains a dependency.
     -- It cannot designate a separate owned allocation. Do not apply
     -- this proof to a pointer loaded from a global, a projected borrow,
@@ -2225,6 +2266,10 @@ impl Analysis {
             if f.target.carried {
                 self.include_array_elements(graph, id, to.ref)!;
             }
+            return while from.is_empty()
+                and self.incoming_disjoint_from_local(graph, site, f.place, f.target, to.as_slice())!;
+            return while to.is_empty()
+                and self.incoming_disjoint_from_local(graph, site, f.target, f.place, from.as_slice())!;
             return while from.is_empty() and self.global_carrier_separate(site, f.place, to.as_slice())!;
             return while to.is_empty() and self.global_carrier_separate(site, f.target, from.as_slice())!;
         }

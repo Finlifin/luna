@@ -8555,6 +8555,69 @@ test wave30a_quote_env_field_kill_and_bound_handle_exclusion {
     std.panic.assert(g_b_neg.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
 }
 
+test incoming_carrier_and_local_descriptor_are_separate {
+    -- An owned argument carries its allocator identity even when all of
+    -- its runtime fields are scalars. The destination slot is a fresh local.
+    let text = std.fmt.format("{}", String.from_str("abc"));
+    std.panic.assert(text.as_str() == "abc");
+
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let owner = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(owner, [TermId.ty_usize].as_slice(), .has_quote_params = true));
+    let allocator = fc.decls.add(.exported = true);
+    let handle = pool.alloc_term(RawTermTag.runtime_global_addr, allocator.raw_u32());
+    let carrier = ty(pool.application(RawTermTag.nominal, owner, [handle].as_slice()));
+    let slot_ty = ty(TermId.ty_u64);
+    let addr_ty = ptr_of(fc, slot_ty.core);
+    let void_ty = ty(TermId.ty_void);
+    let signature = make_fn_sig_exact(fc, [carrier.core, addr_ty.core].as_slice(), void_ty.core);
+    for mode in 0u32..3u32 {
+        let callee = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_signature(callee, TypeId.from_term(pool, signature).unwrap()));
+        let value = Place { root: .param, ordinal: 0u32, carried: true }
+        let dest = Place { root: .param, ordinal: 1u32 }
+        let precondition = if mode == 1u32 {
+            Fact { action: .separated, place: dest, target: value }
+        } else {
+            Fact { action: .separated, place: value, target: dest }
+        }
+        var words = Vec<u32>.new();
+        precondition.encode(words.ref);
+        Fact { action: .read, place: dest }.encode(words.ref);
+        std.panic.assert(fc.decls.set_contract(callee, words.as_slice()));
+
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, [carrier.core, addr_ty.core].as_slice(), void_ty.core);
+        var b = BodyIrBuilder.new(caller);
+        let arg = b.push_local(param_meta(carrier)).unwrap();
+        let foreign = b.push_local(param_meta(addr_ty)).unwrap();
+        let slot = b.push_local(local_meta(slot_ty)).unwrap();
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, slot_ty);
+        let init = b.push_expr(RawOp.let_op, pack2(slot.raw_u32(), zero.raw_u32()), void_ty);
+        let f = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(signature));
+        let input = b.local_read(arg).unwrap();
+        let output = if mode == 2u32 {
+            -- A caller-provided pointer could designate the quoted storage.
+            b.local_read(foreign).unwrap()
+        } else {
+            let read_slot = b.local_read(slot).unwrap();
+            b.push_expr(RawOp.address_of, read_slot.raw_u32().as(u64), addr_ty)
+        }
+        let invoke = b.call(f, [input, output].as_slice(), void_ty).unwrap();
+        let root = b.block([init].as_slice(), invoke, void_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let result = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if mode == 2u32 {
+            std.panic.assert(result matches error VerifyErr.SeparationUnproven(_));
+        } else {
+            std.panic.assert(result.is_ok());
+        }
+    }
+}
+
 test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
