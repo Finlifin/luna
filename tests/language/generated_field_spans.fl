@@ -24,3 +24,11 @@ fn check_fields(comptime T: Type) -> bool {
 test generated_fields_have_one_declaration_fallback_span_per_member {
     std.panic.assert(check_fields(Generated));
 }
+
+fn unpacked(comptime T: Type) -> bool {
+    inline if T.is_byte_packed() { false } else { T.packed_mode().is_none() }
+}
+
+test generated_records_keep_their_declared_layout_without_source_attributes {
+    std.panic.assert(unpacked(Generated));
+}

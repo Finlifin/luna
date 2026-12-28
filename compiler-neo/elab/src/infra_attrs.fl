@@ -151,6 +151,17 @@ where
         },
     }
 
+    -- Builder products publish their layout in the declaration table.
+    -- They have neither a source header nor attribute prefixes to merge.
+    -- A missing source for an ordinary declaration is still an error.
+    if member.is_none() {
+        if fc.decls.generated_names(decl) is names? do {
+            return error ElabErr.InvalidDeclaration while
+                pool.extra_word(names, 2usize) != fc.field_count(decl).as(u32);
+            return result.ref.freeze(fc);
+        }
+    }
+
     let candidate = source.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
     let owner = candidate.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
     pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
