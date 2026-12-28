@@ -79,7 +79,7 @@ fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -
     error DriverErr.LinkFailed
 }
 
--- Link one dispatch table per batch. Only the driver-generated ordinal
+-- Link one dispatch table per package. Only the driver-generated ordinal
 -- reaches this shim. The selected wrapper retains the normal entry ABI.
 fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
     var code = String.new();

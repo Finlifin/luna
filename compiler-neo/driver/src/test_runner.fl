@@ -43,12 +43,10 @@ where
     }
     return 0i32 while list;
 
-    -- Bound the live codegen set while sharing a single reachability walk
-    -- and link for each group. Every test still runs in its own process.
-    var start_index = 0usize;
-    while start_index < selected.len() {
-        let end = (start_index + 64usize).min(selected.len());
-        let batch = selected.as_slice().slice(start_index, end).unwrap();
+    -- Compile the union of reachable instances once. A single dispatch
+    -- table selects a fresh process for each test, including filtered runs.
+    if not selected.is_empty() {
+        let roots = selected.as_slice();
         let objects =
             build
                 .products<fc>(
@@ -56,7 +54,7 @@ where
                     null,
                     if build.options.thin_lto.* { .thinlto_bitcode } else { .native_object },
                     false,
-                    .tests = batch,
+                    .tests = roots,
                 )!;
         let work = Scratch.create(base.as_str())!;
         let path =
@@ -70,10 +68,10 @@ where
                     log,
                     .jobs = build.options.jobs.*,
                     .cache_dir = build.cache.*,
-                    .tests = batch,
+                    .tests = roots,
                 )!;
-        for index in 0usize..batch.len() {
-            let src = fc.decls.source(batch.get(index).unwrap()).unwrap();
+        for index in 0usize..roots.len() {
+            let src = fc.decls.source(roots.get(index).unwrap()).unwrap();
             let name = fc.strings.get(src.owner.name).unwrap_or("");
             let then = Instant.now();
             let report = linker.run_test_binary(path.as_str(), build.req.timeout_ms.*, .ordinal = index)!;
@@ -103,7 +101,6 @@ where
                 log.push_str(report.stderr.as_str());
             }
         }
-        start_index = end;
     }
 
     log
