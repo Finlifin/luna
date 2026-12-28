@@ -381,7 +381,12 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     }
 
     pub fn metadata(*self, id: DeclId) -> !FlimgErr DeclMeta {
-        let img? = self.upstream(id) else { return self.decls.metadata(id).ok_or(FlimgErr.InvalidHandle); }
+        let img? = self.upstream(id) else {
+            -- Check the published pointer before copying the metadata. This
+            -- avoids packing the whole row into a second optional payload.
+            let row? = self.decls.published.get(id) else { return error FlimgErr.InvalidHandle; }
+            return row.meta.*;
+        }
         img.metadata(self.pool, id.raw_u32() - img.decl_base.*)
     }
 
@@ -412,7 +417,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     }
 
     pub fn field_count(*self, id: DeclId) -> usize {
-        let row = self.metadata(id)! {
+        let img? = self.upstream(id) else {
+            let row? = self.decls.published.get(id) else { return 0usize; }
+            return row.meta.fields.*.len_usize();
+        }
+        let row = img.metadata(self.pool, id.raw_u32() - img.decl_base.*)! {
             _ => return 0usize,
         }
         row.fields.len_usize()
@@ -607,6 +616,28 @@ impl Task for MountedEviction {
         }
         Control.proceed
     }
+}
+
+test local_metadata_reads_the_current_published_header {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let name = fc.ref.strings.intern("Packet").unwrap();
+    let id = fc.ref.decls.add(.name = name, .exported = true);
+    let next = DeclId.new(id.raw_u32() + 1u32).unwrap();
+    std.panic.assert(fc.metadata(next) matches error FlimgErr.InvalidHandle);
+    std.panic.assert_eq(fc.field_count(next), 0usize);
+
+    let first = fc.metadata(id).unwrap();
+    std.panic.assert_eq(first.name, name);
+    std.panic.assert(first.exported);
+    std.panic.assert(first.fields.is_empty());
+    let fields = [TermId.ty_u8, TermId.ty_bool];
+    std.panic.assert(fc.ref.decls.set_fields(id, fields.as_slice()));
+    std.panic.assert_eq(fc.field_count(id), 2usize);
+    std.panic.assert_eq(fc.metadata(id).unwrap(), fc.ref.decls.metadata(id).unwrap());
+    std.panic.assert(first.fields.is_empty());
+
+    std.panic.assert_eq(fc.ref.decls.add(), next);
+    std.panic.assert(fc.metadata(next).unwrap().fields.is_empty());
 }
 
 test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {

@@ -1,0 +1,12 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.bench",
+    name: "fcu_metadata",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_fcu: { path: "../../../compiler-neo/fcu" },
+        luna_base: { path: "../../../compiler-neo/base" },
+        parallel_kit: { path: "../../../packages/parallel_kit" },
+    },
+}
