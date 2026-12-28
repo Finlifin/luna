@@ -82,7 +82,8 @@ impl VariadicCollector for Options {
                             o.sorts.push(item);
                         } else {
                             inline if item'type == Ordering {
-                                o.sorts.extend_from_slice(item.items.as_slice());
+                                var src = item.items;
+                                o.sorts.append(src.ref);
                             } else {
                                 meta.compilation.err("unsupported SQL clause")
                             }

@@ -10,16 +10,18 @@ pub enum CardinalityErr {
 
 derive Clone, Copy, Debug, Eq for CardinalityErr;
 
+-- Owned decoders cannot borrow SQLite's current row. Only the scoped
+-- visitor in Views.each exposes text or blob storage from a live cursor.
 pub trait Decode {
-    fn decode(value: SqlValueRef) -> !SqlErr Self;
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self;
 }
 
 impl Decode for i64 {
-    fn decode(value: SqlValueRef) -> !SqlErr Self = i64.as(FromSql<.sqlite>).from_sql(value);
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self = i64.as(FromSql<.sqlite>).from_sql(value);
 }
 
 impl Decode for i32 {
-    fn decode(value: SqlValueRef) -> !SqlErr Self {
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self {
         let n = i64.decode(value)!;
         return error SqlErr.TypeMismatch while n < i32.MIN.as(i64) or n > i32.MAX.as(i64);
         n.as(i32)
@@ -27,11 +29,11 @@ impl Decode for i32 {
 }
 
 impl Decode for f64 {
-    fn decode(value: SqlValueRef) -> !SqlErr Self = f64.as(FromSql<.sqlite>).from_sql(value);
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self = f64.as(FromSql<.sqlite>).from_sql(value);
 }
 
 impl Decode for bool {
-    fn decode(value: SqlValueRef) -> !SqlErr Self {
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self {
         value match {
             .bool_val(b) => b,
             .i64_val(0i64) => false,
@@ -43,7 +45,7 @@ impl Decode for bool {
 }
 
 impl Decode for String {
-    fn decode(value: SqlValueRef) -> !SqlErr Self {
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self {
         value match {
             .text_val(s) => String.from_str(s),
             .null_val => error SqlErr.NullUnexpected,
@@ -53,58 +55,37 @@ impl Decode for String {
 }
 
 impl Decode for ?T where T :- Decode {
-    fn decode(value: SqlValueRef) -> !SqlErr Self {
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self {
         return null while value.is_null();
         T.as(Decode).decode(value)!
     }
 }
 
-fn field(comptime T: Type, row: *R, name: str) -> !SqlErr T
-where
-    R :- RowAccessor,
-    requires T :- Decode,
-{
-    let index? = row.column_index(name) else { return error SqlErr.ColumnNotFound; }
-    T.as(Decode).decode(row.column_value(index)!)
-}
-
-fn seed() -> !SqlErr Tuple<> {
-    let empty: Tuple<> = ();
-    empty
-}
-
-fn append(comptime F: Type, row: *R, label: str, prev: !SqlErr Tuple<.Es = Es>) -> !SqlErr Tuple<.Es = Es ++ [F]>
-where
-    R :- RowAccessor,
-    Es: List<Type>,
-    requires F :- Decode,
-{
-    let values = prev!;
-    values.append(field(F, row, label)!)
-}
-
-fn read(comptime T: Type, row: *R) -> !SqlErr T where R :- RowAccessor {
+fn field(comptime T: Type, row: *R, name: str) -> &empty_view() !SqlErr T where R :- RowAccessor {
     inline if T :- Decode {
-        return T.as(Decode).decode(row.column_value(0usize)!);
+        let index? = row.column_index(name) else { return error SqlErr.ColumnNotFound; }
+        T.as(Decode).decode(row.column_value(index)!)
     } else {
-        const code: < src: *R |- Any > = do {
-            const names = meta.reflection.struct_field_names(T);
-            const attributes = meta.reflection.struct_field_attributes(T);
-            var acc: < src: *R |- Any > = '(seed());
-            inline for i in 0..names.len() {
-                const sym: Symbol = names[i];
-                inline if Type.predicates.has_field(T, sym) {
-                    const F = meta.structs.FieldType(T, sym);
-                    const attr: meta.Object = attributes.get(i).unwrap_or({});
-                    const label = attr.get(.database_column, str).unwrap_or(sym'tag_name);
-                    let prev: < src: *R |- Any > = acc;
-                    acc = '(append(F, src, label, ~[src = src]<prev>));
-                }
+        meta.compilation.err("SQL row fields must implement Decode")
+    }
+}
+
+fn read(comptime T: Type, row: *R) -> &empty_view() !SqlErr T where R :- RowAccessor {
+    inline if T :- Decode {
+        T.as(Decode).decode(row.column_value(0usize)!)
+    } else {
+        const fields = T.fields();
+        var record = meta.StructInit<T>.new();
+        inline for i in 0..fields.len() {
+            const f = fields.get(i) match {
+                field? => field,
+                null => meta.compilation.err("missing SQL field"),
             }
-            acc
+            const label = f.attr(.database_column, str).unwrap_or(f.name()'tag_name);
+            record.put(f, field(f.Type(), row, label)!);
         }
-        let values = ~[src = row]<code>!;
-        meta.structs.construct_struct(T, values)
+        let value? = record.finish() else { return error SqlErr.ColumnNotFound; }
+        value
     }
 }
 
@@ -131,7 +112,7 @@ pub derive fn by_column_name for FromRow<.sqlite> {
 }
 
 impl Decode for Vec<u8> {
-    fn decode(value: SqlValueRef) -> !SqlErr Self {
+    fn decode(value: SqlValueRef) -> &empty_view() !SqlErr Self {
         return error SqlErr.NullUnexpected while value.is_null();
         let bytes? = value.as_bytes() else { return error SqlErr.TypeMismatch; }
         var out = Vec<u8>.new();
