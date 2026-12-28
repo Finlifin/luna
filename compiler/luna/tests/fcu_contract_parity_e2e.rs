@@ -7073,6 +7073,36 @@ pub fn main() {
 }
 
 #[test]
+fn separation_uses_current_pointer_layout_after_an_input_write() {
+    let source = r#"
+struct Source { link: ?*u32 }
+struct Frame { src: Source }
+fn consume(src: *Frame, dst: ?*u64)
+where
+    requires separated(dst'reach, src.src.*.link'reach),
+{}
+fn forward(src: *Frame, dst: *u64, next: *u32) {
+    src.src.link.* = next;
+    consume(src, dst);
+}
+"#;
+    assert_check_ok("updated_pointer", source);
+    // The same pair can also have a direct requirement. A proof about
+    // the loaded pointer must not discharge that second requirement.
+    let both = source
+        .replace("src: Source", "src: Source, data: u64")
+        .replace("where\n", "where\n    requires separated(src, dst'reach),\n");
+    assert_rejects_semantic("updated_pointer_and_root", &both, &["E7307"]);
+    for (name, ty) in [("overlap", "u64"), ("raw", "u8"), ("nested", "Outer")] {
+        let invalid = source.replace("u32", ty).replace(
+            "struct Source",
+            "struct Outer { inner: u64 }\nstruct Source",
+        );
+        assert_rejects_semantic(name, &invalid, &["E7307"]);
+    }
+}
+
+#[test]
 fn separation_forwards_an_unchanged_optional_pointer_field() {
     let source = r#"
 struct Input { link: ?*u32 }

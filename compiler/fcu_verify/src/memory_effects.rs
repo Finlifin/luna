@@ -13005,6 +13005,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
         self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);
 
+        // Two projections of the same formal have no distinct pair of
+        // parameter slots. Its declared preconditions still apply.
+        let projected_pairs = if !contract.separated_pairs.is_empty()
+            || SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::Separated(a, b)
+                        | SignatureGuarantee::SeparatedCarried(a, b, _) if a == b
+                )
+            }) {
+            self.verify_separation_loads(state, callee_decl, arg_deps, arg_exprs, call_expr)
+        } else {
+            SmallVec::new()
+        };
+
         // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`),
         // covering both regular parameters (`0..callee_param_count`) and runtime-dependent `quote`
         // parameters (`callee_param_count..`, Issue #0394).
@@ -13142,6 +13157,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 })
                 .unwrap_or_default();
             for (param_a, param_b, la, arg_a_expr, rb, arg_b_expr) in resolved_pairs {
+                // The compact signature stores the root pair even for a
+                // requirement about a loaded field. Do not additionally
+                // demand separation of the entire caller objects. Every
+                // occurrence must have its own typed proof, including when
+                // several predicates name the same two formal parameters.
+                let pair = SeparatedPair { param_a, param_b };
+                let proved = projected_pairs.iter().filter(|p| **p == pair).count();
+                if proved != 0 {
+                    let required = SignatureGuarantee::decode(&callee_sig_guarantees)
+                        .filter(|g| match *g {
+                            SignatureGuarantee::Separated(a, b)
+                            | SignatureGuarantee::SeparatedCarried(a, b, _) => {
+                                (a == u32::from(param_a) && b == u32::from(param_b))
+                                    || (b == u32::from(param_a) && a == u32::from(param_b))
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    if proved == required {
+                        continue;
+                    }
+                }
                 let mut carried_a = contract
                     .param_contracts
                     .get(param_a as usize)
@@ -13173,20 +13210,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.verify_separated(state, &la, &rb, call_expr, Some(ctx), None);
             }
         }
-        // Two projections of the same formal have no distinct pair of
-        // parameter slots. Its declared preconditions still apply.
-        if !contract.separated_pairs.is_empty()
-            || SignatureGuarantee::decode(guarantees).any(|g| {
-                matches!(
-                    g,
-                    SignatureGuarantee::Separated(a, b)
-                        | SignatureGuarantee::SeparatedCarried(a, b, _) if a == b
-                )
-            })
-        {
-            self.verify_separation_loads(state, callee_decl, arg_deps, arg_exprs, call_expr);
-        }
-
         // Relocate callee footprints from `Param(k)` to caller's actual argument `ViewDep`s!
         // Apply all validity checks and access recordings FIRST, and defer generation/layout
         // invalidations (`Kill` / enum `Write`) until after the loop so a single call with both
@@ -17755,12 +17778,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         args: &[DepSet],
         exprs: &[ExprId],
         site: ExprId,
-    ) {
+    ) -> SmallVec<[SeparatedPair; 2]> {
+        let mut proved = SmallVec::new();
         let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
-            return;
+            return proved;
         };
         let body = arc.as_ref().as_ref();
         for (a, b) in self.separation_loads(body) {
+            let mut record_proof = || {
+                if let Some(pair) = SeparatedPair::canonical(a.slot, b.slot) {
+                    proved.push(pair);
+                }
+            };
             // Recover the loaded type from the actual argument. The formal
             // may be open even when the caller supplies a concrete scalar
             // or record. Unknown, address-bearing and quoted results must
@@ -17796,10 +17825,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 )
             };
             if empty_load(&a) || empty_load(&b) {
+                record_proof();
                 continue;
             }
             // An unchanged caller precondition can be forwarded, but
             // neither a root-only bound nor a different field suffices.
+            let caller = self.body;
+            let fcu = self.pt.fcu;
             let entry = |operand: &SeparationOperand| {
                 let [dep] = args.get(operand.slot as usize)?.as_slice() else {
                     return None;
@@ -17809,7 +17841,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     return None;
                 };
                 let mut arg = *exprs.get(operand.slot as usize)?;
-                if arg.is_none() || arg.index() >= self.body.node_count() {
+                if arg.is_none() || arg.index() >= caller.node_count() {
                     return None;
                 }
                 let mut carried = operand.carried;
@@ -17817,14 +17849,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // not the address of the optional's temporary storage.
                 if carried
                     && operand.loads.is_empty()
-                    && let ExprView::OptionalPresent(inner) = self.body.expr_view(arg)
-                    && type_is_pointer(self.pt.fcu, self.body.ty(inner).core)
+                    && let ExprView::OptionalPresent(inner) = caller.expr_view(arg)
+                    && type_is_pointer(fcu, caller.ty(inner).core)
                 {
                     arg = inner;
                     carried = false;
                 }
-                if !matches!(self.body.expr_view(arg),ExprView::Local(l) if l.0 == slot)
-                    || dep.origin_expr != self.body.root
+                if !matches!(caller.expr_view(arg),ExprView::Local(l) if l.0 == slot)
+                    || dep.origin_expr != caller.root
                     || dep.field != Projection::Whole
                     || dep.indirect_deref
                     || dep.loaded_ptr
@@ -17850,6 +17882,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .iter()
                     .any(|(l, r)| (*l == pa && *r == pb) || (*l == pb && *r == pa))
             {
+                record_proof();
                 continue;
             }
             let instantiate = |operand: &SeparationOperand| {
@@ -17891,70 +17924,84 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             else {
                 continue;
             };
-            // A pointer loaded out of a local aggregate can have no tracked
-            // origin (for example a defaulted optional). This is not evidence
-            // of an empty view. Compare its exact pointee against the other
-            // stack object, including inline fields in both directions.
-            let typed_local = |loaded: &SeparationOperand, direct: &SeparationOperand| {
-                use semantic_pool::TermData;
-                let [path] = loaded.loads.as_slice() else {
-                    return false;
-                };
-                if !loaded.carried
-                    || direct.carried
-                    || !direct.loads.is_empty()
-                    || direct.allocation.is_some()
-                {
-                    return false;
-                }
-                let local_ty = |slot: u16| {
-                    let [dep] = args.get(slot as usize)?.as_slice() else {
-                        return None;
+            // A load may have no tracked origin, or the field may have
+            // changed since entry. In either case an exact pointer type
+            // still bounds the new target. Compare both inline layouts,
+            // independently of any earlier separation precondition.
+            let distinct_targets =
+                |loaded: &SeparationOperand, direct: &SeparationOperand, untracked: bool| {
+                    use semantic_pool::TermData;
+                    let [path] = loaded.loads.as_slice() else {
+                        return false;
                     };
-                    let node = state.nodes.get(dep.node.0 as usize)?;
-                    let ResourceOrigin::Local(local) = node.origin else {
-                        return None;
-                    };
-                    if dep.field != Projection::Whole
-                        || dep.indirect_deref
-                        || dep.loaded_ptr
-                        || dep.from_connect
-                        || dep.field_aliased
-                        || dep.env_witness
-                        || dep.interior_generation.is_some()
-                        || dep.abstract_view.is_some()
-                    {
-                        return None;
+                    if !loaded.carried || !direct.loads.is_empty() || direct.allocation.is_some() {
+                        return false;
                     }
-                    let arg = *exprs.get(slot as usize)?;
-                    if arg.is_none() || arg.index() >= self.body.node_count() {
-                        return None;
-                    }
-                    let ty = self.body.ty(arg).core;
-                    let TermData::Pointer(t) = self.pt.fcu.pool.view(ty) else {
-                        return None;
+                    let local_ty = |slot: u16| {
+                        let [dep] = args.get(slot as usize)?.as_slice() else {
+                            return None;
+                        };
+                        let node = state.nodes.get(dep.node.0 as usize)?;
+                        let ResourceOrigin::Local(local) = node.origin else {
+                            return None;
+                        };
+                        if dep.field != Projection::Whole
+                            || dep.indirect_deref
+                            || dep.loaded_ptr
+                            || dep.from_connect
+                            || dep.field_aliased
+                            || dep.env_witness
+                            || dep.interior_generation.is_some()
+                            || dep.abstract_view.is_some()
+                        {
+                            return None;
+                        }
+                        let arg = *exprs.get(slot as usize)?;
+                        if arg.is_none() || arg.index() >= self.body.node_count() {
+                            return None;
+                        }
+                        let ty = self.body.ty(arg).core;
+                        let TermData::Pointer(t) = self.pt.fcu.pool.view(ty) else {
+                            return None;
+                        };
+                        (self.body.locals.get(local.index())?.ty.core == t).then_some((ty, t))
                     };
-                    (self.body.locals.get(local.index())?.ty.core == t).then_some((ty, t))
-                };
-                let (Some((_, base)), Some((dst, object))) =
-                    (local_ty(loaded.slot), local_ty(direct.slot))
-                else {
-                    return false;
-                };
-                let Some(mut ptr) = path
-                    .indices()
-                    .and_then(|p| inline_projection_type(self.pt, base, p))
-                else {
-                    return false;
-                };
-                let fcu = self.pt.fcu;
-                if let TermData::Optional(t) = fcu.pool.view(ptr) {
-                    ptr = t;
-                }
-                let TermData::Pointer(target) = fcu.pool.view(ptr) else {
-                    return false;
-                };
-                crate::provider::term_is_ground_for_trait_dispatch(fcu, ptr, 0)
+                    let input_ty = |operand: &SeparationOperand| {
+                        let ingress = entry(operand)?;
+                        let mut ty = self.body.locals.get(ingress.slot as usize)?.ty.core;
+                        if ingress.carried
+                            && let TermData::Optional(inner) = fcu.pool.view(ty)
+                        {
+                            ty = inner;
+                        }
+                        let TermData::Pointer(target) = fcu.pool.view(ty) else {
+                            return None;
+                        };
+                        Some((ty, target))
+                    };
+                    let types = input_ty(loaded).zip(input_ty(direct)).or_else(|| {
+                        if untracked && !direct.carried {
+                            local_ty(loaded.slot).zip(local_ty(direct.slot))
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(((_, base), (dst, object))) = types else {
+                        return false;
+                    };
+                    let Some(mut ptr) = path
+                        .indices()
+                        .and_then(|p| inline_projection_type(self.pt, base, p))
+                    else {
+                        return false;
+                    };
+                    if let TermData::Optional(t) = fcu.pool.view(ptr) {
+                        ptr = t;
+                    }
+                    let TermData::Pointer(target) = fcu.pool.view(ptr) else {
+                        return false;
+                    };
+                    crate::provider::term_is_ground_for_trait_dispatch(fcu, ptr, 0)
                     && crate::provider::term_is_ground_for_trait_dispatch(fcu, dst, 0)
                     // A pointer's reach designates the pointee. The kill
                     // relation also walks allocations owned by that pointee,
@@ -17963,9 +18010,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && !type_contains_aliasing_subobject(fcu, object, target, 0)
                     && !self.range_storage_contains(target, object, true, false, 0)
                     && !self.range_storage_contains(object, target, true, false, 0)
-            };
-            if (left.is_empty() && typed_local(&a, &b)) || (right.is_empty() && typed_local(&b, &a))
+                };
+            if distinct_targets(&a, &b, left.is_empty())
+                || distinct_targets(&b, &a, right.is_empty())
             {
+                record_proof();
                 continue;
             }
             let context = SeparatedCallContext {
@@ -17979,6 +18028,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             };
             self.verify_separated(state, &left, &right, site, Some(context), None);
         }
+        proved
     }
 
     // Follow storage operands through the lexical parameters of a
