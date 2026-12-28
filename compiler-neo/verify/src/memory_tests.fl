@@ -1081,8 +1081,7 @@ test async_handler_checks_writes_inside_the_spawned_closure {
         let zero = b.push_expr(RawOp.lit_u64, 0u64, num);
         let init = b.push_expr(RawOp.let_op, pack2(private_slot.raw_u32(), zero.raw_u32()), empty);
         let next = b.push_expr(RawOp.lit_u64, 2u64, num);
-        let update =
-            b.push_expr(RawOp.assign_local, pack2(private_slot.raw_u32(), next.raw_u32()), empty);
+        let update = b.push_expr(RawOp.assign_local, pack2(private_slot.raw_u32(), next.raw_u32()), empty);
         let inner = b.block([init, update, store].as_slice(), null, empty).unwrap();
         let captures = [BodyOperand.word(0u32), .word(1u32), .local(p), .ty(num), .absent];
         let thunk = b.packet_expr(RawOp.closure, .expr(inner), captures.as_slice(), fn_ty).unwrap();

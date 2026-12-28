@@ -156,8 +156,8 @@ where
     -- A missing source for an ordinary declaration is still an error.
     if member.is_none() {
         if fc.decls.generated_names(decl) is names? do {
-            return error ElabErr.InvalidDeclaration while
-                pool.extra_word(names, 2usize) != fc.field_count(decl).as(u32);
+            return error ElabErr.InvalidDeclaration while pool.extra_word(names, 2usize)
+                != fc.field_count(decl).as(u32);
             return result.ref.freeze(fc);
         }
     }

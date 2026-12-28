@@ -170,7 +170,8 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(mach-func (name ")!;
         write_escaped_str(output, self.strings.*.get(self.func.*.name.*).unwrap_or(""))!;
-        let hdr = std.fmt.format(") (cc {}) (ssa {})", self.func.*.call_conv.*'tag_name, self.func.*.ssa_valid.*);
+        let hdr =
+            std.fmt.format(") (cc {}) (ssa {})", self.func.*.call_conv.*'tag_name, self.func.*.ssa_valid.*);
         output.write_str(hdr.as_str())!;
 
         if self.func.*.budget.*.certified_max_bytes is bound? do {

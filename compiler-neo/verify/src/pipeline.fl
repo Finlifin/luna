@@ -521,8 +521,8 @@ impl EmptyViews {
             for j in 0usize..self.selected.len() {
                 let item = self.selected.get_ref(j).unwrap();
                 continue while item.site.* != site or item.projection.* != fact;
-                return error VerifyErr.MemoryBudgetExceeded(site) while
-                    draft.facts.len() + item.effects.len() > 65536usize;
+                return error VerifyErr
+                    .MemoryBudgetExceeded(site) while draft.facts.len() + item.effects.len() > 65536usize;
                 draft.facts.set(i, item.effects.get(0usize).unwrap());
                 for k in 1usize..item.effects.len() {
                     draft.facts.push(item.effects.get(k).unwrap());
@@ -531,7 +531,6 @@ impl EmptyViews {
             }
         }
     }
-
 
     fn add(*self, site: ExprId, place: places.Place, member: DeclId) {
         return while self.includes(site, place, member);
@@ -1598,7 +1597,8 @@ fn select_effect(
     out: *EmptyViews,
 ) -> !VerifyErr void where quote fc: *Fcu {
     return while not oracle.complete_projection(fc, fact)
-        or fact.place.carried or fact.place.projection.is_some();
+        or fact.place.carried
+        or fact.place.projection.is_some();
     let member? = DeclId.new(fact.target.ordinal) else { return; }
     let iface? = owning_trait(fc, member) else { return; }
     let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }

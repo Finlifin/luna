@@ -2093,8 +2093,11 @@ impl Analysis {
         return false while binding.exposed;
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
-            return false while p.root != .stack or p.depth != 0u32 or p.carried
-                or p.projection.is_some() or not graph.is_isolated_direct(p);
+            return false while p.root != .stack
+                or p.depth != 0u32
+                or p.carried
+                or p.projection.is_some()
+                or not graph.is_isolated_direct(p);
             let owner? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
             return false while owner.is_param or owner.is_env_param;
         }

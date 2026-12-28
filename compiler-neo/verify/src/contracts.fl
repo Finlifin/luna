@@ -2945,7 +2945,8 @@ test contract_text_storage_is_constant_after_specialization {
     let term = builder.push_expr(RawOp.lit_term, text.raw_u32().as(u64), ty);
     let closed = builder.push_expr(RawOp.comptime_value, pack2(text.raw_u32(), 0u32), ty);
     let staged = builder.push_expr(RawOp.staged_value, pack2(text.raw_u32(), 0u32), ty);
-    let invalid = builder.push_expr(RawOp.lit_term, other.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u64));
+    let invalid =
+        builder.push_expr(RawOp.lit_term, other.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u64));
     let body = builder.finish(staged).unwrap();
     let roots = [literal, term, closed, staged];
     var paths = Vec<Place>.new();

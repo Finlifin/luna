@@ -1134,7 +1134,8 @@ fn skip_recipe_projection(
     let depth = words[at + 2usize].*;
     return null while depth > Place.MAX_DEPTH;
     if forwarded is inputs? do {
-        return null while depth != 0u32 or words[at + 1usize].* == u32.MAX
+        return null while depth != 0u32
+            or words[at + 1usize].* == u32.MAX
             or not direct_input(inputs, words[at].*);
     }
     let next = at + 3usize + depth.as(usize);
@@ -1213,8 +1214,10 @@ fn skip_recipe_condition(
 fn public_forwarding(caller: Slice<u32>, callee: Slice<u32>, inputs: Slice<Place>) -> bool {
     return false while caller.len() < 3usize or callee.len() < 3usize;
     let end = caller[0usize].*.as(usize);
-    return false while end <= 3usize or end != callee[0usize].*.as(usize)
-        or end > caller.len() or end > callee.len();
+    return false while end <= 3usize
+        or end != callee[0usize].*.as(usize)
+        or end > caller.len()
+        or end > callee.len();
     for i in 3usize..end {
         return false while caller[i].* != callee[i].*;
     }
