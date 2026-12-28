@@ -707,16 +707,18 @@ python3 -B development/cargo.py build --release -p luna
 | [`library/`](library/README.md) | 6 个内置 sysroot 包（`builtin`、`meta`、`attrs`、`build`、`std`、`verification`）及语言项绑定表 [`language-items.conf`](library/language-items.conf) |
 | [`ecosystem/`](ecosystem/README.md) | 27 个官方 Tier-2 薄协议包（`lang.flurry.*`：序列化、HTTP、异步运行时、数据库、密码学、张量、FFI/插件 ABI 等） |
 | [`packages/`](packages/README.md) | `flurry-infra` 工作区下的 99 个 Tier-3 基础设施与通用库包（`json_kit`、`regex_engine`、`cli_kit`、`sql_kit`、`silver_*`、Arena、驻留池、诊断渲染、解析器、图与数据流、LLVM/目标文件/DWARF 工具集等） |
-| [`demos/`](demos/README.md) | 5 个独立 Flurry 应用（`freight`、`rollup`、`relief`、`folio`、`catalog`）及可复现语料与校验套件 |
+| [`demos/`](demos/README.md) | 5 个独立命令行语料应用（`freight`、`rollup`、`relief`、`folio`、`catalog`）与 [`demos/silver/`](demos/README.md#silver-gui-桌面示例) 下的 9 个 Silver GUI 桌面示例 |
 | [`eco/`](eco/README.md) | 编辑器生态工具：Tree-sitter 语法（[`tree-sitter-flurry`](eco/tree-sitter-flurry/README.md)）与 VS Code 插件（[`vscode-flurry`](eco/vscode-flurry/README.md)） |
 | [`formal/`](formal/README.md) | Lean 4 形式化语义、验证条件模型与证明重放工件 |
 | [`docs/`](docs/README.md) 与 [`i18n/zh-CN/docs/`](i18n/zh-CN/docs/README.md) | 中英双语 Flurry 语言规范、编译器架构、程序合成与工程风格指南 |
+| [`tutorial/`](tutorial/README.md) 与 [`i18n/zh-CN/tutorial/`](i18n/zh-CN/tutorial/README.md) | 按五层心智模型（L0–L4）组织的 32 章中英双语 Flurry 语言教程 |
 | [`tests/`](tests/language/README.md) 与 [`development/`](development/README.md) | 语言、自举与分配器回归测试套件、可运行示例与开发自动化脚本 |
 
 ---
 
 ## 文档与学习路径
 
+- **语言教程（32 章双语）**：[`i18n/zh-CN/tutorial/README.md`](i18n/zh-CN/tutorial/README.md)（[English](tutorial/README.md)）
 - **语言规范**：[`i18n/zh-CN/docs/README.md`](i18n/zh-CN/docs/README.md)（[English](docs/README.md)）· [`i18n/zh-CN/docs/introduction.md`](i18n/zh-CN/docs/introduction.md)
 - **内置包与三层生态**：[`library/README.md`](library/README.md) · [`library/STRUCTURE.md`](library/STRUCTURE.md) · [`ecosystem/README.md`](ecosystem/README.md) · [`packages/README.md`](packages/README.md)
 - **自举编译器与应用语料**：[`compiler-neo/README.md`](compiler-neo/README.md) · [`demos/README.md`](demos/README.md)
