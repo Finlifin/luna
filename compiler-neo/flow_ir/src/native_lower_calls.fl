@@ -79,7 +79,8 @@ use ops.{
 }
 use std.prelude.*;
 
-const OSDC_CTX_BYTES: u32 = 64u32;
+pub const OSDC_CTX_BYTES: u32 = 80u32;
+pub const OSDC_DIRECT_RETURN_MASK: u32 = 65536u32;
 const OSDC_CTX_CLEANUP_HEAD_OFF: i32 = 0i32;
 const OSDC_DROP_PREV_OFF: i32 = 0i32;
 const OSDC_DROP_THUNK_OFF: i32 = 8i32;
@@ -1441,7 +1442,7 @@ impl:calls FlowLowerer {
         out_ptr
     }
 
-    -- Allocate a zeroed 64-byte root `TaskContext` directly on the caller's stack (zero TLS).
+    -- Allocate a zeroed 80-byte root `TaskContext` directly on the caller's stack (zero TLS).
     fn emit_root_task_context(
         *self,
         rid: FlowRegionId,
@@ -1450,7 +1451,7 @@ impl:calls FlowLowerer {
     ) -> FlowValId {
         let ctx_slot = self.alloc_root_stack_slot(OSDC_CTX_BYTES, span);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
-        for w in 0u32..8u32 {
+        for w in 0u32..(OSDC_CTX_BYTES / 8u32) {
             self
                 .emit_mem_store(
                     rid,
@@ -2776,7 +2777,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) {
-        let mask = self.emit_const_int(rid, self.ty_u32.*, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
+        let mask = self.emit_const_int(rid, self.ty_u32.*, OSDC_DIRECT_RETURN_MASK.as(u64), span);
         let op = if publish { FlowAtomicOp.fetch_add } else { FlowAtomicOp.fetch_sub }
         let _ =
             self
@@ -2900,7 +2901,7 @@ impl:calls FlowLowerer {
                     span,
                     inst,
                 );
-        let mask = self.emit_const_int(rid, word, flurry_rt.DIRECT_RETURN_MASK.as(u64), span);
+        let mask = self.emit_const_int(rid, word, OSDC_DIRECT_RETURN_MASK.as(u64), span);
         let bit = self.emit_int_binop(rid, .bit_and, .wrapping, word, state, mask, span, inst);
         let zero = self.emit_const_int(rid, word, 0u64, span);
         let pending = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, bit, zero, span, inst);

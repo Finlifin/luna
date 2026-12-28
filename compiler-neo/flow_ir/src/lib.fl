@@ -114,6 +114,15 @@ pub use lower_iir.{
     verify_flow_graph,
 }
 pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
+pub use native_lower_calls.{OSDC_CTX_BYTES, OSDC_DIRECT_RETURN_MASK}
+pub use native_lower_intrinsics.{
+    CONT_CF_ANSWER_BYTES_OFF,
+    CONT_CF_CHILD_OFF,
+    CONT_CF_INNER_CLEANUP_HEAD_OFF,
+    CONT_CF_INNER_EV_HEAD_OFF,
+    CONT_CF_INNER_TASK_ID_OFF,
+    CONT_CF_ORIGIN_THREAD_OFF,
+}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
     EarlyExitKind,

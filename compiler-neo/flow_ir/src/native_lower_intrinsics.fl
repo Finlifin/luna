@@ -89,12 +89,12 @@ const CONT_DROP_NODE_KIND_OFF: i32 = 28i32;
 const CONT_CLEANUP_DROP: u64 = 0u64;
 const CONT_CLEANUP_BOUNDARY: u64 = 1u64;
 
-const CONT_CF_INNER_CLEANUP_HEAD_OFF: i32 = 88i32;
-const CONT_CF_INNER_TASK_ID_OFF: i32 = 128i32;
-const CONT_CF_INNER_EV_HEAD_OFF: i32 = 136i32;
-const CONT_CF_ANSWER_BYTES_OFF: i32 = 176i32;
-const CONT_CF_CHILD_OFF: i32 = 192i32;
-const CONT_CF_ORIGIN_THREAD_OFF: i32 = 224i32;
+pub const CONT_CF_INNER_CLEANUP_HEAD_OFF: i32 = 88i32;
+pub const CONT_CF_INNER_TASK_ID_OFF: i32 = 128i32;
+pub const CONT_CF_INNER_EV_HEAD_OFF: i32 = 136i32;
+pub const CONT_CF_ANSWER_BYTES_OFF: i32 = 192i32;
+pub const CONT_CF_CHILD_OFF: i32 = 208i32;
+pub const CONT_CF_ORIGIN_THREAD_OFF: i32 = 240i32;
 
 pure fn intrinsic_wrapping_binop(op: IntrinsicOperation) -> ?FlowIntBinOp {
     op match {
