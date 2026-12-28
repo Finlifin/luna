@@ -7034,6 +7034,38 @@ fn main() -> i32 {
 }
 
 #[test]
+fn separation_of_loaded_pointer_checks_both_local_layouts() {
+    let source = r#"
+use std.prelude.*;
+struct Source { stored: ?*Vec<u32> }
+fn independent(src: *Source, dst: *Vec<u64>)
+where
+    requires separated(dst, src.stored.*'reach),
+{}
+fn create() -> Source {
+    Source { stored: null }
+}
+pub fn main() {
+    var input = create();
+    var dst = Vec<u64>.new();
+    independent(input.ref, dst.ref);
+}
+"#;
+    assert_check_ok("local_typed_pointer", source);
+    for (name, ty) in [
+        ("same", "Vec<u64>"),
+        ("bytes", "u8"),
+        ("container", "Outer"),
+    ] {
+        let src = source.replace("Vec<u32>", ty).replace(
+            "struct Source",
+            "struct Outer { inner: Vec<u64> }\nstruct Source",
+        );
+        assert_rejects_semantic(name, &src, &["E7307"]);
+    }
+}
+
+#[test]
 fn separation_forwards_an_unchanged_optional_pointer_field() {
     let source = r#"
 struct Input { link: ?*u32 }

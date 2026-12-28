@@ -17873,6 +17873,79 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             else {
                 continue;
             };
+            // A pointer loaded out of a local aggregate can have no tracked
+            // origin (for example a defaulted optional). This is not evidence
+            // of an empty view. Compare its exact pointee against the other
+            // stack object, including inline fields in both directions.
+            let typed_local = |loaded: &SeparationOperand, direct: &SeparationOperand| {
+                use semantic_pool::TermData;
+                let [path] = loaded.loads.as_slice() else {
+                    return false;
+                };
+                if !loaded.carried
+                    || direct.carried
+                    || !direct.loads.is_empty()
+                    || direct.allocation.is_some()
+                {
+                    return false;
+                }
+                let local_ty = |slot: u16| {
+                    let [dep] = args.get(slot as usize)?.as_slice() else {
+                        return None;
+                    };
+                    let node = state.nodes.get(dep.node.0 as usize)?;
+                    let ResourceOrigin::Local(local) = node.origin else {
+                        return None;
+                    };
+                    if dep.field != Projection::Whole
+                        || dep.indirect_deref
+                        || dep.loaded_ptr
+                        || dep.from_connect
+                        || dep.field_aliased
+                        || dep.env_witness
+                        || dep.interior_generation.is_some()
+                        || dep.abstract_view.is_some()
+                    {
+                        return None;
+                    }
+                    let arg = *exprs.get(slot as usize)?;
+                    if arg.is_none() || arg.index() >= self.body.node_count() {
+                        return None;
+                    }
+                    let ty = self.body.ty(arg).core;
+                    let TermData::Pointer(t) = self.pt.fcu.pool.view(ty) else {
+                        return None;
+                    };
+                    (self.body.locals.get(local.index())?.ty.core == t).then_some((ty, t))
+                };
+                let (Some((_, base)), Some((dst, object))) =
+                    (local_ty(loaded.slot), local_ty(direct.slot))
+                else {
+                    return false;
+                };
+                let Some(mut ptr) = path
+                    .indices()
+                    .and_then(|p| inline_projection_type(self.pt, base, p))
+                else {
+                    return false;
+                };
+                let fcu = self.pt.fcu;
+                if let TermData::Optional(t) = fcu.pool.view(ptr) {
+                    ptr = t;
+                }
+                let TermData::Pointer(target) = fcu.pool.view(ptr) else {
+                    return false;
+                };
+                crate::provider::term_is_ground_for_trait_dispatch(fcu, ptr, 0)
+                    && crate::provider::term_is_ground_for_trait_dispatch(fcu, dst, 0)
+                    && !pointer_params_may_alias(fcu, ptr, dst)
+                    && !self.range_storage_contains(target, object, true, false, 0)
+                    && !self.range_storage_contains(object, target, true, false, 0)
+            };
+            if (left.is_empty() && typed_local(&a, &b)) || (right.is_empty() && typed_local(&b, &a))
+            {
+                continue;
+            }
             let context = SeparatedCallContext {
                 callee: decl,
                 param_a: a.slot,
