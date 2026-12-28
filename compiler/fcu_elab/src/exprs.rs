@@ -16466,12 +16466,12 @@ fn finish_decl_call_with_carried_env(
     let base_offset = pre_args.len();
     // Track dependent value/type arguments (`comptime T: Type, values: List<T>`) to substitute
     // `Bound(0, k)` in subsequent parameter types, default expressions, and return types.
-    let mut dep_param_vals: SmallVec<[TermId; 8]> =
-        SmallVec::from_elem(TermId::ANY_TYPE, param_tys.len());
+    let mut dep_param_vals: SmallVec<[TypeRef; 8]> =
+        SmallVec::from_elem(TypeRef::from_closed(TermId::ANY_TYPE), param_tys.len());
     let mut has_dep_param_val = false;
     for (pi, &(pre_e, _)) in pre_args.iter().enumerate() {
         if pi < dep_param_vals.len() {
-            if let Some(dt) = extract_dep_param_term(elab, pre_e) {
+            if let Some(dt) = extract_dep_param_ref(elab, pre_e) {
                 dep_param_vals[pi] = dt;
                 has_dep_param_val = true;
             }
@@ -16534,10 +16534,50 @@ fn finish_decl_call_with_carried_env(
     } else {
         fcu::RuntimeEnvId::EMPTY
     };
+    // Open the ordinary binder first. A comptime type argument can carry
+    // runtime identities of its own. Rebase only referenced arguments into
+    // the template environment before opening the outer clause binder.
+    let bind_ordinary =
+        |elab: &mut UnitElab<'_, '_, '_>, pt: TermId, args: &[TypeRef], active: bool| {
+            let mut env = fcu::RuntimeEnvId::EMPTY;
+            if term_contains_hole(elab.pool(), pt, 0) {
+                let mut atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                for (pd, &m) in type_param_decls.iter().zip(clause_metas.iter()) {
+                    if pd.sort == Sort::Runtime
+                        && let Ok(tr) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                        && let Some(atom) = fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
+                    {
+                        atoms.push(atom);
+                    }
+                }
+                env = if atoms.is_empty() {
+                    subject_env
+                } else {
+                    elab.intern_runtime_env(&atoms)
+                };
+            }
+            if !active {
+                return (TypeRef::new(pt, env), 1u32);
+            }
+            if args.iter().all(|tr| tr.env.is_empty()) {
+                let cores: SmallVec<[TermId; 8]> = args.iter().map(|tr| tr.core).collect();
+                return (
+                    TypeRef::new(subst_term(elab.pool(), elab.tid(), pt, 0, &cores), env),
+                    0,
+                );
+            }
+            let inputs: SmallVec<[semantic_pool::InferTermId; 8]> =
+                args.iter().map(|&tr| elab.inf.frozen(tr)).collect();
+            let bound = elab.inf.instantiate(pt, env, &inputs);
+            let tr = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), bound)
+                .expect("ordinary binder arguments are all frozen");
+            (tr, 0)
+        };
+
     let compute_param_expected = |elab: &mut UnitElab<'_, '_, '_>,
                                   param_idx: usize,
                                   allow_partial_clauses: bool,
-                                  dep_vals: &[TermId],
+                                  dep_vals: &[TypeRef],
                                   has_dep: bool|
      -> Option<TypeRef> {
         let is_variadic_slot = variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx);
@@ -16550,11 +16590,9 @@ fn finish_decl_call_with_carried_env(
         if pt == TermId::ANY_TYPE {
             return None;
         }
-        let (pt_dep, clause_depth) = if has_dep {
-            (subst_term(elab.pool(), elab.tid(), pt, 0, dep_vals), 0u32)
-        } else {
-            (pt, 1u32)
-        };
+        let (pt_dep, clause_depth) = bind_ordinary(elab, pt, dep_vals, has_dep);
+        let template_env = pt_dep.env;
+        let pt_dep = pt_dep.core;
         // A view argument keeps its own type until AsCell selection.
         if is_variadic_slot
             && (pt_dep == TermId::MEMORY_VIEW || variadic_is_collector(elab.pool(), pt_dep))
@@ -16562,7 +16600,7 @@ fn finish_decl_call_with_carried_env(
             return None;
         }
         let raw_tr = if clause_metas.is_empty() {
-            Some(TypeRef::from_closed(pt_dep))
+            Some(TypeRef::new(pt_dep, template_env))
         } else if allow_partial_clauses {
             let shifted = if clause_depth == 1 {
                 semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
@@ -16578,25 +16616,6 @@ fn finish_decl_call_with_carried_env(
                     },
                 )
                 .collect();
-            let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
-                let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                for (ci, pd) in type_param_decls.iter().enumerate() {
-                    if pd.sort == Sort::Runtime
-                        && let Some(&m) = clause_metas.get(ci)
-                        && let Ok(tr) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                        && let Some(atom) = fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
-                    {
-                        rt_atoms.push(atom);
-                    }
-                }
-                if rt_atoms.is_empty() {
-                    fcu::RuntimeEnvId::EMPTY
-                } else {
-                    elab.intern_runtime_env(&rt_atoms)
-                }
-            } else {
-                fcu::RuntimeEnvId::EMPTY
-            };
             let inst = elab.inf.instantiate(shifted, template_env, &partial_args);
             freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
         } else {
@@ -16604,25 +16623,6 @@ fn finish_decl_call_with_carried_env(
                 semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
             } else {
                 pt_dep
-            };
-            let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
-                let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                for (ci, pd) in type_param_decls.iter().enumerate() {
-                    if pd.sort == Sort::Runtime
-                        && let Some(&m) = clause_metas.get(ci)
-                        && let Ok(tr) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                        && let Some(atom) = fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
-                    {
-                        rt_atoms.push(atom);
-                    }
-                }
-                if rt_atoms.is_empty() {
-                    fcu::RuntimeEnvId::EMPTY
-                } else {
-                    elab.intern_runtime_env(&rt_atoms)
-                }
-            } else {
-                fcu::RuntimeEnvId::EMPTY
             };
             let inst = elab.inf.instantiate(shifted, template_env, &clause_metas);
             freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
@@ -16651,7 +16651,7 @@ fn finish_decl_call_with_carried_env(
                              i: usize,
                              arg_expr: OwnedExprId,
                              allow_partial_clauses: bool,
-                             dep_vals: &mut SmallVec<[TermId; 8]>,
+                             dep_vals: &mut SmallVec<[TypeRef; 8]>,
                              has_dep: &mut bool|
      -> ElabResult<(ExprId, TypeRef)> {
         let param_idx = base_offset + i;
@@ -16681,7 +16681,7 @@ fn finish_decl_call_with_carried_env(
                 .get(param_idx)
                 .copied()
                 .unwrap_or(Sort::Runtime);
-            if let Some(dt) = extract_dep_param_term(elab, ir_a) {
+            if let Some(dt) = extract_dep_param_ref(elab, ir_a) {
                 dep_vals[param_idx] = dt;
                 *has_dep = true;
             } else if p_sort == Sort::Type || param_exp.is_some_and(|e| e.core == TermId::TYPE) {
@@ -16692,11 +16692,9 @@ fn finish_decl_call_with_carried_env(
                 if let Ok(sym_ty) = eval_type_expr(exec, elab.pt, file, arg_expr, &scope)
                     && sym_ty != TermId::ANY_TYPE
                 {
-                    dep_vals[param_idx] = sym_ty;
+                    dep_vals[param_idx] = clause_term_type_ref(elab, sym_ty);
                     if !caller_is_comptime_ctx {
-                        ir_a = elab
-                            .body
-                            .emit_type_value(TypeRef::from_closed(sym_ty), a_ty, range);
+                        ir_a = elab.body.emit_type_value(dep_vals[param_idx], a_ty, range);
                     }
                 }
                 *has_dep = true;
@@ -16705,27 +16703,21 @@ fn finish_decl_call_with_carried_env(
             }
         }
         if let Some(&param_template) = param_tys.get(param_idx) {
-            let (pt_dep, clause_depth) = if *has_dep {
-                (
-                    subst_term(elab.pool(), elab.tid(), param_template, 0, dep_vals),
-                    0u32,
-                )
-            } else {
-                (param_template, 1u32)
-            };
+            let (pt_dep, clause_depth) = bind_ordinary(elab, param_template, dep_vals, *has_dep);
+            let template_env = pt_dep.env;
+            let pt_dep = pt_dep.core;
             if !(variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx)
                 && variadic_is_collector(elab.pool(), pt_dep))
             {
                 let param_inf = if clause_metas.is_empty() {
-                    elab.inf.frozen(TypeRef::from_closed(pt_dep))
+                    elab.inf.frozen(TypeRef::new(pt_dep, template_env))
                 } else {
                     let shifted = if clause_depth == 1 {
                         semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
                     } else {
                         pt_dep
                     };
-                    elab.inf
-                        .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &clause_metas)
+                    elab.inf.instantiate(shifted, template_env, &clause_metas)
                 };
                 let arg_inf = elab.inf.frozen(a_ty);
                 let pool = elab.pool();
@@ -16941,7 +16933,7 @@ fn finish_decl_call_with_carried_env(
     // Helper: collect the unresolved `MetaId`s blocking parameter `param_idx`'s contextual input type.
     let blocking_metas_for_param = |elab: &mut UnitElab<'_, '_, '_>,
                                     param_idx: usize,
-                                    dep_vals: &[TermId],
+                                    dep_vals: &[TypeRef],
                                     has_dep: bool|
      -> SmallVec<[semantic_pool::MetaId; 4]> {
         let mut out = SmallVec::new();
@@ -16955,7 +16947,7 @@ fn finish_decl_call_with_carried_env(
             return out;
         }
         let (pt_dep, clause_depth) = if has_dep {
-            (subst_term(elab.pool(), elab.tid(), pt, 0, dep_vals), 0u32)
+            (bind_ordinary(elab, pt, dep_vals, true).0.core, 0u32)
         } else {
             (pt, 1u32)
         };
@@ -17078,7 +17070,7 @@ fn finish_decl_call_with_carried_env(
     // deferred named clause type-inputs in deterministic source order!).
     let drive_call_site_queue = |elab: &mut UnitElab<'_, '_, '_>,
                                  elaborated_pos: &mut SmallVec<[Option<(ExprId, TypeRef)>; 8]>,
-                                 dep_vals: &mut SmallVec<[TermId; 8]>,
+                                 dep_vals: &mut SmallVec<[TypeRef; 8]>,
                                  has_dep: &mut bool|
      -> ElabResult<()> {
         let mut guard = 0u32;
@@ -17436,7 +17428,7 @@ fn finish_decl_call_with_carried_env(
             // Defaults and implicit inputs can precede, separate or follow collectors.
             let bind_fixed = |elab: &mut UnitElab<'_, '_, '_>,
                               pre_args: &mut Vec<(ExprId, TypeRef)>,
-                              dep_param_vals: &mut [TermId],
+                              dep_param_vals: &mut [TypeRef],
                               has_dep_param_val: &mut bool,
                               fixed_end: usize,
                               consume_positions: bool|
@@ -17451,7 +17443,7 @@ fn finish_decl_call_with_carried_env(
                         if let Some(&pair) = pos_pairs.get(pos_cursor) {
                             pos_cursor += 1;
                             if p_idx < dep_param_vals.len() {
-                                if let Some(dt) = extract_dep_param_term(elab, pair.0) {
+                                if let Some(dt) = extract_dep_param_ref(elab, pair.0) {
                                     dep_param_vals[p_idx] = dt;
                                     *has_dep_param_val = true;
                                 }
@@ -17465,16 +17457,11 @@ fn finish_decl_call_with_carried_env(
                         .copied()
                         .filter(|&pt| pt != TermId::ANY_TYPE)
                         .and_then(|pt| {
-                            let (pt_dep, clause_depth) = if *has_dep_param_val {
-                                (
-                                    subst_term(elab.pool(), elab.tid(), pt, 0, &dep_param_vals),
-                                    0u32,
-                                )
-                            } else {
-                                (pt, 1u32)
-                            };
+                            let (bound, clause_depth) =
+                                bind_ordinary(elab, pt, dep_param_vals, *has_dep_param_val);
+                            let pt_dep = bound.core;
                             let raw_tr = if clause_metas.is_empty() {
-                                Some(TypeRef::from_closed(pt_dep))
+                                Some(bound)
                             } else {
                                 let shifted = if clause_depth == 1 {
                                     semantic_pool::shift_bound(
@@ -17504,34 +17491,7 @@ fn finish_decl_call_with_carried_env(
                                             }
                                         })
                                         .collect();
-                                let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
-                                    let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                                    for (ci, pd) in type_param_decls.iter().enumerate() {
-                                        if pd.sort == Sort::Runtime
-                                            && let Some(&m) = clause_metas.get(ci)
-                                            && let Ok(tr) = freeze_type_ref(
-                                                &elab.inf,
-                                                elab.pool(),
-                                                elab.tid(),
-                                                m,
-                                            )
-                                            && let Some(atom) =
-                                                fcu_tyres::extract_single_runtime_atom(
-                                                    elab.pool(),
-                                                    tr,
-                                                )
-                                        {
-                                            rt_atoms.push(atom);
-                                        }
-                                    }
-                                    if rt_atoms.is_empty() {
-                                        fcu::RuntimeEnvId::EMPTY
-                                    } else {
-                                        elab.intern_runtime_env(&rt_atoms)
-                                    }
-                                } else {
-                                    fcu::RuntimeEnvId::EMPTY
-                                };
+                                let template_env = bound.env;
                                 let inst =
                                     elab.inf.instantiate(shifted, template_env, &partial_args);
                                 freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
@@ -17557,7 +17517,7 @@ fn finish_decl_call_with_carried_env(
                         .find(|&&(n, _, _)| n == fp.name.as_str())
                     {
                         if p_idx < dep_param_vals.len() {
-                            if let Some(dt) = extract_dep_param_term(elab, ne) {
+                            if let Some(dt) = extract_dep_param_ref(elab, ne) {
                                 dep_param_vals[p_idx] = dt;
                                 *has_dep_param_val = true;
                             }
@@ -17594,7 +17554,7 @@ fn finish_decl_call_with_carried_env(
                             exec, elab, decl, &fp.name, p_exp, span, range,
                         )? {
                             if p_idx < dep_param_vals.len() {
-                                if let Some(dt) = extract_dep_param_term(elab, imp_e) {
+                                if let Some(dt) = extract_dep_param_ref(elab, imp_e) {
                                     dep_param_vals[p_idx] = dt;
                                     *has_dep_param_val = true;
                                 }
@@ -17638,7 +17598,7 @@ fn finish_decl_call_with_carried_env(
                                 let (de, dt) =
                                     coerce_to_expected_wrapper(elab, raw_de, raw_dt, p_exp, range);
                                 if p_idx < dep_param_vals.len() {
-                                    if let Some(dt_val) = extract_dep_param_term(elab, de) {
+                                    if let Some(dt_val) = extract_dep_param_ref(elab, de) {
                                         dep_param_vals[p_idx] = dt_val;
                                         *has_dep_param_val = true;
                                     }
@@ -17709,7 +17669,7 @@ fn finish_decl_call_with_carried_env(
                     .unwrap_or_else(|| format!("decl#{}", decl.0));
                 let resolve_var_param_ty = |elab: &mut UnitElab<'_, '_, '_>,
                                             p_idx: usize,
-                                            dep_param_vals: &[TermId],
+                                            dep_param_vals: &[TypeRef],
                                             has_dep_param_val: bool|
                  -> Option<TermId> {
                     let &pt = param_tys.get(p_idx)?;
@@ -17717,10 +17677,7 @@ fn finish_decl_call_with_carried_env(
                         return None;
                     }
                     let (pt_dep, clause_depth) = if has_dep_param_val {
-                        (
-                            subst_term(elab.pool(), elab.tid(), pt, 0, dep_param_vals),
-                            0u32,
-                        )
+                        (bind_ordinary(elab, pt, dep_param_vals, true).0.core, 0u32)
                     } else {
                         (pt, 1u32)
                     };
@@ -17800,7 +17757,7 @@ fn finish_decl_call_with_carried_env(
                                          elab: &mut UnitElab<'_, '_, '_>,
                                          v_idx: usize,
                                          entries_src: &[(&str, ExprId, TypeRef)],
-                                         dep_param_vals: &[TermId],
+                                         dep_param_vals: &[TypeRef],
                                          has_dep_param_val: bool|
                      -> ElabResult<(ExprId, TypeRef)> {
                         let mut out_entries = Vec::with_capacity(entries_src.len());
@@ -18877,8 +18834,7 @@ fn finish_decl_call_with_carried_env(
                         subst_term(elab.pool(), elab.tid(), v_pt, 1, &frozen_core_inputs)
                     };
                     if has_dep_param_val {
-                        inst_vpt =
-                            subst_term(elab.pool(), elab.tid(), inst_vpt, 0, &dep_param_vals);
+                        inst_vpt = bind_ordinary(elab, inst_vpt, &dep_param_vals, true).0.core;
                     }
                     inst_vpt =
                         crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_vpt);
@@ -18933,22 +18889,19 @@ fn finish_decl_call_with_carried_env(
             if pt == TermId::ANY_TYPE {
                 continue;
             }
+            let (bound, clause_depth) = bind_ordinary(elab, pt, &dep_param_vals, has_dep_param_val);
             let (inst_pt, inst_pt_env) = if frozen_decl_inputs.is_empty() {
-                let mut t = pt;
-                if has_dep_param_val {
-                    t = subst_term(elab.pool(), elab.tid(), t, 0, &dep_param_vals);
-                }
-                t = crate::sigs::normalize_deferred_error_result(exec, elab.pt, t);
-                (t, fcu::RuntimeEnvId::EMPTY)
+                let t = crate::sigs::normalize_deferred_error_result(exec, elab.pt, bound.core);
+                (
+                    t,
+                    if term_contains_hole(elab.pool(), t, 0) {
+                        bound.env
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    },
+                )
             } else {
-                let (pt_dep, clause_depth) = if has_dep_param_val {
-                    (
-                        subst_term(elab.pool(), elab.tid(), pt, 0, &dep_param_vals),
-                        0u32,
-                    )
-                } else {
-                    (pt, 1u32)
-                };
+                let pt_dep = bound.core;
                 let shifted_pt = if clause_depth == 1 {
                     semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
                 } else {
@@ -18958,26 +18911,7 @@ fn finish_decl_call_with_carried_env(
                     .iter()
                     .map(|&tr| elab.inf.frozen(tr))
                     .collect();
-                let template_env = if term_contains_hole(elab.pool(), shifted_pt, 0) {
-                    let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                    for (ci, pd) in type_param_decls.iter().enumerate() {
-                        if pd.sort == Sort::Runtime
-                            && let Some(&tr) = frozen_decl_inputs.get(ci)
-                            && let Some(atom) =
-                                fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
-                        {
-                            rt_atoms.push(atom);
-                        }
-                    }
-                    if rt_atoms.is_empty() {
-                        fcu::RuntimeEnvId::EMPTY
-                    } else {
-                        elab.intern_runtime_env(&rt_atoms)
-                    }
-                } else {
-                    fcu::RuntimeEnvId::EMPTY
-                };
-                let inst_inf = elab.inf.instantiate(shifted_pt, template_env, &arg_infs);
+                let inst_inf = elab.inf.instantiate(shifted_pt, bound.env, &arg_infs);
                 let frozen_pt = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst_inf)
                     .unwrap_or_else(|_| {
                         let fallback_core = subst_term(
@@ -19112,9 +19046,12 @@ fn finish_decl_call_with_carried_env(
         // until all arguments participating in an equality share a hole map.
         for (i, sort) in callee_param_sorts.iter().enumerate() {
             if *sort != Sort::Runtime {
-                cap_args.push(TypeRef::from_closed(
-                    dep_param_vals.get(i).copied().unwrap_or(TermId::ANY_TYPE),
-                ));
+                cap_args.push(
+                    dep_param_vals
+                        .get(i)
+                        .copied()
+                        .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE)),
+                );
             }
         }
         // Revisit symbolic value expressions in the declaration's own
@@ -19250,21 +19187,14 @@ fn finish_decl_call_with_carried_env(
     // Compute instantiated return type (`Bound(1, i)` inside the opened `Function` binder,
     // plus `Bound(0, k)` for dependent value/type parameters like `comptime T: Type -> List<T>`),
     // merging ONLY the `RuntimeEnvId`s actually referenced by `ret_ty` via `InferenceArena::instantiate`.
+    let (bound_ret, clause_depth) = bind_ordinary(elab, ret_ty, &dep_param_vals, has_dep_param_val);
     let (mut inst_ret_core, inst_ret_env_opt) = if frozen_decl_inputs.is_empty() {
-        let mut r = ret_ty;
-        if has_dep_param_val {
-            r = subst_term(elab.pool(), elab.tid(), r, 0, &dep_param_vals);
-        }
-        (r, None)
+        (
+            bound_ret.core,
+            (!bound_ret.env.is_empty()).then_some(bound_ret.env),
+        )
     } else {
-        let (rt_dep, clause_depth) = if has_dep_param_val {
-            (
-                subst_term(elab.pool(), elab.tid(), ret_ty, 0, &dep_param_vals),
-                0u32,
-            )
-        } else {
-            (ret_ty, 1u32)
-        };
+        let rt_dep = bound_ret.core;
         let shifted_rt = if clause_depth == 1 {
             semantic_pool::shift_bound(elab.pool(), elab.tid(), rt_dep, -1, 1)
         } else {
@@ -19274,9 +19204,7 @@ fn finish_decl_call_with_carried_env(
             .iter()
             .map(|&tr| elab.inf.frozen(tr))
             .collect();
-        let inst_inf = elab
-            .inf
-            .instantiate(shifted_rt, fcu::RuntimeEnvId::EMPTY, &arg_infs);
+        let inst_inf = elab.inf.instantiate(shifted_rt, bound_ret.env, &arg_infs);
         match freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst_inf) {
             Ok(fr) => (
                 fr.core,
@@ -19351,13 +19279,13 @@ fn finish_decl_call_with_carried_env(
             let is_concrete_ct = callee_param_sorts
                 .get(i)
                 .is_some_and(|s| *s != Sort::Runtime)
-                && v != TermId::ANY_TYPE
-                && !crate::sigs::term_contains_symbolic(elab.pool(), v, 0);
+                && v.core != TermId::ANY_TYPE
+                && !crate::sigs::term_contains_symbolic(elab.pool(), v.core, 0);
             if is_concrete_ct {
                 if ordinary_inputs.len() <= i {
                     ordinary_inputs.resize(i + 1, None);
                 }
-                ordinary_inputs[i] = Some(TypeRef::from_closed(v));
+                ordinary_inputs[i] = Some(v);
                 has_concrete_ordinary_input = true;
             }
         }
@@ -20016,7 +19944,7 @@ fn finish_decl_call_with_carried_env(
         || (has_dep_param_val
             && dep_param_vals
                 .iter()
-                .any(|&a| term_contains_hole(elab.pool(), a, 0)));
+                .any(|&a| term_contains_hole(elab.pool(), a.core, 0)));
     if need_carried {
         let mut carried_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
         if !effective_carried_env_hir.is_empty() && (env_arg_exprs.is_empty() || self_subj_has_hole)
@@ -20090,8 +20018,8 @@ fn finish_decl_call_with_carried_env(
                 });
             }
             if has_dep_param_val {
-                for &core in &dep_param_vals {
-                    collect(TypeRef::from_closed(core));
+                for &tr in &dep_param_vals {
+                    collect(tr);
                 }
             }
             // A nested element can depend on the very same allocator
@@ -22646,6 +22574,19 @@ fn elaborate_closure_expr(
     Ok((e, clos_ty))
 }
 
+fn extract_dep_param_ref(elab: &UnitElab<'_, '_, '_>, expr_id: ExprId) -> Option<TypeRef> {
+    match elab.body.expr_view(expr_id) {
+        body_ir::ExprView::TypeValue(tr)
+        | body_ir::ExprView::ComptimeValue(tr)
+        | body_ir::ExprView::StagedValue(tr)
+            if !tr.env.is_empty() =>
+        {
+            Some(tr)
+        }
+        _ => extract_dep_param_term(elab, expr_id).map(|core| clause_term_type_ref(elab, core)),
+    }
+}
+
 fn extract_dep_param_term(elab: &UnitElab<'_, '_, '_>, expr_id: ExprId) -> Option<TermId> {
     match elab.body.expr_view(expr_id) {
         body_ir::ExprView::TypeValue(tr)
@@ -22825,7 +22766,7 @@ fn elaborate_callee_default_arg(
     callee_sig: &crate::hir_repr::OwnedFnSig,
     type_param_decls: &[fcu_tyres::ParamDecl],
     clause_metas: &[semantic_pool::InferTermId],
-    dep_param_vals: &[TermId],
+    dep_param_vals: &[TypeRef],
     pre_args: &mut [(ExprId, TypeRef)],
     p_idx: usize,
     def_e: OwnedExprId,
@@ -22906,7 +22847,7 @@ fn elaborate_callee_default_arg(
         let prev_sym = elab.intern_sym(&prev_fp.name);
         let ct_term = dep_param_vals
             .get(prev_idx)
-            .copied()
+            .map(|tr| tr.core)
             .filter(|&t| t != TermId::ANY_TYPE)
             .or_else(|| {
                 if prev_fp.ty.is_comptime() {

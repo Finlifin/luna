@@ -6774,3 +6774,51 @@ fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
 "#,
     );
 }
+
+#[test]
+fn ordinary_type_arguments_retain_runtime_identity_in_open_instances() {
+    build_and_run_ok(
+        "ordinary_type_identity",
+        r#"
+struct Token where quote key: lift *u32 {
+    n: u32,
+}
+
+fn pass(comptime Dst: Type, dst: *Dst) -> &dst *Dst = dst;
+
+fn relay(out: *T) -> &out *T where T: Type {
+    pass(T, out)
+}
+
+fn main() -> i32 {
+    var key = 0u32;
+    var token = Token<key.ref> { n: 17u32 }
+    let result = relay(token.ref);
+    if result.n.* == 17u32 { 0i32 } else { 1i32 }
+}
+"#,
+    );
+}
+
+#[test]
+fn ordinary_type_arguments_reject_distinct_runtime_origins() {
+    assert_rejects_semantic(
+        "ordinary_type_distinct",
+        r#"
+struct Token where quote key: lift *u32 {
+    n: u32,
+}
+
+fn pass(comptime Dst: Type, dst: *Dst) -> &dst *Dst = dst;
+
+fn main() -> i32 {
+    var left = 0u32;
+    var right = 0u32;
+    var token = Token<right.ref> { n: 17u32 }
+    let _ = pass(Token<left.ref>, token.ref);
+    0i32
+}
+"#,
+        &["type mismatch"],
+    );
+}

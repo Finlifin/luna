@@ -346,14 +346,6 @@ pub fn elaborate_open_instance(
     } else {
         subst_term(elab.pool(), elab.tid(), sig_ret, 1, &decl_inputs)
     };
-    inst_ret = crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_ret);
-    let ret_env = if crate::exprs::term_contains_hole(elab.pool(), inst_ret, 0) {
-        open_env
-    } else {
-        fcu::RuntimeEnvId::EMPTY
-    };
-    elab.expected_return_ty = Some(TypeRef::new(inst_ret, ret_env));
-
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
     if !body_id.is_none() {
         let owned_body = file.body(body_id);
@@ -436,15 +428,20 @@ pub fn elaborate_open_instance(
             }
         }
         if has_dep_rigid {
-            if let Some(exp_ret) = elab.expected_return_ty {
-                let ret_subst =
-                    subst_term(elab.pool(), elab.tid(), exp_ret.core, 0, &dep_param_rigids);
-                let ret_norm =
-                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, ret_subst);
-                elab.expected_return_ty = Some(TypeRef::new(ret_norm, exp_ret.env));
-            }
+            inst_ret = subst_term(elab.pool(), elab.tid(), inst_ret, 0, &dep_param_rigids);
         }
     }
+
+    // Both binders can introduce canonical holes. Attach the instance
+    // environment only after opening the ordinary parameter binder too.
+    inst_ret = crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_ret);
+    let ret_env = if crate::exprs::term_contains_hole(elab.pool(), inst_ret, 0) {
+        open_env
+    } else {
+        fcu::RuntimeEnvId::EMPTY
+    };
+    let contract_ret_ty = TypeRef::new(inst_ret, ret_env);
+    elab.expected_return_ty = Some(contract_ret_ty);
 
     // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities
     // and `elab.capabilities` with `requires T :- Trait` / `requires A :- Trait` bounds
@@ -616,9 +613,6 @@ pub fn elaborate_open_instance(
 
     // Elaborate return `&r T` reachability targets and `requires` / `ensures` / `decreases` /
     // `outcomes` contracts so `verify_instance_claimed` sees the full declared contract surface.
-    let contract_ret_ty = elab
-        .expected_return_ty
-        .unwrap_or_else(|| TypeRef::from_closed(inst_ret));
     exec.elaborate_fn_contracts(&mut elab, &file, fn_sig, contract_ret_ty, body_id, true)?;
 
     // Elaborate the body directly into flat SoA `BodyIr`!
