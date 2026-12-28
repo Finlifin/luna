@@ -2951,7 +2951,7 @@ test contract_text_storage_is_constant_after_specialization {
     let roots = [literal, term, closed, staged];
     var paths = Vec<Place>.new();
     for i in 0usize..4usize {
-        views(pool.ref, body.ref, roots[i], paths.ref, 0u32).unwrap();
+        views(pool.ref, body.ref, roots[i].*, paths.ref, 0u32).unwrap();
         std.panic.assert_eq(paths.len(), i + 1usize);
         std.panic.assert_eq(paths.get(i).unwrap(), Place { root: .constant, ordinal: 0u32 });
     }
