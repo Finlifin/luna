@@ -710,16 +710,14 @@ python3 -B development/cargo.py build --release -p luna
 | [`demos/`](demos/README.md) | 5 个独立 Flurry 应用（`freight`、`rollup`、`relief`、`folio`、`catalog`）及可复现语料与校验套件 |
 | [`eco/`](eco/README.md) | 编辑器生态工具：Tree-sitter 语法（[`tree-sitter-flurry`](eco/tree-sitter-flurry/README.md)）与 VS Code 插件（[`vscode-flurry`](eco/vscode-flurry/README.md)） |
 | [`formal/`](formal/README.md) | Lean 4 形式化语义、验证条件模型与证明重放工件 |
-| [`docs/`](docs/README.md) | Flurry 语言规范、编译器架构、程序合成与工程风格指南 |
-| [`flurry_tutorial/`](flurry_tutorial/README.md) | **《Flurry 演进手记》**：200 篇循序渐进的系统编程实战教程 |
+| [`docs/`](docs/README.md) 与 [`i18n/zh-CN/docs/`](i18n/zh-CN/docs/README.md) | 中英双语 Flurry 语言规范、编译器架构、程序合成与工程风格指南 |
 | [`tests/`](tests/language/README.md) 与 [`development/`](development/README.md) | 语言、自举与分配器回归测试套件、可运行示例与开发自动化脚本 |
 
 ---
 
 ## 文档与学习路径
 
-- **语言规范**：[`docs/README.md`](docs/README.md) · [`docs/introduction.md`](docs/introduction.md)
-- **200 篇实战教程**：[`flurry_tutorial/README.md`](flurry_tutorial/README.md)
+- **语言规范**：[`i18n/zh-CN/docs/README.md`](i18n/zh-CN/docs/README.md)（[English](docs/README.md)）· [`i18n/zh-CN/docs/introduction.md`](i18n/zh-CN/docs/introduction.md)
 - **内置包与三层生态**：[`library/README.md`](library/README.md) · [`library/STRUCTURE.md`](library/STRUCTURE.md) · [`ecosystem/README.md`](ecosystem/README.md) · [`packages/README.md`](packages/README.md)
 - **自举编译器与应用语料**：[`compiler-neo/README.md`](compiler-neo/README.md) · [`demos/README.md`](demos/README.md)
 - **形式化语义与编辑器工具**：[`formal/README.md`](formal/README.md) · [`eco/README.md`](eco/README.md)

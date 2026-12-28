@@ -710,16 +710,14 @@ This repository contains over one million lines of Flurry source code spanning t
 | [`demos/`](demos/README.md) | 5 standalone Flurry applications (`freight`, `rollup`, `relief`, `folio`, `catalog`) with a reproducible corpus and verification harness |
 | [`eco/`](eco/README.md) | Editor tooling: Tree-sitter grammar ([`tree-sitter-flurry`](eco/tree-sitter-flurry/README.md)) and VS Code extension ([`vscode-flurry`](eco/vscode-flurry/README.md)) |
 | [`formal/`](formal/README.md) | Lean 4 formal semantics, verification condition models, and proof replay artifacts |
-| [`docs/`](docs/README.md) | Language specification, compiler architecture, program synthesis, and engineering style guides |
-| [`flurry_tutorial/`](flurry_tutorial/README.md) | *Flurry Evolution Notes*: a 200-episode hands-on systems programming tutorial series |
+| [`docs/`](docs/README.md) & [`i18n/zh-CN/docs/`](i18n/zh-CN/docs/README.md) | Bilingual language specification, compiler architecture, program synthesis, and engineering style guides |
 | [`tests/`](tests/language/README.md) & [`development/`](development/README.md) | Language, bootstrap, and allocator regression suites, runnable examples, and developer automation scripts |
 
 ---
 
 ## Documentation & Learning
 
-- **Language Specification**: [`docs/README.md`](docs/README.md) · [`docs/introduction.md`](docs/introduction.md)
-- **200-Episode Hands-On Tutorial**: [`flurry_tutorial/README.md`](flurry_tutorial/README.md)
+- **Language Specification**: [`docs/README.md`](docs/README.md) ([简体中文](i18n/zh-CN/docs/README.md)) · [`docs/introduction.md`](docs/introduction.md)
 - **Sysroot & Three-Tier Ecosystem**: [`library/README.md`](library/README.md) · [`library/STRUCTURE.md`](library/STRUCTURE.md) · [`ecosystem/README.md`](ecosystem/README.md) · [`packages/README.md`](packages/README.md)
 - **Self-Hosting Compiler & Applications**: [`compiler-neo/README.md`](compiler-neo/README.md) · [`demos/README.md`](demos/README.md)
 - **Formal Semantics & Editor Tooling**: [`formal/README.md`](formal/README.md) · [`eco/README.md`](eco/README.md)
