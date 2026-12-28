@@ -1057,6 +1057,68 @@ test handler_only_conflicts_with_captured_mutation_in_async_arms {
     }
 }
 
+test async_handler_checks_writes_inside_the_spawned_closure {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let sig = [TermId.ty_unit.raw_u32(), 0u32];
+    let fn_ty = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, sig.as_slice()));
+    let empty = TypeRef.pure_core(TermId.ty_unit);
+    for abi in [0u32, 3u32] {
+        let owner = fc.decls.add();
+        var b = BodyIrBuilder.new(owner);
+        var local = param(num);
+        local.is_mutable = true;
+        let p = b.push_local(local).unwrap();
+        let computation = b.push_expr(RawOp.unit, 0u64, empty);
+        let wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let x = b.push_expr(RawOp.lit_u64, 1u64, num);
+        let store = b.push_expr(RawOp.assign_capture, pack2(0u32, x.raw_u32()), empty);
+        -- A private variable of this task may be modified before the
+        -- outer capture. Only the latter can conflict with sibling tasks.
+        local.is_param = false;
+        let private_slot = b.push_local(local).unwrap();
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, num);
+        let init = b.push_expr(RawOp.let_op, pack2(private_slot.raw_u32(), zero.raw_u32()), empty);
+        let next = b.push_expr(RawOp.lit_u64, 2u64, num);
+        let update =
+            b.push_expr(RawOp.assign_local, pack2(private_slot.raw_u32(), next.raw_u32()), empty);
+        let inner = b.block([init, update, store].as_slice(), null, empty).unwrap();
+        let captures = [BodyOperand.word(0u32), .word(1u32), .local(p), .ty(num), .absent];
+        let thunk = b.packet_expr(RawOp.closure, .expr(inner), captures.as_slice(), fn_ty).unwrap();
+        let arm = b.block([thunk].as_slice(), null, empty).unwrap();
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(owner),
+            .word(0u32),
+            .word(abi),
+            .absent,
+            .ty(num),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(arm),
+        ];
+        let root =
+            b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()) match {
+            error VerifyErr.MutableConflict(
+                issue,
+            ) =>
+                abi == 3u32
+                    and issue.id == store
+                    and issue.created == arm
+                    and issue.fact.place.ordinal == 0u32,
+            error _ => false,
+            _ => abi == 0u32,
+        }
+        std.panic.assert(ok);
+    }
+}
+
 test unsafe_operations_need_a_lexical_grant {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

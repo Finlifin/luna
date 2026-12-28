@@ -1283,6 +1283,7 @@ impl Analysis {
             },
             .capture(.store { capture, value }) => {
                 let slot = self.capture(capture.raw_u32())!;
+                self.check_mutation(id, Place { root: .stack, ordinal: slot.raw_u32() })!;
                 let cell = Slot.local(slot);
                 let origins = graph.origins(.register(value), id)!;
 
@@ -4057,7 +4058,7 @@ impl MemoryEffects {
 fn async_boundary(body: *BodyIr, cfg: *Cfg, id: ExprId) -> !VerifyErr ?ExprId {
     var child = id;
     let words = body.extra_slice();
-    while cfg.parent(child) is parent? do {
+    while cfg.lexical_parent(child) is parent? do {
         let v = BodyExprView<.body = body> { id: parent }
         if v is .effect_op(.handle { handlers, ... }) do {
             var at = handlers.start_usize();

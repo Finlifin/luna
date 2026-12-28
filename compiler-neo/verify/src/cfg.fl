@@ -194,6 +194,18 @@ impl Cfg {
     ^attrs.compilation.inline_always
     pub fn parent(*self, id: ExprId) -> ?ExprId = self.parents[id.index()].*;
 
+    -- A closure body has no execution edge to its literal. For lexical
+    -- ownership only, cross that boundary at the root of its region.
+    fn lexical_parent(*self, id: ExprId) -> ?ExprId {
+        if self.parent(id) is parent? do {
+            return parent;
+        }
+        let owner? = self.owner[id.index()].* else { return null; }
+        let region = self.regions[owner.index()].*;
+        return null while region.root != id;
+        region.closure
+    }
+
     ^attrs.compilation.inline_always
     pub fn reachable(*self, id: ExprId) -> bool = self.owner[id.index()].* == RegionId.ROOT;
 
