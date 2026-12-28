@@ -46,6 +46,6 @@ pub fn main() -> i32 {
     let borrowed = parse_json_borrowed(input).unwrap();
     return 4i32 while owned.root().get("text").as_str().unwrap() != "a long field that needs storage\nnext";
     return 5i32 while borrowed.root().get("id").as_i64().unwrap() != 7i64;
-    std.fmt.println("{}", wire.as_str()).unwrap();
+    std.fmt.println("{}", wire.as_str());
     0i32
 }
