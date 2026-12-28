@@ -4,7 +4,7 @@
 
 ## 从窗口到组件
 
-`DesktopSession<T>` 持有原生窗口、SilverApp 和模型。T 实现 Component、DesktopController 与 Animator。系统首次调用 view，随后通过 pull_event 恢复根栈和订阅栈。计算器的[布局](../../tmp/demos/calculator/src/layout/mod.fl)和[事件处理](../../tmp/demos/calculator/src/layout/controller.fl)使用 [MountedState](MOUNTING.md) 提供这三个接口。下表列出兼容入口，自动投影不需要分配 watch 或 binding。
+`DesktopSession<T>` 持有原生窗口、SilverApp 和模型。T 实现 Component、DesktopController 与 Animator。系统首次调用 view，随后通过 pull_event 恢复根栈和订阅栈。计算器的[布局](../../demos/silver/calculator/src/layout/mod.fl)和[事件处理](../../demos/silver/calculator/src/layout/controller.fl)使用 [MountedState](MOUNTING.md) 提供这三个接口。下表列出兼容入口，自动投影不需要分配 watch 或 binding。
 
 | DSL 属性 | 用途 |
 | --- | --- |
@@ -84,7 +84,7 @@ let changed = app.retarget_spring(slot, 0.0f32);
 
 ```sh
 packages/silver_window/native/build.sh
-LEDGER_REBUILD=1 SILVER_TRACE=1 tmp/demos/csv_editor/run.sh
+LEDGER_REBUILD=1 SILVER_TRACE=1 demos/silver/csv_editor/run.sh
 LD_LIBRARY_PATH="$PWD/packages/silver_window/target/native" SILVER_VULKAN_TEST=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation target/cargo/debug/luna test packages/silver_gui
 SILVER_WINDOW_TEST=1 SILVER_VULKAN_TEST=1 VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation packages/silver_window/native/build.sh
 ```

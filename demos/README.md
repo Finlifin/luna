@@ -114,3 +114,7 @@ diff -qr "$WORK/out3" "$WORK/candidate"
 ~~~
 
 测量时直接启动各应用，单独记录每个进程。生成数据、构建、Python 校验和文件比对放在计时区外。应用本身包含文件读写，特别是逐屏 PPM 导出可能受存储速度影响。固定机器、目标指令集、浮点设置、字体环境和缓存条件，保留各项结果以及所有诊断差异。若图像不同，应检查变化来源后再解释性能结果。
+
+## Silver GUI 桌面示例
+
+独立于上述五个命令行语料应用，[silver/](silver/) 目录收录了基于 Silver GUI 技术栈的桌面演示程序与基准套件（包括 `atelier`、`calculator`、`csv_editor`、`gallery`、`markdown_viewer`、`player`、`silver_bench`、`studio`、`svg_viewer` 及共享模块 `shared/`）。每个子目录自带 `package.fl`、`README.md` 与 `run.sh` 构建运行脚本，可从仓库根目录直接执行（例如 `demos/silver/calculator/run.sh`）。
