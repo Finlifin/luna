@@ -37,7 +37,7 @@ pub pure comptime fn joint_ra_sched(mode: Symbol) -> Object {
 }
 
 {- Fork a function into target-feature multiversion variants with an automatic CPUID dispatch stub. -}
-pub pure comptime fn multiversion(targets: T) -> Object where T {
+pub pure comptime fn multiversion(targets: List<Symbol>) -> Object {
     let attr = { __flurry_pipeline_multiversion: targets }
     attr
 }
