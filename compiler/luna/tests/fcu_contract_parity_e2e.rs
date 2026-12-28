@@ -1010,6 +1010,90 @@ pub fn main() -> i32 { 0i32 }
     });
 }
 
+#[test]
+fn derived_type_equations_use_each_strategy_call_frame() {
+    build_and_run_ok(
+        "derived_assoc_arguments",
+        r#"
+trait Decode {
+    assoc Decoder: Type;
+}
+struct Policy
+where T: Type, strict: bool, limit: usize
+{}
+derive fn policy(.strict: bool = false, .limit: usize = 8usize) for Decode {
+    assoc Decoder: Type = Policy<Self, strict, limit>;
+}
+struct Defaulted {}
+struct Named {}
+struct Strict {}
+derive Decode.use(policy()) for Defaulted;
+derive Decode.use(policy(.limit = 12usize)) for Named;
+derive Decode.use(policy(.limit = 5usize, .strict = true)) for Strict;
+
+trait Inspect {
+    fn limit() -> usize;
+}
+impl Inspect for Policy<T, strict, n>
+where T: Type, strict: bool, n: usize
+{
+    fn limit() -> usize {
+        inline if strict { n + 20usize } else { n }
+    }
+}
+fn read_limit() -> usize where D :- Inspect {
+    D.as(Inspect).limit()
+}
+fn observe() -> usize
+where T :- Decode, requires T.as(Decode).Decoder :- Inspect
+{
+    read_limit<T.as(Decode).Decoder>()
+}
+pub fn main() -> i32 {
+    return 1i32 while observe<Defaulted>() != 8usize;
+    return 2i32 while observe<Named>() != 12usize;
+    return 3i32 while observe<Strict>() != 25usize;
+    0i32
+}
+"#,
+    );
+}
+
+#[test]
+fn derived_type_equations_reject_misbound_arguments() {
+    for (tag, call, expected) in [
+        (
+            "repeated",
+            "policy(.limit = 4usize, .limit = 5usize)",
+            "duplicate argument",
+        ),
+        (
+            "unknown",
+            "policy(.limti = 7usize)",
+            "unknown named parameter",
+        ),
+        (
+            "positional",
+            "policy(3usize)",
+            "too many positional arguments",
+        ),
+    ] {
+        let source = format!(
+            r#"
+trait Decode {{ assoc Decoder: Type; }}
+struct Policy where limit: usize {{}}
+derive fn policy(.limit: usize = 8usize) for Decode {{
+    assoc Decoder: Type = Policy<limit>;
+}}
+struct Item {{}}
+derive Decode.use({call}) for Item;
+pub fn main() -> i32 {{ 0i32 }}
+"#
+        );
+        assert_rejects_semantic(&format!("derived_assoc_{tag}"), &source, &[expected]);
+    }
+}
+
 // =============================================================================
 // PILLAR 4: Affine `Once` Resources, Moves, LIFO Drops, Use-After-Move
 // =============================================================================

@@ -5252,12 +5252,35 @@ fn bind_type_inputs(
     name: &str,
     kind: DeclKind,
 ) -> ElabResult<SmallVec<[TermId; 8]>> {
+    bind_type_inputs_in_frame(
+        pt,
+        tparams,
+        raw_args,
+        file,
+        app_span,
+        name,
+        kind,
+        SmallVec::new(),
+    )
+}
+
+fn bind_type_inputs_in_frame(
+    pt: &PerThread<'_>,
+    tparams: &[ParamDecl],
+    raw_args: &[RawTypeArg],
+    file: fcu::FileId,
+    app_span: SourceSpan,
+    name: &str,
+    kind: DeclKind,
+    mut full_args: SmallVec<[TermId; 8]>,
+) -> ElabResult<SmallVec<[TermId; 8]>> {
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
     let kind = match kind {
         DeclKind::AssocType => "associated type family",
         DeclKind::TypeAlias => "alias",
         DeclKind::Function => "comptime function",
+        DeclKind::CodeGenerator => "derive strategy",
         _ => "nominal",
     };
     // Bind in source order. A named input reserves its formal
@@ -5306,7 +5329,6 @@ fn bind_type_inputs(
             return Err(reject(span, 2266, "duplicate argument".into()));
         }
     }
-    let mut full_args = SmallVec::<[TermId; 8]>::new();
     for (idx, pd) in tparams.iter().enumerate() {
         if let Some(v) = slots[idx] {
             full_args.push(v);
@@ -8469,6 +8491,90 @@ fn format_ownership_error(
     }
 }
 
+/// An associated equation belongs to the selected implementation, not to
+/// the shared strategy template. Rebase its construction frame exactly once.
+/// The resulting equation may still contain the implementation's binders.
+fn instantiate_derived_member(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    implementation: DeclId,
+    interface: DeclId,
+    template: DeclId,
+    construction: &[TermId],
+) -> ElabResult<DeclId> {
+    let fcu = pt.fcu;
+    let table = &fcu.decls;
+    let Some(&owner) = table.meta(implementation) else {
+        return Ok(template);
+    };
+    let Some(&source) = table.meta(template) else {
+        return Ok(template);
+    };
+    // Associated constants, functions and initializer bodies keep the
+    // original declaration and its evaluator. Only a type equation can
+    // be represented by an ordinary substitution in the impl frame.
+    let sig = *pt.ensure_decl_sig(template, exec)?;
+    if sig.sig != TermId::TYPE {
+        return Ok(template);
+    }
+    if table.assoc_recipes.get(template.0).is_none() && exec.load_decl_hir(fcu, template).is_none()
+    {
+        return Ok(template);
+    }
+    let recipe = pt.ensure_trait_assoc(template, exec)?;
+    let Some(equation) = recipe.equation_term.get() else {
+        return Ok(template);
+    };
+    if recipe.init_body != BodyIrHandle::NONE {
+        return Ok(template);
+    }
+    let header = pt.ensure_trait_header(interface, exec)?;
+    let members = fcu_tyres::decode_decl_slice(&fcu.pool, header.members);
+    let Some((idx, &member)) = members.iter().enumerate().find(|(_, id)| {
+        table
+            .meta(**id)
+            .is_some_and(|m| m.kind == source.kind && m.name == source.name)
+    }) else {
+        return Ok(template);
+    };
+    let instantiated = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, equation, 0, construction);
+
+    // Frame-local declaration numbers are not stable across package mounts.
+    let mut identity = semantic_pool::StableHasher::new(0x4445_5249_5641_5353);
+    identity.write_bytes(&owner.stable_hash.0);
+    identity.write_bytes(&source.stable_hash.0);
+    identity.write_u32(idx as u32);
+    let stable_hash = fcu::StableDefHash128::from_u128(
+        (owner.stable_hash.to_u128() & (u128::from(u64::MAX) << 64))
+            | u128::from(identity.finish()),
+    );
+    let generated = table.intern_synth_decl(
+        fcu::SynthDeclKey::ImplAssoc {
+            impl_decl: implementation,
+            assoc_idx: idx as u32,
+        },
+        fcu::DeclMeta {
+            kind: source.kind,
+            flags: source.flags | DeclFlags::IS_SYNTHETIC,
+            parent: OptDeclId::some(implementation),
+            name: source.name,
+            stable_hash,
+            ..owner
+        },
+    );
+    table.sigs.publish(generated.0, sig);
+    table.assoc_recipes.publish(
+        generated.0,
+        AssociatedRecipeData {
+            impl_decl: implementation,
+            member_decl: member,
+            equation_term: OptTermId::some(instantiated),
+            init_body: BodyIrHandle::NONE,
+        },
+    );
+    Ok(generated)
+}
+
 pub fn elaborate_impl_header(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -8872,7 +8978,7 @@ pub fn elaborate_impl_header(
     // resolve to the deriver's real method implementations rather than bodiless trait declarations!
     if methods.is_empty() && matches!(item.kind, OwnedItemKind::Derive { .. }) {
         let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-        let mut explicit_strat_args: SmallVec<[TermId; 4]> = SmallVec::new();
+        let mut explicit_strat_args: SmallVec<[RawTypeArg; 4]> = SmallVec::new();
         let deriver_decl = if let Some(strat_expr) = derive_strategy_opt {
             let (head_expr, raw_call_args) = match &file.expr(strat_expr).kind {
                 OwnedExprKind::Application(head, call_args)
@@ -8889,7 +8995,15 @@ pub fn elaborate_impl_header(
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
                 };
-                explicit_strat_args.push(eval_type_expr(exec, pt, &file, ae, &scope)?);
+                let value = eval_type_expr(exec, pt, &file, ae, &scope)?;
+                let span = file.expr(ae).span;
+                explicit_strat_args.push(match a {
+                    OwnedArg::Named(name, _) | OwnedArg::Property(name, _) => {
+                        RawTypeArg::Named(pt.fcu.pool.intern_sym(pt.tid, name), value, span)
+                    }
+                    OwnedArg::Expand(_) => RawTypeArg::Expand(value, span),
+                    _ => RawTypeArg::Positional(value, span),
+                });
             }
             let resolved_strat = resolve_expr_to_decl(pt, &file, head_expr).or_else(|| {
                 // Fallback for `pub use`-reexported derivers (e.g. `derive Schema<.json>.use(json_schema)`):
@@ -9076,14 +9190,22 @@ pub fn elaborate_impl_header(
             None
         };
         if let Some(deriver_decl) = deriver_decl {
-            // Enforce deriver `where requires` clauses against `(Self = subject, ...trait_args, ...strat_args)`
-            // at derivation construction time (`docs/traits/derivation.md` §策略前置条件).
-            if let Ok(dsig) = pt.ensure_decl_sig(deriver_decl, exec).copied()
-                && !dsig.capabilities.is_empty()
+            // Keep the construction frame distinct from the impl frame.
+            // Collect templates before publishing any generated declarations.
+            let templates: Vec<_> = (0..pt.fcu.decls.decl_count())
+                .map(DeclId)
+                .filter_map(|id| {
+                    let meta = pt.fcu.decls.meta(id)?;
+                    (meta.parent.get() == Some(deriver_decl)).then_some((id, meta.kind))
+                })
+                .collect();
+            let mut inst_args = SmallVec::<[TermId; 8]>::new();
+            let dsig = *pt.ensure_decl_sig(deriver_decl, exec)?;
+            if !dsig.capabilities.is_empty()
+                || templates.iter().any(|&(_, k)| k == DeclKind::AssocType)
             {
                 let d_tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, dsig.type_params);
                 let d_nparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, dsig.normal_params);
-                let mut inst_args: SmallVec<[TermId; 8]> = SmallVec::new();
                 inst_args.push(subject);
                 for tp_idx in 1..d_tparams.len() {
                     let val = derive_trait_args
@@ -9092,17 +9214,26 @@ pub fn elaborate_impl_header(
                         .unwrap_or(TermId::ANY_TYPE);
                     inst_args.push(val);
                 }
-                for (np_idx, np) in d_nparams.iter().enumerate() {
-                    let val = explicit_strat_args
-                        .get(np_idx)
-                        .copied()
-                        .unwrap_or(np.default_val);
-                    inst_args.push(val);
-                }
-                let caps = fcu_tyres::decode_clauses(&pt.fcu.pool, dsig.capabilities);
                 let strat_span = derive_strategy_opt
                     .map(|e| file.expr(e).span)
                     .unwrap_or(item.span);
+                let name = pt
+                    .fcu
+                    .decls
+                    .meta(deriver_decl)
+                    .map(|meta| pt.fcu.pool.sym_str(meta.name))
+                    .unwrap_or("<strategy>");
+                inst_args = bind_type_inputs_in_frame(
+                    pt,
+                    &d_nparams,
+                    &explicit_strat_args,
+                    impl_file,
+                    strat_span,
+                    name,
+                    DeclKind::CodeGenerator,
+                    inst_args,
+                )?;
+                let caps = fcu_tyres::decode_clauses(&pt.fcu.pool, dsig.capabilities);
                 for cap in caps {
                     match cap {
                         ClauseItem::ComptimePred { expr, expected } => {
@@ -9237,21 +9368,16 @@ pub fn elaborate_impl_header(
                     }
                 }
             }
-            // Collect the deriver's child declarations directly from `fcu.decls` via
-            // `DeclMeta.parent` (already rebased for both local and upstream `.flimg` packages!).
-            let target_parent = OptDeclId::some(deriver_decl);
-            for raw_id in 0..pt.fcu.decls.decl_count() {
-                let cand = DeclId(raw_id);
-                if let Some(m_meta) = pt.fcu.decls.meta(cand) {
-                    if m_meta.parent == target_parent {
-                        match m_meta.kind {
-                            DeclKind::AssocType | DeclKind::AssocConst => assoc_recipes.push(cand),
-                            DeclKind::Function | DeclKind::Method | DeclKind::OpenFn => {
-                                methods.push(cand)
-                            }
-                            _ => {}
-                        }
+            for (cand, kind) in templates {
+                match kind {
+                    DeclKind::AssocType => {
+                        assoc_recipes.push(instantiate_derived_member(
+                            exec, pt, decl, trait_decl, cand, &inst_args,
+                        )?);
                     }
+                    DeclKind::AssocConst => assoc_recipes.push(cand),
+                    DeclKind::Function | DeclKind::Method | DeclKind::OpenFn => methods.push(cand),
+                    _ => {}
                 }
             }
         }
@@ -9508,7 +9634,52 @@ pub fn elaborate_trait_assoc(
     };
     let parent_impl = item.parent_decl.unwrap_or(DeclId(0));
     let mut scope = TypeEvalScope::new();
-    if let Ok(imp) = pt.ensure_impl_header(parent_impl, exec) {
+    if pt
+        .fcu
+        .decls
+        .meta(parent_impl)
+        .is_some_and(|m| m.kind == DeclKind::CodeGenerator)
+        && pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.kind == DeclKind::AssocType)
+        && pt.ensure_decl_sig(decl, exec)?.sig == TermId::TYPE
+    {
+        // Match the strategy header's [Self, clauses..., ordinary...] frame.
+        // Ordinary parameters are compile-time values, even if their
+        // declared domain happens to carry a different sort.
+        let sig = pt.ensure_decl_sig(parent_impl, exec)?;
+        let types = fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.type_params);
+        let ordinary = fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.normal_params);
+        for (idx, param) in types.iter().chain(ordinary.iter()).enumerate() {
+            let sort = if idx < types.len() {
+                param.sort
+            } else {
+                Sort::ComptimeValue
+            };
+            let bound = pt.fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::Bound {
+                    depth: 0,
+                    index: idx as u32,
+                    sort,
+                },
+            );
+            if idx == 0 {
+                scope.self_ty = Some(bound);
+            }
+            if let Some(name) = param.name.get() {
+                scope.params.push((
+                    pt.fcu.pool.sym_str(name).to_string(),
+                    None,
+                    bound,
+                    param.domain,
+                    sort,
+                ));
+            }
+        }
+    } else if let Ok(imp) = pt.ensure_impl_header(parent_impl, exec) {
         scope.self_ty = Some(imp.subject);
         let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
         if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_impl) {
