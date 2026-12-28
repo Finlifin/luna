@@ -17,10 +17,18 @@ use display.{CguProductDisplay, HydrationGraphDisplay, HydrationManifestDisplay}
 use dwarf_stream.{DWARF_STREAM_MAGIC, build_gnu_debuglink_section, gnu_debuglink_crc32}
 use elf64_emit.{
     DEFAULT_BASE_VADDR,
+    DT_RELA,
+    DT_RELAENT,
+    DT_RELASZ,
+    DT_RELR,
+    DT_RELRENT,
+    DT_RELRSZ,
     EHDR_SIZE,
     ELF_PAGE_SIZE,
     EM_X86_64,
+    ET_DYN,
     ET_EXEC,
+    ElfArch,
     PF_R,
     PF_W,
     PF_X,
@@ -31,14 +39,19 @@ use elf64_emit.{
     PT_LOAD,
     PT_NOTE,
     PT_PHDR,
+    R_AARCH64_ABS64,
+    R_AARCH64_CALL26,
+    R_AARCH64_RELATIVE,
     R_X86_64_64,
     R_X86_64_GOT32,
     R_X86_64_GOTPCREL,
     R_X86_64_PC32,
     R_X86_64_PLT32,
+    R_X86_64_RELATIVE,
     R_X86_64_REX_GOTPCRELX,
     R_X86_64_TPOFF32,
     SHDR_SIZE,
+    SHT_RELR,
     apply_x86_64_reloc,
     apply_x86_64_reloc_with_got_base,
     atomic_publish_file,
@@ -46,6 +59,7 @@ use elf64_emit.{
     build_plt_slot_bytes,
     decode_relr,
     encode_relr,
+    make_compact_reloc,
     pread_exact_at,
     verify_zero_flurry_tls,
     write_u32_le_at,
@@ -4557,5 +4571,614 @@ test sliding_mmap_pool_aligns_16k_and_64k_page_granularities {
 
     for i in 0usize..paths.len() {
         let _ = linux.unlink_str(paths.get_ref(i).unwrap().as_str());
+    }
+}
+
+fn find_dyn_tag(img: Slice<u8>, dyn_off: usize, dyn_sz: usize, tag: u64) -> ?u64 {
+    var pos = 0usize;
+    while pos + 16usize <= dyn_sz {
+        let t = read_u64(img, dyn_off + pos);
+        let v = read_u64(img, dyn_off + pos + 8usize);
+        return v while t == tag;
+        break while t == 0u64;
+        pos += 16usize;
+    }
+    null
+}
+
+test elf64_pie_data_and_rodata_relative_relr_and_path2_eq_path3 {
+    for arch_idx in 0usize..2usize {
+        let is_arm = arch_idx == 1usize;
+        let arch = if is_arm { ElfArch.aarch64 } else { ElfArch.x86_64 }
+        let abs64_kind = if is_arm { R_AARCH64_ABS64 } else { R_X86_64_64.as(u32) }
+        let rel_type = if is_arm { R_AARCH64_RELATIVE.as(u64) } else { R_X86_64_RELATIVE.as(u64) }
+
+        var strings = StringPool.new();
+        let start_code = if is_arm {
+            [0x00u8, 0x00u8, 0x00u8, 0x14u8, 0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]
+        } else {
+            [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8, 0x90u8, 0x90u8]
+        }
+        let start_rels = if is_arm {
+            [
+                make_compact_reloc(0u32, R_AARCH64_CALL26, 0u32, DiskHandle.local_at(0u32).unwrap(), 0i32),
+            ]
+        } else {
+            [
+                make_compact_reloc(
+                    0u32,
+                    R_X86_64_PC32.as(u32),
+                    1u32,
+                    DiskHandle.local_at(0u32).unwrap(),
+                    -4i32,
+                ),
+            ]
+        }
+        let cgu_start =
+            make_native_cgu(
+                strings.ref,
+                9201u32,
+                "_start",
+                start_code.as_slice(),
+                SectionKind.text_hot,
+                SECTION_FLAG_EXECUTABLE,
+                ["ro_vtable", "rw_ptrs"].as_slice(),
+                start_rels.as_slice(),
+                IpraFnSummary.empty(),
+                Slice<u8>.empty(),
+            );
+
+        let zero16 = Array<u8, 16usize>.from_repeat(0u8);
+        let ro_rels = [
+            make_compact_reloc(0u32, abs64_kind, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+            make_compact_reloc(0u32, abs64_kind, 8u32, DiskHandle.imported_at(1u32).unwrap(), 8i32),
+        ];
+        let cgu_ro =
+            make_native_cgu(
+                strings.ref,
+                9202u32,
+                "ro_vtable",
+                zero16.as_slice(),
+                SectionKind.rodata,
+                0u8,
+                ["_start", "rw_ptrs"].as_slice(),
+                ro_rels.as_slice(),
+                IpraFnSummary.empty(),
+                Slice<u8>.empty(),
+            );
+
+        let rw_rels = [
+            make_compact_reloc(0u32, abs64_kind, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+            make_compact_reloc(0u32, abs64_kind, 8u32, DiskHandle.local_at(0u32).unwrap(), 4i32),
+        ];
+        let cgu_rw =
+            make_native_cgu(
+                strings.ref,
+                9203u32,
+                "rw_ptrs",
+                zero16.as_slice(),
+                SectionKind.data_rw,
+                SECTION_FLAG_WRITABLE,
+                ["ro_vtable"].as_slice(),
+                rw_rels.as_slice(),
+                IpraFnSummary.empty(),
+                Slice<u8>.empty(),
+            );
+
+        let inputs = [cgu_rw.as_slice(), cgu_ro.as_slice(), cgu_start.as_slice()];
+
+        -- Pass A: PIE with `.rela.dyn` (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE`), RELR disabled
+        var cfg_rela = LinkConfig.default_exec().with_pie();
+        cfg_rela.arch = arch;
+        let p2_rela = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg_rela));
+        let p3_rela =
+            unwrap_ok(
+                link_path_streaming(
+                    inputs.as_slice(),
+                    strings.ref,
+                    StreamingLinkConfig {
+                        link: cfg_rela,
+                        mem_budget_bytes: 32768usize,
+                        max_chunk_bytes: 8192usize,
+                        separate_debug: false,
+                    },
+                ),
+            );
+
+        -- Path 2 == Path 3 bit-for-bit identical!
+        std.panic.assert_eq(p2_rela.build_id, p3_rela.elf.build_id);
+        std.panic.assert_eq(p2_rela.bytes.len(), p3_rela.elf.bytes.len());
+        for bi in 0usize..p2_rela.bytes.len() {
+            std.panic.assert_eq(p2_rela.bytes.get(bi).unwrap(), p3_rela.elf.bytes.get(bi).unwrap());
+        }
+
+        let img_a = p2_rela.bytes.as_slice();
+        let lay_a = p2_rela.layout;
+        std.panic.assert_eq(read_u16(img_a, 16usize), ET_DYN);
+        std.panic.assert(lay_a.is_dynamic);
+        std.panic.assert(lay_a.is_pie);
+        std.panic.assert_eq(lay_a.rela_dyn_size, 4u64 * 24u64);
+        std.panic.assert_eq(lay_a.relr_dyn_size, 0u64);
+
+        -- Verify `.dynamic` exposes DT_RELA/DT_RELASZ/DT_RELAENT and omits DT_RELR
+        let dyn_off_a = lay_a.dynamic_file_off.as(usize);
+        let dyn_sz_a = lay_a.dynamic_size.as(usize);
+        std.panic.assert_eq(find_dyn_tag(img_a, dyn_off_a, dyn_sz_a, DT_RELA).unwrap(), lay_a.rela_dyn_vaddr);
+        std.panic.assert_eq(find_dyn_tag(img_a, dyn_off_a, dyn_sz_a, DT_RELASZ).unwrap(), 96u64);
+        std.panic.assert_eq(find_dyn_tag(img_a, dyn_off_a, dyn_sz_a, DT_RELAENT).unwrap(), 24u64);
+        std.panic.assert(find_dyn_tag(img_a, dyn_off_a, dyn_sz_a, DT_RELR).is_none());
+
+        -- Verify all 4 `.rela.dyn` entries are `R_*_RELATIVE`, strictly sorted inside RW `.data`
+        -- (including the promoted `.rodata` vtable!), and match the in-place disk slot values.
+        var expected_offs = Vec<u64>.new();
+        var expected_addends = Vec<u64>.new();
+        let rela_off_a = lay_a.rela_dyn_file_off.as(usize);
+        for ri in 0usize..4usize {
+            let e_off = rela_off_a + ri * 24usize;
+            let r_offset = read_u64(img_a, e_off);
+            let r_info = read_u64(img_a, e_off + 8usize);
+            let r_addend = read_u64(img_a, e_off + 16usize);
+            std.panic.assert_eq(r_info, rel_type);
+            std.panic.assert(r_offset >= lay_a.data_vaddr and r_offset + 8u64 <= lay_a.data_vaddr + lay_a.data_size);
+            if ri > 0usize {
+                std.panic.assert(r_offset > expected_offs.get(ri - 1usize).unwrap());
+            }
+            let disk_fo = (lay_a.data_file_off + (r_offset - lay_a.data_vaddr)).as(usize);
+            std.panic.assert_eq(read_u64(img_a, disk_fo), r_addend);
+            std.panic.assert(r_addend > 0u64);
+            expected_offs.push(r_offset);
+            expected_addends.push(r_addend);
+        }
+
+        -- Pass B: PIE with `.relr.dyn` enabled (`DT_RELR` / `DT_RELRSZ` / `DT_RELRENT`)
+        var cfg_relr = LinkConfig.default_exec().with_pie().with_relr();
+        cfg_relr.arch = arch;
+        let p2_relr = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg_relr));
+        let p3_relr =
+            unwrap_ok(
+                link_path_streaming(
+                    inputs.as_slice(),
+                    strings.ref,
+                    StreamingLinkConfig {
+                        link: cfg_relr,
+                        mem_budget_bytes: 32768usize,
+                        max_chunk_bytes: 8192usize,
+                        separate_debug: false,
+                    },
+                ),
+            );
+
+        std.panic.assert_eq(p2_relr.build_id, p3_relr.elf.build_id);
+        std.panic.assert_eq(p2_relr.bytes.len(), p3_relr.elf.bytes.len());
+        for bi in 0usize..p2_relr.bytes.len() {
+            std.panic.assert_eq(p2_relr.bytes.get(bi).unwrap(), p3_relr.elf.bytes.get(bi).unwrap());
+        }
+
+        let img_b = p2_relr.bytes.as_slice();
+        let lay_b = p2_relr.layout;
+        std.panic.assert_eq(lay_b.rela_dyn_size, 0u64);
+        std.panic.assert(lay_b.relr_dyn_size > 0u64);
+        std.panic.assert_eq(lay_b.relr_dyn_size % 8u64, 0u64);
+
+        let dyn_off_b = lay_b.dynamic_file_off.as(usize);
+        let dyn_sz_b = lay_b.dynamic_size.as(usize);
+        std.panic.assert_eq(find_dyn_tag(img_b, dyn_off_b, dyn_sz_b, DT_RELR).unwrap(), lay_b.relr_dyn_vaddr);
+        std.panic.assert_eq(
+            find_dyn_tag(img_b, dyn_off_b, dyn_sz_b, DT_RELRSZ).unwrap(),
+            lay_b.relr_dyn_size,
+        );
+        std.panic.assert_eq(find_dyn_tag(img_b, dyn_off_b, dyn_sz_b, DT_RELRENT).unwrap(), 8u64);
+        std.panic.assert(find_dyn_tag(img_b, dyn_off_b, dyn_sz_b, DT_RELA).is_none());
+
+        -- Verify section header table contains a `SHT_RELR` entry pointing to `.relr.dyn`
+        var saw_sht_relr = false;
+        for si in 0usize..lay_b.shdr_count.as(usize) {
+            let sh_off = lay_b.shdr_file_off.as(usize) + si * SHDR_SIZE.as(usize);
+            if read_u32(img_b, sh_off + 4usize) == SHT_RELR {
+                saw_sht_relr = true;
+                std.panic.assert_eq(read_u64(img_b, sh_off + 16usize), lay_b.relr_dyn_vaddr);
+                std.panic.assert_eq(read_u64(img_b, sh_off + 24usize), lay_b.relr_dyn_file_off);
+                std.panic.assert_eq(read_u64(img_b, sh_off + 32usize), lay_b.relr_dyn_size);
+                std.panic.assert_eq(read_u64(img_b, sh_off + 56usize), 8u64);
+            }
+        }
+        std.panic.assert(saw_sht_relr);
+
+        -- Decode `.relr.dyn` words and verify all 4 pointer addresses + on-disk addends match!
+        let n_words = (lay_b.relr_dyn_size / 8u64).as(usize);
+        var relr_words = Vec<u64>.with_capacity(n_words);
+        for wi in 0usize..n_words {
+            relr_words.push(read_u64(img_b, lay_b.relr_dyn_file_off.as(usize) + wi * 8usize));
+        }
+        let decoded = decode_relr(relr_words.as_slice()).unwrap();
+        std.panic.assert_eq(decoded.len(), 4usize);
+        for ri in 0usize..4usize {
+            let va = decoded.get(ri).unwrap();
+            std.panic.assert_eq(va - lay_b.data_vaddr, expected_offs.get(ri).unwrap() - lay_a.data_vaddr);
+            let disk_fo = (lay_b.data_file_off + (va - lay_b.data_vaddr)).as(usize);
+            std.panic.assert(read_u64(img_b, disk_fo) > 0u64);
+        }
+    }
+}
+
+test pie_native_icf_folds_safely_and_matches_path3 {
+    var strings = StringPool.new();
+    let start_code = [
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ];
+    let start_rels = [
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 1u32, DiskHandle.imported_at(0u32).unwrap(), -4i32),
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 6u32, DiskHandle.imported_at(1u32).unwrap(), -4i32),
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 11u32, DiskHandle.imported_at(2u32).unwrap(), -4i32),
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 16u32, DiskHandle.imported_at(3u32).unwrap(), -4i32),
+    ];
+    let dup_code = [0xB8u8, 0x37u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let icf_ok = builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE);
+    let addr_taken = builtin.math.bit_or(icf_ok, SECTION_FLAG_ADDRESS_TAKEN);
+
+    let b_start =
+        make_native_cgu(
+            strings.ref,
+            9301u32,
+            "_start",
+            start_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            ["icf_a", "icf_b", "icf_c", "icf_pinned"].as_slice(),
+            start_rels.as_slice(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let b_a =
+        make_native_cgu(
+            strings.ref,
+            9302u32,
+            "icf_a",
+            dup_code.as_slice(),
+            SectionKind.text_hot,
+            icf_ok,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let b_b =
+        make_native_cgu(
+            strings.ref,
+            9303u32,
+            "icf_b",
+            dup_code.as_slice(),
+            SectionKind.text_hot,
+            icf_ok,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let b_c =
+        make_native_cgu(
+            strings.ref,
+            9304u32,
+            "icf_c",
+            dup_code.as_slice(),
+            SectionKind.text_hot,
+            icf_ok,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let b_pin =
+        make_native_cgu(
+            strings.ref,
+            9305u32,
+            "icf_pinned",
+            dup_code.as_slice(),
+            SectionKind.text_hot,
+            addr_taken,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+
+    let p_start = unwrap_ok(decode_flprod_full(b_start.as_slice(), strings.ref));
+    let p_a = unwrap_ok(decode_flprod_full(b_a.as_slice(), strings.ref));
+    let p_b = unwrap_ok(decode_flprod_full(b_b.as_slice(), strings.ref));
+    let p_c = unwrap_ok(decode_flprod_full(b_c.as_slice(), strings.ref));
+    let p_pin = unwrap_ok(decode_flprod_full(b_pin.as_slice(), strings.ref));
+
+    let prod_ptrs = [p_pin.ref, p_c.ref, p_b.ref, p_a.ref, p_start.ref];
+    let fl_slices = [b_pin.as_slice(), b_c.as_slice(), b_b.as_slice(), b_a.as_slice(), b_start.as_slice()];
+
+    let cfgs = [
+        LinkConfig.default_exec().with_pie(),
+        LinkConfig.default_exec().with_got(),
+    ];
+    for ci in 0usize..cfgs.len() {
+        let cfg = cfgs[ci].*;
+        let out_direct =
+            unwrap_ok(
+                link_path_parallel_products(
+                    prod_ptrs.as_slice(),
+                    strings.ref,
+                    cfg,
+                    .jobs = 2usize,
+                    .native_icf = true,
+                ),
+            );
+        let out_p2 = unwrap_ok(link_path_parallel(fl_slices.as_slice(), strings.ref, cfg));
+        let out_p3 =
+            unwrap_ok(
+                link_path_streaming(
+                    fl_slices.as_slice(),
+                    strings.ref,
+                    StreamingLinkConfig {
+                        link: cfg,
+                        mem_budget_bytes: 32768usize,
+                        max_chunk_bytes: 8192usize,
+                        separate_debug: false,
+                    },
+                ),
+            );
+
+        -- Must fold `icf_b` & `icf_c` into `icf_a` (2 folded), preserving address-taken `icf_pinned`!
+        std.panic.assert_eq(out_direct.icf_folded_count, 2usize);
+        std.panic.assert_eq(out_p2.icf_folded_count, 2usize);
+        std.panic.assert_eq(out_p3.elf.icf_folded_count, 2usize);
+
+        -- Path 2 (`native_icf = true`) == Path 2 (`.flprod`) == Path 3 (`streaming`) bit-for-bit!
+        std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
+        std.panic.assert_eq(out_p3.elf.build_id, out_p2.build_id);
+        std.panic.assert_eq(out_direct.bytes.len(), out_p2.bytes.len());
+        std.panic.assert_eq(out_p3.elf.bytes.len(), out_p2.bytes.len());
+        for bi in 0usize..out_p2.bytes.len() {
+            let want = out_p2.bytes.get(bi).unwrap();
+            std.panic.assert_eq(out_direct.bytes.get(bi).unwrap(), want);
+            std.panic.assert_eq(out_p3.elf.bytes.get(bi).unwrap(), want);
+        }
+    }
+}
+
+test path2_eq_path3_dwarf_streaming_memory_file_and_flpack {
+    var strings = StringPool.new();
+    let start_code = [
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ];
+    let start_rels = [
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 1u32, DiskHandle.imported_at(0u32).unwrap(), -4i32),
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 6u32, DiskHandle.imported_at(1u32).unwrap(), -4i32),
+        make_compact_reloc(0u32, R_X86_64_PLT32.as(u32), 11u32, DiskHandle.imported_at(2u32).unwrap(), -4i32),
+    ];
+    let leaf_code = [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+
+    -- Build 3 distinct non-empty Region 2 DWARF fragments (including one > 4 KiB ring buffer cap)
+    -- plus 1 CGU with empty Region 2 to verify exact header `cu_count` & streaming CRC32.
+    var dbg0 = Vec<u8>.with_capacity(97usize);
+    for i in 0usize..97usize {
+        dbg0.push(((i * 7usize + 3usize) % 251usize).as(u8));
+    }
+    var dbg1 = Vec<u8>.with_capacity(5133usize);
+    for i in 0usize..5133usize {
+        dbg1.push(((i * 13usize + 11usize) % 253usize).as(u8));
+    }
+    var dbg3 = Vec<u8>.with_capacity(257usize);
+    for i in 0usize..257usize {
+        dbg3.push(((i * 29usize + 19usize) % 241usize).as(u8));
+    }
+
+    let b0 =
+        make_native_cgu(
+            strings.ref,
+            9401u32,
+            "_start",
+            start_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            ["dw_a", "dw_empty", "dw_c"].as_slice(),
+            start_rels.as_slice(),
+            IpraFnSummary.empty(),
+            dbg0.as_slice(),
+        );
+    let b1 =
+        make_native_cgu(
+            strings.ref,
+            9402u32,
+            "dw_a",
+            leaf_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            dbg1.as_slice(),
+        );
+    let b2 =
+        make_native_cgu(
+            strings.ref,
+            9403u32,
+            "dw_empty",
+            leaf_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+    let b3 =
+        make_native_cgu(
+            strings.ref,
+            9404u32,
+            "dw_c",
+            leaf_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            dbg3.as_slice(),
+        );
+
+    let p0 = unwrap_ok(decode_flprod_full(b0.as_slice(), strings.ref));
+    let p1 = unwrap_ok(decode_flprod_full(b1.as_slice(), strings.ref));
+    let p2 = unwrap_ok(decode_flprod_full(b2.as_slice(), strings.ref));
+    let p3 = unwrap_ok(decode_flprod_full(b3.as_slice(), strings.ref));
+
+    let fl_slices = [b3.as_slice(), b1.as_slice(), b2.as_slice(), b0.as_slice()];
+    let prod_ptrs = [p3.ref, p1.ref, p2.ref, p0.ref];
+    let cfg = LinkConfig.default_exec().with_debuglink_filename("prog.debug");
+
+    -- Path 2 (.flprod), Path 2 direct (jobs=1 and jobs=4 to verify parallel symtab shard determinism!)
+    let out_p2 = unwrap_ok(link_path_parallel(fl_slices.as_slice(), strings.ref, cfg));
+    let out_direct_j1 =
+        unwrap_ok(link_path_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg, .jobs = 1usize));
+    let out_direct_j4 =
+        unwrap_ok(link_path_parallel_products(prod_ptrs.as_slice(), strings.ref, cfg, .jobs = 4usize));
+
+    -- Path 3 in-memory streaming
+    let scfg_mem = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 16384usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: true,
+        debuglink_filename: "prog.debug",
+        dwarf_ring_buffer_bytes: 4096usize,
+    }
+    let out_p3_mem = unwrap_ok(link_path_streaming(fl_slices.as_slice(), strings.ref, scfg_mem));
+
+    -- Path 3 file-backed streaming with bounded-ring DWARF sidecar file
+    let pid = std.process.id();
+    let elf_file_path = std.fmt.format("/tmp/luna_hydrate_dw_file_{}.elf", pid);
+    let dbg_file_path = std.fmt.format("/tmp/luna_hydrate_dw_file_{}.debug", pid);
+    let scfg_file = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 16384usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: true,
+        debug_sidecar_path: dbg_file_path.as_str(),
+        debuglink_filename: "prog.debug",
+        dwarf_ring_buffer_bytes: 4096usize,
+    }
+    let out_p3_file =
+        unwrap_ok(
+            link_path_streaming_to_file(
+                fl_slices.as_slice(),
+                strings.ref,
+                elf_file_path.as_str(),
+                scfg_file,
+            ),
+        );
+    let disk_elf_file = std.fs.read_str(elf_file_path.as_str()).unwrap();
+    let disk_dbg_file = std.fs.read_str(dbg_file_path.as_str()).unwrap();
+    let _ = linux.unlink_str(elf_file_path.as_str());
+    let _ = linux.unlink_str(dbg_file_path.as_str());
+
+    -- Path 3 `.flpack` shard streaming with bounded-ring DWARF sidecar file
+    let dir = std.env.temp_dir();
+    let pack_prefix = std.fmt.format("luna_hydrate_dw_pack_{}", pid);
+    let pack_paths = unwrap_ok(write_sharded_flpacks(fl_slices.as_slice(), dir.as_str(), pack_prefix.as_str()));
+    var pack_strs = Vec<str>.with_capacity(pack_paths.len());
+    for pi in 0usize..pack_paths.len() {
+        pack_strs.push(pack_paths.get_ref(pi).unwrap().as_str());
+    }
+    let elf_pack_path = std.fmt.format("/tmp/luna_hydrate_dw_pack_{}.elf", pid);
+    let dbg_pack_path = std.fmt.format("/tmp/luna_hydrate_dw_pack_{}.debug", pid);
+    let scfg_pack = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 16384usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: true,
+        debug_sidecar_path: dbg_pack_path.as_str(),
+        debuglink_filename: "prog.debug",
+        dwarf_ring_buffer_bytes: 4096usize,
+    }
+    let out_p3_pack =
+        unwrap_ok(
+            link_path_streaming_from_packs(
+                pack_strs.as_slice(),
+                strings.ref,
+                elf_pack_path.as_str(),
+                scfg_pack,
+            ),
+        );
+    let disk_elf_pack = std.fs.read_str(elf_pack_path.as_str()).unwrap();
+    let disk_dbg_pack = std.fs.read_str(dbg_pack_path.as_str()).unwrap();
+    let _ = linux.unlink_str(elf_pack_path.as_str());
+    let _ = linux.unlink_str(dbg_pack_path.as_str());
+    for pi in 0usize..pack_paths.len() {
+        let _ = linux.unlink_str(pack_paths.get_ref(pi).unwrap().as_str());
+    }
+
+    -- 1. Verify ELF64 output is 100% bit-for-bit identical across all 6 executions (including jobs=1 vs jobs=4)!
+    std.panic.assert_eq(out_direct_j1.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_direct_j4.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_mem.elf.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_file.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_pack.build_id, out_p2.build_id);
+    std.panic.assert_eq(disk_elf_file.len(), out_p2.bytes.len());
+    std.panic.assert_eq(disk_elf_pack.len(), out_p2.bytes.len());
+    for bi in 0usize..out_p2.bytes.len() {
+        let want = out_p2.bytes.get(bi).unwrap();
+        std.panic.assert_eq(out_direct_j1.bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_direct_j4.bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_p3_mem.elf.bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(disk_elf_file[bi].*, want);
+        std.panic.assert_eq(disk_elf_pack[bi].*, want);
+    }
+
+    -- 2. Verify DWARF stats, streaming header, sidecar bytes, and `.gnu_debuglink` match bit-for-bit!
+    let expected_in = (97usize + 5133usize + 257usize).as(u64);
+    let expected_out = 40u64 + 3u64 * 12u64 + expected_in;
+    std.panic.assert_eq(out_p2.dwarf_stats.cu_count, 3usize);
+    std.panic.assert_eq(out_p2.dwarf_stats.total_input_bytes, expected_in);
+    std.panic.assert_eq(out_p2.dwarf_stats.total_output_bytes, expected_out);
+    std.panic.assert_eq(out_direct_j1.dwarf_stats, out_p2.dwarf_stats);
+    std.panic.assert_eq(out_direct_j4.dwarf_stats, out_p2.dwarf_stats);
+    std.panic.assert_eq(out_p3_mem.dwarf_stats, out_p2.dwarf_stats);
+    std.panic.assert_eq(out_p3_file.dwarf_stats, out_p2.dwarf_stats);
+    std.panic.assert_eq(out_p3_pack.dwarf_stats, out_p2.dwarf_stats);
+
+    -- File-backed sidecar streaming keeps `separate_debug_bytes` empty in RAM!
+    std.panic.assert(out_p3_file.separate_debug_bytes.is_empty());
+    std.panic.assert(out_p3_pack.separate_debug_bytes.is_empty());
+
+    let dbg_ref = out_p2.separate_debug_bytes.as_slice();
+    std.panic.assert_eq(dbg_ref.len().as(u64), expected_out);
+    std.panic.assert_eq(read_u32(dbg_ref, 0usize), DWARF_STREAM_MAGIC);
+    std.panic.assert_eq(read_u32(dbg_ref, 36usize), 3u32);
+    std.panic.assert_eq(gnu_debuglink_crc32(dbg_ref), out_p2.dwarf_stats.debuglink_crc32);
+    std.panic.assert_eq(out_direct_j4.separate_debug_bytes.len(), dbg_ref.len());
+    std.panic.assert_eq(out_p3_mem.separate_debug_bytes.len(), dbg_ref.len());
+    std.panic.assert_eq(disk_dbg_file.len(), dbg_ref.len());
+    std.panic.assert_eq(disk_dbg_pack.len(), dbg_ref.len());
+    for bi in 0usize..dbg_ref.len() {
+        let want = dbg_ref[bi].*;
+        std.panic.assert_eq(out_direct_j4.separate_debug_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_p3_mem.separate_debug_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(disk_dbg_file[bi].*, want);
+        std.panic.assert_eq(disk_dbg_pack[bi].*, want);
+    }
+
+    let expected_link = build_gnu_debuglink_section("prog.debug", dbg_ref).unwrap();
+    std.panic.assert_eq(out_p2.gnu_debuglink_bytes.len(), expected_link.len());
+    std.panic.assert_eq(out_direct_j4.gnu_debuglink_bytes.len(), expected_link.len());
+    std.panic.assert_eq(out_p3_mem.gnu_debuglink_bytes.len(), expected_link.len());
+    std.panic.assert_eq(out_p3_file.gnu_debuglink_bytes.len(), expected_link.len());
+    std.panic.assert_eq(out_p3_pack.gnu_debuglink_bytes.len(), expected_link.len());
+    for bi in 0usize..expected_link.len() {
+        let want = expected_link.get(bi).unwrap();
+        std.panic.assert_eq(out_p2.gnu_debuglink_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_direct_j4.gnu_debuglink_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_p3_mem.gnu_debuglink_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_p3_file.gnu_debuglink_bytes.get(bi).unwrap(), want);
+        std.panic.assert_eq(out_p3_pack.gnu_debuglink_bytes.get(bi).unwrap(), want);
     }
 }

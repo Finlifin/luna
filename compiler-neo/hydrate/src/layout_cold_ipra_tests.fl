@@ -1,5 +1,5 @@
 use elf64_emit.{R_X86_64_PC32, R_X86_64_PLT32}
-use ipra.{CallGraphCsr, SYSV_CALLER_SAVED_GPR_MASK, run_bottom_up_ipra}
+use ipra.{CallGraphCsr, SYSV_CALLER_SAVED_GPR_MASK, SYSV_CALLER_SAVED_VEC_MASK, run_bottom_up_ipra}
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
 use luna_base.{DeclId, Digest128, Digest256, DiskHandle, StringPool}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
@@ -17,8 +17,10 @@ use luna_pipeline.{
     ExportedSymbol,
     FLPROD_PAGE_ALIGN,
     HydrateGroupId,
+    IPRA_FLAG_EXTERN_C,
     IPRA_FLAG_FLURRY_FAST,
     IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IPRA_FLAG_INDIRECT_CALL,
     ImportedRef,
     IpraFnSummary,
     PatchPointEntry,
@@ -1265,4 +1267,99 @@ test ext_tsp_anti_pollution_keeps_multiple_hot_clusters_before_cold_setup {
     std.panic.assert_eq(order.get(4usize).unwrap(), 6u32);
     std.panic.assert_eq(order.get(5usize).unwrap(), 1u32);
     std.panic.assert_eq(order.get(6usize).unwrap(), 4u32);
+}
+
+test ipra_avx512_zmm16_to_zmm31_preserved_across_extern_c_indirect_and_rev_topo {
+    std.panic.assert_eq(SYSV_CALLER_SAVED_VEC_MASK, 0xFFFF_FFFFu32);
+
+    -- Call graph: caller (0) -> mid (1) -> leaf (2).
+    -- Caller has VEC spill/reload patch points for AVX-512 high registers zmm16 (16) and zmm31 (31).
+    let cg = CallGraphCsr.from_edge_pairs(3usize, [(0u32, 1u32), (1u32, 2u32)].as_slice()).unwrap();
+    let caller_patches = [
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 16u8, -- zmm16
+            patch_kind: 2u8,
+            offset: 0u32,
+            byte_len: 8u16,
+            frame_delta_bytes: 64u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 31u8, -- zmm31
+            patch_kind: 2u8,
+            offset: 16u32,
+            byte_len: 8u16,
+            frame_delta_bytes: 64u16,
+            _pad0: 0u16,
+        },
+    ];
+    let patch_owners = [0u32, 0u32];
+
+    var caller = IpraFnSummary.empty();
+    caller.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
+    caller.actual_frame_bytes = 256u32;
+    caller.certified_bound_bytes = 256u32;
+
+    var mid = IpraFnSummary.empty();
+    mid.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    mid.gpr_clobber_mask = 0x0001u32;
+
+    -- 1. Transitive `IPRA_FLAG_EXTERN_C` on leaf must propagate all zmm0..zmm31 clobbers to mid & caller.
+    var leaf_ext = IpraFnSummary.empty();
+    leaf_ext.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_EXTERN_C);
+    let res_ext =
+        run_bottom_up_ipra(
+            [caller, mid, leaf_ext].as_slice(),
+            cg.ref,
+            caller_patches.as_slice(),
+            patch_owners.as_slice(),
+        )! {
+            _ => std.panic.panic("run_bottom_up_ipra extern_c failed"),
+        }
+    std.panic.assert_eq(res_ext.summaries.get(2usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ext.summaries.get(1usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ext.summaries.get(0usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ext.total_frame_bytes_saved, 0u64);
+    std.panic.assert_eq(res_ext.applied_patches.len(), 0usize);
+
+    -- 2. Transitive `IPRA_FLAG_INDIRECT_CALL` on leaf must also preserve zmm16..zmm31 saves.
+    var leaf_ind = IpraFnSummary.empty();
+    leaf_ind.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_INDIRECT_CALL);
+    let res_ind =
+        run_bottom_up_ipra(
+            [caller, mid, leaf_ind].as_slice(),
+            cg.ref,
+            caller_patches.as_slice(),
+            patch_owners.as_slice(),
+        )! {
+            _ => std.panic.panic("run_bottom_up_ipra indirect_call failed"),
+        }
+    std.panic.assert_eq(res_ind.summaries.get(2usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ind.summaries.get(1usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ind.summaries.get(0usize).unwrap().vec_clobber_mask, 0xFFFF_FFFFu32);
+    std.panic.assert_eq(res_ind.total_frame_bytes_saved, 0u64);
+    std.panic.assert_eq(res_ind.applied_patches.len(), 0usize);
+
+    -- 3. Pure fast leaf clobbering ONLY zmm16 (bit 16): reverse-topo propagation preserves zmm16
+    --    save/reload in caller while safely eliding unclobbered zmm31 (bit 31) save/reload!
+    var leaf_fast = IpraFnSummary.empty();
+    leaf_fast.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    leaf_fast.vec_clobber_mask = builtin.math.wrapping_shl(1u32, 16u32);
+    let res_fast =
+        run_bottom_up_ipra(
+            [caller, mid, leaf_fast].as_slice(),
+            cg.ref,
+            caller_patches.as_slice(),
+            patch_owners.as_slice(),
+        )! {
+            _ => std.panic.panic("run_bottom_up_ipra fast leaf failed"),
+        }
+    let bit16 = builtin.math.wrapping_shl(1u32, 16u32);
+    std.panic.assert_eq(res_fast.summaries.get(1usize).unwrap().vec_clobber_mask, bit16);
+    std.panic.assert_eq(res_fast.summaries.get(0usize).unwrap().vec_clobber_mask, bit16);
+    std.panic.assert_eq(res_fast.total_frame_bytes_saved, 64u64);
+    std.panic.assert_eq(res_fast.applied_patches.len(), 1usize);
+    std.panic.assert_eq(res_fast.applied_patches.get(0usize).unwrap().offset, 16u32);
 }

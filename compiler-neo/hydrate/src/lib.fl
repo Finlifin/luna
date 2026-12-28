@@ -24,9 +24,13 @@ pub use cffi_import.{
 }
 pub use display.{CguProductDisplay, HydrationGraphDisplay, HydrationManifestDisplay, write_sexpr_quoted}
 pub use dwarf_stream.{
+    Crc32Hasher,
     DWARF_STREAM_MAGIC,
     DwarfStreamConfig,
     DwarfStreamStats,
+    DwarfStreamWriter,
+    build_debuglink_for_stats,
+    build_gnu_debuglink_from_crc,
     build_gnu_debuglink_section,
     gnu_debuglink_crc32,
     stream_dwarf_regions,
@@ -50,6 +54,9 @@ pub use elf64_emit.{
     DT_RELA,
     DT_RELAENT,
     DT_RELASZ,
+    DT_RELR,
+    DT_RELRENT,
+    DT_RELRSZ,
     DT_STRSZ,
     DT_STRTAB,
     DT_SYMENT,
@@ -157,6 +164,7 @@ pub use elf64_emit.{
     build_aarch64_plt_slot_bytes,
     build_aarch64_veneer_bytes,
     build_dynamic_shstrtab,
+    build_dynamic_shstrtab_for,
     build_eh_frame_hdr,
     build_plt_slot_bytes,
     build_plt_slot_bytes_for_arch,
@@ -523,6 +531,7 @@ pub use symtab.{
     RANK_UNDEF,
     RANK_WEAK,
     SymbolDefRecord,
+    SymbolShard,
     hash_sym_name,
 }
 pub use wasm_merge.{

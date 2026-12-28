@@ -5,6 +5,7 @@
     Both Path 2 and Path 3 (`path_streaming.fl`) share `compute_global_link_plan` and
     `link_plan_reloc` verbatim to mathematically guarantee bit-for-bit identity!
 -}
+use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, DwarfStreamWriter, build_debuglink_for_stats}
 use elf64_emit.{
     AARCH64_VENEER_BYTES,
     AArch64VeneerEntry,
@@ -79,14 +80,25 @@ pub fn compute_global_link_plan(
     strings: *StringPool,
     config: LinkConfig,
     .relocations: Slice<Slice<CompactReloc>> = Slice<Slice<CompactReloc>>.empty(),
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan
 where
     outcomes
         strings.intern_io_outcomes()
             and read(relocations, relocations'reach, headers, headers'reach, config'reach),
 {
-    let collected = collect_link_graph(headers, strings, config, .relocations = relocations)!;
+    let collected =
+        collect_link_graph(headers, strings, config, .relocations = relocations, .jobs = jobs)!;
     layout_collected_link_graph(headers, strings, config, collected)!
+}
+
+pub fn cu_base_vaddr_for(plan: *GlobalLinkPlan, sorted_i: usize) -> u64 {
+    let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+    if sec_base < plan.placed_sections.len() {
+        plan.placed_sections.get(sec_base).unwrap().vaddr
+    } else {
+        plan.elf_layout.text_vaddr.*
+    }
 }
 
 fn resolve_aarch64_branch_target(
@@ -232,6 +244,7 @@ fn plan_direct_products(
     strings: *StringPool,
     config: LinkConfig,
     native_icf: bool,
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan
 where
     outcomes strings.intern_io_outcomes() and read(products, products'reach, order, config'reach),
@@ -247,22 +260,36 @@ where
     for i in 0usize..normalized.len() {
         relocations.try_push(normalized.get_ref(i).unwrap().as_slice())!;
     }
-    var plan = if
-        not native_icf or not config.enable_icf or config.fast_debug_link or config.arch != .x86_64
-    {
+    -- Route PIE and GOT-heavy x86-64 builds through the shared relocation-aware ICF
+    -- engine (`compute_global_link_plan`) rather than silently skipping both ICF engines,
+    -- guaranteeing safe PIE folding AND 100% Path 2 == Path 3 bit identity.
+    let use_native_icf =
+        native_icf
+            and config.enable_icf
+            and not config.fast_debug_link
+            and config.arch == .x86_64
+            and not config.is_pie
+            and not config.emit_got_for_globals;
+    var plan = if not use_native_icf {
         compute_global_link_plan(
             headers.as_slice(),
             strings,
             config,
             .relocations = relocations.as_slice(),
+            .jobs = jobs,
         )!
     } else {
         var no_fold = config;
         no_fold.enable_icf = false;
-        var graph = collect_link_graph(headers.as_slice(), strings, no_fold)!;
-        if not config.is_pie and not config.emit_got_for_globals {
-            fold_native_functions(graph.ref, products, order.as_slice())!;
-        }
+        var graph =
+            collect_link_graph(
+                headers.as_slice(),
+                strings,
+                no_fold,
+                .relocations = relocations.as_slice(),
+                .jobs = jobs,
+            )!;
+        fold_native_functions(graph.ref, products, order.as_slice())!;
         layout_collected_link_graph(headers.as_slice(), strings, config, graph)!
     }
     if config.arch == .aarch64 {
@@ -274,6 +301,7 @@ where
                     strings,
                     config,
                     .relocations = relocations.as_slice(),
+                    .jobs = jobs,
                 )!;
             plan =
                 layout_collected_link_graph(
@@ -320,6 +348,9 @@ pub struct LinkedElfOutput {
     pub gc_dead_count: usize,
     pub ipra_saved_bytes: u64,
     pub live_cgu_count: usize,
+    pub dwarf_stats: DwarfStreamStats,
+    pub separate_debug_bytes: Vec<u8>,
+    pub gnu_debuglink_bytes: Vec<u8>,
 }
 
 pub enum BinaryLayout {
@@ -469,6 +500,7 @@ where
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let ident_copy = String.try_from_str(config.codesig_ident)!;
+    let dbglink_copy = String.try_from_str(config.debuglink_filename)!;
     let needed_owned = clone_str_slice_owned(config.needed_libs)!;
     let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(config.extra_libs)!;
@@ -481,6 +513,7 @@ where
         base_vaddr: config.base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: config.is_pie,
+        enable_relr: config.enable_relr,
         enable_gc: config.enable_gc,
         enable_icf: config.enable_icf,
         enable_ipra: config.enable_ipra,
@@ -492,6 +525,7 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
         codesig_ident: ident_copy.as_str(),
+        debuglink_filename: dbglink_copy.as_str(),
     }
 
     let n = products.len();
@@ -501,7 +535,7 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    let plan = plan_direct_products(products, order.ref, strings, owned_cfg, native_icf)!;
+    let plan = plan_direct_products(products, order.ref, strings, owned_cfg, native_icf, .jobs = jobs)!;
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
     var image = alloc_zeroed_bytes(total_bytes)!;
 
@@ -525,6 +559,38 @@ where
     } else {
         stamp_build_id(image.as_slice(), plan.elf_layout)
     }
+
+    -- Phase C: Deterministic single-pass DWARF & `.gnu_debuglink` emission matching Path 3 bit-for-bit
+    var non_empty_cus: usize = 0usize;
+    for sorted_i in 0usize..n {
+        let prod = products[order.get(sorted_i).unwrap()].*;
+        if prod.payload is .native_sections { debug_bytes, ... } do {
+            if not debug_bytes.is_empty() {
+                non_empty_cus += 1usize;
+            }
+        }
+    }
+    var dwarf_writer =
+        DwarfStreamWriter
+            .try_new_memory(
+                build_id,
+                non_empty_cus,
+                DwarfStreamConfig {
+                    separate_sidecar: true,
+                    ring_buffer_bytes: 4_194_304usize,
+                    debuglink_filename: owned_cfg.debuglink_filename,
+                },
+            )!;
+    for sorted_i in 0usize..n {
+        let prod = products[order.get(sorted_i).unwrap()].*;
+        if prod.payload is .native_sections { debug_bytes, ... } do {
+            continue while debug_bytes.is_empty();
+            dwarf_writer.write_cu(cu_base_vaddr_for(plan.ref, sorted_i), debug_bytes.as_slice())!;
+        }
+    }
+    let (dwarf_out, dwarf_stats) = dwarf_writer.finish()!;
+    let gnu_debuglink_bytes = build_debuglink_for_stats(owned_cfg.debuglink_filename, dwarf_stats)!;
+
     LinkedElfOutput {
         bytes: image,
         layout: plan.elf_layout,
@@ -533,6 +599,9 @@ where
         gc_dead_count: plan.gc_dead_count,
         ipra_saved_bytes: plan.ipra_saved_bytes,
         live_cgu_count: plan.live_cgu_count,
+        dwarf_stats: dwarf_stats,
+        separate_debug_bytes: dwarf_out,
+        gnu_debuglink_bytes: gnu_debuglink_bytes,
     }
 }
 
@@ -551,6 +620,7 @@ where
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let ident_copy = String.try_from_str(config.codesig_ident)!;
+    let dbglink_copy = String.try_from_str(config.debuglink_filename)!;
     let needed_owned = clone_str_slice_owned(config.needed_libs)!;
     let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(config.extra_libs)!;
@@ -558,6 +628,7 @@ where
     let link_os = config.os;
     let base_vaddr = config.base_vaddr;
     let is_pie = config.is_pie;
+    let enable_relr = config.enable_relr;
     let enable_gc = config.enable_gc;
     let enable_icf = config.enable_icf;
     let enable_ipra = config.enable_ipra;
@@ -586,6 +657,7 @@ where
         base_vaddr: base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: is_pie,
+        enable_relr: enable_relr,
         enable_gc: enable_gc,
         enable_icf: enable_icf,
         enable_ipra: enable_ipra,
@@ -597,6 +669,7 @@ where
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
         codesig_ident: ident_copy.as_str(),
+        debuglink_filename: dbglink_copy.as_str(),
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
 }

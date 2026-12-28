@@ -17,9 +17,11 @@ use std.mem.AllocErr;
 use std.prelude.*;
 
 -- Conservative System V AMD64 caller-saved register masks:
--- GPRs: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9), R10(10), R11(11) = 0x0000_0FC7 (excludes RBX/RSP/RBP/R12-R15)
+-- GPRs: RAX(0), RCX(1), RDX(2), RSI(6), RDI(7), R8(8), R9(9), R10(10), R11(11) = 0x0000_0FC7 (excludes RBX/RSP/RBP/R12-R15).
+-- VECs: zmm0..zmm31 (bits 0..31, covering SSE xmm0..15, AVX ymm0..15, and AVX-512 zmm16..31) = 0xFFFF_FFFF.
+-- KMASKs: k0..k7 (bits 0..7) = 0xFF.
 pub const SYSV_CALLER_SAVED_GPR_MASK: u32 = 0x0000_0FC7u32;
-pub const SYSV_CALLER_SAVED_VEC_MASK: u32 = 0x0000_FFFFu32;
+pub const SYSV_CALLER_SAVED_VEC_MASK: u32 = 0xFFFF_FFFFu32;
 pub const SYSV_CALLER_SAVED_KMASK: u8 = 0xFFu8;
 
 -- Conservative AAPCS64 (ARM64) caller-saved register masks:

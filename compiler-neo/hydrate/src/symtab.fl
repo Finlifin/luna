@@ -213,10 +213,12 @@ impl LockFreeSymbolSlot {
     pub fn try_claim(*self, rank: u8, input_cgu_idx: u32, sym_local_idx: u32) -> bool {
         let cand = Self.pack_winner(rank, input_cgu_idx, sym_local_idx);
         var cur = self.winner_word.load(AtomicOrdering.acquire);
+        var recorded_dup = false;
         while true {
             let cur_rank = Self.unpack_rank(cur);
-            if rank == RANK_STRONG and cur_rank == RANK_STRONG and cur != cand {
+            if not recorded_dup and rank == RANK_STRONG and cur_rank == RANK_STRONG and cur != cand {
                 let _ = self.dup_strong_count.fetch_add(1u32, AtomicOrdering.acq_rel);
+                recorded_dup = true;
             }
             return false while cand <= cur;
             self
@@ -267,9 +269,77 @@ pub struct SymbolDefRecord {
     pub is_flurry_cgu: bool,
     pub is_extern_c_import: bool = false,
     pub interface_hash: ?Digest128,
+    pub is_import: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for SymbolDefRecord;
+
+unsafe impl Send for SymbolDefRecord {}
+
+unsafe impl Sync for SymbolDefRecord {}
+
+impl SymbolDefRecord {
+    {-
+        Strict deterministic total order over symbol records:
+        orders by `(cgu, is_import, local_idx, name_text_hash, name, rank, section_idx, offset, size)`
+        so merging arbitrarily partitioned or shuffled worker shards produces the exact same
+        `GlobalSymId` slot indices and winner metadata as sequential CGU-order registration.
+    -}
+    pub fn canonical_cmp(*self, other: *Self) -> Order {
+        let c_cgu = self.cgu.*.raw_u32().cmp(other.cgu.*.raw_u32().ref);
+        return c_cgu while not (c_cgu matches .equal);
+        let a_imp: u8 = if self.is_import.* { 1u8 } else { 0u8 }
+        let b_imp: u8 = if other.is_import.* { 1u8 } else { 0u8 }
+        let c_imp = a_imp.cmp(b_imp.ref);
+        return c_imp while not (c_imp matches .equal);
+        let c_loc = self.local_idx.*.cmp(other.local_idx);
+        return c_loc while not (c_loc matches .equal);
+        let c_hash = self.name_text_hash.*.cmp(other.name_text_hash);
+        return c_hash while not (c_hash matches .equal);
+        let c_name = self.name.*.raw_u32().cmp(other.name.*.raw_u32().ref);
+        return c_name while not (c_name matches .equal);
+        let c_rank = self.rank.*.cmp(other.rank);
+        return c_rank while not (c_rank matches .equal);
+        let c_sec = self.section_idx.*.cmp(other.section_idx);
+        return c_sec while not (c_sec matches .equal);
+        let c_off = self.offset.*.cmp(other.offset);
+        return c_off while not (c_off matches .equal);
+        self.size.*.cmp(other.size)
+    }
+}
+
+{-
+    Per-worker lock-free symbol collection shard.
+    Workers append `SymbolDefRecord`s into thread-private `SymbolShard`s with zero shared
+    mutation, then hand the completed shards to `GlobalSymbolTable.try_merge_shards` for
+    race-free, order-independent canonical merge (`threads=1 == threads=N`).
+-}
+pub struct SymbolShard {
+    pub records: Vec<SymbolDefRecord>,
+}
+
+unsafe impl Send for SymbolShard {}
+
+impl SymbolShard {
+    pub spec fn records_view(*self) -> MemoryView = self.records.buffer();
+
+    pub fn new() -> Self = Self { records: Vec<SymbolDefRecord>.new() };
+
+    pub fn try_with_capacity(cap: usize) -> !AllocErr Self {
+        Self { records: Vec<SymbolDefRecord>.try_with_capacity(cap)! }
+    }
+
+    pub fn try_push(*self, rec: SymbolDefRecord) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.records_view(), DefaultAllocator.default),
+    {
+        self.records.try_push(rec)
+    }
+
+    pub fn len(*self) -> usize = self.records.len();
+
+    pub fn is_empty(*self) -> bool = self.records.is_empty();
+}
 
 {-
     Deterministic open-addressed global symbol table backed by `LockFreeSymbolSlot`.
@@ -405,6 +475,49 @@ where
     }
 
     {-
+        Deterministically merge an arbitrary slice of `SymbolDefRecord`s into this table
+        in canonical order so slot assignment, winner metadata, duplicate-strong detection,
+        and `is_extern_c_import` aggregation are 100% independent of thread schedule or input order.
+    -}
+    pub fn try_merge_records_into(*self, records: Slice<SymbolDefRecord>) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes
+            realloc_effect(self, union_view(self.slots_view(), self.buckets.storage_view()), alloc)
+                and read(records)
+                and heap_effect(),
+    {
+        var sorted = Vec<SymbolDefRecord>.try_with_capacity(records.len())!;
+        sorted.try_extend_from_slice(records)!;
+        sort_symbol_def_records(sorted.as_slice());
+        for i in 0usize..sorted.len() {
+            let _ = self.try_register(sorted.get(i).unwrap())!;
+        }
+    }
+
+    pub fn try_merge_records(records: Slice<SymbolDefRecord>) -> ![AllocErr, HydrateErr] Self {
+        var table = Self.try_with_capacity(records.len().max(16usize))!;
+        table.try_merge_records_into(records)!;
+        table
+    }
+
+    {-
+        Merge per-worker `SymbolShard`s collected concurrently into a single canonical
+        `GlobalSymbolTable`. Guaranteed race-free and bit-identical across any worker count,
+        shard split, or shard arrival order.
+    -}
+    pub fn try_merge_shards(shards: Slice<*SymbolShard>) -> ![AllocErr, HydrateErr] Self {
+        var total: usize = 0usize;
+        for i in 0usize..shards.len() {
+            total += shards[i].*.records.len();
+        }
+        var flat = Vec<SymbolDefRecord>.try_with_capacity(total)!;
+        for i in 0usize..shards.len() {
+            flat.try_extend_from_slice(shards[i].*.records.as_slice())!;
+        }
+        Self.try_merge_records(flat.as_slice())
+    }
+
+    {-
         Enforce global symbol gates across all live symbols:
           1. Reject duplicate strong definitions (`DuplicateStrongSymbol`).
           2. Reject unresolved non-weak symbols (`UnresolvedSymbol`), unless
@@ -432,6 +545,51 @@ where
 
 pub fn hash_sym_name(text: str) -> u64 = stable_hash64_str(text);
 
+fn sift_down_sym_records(records: Slice<SymbolDefRecord>, start: usize, end: usize)
+where
+    outcomes modify(records) and system(),
+{
+    var root = start;
+    while true {
+        let left = root * 2usize + 1usize;
+        break while left >= end;
+        var swap = root;
+        if records[swap].canonical_cmp(records[left]) matches .less {
+            swap = left;
+        }
+        let right = left + 1usize;
+        if right < end and records[swap].canonical_cmp(records[right]) matches .less {
+            swap = right;
+        }
+        break while swap == root;
+        let tmp = records[root].*;
+        records[root].* = records[swap].*;
+        records[swap].* = tmp;
+        root = swap;
+    }
+}
+
+fn sort_symbol_def_records(records: Slice<SymbolDefRecord>)
+where
+    outcomes modify(records) and system(),
+{
+    let n = records.len();
+    return while n <= 1usize;
+    var start = n / 2usize;
+    while start > 0usize {
+        start -= 1usize;
+        sift_down_sym_records(records, start, n);
+    }
+    var end = n;
+    while end > 1usize {
+        end -= 1usize;
+        let tmp = records[end].*;
+        records[end].* = records[0usize].*;
+        records[0usize].* = tmp;
+        sift_down_sym_records(records, 0usize, end);
+    }
+}
+
 test symtab_slot_handles_compact_niche_layout {
     std.panic.assert_eq(Type.size_of(GotSlotId), 4usize);
     std.panic.assert_eq(Type.size_of(?GotSlotId), 4usize);
@@ -439,4 +597,179 @@ test symtab_slot_handles_compact_niche_layout {
     std.panic.assert_eq(Type.size_of(?PltSlotId), 4usize);
     std.panic.assert(GotSlotId.new(u32.MAX).is_none());
     std.panic.assert(PltSlotId.new(u32.MAX).is_none());
+}
+
+struct ShardStressBatch {
+    records: Slice<SymbolDefRecord>,
+    shards: Slice<SymbolShard>,
+    worker_count: usize,
+    reverse_stride: bool,
+    failed: AtomicU32,
+}
+
+struct ShardStressTask {
+    batch: *ShardStressBatch,
+    worker_idx: usize,
+}
+
+unsafe impl Send for ShardStressTask {}
+
+impl parallel_kit.Task for ShardStressTask {
+    fn run(self, _worker: usize) -> parallel_kit.Control {
+        let batch = self.batch;
+        let recs = batch.records.*;
+        let w = self.worker_idx;
+        let nw = batch.worker_count.*;
+        let shard = batch.shards.*[w];
+        let n = recs.len();
+        if batch.reverse_stride.* {
+            var i = n;
+            while i > 0usize {
+                i -= 1usize;
+                if (i % nw) == w {
+                    shard.try_push(recs[i].*)! {
+                        _ => {
+                            let _ = batch.failed.fetch_add(1u32, AtomicOrdering.acq_rel);
+                            return parallel_kit.Control.proceed;
+                        },
+                    }
+                }
+            }
+        } else {
+            for i in 0usize..n {
+                if (i % nw) == w {
+                    shard.try_push(recs[i].*)! {
+                        _ => {
+                            let _ = batch.failed.fetch_add(1u32, AtomicOrdering.acq_rel);
+                            return parallel_kit.Control.proceed;
+                        },
+                    }
+                }
+            }
+        }
+        parallel_kit.Control.proceed
+    }
+}
+
+test symtab_multithreaded_shard_collection_is_race_free_and_deterministic {
+    -- Build 64 CGUs x 8 symbols = 512 records mixing strong, weak, undef, extern-C,
+    -- interface hashes, and deliberate duplicate strong definitions on symbol 7.
+    var all_recs = Vec<SymbolDefRecord>.new();
+    let sym_count = 32usize;
+    var names = Vec<SymId>.try_with_capacity(sym_count).unwrap();
+    var hashes = Vec<u64>.try_with_capacity(sym_count).unwrap();
+    for s in 0usize..sym_count {
+        names.push(SymId.from_index(s + 1usize).unwrap());
+        let label = std.fmt.format("sym_{}", s);
+        hashes.push(hash_sym_name(label.as_str()));
+    }
+
+    for cgu in 0usize..64usize {
+        let cgu_id = InputCguId.from_index(cgu).unwrap();
+        for k in 0usize..4usize {
+            let s_idx = (cgu * 3usize + k * 5usize) % sym_count;
+            let is_dup_target = s_idx == 7usize and (cgu == 13usize or cgu == 45usize);
+            let is_strong = is_dup_target or (cgu == s_idx and s_idx != 7usize);
+            let is_weak = not is_strong and ((cgu + k) % 3usize == 0usize);
+            let rank = when {
+                is_strong => RANK_STRONG,
+                is_weak => RANK_WEAK,
+                else => RANK_UNDEF,
+            }
+            let is_imp = rank == RANK_UNDEF;
+            let is_ext_c = is_imp and (s_idx % 4usize == 0usize);
+            let ih: ?Digest128 = if is_strong {
+                Digest128.hash_str(std.fmt.format("ih:{}:{}", cgu, s_idx).as_str())
+            } else {
+                null
+            }
+            all_recs
+                .push(
+                    SymbolDefRecord {
+                        name: names.get(s_idx).unwrap(),
+                        name_text_hash: hashes.get(s_idx).unwrap(),
+                        rank: rank,
+                        cgu: cgu_id,
+                        local_idx: k.as(u32),
+                        section_idx: (k % 3usize).as(u32),
+                        offset: (cgu * 16usize + k * 4usize).as(u32),
+                        size: (64usize + cgu + k).as(u64),
+                        is_flurry_cgu: (cgu % 2usize) == 0usize,
+                        is_extern_c_import: is_ext_c,
+                        interface_hash: ih,
+                        is_import: is_imp,
+                    },
+                );
+        }
+    }
+
+    -- Sequential golden reference
+    let golden = GlobalSymbolTable.try_merge_records(all_recs.as_slice())! {
+        _ => std.panic.panic("golden try_merge_records failed"),
+    }
+
+    -- Run 4 multi-threaded stress passes with 8 workers across forward & reversed sharding
+    let workers = 8usize;
+    for pass in 0usize..4usize {
+        var shards = Vec<SymbolShard>.try_with_capacity(workers).unwrap();
+        for _ in 0usize..workers {
+            shards.push(SymbolShard.new());
+        }
+        var batch = ShardStressBatch {
+            records: all_recs.as_slice(),
+            shards: shards.as_slice(),
+            worker_count: workers,
+            reverse_stride: (pass % 2usize) == 1usize,
+            failed: AtomicU32.new(0u32),
+        }
+        var pool = parallel_kit.ThreadPool<ShardStressTask>.try_new(workers)! {
+            _ => std.panic.panic("ThreadPool.try_new failed"),
+        }
+        var group = parallel_kit.TaskGroup<ShardStressTask>.new();
+        for w in 0usize..workers {
+            let wi = if (pass % 2usize) == 1usize { workers - 1usize - w } else { w }
+            group.try_push(ShardStressTask { batch: batch.ref, worker_idx: wi }).unwrap();
+        }
+        let stats = pool.run(group)! {
+            _ => std.panic.panic("ThreadPool.run failed"),
+        }
+        std.panic.assert_eq(stats.completed(), workers);
+        std.panic.assert_eq(batch.failed.load(AtomicOrdering.acquire), 0u32);
+
+        -- Merge shards in reversed shard order on odd passes to verify complete order-independence
+        var shard_ptrs = Vec<*SymbolShard>.try_with_capacity(workers).unwrap();
+        for w in 0usize..workers {
+            let si = if (pass % 2usize) == 1usize { workers - 1usize - w } else { w }
+            shard_ptrs.push(shards.get_ref(si).unwrap());
+        }
+        let merged = GlobalSymbolTable.try_merge_shards(shard_ptrs.as_slice())! {
+            _ => std.panic.panic("try_merge_shards failed"),
+        }
+
+        std.panic.assert_eq(merged.len(), golden.len());
+        for i in 0usize..golden.len() {
+            let gid = GlobalSymId.from_index(i).unwrap();
+            let gs = golden.slot_ref(gid).unwrap();
+            let ms = merged.slot_ref(gid).unwrap();
+            std.panic.assert_eq(ms.name.*, gs.name.*);
+            std.panic.assert_eq(ms.name_hash.*, gs.name_hash.*);
+            std.panic.assert_eq(ms.winner_rank(), gs.winner_rank());
+            std.panic.assert_eq(ms.winner_cgu(), gs.winner_cgu());
+            std.panic.assert_eq(ms.winner_sym_local(), gs.winner_sym_local());
+            std.panic.assert_eq(ms.sym_size.*, gs.sym_size.*);
+            std.panic.assert_eq(ms.def_section_idx.*, gs.def_section_idx.*);
+            std.panic.assert_eq(ms.def_offset.*, gs.def_offset.*);
+            std.panic.assert_eq(ms.is_flurry_cgu.*, gs.is_flurry_cgu.*);
+            std.panic.assert_eq(ms.is_extern_c_import.*, gs.is_extern_c_import.*);
+            std.panic.assert_eq(ms.has_duplicate_strong(), gs.has_duplicate_strong());
+            std.panic.assert_eq(ms.interface_hash.*, gs.interface_hash.*);
+        }
+
+        -- Verify duplicate strong on symbol 7 was reliably detected and lowest CGU (13) won!
+        let dup_gid = merged.lookup(names.get(7usize).unwrap(), hashes.get(7usize).unwrap()).unwrap();
+        let dup_slot = merged.slot_ref(dup_gid).unwrap();
+        std.panic.assert(dup_slot.has_duplicate_strong());
+        std.panic.assert_eq(dup_slot.winner_rank(), RANK_STRONG);
+        std.panic.assert_eq(dup_slot.winner_cgu().unwrap().raw_u32(), 13u32);
+    }
 }

@@ -1,15 +1,17 @@
 {-
     `luna_hydrate.dwarf_stream` — Phase C independent single-pass streaming DWARF 5
-    concatenator (`Spec 04 §4.4 Phase C`), `.gnu_debuglink` IEEE CRC32 builder,
-    and separate `.debug` sidecar emitter.
+    concatenator (`Spec 04 §4.4 Phase C`), incremental IEEE 802.3 CRC32 `.gnu_debuglink`
+    builder, and bounded-memory sidecar stream writer (`DwarfStreamWriter`).
 
     Never materializes a whole-program DIE tree: streams each CGU's Region 2 fragment
-    sequentially through a fixed-budget buffer, relocating PC base anchors against the
-    frozen `GlobalLinkPlan` virtual addresses in O(1) peak memory.
+    sequentially through a fixed-budget ring buffer (in-memory or directly to an open fd),
+    relocating PC base anchors against the frozen `GlobalLinkPlan` virtual addresses in
+    O(`ring_buffer_bytes`) peak memory with bit-identical output across Path 2 and Path 3.
 -}
-use elf64_emit.{push_u32_le, push_u64_le}
+use elf64_emit.{alloc_zeroed_bytes, push_u32_le, push_u64_le, pwrite_all_at}
+use errors.{HydrateErr, elf_to_hydrate}
 use luna_base.{Digest256, str_as_bytes}
-use std.mem.AllocErr;
+use std.mem.{AllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 pub const DWARF_STREAM_MAGIC: u32 = 0x4657_444Cu32; -- "LDWF"
@@ -17,6 +19,7 @@ pub const DWARF_STREAM_MAGIC: u32 = 0x4657_444Cu32; -- "LDWF"
 pub struct DwarfStreamConfig {
     pub separate_sidecar: bool = true,
     pub ring_buffer_bytes: usize = 4_194_304usize, -- 4 MiB default ring cap
+    pub debuglink_filename: str = "a.out.debug",
 }
 
 derive Clone, Copy, Eq, Debug for DwarfStreamConfig;
@@ -30,40 +33,286 @@ pub struct DwarfStreamStats {
 
 derive Clone, Copy, Eq, Debug for DwarfStreamStats;
 
+impl DwarfStreamStats {
+    pub const EMPTY: Self = Self {
+        cu_count: 0usize,
+        total_input_bytes: 0u64,
+        total_output_bytes: 0u64,
+        debuglink_crc32: 0u32,
+    }
+}
+
+{-
+    Incremental IEEE 802.3 CRC32 hasher used to compute `.gnu_debuglink` checksums
+    on the fly during single-pass DWARF streaming without retaining full sidecars in RAM.
+-}
+pub struct Crc32Hasher {
+    state: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Crc32Hasher;
+
+impl Crc32Hasher {
+    pub pure fn new() -> Self = Self { state: 0xFFFF_FFFFu32 };
+
+    pub fn update(*self, data: Slice<u8>) {
+        var crc = self.state.*;
+        for i in 0usize..data.len() {
+            crc = builtin.math.bit_xor(crc, data[i].*.as(u32));
+            for _ in 0usize..8usize {
+                let lsb = builtin.math.bit_and(crc, 1u32);
+                crc = builtin.math.wrapping_shr(crc, 1u32);
+                if lsb != 0u32 {
+                    crc = builtin.math.bit_xor(crc, 0xEDB8_8320u32);
+                }
+            }
+        }
+        self.state.* = crc;
+    }
+
+    pub pure fn finish(self) -> u32 = (not self.state'bitvec).as(u32);
+}
+
 {-
     Standard IEEE 802.3 CRC32 used by ELF `.gnu_debuglink` to verify detached `.debug` sidecars.
 -}
 pub fn gnu_debuglink_crc32(data: Slice<u8>) -> u32 {
-    var crc: u32 = 0xFFFF_FFFFu32;
-    for i in 0usize..data.len() {
-        crc = builtin.math.bit_xor(crc, data[i].*.as(u32));
-        for _ in 0usize..8usize {
-            let lsb = builtin.math.bit_and(crc, 1u32);
-            crc = builtin.math.wrapping_shr(crc, 1u32);
-            if lsb != 0u32 {
-                crc = builtin.math.bit_xor(crc, 0xEDB8_8320u32);
-            }
-        }
+    var h = Crc32Hasher.new();
+    h.update(data);
+    h.finish()
+}
+
+{-
+    Build a canonical `.gnu_debuglink` section payload (`filename\0` padded to 4B + 4B LE CRC32)
+    directly from a precomputed streaming IEEE CRC32.
+-}
+pub fn build_gnu_debuglink_from_crc(debug_filename: str, crc32: u32) -> !AllocErr Vec<u8> {
+    let raw = str_as_bytes(debug_filename);
+    var out = Vec<u8>.try_with_capacity(raw.len() + 8usize)!;
+    out.try_extend_from_slice(raw)!;
+    out.try_push(0u8)!;
+    while (out.len() % 4usize) != 0usize {
+        out.try_push(0u8)!;
     }
-    (not crc'bitvec).as(u32)
+    push_u32_le(out.ref, crc32)!;
+    out
 }
 
 {-
     Build a canonical `.gnu_debuglink` section payload (`filename\0` padded to 4B + 4B LE CRC32).
 -}
 pub fn build_gnu_debuglink_section(debug_filename: str, debug_file_bytes: Slice<u8>) -> !AllocErr Vec<u8> {
-    let raw = str_as_bytes(debug_filename);
-    var out = Vec<u8>.try_with_capacity(raw.len() + 8usize)!;
-    for i in 0usize..raw.len() {
-        out.try_push(raw[i].*)!;
+    build_gnu_debuglink_from_crc(debug_filename, gnu_debuglink_crc32(debug_file_bytes))
+}
+
+{-
+    Build a `.gnu_debuglink` section payload for finalized `DwarfStreamStats`, returning
+    an empty vector when no debug compilation units were emitted.
+-}
+pub fn build_debuglink_for_stats(debug_filename: str, stats: DwarfStreamStats) -> !AllocErr Vec<u8> {
+    return Vec<u8>.new() while stats.cu_count == 0usize;
+    let eff_name = if debug_filename.is_empty() { "a.out.debug" } else { debug_filename }
+    build_gnu_debuglink_from_crc(eff_name, stats.debuglink_crc32)
+}
+
+{-
+    Single-pass, bounded-memory streaming DWARF writer shared by Path 2 (in-memory)
+    and Path 3 (in-memory, file-backed, and `.flpack` shard streaming).
+    - In-memory mode (`fd == null`): appends into `buf` while updating incremental `Crc32Hasher`.
+    - File-backed mode (`fd == some`): stages bytes in `buf` capped at `ring_cap`
+      (`cfg.ring_buffer_bytes.max(4096)`), flushing sequentially to `fd` so peak RAM
+      stays strictly O(`ring_cap`) even across 100,000+ CGUs.
+-}
+pub struct DwarfStreamWriter {
+    fd: ?i32,
+    fd_cursor: u64,
+    ring_cap: usize,
+    buf: Vec<u8>,
+    ring_len: usize,
+    crc: Crc32Hasher,
+    expected_cus: usize,
+    cu_written: usize,
+    total_in: u64,
+    total_out: u64,
+}
+
+impl DwarfStreamWriter {
+    pub spec fn buf_view(*self) -> MemoryView = self.buf.buffer();
+
+    fn write_header(*self, build_id: Digest256, expected_cu_count: usize) -> ![AllocErr, HydrateErr] void {
+        return while expected_cu_count == 0usize;
+        let magic = DWARF_STREAM_MAGIC.to_le_bytes();
+        self.emit_bytes(magic.as_slice())!;
+        let bid = build_id.bytes;
+        self.emit_bytes(bid.as_slice())!;
+        let cnt = expected_cu_count.as(u32).to_le_bytes();
+        self.emit_bytes(cnt.as_slice())!;
     }
-    out.try_push(0u8)!;
-    while (out.len() % 4usize) != 0usize {
-        out.try_push(0u8)!;
+
+    pub fn try_new_memory(
+        build_id: Digest256,
+        expected_cu_count: usize,
+        cfg: DwarfStreamConfig,
+    ) -> ![AllocErr, HydrateErr] Self {
+        let cap = if expected_cu_count == 0usize { 0usize } else { 40usize }
+        var w = Self {
+            fd: null,
+            fd_cursor: 0u64,
+            ring_cap: cfg.ring_buffer_bytes.max(4096usize),
+            buf: Vec<u8>.try_with_capacity(cap)!,
+            ring_len: 0usize,
+            crc: Crc32Hasher.new(),
+            expected_cus: expected_cu_count,
+            cu_written: 0usize,
+            total_in: 0u64,
+            total_out: 0u64,
+        }
+        w.write_header(build_id, expected_cu_count)!;
+        w
     }
-    let crc = gnu_debuglink_crc32(debug_file_bytes);
-    push_u32_le(out.ref, crc)!;
-    out
+
+    pub fn try_new_fd(
+        fd: i32,
+        build_id: Digest256,
+        expected_cu_count: usize,
+        cfg: DwarfStreamConfig,
+    ) -> ![AllocErr, HydrateErr] Self {
+        let ring_cap = cfg.ring_buffer_bytes.max(4096usize);
+        let ring_buf = if expected_cu_count == 0usize {
+            Vec<u8>.new()
+        } else {
+            alloc_zeroed_bytes(ring_cap)!
+        }
+        var w = Self {
+            fd: fd,
+            fd_cursor: 0u64,
+            ring_cap: ring_cap,
+            buf: ring_buf,
+            ring_len: 0usize,
+            crc: Crc32Hasher.new(),
+            expected_cus: expected_cu_count,
+            cu_written: 0usize,
+            total_in: 0u64,
+            total_out: 0u64,
+        }
+        w.write_header(build_id, expected_cu_count)!;
+        w
+    }
+
+    fn flush_fd(*self, fd: i32) -> !HydrateErr void
+    where
+        outcomes modify(self) and read(self.buf_view()) and system(),
+    {
+        let used = self.ring_len.*;
+        return while used == 0usize;
+        let chunk = self.buf.as_slice().slice(0usize, used).unwrap();
+        pwrite_all_at(fd, self.fd_cursor.*, chunk).use(elf_to_hydrate)!;
+        self.fd_cursor.* += used.as(u64);
+        self.ring_len.* = 0usize;
+    }
+
+    fn emit_bytes_fd(*self, fd: i32, data: Slice<u8>) -> !HydrateErr void
+    where
+        outcomes modify(self) and modify(self.buf_view()) and read(data) and system(),
+    {
+        return while data.is_empty();
+        let cap = self.ring_cap.*;
+        if data.len() >= cap {
+            self.flush_fd(fd)!;
+            var pos: usize = 0usize;
+            while pos < data.len() {
+                let end = (pos + cap).min(data.len());
+                let chunk = data.slice(pos, end).unwrap();
+                pwrite_all_at(fd, self.fd_cursor.*, chunk).use(elf_to_hydrate)!;
+                self.fd_cursor.* += chunk.len().as(u64);
+                pos = end;
+            }
+            return;
+        }
+        if self.ring_len.* + data.len() > cap {
+            self.flush_fd(fd)!;
+        }
+        let start = self.ring_len.*;
+        let n = data.len();
+        let dst = self.buf.as_slice();
+        for i in 0usize..n {
+            dst[start + i].* = data[i].*;
+        }
+        self.ring_len.* = start + n;
+    }
+
+    fn emit_bytes(*self, data: Slice<u8>) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes realloc_effect(self, self.buf_view(), DefaultAllocator.default) and read(data) and system(),
+    {
+        return while data.is_empty();
+        self.crc.update(data);
+        self.total_out.* += data.len().as(u64);
+        if self.fd.* is fd? do {
+            self.emit_bytes_fd(fd, data)!;
+        } else {
+            self.buf.try_extend_from_slice(data)!;
+        }
+    }
+
+    pub fn write_cu(*self, base_vaddr: u64, frag: Slice<u8>) -> ![AllocErr, HydrateErr] void
+    where
+        outcomes realloc_effect(self, self.buf_view(), DefaultAllocator.default) and read(frag) and system(),
+    {
+        let frag_len = frag.len();
+        return while frag_len == 0usize;
+        return error HydrateErr.CorruptProductFormat while self.cu_written.* >= self.expected_cus.*;
+        let va_bytes = base_vaddr.to_le_bytes();
+        let len_bytes = frag_len.as(u32).to_le_bytes();
+        var hdr12 = Array<u8, 12usize>.from_repeat(0u8);
+        for i in 0usize..8usize {
+            hdr12[i].* = va_bytes[i].*;
+        }
+        for i in 0usize..4usize {
+            hdr12[8usize + i].* = len_bytes[i].*;
+        }
+        self.crc.update(hdr12.as_slice());
+        self.crc.update(frag);
+        self.total_out.* += 12u64 + frag_len.as(u64);
+        if self.fd.* is fd? do {
+            self.emit_bytes_fd(fd, hdr12.as_slice())!;
+            self.emit_bytes_fd(fd, frag)!;
+        } else {
+            let old_len = self.buf.len();
+            self.buf.try_extend_from_slice(frag)!;
+            self.buf.try_extend_from_slice(hdr12.as_slice())!;
+            let dst = self.buf.as_slice();
+            var k = frag_len;
+            while k > 0usize {
+                k -= 1usize;
+                dst[old_len + 12usize + k].* = dst[old_len + k].*;
+            }
+            for i in 0usize..12usize {
+                dst[old_len + i].* = hdr12[i].*;
+            }
+        }
+        self.cu_written.* += 1usize;
+        self.total_in.* += frag_len.as(u64);
+    }
+
+    pub fn finish(self) -> ![AllocErr, HydrateErr] Tuple<Vec<u8>, DwarfStreamStats> {
+        var w = self;
+        return error HydrateErr.CorruptProductFormat while w.cu_written != w.expected_cus;
+        if w.fd is fd? do {
+            w.flush_fd(fd)!;
+        }
+        let crc = if w.cu_written == 0usize { 0u32 } else { w.crc.finish() }
+        let stats = DwarfStreamStats {
+            cu_count: w.cu_written,
+            total_input_bytes: w.total_in,
+            total_output_bytes: w.total_out,
+            debuglink_crc32: crc,
+        }
+        if w.fd.is_some() {
+            return (Vec<u8>.new(), stats);
+        }
+        (w.buf, stats)
+    }
 }
 
 {-
@@ -76,59 +325,39 @@ pub fn stream_dwarf_regions(
     region2_slices: Slice<Slice<u8>>,
     cu_base_vaddrs: Slice<u64>,
     build_id: Digest256,
-    _cfg: DwarfStreamConfig,
+    cfg: DwarfStreamConfig,
 ) -> !AllocErr Tuple<Vec<u8>, DwarfStreamStats>
 where
     outcomes read(region2_slices, region2_slices'reach, cu_base_vaddrs) and heap_effect(),
 {
-    var total_in: u64 = 0u64;
     var non_empty_cus: usize = 0usize;
     for i in 0usize..region2_slices.len() {
-        let s = region2_slices[i].*;
-        if not s.is_empty() {
+        if not region2_slices[i].*.is_empty() {
             non_empty_cus += 1usize;
-            total_in += s.len().as(u64);
         }
     }
-
-    var out = Vec<u8>.new();
     if non_empty_cus == 0usize {
-        let stats = DwarfStreamStats {
-            cu_count: 0usize,
-            total_input_bytes: 0u64,
-            total_output_bytes: 0u64,
-            debuglink_crc32: 0u32,
-        }
-        return (out, stats);
+        return (Vec<u8>.new(), DwarfStreamStats.EMPTY);
     }
 
-    -- Deterministic sidecar header (40B: magic + 32B shared Build-ID + cu_count)
-    push_u32_le(out.ref, DWARF_STREAM_MAGIC)!;
-    let bid_bytes = build_id.bytes;
-    for i in 0usize..32usize {
-        out.try_push(bid_bytes[i].*)!;
+    var writer = DwarfStreamWriter.try_new_memory(build_id, non_empty_cus, cfg)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return (Vec<u8>.new(), DwarfStreamStats.EMPTY),
     }
-    push_u32_le(out.ref, non_empty_cus.as(u32))!;
-
-    -- Single-pass sequential stream over each CU's Region 2 fragment
     for i in 0usize..region2_slices.len() {
         let frag = region2_slices[i].*;
         continue while frag.is_empty();
         let base_va = if i < cu_base_vaddrs.len() { cu_base_vaddrs[i].* } else { 0u64 }
-        push_u64_le(out.ref, base_va)!;
-        push_u32_le(out.ref, frag.len().as(u32))!;
-        out.try_reserve(frag.len())!;
-        for b in 0usize..frag.len() {
-            out.try_push(frag[b].*)!;
+        writer.write_cu(base_va, frag)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return (Vec<u8>.new(), DwarfStreamStats.EMPTY),
         }
     }
-
-    let crc = gnu_debuglink_crc32(out.as_slice());
-    let stats = DwarfStreamStats {
-        cu_count: non_empty_cus,
-        total_input_bytes: total_in,
-        total_output_bytes: out.len().as(u64),
-        debuglink_crc32: crc,
+    writer.finish()! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => (Vec<u8>.new(), DwarfStreamStats.EMPTY),
     }
-    return (out, stats);
 }

@@ -7,7 +7,14 @@
       4. Bottom-up IPRA with hard `CertifiedBound` monotonic gate
 -}
 use cffi_import.resolve_external_shared_libs;
-use elf64_emit.{DEFAULT_BASE_VADDR, ElfArch, verify_zero_flurry_tls_for_arch}
+use elf64_emit.{
+    DEFAULT_BASE_VADDR,
+    ElfArch,
+    R_AARCH64_ABS64,
+    R_X86_64_64,
+    compact_reloc_kind,
+    verify_zero_flurry_tls_for_arch,
+}
 use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
@@ -25,15 +32,20 @@ use luna_pipeline.{
     SectionKind,
 }
 use macho64_emit.{
+    ARM64_RELOC_UNSIGNED,
     MACHO_DEFAULT_BASE_VADDR,
     MachOArch,
     TargetOs,
+    X86_64_RELOC_UNSIGNED,
     darwin_demangle_symbol,
     darwin_mangle_symbol,
+    decode_macho_compact_reloc,
     verify_zero_flurry_tls_macho64,
 }
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.mem.AllocErr;
 use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU32, Send}
 use symtab.{
     GlobalSymbolTable,
     MAX_FILE_PRIO,
@@ -42,6 +54,7 @@ use symtab.{
     RANK_UNDEF,
     RANK_WEAK,
     SymbolDefRecord,
+    SymbolShard,
     hash_sym_name,
 }
 
@@ -51,6 +64,7 @@ pub struct LinkConfig {
     pub base_vaddr: u64 = DEFAULT_BASE_VADDR,
     pub entry_symbol: str = "_start",
     pub is_pie: bool = false,
+    pub enable_relr: bool = false,
     pub enable_gc: bool = true,
     pub enable_icf: bool = true,
     pub enable_ipra: bool = true,
@@ -62,6 +76,7 @@ pub struct LinkConfig {
     pub extra_search_dirs: Slice<str> = Slice<str>.empty(),
     pub extra_libs: Slice<str> = Slice<str>.empty(),
     pub codesig_ident: str = "a.out",
+    pub debuglink_filename: str = "",
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -74,6 +89,7 @@ impl LinkConfig {
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
+            enable_relr: false,
             enable_gc: true,
             enable_icf: true,
             enable_ipra: true,
@@ -85,6 +101,7 @@ impl LinkConfig {
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
+            debuglink_filename: "",
         }
     }
 
@@ -95,6 +112,7 @@ impl LinkConfig {
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
+            enable_relr: false,
             enable_gc: false,
             enable_icf: false,
             enable_ipra: false,
@@ -106,6 +124,7 @@ impl LinkConfig {
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
+            debuglink_filename: "",
         }
     }
 
@@ -116,6 +135,7 @@ impl LinkConfig {
             base_vaddr: MACHO_DEFAULT_BASE_VADDR,
             entry_symbol: "_main",
             is_pie: true,
+            enable_relr: false,
             enable_gc: true,
             enable_icf: true,
             enable_ipra: true,
@@ -127,6 +147,7 @@ impl LinkConfig {
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
+            debuglink_filename: "",
         }
     }
 
@@ -137,6 +158,7 @@ impl LinkConfig {
             base_vaddr: MACHO_DEFAULT_BASE_VADDR,
             entry_symbol: "_main",
             is_pie: true,
+            enable_relr: false,
             enable_gc: true,
             enable_icf: true,
             enable_ipra: true,
@@ -148,6 +170,7 @@ impl LinkConfig {
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
             codesig_ident: "a.out",
+            debuglink_filename: "",
         }
     }
 
@@ -203,6 +226,24 @@ impl LinkConfig {
         next
     }
 
+    pub pure fn with_pie(self) -> &self Self {
+        var next = self;
+        next.is_pie = true;
+        next
+    }
+
+    pub pure fn with_relr(self) -> &self Self {
+        var next = self;
+        next.enable_relr = true;
+        next
+    }
+
+    pub pure fn with_debuglink_filename(self, name: str) -> &(self, name) Self {
+        var next = self;
+        next.debuglink_filename = name;
+        next
+    }
+
     pub pure fn with_needed_libs(self, libs: Slice<str>) -> &self &libs Self {
         var next = self;
         next.needed_libs = libs;
@@ -224,6 +265,18 @@ impl LinkConfig {
     pub pure fn default_exec_with_got() -> Self = Self.default_exec().with_got();
 }
 
+pub struct PieBaseRelocSite {
+    pub sec_gidx: usize,
+    pub cgu_idx: usize,
+    pub local_sec_idx: u32,
+    pub offset: u32,
+    pub target_sec_gidx: ?usize,
+    pub target_sym_gid: ?GlobalSymId,
+    pub addend: i64,
+}
+
+derive Clone, Copy, Eq, Debug for PieBaseRelocSite;
+
 pub struct CollectedLinkGraph {
     pub cgu_sec_base: Vec<usize>,
     pub total_secs: usize,
@@ -238,6 +291,8 @@ pub struct CollectedLinkGraph {
     pub applied_ipra_patches: Vec<AppliedIpraPatch>,
     pub needed_sonames: Vec<SymId>,
     pub shared_lib_sonames: Vec<SymId>,
+    pub pie_base_relocs: Vec<PieBaseRelocSite>,
+    pub sec_has_pie_reloc: Vec<bool>,
 }
 
 struct SymtabRegistration {
@@ -288,10 +343,171 @@ fn lookup_entry_symbol(
     null
 }
 
+struct SymShardBatch {
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    shards: Slice<SymbolShard>,
+    ranges: Slice<Tuple<usize, usize>>,
+    failed: AtomicU32,
+}
+
+struct SymShardTask {
+    batch: *SymShardBatch,
+    shard_idx: usize,
+}
+
+unsafe impl Send for SymShardTask {}
+
+impl Task for SymShardTask {
+    fn run(self, _worker: usize) -> Control {
+        let batch = self.batch;
+        let (cgu_start, cgu_end) = batch.ranges.*[self.shard_idx].*;
+        let headers = batch.headers.*;
+        let strings = batch.strings.*;
+        let shard = batch.shards.*[self.shard_idx];
+        for cgu_i in cgu_start..cgu_end {
+            let h = headers[cgu_i].*;
+            let cgu_id = InputCguId.from_index(cgu_i).unwrap();
+            let wire = h.wire.*;
+            let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+
+            for ex_i in 0usize..h.exports.len() {
+                let ex = h.exports.get(ex_i).unwrap();
+                let text = strings.get(ex.name).unwrap_or("");
+                shard
+                    .try_push(
+                        SymbolDefRecord {
+                            name: ex.name,
+                            name_text_hash: hash_sym_name(text),
+                            rank: RANK_STRONG,
+                            cgu: cgu_id,
+                            local_idx: ex_i.as(u32),
+                            section_idx: ex.section_idx,
+                            offset: ex.offset,
+                            size: ex.size.as(u64),
+                            is_flurry_cgu: is_flurry,
+                            is_extern_c_import: false,
+                            interface_hash: wire.interface_hash,
+                            is_import: false,
+                        },
+                    )! {
+                    _ => {
+                        let _ = batch.failed.fetch_add(1u32, AtomicOrdering.acq_rel);
+                        return Control.proceed;
+                    },
+                }
+            }
+            for im_i in 0usize..h.imports.len() {
+                let im = h.imports.get(im_i).unwrap();
+                let text = strings.get(im.symbol).unwrap_or("");
+                let rank = if im.is_weak_extern { RANK_WEAK } else { RANK_UNDEF }
+                shard
+                    .try_push(
+                        SymbolDefRecord {
+                            name: im.symbol,
+                            name_text_hash: hash_sym_name(text),
+                            rank: rank,
+                            cgu: cgu_id,
+                            local_idx: im_i.as(u32),
+                            section_idx: 0u32,
+                            offset: 0u32,
+                            size: 0u64,
+                            is_flurry_cgu: is_flurry,
+                            is_extern_c_import: im.is_extern_c,
+                            interface_hash: null,
+                            is_import: true,
+                        },
+                    )! {
+                    _ => {
+                        let _ = batch.failed.fetch_add(1u32, AtomicOrdering.acq_rel);
+                        return Control.proceed;
+                    },
+                }
+            }
+        }
+        Control.proceed
+    }
+}
+
+fn run_sym_shard_batch(batch: *SymShardBatch, nw: usize) -> ![AllocErr, HydrateErr] void {
+    ThreadPool<SymShardTask>.try_new(nw) match {
+        pool! => {
+            var p = pool;
+            var group = TaskGroup<SymShardTask>.new();
+            for w in 0usize..nw {
+                group.try_push(SymShardTask { batch: batch, shard_idx: w })!;
+            }
+            let stats = p.run(group)! {
+                _ => return error HydrateErr.IoFailed,
+            }
+            return error HydrateErr.IoFailed while stats.completed() != nw;
+        },
+        error _ => {
+            -- Fallback to sequential shard fill if OS thread creation fails.
+            for w in 0usize..nw {
+                let t = SymShardTask { batch: batch, shard_idx: w }
+                let _ = t.run(0usize);
+            }
+        },
+    }
+}
+
+fn collect_symtab_parallel_shards(
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    workers: usize,
+) -> ![AllocErr, HydrateErr] Tuple<GlobalSymbolTable, Vec<Vec<GlobalSymId>>> {
+    let cgu_count = headers.len();
+    let nw = workers.min(cgu_count).max(1usize);
+    var shards = Vec<SymbolShard>.try_with_capacity(nw)!;
+    var ranges = Vec<Tuple<usize, usize>>.try_with_capacity(nw)!;
+    let base_chunk = cgu_count / nw;
+    let rem = cgu_count % nw;
+    var cur: usize = 0usize;
+    for w in 0usize..nw {
+        let len = base_chunk + (if w < rem { 1usize } else { 0usize });
+        ranges.try_push((cur, cur + len))!;
+        shards.try_push(SymbolShard.new())!;
+        cur += len;
+    }
+
+    var batch = SymShardBatch {
+        headers: headers,
+        strings: strings,
+        shards: shards.as_slice(),
+        ranges: ranges.as_slice(),
+        failed: AtomicU32.new(0u32),
+    }
+
+    run_sym_shard_batch(batch.ref, nw)!;
+    return error AllocErr.OutOfMemory while batch.failed.load(AtomicOrdering.acquire) > 0u32;
+
+    var shard_ptrs = Vec<*SymbolShard>.try_with_capacity(nw)!;
+    for w in 0usize..nw {
+        shard_ptrs.try_push(shards.get_ref(w).unwrap())!;
+    }
+    let symtab = GlobalSymbolTable.try_merge_shards(shard_ptrs.as_slice())!;
+
+    var cgu_import_sym_ids = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        var imp_ids = Vec<GlobalSymId>.try_with_capacity(h.imports.len())!;
+        for im_i in 0usize..h.imports.len() {
+            let im = h.imports.get(im_i).unwrap();
+            let text = strings.get(im.symbol).unwrap_or("");
+            let gid = symtab.lookup(im.symbol, hash_sym_name(text)).ok_or(HydrateErr.CorruptProductFormat)!;
+            imp_ids.try_push(gid)!;
+        }
+        cgu_import_sym_ids.try_push(imp_ids)!;
+    }
+    (symtab, cgu_import_sym_ids)
+}
+
 fn register_global_symbols(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
+    jobs: usize,
 ) -> ![AllocErr, HydrateErr] SymtabRegistration {
     let cgu_count = headers.len();
     var cgu_sec_base = Vec<usize>.try_with_capacity(cgu_count)!;
@@ -319,63 +535,71 @@ fn register_global_symbols(
         }
     }
 
-    var symtab = GlobalSymbolTable.try_with_capacity(total_syms_est)!;
-    var cgu_import_sym_ids = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
+    let (symtab_init, cgu_import_sym_ids) = if jobs > 1usize and cgu_count > 1usize {
+        collect_symtab_parallel_shards(headers, strings, jobs)!
+    } else {
+        var st = GlobalSymbolTable.try_with_capacity(total_syms_est)!;
+        var imp_table = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
 
-    for cgu_i in 0usize..cgu_count {
-        let h = headers[cgu_i].*;
-        let cgu_id = InputCguId.from_index(cgu_i).unwrap();
-        let wire = h.wire.*;
-        let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        for cgu_i in 0usize..cgu_count {
+            let h = headers[cgu_i].*;
+            let cgu_id = InputCguId.from_index(cgu_i).unwrap();
+            let wire = h.wire.*;
+            let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
 
-        for ex_i in 0usize..h.exports.len() {
-            let ex = h.exports.get(ex_i).unwrap();
-            let text = strings.get(ex.name).unwrap_or("");
-            let _ =
-                symtab
-                    .try_register(
-                        SymbolDefRecord {
-                            name: ex.name,
-                            name_text_hash: hash_sym_name(text),
-                            rank: RANK_STRONG,
-                            cgu: cgu_id,
-                            local_idx: ex_i.as(u32),
-                            section_idx: ex.section_idx,
-                            offset: ex.offset,
-                            size: ex.size.as(u64),
-                            is_flurry_cgu: is_flurry,
-                            is_extern_c_import: false,
-                            interface_hash: wire.interface_hash,
-                        },
-                    )!;
+            for ex_i in 0usize..h.exports.len() {
+                let ex = h.exports.get(ex_i).unwrap();
+                let text = strings.get(ex.name).unwrap_or("");
+                let _ =
+                    st
+                        .try_register(
+                            SymbolDefRecord {
+                                name: ex.name,
+                                name_text_hash: hash_sym_name(text),
+                                rank: RANK_STRONG,
+                                cgu: cgu_id,
+                                local_idx: ex_i.as(u32),
+                                section_idx: ex.section_idx,
+                                offset: ex.offset,
+                                size: ex.size.as(u64),
+                                is_flurry_cgu: is_flurry,
+                                is_extern_c_import: false,
+                                interface_hash: wire.interface_hash,
+                                is_import: false,
+                            },
+                        )!;
+            }
+
+            var imp_ids = Vec<GlobalSymId>.try_with_capacity(h.imports.len())!;
+            for im_i in 0usize..h.imports.len() {
+                let im = h.imports.get(im_i).unwrap();
+                let text = strings.get(im.symbol).unwrap_or("");
+                let rank = if im.is_weak_extern { RANK_WEAK } else { RANK_UNDEF }
+                let gid =
+                    st
+                        .try_register(
+                            SymbolDefRecord {
+                                name: im.symbol,
+                                name_text_hash: hash_sym_name(text),
+                                rank: rank,
+                                cgu: cgu_id,
+                                local_idx: im_i.as(u32),
+                                section_idx: 0u32,
+                                offset: 0u32,
+                                size: 0u64,
+                                is_flurry_cgu: is_flurry,
+                                is_extern_c_import: im.is_extern_c,
+                                interface_hash: null,
+                                is_import: true,
+                            },
+                        )!;
+                imp_ids.try_push(gid)!;
+            }
+            imp_table.try_push(imp_ids)!;
         }
-
-        var imp_ids = Vec<GlobalSymId>.try_with_capacity(h.imports.len())!;
-        for im_i in 0usize..h.imports.len() {
-            let im = h.imports.get(im_i).unwrap();
-            let text = strings.get(im.symbol).unwrap_or("");
-            let rank = if im.is_weak_extern { RANK_WEAK } else { RANK_UNDEF }
-            let gid =
-                symtab
-                    .try_register(
-                        SymbolDefRecord {
-                            name: im.symbol,
-                            name_text_hash: hash_sym_name(text),
-                            rank: rank,
-                            cgu: cgu_id,
-                            local_idx: im_i.as(u32),
-                            section_idx: 0u32,
-                            offset: 0u32,
-                            size: 0u64,
-                            is_flurry_cgu: is_flurry,
-                            is_extern_c_import: im.is_extern_c,
-                            interface_hash: null,
-                        },
-                    )!;
-            imp_ids.try_push(gid)!;
-        }
-        cgu_import_sym_ids.try_push(imp_ids)!;
+        (st, imp_table)
     }
+    var symtab = symtab_init;
 
     -- Register explicit `needed_libs` and `-L`/`-l` external shared libraries via `cffi_import`.
     var needed_sonames = Vec<SymId>.new();
@@ -598,6 +822,7 @@ fn relocation_icf(
     relocations: Slice<Slice<CompactReloc>>,
     reg: *SymtabRegistration,
     alive: Slice<bool>,
+    applied_ipra_patches: Slice<AppliedIpraPatch>,
     arch: ElfArch,
 ) -> ![AllocErr, HydrateErr] gc_icf.IcfResult {
     let n = reg.total_secs.*;
@@ -606,6 +831,29 @@ fn relocation_icf(
     var pinned = Vec<bool>.try_with_capacity(n)!;
     for _ in 0usize..n {
         pinned.try_push(false)!;
+    }
+    -- Pin sections mutated by IPRA call-split patches and sections exporting `extern_dynamic` symbols.
+    for pi in 0usize..applied_ipra_patches.len() {
+        let ap = applied_ipra_patches[pi].*;
+        if ap.cgu_idx < headers.len() {
+            let g = reg.cgu_sec_base.get(ap.cgu_idx).unwrap() + ap.section_idx.as(usize);
+            if g < n {
+                pinned.set(g, true);
+            }
+        }
+    }
+    for i in 0usize..headers.len() {
+        let h = headers[i].*;
+        let base = reg.cgu_sec_base.get(i).unwrap();
+        for ex_i in 0usize..h.exports.len() {
+            let ex = h.exports.get(ex_i).unwrap();
+            if ex.visibility == .extern_dynamic {
+                let g = base + ex.section_idx.as(usize);
+                if g < n {
+                    pinned.set(g, true);
+                }
+            }
+        }
     }
     let complete = relocations.len() == headers.len();
     return error HydrateErr.CorruptProductFormat while not complete and not relocations.is_empty();
@@ -714,11 +962,109 @@ fn relocation_icf(
     run_safe_icf(inputs.as_slice(), targets.as_slice())!
 }
 
+fn is_abs64_pointer_reloc(os: TargetOs, arch: ElfArch, rel: CompactReloc) -> bool {
+    if os == .darwin {
+        if decode_macho_compact_reloc(rel) is mk? do {
+            return arch match {
+                .aarch64 => mk == ARM64_RELOC_UNSIGNED,
+                .x86_64 => mk == X86_64_RELOC_UNSIGNED,
+            }
+        }
+    }
+    let rkind = compact_reloc_kind(rel);
+    arch match {
+        .x86_64 => rkind == R_X86_64_64.as(u32),
+        .aarch64 => rkind == R_AARCH64_ABS64,
+    }
+}
+
+fn collect_pie_base_relocs(
+    headers: Slice<*CguProductHeader>,
+    relocations: Slice<Slice<CompactReloc>>,
+    reg: *SymtabRegistration,
+    sec_alive: Slice<bool>,
+    icf_leaders: Slice<GlobalSecId>,
+    config: LinkConfig,
+) -> !AllocErr Tuple<Vec<PieBaseRelocSite>, Vec<bool>> {
+    let total_secs = reg.total_secs.*;
+    var sites = Vec<PieBaseRelocSite>.new();
+    var sec_has = Vec<bool>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        sec_has.try_push(false)!;
+    }
+    return (sites, sec_has) while not config.is_pie or relocations.len() != headers.len();
+
+    for cgu_i in 0usize..headers.len() {
+        let h = headers[cgu_i].*;
+        let base = reg.cgu_sec_base.get(cgu_i).unwrap();
+        let imp_ids = reg.cgu_import_sym_ids.get_ref(cgu_i).unwrap();
+        let rows = relocations[cgu_i].*;
+        for r_i in 0usize..rows.len() {
+            let rel = rows[r_i].*;
+            continue while not is_abs64_pointer_reloc(config.os, config.arch, rel);
+            let local_s = rel.section_idx.as(usize);
+            continue while local_s >= h.section_tocs.len();
+            let gidx = base + local_s;
+            continue while gidx >= total_secs;
+            continue while not sec_alive[gidx].* or icf_leaders[gidx].*.index() != gidx;
+
+            let toc = h.section_tocs.get(local_s).unwrap();
+            let is_data_or_rodata =
+                toc.kind matches .data_rw or .rodata or .flurry_meta or .custom_named;
+            continue while not is_data_or_rodata;
+
+            rel.target match {
+                .local { index } => {
+                    let tgt_gidx = base + index.as(usize);
+                    if tgt_gidx < total_secs {
+                        sites
+                            .try_push(
+                                PieBaseRelocSite {
+                                    sec_gidx: gidx,
+                                    cgu_idx: cgu_i,
+                                    local_sec_idx: rel.section_idx,
+                                    offset: rel.offset,
+                                    target_sec_gidx: tgt_gidx,
+                                    target_sym_gid: null,
+                                    addend: rel.addend.as(i64),
+                                },
+                            )!;
+                        sec_has.set(gidx, true);
+                    }
+                },
+                .imported { index } => {
+                    let imp_idx = index.as(usize);
+                    continue while imp_idx >= imp_ids.len();
+                    let gid = imp_ids.get(imp_idx).unwrap();
+                    let slot = reg.symtab.slot_ref(gid).unwrap();
+                    if slot.winner_rank() >= RANK_WEAK {
+                        sites
+                            .try_push(
+                                PieBaseRelocSite {
+                                    sec_gidx: gidx,
+                                    cgu_idx: cgu_i,
+                                    local_sec_idx: rel.section_idx,
+                                    offset: rel.offset,
+                                    target_sec_gidx: null,
+                                    target_sym_gid: gid,
+                                    addend: rel.addend.as(i64),
+                                },
+                            )!;
+                        sec_has.set(gidx, true);
+                    }
+                },
+            }
+        }
+    }
+    (sites, sec_has)
+}
+
 pub fn collect_link_graph(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
     .relocations: Slice<Slice<CompactReloc>> = Slice<Slice<CompactReloc>>.empty(),
+    .jobs: usize = 1usize,
 ) -> ![AllocErr, HydrateErr] CollectedLinkGraph
 where
     outcomes
@@ -726,7 +1072,7 @@ where
             and read(relocations, relocations'reach, headers, headers'reach, config'reach),
 {
     let cgu_count = headers.len();
-    var reg = register_global_symbols(headers, strings, config)!;
+    var reg = register_global_symbols(headers, strings, config, jobs)!;
     let total_secs = reg.total_secs;
 
     let run_gc = config.enable_gc and not config.fast_debug_link;
@@ -796,10 +1142,21 @@ where
         .symtab
         .verify_resolved(live_sym_flags.as_slice(), .allow_extern_c_dyn = config.allow_dynamic_extern_c)!;
 
+    let (ipra_saved_bytes, applied_ipra_patches) =
+        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch)!;
+
     var icf_leaders = Vec<GlobalSecId>.try_with_capacity(total_secs)!;
     var icf_folded_count: usize = 0usize;
     if run_icf {
-        let icf = relocation_icf(headers, relocations, reg.ref, sec_alive.as_slice(), config.arch)!;
+        let icf =
+            relocation_icf(
+                headers,
+                relocations,
+                reg.ref,
+                sec_alive.as_slice(),
+                applied_ipra_patches.as_slice(),
+                config.arch,
+            )!;
         icf_leaders = icf.leader;
         icf_folded_count = icf.folded_count;
     } else {
@@ -808,8 +1165,15 @@ where
         }
     }
 
-    let (ipra_saved_bytes, applied_ipra_patches) =
-        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch)!;
+    let (pie_base_relocs, sec_has_pie_reloc) =
+        collect_pie_base_relocs(
+            headers,
+            relocations,
+            reg.ref,
+            sec_alive.as_slice(),
+            icf_leaders.as_slice(),
+            config,
+        )!;
 
     CollectedLinkGraph {
         cgu_sec_base: reg.cgu_sec_base,
@@ -825,6 +1189,8 @@ where
         applied_ipra_patches: applied_ipra_patches,
         needed_sonames: reg.needed_sonames,
         shared_lib_sonames: reg.shared_lib_sonames,
+        pie_base_relocs: pie_base_relocs,
+        sec_has_pie_reloc: sec_has_pie_reloc,
     }
 }
 

@@ -1183,13 +1183,68 @@ pub pure fn encode_chained_ptr_64_rebase(target_offset_from_base: u64, next_stri
     builtin.math.bit_or(next_bits, target_bits)
 }
 
+fn append_chained_starts_for_segment(
+    starts: *Vec<u8>,
+    seg_offs_pos: usize,
+    seg_idx: usize,
+    seg_offset: u64,
+    seg_vmsize: u64,
+    page_size: u64,
+    fixup_offsets: Slice<u64>,
+) -> !AllocErr void {
+    return while fixup_offsets.is_empty();
+    while (starts.len() % 4usize) != 0usize {
+        starts.try_push(0u8)!;
+    }
+    let info_rel = starts.len().as(u32);
+    let off_bytes = info_rel.to_le_bytes();
+    for bi in 0usize..4usize {
+        starts.set(seg_offs_pos + seg_idx * 4usize + bi, off_bytes[bi].*);
+    }
+
+    let page_count = ((seg_vmsize + page_size - 1u64) / page_size).max(1u64).as(usize);
+    var page_starts = Vec<u16>.try_with_capacity(page_count)!;
+    for _ in 0usize..page_count {
+        page_starts.try_push(DYLD_CHAINED_PTR_START_NONE)!;
+    }
+    for i in 0usize..fixup_offsets.len() {
+        let off_in_seg = fixup_offsets[i].*;
+        let p_idx = (off_in_seg / page_size).as(usize);
+        let in_page = (off_in_seg % page_size).as(u16);
+        if p_idx < page_count {
+            let cur = page_starts.get(p_idx).unwrap();
+            if cur == DYLD_CHAINED_PTR_START_NONE or in_page < cur {
+                page_starts.set(p_idx, in_page);
+            }
+        }
+    }
+
+    let raw_seg_size = 22usize + page_count * 2usize;
+    let aligned_seg_size = align_up(raw_seg_size.as(u64), 4u64).as(usize);
+    push_u32_le(starts, aligned_seg_size.as(u32))!;
+    push_u16_le(starts, page_size.as(u16))!;
+    push_u16_le(starts, DYLD_CHAINED_PTR_64_OFFSET)!;
+    push_u64_le(starts, seg_offset)!;
+    push_u32_le(starts, 0u32)!; -- max_valid_pointer
+    push_u16_le(starts, page_count.as(u16))!;
+    for pi in 0usize..page_count {
+        push_u16_le(starts, page_starts.get(pi).unwrap())!;
+    }
+    while starts.len() < info_rel.as(usize) + aligned_seg_size {
+        starts.try_push(0u8)!;
+    }
+}
+
 {-
     Build the `LC_DYLD_CHAINED_FIXUPS` payload for `__LINKEDIT`.
     - `total_seg_count`: number of `LC_SEGMENT_64` load commands (including `__PAGEZERO` & `__LINKEDIT`).
-    - `data_const_seg_idx`: index of `__DATA_CONST` segment (or `null` when no GOT fixups exist).
+    - `data_const_seg_idx`: index of `__DATA_CONST` segment (or `null` when no `__DATA_CONST` fixups exist).
     - `data_const_seg_offset`: `data_const.vmaddr - text.vmaddr`.
     - `data_const_vmsize`: `__DATA_CONST` vmsize (page-aligned).
-    - `rebase_offsets`: optional segment-relative offsets of local PIE rebase slots in `__DATA_CONST`.
+    - `rebase_offsets`: optional segment-relative offsets of local PIE rebase slots in `__DATA_CONST`
+      (`__got` local slots and `__DATA_CONST,__const` internal pointers).
+    - `data_seg_idx` / `data_seg_offset` / `data_vmsize` / `data_rebase_offsets`: optional `__DATA`
+      segment descriptor & segment-relative offsets of `__DATA,__data` internal PIE pointer rebases.
 -}
 pub fn build_dyld_chained_fixups(
     arch: MachOArch,
@@ -1199,6 +1254,10 @@ pub fn build_dyld_chained_fixups(
     data_const_vmsize: u64,
     imports: Slice<*MachOImportEntry>,
     .rebase_offsets: Slice<u64> = Slice<u64>.empty(),
+    .data_seg_idx: ?usize = null,
+    .data_seg_offset: u64 = 0u64,
+    .data_vmsize: u64 = 0u64,
+    .data_rebase_offsets: Slice<u64> = Slice<u64>.empty(),
 ) -> !AllocErr Vec<u8> {
     var out = Vec<u8>.new();
     let page_size = arch.page_size();
@@ -1223,58 +1282,36 @@ pub fn build_dyld_chained_fixups(
 
     if data_const_seg_idx is dc_idx? do {
         if (not imports.is_empty() or not rebase_offsets.is_empty()) and dc_idx < total_seg_count {
-            -- Align `dyld_chained_starts_in_segment` to 4 bytes
-            while (starts.len() % 4usize) != 0usize {
-                starts.try_push(0u8)!;
-            }
-            let dc_info_rel = starts.len().as(u32);
-            let dc_off_bytes = dc_info_rel.to_le_bytes();
-            for bi in 0usize..4usize {
-                starts.set(seg_offs_pos + dc_idx * 4usize + bi, dc_off_bytes[bi].*);
-            }
-
-            let page_count = ((data_const_vmsize + page_size - 1u64) / page_size).max(1u64).as(usize);
-            var page_starts = Vec<u16>.try_with_capacity(page_count)!;
-            for _ in 0usize..page_count {
-                page_starts.try_push(DYLD_CHAINED_PTR_START_NONE)!;
-            }
+            var dc_offs = Vec<u64>.try_with_capacity(imports.len() + rebase_offsets.len())!;
             for i in 0usize..imports.len() {
-                let off_in_seg = imports[i].*.got_slot_offset_in_seg.*;
-                let p_idx = (off_in_seg / page_size).as(usize);
-                let in_page = (off_in_seg % page_size).as(u16);
-                if p_idx < page_count {
-                    let cur = page_starts.get(p_idx).unwrap();
-                    if cur == DYLD_CHAINED_PTR_START_NONE or in_page < cur {
-                        page_starts.set(p_idx, in_page);
-                    }
-                }
+                dc_offs.try_push(imports[i].*.got_slot_offset_in_seg.*)!;
             }
             for i in 0usize..rebase_offsets.len() {
-                let off_in_seg = rebase_offsets[i].*;
-                let p_idx = (off_in_seg / page_size).as(usize);
-                let in_page = (off_in_seg % page_size).as(u16);
-                if p_idx < page_count {
-                    let cur = page_starts.get(p_idx).unwrap();
-                    if cur == DYLD_CHAINED_PTR_START_NONE or in_page < cur {
-                        page_starts.set(p_idx, in_page);
-                    }
-                }
+                dc_offs.try_push(rebase_offsets[i].*)!;
             }
+            append_chained_starts_for_segment(
+                starts.ref,
+                seg_offs_pos,
+                dc_idx,
+                data_const_seg_offset,
+                data_const_vmsize,
+                page_size,
+                dc_offs.as_slice(),
+            )!;
+        }
+    }
 
-            let raw_seg_size = 22usize + page_count * 2usize;
-            let aligned_seg_size = align_up(raw_seg_size.as(u64), 4u64).as(usize);
-            push_u32_le(starts.ref, aligned_seg_size.as(u32))!;
-            push_u16_le(starts.ref, page_size.as(u16))!;
-            push_u16_le(starts.ref, DYLD_CHAINED_PTR_64_OFFSET)!;
-            push_u64_le(starts.ref, data_const_seg_offset)!;
-            push_u32_le(starts.ref, 0u32)!; -- max_valid_pointer
-            push_u16_le(starts.ref, page_count.as(u16))!;
-            for pi in 0usize..page_count {
-                push_u16_le(starts.ref, page_starts.get(pi).unwrap())!;
-            }
-            while starts.len() < dc_info_rel.as(usize) + aligned_seg_size {
-                starts.try_push(0u8)!;
-            }
+    if data_seg_idx is d_idx? do {
+        if not data_rebase_offsets.is_empty() and d_idx < total_seg_count {
+            append_chained_starts_for_segment(
+                starts.ref,
+                seg_offs_pos,
+                d_idx,
+                data_seg_offset,
+                data_vmsize,
+                page_size,
+                data_rebase_offsets,
+            )!;
         }
     }
 
@@ -1367,19 +1404,26 @@ pub struct MachO64ImageLayout {
     pub eh_frame_size: u64,
     pub eh_frame_sect_idx: u8,
 
-    -- __DATA_CONST segment (`__got`, optional)
+    -- __DATA_CONST segment (`__got` and/or relocatable `__const`, optional)
     pub has_data_const: bool,
     pub data_const_seg_idx: usize,
     pub data_const_vaddr: u64,
     pub data_const_file_off: u64,
     pub data_const_filesize: u64,
+    pub has_got_sect: bool = false,
     pub got_vaddr: u64,
     pub got_file_off: u64,
     pub got_size: u64,
     pub got_sect_idx: u8,
+    pub has_data_const_const: bool = false,
+    pub data_const_const_vaddr: u64 = 0u64,
+    pub data_const_const_file_off: u64 = 0u64,
+    pub data_const_const_size: u64 = 0u64,
+    pub data_const_const_sect_idx: u8 = 0u8,
 
     -- __DATA segment (`__data`, `__bss`, optional)
     pub has_data_seg: bool,
+    pub data_seg_idx: usize = 0usize,
     pub data_seg_vaddr: u64,
     pub data_seg_file_off: u64,
     pub data_seg_filesize: u64,
@@ -1457,6 +1501,7 @@ pub fn compute_macho64_layout(
     .eh_frame_size: u64 = 0u64,
     .function_starts_size: u64 = 0u64,
     .data_in_code_size: u64 = 0u64,
+    .data_const_const_size: u64 = 0u64,
 ) -> MachO64ImageLayout {
     let page_size = arch.page_size();
     let base_vaddr = MACHO_DEFAULT_BASE_VADDR;
@@ -1468,7 +1513,9 @@ pub fn compute_macho64_layout(
     let has_eh_frame = eh_frame_size > 0u64;
     let has_function_starts = function_starts_size > 0u64;
     let has_data_in_code = data_in_code_size > 0u64;
-    let has_data_const = got_size > 0u64;
+    let has_got_sect = got_size > 0u64;
+    let has_data_const_const = data_const_const_size > 0u64;
+    let has_data_const = has_got_sect or has_data_const_const;
     let has_data_sect = data_size > 0u64;
     let has_bss_sect = bss_size > 0u64;
     let has_data_seg = has_data_sect or has_bss_sect;
@@ -1511,9 +1558,17 @@ pub fn compute_macho64_layout(
     }
 
     var got_sect_idx: u8 = 0u8;
-    if has_data_const {
+    var data_const_const_sect_idx: u8 = 0u8;
+    var dc_nsects: u64 = 0u64;
+    if has_got_sect {
         got_sect_idx = next_sect;
         next_sect += 1u8;
+        dc_nsects += 1u64;
+    }
+    if has_data_const_const {
+        data_const_const_sect_idx = next_sect;
+        next_sect += 1u8;
+        dc_nsects += 1u64;
     }
 
     var data_sect_idx: u8 = 0u8;
@@ -1534,14 +1589,16 @@ pub fn compute_macho64_layout(
     -- Segments: __PAGEZERO (0), __TEXT (1), [__DATA_CONST], [__DATA], __LINKEDIT
     var total_seg_count: usize = 3usize;
     var data_const_seg_idx: usize = 0usize;
+    var data_seg_idx: usize = 0usize;
     var cmds_bytes: u64 = SEGMENT_COMMAND_64_SIZE;                         -- __PAGEZERO
     cmds_bytes += SEGMENT_COMMAND_64_SIZE + text_nsects * SECTION_64_SIZE; -- __TEXT
     if has_data_const {
         data_const_seg_idx = 2usize;
         total_seg_count += 1usize;
-        cmds_bytes += SEGMENT_COMMAND_64_SIZE + SECTION_64_SIZE; -- __DATA_CONST (__got)
+        cmds_bytes += SEGMENT_COMMAND_64_SIZE + dc_nsects * SECTION_64_SIZE; -- __DATA_CONST
     }
     if has_data_seg {
+        data_seg_idx = if has_data_const { 3usize } else { 2usize }
         total_seg_count += 1usize;
         cmds_bytes += SEGMENT_COMMAND_64_SIZE + data_nsects * SECTION_64_SIZE; -- __DATA
     }
@@ -1644,18 +1701,30 @@ pub fn compute_macho64_layout(
     var cur_file_off = text_seg_filesize;
     var cur_vaddr = base_vaddr + text_seg_filesize;
 
-    -- Place optional `__DATA_CONST` (`__got`) on next page boundary
+    -- Place optional `__DATA_CONST` (`__got` and/or relocatable `__const`) on next page boundary
     var data_const_vaddr: u64 = 0u64;
     var data_const_file_off: u64 = 0u64;
     var data_const_filesize: u64 = 0u64;
     var got_vaddr: u64 = 0u64;
     var got_file_off: u64 = 0u64;
+    var data_const_const_vaddr: u64 = 0u64;
+    var data_const_const_file_off: u64 = 0u64;
     if has_data_const {
         data_const_file_off = cur_file_off;
         data_const_vaddr = cur_vaddr;
-        got_file_off = data_const_file_off;
-        got_vaddr = data_const_vaddr;
-        data_const_filesize = align_up(got_size, page_size);
+        var dc_cur: u64 = 0u64;
+        if has_got_sect {
+            got_file_off = data_const_file_off + dc_cur;
+            got_vaddr = data_const_vaddr + dc_cur;
+            dc_cur += got_size;
+        }
+        if has_data_const_const {
+            dc_cur = align_up(dc_cur, 16u64);
+            data_const_const_file_off = data_const_file_off + dc_cur;
+            data_const_const_vaddr = data_const_vaddr + dc_cur;
+            dc_cur += data_const_const_size;
+        }
+        data_const_filesize = align_up(dc_cur, page_size);
         cur_file_off += data_const_filesize;
         cur_vaddr += data_const_filesize;
     }
@@ -1768,11 +1837,18 @@ pub fn compute_macho64_layout(
         data_const_vaddr: data_const_vaddr,
         data_const_file_off: data_const_file_off,
         data_const_filesize: data_const_filesize,
+        has_got_sect: has_got_sect,
         got_vaddr: got_vaddr,
         got_file_off: got_file_off,
         got_size: got_size,
         got_sect_idx: got_sect_idx,
+        has_data_const_const: has_data_const_const,
+        data_const_const_vaddr: data_const_const_vaddr,
+        data_const_const_file_off: data_const_const_file_off,
+        data_const_const_size: data_const_const_size,
+        data_const_const_sect_idx: data_const_const_sect_idx,
         has_data_seg: has_data_seg,
+        data_seg_idx: data_seg_idx,
         data_seg_vaddr: data_seg_vaddr,
         data_seg_file_off: data_seg_file_off,
         data_seg_filesize: data_seg_filesize,
@@ -2073,9 +2149,16 @@ pub fn write_macho64_skeleton(
             )!;
     }
 
-    -- 4. Optional `__DATA_CONST` (`__got`)
+    -- 4. Optional `__DATA_CONST` (`__got` and/or relocatable `__const`)
     let rw_prot = builtin.math.bit_or(VM_PROT_READ, VM_PROT_WRITE);
     if layout.has_data_const {
+        var dc_nsects: u32 = 0u32;
+        if layout.has_got_sect {
+            dc_nsects += 1u32;
+        }
+        if layout.has_data_const_const {
+            dc_nsects += 1u32;
+        }
         cur =
             write_segment_64_cmd(
                 image,
@@ -2087,25 +2170,45 @@ pub fn write_macho64_skeleton(
                 layout.data_const_filesize,
                 rw_prot,
                 rw_prot,
-                1u32,
+                dc_nsects,
                 SG_READ_ONLY,
             )!;
-        cur =
-            write_section_64(
-                image,
-                cur,
-                "__got",
-                "__DATA_CONST",
-                layout.got_vaddr,
-                layout.got_size,
-                layout.got_file_off.as(u32),
-                3u32,
-                0u32,
-                0u32,
-                S_NON_LAZY_SYMBOL_POINTERS,
-                got_indirect_idx,
-                0u32,
-            )!;
+        if layout.has_got_sect {
+            cur =
+                write_section_64(
+                    image,
+                    cur,
+                    "__got",
+                    "__DATA_CONST",
+                    layout.got_vaddr,
+                    layout.got_size,
+                    layout.got_file_off.as(u32),
+                    3u32,
+                    0u32,
+                    0u32,
+                    S_NON_LAZY_SYMBOL_POINTERS,
+                    got_indirect_idx,
+                    0u32,
+                )!;
+        }
+        if layout.has_data_const_const {
+            cur =
+                write_section_64(
+                    image,
+                    cur,
+                    "__const",
+                    "__DATA_CONST",
+                    layout.data_const_const_vaddr,
+                    layout.data_const_const_size,
+                    layout.data_const_const_file_off.as(u32),
+                    4u32,
+                    0u32,
+                    0u32,
+                    S_REGULAR,
+                    0u32,
+                    0u32,
+                )!;
+        }
     }
 
     -- 5. Optional `__DATA` (`__data` + `__bss`)

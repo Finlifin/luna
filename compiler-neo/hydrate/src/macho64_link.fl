@@ -126,6 +126,7 @@ enum MachOSecBucket {
     text_cold,
     cstring,
     roconst,
+    data_const_const,
     eh_frame,
     data,
     bss,
@@ -190,6 +191,9 @@ struct MachO64LinkPlan {
 
     -- Each GOT entry: `(file_off, value_u64)` encoded as `dyld_chained_ptr_64_{bind,rebase}`.
     got_entries: Vec<Tuple<u64, u64>>,
+
+    -- Each `.data` / `__DATA_CONST,__const` internal pointer slot: `(file_off, dyld_chained_ptr_64_rebase)`.
+    data_rebase_entries: Vec<Tuple<u64, u64>>,
 
     -- Each dynamic stub: `(stub_file_off, stub_vaddr, got_slot_vaddr)`.
     stub_entries: Vec<Tuple<u64, u64, u64>>,
@@ -279,6 +283,66 @@ fn dylib_views(owned: *Vec<String>) -> &owned !AllocErr Vec<str> {
     out
 }
 
+struct MachOChainedSlot {
+    off_in_seg: u64,
+    file_off: u64,
+    is_bind: bool,
+    bind_ordinal: u32,
+    target_vaddr: u64,
+    is_got: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MachOChainedSlot;
+
+fn encode_chained_slots_for_segment(
+    slots: *Vec<MachOChainedSlot>,
+    page_size: u64,
+    text_seg_vaddr: u64,
+    got_entries: *Vec<Tuple<u64, u64>>,
+    data_rebase_entries: *Vec<Tuple<u64, u64>>,
+) -> ![AllocErr, HydrateErr] void {
+    return while slots.is_empty();
+    slots.as_slice().sort_unstable_by(|a, b| a.off_in_seg.*.cmp(b.off_in_seg));
+
+    var unique = Vec<MachOChainedSlot>.try_with_capacity(slots.len())!;
+    for i in 0usize..slots.len() {
+        let cur = slots.get(i).unwrap();
+        if not unique.is_empty() and unique.get(unique.len() - 1usize).unwrap().off_in_seg == cur.off_in_seg {
+            continue;
+        }
+        unique.try_push(cur)!;
+    }
+
+    for i in 0usize..unique.len() {
+        let cur = unique.get(i).unwrap();
+        var next_stride: u16 = 0u16;
+        if i + 1usize < unique.len() {
+            let nxt = unique.get(i + 1usize).unwrap();
+            if (nxt.off_in_seg / page_size) == (cur.off_in_seg / page_size) and nxt.off_in_seg > cur.off_in_seg {
+                let delta = nxt.off_in_seg - cur.off_in_seg;
+                return error HydrateErr.RelocationOverflow while (delta % 4u64) != 0u64
+                    or (delta / 4u64) > 0xFFFu64;
+                next_stride = (delta / 4u64).as(u16);
+            }
+        }
+        let encoded = if cur.is_bind {
+            encode_chained_ptr_64_bind(cur.bind_ordinal, next_stride)
+        } else {
+            let rel_target = if cur.target_vaddr >= text_seg_vaddr {
+                cur.target_vaddr - text_seg_vaddr
+            } else {
+                0u64
+            }
+            encode_chained_ptr_64_rebase(rel_target, next_stride)
+        }
+        if cur.is_got {
+            got_entries.try_push((cur.file_off, encoded))!;
+        } else {
+            data_rebase_entries.try_push((cur.file_off, encoded))!;
+        }
+    }
+}
+
 fn compute_macho64_link_plan(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
@@ -307,6 +371,8 @@ fn compute_macho64_link_plan(
     let icf_leaders = collected.icf_leaders;
     let needed_sonames = collected.needed_sonames;
     let shared_lib_sonames = collected.shared_lib_sonames;
+    let pie_base_relocs = collected.pie_base_relocs;
+    let sec_has_pie_reloc = collected.sec_has_pie_reloc;
     let dylibs_owned = collect_dylib_paths(strings, needed_sonames.as_slice())!;
     let dylib_strs = dylib_views(dylibs_owned.ref)!;
 
@@ -328,7 +394,14 @@ fn compute_macho64_link_plan(
             } else {
                 ""
             }
-            sec_buckets.try_push(classify_macho_section(toc.kind, sname))!;
+            let raw_bucket = classify_macho_section(toc.kind, sname);
+            let has_pie = gidx < sec_has_pie_reloc.len() and sec_has_pie_reloc.get(gidx).unwrap();
+            let bucket = if has_pie and (raw_bucket matches .roconst or .cstring) {
+                MachOSecBucket.data_const_const
+            } else {
+                raw_bucket
+            }
+            sec_buckets.try_push(bucket)!;
             placed
                 .try_push(
                     PlacedSection {
@@ -358,6 +431,7 @@ fn compute_macho64_link_plan(
     var text_cold_cur: u64 = 0u64;
     var cstring_cur: u64 = 0u64;
     var const_cur: u64 = 0u64;
+    var data_const_const_cur: u64 = 0u64;
     var eh_frame_cur: u64 = 0u64;
     var data_cur: u64 = 0u64;
     var bss_cur: u64 = 0u64;
@@ -473,6 +547,12 @@ fn compute_macho64_link_plan(
                 const_cur = align_up(const_cur, al);
                 sec_rel_off.set(gidx, const_cur);
                 const_cur += p.byte_len.as(u64);
+            },
+            .data_const_const => {
+                let dc_al = al.max(8u64);
+                data_const_const_cur = align_up(data_const_const_cur, dc_al);
+                sec_rel_off.set(gidx, data_const_const_cur);
+                data_const_const_cur += p.byte_len.as(u64);
             },
             .eh_frame => {
                 let eh_al = al.max(8u64);
@@ -628,7 +708,8 @@ fn compute_macho64_link_plan(
         import_ptrs.try_push(import_entries.get_ref(i).unwrap())!;
     }
 
-    -- Collect all GOT slot owners in ascending segment offset order + local PIE rebase offsets
+    -- Collect all GOT slot owners in ascending segment offset order + ALL local PIE rebase offsets
+    -- across BOTH `__DATA_CONST` (`__got` + relocatable `__const`) and `__DATA` (`__data`).
     var got_sym_indices = Vec<usize>.try_with_capacity(got_count.as(usize))!;
     var rebase_offsets = Vec<u64>.new();
     for i in 0usize..symtab.len() {
@@ -637,6 +718,25 @@ fn compute_macho64_link_plan(
             if sym_dyn_ordinal.get(i).unwrap().is_none() {
                 rebase_offsets.try_push(rel_off)!;
             }
+        }
+    }
+    let dc_const_base_off = align_up(got_size, 16u64);
+    var data_rebase_offsets = Vec<u64>.new();
+    for pi in 0usize..pie_base_relocs.len() {
+        let site = pie_base_relocs.get(pi).unwrap();
+        let sec_rel = sec_rel_off.get(site.sec_gidx).unwrap();
+        sec_buckets.get(site.sec_gidx).unwrap() match {
+            .data_const_const => {
+                let off_in_seg = dc_const_base_off + sec_rel + site.offset.as(u64);
+                return error HydrateErr.RelocationOverflow while (off_in_seg % 4u64) != 0u64;
+                rebase_offsets.try_push(off_in_seg)!;
+            },
+            .data => {
+                let off_in_seg = sec_rel + site.offset.as(u64);
+                return error HydrateErr.RelocationOverflow while (off_in_seg % 4u64) != 0u64;
+                data_rebase_offsets.try_push(off_in_seg)!;
+            },
+            _ => {},
         }
     }
 
@@ -658,18 +758,22 @@ fn compute_macho64_link_plan(
     }
 
     -- Determine total segment count & preliminary fixups size (size depends only on seg count, page count, fixups)
-    let has_data_const = got_size > 0u64;
+    let has_data_const = got_size > 0u64 or data_const_const_cur > 0u64;
     let has_data_seg = data_cur > 0u64 or bss_cur > 0u64;
     var seg_count: usize = 3usize; -- __PAGEZERO, __TEXT, __LINKEDIT
     var dc_seg_idx: ?usize = null;
+    var data_seg_idx: ?usize = null;
     if has_data_const {
         dc_seg_idx = 2usize;
         seg_count += 1usize;
     }
     if has_data_seg {
+        data_seg_idx = if has_data_const { 3usize } else { 2usize }
         seg_count += 1usize;
     }
-    let dc_vmsize = if has_data_const { align_up(got_size, page_size) } else { 0u64 }
+    let dc_raw_size = if data_const_const_cur > 0u64 { dc_const_base_off + data_const_const_cur } else { got_size }
+    let dc_vmsize = if has_data_const { align_up(dc_raw_size, page_size) } else { 0u64 }
+    let data_filesize = if data_cur > 0u64 { align_up(data_cur, page_size) } else { 0u64 }
     let prelim_fixups =
         build_dyld_chained_fixups(
             macho_arch,
@@ -679,6 +783,10 @@ fn compute_macho64_link_plan(
             dc_vmsize,
             import_ptrs.as_slice(),
             .rebase_offsets = rebase_offsets.as_slice(),
+            .data_seg_idx = data_seg_idx,
+            .data_seg_offset = 0u64,
+            .data_vmsize = data_filesize,
+            .data_rebase_offsets = data_rebase_offsets.as_slice(),
         )!;
 
     -- Entry offset inside `__text`
@@ -738,6 +846,7 @@ fn compute_macho64_link_plan(
             .text_cold_size = text_cold_cur,
             .eh_frame_size = eh_frame_cur,
             .function_starts_size = if has_exec_funcs { 8u64 } else { 0u64 },
+            .data_const_const_size = data_const_const_cur,
         );
 
     -- Build exact `LC_FUNCTION_STARTS` table using frozen `__text` & `__text_cold` VAs
@@ -781,11 +890,17 @@ fn compute_macho64_link_plan(
             .text_cold_size = text_cold_cur,
             .eh_frame_size = eh_frame_cur,
             .function_starts_size = function_starts_bytes.len().as(u64),
+            .data_const_const_size = data_const_const_cur,
         );
 
-    -- Rebuild final chained fixups with exact `data_const_vaddr - text_seg_vaddr`
+    -- Rebuild final chained fixups with exact segment VM offsets (`seg.vmaddr - text_seg_vaddr`)
     let dc_seg_off = if layout.has_data_const {
         layout.data_const_vaddr - layout.text_seg_vaddr
+    } else {
+        0u64
+    }
+    let d_seg_off = if layout.has_data_seg {
+        layout.data_seg_vaddr - layout.text_seg_vaddr
     } else {
         0u64
     }
@@ -798,6 +913,10 @@ fn compute_macho64_link_plan(
             layout.data_const_filesize,
             import_ptrs.as_slice(),
             .rebase_offsets = rebase_offsets.as_slice(),
+            .data_seg_idx = if layout.has_data_seg { layout.data_seg_idx } else { null },
+            .data_seg_offset = d_seg_off,
+            .data_vmsize = layout.data_seg_filesize,
+            .data_rebase_offsets = data_rebase_offsets.as_slice(),
         )!;
 
     -- Assign final frozen `(vaddr, file_off)` to every section
@@ -810,6 +929,8 @@ fn compute_macho64_link_plan(
             .text_cold => (layout.text_cold_vaddr + rel, layout.text_cold_file_off + rel),
             .cstring => (layout.cstring_vaddr + rel, layout.cstring_file_off + rel),
             .roconst => (layout.const_vaddr + rel, layout.const_file_off + rel),
+            .data_const_const =>
+                (layout.data_const_const_vaddr + rel, layout.data_const_const_file_off + rel),
             .eh_frame => (layout.eh_frame_vaddr + rel, layout.eh_frame_file_off + rel),
             .data => (layout.data_vaddr + rel, layout.data_file_off + rel),
             .bss => (layout.bss_vaddr + rel, 0u64),
@@ -844,6 +965,7 @@ fn compute_macho64_link_plan(
                         .text_cold => layout.text_cold_sect_idx,
                         .cstring => layout.cstring_sect_idx,
                         .roconst => layout.const_sect_idx,
+                        .data_const_const => layout.data_const_const_sect_idx,
                         .eh_frame => layout.eh_frame_sect_idx,
                         .data => layout.data_sect_idx,
                         .bss => layout.bss_sect_idx,
@@ -877,32 +999,99 @@ fn compute_macho64_link_plan(
         }
     }
 
-    -- Build unified per-page chained fixups across ALL GOT entries (both dynamic binds and local PIE rebases)
+    -- Build unified per-page chained fixups across BOTH `__DATA_CONST` (`__got` + relocatable `__const`)
+    -- and `__DATA` (`__data`) so every internal PIE pointer slot carries a valid `dyld_chained_ptr_64_rebase`.
+    var dc_chain_slots = Vec<MachOChainedSlot>.new();
+    var data_chain_slots = Vec<MachOChainedSlot>.new();
+    var data_rebase_entries = Vec<Tuple<u64, u64>>.new();
     for gi in 0usize..got_sym_indices.len() {
         let si = got_sym_indices.get(gi).unwrap();
         let rel_off = sym_got_rel_off.get(si).unwrap().unwrap_or(0u64);
         let got_fo = layout.got_file_off + rel_off;
-        var next_stride: u16 = 0u16;
-        if gi + 1usize < got_sym_indices.len() {
-            let next_si = got_sym_indices.get(gi + 1usize).unwrap();
-            let next_rel = sym_got_rel_off.get(next_si).unwrap().unwrap_or(0u64);
-            if (next_rel / page_size) == (rel_off / page_size) and next_rel > rel_off {
-                next_stride = ((next_rel - rel_off) / 4u64).as(u16);
-            }
-        }
         if sym_dyn_ordinal.get(si).unwrap() is ord? do {
-            let encoded_bind = encode_chained_ptr_64_bind(ord.as(u32), next_stride);
-            got_entries.try_push((got_fo, encoded_bind))!;
+            dc_chain_slots
+                .try_push(
+                    MachOChainedSlot {
+                        off_in_seg: rel_off,
+                        file_off: got_fo,
+                        is_bind: true,
+                        bind_ordinal: ord.as(u32),
+                        target_vaddr: 0u64,
+                        is_got: true,
+                    },
+                )!;
         } else {
-            let va = sym_vaddrs.get(si).unwrap();
-            let encoded_rebase = if va >= layout.text_seg_vaddr {
-                encode_chained_ptr_64_rebase(va - layout.text_seg_vaddr, next_stride)
-            } else {
-                encode_chained_ptr_64_rebase(0u64, next_stride)
-            }
-            got_entries.try_push((got_fo, encoded_rebase))!;
+            dc_chain_slots
+                .try_push(
+                    MachOChainedSlot {
+                        off_in_seg: rel_off,
+                        file_off: got_fo,
+                        is_bind: false,
+                        bind_ordinal: 0u32,
+                        target_vaddr: sym_vaddrs.get(si).unwrap(),
+                        is_got: true,
+                    },
+                )!;
         }
     }
+    for pi in 0usize..pie_base_relocs.len() {
+        let site = pie_base_relocs.get(pi).unwrap();
+        let sec = placed.get(site.sec_gidx).unwrap();
+        let slot_fo = sec.file_off + site.offset.as(u64);
+        let base_va = if site.target_sec_gidx is tg? do {
+            placed.get(tg).unwrap().vaddr
+        } else if site.target_sym_gid is gid? do {
+            sym_vaddrs.get(gid.index()).unwrap()
+        } else {
+            0u64
+        }
+        let target_va = (base_va.as(i64) +% site.addend)'bitvec.as(u64);
+        sec_buckets.get(site.sec_gidx).unwrap() match {
+            .data_const_const => {
+                let off_in_seg = (sec.vaddr - layout.data_const_vaddr) + site.offset.as(u64);
+                dc_chain_slots
+                    .try_push(
+                        MachOChainedSlot {
+                            off_in_seg: off_in_seg,
+                            file_off: slot_fo,
+                            is_bind: false,
+                            bind_ordinal: 0u32,
+                            target_vaddr: target_va,
+                            is_got: false,
+                        },
+                    )!;
+            },
+            .data => {
+                let off_in_seg = (sec.vaddr - layout.data_seg_vaddr) + site.offset.as(u64);
+                data_chain_slots
+                    .try_push(
+                        MachOChainedSlot {
+                            off_in_seg: off_in_seg,
+                            file_off: slot_fo,
+                            is_bind: false,
+                            bind_ordinal: 0u32,
+                            target_vaddr: target_va,
+                            is_got: false,
+                        },
+                    )!;
+            },
+            _ => {},
+        }
+    }
+    encode_chained_slots_for_segment(
+        dc_chain_slots.ref,
+        page_size,
+        layout.text_seg_vaddr,
+        got_entries.ref,
+        data_rebase_entries.ref,
+    )!;
+    encode_chained_slots_for_segment(
+        data_chain_slots.ref,
+        page_size,
+        layout.text_seg_vaddr,
+        got_entries.ref,
+        data_rebase_entries.ref,
+    )!;
 
     -- Populate `nlist_64` entries in strict `LC_DYSYMTAB` order (extdefs then undefs)
     var macho_syms = Vec<MachO64SymEntry>.try_with_capacity(total_nsyms.as(usize))!;
@@ -981,6 +1170,7 @@ fn compute_macho64_link_plan(
         sym_stub_vaddrs: sym_stub_vaddrs,
         got_base_vaddr: got_base_vaddr,
         got_entries: got_entries,
+        data_rebase_entries: data_rebase_entries,
         stub_entries: stub_entries,
         island_slab_vaddr: island_slab_vaddr,
         island_slab_file_off: island_slab_file_off,
@@ -1139,6 +1329,13 @@ fn emit_macho64_arm64_islands(image: Slice<u8>, plan: *MachO64LinkPlan) -> !Hydr
         for b in 0usize..16usize {
             image[off + b].* = bytes[b].*;
         }
+    }
+}
+
+fn emit_macho64_data_rebases(image: Slice<u8>, plan: *MachO64LinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.data_rebase_entries.len() {
+        let (file_off, encoded) = plan.data_rebase_entries.get(i).unwrap();
+        macho_write_u64_le(image, file_off.as(usize), encoded).use(macho_to_hydrate)!;
     }
 }
 
@@ -1455,6 +1652,7 @@ where
             _ => {},
         }
     }
+    emit_macho64_data_rebases(image.as_slice(), plan.ref)!;
 
     let (
         uuid,
@@ -1655,6 +1853,7 @@ where
             r0_ref.relocs.as_slice(),
         )!;
     }
+    emit_macho64_data_rebases(image.as_slice(), plan.ref)!;
 
     let (
         uuid,
@@ -1833,7 +2032,7 @@ pub fn link_macho64_object(
             .text => ("__text", "__TEXT", code_flags),
             .text_cold => ("__text_cold", "__TEXT", code_flags),
             .cstring => ("__cstring", "__TEXT", S_CSTRING_LITERALS),
-            .roconst => ("__const", "__TEXT", S_REGULAR),
+            .roconst or .data_const_const => ("__const", "__TEXT", S_REGULAR),
             .eh_frame => ("__eh_frame", "__TEXT", S_REGULAR),
             .data => ("__data", "__DATA", S_REGULAR),
             .bss => ("__bss", "__DATA", S_ZEROFILL),

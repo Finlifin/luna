@@ -13,7 +13,13 @@
         resets the arena, and releases the `MemBudgetLease` (compiler statically forbids leaks!).
       - Phase C: Single-pass streaming DWARF via `dwarf_stream.fl`.
 -}
-use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, stream_dwarf_regions}
+use dwarf_stream.{
+    DwarfStreamConfig,
+    DwarfStreamStats,
+    DwarfStreamWriter,
+    build_debuglink_for_stats,
+    stream_dwarf_regions,
+}
 use elf64_emit.{
     Elf64ImageLayout,
     alloc_zeroed_bytes,
@@ -49,6 +55,7 @@ use path_parallel.{
     LinkedElfOutput,
     LinkedImageOutput,
     compute_global_link_plan,
+    cu_base_vaddr_for,
     emit_cgu_sections_and_relocs,
     plan_direct_products,
     relocate_section_slice_in_place,
@@ -196,6 +203,9 @@ pub struct StreamingLinkConfig {
     pub mem_budget_bytes: usize = 67_108_864usize, -- 64 MiB default
     pub max_chunk_bytes: usize = 16_777_216usize,  -- 16 MiB default window cap
     pub separate_debug: bool = false,
+    pub debug_sidecar_path: str = "",
+    pub debuglink_filename: str = "",
+    pub dwarf_ring_buffer_bytes: usize = 4_194_304usize, -- 4 MiB default Phase C ring cap
 }
 
 derive Clone, Copy, Eq, Debug for StreamingLinkConfig;
@@ -206,6 +216,7 @@ pub struct StreamingLinkOutput {
     pub windows_processed: usize,
     pub dwarf_stats: DwarfStreamStats,
     pub separate_debug_bytes: Vec<u8>,
+    pub gnu_debuglink_bytes: Vec<u8>,
 }
 
 pub struct StreamingLinkFileOutput {
@@ -219,7 +230,35 @@ pub struct StreamingLinkFileOutput {
     pub windows_processed: usize,
     pub dwarf_stats: DwarfStreamStats,
     pub separate_debug_bytes: Vec<u8>,
+    pub gnu_debuglink_bytes: Vec<u8>,
     pub bytes_written: u64,
+}
+
+fn path_basename(path: str) -> &path str {
+    let raw = luna_base.str_as_bytes(path);
+    var last_slash: ?usize = null;
+    for i in 0usize..raw.len() {
+        if raw[i].* == 47u8 { -- '/'
+            last_slash = i;
+        }
+    }
+    if last_slash is idx? do {
+        if idx + 1usize < path.len() {
+            return path.slice((idx + 1usize).as(u64), path.len().as(u64)).unwrap_or(path);
+        }
+    }
+    path
+}
+
+fn resolve_debuglink_name(
+    cfg_name: str,
+    link_name: str,
+    sidecar_path: str,
+) -> &(cfg_name, link_name, sidecar_path) str {
+    return cfg_name while not cfg_name.is_empty();
+    return link_name while not link_name.is_empty();
+    return path_basename(sidecar_path) while not sidecar_path.is_empty();
+    "a.out.debug"
 }
 
 {-
@@ -301,12 +340,16 @@ where
     outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let link_dbglink_copy = String.try_from_str(cfg.link.debuglink_filename)!;
+    let cfg_dbglink_copy = String.try_from_str(cfg.debuglink_filename)!;
+    let sidecar_path_copy = String.try_from_str(cfg.debug_sidecar_path)!;
     let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
     let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
+    let link_enable_relr = cfg.link.enable_relr;
     let link_enable_gc = cfg.link.enable_gc;
     let link_enable_icf = cfg.link.enable_icf;
     let link_enable_ipra = cfg.link.enable_ipra;
@@ -317,6 +360,7 @@ where
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
+    let dwarf_ring_bytes = cfg.dwarf_ring_buffer_bytes;
 
     let n = flprod_sources.len();
 
@@ -354,6 +398,7 @@ where
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
+        enable_relr: link_enable_relr,
         enable_gc: link_enable_gc,
         enable_icf: link_enable_icf,
         enable_ipra: link_enable_ipra,
@@ -364,6 +409,7 @@ where
         needed_libs: needed_views.as_slice(),
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
+        debuglink_filename: link_dbglink_copy.as_str(),
     }
     let plan =
         compute_global_link_plan(
@@ -503,29 +549,45 @@ where
     }
 
     -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
-    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
-    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    let eff_dbglink =
+        resolve_debuglink_name(
+            cfg_dbglink_copy.as_str(),
+            link_dbglink_copy.as_str(),
+            sidecar_path_copy.as_str(),
+        );
+    var non_empty_cus: usize = 0usize;
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
         let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
         let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
-        r2_slices.try_push(r2)!;
-        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
-        let base_va = if sec_base < plan.placed_sections.len() {
-            plan.placed_sections.get(sec_base).unwrap().vaddr
-        } else {
-            plan.elf_layout.text_vaddr
+        if not r2.is_empty() {
+            non_empty_cus += 1usize;
         }
-        cu_base_vaddrs.try_push(base_va)!;
     }
-
-    let (dwarf_out, dwarf_stats) =
-        stream_dwarf_regions(
-            r2_slices.as_slice(),
-            cu_base_vaddrs.as_slice(),
-            build_id,
-            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
-        )!;
+    var dwarf_writer =
+        DwarfStreamWriter
+            .try_new_memory(
+                build_id,
+                non_empty_cus,
+                DwarfStreamConfig {
+                    separate_sidecar: separate_debug,
+                    ring_buffer_bytes: dwarf_ring_bytes,
+                    debuglink_filename: eff_dbglink,
+                },
+            )!;
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+        let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
+        continue while r2.is_empty();
+        dwarf_writer.write_cu(cu_base_vaddr_for(plan.ref, sorted_i), r2)!;
+    }
+    let (dwarf_out, dwarf_stats) = dwarf_writer.finish()!;
+    let gnu_debuglink_bytes = build_debuglink_for_stats(eff_dbglink, dwarf_stats)!;
+    var elf_dbg_copy = Vec<u8>.try_with_capacity(dwarf_out.len())!;
+    elf_dbg_copy.try_extend_from_slice(dwarf_out.as_slice())!;
+    var elf_link_copy = Vec<u8>.try_with_capacity(gnu_debuglink_bytes.len())!;
+    elf_link_copy.try_extend_from_slice(gnu_debuglink_bytes.as_slice())!;
 
     let elf = LinkedElfOutput {
         bytes: image,
@@ -535,6 +597,9 @@ where
         gc_dead_count: plan.gc_dead_count,
         ipra_saved_bytes: plan.ipra_saved_bytes,
         live_cgu_count: plan.live_cgu_count,
+        dwarf_stats: dwarf_stats,
+        separate_debug_bytes: elf_dbg_copy,
+        gnu_debuglink_bytes: elf_link_copy,
     }
 
     StreamingLinkOutput {
@@ -543,6 +608,7 @@ where
         windows_processed: windows_processed,
         dwarf_stats: dwarf_stats,
         separate_debug_bytes: dwarf_out,
+        gnu_debuglink_bytes: gnu_debuglink_bytes,
     }
 }
 
@@ -640,12 +706,16 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let link_dbglink_copy = String.try_from_str(cfg.link.debuglink_filename)!;
+    let cfg_dbglink_copy = String.try_from_str(cfg.debuglink_filename)!;
+    let sidecar_path_copy = String.try_from_str(cfg.debug_sidecar_path)!;
     let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
     let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
+    let link_enable_relr = cfg.link.enable_relr;
     let link_enable_gc = cfg.link.enable_gc;
     let link_enable_icf = cfg.link.enable_icf;
     let link_enable_ipra = cfg.link.enable_ipra;
@@ -656,6 +726,7 @@ where
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
+    let dwarf_ring_bytes = cfg.dwarf_ring_buffer_bytes;
 
     let direct = not products.is_empty();
     return error HydrateErr.CorruptProductFormat while direct and not flprod_sources.is_empty();
@@ -691,6 +762,7 @@ where
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
+        enable_relr: link_enable_relr,
         enable_gc: link_enable_gc,
         enable_icf: link_enable_icf,
         enable_ipra: link_enable_ipra,
@@ -701,6 +773,7 @@ where
         needed_libs: needed_views.as_slice(),
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
+        debuglink_filename: link_dbglink_copy.as_str(),
     }
     let plan = if direct {
         plan_direct_products(products, order.ref, strings, owned_link, native_icf)!
@@ -978,38 +1051,139 @@ where
         return error HydrateErr.IoFailed;
     }
 
-    -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
-    var r2_slices = Vec<Slice<u8>>.try_with_capacity(flprod_sources.len())!;
-    var native_debug = Vec<Slice<u8>>.try_with_capacity(products.len())!;
-    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    -- ── Phase C: Independent Single-Pass Bounded-Ring Streaming DWARF (Region 2) ──
+    let eff_dbglink =
+        resolve_debuglink_name(
+            cfg_dbglink_copy.as_str(),
+            link_dbglink_copy.as_str(),
+            sidecar_path_copy.as_str(),
+        );
+    let dwarf_cfg = DwarfStreamConfig {
+        separate_sidecar: separate_debug,
+        ring_buffer_bytes: dwarf_ring_bytes,
+        debuglink_filename: eff_dbglink,
+    }
+    var non_empty_cus: usize = 0usize;
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
         if direct {
             let .native_sections { debug_bytes, ... } = products[orig_i].*.payload else {
                 return error HydrateErr.CorruptProductFormat;
             }
-            native_debug.try_push(debug_bytes.as_slice())!;
+            if not debug_bytes.is_empty() {
+                non_empty_cus += 1usize;
+            }
         } else {
             let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
             let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
-            r2_slices.try_push(r2)!;
+            if not r2.is_empty() {
+                non_empty_cus += 1usize;
+            }
         }
-        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
-        let base_va = if sec_base < plan.placed_sections.len() {
-            plan.placed_sections.get(sec_base).unwrap().vaddr
-        } else {
-            plan.elf_layout.text_vaddr
-        }
-        cu_base_vaddrs.try_push(base_va)!;
     }
 
-    let (dwarf_out, dwarf_stats) =
-        stream_dwarf_regions(
-            if direct { native_debug.as_slice() } else { r2_slices.as_slice() },
-            cu_base_vaddrs.as_slice(),
-            build_id,
-            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
-        )!;
+    let (dwarf_out, dwarf_stats) = if not sidecar_path_copy.is_empty() and non_empty_cus > 0usize {
+        let dbg_tmp = std.fmt.format("{}.hydrate-dbg-{}.tmp", sidecar_path_copy.as_str(), std.process.id());
+        let dbg_flags =
+            builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
+        let dfd_res = linux.open_str(dbg_tmp.as_str(), dbg_flags, 420u32); -- 0644
+        return error HydrateErr.IoFailed while linux.is_syscall_err(dfd_res);
+        let dfd = dfd_res.as(i32);
+        let w_res = DwarfStreamWriter.try_new_fd(dfd, build_id, non_empty_cus, dwarf_cfg);
+        var dw = w_res match {
+            ok! => ok,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error he => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error he;
+            },
+        }
+        var stream_err: ![AllocErr, HydrateErr] void = do {}
+        for sorted_i in 0usize..n {
+            let orig_i = order.get(sorted_i).unwrap();
+            let base_va = cu_base_vaddr_for(plan.ref, sorted_i);
+            let step = if direct {
+                let .native_sections { debug_bytes, ... } = products[orig_i].*.payload else {
+                    stream_err = error HydrateErr.CorruptProductFormat;
+                    break;
+                }
+                dw.write_cu(base_va, debug_bytes.as_slice())
+            } else {
+                let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+                flprod_region2_slice(flprod_sources[orig_i].*, wire) match {
+                    r2! => dw.write_cu(base_va, r2),
+                    error _ => error HydrateErr.CorruptProductFormat,
+                }
+            }
+            if step is error _ do {
+                stream_err = step;
+                break;
+            }
+        }
+        if stream_err is error _ do {
+            let _ = unsafe { linux.close(dfd) }
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            stream_err!;
+        }
+        let fin_res = dw.finish();
+        let (out_b, st) = fin_res match {
+            ok! => ok,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error he => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error he;
+            },
+        }
+        let dsync = linux.fsync(dfd);
+        let dclose = unsafe { linux.close(dfd) }
+        if linux.is_syscall_err(dsync) or linux.is_syscall_err(dclose) {
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            return error HydrateErr.IoFailed;
+        }
+        if linux.is_syscall_err(linux.rename_str(dbg_tmp.as_str(), sidecar_path_copy.as_str())) {
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            return error HydrateErr.IoFailed;
+        }
+        (out_b, st)
+    } else {
+        var dw = DwarfStreamWriter.try_new_memory(build_id, non_empty_cus, dwarf_cfg)!;
+        for sorted_i in 0usize..n {
+            let orig_i = order.get(sorted_i).unwrap();
+            let base_va = cu_base_vaddr_for(plan.ref, sorted_i);
+            if direct {
+                let .native_sections { debug_bytes, ... } = products[orig_i].*.payload else {
+                    return error HydrateErr.CorruptProductFormat;
+                }
+                dw.write_cu(base_va, debug_bytes.as_slice())!;
+            } else {
+                let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+                let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
+                dw.write_cu(base_va, r2)!;
+            }
+        }
+        dw.finish()!
+    }
+    let gnu_debuglink_bytes = build_debuglink_for_stats(eff_dbglink, dwarf_stats)!;
 
     StreamingLinkFileOutput {
         layout: plan.elf_layout,
@@ -1022,6 +1196,7 @@ where
         windows_processed: windows_processed,
         dwarf_stats: dwarf_stats,
         separate_debug_bytes: dwarf_out,
+        gnu_debuglink_bytes: gnu_debuglink_bytes,
         bytes_written: plan.elf_layout.total_file_bytes,
     }
 }
@@ -1112,12 +1287,16 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let link_dbglink_copy = String.try_from_str(cfg.link.debuglink_filename)!;
+    let cfg_dbglink_copy = String.try_from_str(cfg.debuglink_filename)!;
+    let sidecar_path_copy = String.try_from_str(cfg.debug_sidecar_path)!;
     let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
     let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
+    let link_enable_relr = cfg.link.enable_relr;
     let link_enable_gc = cfg.link.enable_gc;
     let link_enable_icf = cfg.link.enable_icf;
     let link_enable_ipra = cfg.link.enable_ipra;
@@ -1128,6 +1307,7 @@ where
     let mem_budget_bytes = cfg.mem_budget_bytes;
     let max_chunk_bytes = cfg.max_chunk_bytes;
     let separate_debug = cfg.separate_debug;
+    let dwarf_ring_bytes = cfg.dwarf_ring_buffer_bytes;
 
     -- ── Phase A: Scan ONLY `.flpack` TOC + Region 0 headers (1 fd at a time, 0 VMAs!) ──
     var decoded_r0 = Vec<DecodedRegion0>.new();
@@ -1213,6 +1393,7 @@ where
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
+        enable_relr: link_enable_relr,
         enable_gc: link_enable_gc,
         enable_icf: link_enable_icf,
         enable_ipra: link_enable_ipra,
@@ -1223,6 +1404,7 @@ where
         needed_libs: needed_views.as_slice(),
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
+        debuglink_filename: link_dbglink_copy.as_str(),
     }
     let plan =
         compute_global_link_plan(
@@ -1402,43 +1584,143 @@ where
         return error HydrateErr.IoFailed;
     }
 
-    -- ── Phase C: Independent Single-Pass Streaming DWARF (Region 2 via bounded `pread`) ──
-    var r2_bufs = Vec<Vec<u8>>.try_with_capacity(n)!;
-    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    -- ── Phase C: True O(1)-Memory Single-Pass Streaming DWARF (1 CGU Region 2 `pread` at a time) ──
+    let eff_dbglink =
+        resolve_debuglink_name(
+            cfg_dbglink_copy.as_str(),
+            link_dbglink_copy.as_str(),
+            sidecar_path_copy.as_str(),
+        );
+    let dwarf_cfg = DwarfStreamConfig {
+        separate_sidecar: separate_debug,
+        ring_buffer_bytes: dwarf_ring_bytes,
+        debuglink_filename: eff_dbglink,
+    }
+    var non_empty_cus: usize = 0usize;
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
         let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
         if wire.region2_offset != 0u64 and wire.region2_bytes != 0u64 {
+            non_empty_cus += 1usize;
+        }
+    }
+
+    let (dwarf_out, dwarf_stats) = if not sidecar_path_copy.is_empty() and non_empty_cus > 0usize {
+        let dbg_tmp =
+            std.fmt.format("{}.hydrate-pack-dbg-{}.tmp", sidecar_path_copy.as_str(), std.process.id());
+        let dbg_flags =
+            builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
+        let dfd_res = linux.open_str(dbg_tmp.as_str(), dbg_flags, 420u32);
+        return error HydrateErr.IoFailed while linux.is_syscall_err(dfd_res);
+        let dfd = dfd_res.as(i32);
+        var dw = DwarfStreamWriter.try_new_fd(dfd, build_id, non_empty_cus, dwarf_cfg) match {
+            ok! => ok,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error he => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error he;
+            },
+        }
+        var stream_err: ![AllocErr, HydrateErr] void = do {}
+        for sorted_i in 0usize..n {
+            let orig_i = order.get(sorted_i).unwrap();
+            let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+            continue while wire.region2_offset == 0u64 or wire.region2_bytes == 0u64;
+            let loc = locators.get(orig_i).unwrap();
+            let fd_res = linux.open_str(pack_paths[loc.pack_idx].*, linux.read_only, 0u32);
+            if linux.is_syscall_err(fd_res) {
+                stream_err = error HydrateErr.IoFailed;
+                break;
+            }
+            let rfd = fd_res.as(i32);
+            let b_res =
+                read_flpack_range_from_fd(rfd, loc.entry, wire.region2_offset, wire.region2_bytes.as(usize));
+            let _ = unsafe { linux.close(rfd) }
+            b_res match {
+                r2_buf! => {
+                    let step = dw.write_cu(cu_base_vaddr_for(plan.ref, sorted_i), r2_buf.as_slice());
+                    if step is error _ do {
+                        stream_err = step;
+                        break;
+                    }
+                },
+                error AllocErr.OutOfMemory => {
+                    stream_err = error AllocErr.OutOfMemory;
+                    break;
+                },
+                error AllocErr.InvalidLayout => {
+                    stream_err = error AllocErr.InvalidLayout;
+                    break;
+                },
+                error he => {
+                    stream_err = error he;
+                    break;
+                },
+            }
+        }
+        if stream_err is error _ do {
+            let _ = unsafe { linux.close(dfd) }
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            stream_err!;
+        }
+        let (out_b, st) = dw.finish() match {
+            ok! => ok,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error he => {
+                let _ = unsafe { linux.close(dfd) }
+                let _ = linux.unlink_str(dbg_tmp.as_str());
+                return error he;
+            },
+        }
+        let dsync = linux.fsync(dfd);
+        let dclose = unsafe { linux.close(dfd) }
+        if linux.is_syscall_err(dsync) or linux.is_syscall_err(dclose) {
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            return error HydrateErr.IoFailed;
+        }
+        if linux.is_syscall_err(linux.rename_str(dbg_tmp.as_str(), sidecar_path_copy.as_str())) {
+            let _ = linux.unlink_str(dbg_tmp.as_str());
+            return error HydrateErr.IoFailed;
+        }
+        (out_b, st)
+    } else {
+        var dw = DwarfStreamWriter.try_new_memory(build_id, non_empty_cus, dwarf_cfg)!;
+        for sorted_i in 0usize..n {
+            let orig_i = order.get(sorted_i).unwrap();
+            let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+            continue while wire.region2_offset == 0u64 or wire.region2_bytes == 0u64;
             let loc = locators.get(orig_i).unwrap();
             let fd_res = linux.open_str(pack_paths[loc.pack_idx].*, linux.read_only, 0u32);
             return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
-            let fd = fd_res.as(i32);
+            let rfd = fd_res.as(i32);
             let b_res =
-                read_flpack_range_from_fd(fd, loc.entry, wire.region2_offset, wire.region2_bytes.as(usize));
-            let _ = unsafe { linux.close(fd) }
-            r2_bufs.try_push(b_res!)!;
-        } else {
-            r2_bufs.try_push(Vec<u8>.new())!;
+                read_flpack_range_from_fd(rfd, loc.entry, wire.region2_offset, wire.region2_bytes.as(usize));
+            let _ = unsafe { linux.close(rfd) }
+            let r2_buf = b_res!;
+            dw.write_cu(cu_base_vaddr_for(plan.ref, sorted_i), r2_buf.as_slice())!;
         }
-        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
-        let base_va = if sec_base < plan.placed_sections.len() {
-            plan.placed_sections.get(sec_base).unwrap().vaddr
-        } else {
-            plan.elf_layout.text_vaddr
-        }
-        cu_base_vaddrs.try_push(base_va)!;
+        dw.finish()!
     }
-    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
-    for i in 0usize..n {
-        r2_slices.try_push(r2_bufs.get_ref(i).unwrap().as_slice())!;
-    }
-    let (dwarf_out, dwarf_stats) =
-        stream_dwarf_regions(
-            r2_slices.as_slice(),
-            cu_base_vaddrs.as_slice(),
-            build_id,
-            DwarfStreamConfig { separate_sidecar: separate_debug, ring_buffer_bytes: 4_194_304usize },
-        )!;
+    let gnu_debuglink_bytes = build_debuglink_for_stats(eff_dbglink, dwarf_stats)!;
 
     StreamingLinkFileOutput {
         layout: plan.elf_layout,
@@ -1451,6 +1733,7 @@ where
         windows_processed: windows_processed,
         dwarf_stats: dwarf_stats,
         separate_debug_bytes: dwarf_out,
+        gnu_debuglink_bytes: gnu_debuglink_bytes,
         bytes_written: plan.elf_layout.total_file_bytes,
     }
 }

@@ -882,6 +882,7 @@ test aarch64_cffi_import_and_ipra_aapcs64_dispatch {
     std.panic.assert_eq(imp_x86.interp_path, LINUX_X86_64_INTERP);
 
     -- Verify IPRA conservative mask dispatch by ElfArch (SYSV vs AAPCS64)
+    std.panic.assert_eq(SYSV_CALLER_SAVED_VEC_MASK, 0xFFFF_FFFFu32);
     std
         .panic
         .assert_eq(
@@ -927,6 +928,10 @@ test aarch64_cffi_import_and_ipra_aapcs64_dispatch {
     std
         .panic
         .assert_eq(res_x86.summaries.get(0usize).unwrap().gpr_clobber_mask, SYSV_CALLER_SAVED_GPR_MASK);
+    std
+        .panic
+        .assert_eq(res_x86.summaries.get(0usize).unwrap().vec_clobber_mask, SYSV_CALLER_SAVED_VEC_MASK);
+    std.panic.assert_eq(res_x86.summaries.get(0usize).unwrap().kmask_clobber, 0xFFu8);
 }
 
 test aarch64_end_to_end_elf64_call26_adrp_add_and_qemu_exec {

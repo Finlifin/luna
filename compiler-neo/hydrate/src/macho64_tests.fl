@@ -1862,3 +1862,202 @@ test macho64_x86_64_text_cold_split_matches_da11ab22_and_path2_eq_path3 {
     let expected = (p2.layout.text_cold_vaddr - (p2.layout.text_vaddr + 6u64)).as(i32);
     std.panic.assert_eq(disp, expected);
 }
+
+test macho64_pie_data_and_rodata_chained_rebases_and_path2_eq_path3 {
+    for arch_idx in 0usize..2usize {
+        let is_arm = arch_idx == 1usize;
+        var strings = StringPool.new();
+
+        var main_code = Vec<u8>.new();
+        var main_rels = Vec<CompactReloc>.new();
+        if is_arm {
+            push_u32_insn(main_code.ref, 0x9400_0000u32); -- bl _puts
+            push_u32_insn(main_code.ref, 0xD65F_03C0u32); -- ret
+            main_rels
+                .push(
+                    make_macho_compact_reloc(
+                        0u32,
+                        ARM64_RELOC_BRANCH26,
+                        0u32,
+                        DiskHandle.imported_at(0u32).unwrap(),
+                        0i32,
+                    ),
+                );
+        } else {
+            main_code.push(0xE8u8); -- call _puts
+            main_code.push(0x00u8);
+            main_code.push(0x00u8);
+            main_code.push(0x00u8);
+            main_code.push(0x00u8);
+            main_code.push(0xC3u8); -- ret
+            main_rels
+                .push(
+                    make_macho_compact_reloc(
+                        0u32,
+                        X86_64_RELOC_BRANCH,
+                        1u32,
+                        DiskHandle.imported_at(0u32).unwrap(),
+                        0i32,
+                    ),
+                );
+        }
+        let ptr_kind = if is_arm { ARM64_RELOC_UNSIGNED } else { X86_64_RELOC_UNSIGNED }
+
+        -- `_main` imports `_puts` (extern-C -> `__DATA_CONST,__got`), `ro_table`, and `rw_ptrs`
+        var p_main =
+            make_macho_cgu_product(
+                strings.ref,
+                9501u32,
+                "_main",
+                ".text",
+                main_code.as_slice(),
+                SectionKind.text_hot,
+                4u8,
+                ["_puts", "ro_table", "rw_ptrs"].as_slice(),
+                main_rels.as_slice(),
+                .extern_c_imports = true,
+            );
+        -- Mark only `_puts` as extern-C; `ro_table` and `rw_ptrs` are internal Flurry symbols
+        p_main.header.imports.get_ref(1usize).unwrap().is_extern_c.* = false;
+        p_main.header.imports.get_ref(2usize).unwrap().is_extern_c.* = false;
+
+        let zero16 = Array<u8, 16usize>.from_repeat(0u8);
+        let ro_rels = [
+            make_macho_compact_reloc(0u32, ptr_kind, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+            make_macho_compact_reloc(0u32, ptr_kind, 8u32, DiskHandle.imported_at(1u32).unwrap(), 8i32),
+        ];
+        let p_ro =
+            make_macho_cgu_product(
+                strings.ref,
+                9502u32,
+                "ro_table",
+                ".rodata",
+                zero16.as_slice(),
+                SectionKind.rodata,
+                3u8,
+                ["_main", "rw_ptrs"].as_slice(),
+                ro_rels.as_slice(),
+            );
+
+        let rw_rels = [
+            make_macho_compact_reloc(0u32, ptr_kind, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+            make_macho_compact_reloc(0u32, ptr_kind, 8u32, DiskHandle.imported_at(1u32).unwrap(), 4i32),
+        ];
+        let p_rw =
+            make_macho_cgu_product(
+                strings.ref,
+                9503u32,
+                "rw_ptrs",
+                ".data",
+                zero16.as_slice(),
+                SectionKind.data_rw,
+                3u8,
+                ["ro_table", "_main"].as_slice(),
+                rw_rels.as_slice(),
+            );
+
+        let b_main = encode_cgu(p_main.ref, strings.ref);
+        let b_ro = encode_cgu(p_ro.ref, strings.ref);
+        let b_rw = encode_cgu(p_rw.ref, strings.ref);
+        let inputs = [b_rw.as_slice(), b_ro.as_slice(), b_main.as_slice()];
+
+        let cfg = if is_arm { LinkConfig.default_macos_arm64() } else { LinkConfig.default_macos_x86_64() }
+        let p2 = link_macho64_parallel(inputs.as_slice(), strings.ref, cfg)! {
+            _ => std.panic.panic("macho64 pie rebase parallel link failed"),
+        }
+        let p3 = link_macho64_streaming(inputs.as_slice(), strings.ref, cfg)! {
+            _ => std.panic.panic("macho64 pie rebase streaming link failed"),
+        }
+
+        -- Path 2 == Path 3 bit-for-bit identical!
+        std.panic.assert_eq(p2.cdhash, p3.cdhash);
+        std.panic.assert_eq(p2.bytes.len(), p3.bytes.len());
+        for bi in 0usize..p2.bytes.len() {
+            std.panic.assert_eq(p2.bytes.get(bi).unwrap(), p3.bytes.get(bi).unwrap());
+        }
+
+        let raw = p2.bytes.as_slice();
+        let lay = p2.layout;
+        let _ = verify_macho64_adhoc_codesig(raw, lay.codesig_file_off, lay.codesig_size).unwrap();
+        std.panic.assert(lay.has_data_const);
+        std.panic.assert(lay.has_got_sect);
+        std.panic.assert(lay.has_data_const_const);
+        std.panic.assert(lay.has_data_seg);
+        std.panic.assert(lay.has_data_sect);
+
+        -- Parse `LC_DYLD_CHAINED_FIXUPS` header and verify BOTH `__DATA_CONST` and `__DATA` have starts!
+        let fx_off = lay.fixups_file_off.as(usize);
+        let starts_rel = macho_read_u32_le(raw, fx_off + 4usize).unwrap().as(usize);
+        let starts_off = fx_off + starts_rel;
+        let seg_count = macho_read_u32_le(raw, starts_off).unwrap().as(usize);
+        std.panic.assert_eq(seg_count, lay.total_seg_count);
+
+        let dc_seg_info_rel =
+            macho_read_u32_le(raw, starts_off + 4usize + lay.data_const_seg_idx * 4usize).unwrap().as(usize);
+        let data_seg_info_rel =
+            macho_read_u32_le(raw, starts_off + 4usize + lay.data_seg_idx * 4usize).unwrap().as(usize);
+        std.panic.assert(dc_seg_info_rel > 0usize);
+        std.panic.assert(data_seg_info_rel > 0usize);
+
+        -- Walk `__DATA_CONST` page 0 chained fixups: expect 1 bind (`__got` `_puts`) -> 2 rebases (`__const` `ro_table`)!
+        let dc_info = starts_off + dc_seg_info_rel;
+        let dc_page_start =
+            builtin
+                .math
+                .bit_or(
+                    raw[dc_info + 22usize].*.as(u16),
+                    builtin.math.wrapping_shl(raw[dc_info + 23usize].*.as(u16), 8u32),
+                );
+        std.panic.assert_eq(dc_page_start, 0u16);
+        var cur_off = dc_page_start.as(usize);
+        var dc_binds: usize = 0usize;
+        var dc_rebases: usize = 0usize;
+        var dc_targets = Vec<u64>.new();
+        while true {
+            let word = macho_read_u64_le(raw, lay.data_const_file_off.as(usize) + cur_off).unwrap();
+            let is_bind = builtin.math.wrapping_shr(word, 63u32) != 0u64;
+            let next_stride = builtin.math.bit_and(builtin.math.wrapping_shr(word, 51u32), 0xFFFu64);
+            if is_bind {
+                dc_binds += 1usize;
+                std.panic.assert_eq(builtin.math.bit_and(word, 0xFF_FFFFu64), 0u64);
+            } else {
+                dc_rebases += 1usize;
+                dc_targets.push(builtin.math.bit_and(word, 0x000F_FFFF_FFFFu64));
+            }
+            break while next_stride == 0u64;
+            cur_off += (next_stride * 4u64).as(usize);
+        }
+        std.panic.assert_eq(dc_binds, 1usize);
+        std.panic.assert_eq(dc_rebases, 2usize);
+        std.panic.assert_eq(dc_targets.get(0usize).unwrap(), lay.text_vaddr - lay.text_seg_vaddr);
+        std.panic.assert_eq(dc_targets.get(1usize).unwrap(), (lay.data_vaddr + 8u64) - lay.text_seg_vaddr);
+
+        -- Walk `__DATA` page 0 chained fixups: expect 2 rebases (`__data` `rw_ptrs`)!
+        let d_info = starts_off + data_seg_info_rel;
+        let d_page_start =
+            builtin
+                .math
+                .bit_or(
+                    raw[d_info + 22usize].*.as(u16),
+                    builtin.math.wrapping_shl(raw[d_info + 23usize].*.as(u16), 8u32),
+                );
+        std.panic.assert_eq(d_page_start, 0u16);
+        cur_off = d_page_start.as(usize);
+        var d_rebases: usize = 0usize;
+        var d_targets = Vec<u64>.new();
+        while true {
+            let word = macho_read_u64_le(raw, lay.data_seg_file_off.as(usize) + cur_off).unwrap();
+            std.panic.assert_eq(builtin.math.wrapping_shr(word, 63u32), 0u64); -- rebase, never bind!
+            let next_stride = builtin.math.bit_and(builtin.math.wrapping_shr(word, 51u32), 0xFFFu64);
+            d_rebases += 1usize;
+            d_targets.push(builtin.math.bit_and(word, 0x000F_FFFF_FFFFu64));
+            break while next_stride == 0u64;
+            cur_off += (next_stride * 4u64).as(usize);
+        }
+        std.panic.assert_eq(d_rebases, 2usize);
+        std
+            .panic
+            .assert_eq(d_targets.get(0usize).unwrap(), lay.data_const_const_vaddr - lay.text_seg_vaddr);
+        std.panic.assert_eq(d_targets.get(1usize).unwrap(), (lay.text_vaddr + 4u64) - lay.text_seg_vaddr);
+    }
+}

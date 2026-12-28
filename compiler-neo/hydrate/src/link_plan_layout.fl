@@ -15,6 +15,9 @@ use elf64_emit.{
     DT_RELA,
     DT_RELAENT,
     DT_RELASZ,
+    DT_RELR,
+    DT_RELRENT,
+    DT_RELRSZ,
     DT_STRSZ,
     DT_STRTAB,
     DT_SYMENT,
@@ -28,12 +31,12 @@ use elf64_emit.{
     LINUX_LIBC_SONAME,
     SHDR_SIZE,
     align_up,
-    build_dynamic_shstrtab,
-    build_dynamic_shstrtab_with_cold,
+    build_dynamic_shstrtab_for,
     build_plt_slot_bytes_for_arch,
     build_standard_shstrtab,
     build_standard_shstrtab_with_cold,
     compute_elf64_layout,
+    encode_relr,
     push_u16_le,
     push_u32_le,
     push_u64_le,
@@ -42,7 +45,7 @@ use errors.{HydrateErr, elf_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
-use link_plan_collect.{CollectedLinkGraph, LinkConfig}
+use link_plan_collect.{CollectedLinkGraph, LinkConfig, PieBaseRelocSite}
 use luna_base.{Blake3Hasher, Digest256, StringPool, SymId, str_as_bytes}
 use luna_pipeline.{BB_FLAG_COLD, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
 use std.mem.AllocErr;
@@ -293,9 +296,12 @@ fn assign_relative_section_offsets(
     page_size: u64,
     veneer_after_sec: ?usize,
     veneer_bytes: u64,
+    sec_relro_promoted: Slice<bool>,
 ) -> !AllocErr RelativeSectionOffsets
 where
-    outcomes read(headers, placed, cgu_sec_base, symtab, cgu_import_sym_ids) and heap_effect(),
+    outcomes
+        read(headers, placed, cgu_sec_base, symtab, cgu_import_sym_ids, sec_relro_promoted)
+            and heap_effect(),
 {
     let total_secs = placed.len();
     var text_cursor: u64 = 0u64;
@@ -419,12 +425,20 @@ where
         let p = placed[gidx].*;
         continue while not p.alive or p.leader_sec.index() != gidx;
         let al = section_align_bytes(headers, p, 1u64);
+        let is_relro = gidx < sec_relro_promoted.len() and sec_relro_promoted[gidx].*;
         p.kind match {
             .rodata or .eh_frame or .flurry_meta or .custom_named => {
-                rodata_align = rodata_align.max(al);
-                rodata_cursor = align_up(rodata_cursor, al);
-                sec_rel_off.set(gidx, rodata_cursor);
-                rodata_cursor += p.byte_len.as(u64);
+                if is_relro {
+                    data_align = data_align.max(al);
+                    data_cursor = align_up(data_cursor, al);
+                    sec_rel_off.set(gidx, data_cursor);
+                    data_cursor += p.byte_len.as(u64);
+                } else {
+                    rodata_align = rodata_align.max(al);
+                    rodata_cursor = align_up(rodata_cursor, al);
+                    sec_rel_off.set(gidx, rodata_cursor);
+                    rodata_cursor += p.byte_len.as(u64);
+                }
             },
             .data_rw => {
                 data_align = data_align.max(al);
@@ -524,6 +538,60 @@ fn group_ipra_patches_by_cgu(
     only. Their virtual addresses, sizes and permissions stay unchanged.
     Never place metadata in the executable page tail.
 -}
+struct PieRelocEntry {
+    data_rel_off: u64,
+    target_sec_gidx: ?usize,
+    target_sym_gid: ?GlobalSymId,
+    addend: i64,
+}
+
+derive Clone, Copy, Eq, Debug for PieRelocEntry;
+
+fn sift_down_pie_entries(entries: Slice<PieRelocEntry>, start: usize, end: usize)
+where
+    outcomes modify(entries) and system(),
+{
+    var root = start;
+    while true {
+        let left = root * 2usize + 1usize;
+        break while left >= end;
+        var swap = root;
+        if entries[swap].*.data_rel_off < entries[left].*.data_rel_off {
+            swap = left;
+        }
+        let right = left + 1usize;
+        if right < end and entries[swap].*.data_rel_off < entries[right].*.data_rel_off {
+            swap = right;
+        }
+        break while swap == root;
+        let tmp = entries[root].*;
+        entries[root].* = entries[swap].*;
+        entries[swap].* = tmp;
+        root = swap;
+    }
+}
+
+fn sort_pie_reloc_entries(entries: Slice<PieRelocEntry>)
+where
+    outcomes modify(entries) and system(),
+{
+    let n = entries.len();
+    return while n <= 1usize;
+    var start = n / 2usize;
+    while start > 0usize {
+        start -= 1usize;
+        sift_down_pie_entries(entries, start, n);
+    }
+    var end = n;
+    while end > 1usize {
+        end -= 1usize;
+        let tmp = entries[end].*;
+        entries[end].* = entries[0usize].*;
+        entries[0usize].* = tmp;
+        sift_down_pie_entries(entries, 0usize, end);
+    }
+}
+
 fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
     return layout while layout.is_dynamic or layout.is_pie;
     let sizes = [
@@ -598,6 +666,8 @@ where
     let sec_alive = collected.sec_alive;
     let live_sym_flags = collected.live_sym_flags;
     let icf_leaders = collected.icf_leaders;
+    let pie_base_relocs = collected.pie_base_relocs;
+    let sec_has_pie_reloc = collected.sec_has_pie_reloc;
 
     -- The plan places complete sections. Only the hot section order
     -- affects addresses here. A block permutation requires rewriting
@@ -646,6 +716,17 @@ where
         }
     }
 
+    -- In PIE mode, promote `.rodata` sections containing internal 64-bit pointer relocations
+    -- into the writable RW segment (`.data.rel.ro` semantics) so dynamic `R_*_RELATIVE` / `RELR`
+    -- fixups apply cleanly at load time without `DT_TEXTREL`.
+    var sec_relro_promoted = Vec<bool>.try_with_capacity(total_secs)!;
+    for gidx in 0usize..total_secs {
+        let p = placed.get(gidx).unwrap();
+        let has_rel = gidx < sec_has_pie_reloc.len() and sec_has_pie_reloc.get(gidx).unwrap();
+        let is_ro = p.kind matches .rodata or .flurry_meta or .custom_named;
+        sec_relro_promoted.try_push(config.is_pie and has_rel and is_ro)!;
+    }
+
     let page_size = config.arch.max_page_size();
     let veneer_bytes = veneer_slot_count.as(u64) * AARCH64_VENEER_BYTES;
     let rels =
@@ -660,6 +741,7 @@ where
             page_size,
             veneer_after_sec,
             veneer_bytes,
+            sec_relro_promoted.as_slice(),
         )!;
     var data_cursor = rels.data_size;
 
@@ -708,63 +790,142 @@ where
         }
     }
 
-    -- Build `.dynstr` and `Elf64DynSizes` ONLY when dynamic imports exist (zero dynamic sections for pure-Flurry)
+    -- Collect PIE internal pointer relocations (`.data`, promoted `.rodata`, and local GOT slots)
+    -- and deterministically partition into `.relr.dyn` (when `enable_relr` is set and offset is even)
+    -- vs `.rela.dyn` (`R_X86_64_RELATIVE` / `R_AARCH64_RELATIVE`).
+    var pie_entries = Vec<PieRelocEntry>.new();
+    if config.is_pie {
+        for pi in 0usize..pie_base_relocs.len() {
+            let site = pie_base_relocs.get(pi).unwrap();
+            let sec_rel = rels.sec_rel_off.get(site.sec_gidx).unwrap();
+            pie_entries
+                .try_push(
+                    PieRelocEntry {
+                        data_rel_off: sec_rel + site.offset.as(u64),
+                        target_sec_gidx: site.target_sec_gidx,
+                        target_sym_gid: site.target_sym_gid,
+                        addend: site.addend,
+                    },
+                )!;
+        }
+        for i in 0usize..symtab.len() {
+            if sym_got_rel_off.get(i).unwrap() is rel_off? do {
+                if sym_dyn_slot.get(i).unwrap().is_none() {
+                    let gid = GlobalSymId.from_index(i).unwrap();
+                    let slot = symtab.slot_ref(gid).unwrap();
+                    if slot.winner_rank() >= RANK_WEAK {
+                        pie_entries
+                            .try_push(
+                                PieRelocEntry {
+                                    data_rel_off: rel_off,
+                                    target_sec_gidx: null,
+                                    target_sym_gid: gid,
+                                    addend: 0i64,
+                                },
+                            )!;
+                    }
+                }
+            }
+        }
+        sort_pie_reloc_entries(pie_entries.as_slice());
+    }
+
+    var rela_relative_entries = Vec<PieRelocEntry>.new();
+    var relr_entries = Vec<PieRelocEntry>.new();
+    var last_pie_off: ?u64 = null;
+    for pi in 0usize..pie_entries.len() {
+        let entry = pie_entries.get(pi).unwrap();
+        if last_pie_off is prev? do {
+            continue while prev == entry.data_rel_off;
+        }
+        last_pie_off = entry.data_rel_off;
+        if config.enable_relr and (entry.data_rel_off % 2u64) == 0u64 {
+            relr_entries.try_push(entry)!;
+        } else {
+            rela_relative_entries.try_push(entry)!;
+        }
+    }
+
+    var relr_dyn_size: u64 = 0u64;
+    if not relr_entries.is_empty() {
+        var relr_rel_offs = Vec<u64>.try_with_capacity(relr_entries.len())!;
+        for ri in 0usize..relr_entries.len() {
+            relr_rel_offs.try_push(relr_entries.get(ri).unwrap().data_rel_off)!;
+        }
+        let prelim_relr = encode_relr(relr_rel_offs.as_slice())!;
+        relr_dyn_size = (prelim_relr.len() * 8usize).as(u64);
+    }
+
+    -- Build `.dynstr` and `Elf64DynSizes` whenever dynamic imports OR PIE dynamic base relocations exist.
+    -- Pure-Flurry static `ET_EXEC` emits ZERO dynamic sections.
     let dyn_count = dyn_sym_indices.len();
+    let rela_count = dyn_count + rela_relative_entries.len();
+    let has_dynamic = dyn_count > 0usize or rela_count > 0usize or relr_dyn_size > 0u64;
     var dynstr = Vec<u8>.new();
     var needed_str_offs = Vec<u32>.new();
     var dyn_str_offs = Vec<u32>.try_with_capacity(dyn_count)!;
     var dyn_sizes = Elf64DynSizes.NONE;
-    if dyn_count > 0usize {
-        var needed_sonames = Vec<SymId>.try_with_capacity(collected.needed_sonames.len())!;
-        var has_libc = false;
-        for ni in 0usize..collected.needed_sonames.len() {
-            let sym = collected.needed_sonames.get(ni).unwrap();
-            var dup = false;
-            for ki in 0usize..needed_sonames.len() {
-                if needed_sonames.get(ki).unwrap() == sym {
-                    dup = true;
-                    break;
+    if has_dynamic {
+        if dyn_count > 0usize {
+            var needed_sonames = Vec<SymId>.try_with_capacity(collected.needed_sonames.len())!;
+            var has_libc = false;
+            for ni in 0usize..collected.needed_sonames.len() {
+                let sym = collected.needed_sonames.get(ni).unwrap();
+                var dup = false;
+                for ki in 0usize..needed_sonames.len() {
+                    if needed_sonames.get(ki).unwrap() == sym {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    if strings.get(sym).unwrap_or("") == LINUX_LIBC_SONAME {
+                        has_libc = true;
+                    }
+                    needed_sonames.try_push(sym)!;
                 }
             }
-            if not dup {
-                if strings.get(sym).unwrap_or("") == LINUX_LIBC_SONAME {
-                    has_libc = true;
-                }
-                needed_sonames.try_push(sym)!;
-            }
-        }
-        let append_libc = (has_unresolved_extern_c or needed_sonames.is_empty()) and not has_libc;
+            let append_libc = (has_unresolved_extern_c or needed_sonames.is_empty()) and not has_libc;
 
+            dynstr.try_reserve(1usize + (needed_sonames.len() + 1usize) * 16usize + dyn_count * 20usize)!;
+            dynstr.try_push(0u8)!;
+            for ni in 0usize..needed_sonames.len() {
+                let soname = strings.get(needed_sonames.get(ni).unwrap()).unwrap_or("");
+                continue while soname.is_empty();
+                needed_str_offs.try_push(dynstr.len().as(u32))!;
+                dynstr.try_extend_from_slice(str_as_bytes(soname))!;
+                dynstr.try_push(0u8)!;
+            }
+            if append_libc {
+                needed_str_offs.try_push(dynstr.len().as(u32))!;
+                dynstr.try_extend_from_slice(str_as_bytes(LINUX_LIBC_SONAME))!;
+                dynstr.try_push(0u8)!;
+            }
+            for dj in 0usize..dyn_count {
+                let sym_i = dyn_sym_indices.get(dj).unwrap();
+                let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
+                let name = strings.get(slot.name.*).unwrap_or("");
+                dyn_str_offs.try_push(dynstr.len().as(u32))!;
+                dynstr.try_extend_from_slice(str_as_bytes(name))!;
+                dynstr.try_push(0u8)!;
+            }
+        } else {
+            dynstr.try_push(0u8)!;
+        }
         let raw_interp = str_as_bytes(config.arch.dynamic_interp());
-        dynstr.try_reserve(1usize + (needed_sonames.len() + 1usize) * 16usize + dyn_count * 20usize)!;
-        dynstr.try_push(0u8)!;
-        for ni in 0usize..needed_sonames.len() {
-            let soname = strings.get(needed_sonames.get(ni).unwrap()).unwrap_or("");
-            continue while soname.is_empty();
-            needed_str_offs.try_push(dynstr.len().as(u32))!;
-            dynstr.try_extend_from_slice(str_as_bytes(soname))!;
-            dynstr.try_push(0u8)!;
-        }
-        if append_libc {
-            needed_str_offs.try_push(dynstr.len().as(u32))!;
-            dynstr.try_extend_from_slice(str_as_bytes(LINUX_LIBC_SONAME))!;
-            dynstr.try_push(0u8)!;
-        }
-        for dj in 0usize..dyn_count {
-            let sym_i = dyn_sym_indices.get(dj).unwrap();
-            let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
-            let name = strings.get(slot.name.*).unwrap_or("");
-            dyn_str_offs.try_push(dynstr.len().as(u32))!;
-            dynstr.try_extend_from_slice(str_as_bytes(name))!;
-            dynstr.try_push(0u8)!;
-        }
-        let dynamic_entries = needed_str_offs.len() + 11usize;
+        let rela_dyn_size = (rela_count * 24usize).as(u64);
+        let dynamic_entries =
+            needed_str_offs.len()
+                + 8usize
+                + (if rela_dyn_size > 0u64 { 3usize } else { 0usize })
+                + (if relr_dyn_size > 0u64 { 3usize } else { 0usize });
         dyn_sizes = Elf64DynSizes {
             interp_size: raw_interp.len().as(u64),
             hash_size: ((4usize + dyn_count) * 4usize).as(u64),
             dynsym_size: ((1usize + dyn_count) * 24usize).as(u64),
             dynstr_size: dynstr.len().as(u64),
-            rela_dyn_size: (dyn_count * 24usize).as(u64),
+            rela_dyn_size: rela_dyn_size,
+            relr_dyn_size: relr_dyn_size,
             plt_size: (dyn_count * 16usize).as(u64),
             dynamic_size: (dynamic_entries * 16usize).as(u64),
         }
@@ -808,8 +969,7 @@ where
 
     let has_text_cold = rels.text_cold_size > 0u64;
     let shstrtab = when {
-        dyn_count > 0usize and has_text_cold => build_dynamic_shstrtab_with_cold()!,
-        dyn_count > 0usize => build_dynamic_shstrtab()!,
+        has_dynamic => build_dynamic_shstrtab_for(has_text_cold, relr_dyn_size > 0u64)!,
         has_text_cold => build_standard_shstrtab_with_cold()!,
         else => build_standard_shstrtab()!,
     }
@@ -857,6 +1017,7 @@ where
         var p = placed.get(gidx).unwrap();
         let leader = p.leader_sec.index();
         let rel = rels.sec_rel_off.get(leader).unwrap();
+        let is_relro = leader < sec_relro_promoted.len() and sec_relro_promoted.get(leader).unwrap();
         let (va, fo) = p.kind match {
             .text_hot
             or .text_normal
@@ -864,7 +1025,12 @@ where
             .rodata
             or .eh_frame
             or .flurry_meta
-            or .custom_named => (elf_layout.rodata_vaddr + rel, elf_layout.rodata_file_off + rel),
+            or .custom_named =>
+                if is_relro {
+                    (elf_layout.data_vaddr + rel, elf_layout.data_file_off + rel)
+                } else {
+                    (elf_layout.rodata_vaddr + rel, elf_layout.rodata_file_off + rel)
+                },
             .data_rw => (elf_layout.data_vaddr + rel, elf_layout.data_file_off + rel),
             .bss_zero => (elf_layout.bss_vaddr + rel, elf_layout.data_file_off + elf_layout.data_size),
         }
@@ -898,7 +1064,14 @@ where
                             } else {
                                 elf_layout.text_shndx
                             },
-                        .rodata or .eh_frame or .flurry_meta or .custom_named => elf_layout.rodata_shndx,
+                        .rodata or .eh_frame or .flurry_meta or .custom_named => {
+                            let leader = p.leader_sec.index();
+                            if leader < sec_relro_promoted.len() and sec_relro_promoted.get(leader).unwrap() {
+                                elf_layout.data_shndx
+                            } else {
+                                elf_layout.rodata_shndx
+                            }
+                        },
                         .data_rw => elf_layout.data_shndx,
                         .bss_zero => elf_layout.bss_shndx,
                     }
@@ -943,9 +1116,9 @@ where
             )!;
     }
 
-    -- Build materialized dynamic section payloads ONLY when `dyn_count > 0`
+    -- Build materialized dynamic section payloads when `has_dynamic` is true
     var dyn_data = Elf64DynData.empty();
-    if dyn_count > 0usize {
+    if has_dynamic {
         let raw_interp = str_as_bytes(config.arch.dynamic_interp());
         var interp = Vec<u8>.try_with_capacity(raw_interp.len())!;
         interp.try_extend_from_slice(raw_interp)!;
@@ -972,9 +1145,11 @@ where
             push_u64_le(dynsym.ref, 0u64)!; -- st_size
         }
 
-        -- `.rela.dyn` (`GLOB_DAT`) + `.plt` (16B arch-specific CET/BTI stubs)
+        -- `.rela.dyn` (`GLOB_DAT` for dynamic imports + `R_*_RELATIVE` for PIE internal pointers)
+        -- + `.plt` (16B arch-specific CET/BTI stubs)
         let glob_dat_type = config.arch.glob_dat_reloc().as(u64);
-        var rela_dyn = Vec<u8>.try_with_capacity(dyn_count * 24usize)!;
+        let relative_type = config.arch.relative_reloc().as(u64);
+        var rela_dyn = Vec<u8>.try_with_capacity(rela_count * 24usize)!;
         var plt = Vec<u8>.try_with_capacity(dyn_count * 16usize)!;
         for dj in 0usize..dyn_count {
             let sym_i = dyn_sym_indices.get(dj).unwrap();
@@ -989,18 +1164,55 @@ where
             let stub = build_plt_slot_bytes_for_arch(config.arch, plt_va, got_va).use(elf_to_hydrate)!;
             plt.try_extend_from_slice(stub.as_slice())!;
         }
+        for ri in 0usize..rela_relative_entries.len() {
+            let entry = rela_relative_entries.get(ri).unwrap();
+            let r_offset = elf_layout.data_vaddr + entry.data_rel_off;
+            let base_va = if entry.target_sec_gidx is tg? do {
+                placed.get(tg).unwrap().vaddr
+            } else if entry.target_sym_gid is gid? do {
+                sym_vaddrs.get(gid.index()).unwrap()
+            } else {
+                0u64
+            }
+            let r_addend = (base_va.as(i64) +% entry.addend)'bitvec.as(u64);
+            push_u64_le(rela_dyn.ref, r_offset)!;
+            push_u64_le(rela_dyn.ref, relative_type)!;
+            push_u64_le(rela_dyn.ref, r_addend)!;
+        }
 
-        -- `.dynamic`: eager BIND_NOW table with all dynamic `DT_NEEDED` SONAMEs and dynamic tables
-        var dynamic = Vec<u8>.try_with_capacity((needed_str_offs.len() + 11usize) * 16usize)!;
+        -- `.relr.dyn` (packed odd/even 63-bit relative relocation bitmap when `enable_relr` is set)
+        var relr_dyn = Vec<u8>.try_with_capacity(relr_dyn_size.as(usize))!;
+        if not relr_entries.is_empty() {
+            var relr_vaddrs = Vec<u64>.try_with_capacity(relr_entries.len())!;
+            for ri in 0usize..relr_entries.len() {
+                relr_vaddrs.try_push(elf_layout.data_vaddr + relr_entries.get(ri).unwrap().data_rel_off)!;
+            }
+            let packed_words = encode_relr(relr_vaddrs.as_slice())!;
+            return error HydrateErr.RelocationOverflow while (packed_words.len() * 8usize).as(u64)
+                != elf_layout.relr_dyn_size;
+            for wi in 0usize..packed_words.len() {
+                push_u64_le(relr_dyn.ref, packed_words.get(wi).unwrap())!;
+            }
+        }
+
+        -- `.dynamic`: eager BIND_NOW table with DT_NEEDED, DT_RELA, and/or DT_RELR
+        var dynamic = Vec<u8>.try_with_capacity(elf_layout.dynamic_size.as(usize))!;
         for ni in 0usize..needed_str_offs.len() {
             push_dyn_entry(dynamic.ref, DT_NEEDED, needed_str_offs.get(ni).unwrap().as(u64))!;
         }
         push_dyn_entry(dynamic.ref, DT_HASH, elf_layout.hash_vaddr)!;
         push_dyn_entry(dynamic.ref, DT_STRTAB, elf_layout.dynstr_vaddr)!;
         push_dyn_entry(dynamic.ref, DT_SYMTAB, elf_layout.dynsym_vaddr)!;
-        push_dyn_entry(dynamic.ref, DT_RELA, elf_layout.rela_dyn_vaddr)!;
-        push_dyn_entry(dynamic.ref, DT_RELASZ, elf_layout.rela_dyn_size)!;
-        push_dyn_entry(dynamic.ref, DT_RELAENT, 24u64)!;
+        if elf_layout.rela_dyn_size > 0u64 {
+            push_dyn_entry(dynamic.ref, DT_RELA, elf_layout.rela_dyn_vaddr)!;
+            push_dyn_entry(dynamic.ref, DT_RELASZ, elf_layout.rela_dyn_size)!;
+            push_dyn_entry(dynamic.ref, DT_RELAENT, 24u64)!;
+        }
+        if elf_layout.relr_dyn_size > 0u64 {
+            push_dyn_entry(dynamic.ref, DT_RELR, elf_layout.relr_dyn_vaddr)!;
+            push_dyn_entry(dynamic.ref, DT_RELRSZ, elf_layout.relr_dyn_size)!;
+            push_dyn_entry(dynamic.ref, DT_RELRENT, 8u64)!;
+        }
         push_dyn_entry(dynamic.ref, DT_STRSZ, elf_layout.dynstr_size)!;
         push_dyn_entry(dynamic.ref, DT_SYMENT, 24u64)!;
         push_dyn_entry(dynamic.ref, DT_BIND_NOW, 0u64)!;
@@ -1013,6 +1225,7 @@ where
             dynsym: dynsym,
             dynstr: dynstr,
             rela_dyn: rela_dyn,
+            relr_dyn: relr_dyn,
             plt: plt,
             dynamic: dynamic,
         }
