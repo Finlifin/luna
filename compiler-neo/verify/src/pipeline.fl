@@ -494,7 +494,14 @@ struct DropEmptyView {
 
 derive Clone, Copy, Eq for DropEmptyView;
 
+struct SelectedEffect {
+    site: ExprId,
+    projection: Fact,
+    effects: Vec<Fact>,
+}
+
 struct EmptyViews {
+    selected: Vec<SelectedEffect> = Vec<SelectedEffect>.new(),
     sites: Vec<ExprId> = Vec<ExprId>.new(),
     receivers: Vec<places.Place> = Vec<places.Place>.new(),
     members: Vec<DeclId> = Vec<DeclId>.new(),
@@ -503,6 +510,29 @@ struct EmptyViews {
 }
 
 impl EmptyViews {
+    -- A selection belongs to one call, member and formal path. Replacing a
+    -- projection leaves every unrelated fact in the callee contract intact.
+    fn apply_selected(*self, site: ExprId, draft: *oracle.Draft) -> !VerifyErr void {
+        return while self.selected.is_empty();
+        let count = draft.facts.len();
+        for i in 0usize..count {
+            let fact = draft.facts.get(i).unwrap();
+            continue while fact.action != .trait_effect;
+            for j in 0usize..self.selected.len() {
+                let item = self.selected.get_ref(j).unwrap();
+                continue while item.site.* != site or item.projection.* != fact;
+                return error VerifyErr.MemoryBudgetExceeded(site) while
+                    draft.facts.len() + item.effects.len() > 65536usize;
+                draft.facts.set(i, item.effects.get(0usize).unwrap());
+                for k in 1usize..item.effects.len() {
+                    draft.facts.push(item.effects.get(k).unwrap());
+                }
+                break;
+            }
+        }
+    }
+
+
     fn add(*self, site: ExprId, place: places.Place, member: DeclId) {
         return while self.includes(site, place, member);
         self.receivers.push(place);
@@ -1555,6 +1585,56 @@ fn select_private_empty_views(
     true
 }
 
+-- A concrete argument can close another trait's delegated effect even
+-- when the call itself uses a different witness. Select the implementation
+-- for that exact argument. Opaque and multi-input effects stay symbolic.
+fn select_effect(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    id: ExprId,
+    site: calls.Call,
+    fact: Fact,
+    out: *EmptyViews,
+) -> !VerifyErr void where quote fc: *Fcu {
+    return while not oracle.complete_projection(fc, fact)
+        or fact.place.carried or fact.place.projection.is_some();
+    let member? = DeclId.new(fact.target.ordinal) else { return; }
+    let iface? = owning_trait(fc, member) else { return; }
+    let subject? = site_receiver_subject(fc, body, site, fact.place)! else { return; }
+    return while not signatures.types_closed_for_view(fc.pool, subject);
+    let concrete? = view_override(pt, overlay, subject, iface, member)! else { return; }
+    return while not oracle.is_spec_decl(fc, concrete);
+    let contract = fc.contract_words(concrete)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return; }
+    let projections = fc.effect_views(concrete)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var draft = oracle.Draft.seed();
+    if projections is list? do {
+        draft.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+    } else {
+        draft.decode(words.as_slice(), .spec_projection = true)!;
+    }
+    return while draft.facts.is_empty();
+    var ready = Vec<Fact>.new();
+    for i in 0usize..draft.facts.len() {
+        let item = draft.facts.get(i).unwrap();
+        return while not (item.action matches .read or .write or .kill or .move or .system_event or .empty);
+        var p = item.place;
+        if p.root == .param {
+            return while p.ordinal != 0u32 or p.carried;
+            p = p.rebase(fact.place, id)!;
+        } else {
+            return while p.private_storage() or (p.root matches .env_param or .impl_quote);
+        }
+        ready.push(Fact { action: item.action, place: p, target: item.target });
+    }
+    out.selected.push(SelectedEffect { site: id, projection: fact, effects: ready });
+}
+
 fn select_empty_views(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -1600,6 +1680,10 @@ fn select_empty_views(
             let draft = oracle.Draft.from_declaration(fc, callee)!;
             for j in 0usize..draft.facts.len() {
                 let fact = draft.facts.get(j).unwrap();
+                if fact.action == .trait_effect {
+                    select_effect(pt, body, overlay, id, site, fact, result.ref)!;
+                    continue;
+                }
                 let member? = fact.place.projection else { continue; }
                 let iface? = owning_trait(fc, member) else { continue; }
                 check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, result.ref)!;

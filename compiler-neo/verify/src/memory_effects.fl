@@ -2637,6 +2637,9 @@ impl Analysis {
         let body = self.body.*;
         let fc = self.fc.*;
         var d = draft;
+        if self.empty_views.* is evidence? do {
+            evidence.apply_selected(id, d.ref)!;
+        }
         var had_projected_outcomes = false;
         if not d.default_bound {
             for i in 0usize..d.facts.len() {

@@ -1,0 +1,68 @@
+pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect {
+        modify(self) and io_effect()
+    }
+    fn put(*self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self);
+}
+
+pub trait Emit {
+    fn emit(*self, out: *W) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out);
+}
+
+pub trait Encode {
+    fn encode(*self, out: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out);
+}
+
+impl Encode for T where T :- Emit {
+    fn encode(*self, out: *W, flags: u32) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out),
+    {
+        self.as(Emit).emit(out);
+    }
+}
+
+struct Message { value: u8 }
+impl Emit for Message {
+    fn emit(*self, out: *W) -> void
+    where W :- Sink
+    {
+        out.put(self.value.*);
+    }
+}
+
+struct AnnotatedMessage { value: u8 }
+impl Emit for AnnotatedMessage {
+    fn emit(*self, out: *W) -> void
+    where
+        W :- Sink,
+        outcomes read(self) and modify(out) and W.as(Sink).usage(out),
+    {
+        out.put(self.value.*);
+    }
+}
+
+struct Buffer { value: u8 }
+impl Sink for Buffer {
+    spec fn usage(*self) -> MemoryEffect { modify(self) }
+    fn put(*self, byte: u8) -> void { self.value.* = byte; }
+}
+
+test delegated_sink_effect_retains_the_second_argument_at_each_call {
+    let m = Message { value: 14u8 }
+    var b = Buffer { value: 0u8 }
+    m.encode(b.ref, 0u32);
+    std.panic.assert_eq(b.value, 14u8);
+
+    let other = AnnotatedMessage { value: 37u8 }
+    other.encode(b.ref, 0u32);
+    std.panic.assert_eq(b.value, 37u8);
+}

@@ -13,6 +13,20 @@ use signatures.Signature;
 use std.collections.HashMap;
 use std.prelude.*;
 
+-- A symbolic projection stores its actual receiver in caller coordinates.
+-- For a unary spec this path is the entire argument map. Never inherit a
+-- partial map for a member with more inputs or an unresolved signature.
+fn complete_projection(fc: *Fcu, fact: Fact) -> bool {
+    return false while fact.place.root != .param or fact.target.root != .global;
+    let member? = DeclId.new(fact.target.ordinal) else { return false; }
+    let declared = fc.signature(member)! {
+        _ => return false,
+    }
+    let signature? = declared else { return false; }
+    let core? = fc.pool.function_core(signature.term()) else { return false; }
+    fc.pool.extra_word(core, 1usize) == 1u32
+}
+
 struct Behavior {
     purity: u8 = 5u8,
     flags: VerifyFlags = VerifyFlags.EMPTY,
@@ -357,14 +371,15 @@ impl Draft {
                     } else {
                         applied.decode(bound.as_slice(), .spec_projection = true)!;
                     }
-                    var has_trait_effect = false;
+                    var complete = true;
                     for i in 0usize..applied.facts.len() {
-                        if applied.facts.get(i).unwrap().action == .trait_effect {
-                            has_trait_effect = true;
+                        let fact = applied.facts.get(i).unwrap();
+                        if fact.action == .trait_effect and not complete_projection(fc, fact) {
+                            complete = false;
                             break;
                         }
                     }
-                    if not has_trait_effect {
+                    if complete {
                         for i in 0usize..applied.facts.len() {
                             let fact = applied.facts.get(i).unwrap();
                             continue while fact.action matches .separated or .sub_view or .capability;
