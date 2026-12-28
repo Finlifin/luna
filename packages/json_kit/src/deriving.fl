@@ -1003,7 +1003,7 @@ comptime fn extended_record(subject: Type) -> bool {
 comptime fn wide_record(subject: Type) -> bool {
     let fields = subject.fields(.include_private = true);
     return false while fields.len() < 9 or fields.len() > 64 or native_lanes(u8) < 32usize;
-    return false while not extended_record(subject) or (fields.len() <= 16 and field_hash_mask(subject) != 0u64);
+    return false while uniform_key_width(subject) != 0u64 or grouped_record(subject);
     return false while Type.size_of(subject) > 16383usize or not has_aligned_field_offsets(subject);
     distinct_type_group_count(subject) * 2 <= fields.len() and wide_hash_mask(subject) != 0u64
 }
