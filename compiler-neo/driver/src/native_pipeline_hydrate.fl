@@ -377,9 +377,12 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
+    -- Each product carries its own string table. Link-local symbol IDs
+    -- end with the image build, while diagnostics use the original products.
+    var decoded = luna_base.StringPool.new();
     let out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
-        hydrate_link_streaming(slices.as_slice(), fc.strings, scfg),
+        hydrate_link_streaming(slices.as_slice(), decoded.ref, scfg),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {

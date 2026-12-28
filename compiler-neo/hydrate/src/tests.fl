@@ -3873,12 +3873,14 @@ fn check_relocation_plans(products: Slice<*CguProduct>, strings: *StringPool, fo
     for i in 0usize..records.len() {
         inputs.push(records.get_ref(i).unwrap().as_slice());
     }
-    let parallel = unwrap_ok(link_path_parallel(inputs.as_slice(), strings, cfg));
+    -- Wire images must resolve names even without the producer's symbols.
+    var decoded = StringPool.new();
+    let parallel = unwrap_ok(link_path_parallel(inputs.as_slice(), decoded.ref, cfg));
     let streaming =
         unwrap_ok(
             link_path_streaming(
                 inputs.as_slice(),
-                strings,
+                decoded.ref,
                 StreamingLinkConfig {
                     link: cfg,
                     mem_budget_bytes: 16384usize,
