@@ -48,7 +48,29 @@ def main():
         expected = [(name, "FAILED" if i == 64 else "ok") for i, name in enumerate(names)]
         assert reports == expected and "exit code 37" in complete, complete
         assert links == 1, f"linked one package {links} times"
-        print("One link, 133 isolated tests, list and filter passed")
+        parallel, links = run("--test-threads=2", status=1)
+        assert links == 1 and re.findall(r"^test (case_\d+) \.\.\. (ok|FAILED)", parallel, re.M) == expected, parallel
+        assert "exit code 37" in parallel, parallel
+
+        # Neither test can finish before its peer starts. The timeout
+        # bounds the failure mode if the dispatch is accidentally serial.
+        source.write_text("".join(
+            f'test meet_{i} {{\n'
+            f'    std.fs.write_str("{root}/ready-{i}", "ok").unwrap();\n'
+            f'    while not std.fs.path_exists("{root}/ready-{1-i}") {{\n'
+            '        std.sync.thread.yield_now();\n'
+            '    }\n'
+            '}\n'
+            for i in range(2)
+        ))
+        paired, links = run("--test-threads=2", "--timeout-ms=5000")
+        assert links == 1 and "2 passed; 0 failed" in paired, paired
+        for i in range(2):
+            (root / f"ready-{i}").unlink()
+        limited, links = run("--test-threads=1", "--timeout-ms=500", status=1)
+        assert links == 1 and "timed out after 500 ms" in limited, limited
+        assert "1 passed; 1 failed" in limited, limited
+        print("One link, isolated tests, ordered parallel reports and serial timeout passed")
 
 
 if __name__ == "__main__":

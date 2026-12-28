@@ -6,10 +6,80 @@ use linker.Scratch;
 use luna_base.DeclId;
 use luna_fcu.Fcu;
 use native_build.Native;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.DriverErr;
 use std.prelude.*;
-use std.process.Command;
+use std.sync.Send;
 use std.time.Instant;
+
+struct Execution {
+    micros: u64,
+    report: linker.TestExecResult,
+}
+
+fn execute(path: str, index: usize, timeout_ms: u64) -> !DriverErr Execution {
+    let then = Instant.now();
+    var report = linker.run_test_binary(path, timeout_ms, .ordinal = index)!;
+    let micros = then.elapsed().as_micros().as(u64);
+    if report.ok {
+        report.stdout = String.new();
+        report.stderr = String.new();
+    }
+    Execution { micros: micros, report: report }
+}
+
+struct TestJob {
+    path: String,
+    index: usize,
+    timeout_ms: u64,
+    output: *?Execution,
+}
+
+-- Each job owns the command path and has exclusive access to
+-- one output slot in a fixed array, read in declaration order after joining.
+unsafe impl Send for TestJob {}
+
+impl Task for TestJob {
+    fn run(self, worker: usize) -> Control {
+        let result = execute(self.path.as_str(), self.index, self.timeout_ms)! {
+            _ => return Control.cancel,
+        }
+        self.output.* = result;
+        Control.proceed
+    }
+}
+
+fn run_parallel(
+    path: str,
+    timeout_ms: u64,
+    workers: usize,
+    count: usize,
+) -> !DriverErr Vec<?Execution> {
+    var results = Vec<?Execution>.with_capacity(count);
+    for _ in 0usize..count {
+        results.push(null);
+    }
+    var pool = ThreadPool<TestJob>.new(workers)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    var tasks = TaskGroup<TestJob>.new();
+    for i in 0usize..count {
+        tasks
+            .push(
+                TestJob {
+                    path: String.from_str(path),
+                    index: i,
+                    timeout_ms: timeout_ms,
+                    output: results[i],
+                },
+            );
+    }
+    let stats = pool.run(tasks)! {
+        _ => return error DriverErr.IoFailed,
+    }
+    return error DriverErr.IoFailed while stats.cancelled() or stats.completed() != count;
+    results
+}
 
 fn run(build: *Native, log: *String) -> !DriverErr i32
 where
@@ -70,12 +140,29 @@ where
                     .cache_dir = build.cache.*,
                     .tests = roots,
                 )!;
+        let workers =
+            build
+                .req
+                .test_threads
+                .*
+                .as(usize)
+                .min(requests.effective_workers(build.options.jobs.*)!)
+                .min(roots.len());
+        var results = if workers > 1usize {
+            run_parallel(path.as_str(), build.req.timeout_ms.*, workers, roots.len())!
+        } else {
+            Vec<?Execution>.new()
+        }
         for index in 0usize..roots.len() {
             let src = fc.decls.source(roots.get(index).unwrap()).unwrap();
             let name = fc.strings.get(src.owner.name).unwrap_or("");
-            let then = Instant.now();
-            let report = linker.run_test_binary(path.as_str(), build.req.timeout_ms.*, .ordinal = index)!;
-            let micros = then.elapsed().as_micros().as(u64);
+            let result = if workers > 1usize {
+                results[index].take().unwrap()
+            } else {
+                execute(path.as_str(), index, build.req.timeout_ms.*)!
+            }
+            let micros = result.micros;
+            let report = result.report;
             let ok = report.ok;
             log
                 .push_str(

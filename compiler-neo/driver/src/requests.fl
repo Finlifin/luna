@@ -345,6 +345,7 @@ pub struct SemanticRequest {
     pub filter: str = "",
     pub list_tests: bool = false,
     pub timeout_ms: u64 = 0u64,
+    pub test_threads: u16 = 1u16,
     pub bin_target: str = "",
     pub example_target: str = "",
     pub remap_path_prefixes: ?Slice<str> = null,

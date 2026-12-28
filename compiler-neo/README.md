@@ -300,6 +300,8 @@ examples=compiler-neo/driver/fixtures/wave5
 ```
 
 - `test` 按名称子串过滤，每个用例运行在独立进程中。去掉上例中的过滤器可观察一个退出码为 7 的失败用例和后续成功用例。
+  默认逐个执行。对互不依赖的用例，可用 `--test-threads=3 -j 4` 同时运行最多三个子进程。
+  并发数受 `-j` 的工作线程上限约束，`--timeout-ms` 单独限制每个用例，报告按声明顺序输出。
 - `build --emit` 可选 `object`、`bitcode`、`llvm`、`asm`，每次生成单个文件。独立产物按需嵌入续体运行时。
   可执行文件按 CGU 并行编译。用 `--cache-dir DIR` 选择缓存位置，`--no-cache` 禁用缓存。
   驱动用内容摘要核验 `.flobj` 和 `.flbc`，通过临时目录链接后再替换目标。

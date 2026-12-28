@@ -503,6 +503,13 @@ test cli_parity_test_list_timeout {
     let t_plan = common.request(t.ref).unwrap();
     std.panic.assert(t_plan.req.list_tests);
     std.panic.assert_eq(t_plan.req.timeout_ms, 5000u64);
+    std.panic.assert_eq(t_plan.req.test_threads, 1u16);
+    let group = command(["test", "pkg", "--test-threads=3"]);
+    std.panic.assert_eq(common.request(group.ref).unwrap().req.test_threads, 3u16);
+    let zero = command(["test", "pkg", "--test-threads=0"]);
+    let large = command(["test", "pkg", "--test-threads=65536"]);
+    std.panic.assert(common.request(zero.ref).is_none());
+    std.panic.assert(common.request(large.ref).is_none());
 }
 
 test cli_parity_rename_write_dry_run {

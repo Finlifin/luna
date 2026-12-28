@@ -174,6 +174,13 @@ fn commands(tree: *Tree) -> !AllocErr void {
     let suite = project(tree, "test", "Run tests", .test_cmd)!;
     tree.option(suite, "filter", "NAME", "Only run matching tests", .allow_empty = true)!;
     tree.flag(suite, "list", "List matching tests without running them")!;
+    tree
+        .option(
+            suite,
+            "test-threads",
+            "N",
+            "Run up to N isolated tests at once (default 1, capped by -j)",
+        )!;
     tree.option(suite, "timeout-ms", "MS", "Kill tests exceeding this timeout in milliseconds")!;
 
     let nodes = [build, run, suite];
@@ -386,6 +393,11 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
     plan.req.entry = args.text("entry");
     plan.req.filter = args.text("filter");
     plan.req.list_tests = args.has("list");
+    if args.has("test-threads") {
+        let count = args.number("test-threads")?;
+        return null while count == 0u64 or count > u16.MAX.as(u64);
+        plan.req.test_threads = count.as(u16);
+    }
     if args.has("timeout-ms") {
         plan.req.timeout_ms = args.number("timeout-ms")?;
     }
