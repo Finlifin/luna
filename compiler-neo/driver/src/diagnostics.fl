@@ -18,14 +18,13 @@ fn severity(level: Severity) -> str =
     }
 
 fn location(map: *SourceMap, file: FileId, byte: usize) -> ?Tuple<usize, usize> {
-    let line = map.byte_line_index(file, byte)?;
-    let scalar = map.byte_to_char(file, byte)?;
-    (line + 1usize, scalar - map.line(file, line)?.char_start + 1usize)
+    let pos = map.byte_to_scalar_position(file, byte)?;
+    (pos.line + 1usize, pos.column + 1usize)
 }
 
 fn encoded_span(map: *SourceMap, span: DiagSpan) -> ?String {
     let start = span.start.as(usize);
-    let end = span.end().as(usize).min(map.text(span.file)?.len());
+    let end = span.start.checked_add(span.len)?.as(usize);
     let (line, col) = location(map, span.file, start)?;
     let (end_line, end_col) = location(map, span.file, end)?;
     var out = String.from_str("{\"file\":");
@@ -239,6 +238,24 @@ fn summary(
                 hundredths / 10u64 % 10u64,
                 hundredths % 10u64,
             );
+        if reply.analysis.blocked_at.* is barrier? do {
+            out.push_str(",\"incomplete\":{\"blocked_at\":");
+            json_quote(out, barrier.description());
+            out.push_str(",\"body_pass_started\":false");
+            if reply.analysis.recovery_attempted.* != 0usize or reply.analysis.recovery_blocked.* != 0usize {
+                std.fmt.format_into(
+                    out, ",\"recovery_attempted\":{},\"recovery_blocked\":{}",
+                    reply.analysis.recovery_attempted.*, reply.analysis.recovery_blocked.*,
+                );
+            }
+            if reply.analysis.entry.* is entry? do {
+                if reply.sources.name(entry).is_some() {
+                    out.push_str(",\"entry\":");
+                    json_quote(out, reply.sources.name(entry).unwrap());
+                }
+            }
+            out.push_char('}');
+        }
         if ok and command != "check" and not reply.payload.is_empty() {
             out.push_str(",\"output\":");
             json_quote(out, reply.payload.as_str());
@@ -246,6 +263,21 @@ fn summary(
 
         return;
     }
+    if reply.analysis.blocked_at.* is barrier? do {
+        out.push_str("Check incomplete");
+        if reply.analysis.entry.* is entry? do {
+            if reply.sources.name(entry) is name? do {
+                out.push_str(std.fmt.format(" for {}", name).as_str());
+            }
+        }
+        out.push_str(": ");
+        out.push_str(barrier.description());
+        out.push_str(" failed.\n");
+        out.push_str("  The normal function body pass did not run.");
+        reply.analysis.recovery_summary(out);
+        out.push_str(" Fix the prerequisite errors and check again.\n");
+    }
+
     if values.omitted != 0usize {
         std.fmt.format_into(out, "... {} more diagnostic(s) ", values.omitted);
         out
@@ -284,6 +316,81 @@ fn summary(
     }
 }
 
+-- Deleted tokens often leave the diagnostic on an enclosing expression.
+-- Measure the distance to the reported lines, treating the end as exclusive.
+fn line_distance(map: *SourceMap, span: DiagSpan, line: u64) -> usize {
+    let first = map.byte_line_index(span.file, span.start.as(usize)).unwrap_or(usize.MAX);
+    let row = line.saturating_sub(1u64).as(usize);
+    return first - row while row <= first;
+    let last_byte = span.start.saturating_add(span.len.saturating_sub(1u32));
+    let last = map.byte_line_index(span.file, last_byte.as(usize)).unwrap_or(first);
+    row.saturating_sub(last)
+}
+
+-- Select once for all presentation formats. The canonical order remains
+-- available to resident queries. Source order needs no index allocation.
+pub struct DiagnosticView {
+    pub shown: usize,
+    order: Vec<usize>,
+}
+
+impl DiagnosticView {
+    pub fn select(
+        reply: *DriverResponse,
+        limit: usize,
+        .errors_first: bool = false,
+        .target_first: bool = false,
+        .focus: ?str = null,
+        .focus_line: ?u64 = null,
+    ) -> Self {
+        let count = limit.min(reply.diagnostics.len());
+        var order = Vec<usize>.new();
+        let target = target_first or focus.is_some();
+        if (errors_first or target) and count != 0usize {
+            let file = if focus is path? do { query.file_id(reply.sources, path) } else { null }
+            -- Stable partitions over the canonical list. A preference never
+            -- filters diagnostics or changes the resident snapshot. Keep
+            -- errors ahead of warnings even when only a warning has focus.
+            let start = reply.analysis.target_start.*;
+            let end = reply.analysis.target_end.*;
+            var nearest = usize.MAX;
+            if focus_line is line? do {
+                for i in 0usize..reply.diagnostics.len() {
+                    let diag = reply.diagnostics[i];
+                    continue while diag.severity.* != .error_sev or file != diag.primary.file.*;
+                    nearest = nearest.min(line_distance(reply.sources, diag.primary.*, line));
+                    break while nearest == 0usize;
+                }
+            }
+            for bucket in 0usize..5usize {
+                continue while bucket == 0usize and focus_line.is_none();
+                continue while bucket < 2usize and file.is_none();
+                continue while bucket == 2usize and (not target or start == end);
+                for i in 0usize..reply.diagnostics.len() {
+                    break while order.len() == count;
+                    let diag = reply.diagnostics[i];
+                    let id = diag.primary.file.*;
+                    let rank = when {
+                        diag.severity.* != .error_sev => 4usize,
+                        file == id => {
+                            if focus_line is line? do {
+                                if line_distance(reply.sources, diag.primary.*, line) == nearest { 0usize } else { 1usize }
+                            } else { 1usize }
+                        },
+                        target and id.index() >= start and id.index() < end => 2usize,
+                        else => 3usize,
+                    }
+                    if rank == bucket { order.push(i); }
+                }
+                break while order.len() == count;
+            }
+        }
+        Self { shown: count, order: order }
+    }
+
+    pub fn index(*self, row: usize) -> usize = self.order.get(row).unwrap_or(row);
+}
+
 -- Rich text is streamed to the terminal by the caller. For that format
 -- only the omission notice and summary are returned here.
 pub fn diagnostic_report(
@@ -293,6 +400,18 @@ pub fn diagnostic_report(
     limit: usize,
     micros: u64,
 ) -> String {
+    let view = DiagnosticView.select(reply, limit);
+    selected_report(reply, command, format, view.ref, micros)
+}
+
+pub fn selected_report(
+    reply: *DriverResponse,
+    command: str,
+    format: OutputFormat,
+    view: *DiagnosticView,
+    micros: u64,
+) -> String {
+    let limit = view.shown.*;
     var out = String.new();
     if format == .json {
         summary(out.ref, command, reply, limit, micros, format);
@@ -300,8 +419,8 @@ pub fn diagnostic_report(
     }
 
     if format != .text {
-        for i in 0usize..limit.min(reply.diagnostics.len()) {
-            let diag = reply.diagnostics[i];
+        for i in 0usize..limit {
+            let diag = reply.diagnostics[view.index(i)];
 
             if format == .concise {
                 concise(out.ref, reply.sources, diag);
@@ -351,6 +470,10 @@ test report_preserves_warning_identity_scalar_positions_and_full_counts {
         );
     let reply = DriverResponse { exit_code: 1i32, payload: String.new(), sources: map, diagnostics: list }
     let json = diagnostic_report(reply.ref, "check", .json, 1usize, 1234u64);
+    let preferred = DiagnosticView.select(reply.ref, 1usize, .errors_first = true);
+    let first = selected_report(reply.ref, "check", .json, preferred.ref, 1234u64);
+    std.panic.assert(first.as_str().contains("body failed") and not first.as_str().contains("redundant"));
+    std.panic.assert_eq(reply.diagnostics[0usize].severity.*, Severity.warning);
     let value = Json.parse(json.as_str()).unwrap();
     std.panic.assert_eq(value.natural(0usize, "schema_version"), 1usize);
     std.panic.assert_eq(value.boolean(0usize, "ok"), false);
@@ -388,4 +511,38 @@ test report_preserves_warning_identity_scalar_positions_and_full_counts {
     let end = Json.parse(events.as_str()).unwrap();
     std.panic.assert_eq(end.text(0usize, "kind"), "summary");
     std.panic.assert_eq(end.natural(0usize, "truncated_count"), 2usize);
+}
+
+test blocked_analysis_preserves_counts_and_logical_eof {
+    use luna_base.diag_codes;
+    use rpc_json.Json;
+    var map = SourceMap.new();
+    let file = map.add("app.fl", "😀\r\n");
+    let span = DiagSpan.new(file, 6u32, 0u32);
+    var list = Vec<CompilerDiag>.new();
+    var diag = CompilerDiag.new(diag_codes.E9001, .error_sev, span, "cycle");
+    diag.try_add_suggestion(DiagSpan.new(file, 6u32, 1u32), "x", "out of bounds").unwrap();
+    list.push(diag);
+    let reply = DriverResponse {
+        exit_code: 1i32,
+        analysis: requests.AnalysisProgress { blocked_at: .initializers, entry: file },
+        payload: String.new(),
+        sources: map,
+        diagnostics: list,
+    }
+    let json = diagnostic_report(reply.ref, "check", .json, 1usize, 0u64);
+    let value = Json.parse(json.as_str()).unwrap();
+    let blocked = value.field(0usize, "incomplete").unwrap();
+    std.panic.assert_eq(value.boolean(blocked, "body_pass_started"), false);
+    std.panic.assert_eq(value.text(blocked, "entry"), "app.fl");
+    std.panic.assert_eq(value.natural(0usize, "error_count"), 1usize);
+    let d = value.first(value.field(0usize, "diagnostics").unwrap()).unwrap();
+    let pos = value.field(d, "primary_span").unwrap();
+    std.panic.assert_eq(value.natural(pos, "line"), 2usize);
+    std.panic.assert_eq(value.natural(pos, "col"), 1usize);
+    std.panic.assert(value.first(value.field(d, "suggestions").unwrap()).is_none());
+    let short = diagnostic_report(reply.ref, "check", .concise, 1usize, 0u64);
+    std.panic.assert(short.contains("app.fl:2:1") and short.contains("body pass did not run"));
+    let stream = diagnostic_report(reply.ref, "check", .jsonl, 0usize, 0u64);
+    std.panic.assert(stream.contains("body_pass_started") and stream.contains("\"truncated_count\":1"));
 }

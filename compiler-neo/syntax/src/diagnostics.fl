@@ -62,6 +62,36 @@ impl:diagnostic_methods Cursor<
             )
     }
 
+    -- Leave a mismatched ')' or ']' to an enclosing list if that list
+    -- still needs it. Count consecutive closers, so the first ')' in
+    -- f([x)) may be replaced without consuming the call's own closer.
+    fn stray_closer(*self, expected: TokenKind) -> bool {
+        return false while expected != TokenKind.punct_rparen and expected != TokenKind.punct_rbracket;
+        let actual = self.peek();
+        let open = actual match {
+            .punct_rparen => TokenKind.punct_lparen,
+            .punct_rbracket => TokenKind.punct_lbracket,
+            _ => return false,
+        }
+        var required = 1usize;
+        while self.ahead(required) == actual {
+            required += 1usize;
+        }
+        var pos = self.pos.*;
+        while pos > 0usize {
+            pos -= 1usize;
+            let token = self.at(pos);
+            break while token.start < self.origin.*;
+            if token.kind == actual {
+                required += 1usize;
+            } else if token.kind == open {
+                required -= 1usize;
+                return false while required == 0usize;
+            }
+        }
+        true
+    }
+
     fn unclosed(*self, close: TokenKind) -> !AllocErr void {
         let (open, text, message) = close match {
             .punct_rparen => (TokenKind.punct_lparen, ")", "expected closing ')'"),
@@ -70,7 +100,14 @@ impl:diagnostic_methods Cursor<
             _ => (TokenKind.punct_lt, ">", "expected closing '>'"),
         }
 
-        let here = self.site(self.pos.*);
+        let token_site = self.site(self.pos.*);
+        let before = self.at(self.pos.*.saturating_sub(1usize)).end();
+
+        -- Keep trivia between an inserted closer and the outer token.
+        -- In particular, '>' and '=' must not become a single '>='.
+        let beside = self.peek() matches .punct_eq or .punct_arrow or .punct_caret or .ident;
+        let here = if beside { DiagSpan.new(file, before, 0u32) } else { token_site }
+        let replacement = if close == TokenKind.punct_gt and self.peek() == TokenKind.punct_eq and before == token_site.start { "> " } else { text }
         var diag = CompilerDiag.new(diag_codes.E2003, .error_sev, here, message);
         diag.try_add_label(here, "expected a closing delimiter here", .is_primary = true)!;
 
@@ -97,19 +134,64 @@ impl:diagnostic_methods Cursor<
 
             depth -= 1usize;
         }
+        if self.stray_closer(close) {
+            let help = std.fmt.format("Replace '{}' with '{}' to match the opener.", self.text(), text);
+            diag.try_add_help(help.as_str())!;
+            diag.try_add_suggestion(here, text, message, .applicability = "maybe-incorrect")!;
+            self.bump();
+            return self.issues.try_push(diag);
+        }
         diag
             .try_add_help(
                 "Close the inner delimiter before starting the next statement or closing an outer "
                 "delimiter.",
             )!;
-        diag
-            .try_add_suggestion(
-                DiagSpan.new(file, here.start, 0u32),
-                text,
-                message,
-                .applicability = "maybe-incorrect",
-            )!;
+        diag.try_add_suggestion(DiagSpan.new(file, here.start, 0u32), replacement, message, .applicability = "maybe-incorrect")!;
         self.issues.try_push(diag)
+    }
+
+    -- At the start of an element a separated division operator cannot
+    -- have a left operand. Leave all infix and macro uses untouched.
+    fn comment_marker(*self, start: usize, marker: str) -> bool {
+        let token = self.at(start);
+        return self.snippet(self.site(start)) == marker while token.len == 2u32;
+        token.len == 1u32 and self.at(start + 1usize).end() == token.start + 2u32
+            and self.snippet(self.region(start, start + 1usize)) == marker
+    }
+
+    fn foreign_comment(*self) -> !AllocErr bool {
+        let start = self.pos.*;
+        let block = self.comment_marker(start, "/*");
+        return false while not block and not self.comment_marker(start, "//");
+        let site = DiagSpan.new(file, self.at(start).start, 2u32);
+        let line = map.byte_line_index(file, site.start.as(usize));
+        var end = start + (self.at(start).len == 2u32).select(1usize, 2usize);
+        while self.kind_at(end) != TokenKind.eof and map.byte_line_index(file, self.at(end).start.as(usize)) == line {
+            if block and self.comment_marker(end, "*/") {
+                let inside = map.slice_bytes(file, site.end().as(usize), self.at(end).start.as(usize)).unwrap();
+                return false while inside.contains("{-") or inside.contains("-}");
+                let edit = std.fmt.format("{{-{}-}}", inside);
+                if self.at(end).len == 1u32 {
+                    end += 1usize;
+                }
+                self.advice(
+                    diag_codes.E2006, self.region(start, end),
+                    "block comments use '{-' and '-}'",
+                    "Use Flurry block comment delimiters.", edit.as_str(), .tentative = true,
+                )!;
+                self.pos.* = end + 1usize;
+                return true;
+            }
+            end += 1usize;
+        }
+        return false while block;
+        self.advice(
+            diag_codes.E2006, site,
+            "line comments start with '--'",
+            "Replace '//' with '--' to comment out this line.", "--", .tentative = true,
+        )!;
+        self.pos.* = end;
+        true
     }
 
     fn path_separator(*self) -> !AllocErr bool {

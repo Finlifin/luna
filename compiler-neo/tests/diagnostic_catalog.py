@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 NEO = Path(__file__).resolve().parents[1]
 ROOT = NEO.parent
@@ -72,16 +73,43 @@ def explain(binary, *args):
         [binary, "explain", *args, "--format", "json"], cwd=ROOT, timeout=30))
 
 
+def check_examples(stage1, directory, entry):
+    code = entry["code"]
+    bad, good = entry["bad_example"], entry["good_example"]
+    # Good-only illustrations such as an allocator-dependent method
+    # signature require their surrounding declarations.
+    if bad is None:
+        return False
+    assert bad and good, (code, "missing repair")
+    source = directory / f"{code}.fl"
+    for text, broken in ((bad, True), (good, False)):
+        source.write_text(text)
+        proc = subprocess.run(
+            [stage1, "check", source, "--format", "json", "--no-cache", "-j", "1"],
+            stdin=subprocess.DEVNULL, cwd=ROOT, timeout=30, capture_output=True)
+        assert proc.returncode == int(broken and code.startswith("E")), (code, text, proc.stderr[:500])
+        report = json.loads(proc.stdout)
+        observed = {diag["code"] for diag in report["diagnostics"]}
+        assert observed == ({code} if broken else set()), (code, text, observed)
+        assert not report["truncated_count"]
+    return True
+
+
 def compare_cli(stage1):
     expected = explain(ORACLE, "--list")
     assert explain(stage1, "--list") == expected
     for stage in sorted({item["stage"] for item in expected["codes"]}):
         args = ["--list", "--stage", stage]
         assert explain(stage1, *args) == explain(ORACLE, *args), stage
-    for item in expected["codes"]:
-        code = item["code"]
-        assert explain(stage1, code) == explain(ORACLE, code), code
+    pairs = 0
+    with tempfile.TemporaryDirectory(prefix="luna-explain-") as directory:
+        for item in expected["codes"]:
+            code = item["code"]
+            entry = explain(stage1, code)
+            assert entry == explain(ORACLE, code), code
+            pairs += check_examples(stage1, Path(directory), entry)
     print("All 188 entries, examples, related codes and stage filters agree.")
+    print(f"Stage 1 reproduced and repaired {pairs} standalone example pairs.")
 
 
 if __name__ == "__main__":

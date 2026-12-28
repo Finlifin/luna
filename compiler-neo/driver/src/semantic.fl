@@ -944,6 +944,7 @@ where
             user_inputs.push(input);
         }
 
+        project.analysis.reset();
         analyze(
             fc,
             user_inputs.ref,
@@ -951,6 +952,7 @@ where
             fuel,
             discard,
             .cleanup = delayed,
+            .analysis = project.analysis,
             .inc_ctx = inc_ctx,
             .cancel = cancel,
         )! {
@@ -1195,6 +1197,7 @@ where
     requires separated(project.asts, fc.strings),
     requires separated(revision'reach, union_view(project, sources, fc, diags)),
     requires separated(navigation'reach, diags),
+    requires separated(fc, project),
 {
     let selected_entry = String.from_str(entry);
     timings.analysis_boundary("resolve");
@@ -1247,6 +1250,9 @@ where
     }
     timings.analysis_boundary("prepare");
     let t_elab = timings.mark_opt(prof);
+    -- The driver owns this record independently of FCU storage that
+    -- can be retired by a resident refresh.
+    project.analysis.reset();
     let sel =
         compile_resolved(
             fc,
@@ -1260,6 +1266,7 @@ where
             bindings,
             scope.ref,
             files,
+            .progress = project.analysis,
             .revision = revision,
             .cancel = cancel,
             .keep_sources = keep_sources,
@@ -1287,11 +1294,15 @@ fn compile_resolved(
     bindings: ?*codegen.Bindings,
     scope: *luna_resolve.ResolvedPackageSet,
     lowered: Vec<luna_hir.FileHir>,
+    .progress: ?*requests.AnalysisProgress = null,
     .revision: ?*Revision = null,
     .keep_sources: bool = false,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr ?DeclId {
+) -> !DriverErr ?DeclId
+where
+    requires separated(progress'reach, fc),
+{
     cancellation.checkpoint(cancel)!;
     var files = Vec<luna_hir.FileHir>.new();
     let source_count = project.original_files.*;
@@ -1515,6 +1526,7 @@ fn compile_resolved(
                 fuel,
                 discard,
                 .cleanup = delayed,
+                .analysis = progress,
                 .revision = revision,
                 .inc_ctx = inc_ctx,
                 .cancel = cancel,
@@ -1843,6 +1855,7 @@ fn process_request(
                 }
                 return DriverResponse {
                     exit_code: hit.status,
+                    analysis: hit.analysis,
                     payload: hit.text,
                     sources: sources,
                     diagnostics: hit.diagnostics,
@@ -2536,6 +2549,7 @@ fn process_request(
     prof.ref.report_if_enabled();
     DriverResponse {
         exit_code: code,
+        analysis: project.analysis,
         payload: payload,
         sources: sources,
         diagnostics: diags,

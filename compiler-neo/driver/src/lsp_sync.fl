@@ -86,6 +86,7 @@ struct Workspace {
     roots: Vec<Root> = Vec<Root>.new(),
     pending: bool = false,
     deferred: bool = false,
+    versioned_edits: bool = false,
 }
 
 impl Workspace {

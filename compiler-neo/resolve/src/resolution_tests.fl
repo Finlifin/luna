@@ -777,6 +777,74 @@ test import_diagnostics_cover_spelling_conflicts_and_cycles {
     std.panic.assert_eq(invalid[0usize].code.*, diag_codes.E4014);
 }
 
+test independent_module_errors_do_not_publish_a_package {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let entry = map.add("src/lib.fl", "pub mod a; pub mod b;");
+    let a = map.add("src/a.fl", "pub fn f() -> u32 { let x = 1u32\n x }");
+    let b = map.add("src/b.fl", "{- outer {- inner\npub fn hidden() {}\n");
+    var package = PackageSources.new(PackageId.new(0u16).unwrap(), sym(pool.ref, "app"), entry);
+    package.add_file("a.fl", a).unwrap();
+    package.add_file("b.fl", b).unwrap();
+    let packages = [package];
+    var diags = Vec<CompilerDiag>.new();
+    let result = build_package_set_base(packages.as_slice(), map.ref, pool.ref)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    std.panic.assert(result matches error ResolveErr.ParseFailed);
+    std.panic.assert_eq(diags.len(), 2usize);
+    std.panic.assert_eq(diags[0usize].code.*, diag_codes.E2004);
+    std.panic.assert_eq(diags[0usize].primary.file.*, a);
+    std.panic.assert(diags[0usize].notes[0usize].contains("module"));
+    std.panic.assert_eq(diags[1usize].code.*, diag_codes.E1003);
+    std.panic.assert_eq(diags[1usize].primary.file.*, b);
+    std.panic.assert_eq(diags[1usize].primary.len.*, 2u32);
+    std.panic.assert(diags[1usize].notes[0usize].contains("2"));
+    std.panic.assert(diags[1usize].suggestions.is_empty());
+}
+
+test import_spelling_respects_the_position_in_a_path {
+    let invalid = diagnostics_for("fn search() {} use serch.query;");
+    std.panic.assert_eq(invalid[0usize].code.*, diag_codes.E4008);
+    std.panic.assert(invalid[0usize].suggestions.is_empty());
+    let glob = diagnostics_for("mod api { pub fn search() {} } use api.serch.*;");
+    std.panic.assert_eq(glob[0usize].code.*, diag_codes.E4008);
+    std.panic.assert(glob[0usize].suggestions.is_empty());
+    let valid = diagnostics_for("mod search { pub fn query() {} } use serch.query;");
+    std.panic.assert_eq(valid[0usize].suggestions[0usize].replacement.as_str(), "search");
+}
+
+test module_syntax_errors_retain_only_actionable_edits {
+    std.panic.assert(diagnostics_for("fn p() -> !IssueErr u32;").is_empty());
+    let arrow = diagnostics_for("fn f(x:u32) => u32 { x } fn g() = true;");
+    std.panic.assert_eq(arrow.len(), 1usize);
+    std.panic.assert_eq(arrow[0usize].code.*, diag_codes.E2006);
+    std.panic.assert_eq(arrow[0usize].suggestions[0usize].replacement.as_str(), "->");
+    std.panic.assert_eq(arrow[0usize].suggestions[0usize].applicability.as_str(), "maybe-incorrect");
+    for
+        (source, code, replacement) in [
+            ("fn p(a:u32, b:u32) -> bool { a == 0u32 || b > 0u32 }", diag_codes.E2006, "or"),
+            ("fn p(a:u32; b:u32) {}", diag_codes.E2004, ","),
+            ("fn p() { let x = 1u32, x }", diag_codes.E2004, ";"),
+            ("fn p() { let x == 1u32; x }", diag_codes.E2001, "="),
+            ("fn p() { let x：u32 = 1u32; x }", diag_codes.E1007, ":"),
+            ("fn p() { g(x， y); }", diag_codes.E1007, ","),
+            ("fn p() -> bool = !self.a() and not self.b();", diag_codes.E2002, "not "),
+            ("fn p() { g(1u32+2u32); }", diag_codes.E2005, " + "),
+            ("fn p() { g([1u32)); }", diag_codes.E2003, "]"),
+            ("fn p() { let (a, b] = pair; }", diag_codes.E2003, ")"),
+            ("fn p() { g([1u32); }", diag_codes.E2003, "]"),
+            ("fn p() { x match { true -> false, false => true } }", diag_codes.E2001, "=>"),
+            ("fn p() { x match { true => false; false => true } }", diag_codes.E2004, ","),
+        ]
+    {
+        let found = diagnostics_for(source);
+        std.panic.assert_eq(found.len(), 1usize);
+        std.panic.assert_eq(found[0usize].code.*, code);
+        std.panic.assert_eq(found[0usize].suggestions[0usize].replacement.as_str(), replacement);
+    }
+}
+
 test visibility_recovery_keeps_the_original_target_local {
     var sources = SourceMap.new();
     var pool = StringPool.new();
@@ -1505,7 +1573,8 @@ test nominal_imports_preserve_declaration_identity_and_parent_scopes {
     let bytes = scopes.encode_flres(resolved.ref, meta.ref, sources.ref, strings.ref).unwrap();
     var pool = StringPool.new();
     var remap = SourceMap.new();
-    var cached = scopes.decode_flres(bytes.as_slice(), remap.ref, pool.ref).unwrap();
+    var cached =
+        scopes.decode_flres_buffer(scopes.FlresInput.owner(bytes.ref).ref, remap.ref, pool.ref).unwrap();
     let route = [sym(pool.ref, "Alias"), sym(pool.ref, "Inner"), sym(pool.ref, "Parent")];
     let hit = cached.base.tree.resolve_path(root, PathAnchor.local_anchor, route.as_slice()).unwrap();
     std.panic.assert_eq(hit.unwrap(), first);

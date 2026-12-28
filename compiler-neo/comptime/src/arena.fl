@@ -371,6 +371,23 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         row
     }
 
+    -- Transfer temporary value buffers by ownership. Unlike an arbitrary
+    -- borrowed slice they cannot refer into the arena's field storage.
+    fn aggregate_owned(
+        *self,
+        kind: ArenaObjKind,
+        ty: TermId,
+        aux: u32,
+        fields: Vec<ComptimeVal>,
+    ) -> !ComptimeErr ComptimeVal {
+        let value = self.allocate(kind, ty, aux, fields.len(), 0usize)!;
+        let start = self.row(value)!.fields;
+        for i in 0usize..fields.len() {
+            self.fields[start + i].* = fields[i].*;
+        }
+        value
+    }
+
     pub fn aggregate(
         *self,
         kind: ArenaObjKind,

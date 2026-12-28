@@ -100,8 +100,8 @@ SPAN = set("file line col end_line end_col byte_start byte_end".split())
 PRIVATE = re.compile(r"TermId\(|DeclId\(|\(term |RawTermTag|Rigid \{|\[FnBody#|luna: error: Error:|\blocal #?\d+\b|\bnf_call\b")
 
 
-def execute(*args, stdin=b""):
-    result = subprocess.run(args, cwd=ROOT, input=stdin, capture_output=True, timeout=90)
+def execute(*args, stdin=b"", timeout=90):
+    result = subprocess.run(args, cwd=ROOT, input=stdin, capture_output=True, timeout=timeout)
     assert result.returncode in (0, 1), (args, result.returncode, result.stderr[:500])
     leak = PRIVATE.search((result.stdout + result.stderr).decode())
     assert not leak, (args, leak.group())
@@ -218,7 +218,10 @@ def quality(reports):
     assert first["parse2"]["suggestions"][0]["replacement"].strip() == "and"
     assert first["reach"]["suggestions"][0]["replacement"].strip() == "&a"
     assert "write(p)" in first["memory"]["helps"][0]
-    assert "view created" in first["kill"]["rendered"] and "killed" in first["kill"]["rendered"]
+    invalidated = first["kill"]
+    assert "view created" in invalidated["rendered"] and "killed" not in invalidated["rendered"]
+    assert any("destroy" in l["message"] and "invalidate" in l["message"] for l in invalidated["labels"])
+    assert any(l["is_primary"] and l["span"] == invalidated["primary_span"] for l in invalidated["labels"])
     stale, = reports["layout"]
     assert "local `v`" in stale["message"] and stale["span"]["line"] == 9
     assert any("view created" in l["message"] and l["span"]["line"] == 5 for l in stale["labels"])
@@ -296,7 +299,8 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             path = package / "umbrella.fl"
         path.write_text(source)
         args = ["check", path]
-        if code in {"E2510", "E7405"}:
+        needs_library = code in {"E2510", "E7405"}
+        if needs_library:
             args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code in {"E5008", "E5009"}:
             args = ["dump", "hir", path]
@@ -310,7 +314,9 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             schema(serial_report, source, args[0])
             assert serial.returncode == 1
             args += ["-j", "4"]
-        response = execute(binary, *args, "--format", "json", "--no-ansi")
+        # A fresh cache checks the full sysroot before the first user file.
+        response = execute(binary, *args, "--format", "json", "--no-ansi",
+                           timeout=240 if needs_library else 90)
         report = json.loads(response.stdout)
         schema(report, source, args[0])
         if code == "E2290":
@@ -325,6 +331,14 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             assert d["severity"] == "warning" and d["suggestions"], code
         if code in {"E1002", "E2102", "E2201", "E2261", "E3008", "E4008"}:
             assert d["suggestions"] and d["helps"], code
+        if code == "E2001":
+            assert len(ds) == 1 and "'='" in d["message"]
+            assert d["span"]["byte_start"] == source.index("1u32")
+        if code == "E2003":
+            assert len(ds) == 1
+            fix, = d["suggestions"]
+            assert fix["replacement"] == ")" and fix["applicability"] == "maybe-incorrect"
+            assert source[fix["span"]["byte_start"]:fix["span"]["byte_end"]] == "]"
         if code == "E3016":
             assert d["notes"] and d["helps"] and len(d["labels"]) >= 2
         if code in {"E2102", "E2103", "E2104", "E2105", "E2261", "E2271", "E2601", "E4006",
@@ -469,8 +483,15 @@ pub comptime fn demand(ok:bool) -> u32 {
     lib.write_text(doc["text"])
     api.write_text("pub fn load(")
     failures = check()
-    assert any(d["code"] == "E4004" and d["file"] == str(api) and d["helps"] for d in failures)
-    assert any(d["code"] == "E2003" and d["file"] == str(api) for d in failures)
+    assert all(d["code"] != "E4004" for d in failures)
+    assert failures[0]["code"] == "E2003" and failures[0]["file"] == str(api)
+    assert any("module" in note for note in failures[0]["notes"])
+    # The scanner has no recoverable stream after hitting the interpolation
+    # limit. This is a genuine module loading failure, with no parse to show.
+    api.write_text('const deep = ' + '"${' * 33 + '0' + '}"' * 33 + ';')
+    unavailable, = check()
+    assert unavailable["code"] == "E4004" and unavailable["file"] == str(api)
+    assert any("interpolation" in help for help in unavailable["helps"])
     # Two files now claim the same logical module.
     api.write_text("pub fn load(x:u32) -> u32 { x }\n")
     duplicate = api.parent / "api/mod.fl"
@@ -502,7 +523,8 @@ def protocols(binary, directory):
     assert typo["data"]["suggestions"][0]["replacement"] == "carry"
     assert killed["data"]["notes"] and killed["data"]["helps"]
     view, kill, *_ = killed["relatedInformation"]
-    assert "created" in view["message"] and "killed" in kill["message"]
+    assert "created" in view["message"]
+    assert "destroy" in kill["message"] and "invalidate" in kill["message"]
     assert kill["location"]["uri"] == (directory / "kill.fl").as_uri()
     assert kill["location"]["range"]["start"]["character"] == CASES["kill"][1].index("destroy(n.ref)")
     assert warning["code"] == "W2302" and warning["severity"] == 2

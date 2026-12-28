@@ -5,7 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
-use luna_base.FnModifiers;
+use luna_base.{FnModifiers, diag_codes}
 use luna_lex.TokenKind;
 use parser.{ParseBoundary, ParseCheckpoint}
 use source_map.{FileId, SourceMap}
@@ -54,7 +54,37 @@ where
             },
 
             .punct_amp or .punct_hash or .punct_bang or .punct_percent => {
+                let before = self.issues.len();
+                let row = self.peek() == TokenKind.punct_lbracket;
                 self.expr(90u8, .qualifier_operand)!;
+
+                -- An error qualifier requires a subject. Recover before a
+                -- separator or logical continuation, retaining both readings.
+                if
+                    op == TokenKind.punct_bang
+                        and not row
+                        and self.issues.len() == before
+                        and (self.peek()
+                            matches .kw_and
+                            or .kw_or
+                            or .punct_comma
+                            or .punct_semi
+                            or .punct_rparen
+                            or .punct_rbracket
+                            or .punct_rbrace
+                            or .eof)
+                {
+                    self
+                        .advice(
+                            diag_codes.E2002,
+                            self.site(cp.first_token.index()),
+                            "the '!' error qualifier needs a payload type",
+                            "Write '!Err T' for an error result. For logical negation use 'not'.",
+                            "not ",
+                            .tentative = true,
+                        )!;
+                    return self.finish(cp, .invalid);
+                }
                 50u8
             },
 

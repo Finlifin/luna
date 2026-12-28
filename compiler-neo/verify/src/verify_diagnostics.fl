@@ -13,6 +13,21 @@ use places.{Fact, Place}
 use signatures.Signature;
 use std.prelude.*;
 
+-- Only paths reconstructed from source names can be used in edits. A
+-- partial path still identifies an owner, but never denotes its whole view.
+struct SourcePath {
+    name: String,
+    exact: bool,
+}
+
+struct NamedView {
+    origin: Place,
+    receiver: Place,
+    member: DeclId,
+}
+
+derive Clone, Copy for NamedView;
+
 struct Context {
     fc: *Fcu,
     body: *BodyIr,
@@ -20,6 +35,7 @@ struct Context {
     hir: ?*FileHir,
     sig: ?*Signature,
     scope: ?graphs.ClosureScope = null,
+    view: ?NamedView = null,
 }
 
 derive Clone, Copy for Context;
@@ -181,36 +197,115 @@ impl Context {
         (name, payload, unary)
     }
 
-    fn path(self, p: Place) -> String {
+    -- Look up the unexpanded return qualifier. This never requests a body
+    -- or changes the normalized facts used for overlap and inclusion.
+    fn recipe(self, decl: DeclId) -> ?TermId {
+        let sig = self.fc.signature(decl).ok()??;
+        let shape = Signature.decode_shape(self.fc.pool, sig.term()).ok()?;
+        return null while shape.info.views.len() != 1usize or not shape.info.returns.is_empty();
+        shape.info.views.get(0usize)
+    }
+
+    -- Mounted declarations retain the public member bit, while local
+    -- declarations also identify non-public inherent members.
+    fn method_view(self, recipe: TermId) -> ?Tuple<DeclId, Place> {
+        let pool = self.fc.pool;
+        return null while pool.tag_of(recipe) != .comptime_call or pool.extra_word(recipe, 3usize) != 1u32;
+        let member = DeclId.new(pool.extra_word(recipe, 0usize)?)?;
+        let meta = self.fc.metadata(member).ok()?;
+        return null while not meta.is_spec or not (meta.inherent_member or meta.public_member);
+        let types = pool.extra_word(recipe, 2usize)?.as(usize);
+        let term = signatures.term(pool, recipe, 4usize + types).ok()?;
+        let receiver = signatures.return_root(pool, term).ok()??;
+        (member, receiver)
+    }
+
+    fn actual(self, id: ExprId, depth: u32) -> ?Place {
+        return null while depth > Place.MAX_DEPTH;
+        let body = self.body;
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .local_read(local) => Place.local(self.body, local).ok(),
+            .memory(.unary { op: .address_of, value }) => self.actual(value, depth + 1u32),
+            .aggregate(.field { op: _, value: owner, index })
+                or .memory(.field { op: _, pointer: owner, index }) =>
+                self.actual(owner, depth + 1u32)?.project(index, id).ok(),
+            _ => null,
+        }
+    }
+
+    -- Recover the declared view only for a unique receiver and the exact
+    -- rejected origin, never by searching for a similarly named method.
+    fn named_view(self, id: ExprId, origin: Place) -> ?NamedView {
+        let site = calls.Call.read(self.body, id).ok()??;
+        let recipe = self.recipe(site.callee?)?;
+        let (member, formal) = self.method_view(recipe)?;
+        return null while formal.root != .param;
+        let arg = site.argument(self.body, formal.ordinal.as(usize)).ok()?;
+        let receiver = formal.rebase(self.actual(arg, 0u32)?, id).ok()?;
+        return null while not receiver.covers(origin);
+        let words = self.fc.contract_words(member).ok()??;
+        let width = Fact.WIDTH;
+        var matched = false;
+        for i in 0usize..words.len() / width {
+            let fact = Fact.decode(words.as_slice(), i * width)?;
+            continue while fact.action != .returned;
+            return null while matched or fact.place.root != .param or fact.place.ordinal != 0u32;
+            matched = fact.place.rebase(receiver, id).ok()? == origin;
+            return null while not matched;
+        }
+        return null while not matched;
+        NamedView { origin: origin, receiver: receiver, member: member }
+    }
+
+    fn source_path(self, p: Place) -> SourcePath {
+        if self.view is view? do {
+            if p == view.origin {
+                let receiver = self.direct_path(view.receiver);
+                if receiver.exact {
+                    if self.fc.metadata(view.member) is meta! do {
+                        let name = self.fc.strings.get(meta.name).unwrap_or("");
+                        if not name.is_empty() {
+                            return SourcePath {
+                                name: std.fmt.format("{}.{}()", receiver.name.as_str(), name),
+                                exact: true,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.direct_path(p)
+    }
+
+    fn direct_path(self, p: Place) -> SourcePath {
         let local? = self.local(p) else {
             if p.root == .global {
                 if DeclId.new(p.ordinal) is d? do {
                     if self.fc.metadata(d) is m! do {
                         let sym = self.fc.strings.get(m.name).unwrap_or("");
                         if not sym.is_empty() {
-                            return String.from_str(sym);
+                            return SourcePath { name: String.from_str(sym), exact: false }
                         }
                     }
                 }
             }
-
-            return String
-                .from_str(
-                    p.root match {
-                        .constant => ".constant",
-                        .global => ".global",
-                        .external => ".external",
-                        .immortal => ".immortal",
-                        .heap => ".heap",
-                        .tls => ".tls",
-                        .temporary => "temporary value",
-                        _ => "borrowed storage",
-                    },
-                );
+            let text = p.root match {
+                .constant => "constant storage",
+                .global => "global storage",
+                .external => "external storage",
+                .immortal => "permanent storage",
+                .heap => "heap storage",
+                .tls => "thread-local storage",
+                .temporary => "temporary value",
+                _ => "borrowed storage",
+            }
+            return SourcePath { name: String.from_str(text), exact: false }
         }
-
         var name = self.name(local);
-        return String.from_str("unnamed binding") while name.is_empty();
+        if name.is_empty() {
+            return SourcePath { name: String.from_str("unnamed binding"), exact: false }
+        }
         var ty = self.body.locals_slice()[local.index()].ty.core.*;
         var depth = p.depth;
 
@@ -238,27 +333,33 @@ impl Context {
                 }
             }
             let symbol = self.fc.strings.get(field).unwrap_or("");
-            name.push_str(".");
             if symbol.is_empty() {
-                name.push_str(std.fmt.format("{}", k).as_str());
-            } else {
-                name.push_str(symbol);
+                return SourcePath { name: name, exact: false }
             }
+            name.push_str(".");
+            name.push_str(symbol);
             ty = next;
         }
-        name
+        SourcePath { name: name, exact: p.projection.is_none() and not p.carried }
     }
 
+    fn path(self, p: Place) -> String = self.source_path(p).name;
+
     fn dependency(self, p: Place) -> String {
-        let path = self.path(p);
-        if self.scope.is_some() and p.root == .env_param {
-            return std.fmt.format("capture `{}`", path.as_str());
+        let path = self.source_path(p);
+        let text = path.name.as_str();
+        if self.local(p).is_some() {
+            return std.fmt.format("storage reached through `{}`", text) while not path.exact;
+            return std.fmt.format("view `{}`", text) while self.view.is_some() and self.view.unwrap().origin == p;
+            if self.scope.is_some() and p.root == .env_param {
+                return std.fmt.format("capture `{}`", text);
+            }
+            if p.root == .stack {
+                return std.fmt.format("local `{}`", text);
+            }
+            return std.fmt.format("parameter `{}`", text);
         }
-        p.root match {
-            .param or .env_param => std.fmt.format("parameter `{}`", path.as_str()),
-            .stack => std.fmt.format("local `{}`", path.as_str()),
-            _ => path,
-        }
+        path.name
     }
 
     fn footprint(self, f: Fact) -> String {
@@ -402,8 +503,8 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         ) =>
             (
                 diag_codes.E7409,
-                "a path exits without consuming",
-                "consume this linear value on every path, including early returns",
+                "this path exits without consuming the value",
+                "transfer the value to a consumer or return it on every path, including early exits",
             ),
 
         .LinearAcrossEffect(
@@ -411,7 +512,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         ) =>
             (
                 diag_codes.E7409,
-                "a potentially non-returning effect can abandon",
+                "this effect may not return to consume the value",
                 "consume this value before requesting the effect",
             ),
         _ =>
@@ -453,7 +554,7 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
                 .callback_escape =>
                     (
                         diag_codes.E7306,
-                        "cannot prove that callback arguments stay local for",
+                        "cannot prove `nonescaping_args` for argument",
                         "avoid retaining argument dependencies in a result, error, capture or external store",
                     ),
                 .callback_consumption =>
@@ -488,8 +589,32 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
         }
     }
 
-    let msg = std.fmt.format("{} {}", reason, subject.as_str());
+    let msg = if code == diag_codes.E7409 {
+        std.fmt.format("linear {} must be consumed exactly once", subject.as_str())
+    } else {
+        std.fmt.format("{} {}", reason, subject.as_str())
+    }
     var d = ctx.start(code, issue.id, msg.as_str());
+    let action = e match {
+        .UnconsumedLinear(_) or .LinearAcrossEffect(_) => reason,
+        .MissingCleanup(_) => "cleanup is required here",
+        .UseAfterMove(_) => issue.kind match {
+            .uninitialized => "this read may occur before initialization",
+            .double_move => "ownership is transferred again here",
+            .use_after_move => "this use needs the original value",
+            .loop_move => "the next iteration needs the value here",
+            .partial_move => "this use requires every field",
+            .move_while_borrowed => "this move would invalidate the borrow",
+            .callback_consumption => "another call must be able to reuse the captures",
+            .callback_escape => "the callback must not let its arguments escape",
+            .callback_retention => "only the result may depend on the arguments",
+        },
+        _ => "",
+    }
+    if not action.is_empty() {
+        let site = d.primary;
+        d.try_add_label(site, action, .is_primary = true).unwrap();
+    }
     if issue.previous is at? do {
         let text = when {
             issue.kind == .move_while_borrowed => "borrow created here",
@@ -503,7 +628,8 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag 
     }
     if issue.local is slot? do {
         if ctx.binding(slot) is span? do {
-            label(d.ref, span, "binding declared here");
+            let text = if code == diag_codes.E7409 { "linear value introduced here" } else { "binding declared here" }
+            label(d.ref, span, text);
         }
     }
 
@@ -636,84 +762,189 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag {
     d
 }
 
+-- Recover the written bound before it was expanded into storage facts.
+-- Do not present one branch of a guarded projection as an unconditional one.
+fn declared_view(ctx: Context, recipe: TermId) -> ?String {
+    let pool = ctx.fc.pool;
+    if pool.tag_of(recipe) == .call_view {
+        let arity = signatures.call_arity(pool, recipe).ok()?;
+        return null while pool.extra_slice(recipe).len_usize() != arity + 2usize;
+        var name = String.from_str("&");
+        for i in 0usize..arity + 1usize {
+            let slot = if i == 0usize { 0usize } else { i + 1usize }
+            let term = signatures.term(pool, recipe, slot).ok()?;
+            let root = signatures.return_root(pool, term).ok()??;
+            let path = ctx.direct_path(root);
+            return null while not path.exact;
+            if i > 1usize { name.push_str(", "); }
+            name.push_str(path.name.as_str());
+            if i == 0usize { name.push_str("("); }
+        }
+        name.push_str(")'call_view");
+        return name;
+    }
+    let (member, root) = ctx.method_view(recipe)?;
+    let meta = ctx.fc.metadata(member).ok()?;
+    let path = ctx.direct_path(root);
+    return null while not path.exact;
+    std.fmt.format("&{}.{}()", path.name.as_str(), ctx.fc.strings.get(meta.name)?)
+}
+
+fn add_dependency(ctx: Context, missing: *String, p: Place) -> bool {
+    return false while ctx.scope.is_some() or p.root != .param;
+    let path = ctx.source_path(p);
+    return false while not path.exact;
+    let named = if ctx.view is view? do { view.origin == p } else { false }
+    if named {
+        let view = ctx.view.unwrap();
+        return false while view.receiver.depth != 0u32;
+        let member? = ctx.fc.metadata(view.member).ok() else { return false; }
+        return false while not member.public_member;
+    } else if p.indirect != 0u32 or p.projection.is_some() {
+        return false;
+    }
+    if not missing.is_empty() { missing.push_str(" "); }
+    missing.push_str("&");
+    missing.push_str(path.name.as_str());
+    true
+}
+
 fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
     let result = ctx.annotation(true);
-    var missing = String.new();
-    var declared = String.new();
-
-    if ctx.sig is sig? do {
-        for i in 0usize..sig.returns.len() {
-            let p = sig.returns.get(i).unwrap();
-
-            if i > 0usize {
-                declared.push_str(" ");
-            }
-
-            let path = ctx.path(p);
-            declared.push_str("&");
-            declared.push_str(path.as_str());
-        }
-        for i in 0usize..sig.missing.len() {
-            let p = sig.missing.get(i).unwrap();
-            let path = ctx.path(p);
-            missing.push_str("&");
-            missing.push_str(path.as_str());
-            missing.push_str(" ");
-        }
-    }
-
-    if missing.is_empty() {
-        let path = ctx.path(issue.fact.place);
-        missing.push_str("&");
-        missing.push_str(path.as_str());
-        missing.push_str(" ");
-    }
-
     let annotation = result.unwrap_or(ctx.declaration(ctx.source));
-    if not declared.is_empty() {
-        let text = std.fmt.format("only declares `{}` reachability here", declared.as_str());
-        label(d, annotation, text.as_str());
+    if ctx.recipe(ctx.body.owner.*) is recipe? do {
+        if declared_view(ctx, recipe) is bound? do {
+            let text = std.fmt.format("the return type promises `{}`", bound.as_str());
+            label(d, annotation, text.as_str());
+        } else {
+            label(d, annotation, "the declared view does not cover this result");
+        }
+        if ctx.fc.pool.tag_of(recipe) == .call_view {
+            help(d, "return the result of the callback with the inputs named in the return type, or revise the return contract");
+            return;
+        }
     } else {
-        label(d, annotation, "return type does not declare this dependency");
+        var declared = String.new();
+        if ctx.sig is sig? do {
+            for i in 0usize..sig.returns.len() {
+                let path = ctx.direct_path(sig.returns.get(i).unwrap());
+                if not path.exact {
+                    declared = String.new();
+                    break;
+                }
+                if i > 0usize { declared.push_str(" "); }
+                declared.push_str("&");
+                declared.push_str(path.name.as_str());
+            }
+        }
+        if not declared.is_empty() {
+            let text = std.fmt.format("only declares `{}` here", declared.as_str());
+            label(d, annotation, text.as_str());
+        } else {
+            label(d, annotation, "return type does not declare this dependency");
+        }
     }
 
-    let hint =
-        std.fmt.format("add `{}` before the return type to declare all borrowed inputs", missing.as_str());
+    var missing = String.new();
+    var complete = true;
+    if ctx.sig is sig? do {
+        for i in 0usize..sig.missing.len() {
+            complete = complete and add_dependency(ctx, missing.ref, sig.missing.get(i).unwrap());
+        }
+    }
+    if missing.is_empty() and complete {
+        complete = add_dependency(ctx, missing.ref, issue.fact.place);
+    }
+    if not complete {
+        help(d, "declare the view borrowed by the result in the return type, or return an owned value");
+        return;
+    }
+    let hint = std.fmt.format("if this borrow is intended, add `{}` before the return type", missing.as_str());
     help(d, hint.as_str());
-
     if result is span? do {
         return while span.expansion.is_some() or span.len == 0u32;
         let point = DiagSpan.new(span.file, span.start, 0u32);
-        d
-            .try_add_suggestion(
-                point,
-                missing.as_str(),
-                "declare the returned view's dependencies",
-                .applicability = "maybe-incorrect",
-            )
-            .unwrap();
+        missing.push_str(" ");
+        d.try_add_suggestion(
+            point, missing.as_str(), "declare the returned view's dependencies",
+            .applicability = "maybe-incorrect",
+        ).unwrap();
     }
+}
+
+fn callee_name(ctx: Context, id: ExprId) -> ?String {
+    let site = calls.Call.read(ctx.body, id).ok()??;
+    let meta = ctx.fc.metadata(site.callee?).ok()?;
+    let name = ctx.fc.strings.get(meta.name)?;
+    return null while name.is_empty();
+    String.from_str(name)
+}
+
+fn primary(d: *CompilerDiag, text: str) {
+    let where_used = d.primary.*;
+    d.try_add_label(where_used, text, .is_primary = true).unwrap();
+}
+
+-- Only direct reads of formals can be repeated verbatim in the
+-- interface. A local alias or an expression may not be in scope there.
+fn callback_input(ctx: Context, id: ExprId) -> ?String {
+    let body = ctx.body;
+    let expr = BodyExprView<.body = body> { id: id }
+    let .local_read(local) = expr else { return null; }
+    let place = Place.local(body, local).ok()?;
+    return null while place.root != .param;
+    let name = ctx.name(local);
+    return null while name.is_empty();
+    name
+}
+
+fn invocation(ctx: Context, id: ExprId) -> ?String {
+    let site = calls.Call.read(ctx.body, id).ok()??;
+    var name = callback_input(ctx, site.function?)?;
+    name.push_str("(");
+    for i in 0usize..site.count() {
+        let input = callback_input(ctx, site.argument(ctx.body, i).ok()?)?;
+        if i > 0usize { name.push_str(", "); }
+        name.push_str(input.as_str());
+    }
+    name.push_str(")'call_outcomes");
+    name
+}
+
+fn callback_report(ctx: Context, issue: MemoryIssue, index: usize, expected: Place) -> CompilerDiag {
+    let site = calls.Call.read(ctx.body, issue.id)! { _ => null, }
+    let arg = if site is call? do { call.argument(ctx.body, index).ok() } else { null }
+    let msg = std.fmt.format("callback argument {} does not match the declared `call_outcomes`", index + 1usize);
+    var d = ctx.start(diag_codes.E7301, arg.unwrap_or(issue.id), msg.as_str());
+    if ctx.annotation(false) is span? do {
+        label(d.ref, span, "this contract covers the callback with these inputs in this order");
+    }
+    let path = ctx.direct_path(expected);
+    if path.exact {
+        let text = std.fmt.format("expected the input from `{}` here", path.name.as_str());
+        primary(d.ref, text.as_str());
+    } else {
+        primary(d.ref, "this input differs from the one in the callback contract");
+    }
+    help(d.ref, "match the argument order in the callback contract, or update the contract to describe this call");
+    d
 }
 
 fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d: *CompilerDiag) {
     let fact = issue.fact;
     e match {
         .FootprintExceeded(_) => {
+            if not expressible(ctx, fact) {
+                help(d, "describe the affected storage using its public view in the outcomes clause, or avoid the operation");
+                return;
+            }
             let text =
                 std.fmt.format("include `{}` in the outcomes clause if this effect is intentional", action);
             help(d, text.as_str());
         },
 
         .UseAfterKill(_) or .LayoutInvalidated(_) => {
-            let hint =
-                std
-                    .fmt
-                    .format(
-                        "re-acquire the view from `{}` after the change or finish using it before the "
-                        "change",
-                        ctx.path(fact.place).as_str(),
-                    );
-            help(d, hint.as_str());
+            help(d, "finish using this view before the change, or obtain a fresh view afterwards");
         },
 
         .UndeclaredReachability(_) => reach(ctx, issue, d),
@@ -721,6 +952,10 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
         .ReadOnlyWrite(_) => help(d, "use a writable view of mutable storage"),
 
         .LocalReachability(_) => {
+            if not ctx.source_path(fact.place).exact or not ctx.source_path(fact.target).exact {
+                help(d, "include the borrowed view in the local dependency annotation");
+                return;
+            }
             let hint =
                 std
                     .fmt
@@ -772,7 +1007,16 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
                 }
             }
 
-            if fact.place.overlaps(fact.target) {
+            if issue.call is .separation { left, right }? do {
+                label(d, ctx.span(left), "this argument needs separate storage");
+                let other = ctx.span(right);
+                d.try_add_label(other, "this argument may refer to the same storage", .is_primary = true).unwrap();
+            } else {
+                primary(d, "the arguments may refer to overlapping storage");
+            }
+            if fact.place.overlaps(fact.target) or not expressible(ctx, fact)
+                or fact.place.root != .param or fact.target.root != .param
+            {
                 help(d, "pass disjoint storage to the two parameters");
             } else {
                 let hint =
@@ -811,20 +1055,97 @@ fn enclosing_closure(body: *BodyIr, site: ExprId) -> ?graphs.ClosureScope {
     graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
 }
 
+fn expressible(ctx: Context, fact: Fact) -> bool {
+    return true while fact.action == .system_event;
+    return false while not ctx.source_path(fact.place).exact;
+    if fact.action matches .separated or .sub_view or .connect {
+        return ctx.source_path(fact.target).exact;
+    }
+    not (fact.action matches .call_outcomes or .call_argument or .trait_effect or .element_source)
+}
+
+fn callback_origin(ctx: Context, d: *CompilerDiag, site: ExprId, actual: ExprId, source: ExprId) {
+    let wrapper = callee_name(ctx, site).unwrap_or(String.from_str("the called function"));
+    if calls.target(ctx.body, source) is decl? do {
+        if ctx.fc.decls.source(decl) is definition? do {
+            label(d, ctx.declaration(definition), "callback declared here");
+        }
+        if ctx.fc.metadata(decl) is meta! do {
+            let name = ctx.fc.strings.get(meta.name).unwrap_or("");
+            if not name.is_empty() {
+                let text = std.fmt.format("`{}` inherits this effect from callback `{}`", wrapper.as_str(), name);
+                label(d, ctx.span(actual), text.as_str());
+                return;
+            }
+        }
+    }
+    label(d, ctx.span(actual), "this callback contributes the effect to the call");
+}
+
 fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
     var ctx = context;
     let fact = issue.fact;
     if fact.place.root == .env_param or issue.alias.is_some() {
         ctx.scope = enclosing_closure(ctx.body, issue.id);
     }
+    if issue.call is .projection { index, expected }? do {
+        return callback_report(ctx, issue, index, expected);
+    }
+    if issue.call is .destruction(owner)? do {
+        var d = ctx.start(diag_codes.E7301, issue.id, "destruction may have effects outside the declared outcomes");
+        primary(d.ref, "the value may be dropped here");
+        if ctx.annotation(false) is span? do {
+            label(d.ref, span, "allowed outcomes declared here");
+        }
+        if owner is local? do {
+            if ctx.binding(local) is span? do {
+                label(d.ref, span, "this value needs cleanup");
+            }
+            let name = ctx.name(local);
+            if ctx.body.locals_slice()[local.index()].is_param.* and not name.is_empty() {
+                let text = std.fmt.format("if intentional, include `{}'drop_outcomes` in the outcomes clause", name.as_str());
+                help(d.ref, text.as_str());
+                return d;
+            }
+        }
+        help(d.ref, "account for the destructor's effects in the outcomes clause");
+        return d;
+    }
+    if issue.call matches .indirect? {
+        var d = ctx.start(diag_codes.E7301, issue.id, "the declared outcomes do not cover this callback invocation");
+        if ctx.annotation(false) is span? do {
+            label(d.ref, span, "allowed outcomes declared here");
+        }
+        primary(d.ref, "this call may have additional effects");
+        if invocation(ctx, issue.id) is signature? do {
+            let text = std.fmt.format("if intentional, include `{}` in the outcomes clause", signature.as_str());
+            help(d.ref, text.as_str());
+        } else {
+            help(d.ref, "use `call_outcomes` to describe the callback and its inputs, or restrict its effects");
+        }
+        return d;
+    }
+    if issue.call matches .alternatives? {
+        var d = ctx.start(diag_codes.E7301, issue.id, "callback inputs do not match any declared `call_outcomes`");
+        if ctx.annotation(false) is span? do {
+            label(d.ref, span, "allowed callback invocations declared here");
+        }
+        primary(d.ref, "no declared invocation covers these inputs in this order");
+        help(d.ref, "use one of the declared input lists, or update the callback contract");
+        return d;
+    }
+    if issue.created is at? do {
+        ctx.view = ctx.named_view(at, fact.place);
+    }
     let owner = ctx.dependency(fact.place);
     let place = owner.as_str();
     let op = ctx.footprint(fact);
     let action = op.as_str();
+    let precise = expressible(ctx, fact);
     let (code, msg) = e match {
         .UseAfterKill(
             _,
-        ) => (diag_codes.E7302, std.fmt.format("use of a view after {} was invalidated", place)),
+        ) => (diag_codes.E7302, std.fmt.format("the borrow from {} may no longer be valid", place)),
 
         .LayoutInvalidated(
             _,
@@ -832,8 +1153,10 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
         .UndeclaredReachability(
             _,
-        ) => (diag_codes.E7304, std.fmt.format("returned view reaches undeclared {}", place)),
+        ) => (diag_codes.E7304, std.fmt.format("the return type does not cover the borrow from {}", place)),
 
+        .ReadOnlyWrite(_) if not precise =>
+            (diag_codes.E7301, std.fmt.format("cannot modify read-only storage through `{}`", ctx.path(fact.place).as_str())),
         .ReadOnlyWrite(
             _,
         ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to read-only storage", action)),
@@ -848,16 +1171,28 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
         .StackEscape(_) => (diag_codes.E7306, std.fmt.format("address of {} escapes its lifetime", place)),
 
+        .SeparationUnproven(_) if fact.action == .separated and fact.place.overlaps(fact.target) =>
+            (diag_codes.E7307, std.fmt.format("both arguments may share storage through `{}`", ctx.path(fact.place).as_str())),
+        .SeparationUnproven(_) if not precise =>
+            (diag_codes.E7307, std.fmt.format("cannot prove the required storage relationship for {}", place)),
         .SeparationUnproven(
             _,
         ) => (diag_codes.E7307, std.fmt.format("cannot prove `{}` for {}", action, place)),
 
+        .FootprintExceeded(_) if not precise and fact.action == .kill =>
+            (diag_codes.E7301, std.fmt.format("the declared outcomes do not allow this operation to invalidate views of `{}`", ctx.path(fact.place).as_str())),
+        .FootprintExceeded(_) if not precise =>
+            (diag_codes.E7301, std.fmt.format("access to {} exceeds the declared outcomes", place)),
         .TraitContract(_)
             if issue.missing_purity =>
             (
                 diag_codes.E7308,
                 String.from_str("implementation does not preserve the trait method's purity requirement"),
             ),
+        .TraitContract(_) if not precise and fact.action == .connect =>
+            (diag_codes.E7308, std.fmt.format("the trait does not allow {} to escape through this call", place)),
+        .TraitContract(_) if not precise =>
+            (diag_codes.E7308, std.fmt.format("the trait does not allow this access to {}", place)),
         .TraitContract(
             _,
         ) =>
@@ -880,7 +1215,13 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             ),
     }
 
-    var d = ctx.start(code, issue.id, msg.as_str());
+    let at = if e matches .UndeclaredReachability(_) or .StackEscape(_) {
+        issue.created.unwrap_or(issue.id)
+    } else { issue.id }
+    var d = ctx.start(code, at, msg.as_str());
+    if issue.call is .via_callback { actual, source }? do {
+        callback_origin(ctx, d.ref, issue.id, actual, source);
+    }
     if e matches .FootprintExceeded(_) {
         if ctx.annotation(false) is span? do {
             label(d.ref, span, "allowed outcomes declared here");
@@ -896,21 +1237,24 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
             "view created here"
         }
 
-        label(d.ref, ctx.span(id), text);
+        if id != at { label(d.ref, ctx.span(id), text); }
     }
     if issue.invalidated is id? do {
         let text = when {
             code == diag_codes.E7303 => "backing storage was overwritten here",
-            ctx.body.op_of(id) == RawOp.block => "backing storage went out of scope and was killed here",
-            else => "backing storage was killed here",
+            ctx.body.op_of(id) == RawOp.block => "the borrowed storage goes out of scope here",
+            else => "this operation may invalidate the borrowed storage",
         }
 
         if issue.alias is other? do {
             let relation =
-                std.fmt.format("killing {} may invalidate {} here", ctx.dependency(other).as_str(), place);
+                std.fmt.format("changing {} may invalidate {} here", ctx.dependency(other).as_str(), place);
             label(d.ref, ctx.span(id), relation.as_str());
 
-            if not other.overlaps(fact.place) and ctx.scope.is_none() {
+            if not other.overlaps(fact.place) and ctx.scope.is_none()
+                and other.root == .param and fact.place.root == .param
+                and ctx.source_path(other).exact and ctx.source_path(fact.place).exact
+            {
                 let hint =
                     std
                         .fmt
@@ -921,6 +1265,9 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
                         );
                 help(d.ref, hint.as_str());
             }
+        } else if callee_name(ctx, id) is name? do {
+            let reason = std.fmt.format("calling `{}` may invalidate the borrowed storage", name.as_str());
+            label(d.ref, ctx.span(id), reason.as_str());
         } else {
             label(d.ref, ctx.span(id), text);
         }
@@ -928,7 +1275,7 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
 
     if ctx.local(fact.place) is l? do {
         if ctx.binding(l) is loc? do {
-            let text = std.fmt.format("{} declared here", place);
+            let text = std.fmt.format("`{}` declared here", ctx.name(l).as_str());
             label(d.ref, loc, text.as_str());
         }
     }
@@ -945,6 +1292,17 @@ fn memory(context: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag {
         }
     }
 
+    let operation = e match {
+        .UseAfterKill(_) or .LayoutInvalidated(_) => "this uses the earlier view",
+        .UndeclaredReachability(_) => "the returned view borrows from here",
+        .StackEscape(_) => "this borrow would outlive its storage",
+        .FootprintExceeded(_) => "this operation is outside the allowed effects",
+        .LocalReachability(_) => "this binding depends on additional storage",
+        .ReadOnlyWrite(_) => "this operation needs write access",
+        .TraitContract(_) => "this operation exceeds the trait's contract",
+        _ => "",
+    }
+    if not operation.is_empty() { primary(d.ref, operation); }
     memory_advice(ctx, e, issue, action, d.ref);
     d
 }

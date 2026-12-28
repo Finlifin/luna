@@ -511,3 +511,15 @@ test effect_conjunction_rejects_disjunction_and_mixed_operands {
     expect("spec fn join(a:MemoryEffect,b:MemoryEffect) -> MemoryEffect { a or b }", diag_codes.E2269);
     expect("spec fn join(a:MemoryEffect,b:bool) -> MemoryEffect { a and b }", diag_codes.E2269);
 }
+
+test array_length_diagnostic_points_to_the_complete_literal {
+    let text =
+        "pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin; "
+        "fn run() { let x:Array<u32, 3> = [1u32, 2u32]; }";
+    let errors = rejected(text, .register_builtin = true);
+    std.panic.assert_eq(errors.len(), 1usize);
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E2202);
+    std.panic.assert(errors[0usize].message.as_str().contains("expected 3, found 2"));
+    let span = errors[0usize].primary.*;
+    std.panic.assert_eq(text.slice(span.start.as(u64), span.end().as(u64)), "[1u32, 2u32]");
+}

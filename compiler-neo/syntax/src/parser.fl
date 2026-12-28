@@ -56,6 +56,7 @@ pub fn parse_file(
     tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
     .config: ParseConfig = ParseConfig.default_config(),
+    .lexical_errors_reported: bool = false,
 ) -> #emit_diag !DecideAllocErr(allocator) AstTree<map, file, .A = A, .allocator = allocator>
 where
     quote map: *SourceMap,
@@ -81,6 +82,7 @@ where
             and system(),
 {
     var cursor = Cursor<map, file, A, allocator>.new(config);
+    cursor.lexical_errors_reported = lexical_errors_reported;
     deliver_alloc<allocator>(cursor.load(tokens))!;
     deliver_alloc<allocator>(cursor.complete())!;
     deliver_alloc<allocator>(cursor.intern_keywords(strings))!;

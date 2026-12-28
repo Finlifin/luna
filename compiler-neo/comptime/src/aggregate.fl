@@ -121,7 +121,7 @@ impl:aggregate Vm {
                 }
             }
 
-            return self.arena.aggregate(kind, i.ty, u32.MAX, values.as_slice());
+            return self.arena.aggregate_owned(kind, i.ty, u32.MAX, values);
         }
         if op == 18u8 {
             let value = self.get(f, i.x)!;
@@ -139,7 +139,7 @@ impl:aggregate Vm {
 
         let values = self.arguments(f, tail)!;
         let variant = if kind == ArenaObjKind.ENUM { i.y } else { u32.MAX }
-        self.arena.aggregate(kind, i.ty, variant, values.as_slice())
+        self.arena.aggregate_owned(kind, i.ty, variant, values)
     }
 }
 

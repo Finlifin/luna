@@ -1005,7 +1005,7 @@ impl:reflection Vm {
 
         let mut_value = if local {
             let captures = self.arguments(f, tail.as_slice())!;
-            self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, captures.as_slice())!
+            self.arena.aggregate_owned(ArenaObjKind.LIST, i.ty, u32.MAX, captures)!
         } else {
             self.get(f, i.y)!
         }

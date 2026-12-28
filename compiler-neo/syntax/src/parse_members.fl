@@ -5,7 +5,7 @@
 -}
 use ast.{AstTag, Header}
 use cursor.Cursor;
-use luna_base.{Visibility, diag_codes}
+use luna_base.{DiagSpan, Visibility, diag_codes}
 use luna_lex.TokenKind;
 use parse_expr.is_member_keyword;
 use parser.ParseCheckpoint;
@@ -21,14 +21,24 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn members(*self, scope: AstTag) -> !AllocErr void {
+    fn members(*self, scope: AstTag, .recover_body: bool = false) -> !AllocErr void {
         let entered = self.enter()!;
         return while not entered;
-        if self.peek() != TokenKind.punct_lbrace {
-            self.leave();
-            return self.require(.punct_lbrace);
+        if not self.eat(.punct_lbrace) {
+            if not recover_body or not (self.peek() matches .kw_var or .kw_let) {
+                self.leave();
+                return self.require(.punct_lbrace);
+            }
+            let at = self.at(self.pos.* - 1usize).end();
+            self.advice(
+                diag_codes.E2001,
+                DiagSpan.new(file, at, 0u32),
+                "expected '{' to open the control-flow body",
+                "Insert '{' after the condition or iterable.",
+                " {",
+                .tentative = true,
+            )!;
         }
-        self.bump();
         let templates = self.template_history.len();
         while self.peek() != TokenKind.punct_rbrace and self.peek() != TokenKind.eof {
             let before = self.pos.*;
@@ -42,6 +52,19 @@ where
 
     fn element(*self, scope: AstTag) -> !AllocErr void {
         let cp = self.mark();
+        if scope == AstTag.file_scope and (self.peek() matches .punct_rbrace or .punct_rbracket or .punct_rparen) {
+            self.advice(
+                diag_codes.E2003, self.site(self.pos.*),
+                "closing delimiter has no matching opener",
+                "Remove the extra closing delimiter or provide its opener.",
+                "", .tentative = true,
+            )!;
+            self.bump();
+            return self.finish(cp, .invalid);
+        }
+        if (self.peek() matches .sep_slash or .punct_slash) and (self.foreign_comment()!) {
+            return self.finish(cp, .invalid);
+        }
         self.attrs()!;
         let vis = when {
             self.eat(.kw_pub) => Visibility.public,
@@ -80,7 +103,9 @@ where
             .item_effect_enum => self.effect_variant(cp)!,
             .item_struct or .item_union
                 if self.peek() == TokenKind.ident
-                    and self.ahead(1usize) == TokenKind.punct_colon => self.field(cp, vis, scope)!,
+                    and (self.ahead(1usize) == TokenKind.punct_colon
+                        or (self.ahead(1usize) == TokenKind.ident
+                            and (self.ahead(2usize) matches .punct_comma or .punct_rbrace))) => self.field(cp, vis, scope)!,
             _ => return self.statement(cp, false),
         }
         self.comma(cp.first_token.index(), .punct_rbrace)
@@ -89,7 +114,9 @@ where
     fn field(*self, cp: ParseCheckpoint, vis: Visibility, scope: AstTag) -> !AllocErr void {
         let focus = self.tok();
         let key = self.name()!;
-        self.require(.punct_colon)!;
+        if not self.eat(.punct_colon) {
+            self.separator("expected ':' between a field name and its type", ":")!;
+        }
         self.expr(0u8, .unrestricted)!;
         if self.eat(.punct_eq) {
             self.expr(0u8, .unrestricted)!;

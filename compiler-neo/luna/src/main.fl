@@ -90,14 +90,16 @@ fn dispatch(args: *Arguments) -> i32 {
             or .inspect_cmd(_)
             or .dump_cmd(_)
             or .eval_cmd(_);
-    common
-        .show(
-            result,
-            plan.opts,
-            args.parsed.command_name(1usize).unwrap(),
-            started,
-            .payload_envelope = envelope,
-        )
+    let target = if args.value("diagnostic-order") is order? do {
+        order == "target"
+    } else {
+        plan.opts.format matches .text or .concise
+    }
+    common.show(
+        result, plan.opts, args.parsed.command_name(1usize).unwrap(), started,
+        .payload_envelope = envelope, .target_first = target, .focus = args.value("diagnostic-focus"),
+        .focus_line = args.number("diagnostic-line"),
+    )
 }
 
 fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {

@@ -73,6 +73,18 @@ where
                 continue;
             }
 
+            -- A doubled pipe after a comparison belongs to the outer
+            -- disjunction. Do not parse the first pipe as a stronger infix
+            -- while returning through the right operand.
+            if
+                self.peek() == TokenKind.punct_pipe
+                    and self.ahead(1usize) == TokenKind.punct_pipe
+                    and self.adjacent()
+                    and (floor > 20u8 or boundary == ParseBoundary.stop_before_pipe)
+            {
+                break;
+            }
+
             if (self.foreign_operator(floor)!) {
                 let bp = (self.peek() == TokenKind.punct_amp).select(30u8, 20u8);
                 self.infix(cp, self.peek(), bp, boundary)!;
@@ -80,6 +92,28 @@ where
             }
 
             let op = self.peek();
+            if
+                op == TokenKind.punct_lt
+                    and boundary == ParseBoundary.stop_before_outer_block
+                    and self.missing_closer(.punct_gt, .require_body = true)
+            {
+                break while floor > 40u8;
+                let site = self.site(self.pos.*);
+                let left = self.at(self.pos.* - 1usize).end() == site.start;
+                let right = self.at(self.pos.* + 1usize).start == site.end();
+                let edit = std.fmt.format("{}<{}", left.select(" ", ""), right.select(" ", ""));
+                self
+                    .advice(
+                        diag_codes.E2005,
+                        site,
+                        "unclosed type arguments or unspaced comparison",
+                        "For a comparison, put spaces around '<'. For type arguments, add the closing '>'.",
+                        edit.as_str(),
+                        .tentative = true,
+                    )!;
+                self.infix(cp, op, 40u8, boundary)!;
+                continue;
+            }
             let bp = self.precedence(op, boundary);
             break while bp == 0u8 or bp < floor;
 
@@ -264,7 +298,7 @@ where
                 self.finish(cp, tag, .focus = cp.first_token)
             },
 
-            .punct_lparen or .punct_lbracket => self.collection(),
+            .punct_lparen or .punct_lbracket => self.collection(.qualifier = b == ParseBoundary.qualifier_operand),
             .punct_lbrace if self.double_brace(.punct_lbrace) => self.token_buffer(),
             .punct_lbrace => self.collection(),
             .punct_pipe => self.closure(b),

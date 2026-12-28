@@ -35,8 +35,11 @@ impl Display for BodyIrDisplay<.A = A, .allocator = alloc> where A :- Allocator,
 
 struct Print where A :- Allocator, quote alloc: lift *A {
     docs: Docs<.A = A, .allocator = alloc>,
-    sections: Vec<Doc, .A = A, .allocator = alloc>,
-    items: Vec<Doc, .A = A, .allocator = alloc>,
+    sections: Doc,
+    items: Doc,
+    space: Doc,
+    open: Doc,
+    close: Doc,
     line: String<.A = A, .allocator = alloc>,
     body: *BodyIr<.A = A, .allocator = alloc>,
     terms: HashMap<u32, u32, .A = A, .allocator = alloc>,
@@ -84,20 +87,33 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn begin(*self, name: str) -> !DecideAllocErr(alloc) void {
-        self.items.clear();
-        self.items.push(self.docs.text(name)!)!;
+        self.items.* = self.docs.text(name)!;
+    }
+
+    -- Fold handles as they arrive. Docs may grow during concat, so keep
+    -- only Doc values, never a live slice alongside the mutable arena.
+    fn append(*self, left: Doc, right: Doc) -> !DecideAllocErr(alloc) Doc {
+        let prefix = self.docs.concat(left, self.space.*)!;
+        self.docs.concat(prefix, right)
+    }
+
+    fn group(*self, joined: Doc) -> !DecideAllocErr(alloc) Doc {
+        let body = self.docs.align(joined)!;
+        let start = self.docs.concat(self.open.*, body)!;
+        let all = self.docs.concat(start, self.close.*)!;
+        self.docs.group(all)
     }
 
     fn flush(*self) -> !DecideAllocErr(alloc) void {
         self.line.push_str(")")!;
         let item = self.docs.text(self.line.as_str())!;
-        self.items.push(item)!;
+        self.items.* = self.append(self.items.*, item)!;
         self.line.clear();
     }
 
     fn finish(*self) -> !DecideAllocErr(alloc) void {
-        let section = self.docs.sexpr(self.items.as_slice())!;
-        self.sections.push(section)!;
+        let section = self.group(self.items.*)!;
+        self.sections.* = self.append(self.sections.*, section)!;
     }
 
     -- S-expression heads are unquoted static atoms. Append the name
@@ -121,8 +137,6 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let param_count = body.param_count.*;
         let env_param_count = body.env_param_count.*;
         let c = body.contracts.*;
-        self.sections.push(self.docs.text("body-ir")!)!;
-        self.begin("header")!;
         format_into(self.line, "(owner {}", owner_raw)!;
         self.flush()!;
         format_into(self.line, "(root {}", expr_id(root_id))!;
@@ -572,7 +586,8 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             let word = self.number(raw, tags[offset + i].*)!;
             format_into(self.line, "{}", word)!;
-            self.items.push(self.docs.text(self.line.as_str())!)!;
+            let item = self.docs.text(self.line.as_str())!;
+            self.items.* = self.append(self.items.*, item)!;
             self.line.clear();
         }
         self.finish()
@@ -590,10 +605,14 @@ where
     P :- Allocator,
     quote pa: lift *P,
 {
+    var docs = Docs<.A = A, .allocator = alloc>.new();
+    let sections = docs.text("body-ir")!;
+    let items = docs.text("header")!;
+    let space = docs.line()!;
+    let open = docs.text("(")!;
+    let close = docs.text(")")!;
     var printer = Print<A, alloc> {
-        docs: Docs<.A = A, .allocator = alloc>.new(),
-        sections: Vec<Doc, .A = A, .allocator = alloc>.new(),
-        items: Vec<Doc, .A = A, .allocator = alloc>.new(),
+        docs, sections, items, space, open, close,
         line: String<.A = A, .allocator = alloc>.new(),
         body: body,
         terms: HashMap<u32, u32, .A = A, .allocator = alloc>.new(),
@@ -606,7 +625,7 @@ where
     let tags = luna_base.deliver_domain_alloc<alloc>(BodyErr, body.extra_tags())!;
     printer.words("extra", false, tags.as_slice(), 0usize)!;
     printer.words("pat-extra", true, tags.as_slice(), body.extra_slice().len())!;
-    let all = printer.docs.sexpr(printer.sections.as_slice())!;
+    let all = printer.group(printer.sections)!;
     let result = printer.docs.render(all, width)!;
     BodyIrDisplay<.A = A, .allocator = alloc> { text: result }
 }

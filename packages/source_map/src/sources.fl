@@ -45,6 +45,14 @@ pub enum LineBreaks {
 
 derive Clone, Copy, Eq, Debug for LineBreaks;
 
+-- Keep scalar positions distinct from the UTF-16 editor protocol.
+pub struct ScalarPosition {
+    pub line: usize,
+    pub column: usize,
+}
+
+derive Clone, Copy, Eq, Debug for ScalarPosition;
+
 pub struct Position {
     line: usize,
     column: usize,
@@ -779,6 +787,22 @@ where
         }
         return null while units != position.column;
         byte
+    }
+
+    -- Coordinates of an editing boundary, in zero-based Unicode scalars.
+    -- The renderer intentionally omits a final empty line. An insertion
+    -- after its terminator still belongs to the next logical line.
+    pub fn byte_to_scalar_position(*self, id: FileId, byte: usize) -> ?ScalarPosition {
+        let index? = self.byte_line_index(id, byte) else { return null; }
+        let row? = self.line(id, index) else { return null; }
+        if byte == row.byte_end and row.byte_start < byte {
+            let content? = self.line_content(id, index) else { return null; }
+            if content.len() < byte - row.byte_start {
+                return ScalarPosition { line: index + 1usize, column: 0usize }
+            }
+        }
+        let scalar? = self.byte_to_char(id, byte) else { return null; }
+        ScalarPosition { line: index, column: scalar - row.char_start }
     }
 
     pub fn byte_to_utf16(*self, id: FileId, byte: usize) -> ?Position {

@@ -63,6 +63,7 @@ where
             .punct_dot if self.ahead(1usize) == TokenKind.punct_dot => 36u8,
             .punct_bang or .punct_question => 40u8,
             .punct_lbrace if b == ParseBoundary.stop_before_outer_block => 0u8,
+            .punct_lbrace if b == ParseBoundary.stop_before_do and self.missing_closer(.kw_do) => 0u8,
             .punct_lparen or .punct_lbrace or .punct_lt => 80u8,
             .punct_dot => 90u8,
             _ => 0u8,
@@ -145,6 +146,14 @@ where
                 }
 
                 self.finish(cp, tag)
+            },
+            _ if self.ahead(1usize) == TokenKind.punct_eq
+                    and (self.prev() matches .kw_let or .kw_var or .kw_const)
+                    and luna_lex.lookup_keyword(self.text()).is_some() => {
+                let msg = std.fmt.format("'{}' is a keyword, expected a binding name or pattern", self.text());
+                self.complain(msg.as_str())!;
+                self.bump();
+                self.finish(cp, .invalid)
             },
             _ => self.invalid_node("expected a pattern"),
         }

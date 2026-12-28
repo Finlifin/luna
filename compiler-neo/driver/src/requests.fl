@@ -139,6 +139,7 @@ pub struct SessionOptions {
     pub jobs: u16,
     pub format: OutputFormat,
     pub max_diagnostics: usize = usize.MAX,
+    pub errors_first: bool = false,
     pub no_ansi: bool = false,
     pub quiet: bool = false,
     pub feature_enable_mask: u32 = 0u32,
@@ -225,6 +226,62 @@ pub struct ProjectionArtifact {
     pub content: String,
 }
 
+-- A prerequisite barrier is evidence that the ordinary body pass did
+-- not run. Absence of this evidence makes no claim about coverage.
+pub enum BodyBarrier {
+    implementation_heads,
+    signatures,
+    layouts,
+    initializers,
+    contracts,
+    exits,
+}
+
+derive Clone, Copy, Eq, Debug for BodyBarrier;
+
+impl BodyBarrier {
+    pub fn description(self) -> str =
+        self match {
+            .implementation_heads => "implementation checks",
+            .signatures => "declaration signatures",
+            .layouts => "type layouts",
+            .initializers => "constant and generator initialization",
+            .contracts => "function contracts",
+            .exits => "exit checks",
+        }
+}
+
+pub struct AnalysisProgress {
+    -- Physical files captured for the selected package. Empty for a
+    -- workspace with multiple roots or a response without a project.
+    pub target_start: usize = 0usize,
+    pub target_end: usize = 0usize,
+    pub recovery_attempted: usize = 0usize,
+    pub recovery_blocked: usize = 0usize,
+    pub blocked_at: ?BodyBarrier = null,
+    pub entry: ?source_map.FileId = null,
+}
+
+derive Clone, Copy for AnalysisProgress;
+
+impl AnalysisProgress {
+    fn reset(*self) {
+        self.blocked_at.* = null;
+        self.recovery_attempted.* = 0usize;
+        self.recovery_blocked.* = 0usize;
+    }
+
+    fn recovery_summary(*self, out: *String) {
+        if self.recovery_attempted.* != 0usize or self.recovery_blocked.* != 0usize {
+            std.fmt.format_into(
+                out,
+                " Partial diagnostics only. Bodies examined: {}. Blocked by failed initializers: {}.",
+                self.recovery_attempted.*, self.recovery_blocked.*,
+            );
+        }
+    }
+}
+
 pub struct DriverResponse
 where
     .A: Type = DefaultAllocator,
@@ -232,6 +289,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub exit_code: i32,
+    pub analysis: AnalysisProgress = AnalysisProgress {},
     pub payload: String<.A = A, .allocator = allocator>,
     pub sources: SourceMap,
     pub diagnostics: Vec<CompilerDiag, .A = A, .allocator = allocator>,

@@ -36,6 +36,7 @@ use std.prelude.*;
 use vfs_kit.Vfs;
 
 struct Project {
+    analysis: requests.AnalysisProgress = requests.AnalysisProgress {},
     build_mode: luna_base.BuildMode,
     target_features: ?luna_target_x86_64.IsaFeatureMask,
     primary: PackageId,
@@ -1185,7 +1186,13 @@ where
         feed(hash.ref, map.text(FileId.from_raw(i.as(u32)).unwrap()).unwrap());
     }
 
+    let single_target = roots.is_empty() or (roots.len() == 1usize and roots.get(0usize) == graph.packages[graph.primary_index].id.*);
     Project {
+        analysis: requests.AnalysisProgress {
+            entry: inputs[graph.primary_index].entry.*,
+            target_start: primary_start,
+            target_end: if single_target { primary_end } else { primary_start },
+        },
         build_mode: opts.build_mode,
         target_features: mask,
         configuration: configuration,

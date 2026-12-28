@@ -41,6 +41,27 @@ impl Dependee {
     }
 }
 
+enum Changes {
+    slice(Slice<Observation>),
+    batch(*Vec<Observation>),
+}
+
+impl Changes {
+    spec fn buffer(*self) -> MemoryView {
+        self match {
+            .slice(data) => data.*,
+            .batch(owner) => owner.*.buffer(),
+        }
+    }
+
+    fn view(*self) -> &self.buffer() Slice<Observation> {
+        self match {
+            .slice(data) => data.*,
+            .batch(owner) => owner.*.as_slice(),
+        }
+    }
+}
+
 pub struct Observation {
     pub dependee: Dependee,
     pub digest: Digest128,
@@ -445,6 +466,26 @@ impl DepGraph {
         requires separated(changed_inputs, self.state_view()),
         outcomes modify(self) and kill(self.state_view()) and read(changed_inputs) and io_effect(),
     {
+        let changes = Changes.slice(changed_inputs);
+        self.verify_changes(unit, changes.ref)
+    }
+
+    -- The resident driver holds a separately owned observation batch
+    -- while graph propagation may replace several backing allocations.
+    pub fn verify_batch(*self, unit: AnalUnit, batch: *Vec<Observation>) -> bool
+    where
+        requires separated(batch, self) and separated(batch.buffer(), self.state_view()),
+        outcomes modify(self) and kill(self.state_view()) and read(batch, batch.buffer()) and io_effect(),
+    {
+        self.verify_changes(unit, Changes.batch(batch).ref)
+    }
+
+    fn verify_changes(*self, unit: AnalUnit, changes: *Changes) -> bool
+    where
+        requires separated(changes, self) and separated(changes.buffer(), self.state_view()),
+        outcomes modify(self) and kill(self.state_view()) and read(changes, changes.buffer()) and io_effect(),
+    {
+        let changed_inputs = changes.view();
         let guard = self.lock.write();
         self.flush_pending_locked();
         for i in 0usize..changed_inputs.len() {

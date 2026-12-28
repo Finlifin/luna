@@ -688,9 +688,17 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 and self.kind(self.child(n, end - 1usize)!) == .block_expr
         {
             end -= 1usize;
-            otherwise = self.check(self.child(n, end)!, null)!;
-            return error ElabErr.TypeMismatch while self.value_type(otherwise.unwrap()).core
-                != TermId.ty_noreturn;
+            let failure = self.child(n, end)!;
+            otherwise = self.check(failure, null)!;
+            if self.value_type(otherwise.unwrap()).core != TermId.ty_noreturn {
+                return error self.reject(
+                    .TypeMismatch,
+                    luna_base.diag_codes.E2202,
+                    "the `else` branch of a refutable binding must not fall through",
+                    .at = self.input.*.span(failure),
+                    .hint = "leave this path with a control transfer, or use `match` to handle both outcomes",
+                );
+            }
         }
 
         return error ElabErr.InvalidDeclaration while end < 2usize or end > 3usize;

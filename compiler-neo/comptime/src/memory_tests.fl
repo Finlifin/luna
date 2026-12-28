@@ -146,9 +146,9 @@ test arena_compact_reclaims_dead_lists_and_preserves_snapshots {
     var current = snapshot;
 
     for step in 0usize..80usize {
-        var next_elems = Vec<ComptimeVal>.with_capacity(8usize);
+        var next_elems = Array<ComptimeVal, 8usize>.from_repeat(ComptimeVal.UNIT);
         for k in 0usize..8usize {
-            next_elems.push(arena.signed((step * 8usize + k).as(i64), TermId.ty_i64).unwrap());
+            next_elems[k].* = arena.signed((step * 8usize + k).as(i64), TermId.ty_i64).unwrap();
         }
         let built = arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, next_elems.as_slice());
         current = built! {
@@ -311,4 +311,28 @@ test gc_list_concat_loop_stays_within_tight_arena_budget_in_both_tiers {
         engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
     std.panic.assert_eq(pool.data_of(out1.unwrap()), 196u32);
+}
+
+test owned_aggregate_reuses_rows_and_matches_borrowed_budget {
+    var arena = ComptimeArena.new();
+    let prior = [ComptimeVal.TRUE, ComptimeVal.FALSE];
+    let _ = arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, prior.as_slice()).unwrap();
+    let cost = arena.live_bytes;
+    arena.reset();
+
+    var values = Vec<ComptimeVal>.new();
+    values.push(ComptimeVal.FALSE);
+    values.push(ComptimeVal.TRUE);
+    let id = arena.aggregate_owned(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, values).unwrap();
+    std.panic.assert_eq(arena.live_bytes, cost);
+    std.panic.assert_eq(arena.field(id, 0usize).unwrap(), ComptimeVal.FALSE);
+    std.panic.assert_eq(arena.field(id, 1usize).unwrap(), ComptimeVal.TRUE);
+
+    var small = ComptimeArena.new(.limit = cost - 1usize);
+    var too_many = Vec<ComptimeVal>.new();
+    too_many.push(ComptimeVal.FALSE);
+    too_many.push(ComptimeVal.TRUE);
+    let result = small.aggregate_owned(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, too_many);
+    std.panic.assert(result matches error ComptimeErr.ArenaBudgetExhausted);
+    std.panic.assert_eq(small.live_bytes, 0usize);
 }

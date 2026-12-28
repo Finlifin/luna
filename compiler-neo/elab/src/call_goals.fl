@@ -585,7 +585,6 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue;
             }
 
-            let mark = self.issues.len();
             let old = self.result_context.*;
             self.result_context.* = false;
 
@@ -645,13 +644,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.default_params.truncate(default_mark);
             self.staging.* = previous;
             self.result_context.* = old;
-            let value = result! {
-                err => {
-                    self.parameter_label(default_owner, a.index, expected, mark);
-
-                    return error err;
-                },
-            }
+            let value = result!;
 
             if expected.is_none() {
                 -- Infer the value type, keeping the original expression

@@ -326,7 +326,27 @@ impl OriginScope {
     }
 }
 
+-- A failed direct bound can expose the actual subject. Compound
+-- propositions retain the whole source condition, since failure of one
+-- branch alone says nothing about disjunction or negation.
+struct TraitBound {
+    actual: TypeRef,
+    iface: DeclId,
+}
+
+derive Clone, Copy for TraitBound;
+
+struct Unsatisfied {
+    owner: DeclId,
+    span: luna_base.DiagSpan,
+    bound: ?TraitBound,
+}
+
+derive Clone, Copy for Unsatisfied;
+
 struct Requirements where quote fc: *Fcu {
+    checking: ?HirNodeId = null,
+    bound: ?TraitBound = null,
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
     u: *UnitElab,
@@ -427,7 +447,12 @@ impl Requirements<fc> where quote fc: *Fcu {
                 iface,
                 args.as_slice(),
                 infra_contracts.trait_phase(fc, iface, self.phase.*),
-            )
+            )! {
+            err => {
+                self.bound.* = TraitBound { actual: actual, iface: iface }
+                return error err;
+            },
+        }
     }
 
     fn clause(*self, id: HirNodeId, depth: u32) -> !ElabErr void {
@@ -638,8 +663,9 @@ impl Requirements<fc> where quote fc: *Fcu {
                 continue while has(n.flags, 1u16) and not self.binder.*.nominal_slots();
                 if has(n.flags, 1024u16) {
                     return error ElabErr.InvalidCall while index >= self.inputs.len();
-                    let subject =
-                        self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
+                    let subject = self.binder.*.formal_term(index.as(u32), self.binder.*.domain_sort(edge, n))!;
+                    self.checking.* = edge;
+                    self.bound.* = null;
                     self.satisfy(subject, self.binder.*.child(edge, 0usize)!, 0u32)!;
                 }
                 index += 1usize;
@@ -647,7 +673,10 @@ impl Requirements<fc> where quote fc: *Fcu {
             }
             continue while not (n.element matches .clause(.requires_clause));
             for j in 0usize..n.children.len_usize() {
-                self.discharge(self.binder.*.child(edge, j)!)!;
+                let goal = self.binder.*.child(edge, j)!;
+                self.checking.* = goal;
+                self.bound.* = null;
+                self.discharge(goal)!;
             }
         }
     }
@@ -1050,7 +1079,7 @@ struct CallRequirements where quote fc: *Fcu {
 }
 
 impl CallRequirements<fc> where quote fc: *Fcu {
-    fn check(*self, pt: *PerThread<fc>, u: *UnitElab, d: DeclId) -> !ElabErr void {
+    fn check(*self, pt: *PerThread<fc>, u: *UnitElab, d: DeclId, failure: *?Unsatisfied) -> !ElabErr void {
         -- Check both halves of witness dispatch. An implementation cannot
         -- erase a type requirement declared by the trait method.
         let targets = [d, self.invoke.contract.*.unwrap_or(d)];
@@ -1101,7 +1130,21 @@ impl CallRequirements<fc> where quote fc: *Fcu {
                 phase: phase,
             }
 
-            req.check(owner.node)!;
+            req.check(owner.node)! {
+                err => {
+                    if err == ElabErr.TypeMismatch {
+                        if req.checking is site? do {
+                            let direct = (current.hir.element(site) matches .clause(.clause_parameter)?)
+                                or infra_contracts.op<fc>(current, site) == ":-";
+                            failure.* = Unsatisfied {
+                                owner: id, span: current.span(site),
+                                bound: if direct { req.bound } else { null },
+                            }
+                        }
+                    }
+                    return error err;
+                },
+            }
         }
     }
 }
@@ -1115,10 +1158,11 @@ fn call(
     metas: Slice<luna_pool.InferTermId>,
     quotes: luna_pool.RuntimeEnvId,
     args: Slice<calls.Argument>,
+    failure: *?Unsatisfied,
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
-    outcomes fcu_elab_outcomes(fc) and modify(pt, u) and read(metas, args),
+    outcomes fcu_elab_outcomes(fc) and modify(pt, u, failure) and read(metas, args),
 {
     var check = CallRequirements<
         fc> {
@@ -1128,7 +1172,7 @@ where
         quotes: quotes,
         args: args,
     }
-    check.ref.check(pt, u, d)
+    check.ref.check(pt, u, d, failure)
 }
 
 -- Mirror Binder.formal's numbering. A value parameter still occupies a

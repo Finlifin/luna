@@ -396,10 +396,10 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "unterminated_comment",
         title: "Unterminated block comment",
-        summary: "A block comment `/* ...` reached EOF without a matching `*/`.",
-        details: "Flurry block comments nest, so every opening `/*` must have a matching closing `*/`.",
-        bad_example: Some("/* unfinished comment\nfn main() {}"),
-        good_example: Some("/* finished comment */\nfn main() {}"),
+        summary: "A block comment reached the end of the file without its closing `-}`.",
+        details: "Block comments nest. Pair each opening `{-` with a closing `-}`. Check where the comment should end before adding a delimiter.",
+        bad_example: Some("{- unfinished comment\nfn run() {}"),
+        good_example: Some("{- finished comment -}\nfn run() {}"),
         related: &["E1004"],
     },
     ExplainEntry {
@@ -518,8 +518,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Unexpected token",
         summary: "The parser expected a different token at this position.",
         details: "Check for missing punctuation, mismatched keywords, or an incomplete declaration before the reported span.",
-        bad_example: Some("fn add(a: i32 b: i32) -> i32 { a + b }"),
-        good_example: Some("fn add(a: i32, b: i32) -> i32 { a + b }"),
+        bad_example: Some("fn add(a: i32, b: i32) -> i32 { let sum a + b; sum }"),
+        good_example: Some("fn add(a: i32, b: i32) -> i32 { let sum = a + b; sum }"),
         related: &["E2002", "E2003", "E2004"],
     },
     ExplainEntry {
@@ -568,10 +568,10 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "separated_operator",
         title: "Separated binary operator requires surrounding spaces",
-        summary: "Shift and separated operators such as `<<` and `>>` must be separated by whitespace from their operands.",
-        details: "Flurry requires spaces around `<<` and `>>` to keep generic/type-application angle brackets unambiguous.",
-        bad_example: Some("fn shift(x: u32) -> u32 { x<<2 }"),
-        good_example: Some("fn shift(x: u32) -> u32 { x << 2 }"),
+        summary: "A binary operator such as `+` needs whitespace on both sides.",
+        details: "Separate the operator from both operands. Spaces around angle brackets also distinguish comparisons from type arguments.",
+        bad_example: Some("fn add(x: u32) -> u32 { x+2u32 }"),
+        good_example: Some("fn add(x: u32) -> u32 { x + 2u32 }"),
         related: &["E1010", "E2006"],
     },
     ExplainEntry {
@@ -590,12 +590,8 @@ const CATALOG: &[ExplainEntry] = &[
             - Address-of is postfix `value.ref`, deref is `ptr.*`, mutable receiver is `*self` (not `&value`, `&mut self`).\n\
             - Generic parameters live in `where` clauses (`fn id(x: T) -> T where T: Type`), not `fn id<T>(...)`.\n\
             - Return types use `->` (not `:`), and ABI attributes use `^attrs.abi(...)` (not `extern fn`).",
-        bad_example: Some(
-            "use std::mem;\nfn inc(&mut self) {\n    let mut n = 0;\n    if a && !b { n = n + 1; }\n}",
-        ),
-        good_example: Some(
-            "use std.mem;\nfn inc(*self) {\n    var n = 0;\n    if a and not b { n = n + 1; }\n}",
-        ),
+        bad_example: Some("fn both(a: bool, b: bool) -> bool { a && b }"),
+        good_example: Some("fn both(a: bool, b: bool) -> bool { a and b }"),
         related: &["E2005", "E2261", "E4005"],
     },
     ExplainEntry {
@@ -936,10 +932,10 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "module_not_found",
         title: "Module not found",
-        summary: "A module referenced in a `use` or qualified dot-path does not exist.",
-        details: "Verify the file layout and package dependencies in `package.fl`. Remember paths use `.` (`std.mem`), never `::`.",
-        bad_example: Some("use std.nonexistent;"),
-        good_example: Some("use std.mem;"),
+        summary: "A declared module has no corresponding file or inline body.",
+        details: "For `mod tools;`, check the module path and file name. Define the module inline if it belongs in the same file.",
+        bad_example: Some("mod tools;"),
+        good_example: Some("mod tools {}"),
         related: &["E4008", "E4014"],
     },
     ExplainEntry {
@@ -977,8 +973,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Unresolved identifier",
         summary: "Cannot find the referenced name in the current scope chain.",
         details: "Check spelling, imports, and whether `std.prelude` needs an explicit `use std.prelude.*;` (unlike `builtin`/`meta`/`attrs`/`build`/`verification`, `std.prelude` is NOT auto-imported). Also note Flurry has no `Option` or `Result` types — use `?T` and `!E T`.",
-        bad_example: Some("fn main() {\n    let v: Vec<i32> = Vec.new();\n}"),
-        good_example: Some("use std.prelude.*;\nfn main() {\n    var v = Vec<i32>.new();\n}"),
+        bad_example: Some("fn count(items: u32) -> u32 { itmes }"),
+        good_example: Some("fn count(items: u32) -> u32 { items }"),
         related: &["E4008", "E6002"],
     },
     ExplainEntry {
@@ -1016,8 +1012,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Cannot resolve import path segment",
         summary: "A segment inside a `use a.b.c;` import path does not exist in its parent module.",
         details: "Verify the exported name in the upstream module (use `luna outline <path>` to inspect public APIs).",
-        bad_example: Some("use std.mem.GLOBAL;"),
-        good_example: Some("use std.mem.DefaultAllocator;"),
+        bad_example: Some("mod tools { pub fn read() {} }\nuse tools.raed;"),
+        good_example: Some("mod tools { pub fn read() {} }\nuse tools.read;"),
         related: &["E4002", "E4005", "E4012"],
     },
     ExplainEntry {
@@ -1107,8 +1103,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Public wildcard re-export (`pub use ...*`) is forbidden",
         summary: "Flurry prohibits `pub use Path.*;` to preserve incremental compilation locality.",
         details: "Re-export items explicitly (`pub use Path.{A, B};`) or keep wildcard imports private (`use Path.*;`).",
-        bad_example: Some("pub use inner.*;"),
-        good_example: Some("pub use inner.{Foo, Bar};"),
+        bad_example: Some("mod inner { pub fn read() {} }\npub use inner.*;"),
+        good_example: Some("mod inner { pub fn read() {} }\npub use inner.read;"),
         related: &["E4011"],
     },
     // =========================================================================
@@ -1297,8 +1293,12 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Type mismatch / normal-form head identity",
         summary: "Expected and actual types do not unify, or a normal-form head type was assumed equal to its body.",
         details: "Flurry normal-form heads do NOT unfold for type equality: a `pure comptime fn Identity<T> -> Type` preserves its normal-form head, so `Identity<T>` is distinct from `T` (unlike a `typealias`). Check implicit coercions, explicit type annotations, and whether a `typealias` vs nominal/normal-form head was intended.",
-        bad_example: Some("let x: u32 = true;"),
-        good_example: Some("let x: u32 = 1;"),
+        bad_example: Some(
+            "pure comptime fn Identity<T> -> Type { T }\nfn keep(x: Identity<u32>) -> u32 { x }",
+        ),
+        good_example: Some(
+            "pure comptime fn Identity<T> -> Type { T }\nfn keep(x: Identity<u32>) -> Identity<u32> { x }",
+        ),
         related: &["E2202", "E6002", "E6004"],
     },
     ExplainEntry {
@@ -1310,8 +1310,12 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Error-qualified (`!E T`) and optional (`?T`) type rules",
         summary: "Flurry has NO `Option` or `Result` enums; use native `?T` optionals and `!E T` error rows.",
         details: "Error types must be `PascalCase` ending in `Err` (e.g. `IoErr`, `AllocErr`) with `PascalCase` variants. Handle errors with `!` propagation or `! { ... }` handlers (never `# { ... }`, which is for algebraic effects). Allocation APIs using `std.mem.DecideAllocErr(allocator)` erase `AllocErr` (`![] T == T`) for `std.mem.DefaultAllocator.default` (aborting on OOM via `deliver_alloc`) and preserve `![AllocErr]` for custom allocators.",
-        bad_example: Some("fn parse(s: str) -> Result<i32, ParseErr> { ... }"),
-        good_example: Some("fn parse(s: str) -> !ParseErr i32 { ... }"),
+        bad_example: Some(
+            "enum ParseErr { Invalid }\nfn parse() -> !ParseErr i32 { error ParseErr.Invalid }\nfn read() -> i32 { parse() }",
+        ),
+        good_example: Some(
+            "enum ParseErr { Invalid }\nfn parse() -> !ParseErr i32 { error ParseErr.Invalid }\nfn read() -> !ParseErr i32 { parse() }",
+        ),
         related: &["E2240", "E2241", "E2242", "E2245", "E6004"],
     },
     ExplainEntry {
@@ -1321,10 +1325,14 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "comptime_value_ref",
         title: "Comptime value-reference semantics (no comptime pointers)",
-        summary: "Comptime code cannot construct or dereference pointers (`*T`, `.ref`, `.*`).",
-        details: "In Flurry, comptime has NO pointers. Comptime methods receive `self` by value-reference semantics (updating the receiver in place inside the comptime VM without `*self`, `.ref`, or `.*`, and without requiring runtime `Copy`/`Clone`).",
-        bad_example: Some("comptime fn bump(*self) { self.*.count += 1; }"),
-        good_example: Some("comptime fn bump(self) { self.count += 1; }"),
+        summary: "A comptime method that updates its receiver needs a mutable binding.",
+        details: "Use `var` when a method updates `self`. Comptime receivers use value-reference semantics. Taking an address with `.ref` is unavailable at comptime.",
+        bad_example: Some(
+            "struct Counter { n: u32 }\npure comptime trait Reset { comptime fn reset(self); }\ncomptime impl Reset for Counter {\n    comptime fn reset(self) { self = Counter { n: 0u32 } }\n}\ncomptime fn clear(seed: T) -> T where T :- Reset {\n    let value = seed;\n    value.reset();\n    value\n}\nconst result = clear(Counter { n: 1u32 });",
+        ),
+        good_example: Some(
+            "struct Counter { n: u32 }\npure comptime trait Reset { comptime fn reset(self); }\ncomptime impl Reset for Counter {\n    comptime fn reset(self) { self = Counter { n: 0u32 } }\n}\ncomptime fn clear(seed: T) -> T where T :- Reset {\n    var value = seed;\n    value.reset();\n    value\n}\nconst result = clear(Counter { n: 1u32 });",
+        ),
         related: &["E2210", "E2268", "E6005"],
     },
     ExplainEntry {
@@ -1416,9 +1424,9 @@ const CATALOG: &[ExplainEntry] = &[
         name: "recursive_infinite_size",
         title: "Recursive type has infinite size",
         summary: "A struct or enum contains itself directly by value without indirection.",
-        details: "Break the cycle with a heap container (`std.boxed.Box<Self>`) or pointer (`*Self`).",
+        details: "Break the recursive layout with indirection, for example by storing a pointer to the next node.",
         bad_example: Some("struct Node { value: i32, next: ?Node }"),
-        good_example: Some("struct Node { value: i32, next: ?std.boxed.Box<Node> }"),
+        good_example: Some("struct Node { value: i32, next: ?*Node }"),
         related: &["E9001"],
     },
     ExplainEntry {
@@ -1495,8 +1503,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Pointer operations cannot execute at comptime",
         summary: "Attempted to take an address (`.ref`), dereference (`.*`), or manipulate a raw pointer in comptime.",
         details: "Flurry comptime intentionally has NO pointer types or operations. Mutate comptime values directly through value-reference `self` parameters.",
-        bad_example: Some("comptime fn bad(x: i32) { let p = x.ref; }"),
-        good_example: Some("comptime fn good(var x: i32) -> i32 { x = x + 1; x }"),
+        bad_example: Some("comptime fn read(x: i32) -> i32 { let p = x.ref; x }"),
+        good_example: Some("comptime fn read(x: i32) -> i32 { x }"),
         related: &["E6003", "E2268"],
     },
     ExplainEntry {
@@ -1560,8 +1568,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "`inline if` / `inline when` condition must be comptime-known",
         summary: "An `inline` branch condition depended on a runtime value.",
         details: "Use a comptime predicate (such as `std.mem.is_default_allocator(allocator)` or a `const`) for `inline if` / `inline when`, or switch to a regular runtime `if` / `when`.",
-        bad_example: Some("fn f(cond: bool) { inline if cond { ... } }"),
-        good_example: Some("fn f(cond: bool) { if cond { ... } }"),
+        bad_example: Some("fn choose(cond: bool) -> u32 { inline if cond { 1u32 } else { 2u32 } }"),
+        good_example: Some("fn choose(cond: bool) -> u32 { if cond { 1u32 } else { 2u32 } }"),
         related: &["E2231", "E6008"],
     },
     ExplainEntry {
@@ -1690,8 +1698,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Integer literal out of range for target type",
         summary: "The numeric value does not fit within the minimum/maximum bounds of the target integer type.",
         details: "Use a wider integer type (e.g. `u16`, `i64`) or adjust the literal value.",
-        bad_example: Some("let x: u8 = 300;"),
-        good_example: Some("let x: u16 = 300;"),
+        bad_example: Some("fn count() -> u8 { 300 }"),
+        good_example: Some("fn count() -> u16 { 300 }"),
         related: &["E1006"],
     },
     ExplainEntry {
@@ -1729,8 +1737,12 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Cannot propagate error `!` or optional `?` into enclosing return type",
         summary: "The enclosing function's return type does not accept the propagated error row or optional `?T`.",
         details: "Add the error type to the enclosing function's `!ErrorRow` return type (or handle it with `! { ... }`), or return `?T` when using `?` propagation.",
-        bad_example: Some("fn f() -> i32 { may_fail()! }"),
-        good_example: Some("fn f() -> !IoErr i32 { may_fail()! }"),
+        bad_example: Some(
+            "enum IoErr { Failed }\nfn may_fail() -> !IoErr i32 { error IoErr.Failed }\nfn read() -> i32 { may_fail()! }",
+        ),
+        good_example: Some(
+            "enum IoErr { Failed }\nfn may_fail() -> !IoErr i32 { error IoErr.Failed }\nfn read() -> !IoErr i32 { may_fail()! }",
+        ),
         related: &["E6002", "E2245"],
     },
     ExplainEntry {
@@ -1781,8 +1793,12 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Unused error-qualified result",
         summary: "An error-qualified `!E T` result cannot be silently discarded.",
         details: "Propagate the error with `!`, handle it with `! { ... }`, or explicitly bind the result.",
-        bad_example: Some("fn run() -> !IoErr void {\n    write_all(buf);\n}"),
-        good_example: Some("fn run() -> !IoErr void {\n    write_all(buf)!;\n}"),
+        bad_example: Some(
+            "enum IoErr { Failed }\nfn write_all() -> !IoErr void { error IoErr.Failed }\nfn run() -> !IoErr void { write_all(); }",
+        ),
+        good_example: Some(
+            "enum IoErr { Failed }\nfn write_all() -> !IoErr void { error IoErr.Failed }\nfn run() -> !IoErr void { write_all()!; }",
+        ),
         related: &["E2241", "E6002"],
     },
     ExplainEntry {
@@ -1898,8 +1914,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Cannot assign to immutable `let` binding",
         summary: "Attempted to reassign a binding declared with `let`.",
         details: "Flurry uses `let` for immutable bindings and `var` for mutable bindings (never `let mut`).",
-        bad_example: Some("let count = 0;\ncount = count + 1;"),
-        good_example: Some("var count = 0;\ncount = count + 1;"),
+        bad_example: Some("fn bump() -> u32 { let count = 0u32; count = count + 1u32; count }"),
+        good_example: Some("fn bump() -> u32 { var count = 0u32; count = count + 1u32; count }"),
         related: &["E2006"],
     },
     ExplainEntry {
@@ -1961,10 +1977,12 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "wrong_argument_count",
         title: "Wrong number of call arguments",
-        summary: "Passed too few or too many positional/named arguments to a callable.",
-        details: "Check the callee signature with `luna query def` or `luna inspect item`.",
-        bad_example: None,
-        good_example: None,
+        summary: "The supplied arguments do not match the callable's parameters.",
+        details: "Match each argument to one parameter. Supply missing required values, use the declared names and check for duplicate or extra arguments.",
+        bad_example: Some("fn add(x: u32, y: u32) -> u32 { x + y }\nfn run() -> u32 { add(1u32) }"),
+        good_example: Some(
+            "fn add(x: u32, y: u32) -> u32 { x + y }\nfn run() -> u32 { add(1u32, 2u32) }",
+        ),
         related: &["E2270"],
     },
     ExplainEntry {
@@ -1987,10 +2005,10 @@ const CATALOG: &[ExplainEntry] = &[
         severity: "error",
         name: "invalid_operator_operand",
         title: "Invalid operand type for operator",
-        summary: "Applied an operator (e.g. unary `-` on an unsigned integer) to an incompatible type.",
-        details: "Convert to a signed type or use a method valid for the operand's type.",
-        bad_example: Some("let x: u32 = 1;\nlet y = -x;"),
-        good_example: Some("let x: i32 = 1;\nlet y = -x;"),
+        summary: "An operator cannot be applied to these operand types.",
+        details: "Check the operation as well as the types. For example, combining two boolean conditions calls for `and` or `or`, depending on the intended test.",
+        bad_example: Some("fn combine(x: bool, y: bool) -> bool { x + y }"),
+        good_example: Some("fn combine(x: bool, y: bool) -> bool { x or y }"),
         related: &["E2202"],
     },
     ExplainEntry {
@@ -2382,8 +2400,8 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Address of stack local escapes function",
         summary: "Returned or stored a pointer (`.ref`) to a local variable that is destroyed when the function returns.",
         details: "Return the value by move, or allocate it via an explicit allocator (`Box` / `Vec`).",
-        bad_example: Some("fn dangling() -> *i32 {\n    let x = 42;\n    x.ref\n}"),
-        good_example: Some("fn value() -> i32 {\n    let x = 42;\n    x\n}"),
+        bad_example: Some("fn dangling() -> *i32 { let x = 42i32; x.ref }"),
+        good_example: Some("fn value() -> i32 { let x = 42i32; x }"),
         related: &["E7304", "E7305"],
     },
     ExplainEntry {
@@ -2434,8 +2452,12 @@ const CATALOG: &[ExplainEntry] = &[
         title: "Use of moved value (`Once` affine resource)",
         summary: "Used a non-`Copy` value after ownership was already moved elsewhere.",
         details: "All types are affine (`Once`) by default in Flurry; moving a non-`Copy` value invalidates the original binding. Borrow via `.ref` if you only need read/mutate access, or explicitly `.clone()` if you need a second owned copy.",
-        bad_example: Some("let a = make_box();\nconsume(a);\nconsume(a);"),
-        good_example: Some("let a = make_box();\nborrow(a.ref);\nconsume(a);"),
+        bad_example: Some(
+            "struct Item { n: u32 } fn consume(x: Item) {} fn borrow(p: *Item) {} fn run(x: Item) { consume(x); borrow(x.ref); }",
+        ),
+        good_example: Some(
+            "struct Item { n: u32 } fn consume(x: Item) {} fn borrow(p: *Item) {} fn run(x: Item) { borrow(x.ref); consume(x); }",
+        ),
         related: &["E7402", "E7406", "E7408"],
     },
     ExplainEntry {
@@ -2446,9 +2468,13 @@ const CATALOG: &[ExplainEntry] = &[
         name: "double_move",
         title: "Value moved more than once",
         summary: "A non-`Copy` binding was moved twice along the same execution path.",
-        details: "Move the value once, pass a pointer (`.ref`), or clone it explicitly.",
-        bad_example: None,
-        good_example: None,
+        details: "Use the new owner after the transfer. If the first consumer only needs a borrow, pass a reference where its signature allows one.",
+        bad_example: Some(
+            "struct Item { n: u32 } fn consume(x: Item) {} fn run(x: Item) { consume(x); consume(x); }",
+        ),
+        good_example: Some(
+            "struct Item { n: u32 } fn consume(x: Item) {} fn run(x: Item) { consume(x); }",
+        ),
         related: &["E7401"],
     },
     ExplainEntry {

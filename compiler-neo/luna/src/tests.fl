@@ -677,11 +677,12 @@ test cli_parity_workspace_filter_cache_sysroot_release_and_fmt_clean {
 }
 
 test typed_session_flags_and_numeric_boundaries {
-    let input = command(["--quiet", "--jobs", "2", "dump", "--max-diagnostics=7", "hir", "-j4", "app.fl"]);
+    let input = command(["--quiet", "--errors-first", "--jobs", "2", "dump", "--max-diagnostics=7", "hir", "-j4", "app.fl"]);
     let plan = common.request(input.ref).unwrap();
     std.panic.assert(plan.opts.quiet);
     std.panic.assert_eq(plan.opts.jobs, 4u16);
     std.panic.assert_eq(plan.opts.max_diagnostics, 7usize);
+    std.panic.assert(plan.opts.errors_first);
     std.panic.assert(invalid(["check", "--jobs", "0"]));
     std.panic.assert(invalid(["check", "--threads", "129"]));
     std.panic.assert(invalid(["check", "--max-diagnostics", "18446744073709551616"]));

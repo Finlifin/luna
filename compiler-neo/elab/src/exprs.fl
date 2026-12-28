@@ -937,6 +937,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         id: HirNodeId,
         expected: ?TypeRef,
         .deliver_value: bool = false,
+        .argument: ?diagnostics.ArgumentOrigin = null,
         .stage_selector: bool = false,
     ) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
@@ -986,7 +987,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if self.issues.len() == first and self.failed_reads.* == prior_reads {
                     self.site.* = id;
                     self.restore_input(file);
-                    self.failure(err);
+                    self.failure(err, .expected = expected);
                 }
 
                 return error err;
@@ -1031,9 +1032,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             err => {
                 if self.issues.len() == first and self.failed_reads.* == prior_reads {
                     if err == ElabErr.TypeMismatch {
-                        self.mismatch(required, self.value_type(value));
+                        self.mismatch(required, self.value_type(value), .argument = argument);
                     } else {
-                        self.failure(err);
+                        self.failure(err, .expected = expected);
                     }
                 }
 

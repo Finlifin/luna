@@ -20,6 +20,11 @@ test inspect_source {
 }
 ```
 
+`byte_to_scalar_position(file, byte)` returns a zero-based line and Unicode
+scalar column for a byte boundary. After a final line break it returns column
+zero on the following line, even if the diagnostic renderer omits that empty
+line. Use `byte_to_utf16` with the editor line policy for LSP positions.
+
 ## Byte spans
 
 Both span types occupy eight bytes. The packed fields are a 34-bit byte

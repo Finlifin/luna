@@ -663,6 +663,7 @@ fn analyze(
     discard: bool,
     .cleanup: ?*codegen.CleanupReplay = null,
     .revision: ?*revisions.Revision = null,
+    .analysis: ?*requests.AnalysisProgress = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr void
@@ -675,7 +676,7 @@ where
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     let result =
-        analyze_inputs(fc, inputs.as_slice(), workers, cancel, fuel, discard, revision, inc_ctx, cleanup);
+        analyze_inputs(fc, inputs.as_slice(), workers, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
@@ -733,11 +734,15 @@ fn elaborate_skipped_bodies(
 -- Stage-level timings also cover failing checks. The last started
 -- phase identifies an early exit even if not all jobs published results.
 struct Progress {
+    analysis: ?*requests.AnalysisProgress,
     started: ?u64 = null,
 }
 
 impl Progress {
-    fn start(*self, stage: str, tasks: usize) {
+    fn start(*self, stage: str, tasks: usize, .barrier: ?requests.BodyBarrier = null) {
+        if self.analysis.* is status? do {
+            status.blocked_at.* = barrier;
+        }
         return while not timings.is_enabled();
         let now = timings.monotonic_us();
         let elapsed = now.saturating_sub(self.started.*.unwrap_or(now));
@@ -860,6 +865,7 @@ fn analyze_inputs(
     discard: bool,
     revision: ?*revisions.Revision,
     inc_ctx: ?*codegen_cache.IncrementalContext,
+    analysis: ?*requests.AnalysisProgress,
     cleanup: ?*codegen.CleanupReplay,
 ) -> !DriverErr void
 where
@@ -878,13 +884,13 @@ where
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
     -- diagnostics. No partially built index or body is published.
-    var progress = Progress {}
+    var progress = Progress { analysis: analysis }
     let refreshing = if revision is edit? do { edit.incremental.* } else { false }
 
     let dirty = if refreshing { revision.unwrap().changed.as_slice() } else { null }
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
-        progress.ref.start("signatures", inputs.len());
+        progress.ref.start("signatures", inputs.len(), .barrier = .signatures);
         signatures(fc, inputs, pool, cancel, .dirty = dirty)!;
     } else {
         progress.ref.start("impls", inputs.len());
@@ -894,10 +900,11 @@ where
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
         -- discard it before any body, constant or layout can consume it.
-        progress.ref.start("signatures", inputs.len());
+        progress.ref.start("signatures", inputs.len(), .barrier = .signatures);
         let checked = signatures(fc, inputs, pool, cancel);
         indexed! {
             err => {
+                if analysis is status? do { status.blocked_at.* = .implementation_heads; }
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
                 return error err;
             },
@@ -906,14 +913,16 @@ where
     }
 
     cancellation.checkpoint(cancel)!;
-    progress.ref.start("layouts", inputs.len());
+    progress.ref.start("layouts", inputs.len(), .barrier = .layouts);
     check_layouts<fc>(inputs, dirty)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
     cancellation.checkpoint(cancel)!;
-    progress.ref.start("initializers", inputs.len());
-    constants.initializers(fc, inputs, fuel, .dirty = dirty, .cancel = cancel)!;
+    progress.ref.start("initializers", inputs.len(), .barrier = .initializers);
+    constants.initializers(
+        fc, inputs, fuel, .dirty = dirty, .cancel = cancel, .analysis = analysis,
+    )!;
     cancellation.checkpoint(cancel)!;
 
     progress.ref.start("plan", inputs.len());
@@ -1034,9 +1043,9 @@ where
     -- own declaration. The failure flag lives until the group joins.
     -- Consumer contracts expand calls through the published spec paths.
     -- Joining the first group makes that lookup independent of worker order.
-    progress.ref.start("spec_views", specs.len());
+    progress.ref.start("spec_views", specs.len(), .barrier = .contracts);
     run_units(fc, inputs, pool, cancel, specs.as_slice(), .spec_views, invalid_contract.share())!;
-    progress.ref.start("contracts", contracts.len());
+    progress.ref.start("contracts", contracts.len(), .barrier = .contracts);
     run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
     if invalid_contract.any() {
         if timings.is_enabled() {
@@ -1074,8 +1083,9 @@ where
             }
         }
     }
-    progress.ref.start("exits", exits.len());
+    progress.ref.start("exits", exits.len(), .barrier = .exits);
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
+    if analysis is status? do { status.blocked_at.* = null; }
 
     -- The complete, checked contract can differ from the provisional header
     -- even when its syntax did not change (for example, an applied bound).

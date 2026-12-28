@@ -644,11 +644,24 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn literal(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
         let context = self.literal_context(want);
         if tag == .null_val {
-            let t? = context else { return error ElabErr.TypeMismatch; }
+            let t? = context else {
+                return error self.reject(
+                    .TypeMismatch, luna_base.diag_codes.E2202,
+                    "cannot infer the optional type of `null`",
+                    .hint = "provide an optional type for this expression",
+                );
+            }
             let is_opt =
                 fc.pool.tag_of(t.core) == RawTermTag.optional
                     or (self.checking_inline.* and shape_guards.admits(self, t.core, 0u32));
-            return error ElabErr.TypeMismatch while not is_opt;
+            if not is_opt {
+                let target = self.printer().format(t);
+                let msg = std.fmt.format("expected `{}`, found `null`", target.as_str());
+                return error self.reject(
+                    .TypeMismatch, luna_base.diag_codes.E2202, msg.as_str(),
+                    .hint = "only an optional type can represent absence with `null`",
+                );
+            }
 
             return self.emit(n, RawOp.optional_absent, 0u64, t);
         }

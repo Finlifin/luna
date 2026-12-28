@@ -150,7 +150,41 @@ CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代�
 `explain --list` 列出诊断目录，`--stage` 可过滤阶段。查询 `E4xxx` 等分组可读概述。
 诊断报告使用 schema v1。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
 `byte_start` 和 `byte_end` 则是相对于源文件起点的半开字节区间。
+文件以换行符结束时，结构化位置把 EOF 记作下一行第 1 列。终端源码片段遵循 Stage 0 的 Ariadne 0.5.1 渲染规则。
 LSP 的 `range` 和跨文件 `relatedInformation` 使用从 0 开始的 UTF-16 位置。
+
+终端的 `text` 和 `concise` 默认采用 `--diagnostic-order target`，先显示目标包的错误，
+再显示其他错误，最后显示警告和提示。同组内保持规范源码顺序。多根工作区不猜测首选包。
+JSON 和 JSONL 默认采用 `--diagnostic-order source`，保留规范顺序和原有截断前缀。
+两种顺序可在四种格式中显式选择。`--errors-first` 在源码顺序下把错误提前，保留各组内部顺序。
+
+已知正在编辑的文件时，加 `--diagnostic-focus PATH` 优先显示该文件的错误。
+可再加 `--diagnostic-line N` 优先显示主位置覆盖该行的错误，行号从 1 开始。
+如果删去分支后错误标在上方的 `match`，指定行没有错误时会优先显示距离该行最近的错误。
+距离相同的错误保持源码顺序。文件按当前工作目录解析，未匹配的文件回退至目标包。
+聚焦启用目标优先顺序，不能与显式 `--diagnostic-order source` 同用。
+例如只看此次调用位置的首条错误时可运行以下命令。
+
+```sh
+luna check app --diagnostic-focus app/src/main.fl --diagnostic-line 15 --max-diagnostics 1
+```
+
+前端只合并级别、错误码、主位置、消息、标签、注记、帮助与修复建议全部一致的报告。
+不同调用点或关联声明仍各自保留。聚焦不会删除其他文件的诊断，也不会修改驻留缓存。
+四种输出格式都先排序再应用 `--max-diagnostics`。限额为 0 仍报告总数及省略数，退出状态按完整结果确定。
+当驱动确认前置步骤阻止函数体检查时，文本会提示 `Check incomplete`，
+JSON 报告和 JSONL 摘要附带 `incomplete`，其中 `blocked_at` 说明中止阶段，
+`body_pass_started` 为 `false`，有入口路径时附带 `entry`。缺少该字段不能证明每个函数都已检查。
+
+常量或生成器初始化失败后，若签名和布局已完成，驱动会尝试对单一目标包内的独立运行时函数和测试收集诊断。
+已知依赖失败初始化项的函数会跳过。发生恢复时，`incomplete.recovery_attempted` 记录尝试检查的函数体数，
+`recovery_blocked` 记录因初始化依赖被跳过的函数体数。这一轮只收集 elaboration 诊断，
+不发布函数体，不推进正常的契约与资源验证，不允许构建成功。修正前置问题后仍然需要完整重查。
+
+HO-DOSL 诊断会标出回调中与契约不符的实参、引入越界效应的回调，或需要分离的两个实参。
+返回值借用存储时，诊断优先使用声明中的视图名，例如 `data.buffer()`。
+找不到唯一对应的视图时，保留能定位的源码名称。只有能写出完整依赖时才建议修改返回类型，
+这类修改会改变接口，JSON 中标为 `maybe-incorrect`。
 
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query
@@ -206,6 +240,11 @@ LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、�
 `flurry.diagnostics.ignoreNameResolutionErrors` 可以隐藏 E4000 至 E4999。
 该选项只影响 LSP 推送和拉取的诊断。通过 `workspace/didChangeConfiguration`
 关闭选项后，未经编辑的文档也会重新显示这些错误。编译器的检查结果不变。
+
+LSP 快速修复要求客户端支持 `workspace.workspaceEdit.documentChanges`。
+请求范围与当前文档的诊断主位置或建议修改位置相交时，服务器返回携带文档版本的编辑。
+例如，可以在返回表达式或函数签名处查看同一条补全返回依赖的建议。
+服务端重新核对源码和建议。需要人工确认的建议以 `Review` 标识，不设为首选。
 
 以下两个进程测试从仓库根目录运行，参数为待测编译器的路径。
 
@@ -303,20 +342,34 @@ examples=compiler-neo/driver/fixtures/wave5
 
 ### 诊断回归
 
-在仓库根目录用上一步构建的 Stage-1 执行。目录检查会逐项比较两端的
-`explain`，并扫描生产代码的码表引用。端到端检查会实际运行负例，
+[Stage 1 诊断体验改进计划](docs/design/09-diagnostic-ux-plan.md)列出首条报错、修复建议和依赖阻塞的目标示例及验收方法。
+
+在仓库根目录用上一步构建的 Stage-1 执行。用 `development/cargo.py` 构建的当前 Rust 宿主提供目录与渲染对照。
+目录检查会逐项比较两端的
+`explain`，并扫描生产代码的码表引用。对每一组错误和修复示例，测试会让 Stage 1
+实际检查两个独立文件，要求前者只出现指定诊断码，后者没有诊断。
+E5003、E6004 的正向片段需要外围声明，只参加目录比对。端到端检查会实际运行负例，
 单独列出还缺少 CLI 断言的诊断码。损坏的 IIR 等内部输入另由各包测试构造。
 
 ```sh
-python3 -B compiler-neo/tests/diagnostic_catalog.py --stage1 /tmp/luna-neo --require-complete
-python3 -B compiler-neo/tests/diagnostics_e2e.py --stage1 /tmp/luna-neo --strict
-python3 -B compiler-neo/tests/ariadne_parity.py --cache target/release
+python3 -B compiler-neo/tests/diagnostic_catalog.py --stage0 target/cargo/release/luna --stage1 /tmp/luna-neo --require-complete
+python3 -B compiler-neo/tests/diagnostics_e2e.py --stage0 target/cargo/release/luna --stage1 /tmp/luna-neo --strict
+python3 -B compiler-neo/tests/diagnostic_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/syntax_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/semantic_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ownership_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ho_dosl_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/editor_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/grand_challenge_diagnostics.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ariadne_cli.py --stage1 /tmp/luna-neo --cache target/cargo/release
+python3 -B compiler-neo/tests/ariadne_parity.py --luna target/cargo/release/luna --cache target/cargo/release
 ```
 
 `--strict` 要求每项具体诊断都由源码触发，且 Stage-0 对照用例返回 JSON 并匹配核心码。
 去掉该参数可单独排查 Stage-1 的消息、位置、截断、LSP 和 MCP，
 输出仍会列出 Stage-0 仅写入标准错误的早期失败以及两端差异。
-渲染脚本复用仓库的 Ariadne 输入和字节比较，只适配构建元数据和公开的标签构造接口。
+`ariadne_cli.py` 读取 Stage 1 真实诊断及其源码，交给 Ariadne 0.5.1 绘制，逐字节核对彩色和无色终端输出，并核对 JSON 的 `rendered`。
+`ariadne_parity.py` 通过宿主编译独立的渲染库用例，复用仓库的 Ariadne 输入和字节比较，只适配构建元数据和公开的标签构造接口。
 
 ## Wave 7 自举实测
 

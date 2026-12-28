@@ -25,6 +25,10 @@ where
             let cp = self.mark();
             self.attrs()!;
             self.parameter(cp, close, type_only)!;
+
+            -- A result arrow after a completed parameter starts the next
+            -- part of the signature, even if the closing ')' was omitted.
+            break while close == TokenKind.punct_rparen and self.peek() == TokenKind.punct_arrow;
             self.comma(cp.first_token.index(), close)!;
         }
         self.require(close)

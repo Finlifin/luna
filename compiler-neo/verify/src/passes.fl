@@ -28,7 +28,20 @@ pub spec fn pt_verify_outcomes(pt: *PerThread<env_fc>, fc: *Fcu) -> MemoryEffect
 
 -- Carry the rejected transfer, never an index into transient solver state.
 -- This keeps branch and SCC diagnostics available after unwinding a round.
+enum CallEvidence {
+    -- The ordinal is the formal position, not the evaluation order.
+    projection { index: usize, expected: places.Place },
+    indirect,
+    alternatives,
+    destruction(?LocalIdx),
+    via_callback { actual: ExprId, source: ExprId },
+    separation { left: ExprId, right: ExprId },
+}
+
+derive Clone, Copy, Eq, Debug for CallEvidence;
+
 struct MemoryIssue {
+    call: ?CallEvidence = null,
     id: ExprId,
     fact: places.Fact,
     created: ?ExprId = null,
