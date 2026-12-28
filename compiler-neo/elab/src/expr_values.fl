@@ -50,9 +50,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- use the relocated field table and retain the exporting package's
     -- visibility, independently of whether source is available here.
     fn published_field_name(*self, decl: DeclId, index: usize, generated: ?TermId) -> !ElabErr SymId {
-        let names? = generated else {
-            return fc.field_name(decl, index).ok_or(ElabErr.InvalidDeclaration);
-        }
+        let names? = generated else { return fc.field_name(decl, index).ok_or(ElabErr.InvalidDeclaration); }
         let raw = fc.pool.extra_word(names, index + 3usize).ok_or(ElabErr.InvalidType)!;
         let sym = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
         SymId.new(fc.pool.data_of(sym)).ok_or(ElabErr.InvalidType)!
@@ -70,7 +68,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn instantiate_field(*self, t: TypeRef, decl: DeclId, index: usize, field_type: TermId) -> !ElabErr Field {
+    fn instantiate_field(
+        *self,
+        t: TypeRef,
+        decl: DeclId,
+        index: usize,
+        field_type: TermId,
+    ) -> !ElabErr Field {
         let args = self.nominal_arguments(t)!;
         let kind = fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice())! {
             _ => return error ElabErr.InvalidType,
@@ -125,10 +129,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 0usize..meta.fields.len_usize() {
                 continue while self.published_field_name(decl, i, generated)! != name;
                 if generated.is_none() and not fc.field_is_public(decl, i) {
-                    let msg = std.fmt.format(
-                        "field `{}` is outside its visibility scope",
-                        fc.strings.get(name).unwrap_or("_"),
-                    );
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "field `{}` is outside its visibility scope",
+                                fc.strings.get(name).unwrap_or("_"),
+                            );
                     return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
                 }
                 self.check_union_field(is_union, constructing)!;
@@ -184,10 +191,16 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .new(
                                 luna_base.diag_codes.E2271,
                                 .error_sev,
-                                origin.span(access.unwrap_or(self.site.*)),
+                                self
+                                    .input
+                                    .*
+                                    .for_decl(owner_id)
+                                    .unwrap()
+                                    .span(access.unwrap_or(self.site.*)),
                                 msg.as_str(),
                             );
-                    diagnostics.label(d.ref, input.span(edge), "field visibility declared here");
+                    let file = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+                    diagnostics.label(d.ref, file.span(edge), "field visibility declared here");
                     diagnostics
                         .help(d.ref, "use a public accessor or access the field from its defining scope");
                     self.issues.push(d);
@@ -202,7 +215,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let field_type = if fc.field_type(decl, index) is published? do {
                     published
                 } else {
-                    var binder = Binder.open(fc, input, decl)!;
+                    var binder =
+                        Binder
+                            .open(
+                                fc,
+                                self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!,
+                                decl,
+                            )!;
                     binder.resolve(binder.child(edge, 0usize)!)!
                 }
 
@@ -323,10 +342,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return value;
         }
         if fc.pool.sort(sig) == .ty {
-            if input.for_decl(d) is file? do {
+            let current = self.input.*;
+            if current.for_decl(d) is file? do {
                 return error ElabErr.InvalidDeclaration while file.owner(d).unwrap().item_tag == .const_def;
             }
-            var binder = Binder.open(fc, input, self.source_owner())!;
+            var binder = Binder.open(fc, current, self.source_owner())!;
             binder.evidence = self.unit.*;
             let term = binder.ref.named(d)! {
                 _ => sig,
@@ -416,7 +436,8 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let last = path.get(path.len() - 1usize).unwrap();
 
-        let matched = infra_headers.resolve_variant_path(file, owner.node, path.as_slice())!;
+        let current = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
+        let matched = infra_headers.resolve_variant_path(current, owner.node, path.as_slice())!;
         if matched is found? do {
             return found match {
                 .leaf(leaf_node) => (t, last, leaf_node),
@@ -435,7 +456,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while path.len() == 1usize;
         let path_slice = path.as_slice();
         let parent_path = path_slice.slice(0usize, path.len() - 1usize).unwrap();
-        let parent_matched = infra_headers.resolve_variant_path(file, owner.node, parent_path)!;
+        let parent_matched = infra_headers.resolve_variant_path(current, owner.node, parent_path)!;
         if parent_matched is found_parent? do {
             if found_parent is .group(_) do {
                 return error self.missing_member(head_id, t, last, "variant");
@@ -452,7 +473,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         n: HirNode,
         want: ?TypeRef,
         .packed_path: ?*Vec<Field> = null,
-    ) -> !ElabErr ExprId {
+    ) -> !ElabErr ExprId
+    where
+        requires separated(packed_path'reach, self.unit.*.trial_state_view()),
+        requires separated(packed_path'reach, self.input.*.meta_session'reach),
+    {
         let site = self.site.*;
         let id = self.child(n, 0usize)!;
         let name? = n.name else { return error ElabErr.InvalidExpression; }
@@ -805,8 +830,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- names and access rights. Never resolve a free name to a caller local.
     fn field_default(*self, t: TypeRef, key: SymId) -> !ElabErr ?ExprId {
         let decl? = self.nominal(t.core) else { return null; }
-        let caller = self.input.*;
-        var file = caller.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let file = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
         let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
 
         for i in 0usize..file.hir.node(owner.node).unwrap().children.len_usize() {
@@ -832,19 +856,21 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let previous = self.scope_start.*;
             let bound = self.spec_call.*;
             let mark = self.unit.*.slots.len();
-            file.default_owner = decl;
-            self.input.* = file;
+            self.field_defaults.push((t, key));
+            let caller = self.input.default_owner.*;
+            var definition = self.input.*.for_decl(decl).unwrap();
+            definition.default_owner = decl;
+            self.select_input(definition);
             self.scope_start.* = mark;
             self.spec_call.* = null;
             self.site.* = edge;
-            self.field_defaults.push((t, key));
 
             let result = self.check_field_default(t, key, source);
-            let _ = self.field_defaults.pop();
-            self.unit.*.slots.truncate(mark);
+            self.restore_input(caller);
             self.spec_call.* = bound;
             self.scope_start.* = previous;
-            self.input.* = caller;
+            self.unit.*.slots.truncate(mark);
+            let _ = self.field_defaults.pop();
             self.site.* = site;
 
             return result!;
@@ -1079,13 +1105,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in start..n.children.len_usize() {
             items.push(self.child(n, i)!);
         }
-        self.record_items(n, items.as_slice(), target, site)
+        self.record_items(n, items, target, site)
     }
 
     fn record_items(
         *self,
         n: HirNode,
-        items: Slice<HirNodeId>,
+        items: Vec<HirNodeId>,
         target: ?TypeRef,
         site: HirNodeId,
     ) -> !ElabErr ExprId {

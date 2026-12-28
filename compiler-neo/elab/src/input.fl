@@ -8,6 +8,12 @@ use luna_fcu.DenseDeclTable;
 use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
+-- Own the dense names for one declaration domain. Inputs borrow the
+-- table across owner changes, never a slice of an in-progress argument list.
+pub struct NameColumn {
+    pub values: Vec<SymId>,
+}
+
 pub struct UnitInput {
     pub hir: *FileHir,
     pub range: ExtraSlice,
@@ -15,7 +21,7 @@ pub struct UnitInput {
     -- Scope of default argument expressions while elaborating a call.
     default_owner: ?DeclId = null,
     attribute_stack: ?*infra_attrs.AttributeFrame = null,
-    type_calls: ?*calls.TypeCall = null,
+    type_calls: ?Slice<calls.TypeCall> = null,
     probing_projection: bool = false,
     probing_row: bool = false,
     pub build_inputs: ?build_inputs.BuildInputs = null,
@@ -26,8 +32,8 @@ pub struct UnitInput {
     pub language_items: ?*ingest.LanguageItems = null,
     pub package_name: ?SymId = null,
     pub module_name: ?SymId = null,
-    pub package_names: ?Slice<SymId> = null,
-    pub module_names: ?Slice<SymId> = null,
+    pub package_names: ?*NameColumn = null,
+    pub module_names: ?*NameColumn = null,
     pub files: ?Slice<FileHir> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
@@ -110,19 +116,28 @@ impl UnitInput {
         null
     }
 
+    fn for_call(self, default_owner: ?DeclId) -> &self &self.files Self {
+        var result = self;
+        if default_owner is owner? do {
+            result = self.for_decl(owner).unwrap_or(self);
+        }
+        result.default_owner = default_owner;
+        result
+    }
+
     fn with_names(self, id: DeclId) -> Self {
         var view = self;
         view.default_owner = null;
         if self.package_names is names? do {
             let index = self.hir.pkg.*.index();
-            if index < names.len() {
-                view.package_name = names[index].*;
+            if index < names.values.len() {
+                view.package_name = names.values[index].*;
             }
         }
         if self.module_names is paths? do {
             if self.owner(id) is owner? do {
-                if owner.module.index() < paths.len() {
-                    view.module_name = paths[owner.module.index()].*;
+                if owner.module.index() < paths.values.len() {
+                    view.module_name = paths.values[owner.module.index()].*;
                 }
             }
         }

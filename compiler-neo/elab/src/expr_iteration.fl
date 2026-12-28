@@ -637,7 +637,11 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.value_type(step)
     }
 
-    fn iteration_bounds(*self, n: HirNode, setup: *Vec<ExprId>) -> !ElabErr IterationBounds {
+    fn iteration_bounds(*self, n: HirNode, setup: *Vec<ExprId>) -> !ElabErr IterationBounds
+    where
+        requires separated(setup, self.unit.*.trial_state_view()),
+        requires separated(setup, self.input.*.meta_session'reach),
+    {
         let source = self.child(n, 1usize)!;
         if self.kind(source) == .range_expr {
             let limits = self.index_range(n)!;

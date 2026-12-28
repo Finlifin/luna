@@ -46,9 +46,10 @@ fn remaining(
         return .unknown while op != "or" and op != "and";
         let lhs? = h.child(id, 0usize) else { return .unknown; }
         let rhs? = h.child(id, 1usize) else { return .unknown; }
+        let disjunction = op == "or";
         let left = remaining(b, lhs, subject, facts, target, depth + 1u32);
         let right = remaining(b, rhs, subject, facts, target, depth + 1u32);
-        if op == "or" {
+        if disjunction {
             return right while left == .excluded;
             return left while right == .excluded or left == right;
             return .unknown;
@@ -59,11 +60,11 @@ fn remaining(
     }
     return .unknown while h.expr_tag(e) != .call;
     let head? = h.child(id, 0usize) else { return .unknown; }
+    let child? = h.child(id, 1usize) else { return .unknown; }
     let member = type_members.resolve(b, head)! {
         _ => return .unknown,
     }
     let .test_type(axis)? = member else { return .unknown; }
-    let child? = h.child(id, 1usize) else { return .unknown; }
     return .unknown while b.resolve(child).ok() != subject;
     for i in 0usize..facts.len() {
         let fact = facts[i].*;

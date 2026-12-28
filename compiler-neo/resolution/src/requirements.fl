@@ -192,7 +192,8 @@ where
                     .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
                     pending => {
                         return error pending while not (pending
-                            matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
+                            matches .Pending(_, _)
+                            or .Failed(.unresolved_requirement(.unprovable)));
                         self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
                             .Rejected => return error pending,
                             other => return error other,
@@ -930,7 +931,8 @@ where
             }
         }
         return value while not (unit.pool.tag_of(value.core)
-            matches .associated_type or .associated_type_call);
+            matches .associated_type
+            or .associated_type_call);
         self.spend()!;
         self.normalize_projection(value, depth + 1u32) match {
             .normalized(t) or .rigid_projection(t) => t,

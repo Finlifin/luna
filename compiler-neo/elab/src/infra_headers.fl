@@ -325,7 +325,7 @@ fn variant_payloads(
     .enum_base: ?TermId = null,
     .leaf: ?luna_pool.BitEncoding = null,
     .width: u32 = 0u32,
-) -> !ElabErr void {
+) -> !ElabErr void where requires separated(out, unit_elab.fcu_elab_view(b.fc.*)) {
     let payload = variant_payload(b.input.*, id, .leaf = leaf, .width = width)!;
     let count = payload.children.len();
     if count == 0usize {
@@ -364,7 +364,7 @@ fn aligned_field(
     edge: HirNodeId,
     index: usize,
     alignments: *Vec<u32>,
-) -> !ElabErr void {
+) -> !ElabErr void where requires separated(alignments, unit_elab.fcu_elab_view(binder.fc.*)) {
     let requested = infra_attrs.field_alignment(binder, edge, kind)!;
     return while requested.is_none() and alignments.is_empty();
     while alignments.len() < index {
@@ -380,7 +380,6 @@ fn fields(
     minimum_alignment: u32,
 ) -> !ElabErr TermId {
     var alignments = Vec<u32>.new();
-    let h = binder.input.hir.*;
     let item = binder.owner.node.*;
     let kind: NominalKind = binder.owner.item_tag.* match {
         .enum_def => .enumeration,
@@ -400,7 +399,8 @@ fn fields(
     }
 
     var has_quote = false;
-    for i in 0usize..h.node(item).unwrap().children.len_usize() {
+    for i in 0usize..binder.input.hir.*.node(item).unwrap().children.len_usize() {
+        let h = binder.input.hir.*;
         let edge = h.child(item, i).unwrap();
         let node = h.node(edge).unwrap();
         node.element match {
@@ -481,6 +481,7 @@ fn source_fields(
     .alignments: ?*Vec<u32> = null,
     .minimum_alignment: ?*u32 = null,
 ) -> !ElabErr Tuple<Vec<TermId>, NominalKind, ?luna_pool.EnumRepr> {
+    var field_alignments = Vec<u32>.new();
     var binder = Binder.open(fc, file, decl)!;
     let attrs = infra_attrs.read(binder.ref)!;
     let encoding = discrete.representation(binder.ref, attrs.ref)!;
@@ -507,8 +508,8 @@ fn source_fields(
         let edge = h.child(item, i).unwrap();
         let node = h.node(edge).unwrap();
         if node.element matches .clause(.field) or .clause(.union_variant) {
-            if alignments is out? do {
-                aligned_field(binder.ref, kind, edge, terms.len(), out)!;
+            if alignments.is_some() {
+                aligned_field(binder.ref, kind, edge, terms.len(), field_alignments.ref)!;
             }
             terms.push(binder.ref.resolve(binder.ref.child(edge, 0usize)!)!);
         }
@@ -535,6 +536,9 @@ fn source_fields(
                 .width = width,
             )!;
         }
+    }
+    if alignments is out? do {
+        out.append(field_alignments.ref);
     }
     (terms, kind, encoding)
 }
@@ -593,8 +597,7 @@ fn header(
                 ),
         .typealias_def => binder.resolve(owner.body.ok_or(ElabErr.InvalidType)!),
         .struct_def or .enum_def or .newtype_def or .union_def => {
-            let encoding =
-                discrete.representation(binder.ref, attrs.ref, .bad_enum_base = bad_enum_base)!;
+            let encoding = discrete.representation(binder.ref, attrs.ref, .bad_enum_base = bad_enum_base)!;
             let nominal = fields(binder.ref, attrs.layout, encoding, attrs.alignment.unwrap_or(1u32))!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
                 and not fc.decls.mark_intrinsic_enum(decl);

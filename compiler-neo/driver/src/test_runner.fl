@@ -11,12 +11,16 @@ use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
 
-fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
+fn run(build: *Native, log: *String) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(union_view(fc, build), log),
+{
     var passed = 0usize;
     var failed = 0usize;
     var filtered = 0usize;
     let start = Instant.now();
-    let request = build.req.*;
+    let list = build.req.list_tests.*;
     let base = std.env.temp_dir();
 
     var selected = Vec<DeclId>.new();
@@ -25,19 +29,19 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
         let src? = fc.decls.source(id) else { continue; }
         continue while src.pkg != build.pkg.* or src.owner.item_tag != .test_def;
 
-        let name = fc.strings.get(src.owner.name).unwrap_or("");
-        if not request.filter.is_empty() and not name.contains(request.filter) {
+        let name = String.from_str(fc.strings.get(src.owner.name).unwrap_or(""));
+        if not build.req.filter.*.is_empty() and not name.as_str().contains(build.req.filter.*) {
             filtered += 1usize;
             continue;
         }
-        if request.list_tests {
+        if list {
             log.push_str(std.fmt.format("{}\n", name).as_str());
             continue;
         }
 
         selected.push(id);
     }
-    return 0i32 while request.list_tests;
+    return 0i32 while list;
 
     -- Bound the live codegen set while sharing a single reachability walk
     -- and link for each group. Every test still runs in its own process.
@@ -58,7 +62,7 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
         let path =
             linker
                 .link(
-                    request,
+                    build.req.*,
                     objects.ref,
                     build.options.target.*,
                     build.options.thin_lto.*,
@@ -72,7 +76,7 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
             let src = fc.decls.source(batch.get(index).unwrap()).unwrap();
             let name = fc.strings.get(src.owner.name).unwrap_or("");
             let then = Instant.now();
-            let report = linker.run_test_binary(path.as_str(), request.timeout_ms, .ordinal = index)!;
+            let report = linker.run_test_binary(path.as_str(), build.req.timeout_ms.*, .ordinal = index)!;
             let micros = then.elapsed().as_micros().as(u64);
             let ok = report.ok;
             log
@@ -88,7 +92,7 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
                 failed += 1usize;
 
                 if report.timed_out {
-                    std.fmt.format_into(log, "  timed out after {} ms\n", request.timeout_ms);
+                    std.fmt.format_into(log, "  timed out after {} ms\n", build.req.timeout_ms.*);
                 } else if report.signal is signal? do {
                     std.fmt.format_into(log, "  terminated by signal {}\n", signal);
                 } else {

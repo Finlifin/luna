@@ -94,7 +94,7 @@ fn range_leaf(b: *Binder, id: HirNodeId, width: u32, bound: bool) -> !ElabErr Bi
     }
     let hi_idx = has_lo.select(1usize, 0usize);
     let hi = if hi_idx < range.children.len_usize() {
-        let raw_hi = pattern_unsigned(b, h.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
+        let raw_hi = pattern_unsigned(b, b.input.hir.*.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
         if inclusive {
             raw_hi
         } else {
@@ -149,25 +149,25 @@ fn bitvec_leaf(
     var result = Pattern { remaining: width, step: step }
     result.ref.digits(token, 2u64)!;
     for i in 0usize..node.children.len_usize() {
-        let edge = h.child(root, i).unwrap();
-        let child = h.node(edge).unwrap();
+        let edge = b.input.hir.*.child(root, i).unwrap();
+        let child = b.input.hir.*.node(edge).unwrap();
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
-        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+        b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
                 let seg_width = width_of(b, field)!;
                 result.ref.segment(seg_width, null)!;
-                let key = h.node(b.child(edge, 0usize)!).unwrap();
+                let key = b.input.hir.*.node(b.child(edge, 0usize)!).unwrap();
                 let .pattern(binding) = key.element else { return error ElabErr.InvalidPattern; }
-                if h.pat_tag(binding) == .binding {
+                if b.input.hir.*.pat_tag(binding) == .binding {
                     let bits = BitEncoding.fixed(seg_width, 0u128).unwrap();
                     result.captures += bits.mask.wrapping_shl(result.remaining);
                 }
             },
             .const_pat => {
                 let key = child.token.ok_or(ElabErr.InvalidPattern)!;
-                result.ref.digits(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64)!;
+                result.ref.digits(b.fc.*.strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64)!;
             },
             _ => return error ElabErr.InvalidPattern,
         }
@@ -184,7 +184,8 @@ fn explicit_code(b: *Binder, id: HirNodeId, width: u32, signed: bool) -> !ElabEr
     let pool = b.fc.*.pool;
     return error ElabErr.InvalidType while not (pool.tag_of(term) matches .val_int or .val_int_big);
     let n = flat_numbers.read(pool, term).ok_or(ElabErr.InvalidType)!;
-    return error ElabErr.InvalidPattern while not literals.fits_integer(n.magnitude, n.negative, width, signed);
+    return error ElabErr.InvalidPattern while not literals
+        .fits_integer(n.magnitude, n.negative, width, signed);
     var raw = n.magnitude;
     if n.negative and raw != 0u128 {
         let mask = u128.MAX.wrapping_shr(128u32 - width);
@@ -267,10 +268,10 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
     }
     var total = digit_bit_count(token, 2u64, step)!;
     for i in 0usize..node.children.len_usize() {
-        let edge = h.child(root, i).unwrap();
-        let child = h.node(edge).unwrap();
+        let edge = b.input.hir.*.child(root, i).unwrap();
+        let child = b.input.hir.*.node(edge).unwrap();
         let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
-        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+        b.input.hir.*.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
             .typed_pat => {
                 let field = b.resolve(b.child(edge, 1usize)!)!;
                 return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
@@ -279,7 +280,8 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
             },
             .const_pat => {
                 let key = child.token.ok_or(ElabErr.InvalidPattern)!;
-                let part = digit_bit_count(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64, step)!;
+                let part =
+                    digit_bit_count(b.fc.*.strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64, step)!;
                 total = total.checked_add(part).ok_or(ElabErr.InvalidPattern)!;
             },
             _ => return error ElabErr.InvalidPattern,
@@ -306,14 +308,15 @@ fn representation(
         return error ElabErr.InvalidType while attrs.discrete.*;
         return null;
     }
-    var table = analyze(
-        b,
-        base,
-        attrs.enum_width.*,
-        .is_dst = attrs.enum_dst.*,
-        .allow_ordinal = not attrs.discrete.*,
-        .bad_enum_base = bad_enum_base,
-    )!;
+    var table =
+        analyze(
+            b,
+            base,
+            attrs.enum_width.*,
+            .is_dst = attrs.enum_dst.*,
+            .allow_ordinal = not attrs.discrete.*,
+            .bad_enum_base = bad_enum_base,
+        )!;
     table.freeze(b.fc.*.pool, base).ok_or(ElabErr.InvalidType)!
 }
 
@@ -360,18 +363,23 @@ fn analyze(
         }
         return table;
     }
+    -- Classify the representation before evaluating discriminants.
+    -- An ordinary data variant has no encoding in this base type.
+    for i in 0usize..variants.len() {
+        let item = b.input.hir.*.node(variants.get(i).unwrap()).unwrap();
+        if item.flags != 4u16 and item.flags != 5u16 and not item.children.is_empty() {
+            if bad_enum_base is flag? do {
+                flag.* = true;
+            }
+            return error ElabErr.InvalidDeclaration;
+        }
+    }
     var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
     var encoded = false;
     for i in 0usize..variants.len() {
         let id = variants.get(i).unwrap();
         let item = b.input.hir.*.node(id).unwrap();
         let explicit = item.flags == 4u16 or item.flags == 5u16;
-        if not explicit and not item.children.is_empty() {
-            if bad_enum_base is flag? do {
-                flag.* = true;
-            }
-            return error ElabErr.InvalidDeclaration;
-        }
         return error ElabErr.InvalidPattern while not explicit and not allow_ordinal;
         if i == 0usize {
             encoded = explicit;
@@ -383,7 +391,8 @@ fn analyze(
             return error ElabErr.InvalidType while signed;
             leaf(b, id, width, base)!
         } else {
-            return error ElabErr.InvalidPattern while not literals.fits_integer(i.as(u128), false, width, signed);
+            return error ElabErr.InvalidPattern while not literals
+                .fits_integer(i.as(u128), false, width, signed);
             BitEncoding.fixed(width, i.as(u128)).ok_or(ElabErr.InvalidPattern)!
         }
         return error ElabErr.InvalidPattern while not table.append(code);

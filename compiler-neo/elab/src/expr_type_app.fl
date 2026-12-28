@@ -61,6 +61,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return self.emit(self.node(arg.source), RawOp.lit_term, token.raw_u32().as(u64), domain);
         }
         let mark = self.unit.*.body.checkpoint();
+        let owner = source.default_owner;
         let value = self.check_argument(arg, null, source)!;
         let carrier = self.value_type(value);
         if lifted and fc.pool.tag_of(carrier.core) == .lift_op {
@@ -91,7 +92,10 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
         let token = if arg.defaulted {
-            sigs.resolve_type(fc, source, source.default_owner.ok_or(ElabErr.InvalidCall)!, arg.source)!
+            let d = owner.ok_or(ElabErr.InvalidCall)!;
+            var input = self.input.*.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
+            input.default_owner = d;
+            sigs.resolve_type(fc, input, d, arg.source)!
         } else {
             self.type_at(arg.source)!
         }
@@ -169,24 +173,25 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         source.default_owner = decl;
 
         var binder = Binder.open(fc, source, decl)!;
-        var params = Vec<HirNodeId>.new();
-        let (owner, nominal) = application_head(binder.ref, params.ref)!;
+        var clauses = expr_runtime.Clauses.new(decl);
+        let (owner, nominal) = application_head(binder.ref, clauses.params.ref)!;
         var args = Vec<Argument>.new();
         var collected = Vec<HirNodeId>.new();
+        let constrained = requirements.constrained(source, owner);
         let signature: ?TermId = if nominal { null } else { sigs.published_sig(fc, decl) }
         var order = calls.SourceOrder {}
         self
             .order_args(
                 n,
-                params.len(),
-                source,
-                params.ref,
+                clauses.params.len(),
+                clauses.ref,
                 args.ref,
                 collected.ref,
                 .signature = signature,
                 .order = order.ref,
             )!;
 
+        let params = clauses.params;
         var slots = Vec<?ExprId>.new();
         var defaults = Vec<ExprId>.new();
         for i in 0usize..params.len() {
@@ -196,11 +201,14 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
             let edge = params.get(arg.index).unwrap();
-            let formal = source.hir.node(edge).unwrap();
-            let domain = if binder.ref.domain_sort(edge, formal) == 0u32 {
+            var file = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+            file.default_owner = decl;
+            let formal = file.hir.node(edge).unwrap();
+            var parameter_scope = Binder.open(fc, file, decl)!;
+            let domain = if parameter_scope.ref.domain_sort(edge, formal) == 0u32 {
                 TermId.ty_type
             } else {
-                binder.ref.parameter(edge)!
+                parameter_scope.ref.parameter(edge)!
             }
 
             let value = if arg.via_protocol {
@@ -210,11 +218,20 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         .as_slice()
                         .slice(arg.item_start, arg.item_start + arg.item_count)
                         .ok_or(ElabErr.InvalidCall)!;
-                self.collect_spread(n, ty(domain), items, .order = order.ref, .offset = arg.item_start)!
+                let pack =
+                    self
+                        .collect_spread(
+                            n,
+                            ty(domain),
+                            items,
+                            .order = order.ref,
+                            .offset = arg.item_start,
+                        )!;
+                pack.closed()!
             } else if has(formal.flags, 1u16) {
-                self.quoted_input(arg, ty(domain), source)!
+                self.quoted_input(arg, ty(domain), file)!
             } else {
-                self.check_argument(arg, ty(domain), source)!
+                self.check_argument(arg, ty(domain), file)!
             }
             let mapped = if arg.via_protocol {
                 value
@@ -229,7 +246,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var steps = order.steps()!;
         steps.extend_from_slice(defaults.as_slice());
         var words = Vec<BodyOperand>.new();
-        words.push(.word(requirements.constrained(source, owner).select(1u32, 0u32)));
+        words.push(.word(constrained.select(1u32, 0u32)));
 
         if nominal {
             words.push(.word(0u32));

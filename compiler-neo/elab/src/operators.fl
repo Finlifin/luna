@@ -16,6 +16,7 @@ use luna_body_ir.{
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use requirements.prove_case;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -292,12 +293,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         var common: ?RawOp = null;
-        let uniform = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let concrete? = self.proven_scalar(t.core) else { return false; }
-            let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
-            return false while common.is_some() and common != op;
-            common = op;
-            true
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        let uniform = cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    let concrete? = self.proven_scalar(t.core) else { return false; }
+                    let op? = scalar_code(fc, symbol, concrete, unary) else { return false; }
+                    return false while common.is_some() and common != op;
+                    common = op;
+                    true
+                },
         }
         return null while not uniform!;
         common
@@ -317,9 +322,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return scalar_cast_type(fc, known, source);
         }
 
-        requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let known? = self.proven_scalar(t) else { return false; }
-            scalar_cast_type(fc, known, source)
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    let known? = self.proven_scalar(t) else { return false; }
+                    scalar_cast_type(fc, known, source)
+                },
         }
     }
 
@@ -439,6 +448,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let op = primitive!;
+        let invert = symbol == "!=" and op != RawOp.int_ne;
         let out = symbol match {
             "==" or "!=" or ">" or "<" or "<=" or ">=" => ty(TermId.ty_bool),
             _ => t,
@@ -452,11 +462,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             pack2(a.raw_u32(), b.raw_u32())
         }
         let e = self.emit(n, op, args, out);
-        let result = if symbol == "!=" and op != RawOp.int_ne {
-            self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out)
-        } else {
-            e
-        }
+        let result = if invert { self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out) } else { e }
         let mark? = operands else { return result; }
         self.numeric_result(n, mark, t.core, result)
     }
@@ -696,10 +702,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             } else {
                 null
             }
+            let concat = sign == "++";
+            let conjunction = sign == "and";
+            let short_circuit = conjunction or sign == "or";
             let left = self.check(a, left_hint)!;
             let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let hint: ?TypeRef = when {
-                sign == "++" and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
+                concat and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
                     and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,
@@ -707,8 +716,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
 
             let occ_mark = self.occurrence_facts.len();
-            if sign matches "and" or "or" {
-                infra_contracts.push_occurrence_facts(self, left, sign == "and", 0u32);
+            if short_circuit {
+                infra_contracts.push_occurrence_facts(self, left, conjunction, 0u32);
             }
             let right_res = self.check(b, hint);
             self.occurrence_facts.truncate(occ_mark);
@@ -975,7 +984,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         null
     }
 
-    fn deref_target(*self, id: HirNodeId, fields: *Vec<Field>) -> !ElabErr ExprId {
+    fn deref_target(*self, id: HirNodeId, fields: *Vec<Field>) -> !ElabErr ExprId
+    where
+        requires separated(fields, self.unit.*.trial_state_view()),
+        requires separated(fields, self.input.*.meta_session'reach),
+    {
         return self.check(id, null) while self.kind(id) != .projection;
         let saved = self.site.*;
         self.site.* = id;

@@ -107,7 +107,15 @@ pub struct PatternViewWitness {
 derive Clone, Copy, Eq, Debug for PatternViewWitness;
 
 pub trait TermNormalizer {
-    fn normalize_comptime_call(*self, call: TermId) -> ?TermId;
+    -- A normalizer may use a worker's scratch storage. Bind this footprint
+    -- to the chosen implementation instead of granting it to every solver.
+    spec fn normalization_effect(*self) -> MemoryEffect {
+        modify(self)
+    }
+
+    fn normalize_comptime_call(*self, call: TermId) -> ?TermId
+    where
+        outcomes Self.as(TermNormalizer).normalization_effect(self);
 }
 
 pub struct NoNormalizer {}

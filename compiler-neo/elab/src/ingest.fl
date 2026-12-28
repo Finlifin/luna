@@ -26,9 +26,9 @@ fn builtin_package(input: UnitInput) -> ?PackageId {
     -- `builtin` package root itself may have no hydrated file in `input.files`.
     if input.module_names is modules? do {
         if input.package_names is packages? do {
-            if modules.get(root.index()) is canonical? do {
-                for i in 0usize..input.sysroot_count.min(packages.len()) {
-                    return PackageId.new(i.as(u16)) while packages.get(i) == canonical;
+            if modules.values.get(root.index()) is canonical? do {
+                for i in 0usize..input.sysroot_count.min(packages.values.len()) {
+                    return PackageId.new(i.as(u16)) while packages.values.get(i) == canonical;
                 }
             }
         }
@@ -610,7 +610,6 @@ test task_spawn_identity_uses_the_trusted_package_and_relocates {
     let items = LanguageItems.collect(fc.ref, input);
     std.panic.assert_eq(items.async_spawn_task(), input.decl(0usize));
     let exported = items.export_records();
-    let restored =
-        LanguageItems.from_records(false, exported.as_slice(), .decl_base = 10u32);
+    let restored = LanguageItems.from_records(false, exported.as_slice(), .decl_base = 10u32);
     std.panic.assert_eq(restored.async_spawn_task(), DeclId.new(10u32));
 }

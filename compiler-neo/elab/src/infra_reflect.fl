@@ -68,7 +68,8 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
                 .pointer_bytes = target.pointer_bytes().as(u32),
                 .query_option_cases = input.is_some(),
             );
-    let answer = resolve_layout(fc, world.ref, id, input)?;
+    var query = LayoutQuery { fc: fc, input: input, world: world }
+    let answer = query.ref.resolve_layout(id)?;
     if selector == 3u32 {
         if head(fc, id) is d? do {
             let info = fc.metadata(d)! {
@@ -76,7 +77,7 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
             }
 
             if info.kind == .packed_bit or info.encoding.is_some() {
-                let bits = world.try_bit_width(id)! {
+                let bits = query.world.try_bit_width(id)! {
                     _ => return null,
                 }
 
@@ -85,7 +86,7 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
         }
     }
 
-    return world.field_offset(answer, key.as(usize)) while selector == 4u32;
+    return query.world.field_offset(answer, key.as(usize)) while selector == 4u32;
     measure(fc, id, selector, answer)
 }
 
@@ -173,30 +174,37 @@ fn generated_attributes(fc: *Fcu, count: usize) -> HostObserveReply {
 -- Attributes share the ordinals of the field and variant queries. In
 -- particular, group declarations have no row and an unannotated member
 -- still contributes an empty Object.
-fn member_attributes(
-    pt: *PerThread<fc>,
+struct AttributeQuery where quote fc: *Fcu {
     input: UnitInput,
-    subject: TermId,
-    owner: DeclId,
-    variants: bool,
-) -> HostObserveReply where quote fc: *Fcu {
-    let file? = input.for_decl(owner) else { return failed(); }
-    let nodes? = member_nodes(input, owner, variants) else { return failed(); }
-    return failed() while nodes.len() != fc.field_count(owner);
-    let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
-    var values = Vec<ComptimeVal>.new();
-    for i in 0usize..nodes.len() {
-        let member = nodes.get(i).unwrap();
-        let value = if file.hir.member_attrs_of(member).is_empty() {
-            empty
-        } else {
-            infra_attrs.merged(pt, input, .type_term(subject), .member = member)! {
-                _ => return failed(),
+}
+
+impl AttributeQuery<fc> where quote fc: *Fcu {
+    fn members(
+        *self,
+        pt: *PerThread<fc>,
+        subject: TermId,
+        owner: DeclId,
+        variants: bool,
+    ) -> HostObserveReply {
+        let nodes? = member_nodes(self.input.*, owner, variants) else { return failed(); }
+        return failed() while nodes.len() != fc.field_count(owner);
+        let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
+        var values = Vec<ComptimeVal>.new();
+        for i in 0usize..nodes.len() {
+            let member = nodes.get(i).unwrap();
+            let input = self.input.*;
+            let file? = input.for_decl(owner) else { return failed(); }
+            let value = if file.hir.member_attrs_of(member).is_empty() {
+                empty
+            } else {
+                infra_attrs.merged(pt, input, .type_term(subject), .member = member)! {
+                    _ => return failed(),
+                }
             }
+            values.push(ComptimeVal.from_term_id(value));
         }
-        values.push(ComptimeVal.from_term_id(value));
+        .items(values)
     }
-    .items(values)
 }
 
 fn members(fc: *Fcu, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<ComptimeVal> {
@@ -598,7 +606,8 @@ fn canonical_global_digest(
     h.finish_128()
 }
 
-fn populate_type_id_world(fc: *Fcu, world: *PoolTypeIdWorld, root: TermId, input: ?UnitInput) {
+fn populate_type_id_world(fc: *Fcu, root: TermId, input: ?UnitInput) -> &fc.pool PoolTypeIdWorld {
+    var world = PoolTypeIdWorld.new(fc.pool);
     let pool = fc.pool;
     var todo = Vec<TermId>.new();
     var visited = std.collections.HashMap<TermId, bool>.new();
@@ -667,11 +676,11 @@ fn populate_type_id_world(fc: *Fcu, world: *PoolTypeIdWorld, root: TermId, input
             }
         }
     }
+    world
 }
 
 fn type_id(fc: *Fcu, id: TermId, .input: ?UnitInput = null) -> ?TermId {
-    var world = PoolTypeIdWorld.new(fc.pool);
-    populate_type_id_world(fc, world.ref, id, input);
+    var world = populate_type_id_world(fc, id, input);
     let hash = world.try_abi_type_id(TypeRef.pure_core(id))! {
         _ => return null,
     }
@@ -764,39 +773,49 @@ fn custom_optional(input: UnitInput, subject: TermId) -> ?bool where quote fc: *
 
 -- Let the layout engine discover dependencies after substitution. Pointer
 -- targets and unused type arguments never require a declaration query.
-fn resolve_layout(fc: *Fcu, world: *PoolLayoutWorld, id: TermId, input: ?UnitInput) -> ?TypeLayout {
-    while true {
-        if world.try_layout_of(id) is answer! do {
-            return answer;
-        }
-        if world.missing_option_case() is child? do {
-            let source = input?;
-            let present = custom_optional<fc>(source, child)?;
-            world.register_option_case(child, .present = present);
-            continue;
-        }
-        let decl = world.missing_definition()?;
-        layouts.load_definition(fc, world, decl, input)! {
-            _ => return null,
-        }
-    }
-    null
+struct LayoutQuery {
+    fc: *Fcu,
+    input: ?UnitInput,
+    world: PoolLayoutWorld,
 }
 
-fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId, input: ?UnitInput) -> ?TypeLayout {
-    if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
-        let decl = DeclId.new(fc.pool.data_of(t))?;
-        let registered = fc.layout(decl)! {
-            _ => return null,
+impl LayoutQuery {
+    fn resolve_layout(*self, id: TermId) -> ?TypeLayout {
+        while true {
+            if self.world.try_layout_of(id) is answer! do {
+                return answer;
+            }
+            if self.world.missing_option_case() is child? do {
+                let source = self.input.*?;
+                let fc = self.fc.*;
+                let present = custom_optional<fc>(source, child)?;
+                self.world.register_option_case(child, .present = present);
+                continue;
+            }
+            let decl = self.world.missing_definition()?;
+            layouts.load_definition(self.fc.*, self.world, decl, self.input.*)! {
+                _ => return null,
+            }
         }
-        if registered is cached? do {
-            return cached;
-        }
+        null
     }
-    resolve_layout(fc, world, t, input)
+
+    fn slot_layout(*self, t: TermId) -> ?TypeLayout {
+        let fc = self.fc.*;
+        if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
+            let decl = DeclId.new(fc.pool.data_of(t))?;
+            let registered = fc.layout(decl)! {
+                _ => return null,
+            }
+            if registered is cached? do {
+                return cached;
+            }
+        }
+        self.resolve_layout(t)
+    }
 }
 
-fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>, input: ?UnitInput) -> ?u64 {
+fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>, input: *?UnitInput) -> ?u64 {
     let word = fc.target.*.pointer_bytes().as(u32);
     let locals = body.locals_slice();
     var raw_slots = Vec<TypeRef>.new();
@@ -818,11 +837,13 @@ fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>, input: ?UnitInput
         }
         slots.push(concrete);
     }
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = word, .query_option_cases = input.is_some());
+    var world =
+        PoolLayoutWorld.new(fc.pool, .pointer_bytes = word, .query_option_cases = input.*.is_some());
+    var query = LayoutQuery { fc: fc, input: input.*, world: world }
     var total = 0u64;
     var max_align = word;
     for i in 0usize..slots.len() {
-        let item = slot_layout(fc, world.ref, slots[i].*, input)?;
+        let item = query.ref.slot_layout(slots[i].*)?;
         total = align_up(total, item.align)?.checked_add(item.size)?;
         max_align = max_align.max(item.align);
     }
@@ -928,7 +949,7 @@ fn instantiate_instance_args(
 
 fn inspect_body_stack(
     pt: *PerThread<fc>,
-    input: ?UnitInput,
+    input: *?UnitInput,
     body: *BodyIr,
     subst: Slice<TypeRef>,
     visiting: *Vec<DeclId>,
@@ -1050,7 +1071,7 @@ fn inspect_body_stack(
 
 fn stack_bound_of(
     pt: *PerThread<fc>,
-    input: ?UnitInput,
+    input: *?UnitInput,
     decl: DeclId,
     subst: Slice<TypeRef>,
     visiting: *Vec<DeclId>,
@@ -1078,7 +1099,7 @@ fn stack_bound_of(
         outcome = inspect_body_stack(pt, input, owned.ref, subst, visiting, memo, depth);
     }
     if not resolved {
-        if input is src? do {
+        if input.* is src? do {
             if src.for_decl(decl) is file? do {
                 if file.owner(decl) is owner? do {
                     if owner.body.is_some() {
@@ -1141,7 +1162,7 @@ fn bounded_stack_bytes(
     let entry? = target else { return failed(); }
     var visiting = Vec<DeclId>.new();
     var memo = HashMap<DeclId, StackBoundResult>.new();
-    let result = stack_bound_of(pt, input, entry, Slice<TypeRef>.empty(), visiting.ref, memo.ref, 0u32);
+    let result = stack_bound_of(pt, input.ref, entry, Slice<TypeRef>.empty(), visiting.ref, memo.ref, 0u32);
     result match {
         .unavailable => failed(),
         .unbounded => HostObserveReply.ready(ComptimeVal.null_of(TermId.ty_opt_usize)),
@@ -1426,22 +1447,16 @@ fn struct_field_is_visible(fc: *Fcu, input: ?UnitInput, packed: TermId) -> HostO
 
 fn struct_field_default_entry(
     pt: *PerThread<fc>,
-    input: ?UnitInput,
+    input: *?UnitInput,
     subject: TermId,
     fidx: usize,
-) -> HostObserveReply where quote fc: *Fcu {
+) -> HostObserveReply
+where
+    quote fc: *Fcu,
+    requires separated(input, fc.pool.bindings_view()),
+{
     let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
     let owner? = head(fc, subject) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let scope? = input else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let file? = scope.for_decl(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let owner_rec? = file.owner(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let nodes? = member_nodes(scope, owner, false) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let field_node? = nodes.get(fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    let frow? = file.hir.node(field_node) else { return .ready(ComptimeVal.from_term_id(empty)); }
-    return .ready(ComptimeVal.from_term_id(empty)) while frow.children.len_usize() < 2usize;
-    let def_expr? = file.hir.child(field_node, 1usize) else {
-        return .ready(ComptimeVal.from_term_id(empty));
-    }
     let raw_field_ty? = fc.field_type(owner, fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
     var unit = unit_elab.UnitElab.new(owner);
     let tag = fc.pool.tag_of(subject);
@@ -1458,6 +1473,16 @@ fn struct_field_default_entry(
     } else {
         raw_field_ty
     }
+    let scope? = input.* else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let file? = scope.for_decl(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let owner_rec? = file.owner(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let nodes? = member_nodes(scope, owner, false) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let field_node? = nodes.get(fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let frow? = file.hir.node(field_node) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    return .ready(ComptimeVal.from_term_id(empty)) while frow.children.len_usize() < 2usize;
+    let def_expr? = file.hir.child(field_node, 1usize) else {
+        return .ready(ComptimeVal.from_term_id(empty));
+    }
     ingest.register_protocols<fc>(file, unit.ref);
     var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
         pt: pt,
@@ -1467,10 +1492,7 @@ fn struct_field_default_entry(
         site: owner_rec.node,
         frames: Vec<closures.Frame>.new(),
     }
-    let checked = state.ref.check(def_expr, TypeRef.pure_core(field_ty))! {
-        _ => return .ready(ComptimeVal.from_term_id(empty)),
-    }
-    let resolved = state.ref.fold_term(checked)! {
+    let (resolved, _) = state.ref.fold_attr_value(def_expr, TypeRef.pure_core(field_ty))! {
         _ => return .ready(ComptimeVal.from_term_id(empty)),
     }
     let words = [1u32, 0u32, resolved.raw_u32(), field_ty.raw_u32()];
@@ -1530,24 +1552,43 @@ fn query(
     variant: u32,
     input: ?UnitInput,
 ) -> HostObserveReply where quote fc: *Fcu {
+    query_with_source(pt, op, selector, t, key, variant, input.ref)
+}
+
+fn query_with_source(
+    pt: *PerThread<fc>,
+    op: u8,
+    selector: u32,
+    t: TermId,
+    key: u32,
+    variant: u32,
+    source: *?UnitInput,
+) -> HostObserveReply
+where
+    quote fc: *Fcu,
+    requires separated(
+        source,
+        union_view(fc.pool.bindings_view(), fc.pool.intern_view(), fc.strings.intern_view()),
+    ),
+{
     return failed() while not fc.pool.contains(t);
     if op == RawOp.reflect_unary.code() and selector == RawOp.TYPE_ATTRIBUTES {
-        return infra_attrs.observe(pt, input, .type_term(t));
+        return infra_attrs.observe(pt, source.*, .type_term(t));
     }
     if op == RawOp.reflect_unary.code() and selector == RawOp.REFLECT_CALLABLE.as(u32) {
-        return reflect_callable(fc, input, t);
+        return reflect_callable(fc, source.*, t);
     }
     if op == RawOp.reflect_unary.code() and selector == RawOp.BOUNDED_STACK_BYTES.as(u32) {
-        return bounded_stack_bytes(pt, input, t);
+        return bounded_stack_bytes(pt, source.*, t);
     }
     if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
-        return struct_field_is_visible(fc, input, t);
+        return struct_field_is_visible(fc, source.*, t);
     }
     if
         op == RawOp.reflect_unary.code()
             and selector == luna_comptime.SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32)
     {
-        return struct_field_default_entry(pt, input, t, key.as(usize));
+        return struct_field_default_entry(pt, source, t, key.as(usize));
     }
 
     let d = head(fc, t);
@@ -1566,7 +1607,7 @@ fn query(
         }
     }
     if op == RawOp.type_layout.code() {
-        let size? = layout(fc, t, selector, key, .input = input) else { return failed(); }
+        let size? = layout(fc, t, selector, key, .input = source.*) else { return failed(); }
         if selector == type_members.HAS_NICHE {
             return HostObserveReply.ready(ComptimeVal.from_bool(size != 0u64));
         }
@@ -1592,7 +1633,7 @@ fn query(
             or op == RawOp.field_offset_of.code()
             or op == RawOp.field_value.code()
     {
-        let names? = members(fc, t, true, input) else { return failed(); }
+        let names? = members(fc, t, true, source.*) else { return failed(); }
 
         for i in 0usize..names.len() {
             let sym = names.get(i).unwrap().as_term_id().unwrap();
@@ -1604,14 +1645,14 @@ fn query(
             }
 
             if op == RawOp.field_offset_of.code() {
-                let offset? = layout(fc, t, 4u32, i.as(u32), .input = input) else { return failed(); }
+                let offset? = layout(fc, t, 4u32, i.as(u32), .input = source.*) else { return failed(); }
                 let value? = ComptimeVal.from_u64(offset, .size = true) else { return failed(); }
 
                 return HostObserveReply.ready(value);
             }
             return HostObserveReply.ready(ComptimeVal.TRUE) while op == RawOp.type_has_field.code();
 
-            let fields? = members(fc, t, false, input) else { return failed(); }
+            let fields? = members(fc, t, false, source.*) else { return failed(); }
             return HostObserveReply.ready(fields.get(i).unwrap());
         }
 
@@ -1621,9 +1662,9 @@ fn query(
 
     if op == RawOp.enum_structure.code() or op == RawOp.variant_field_type.code() {
         let owner? = d else { return failed(); }
-        let variants? = members(fc, t, false, input) else { return failed(); }
+        let variants? = members(fc, t, false, source.*) else { return failed(); }
         if op == RawOp.enum_structure.code() and variant == u32.MAX {
-            let scope? = input else { return failed(); }
+            let scope? = source.* else { return failed(); }
             return failed() while selector > 4u32;
             let data? = enum_metadata(fc, scope.ref, owner, variants.as_slice(), selector) else {
                 return failed();
@@ -1640,7 +1681,7 @@ fn query(
 
                 return HostObserveReply.ready(selected);
             }
-            let fields? = members(fc, part, false, input) else { return failed(); }
+            let fields? = members(fc, part, false, source.*) else { return failed(); }
             let value? = fields.get(key.as(usize)) else { return failed(); }
 
             return HostObserveReply.ready(value);
@@ -1651,7 +1692,7 @@ fn query(
             return HostObserveReply.items(Vec<ComptimeVal>.new());
         }
 
-        let fields? = members(fc, part, selector == 3u32, input) else { return failed(); }
+        let fields? = members(fc, part, selector == 3u32, source.*) else { return failed(); }
         return HostObserveReply.items(fields);
     }
 
@@ -1670,21 +1711,22 @@ fn query(
                 return generated_attributes(fc, count);
             }
         }
-        let scope? = input else { return failed(); }
-        return member_attributes(pt, scope, t, owner, variants);
+        let input? = source.* else { return failed(); }
+        var query = AttributeQuery<fc> { input: input }
+        return query.ref.members(pt, t, owner, variants);
     }
     if selector == luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES.as(u32) {
-        let fields? = members(fc, t, true, input) else { return failed(); }
+        let fields? = members(fc, t, true, source.*) else { return failed(); }
         var out = Vec<ComptimeVal>.with_capacity(fields.len());
         for i in 0usize..fields.len() {
-            let code = if d is owner? do { field_visibility_code(fc, input, owner, i) } else { 1u8 }
+            let code = if d is owner? do { field_visibility_code(fc, source.*, owner, i) } else { 1u8 }
             let val? = ComptimeVal.from_u64(code.as(u64), .size = false) else { return failed(); }
             out.push(val);
         }
         return .items(out);
     }
     if selector == luna_comptime.SEL_STRUCT_FIELD_BYTE_OFFSETS.as(u32) {
-        let fields? = members(fc, t, true, input) else { return failed(); }
+        let fields? = members(fc, t, true, source.*) else { return failed(); }
         let is_bit = if d is owner? do {
             let md = fc.metadata(owner)! {
                 _ => return failed(),
@@ -1697,7 +1739,7 @@ fn query(
         for i in 0usize..fields.len() {
             if is_bit {
                 out.push(ComptimeVal.null_of(TermId.ty_opt_usize));
-            } else if layout(fc, t, 4u32, i.as(u32), .input = input) is off? do {
+            } else if layout(fc, t, 4u32, i.as(u32), .input = source.*) is off? do {
                 let payload = encode_u64_term(fc, off);
                 let words = [TermId.ty_opt_usize.raw_u32(), payload.raw_u32()];
                 let some = fc.pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice());
@@ -1727,9 +1769,8 @@ fn query(
         selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32)
             or selector == luna_comptime.SEL_UNION_FIELD_TYPES.as(u32)
     {
-        let fields? = members(fc, t, selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32), input) else {
-            return failed();
-        }
+        let names = selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32);
+        let fields? = members(fc, t, names, source.*) else { return failed(); }
         return .items(fields);
     }
     if selector == luna_comptime.SEL_UNION_IS_C_ABI.as(u32) {
@@ -1747,7 +1788,7 @@ fn query(
         if md.encoding.is_some() {
             return .ready(ComptimeVal.from_u64(2u64).unwrap());
         }
-        if input is scope? do {
+        if source.* is scope? do {
             if member_nodes(scope, owner, true) is leaves? do {
                 if leaves.get(0usize) is first? do {
                     if scope.for_decl(owner) is file? do {
@@ -1764,7 +1805,7 @@ fn query(
     }
     if selector == luna_comptime.SEL_ENUM_SYMBOL_VALUES.as(u32) {
         let owner? = d else { return failed(); }
-        let scope? = input else { return failed(); }
+        let scope? = source.* else { return failed(); }
         let file? = scope.for_decl(owner) else { return failed(); }
         let leaves? = member_nodes(scope, owner, true) else { return failed(); }
         var out = Vec<ComptimeVal>.with_capacity(leaves.len());
@@ -1854,7 +1895,7 @@ fn query(
         let span_ty_opt = TermId.from_raw(key);
         if is_decl_span {
             let raw_span: ?Tuple<str, luna_base.DiagSpan> = if d is owner? do {
-                if input is scope? do {
+                if source.* is scope? do {
                     if scope.for_decl(owner) is file? do {
                         if file.owner(owner) is item? do {
                             (file_span_label(fc, file), file.span(item.node))
@@ -1909,7 +1950,10 @@ fn query(
                 let built? = make_synthetic_span(fc, span_ty) else { return failed(); }
                 built
             } else {
-                make_span_tuple(fc, luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32))
+                make_span_tuple(
+                    fc,
+                    luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32),
+                )
             }
             for _ in 0usize..count {
                 out.push(ComptimeVal.from_term_id(span));
@@ -1917,7 +1961,7 @@ fn query(
             return .items(out);
         }
         let owner? = d else { return failed(); }
-        let scope? = input else { return failed(); }
+        let scope? = source.* else { return failed(); }
         let file? = scope.for_decl(owner) else { return failed(); }
         let label = String.from_str(file_span_label(fc, file));
         let is_enum = is_enum_var_spans or is_enum_vf_spans;
@@ -1980,7 +2024,7 @@ fn query(
                 fc,
                 t,
                 selector == 7u32 or selector == 9u32,
-                input,
+                source.*,
             ) else {
                 return failed();
             }
@@ -1988,12 +2032,12 @@ fn query(
         },
 
         11u32 => {
-            let result? = type_id(fc, t, .input = input) else { return failed(); }
+            let result? = type_id(fc, t, .input = source.*) else { return failed(); }
             .ready(ComptimeVal.from_term_id(result))
         },
 
         12u32 => {
-            let printer = type_display.TypePrinter { fc: fc, input: input }
+            let printer = type_display.TypePrinter { fc: fc, input: source.* }
             let text = printer.format(TypeRef.pure_core(t));
             let key = fc.strings.intern(text.as_str())! {
                 _ => return failed(),
@@ -2012,7 +2056,10 @@ fn query(
             .ready(ComptimeVal.from_term_id(word))
         },
 
-        23u32 => .ready(ComptimeVal.from_bool(layout(fc, t, 0u32, u32.MAX, .input = input).is_none())),
+        23u32 => {
+            let size = layout(fc, t, 0u32, u32.MAX, .input = source.*);
+            .ready(ComptimeVal.from_bool(size.is_none()))
+        },
         24u32 => {
             return failed() while fc.pool.tag_of(t) != RawTermTag.val_symbol;
 

@@ -345,7 +345,14 @@ impl:rows Binder {
 
                 if not is_view and recv_tag == .cast_expr {
                     let subject = self.resolve(self.child(base, 0usize)!)!;
-                    projected = self.constraint_member(self.child(base, 1usize)!, subject, name, .lookup = .callable)!;
+                    projected =
+                        self
+                            .constraint_member(
+                                self.child(base, 1usize)!,
+                                subject,
+                                name,
+                                .lookup = .callable,
+                            )!;
                     return error ElabErr.UnknownName while projected.is_none();
                 } else if not is_view and recv_tag != .resolved_module {
                     let resolved_receiver = self.resolve(base)!;
@@ -363,7 +370,7 @@ impl:rows Binder {
                                     resolved_receiver,
                                     name,
                                     false,
-                                    .symbol = hir.node(base).unwrap().name,
+                                    .symbol = self.input.hir.*.node(base).unwrap().name,
                                 );
                         direct match {
                             found! => {
@@ -372,7 +379,8 @@ impl:rows Binder {
                                 types.push(resolved_receiver);
                             },
                             error .UnknownName => {
-                                let candidate = self.associated(resolved_receiver, name, .lookup = .callable);
+                                let candidate =
+                                    self.associated(resolved_receiver, name, .lookup = .callable);
                                 if candidate matches error ElabErr.UnknownName {
                                     decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
                                     receiver_type = TermId.ty_type;
@@ -408,7 +416,7 @@ impl:rows Binder {
         }
 
         if decl.is_none() {
-            decl = reference(fc, input, head, name);
+            decl = reference(fc, self.input.*, head, name);
         }
 
         let d? = decl else { return error ElabErr.UnknownName; }
@@ -431,7 +439,8 @@ impl:rows Binder {
             var values = Vec<TypeRef>.new();
 
             if applied {
-                self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+                let _ = self.actuals(raw_head, positional.ref, names.ref, named.ref)!;
+                binder = self.nested(d)!;
             }
 
             self
@@ -462,6 +471,7 @@ impl:rows Binder {
                 luna_pool.all_closed(fc.pool, types.as_slice())
                     and luna_pool.all_closed(fc.pool, args.as_slice());
             if invoke and not bound {
+                binder = self.nested(d)!;
                 var values = Vec<TypeRef>.new();
                 self
                     .bind_arguments(
@@ -480,6 +490,7 @@ impl:rows Binder {
             }
         }
 
+        binder = self.nested(d)!;
         let scope = binder.input.hir;
         var count = 0usize;
         for j in 0usize..scope.node(row.node).unwrap().children.len_usize() {
@@ -563,14 +574,15 @@ impl:rows Binder {
         -- the recipe. The declaration retains its actual return type.
         if is_view and domain != TermId.ty_memory_view {
             return error ElabErr.InvalidType while fc.pool.tag_of(domain) != RawTermTag.pointer;
-            return error ElabErr.InvalidType while input.builtin_root.is_some()
-                and ingest.builtin_trait(fc, input, "AsCell").is_none();
+            return error ElabErr.InvalidType while self.input.*.builtin_root.is_some()
+                and ingest.builtin_trait(fc, self.input.*, "AsCell").is_none();
         }
         if invoke {
+            var callee = self.nested(d)!;
             requirements
                 .application(
                     self,
-                    binder.ref,
+                    callee.ref,
                     row.node,
                     method_subst.as_slice(),
                     .receiver = impl_subject,

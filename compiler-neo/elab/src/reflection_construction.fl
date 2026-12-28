@@ -16,23 +16,25 @@ use reflection_projections.{argument, ordinal}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn definition(
-    state: *Expressions<fc, Phase>,
-    n: HirNode,
-    tagged: bool,
-    out: TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let count = tagged.select(3usize, 2usize);
-    return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
-    let target = state.type_at(state.child(n, 1usize)!)!;
-    return error ElabErr.TypeMismatch while target != out.core;
-    if tagged {
-        let tag = state.check(state.child(n, 2usize)!, ty(TermId.ty_usize))!;
-        let fields = state.check(state.child(n, 3usize)!, null)!;
-        return state.emit(n, RawOp.construct_enum, pack2(tag.raw_u32(), fields.raw_u32()), out);
+impl:construct_definition_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
+    fn construct_definition(
+        *self,
+        n: HirNode,
+        tagged: bool,
+        out: TypeRef,
+    ) -> !ElabErr ExprId {
+        let count = tagged.select(3usize, 2usize);
+        return error ElabErr.InvalidCall while n.children.len_usize() != count + 1usize;
+        let target = self.type_at(self.child(n, 1usize)!)!;
+        return error ElabErr.TypeMismatch while target != out.core;
+        if tagged {
+            let tag = self.check(self.child(n, 2usize)!, ty(TermId.ty_usize))!;
+            let fields = self.check(self.child(n, 3usize)!, null)!;
+            return self.emit(n, RawOp.construct_enum, pack2(tag.raw_u32(), fields.raw_u32()), out);
+        }
+        let fields = self.check(self.child(n, 2usize)!, null)!;
+        self.emit(n, RawOp.construct_struct, fields.raw_u32().as(u64), out)
     }
-    let fields = state.check(state.child(n, 2usize)!, null)!;
-    state.emit(n, RawOp.construct_struct, fields.raw_u32().as(u64), out)
 }
 
 fn schema(

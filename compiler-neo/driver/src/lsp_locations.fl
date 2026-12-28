@@ -142,14 +142,15 @@ fn collect(
     session: *Session,
     engine: *DriverEngine,
     cmd: DriverCommand,
-    req: SemanticRequest,
+    req: *SemanticRequest,
     include: bool,
 ) -> !RpcErr String
 where
     requires separated(session, engine),
+    requires separated(req, engine),
 {
     let rename = cmd == .rename_cmd;
-    let reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+    let reply = engine.execute_semantic(.query_cmd(.def_q), req.*)! {
         _ => return error RpcErr.RequestFailed,
     }
     let items = Json.parse(reply.payload.as_str()).ok_or(RpcErr.RequestFailed)!;
@@ -168,8 +169,8 @@ where
         let candidate = session.workspace.roots[i];
         continue while not candidate.active.*;
         let path = candidate.name.as_str();
-        continue while path != req.path and not candidate.affected(owner.file, root);
-        var part = req;
+        continue while path != req.path.* and not candidate.affected(owner.file, root);
+        var part = req.*;
         part.path = path;
         part.file = owner.file;
         part.offset = owner.start;
@@ -183,9 +184,9 @@ where
         let entries = rows.field(0usize, "items").ok_or(RpcErr.Internal)!;
         -- Directory watches may overapproximate the input set.
         continue while rows.first(entries).is_none();
-        locations.ref.add(session, rows.ref, entries, req.replacement, include, .owner = owner)!;
+        locations.ref.add(session, rows.ref, entries, req.replacement.*, include, .owner = owner)!;
         found_owner = found_owner or path == root;
-        found_caller = found_caller or path == req.path;
+        found_caller = found_caller or path == req.path.*;
     }
     return error RpcErr.RequestFailed while not found_caller or (rename and not found_owner);
     locations.ref.finish(session, rename)

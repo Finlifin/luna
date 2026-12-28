@@ -57,6 +57,7 @@ fn ensure_fn_body(
     id: DeclId,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
     let owner = input.owner(id).unwrap();
+    let span = input.span(owner.body.unwrap_or(owner.node));
     pt
         .ensure_unit(
             AnalUnit.of(.fn_body, id.raw_u32()),
@@ -79,7 +80,7 @@ fn ensure_fn_body(
                     result! {
                         err => {
                             if not reported {
-                                fc.report(err.diagnostic(input.span(owner.body.unwrap_or(owner.node))));
+                                fc.report(err.diagnostic(span));
                             }
 
                             return error QueryErr.Failed;

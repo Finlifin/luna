@@ -11,13 +11,13 @@ use std.prelude.*;
 use unit_elab.ElabErr;
 
 fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr TermId {
-    let hir = binder.input.hir.*;
-    let count = hir.node(id).unwrap().children.len_usize();
+    let row = binder.input.hir.*.node(id).unwrap();
+    let count = row.children.len_usize();
     return error ElabErr.InvalidType while count == 0usize;
     let pattern_code = kind == .ctx_pat_ty;
     let at = pattern_code.select(0usize, count - 1usize);
     let value = binder.resolve(binder.child(id, at)!)!;
-    let mods = hir.node(id).unwrap().flags'bitvec.as(luna_base.FnModifiers);
+    let mods = row.flags'bitvec.as(luna_base.FnModifiers);
     var words = Vec<u32>.new();
     words.push(value.raw_u32());
     let count_word = if not pattern_code and mods.is_unsafe {
@@ -29,7 +29,7 @@ fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr
     for i in 0usize..count {
         continue while i == at;
         let source = binder.child(id, i)!;
-        let key? = hir.node(source).unwrap().name else { return error ElabErr.InvalidType; }
+        let key? = binder.input.hir.*.node(source).unwrap().name else { return error ElabErr.InvalidType; }
         for j in 0usize..(words.len() - 2usize) / 2usize {
             return error ElabErr.InvalidType while words.get(2usize + j * 2usize) == key.raw_u32();
         }
@@ -59,6 +59,14 @@ struct QuoteScope {
 
 derive Copy, Clone for QuoteScope;
 
+impl QuoteScope {
+    -- Only slots in the generator prefix can be observed through a binder.
+    -- Reserve once per quote, including room for every distinct such slot.
+    fn reserve_locals(self, locals: *Vec<LocalIdx>) {
+        locals.reserve(self.end.saturating_sub(self.start));
+    }
+}
+
 -- Value lookup and type formation share the same snapshot suffix.
 -- Entries refer to the generator's physical slots, never quote ports.
 struct QuoteCaptures {
@@ -74,7 +82,10 @@ impl QuoteCaptures {
         for i in self.scope.captures..self.locals.len() {
             return while self.locals.get(i) == slot;
         }
-        self.locals.push(slot);
+        -- The binder borrows the capture stack, but cannot relocate it.
+        if self.locals.push_within_capacity(slot).is_some() {
+            std.panic.panic("quote captures exceed the reserved generator slots");
+        }
     }
 }
 
@@ -637,6 +648,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             infer_bindings: false,
             outer_unsafe: previous_unsafe,
         }
+        scope.reserve_locals(self.quote_captures);
         self.quote_scope.* = scope;
         self.scope_start.* = scope.end;
         self.holes.* = 0u8;
@@ -870,8 +882,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unsafe_scope.* = inner_unsafe;
         self.quote_scope.* = scope;
         self.scope_start.* = start;
-        slots.truncate(scope.end);
-        slots.extend_from_slice(runtime.as_slice());
+        self.unit.*.slots.truncate(scope.end);
+        self.unit.*.slots.extend_from_slice(runtime.as_slice());
         checked
     }
 
@@ -886,7 +898,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let slot = self.declare(SymId.empty, obligation, false, true)!;
         self.quote_step.* =
             self.emit(n, RawOp.let_op, pack2(slot.raw_u32(), code.raw_u32()), ty(TermId.ty_void));
+        -- A splice creates a fresh slot outside the generator prefix.
+        -- Its insertion must leave room for subsequent type/value lookups.
+        let scope = self.quote_scope.*.ok_or(ElabErr.InvalidExpression)!;
         self.quote_captures.push(slot);
+        scope.reserve_locals(self.quote_captures);
         let local = self.unit.*.body.local_read(slot, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,
         }
@@ -1039,7 +1055,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if not self.unit.*.normalized_instance.* {
                 if expr_stage.local_binding(body, slot, mark.expr_len) is (_, init)? do {
                     let local = body.locals_slice()[slot.index()].*;
-                    if local.is_comptime and not local.is_mutable and body.op_of(init) == RawOp.residual_comptime {
+                    if
+                        local.is_comptime
+                            and not local.is_mutable
+                            and body.op_of(init) == RawOp.residual_comptime
+                    {
                         return self.splice_packet(n, code, actuals.as_slice());
                     }
                 }
@@ -1052,9 +1072,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .code_expr_assignable(item.proof.ty.*, t.core);
                 self.unit.*.body.rollback(mark);
                 let frozen = self.fragments.get_ref(i).unwrap();
-                return expr_stage
+                return self
                     .copy_fragment(
-                        self,
                         self.unit.*.body,
                         n.span,
                         frozen.proof,
@@ -1069,9 +1088,8 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if expr_stage.reads_owner(proof.ref, self.unit.*.owner.*) {
             let frozen = self.materialize_fragment(n, proof.ref)!;
             self.unit.*.body.rollback(mark);
-            return expr_stage
+            return self
                 .copy_fragment(
-                    self,
                     self.unit.*.body,
                     n.span,
                     frozen.proof.ref,
@@ -1093,13 +1111,18 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         result: TypeRef,
     ) -> !ElabErr ExprId {
         self.hole()!;
-        let previous = self.input.*;
-        var scope = previous.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        scope.default_owner = decl;
-        self.input.* = scope;
-
-        let entry = scope.owner(decl).unwrap();
+        -- Snapshot the formal names before declaring locals. Only the
+        -- template body is elaborated in the callee's lexical scope.
+        let file = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let entry = file.owner(decl).unwrap();
         let source? = entry.body else { return error ElabErr.InvalidDeclaration; }
+        var names = Vec<SymId>.with_capacity(args.len());
+        for i in 0usize..args.len() {
+            let index = args[i].index.*;
+            return error ElabErr.InvalidCall while index >= params.len();
+            let param = file.hir.node(params[index].*).unwrap();
+            names.push(param.name.unwrap_or(SymId.empty));
+        }
         let mark = self.unit.*.slots.len();
         let old_scope = self.scope_start.*;
         let old_return = self.returns.*;
@@ -1118,10 +1141,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 0usize..args.len() {
             let arg = args[i].*;
             let value = arg.value.unwrap();
-            return error ElabErr.InvalidCall while arg.index >= params.len();
-
-            let param = self.node(params[arg.index].*);
-            let name = param.name.unwrap_or(SymId.empty);
+            let name = names.get(i).unwrap();
             let local = self.declare(name, self.value_type(value), false, false)!;
             steps
                 .push(
@@ -1129,8 +1149,12 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 );
         }
 
+        let previous = self.input.default_owner.*;
+        var scope = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        scope.default_owner = decl;
+        self.select_input(scope);
         let body = self.check(source, result)!;
-        self.input.* = previous;
+        self.restore_input(previous);
         let jump =
             self
                 .emit(
@@ -1360,6 +1384,29 @@ test loop_generated_quotes_capture_each_preceding_value {
         }
     }
     std.panic.assert_eq(additions, 2usize);
+}
+
+test splice_and_all_generator_slots_share_the_quote_capture_stack {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "comptime fn seed() -> <|-u32> { '(20u32) } "
+                "comptime fn emit(a:u32,b:u32,c:u32,d:u32) -> <|-u32> { "
+                "'(~<seed()> + a + b + c + d + a) } "
+                "fn run() -> u32 { ~<emit(1u32,3u32,7u32,10u32)> }",
+                code.ref,
+            )
+            .unwrap();
+    var additions = 0usize;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.int_add {
+            additions += 1usize;
+        }
+    }
+    std.panic.assert_eq(additions, 5usize);
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.splice_expr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.quote_expr));
 }
 
 test quoted_type_aliases_retain_method_evidence_and_named_arguments {

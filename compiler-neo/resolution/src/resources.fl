@@ -96,7 +96,7 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 -- implementation or grant copying to a nominal wrapper here.
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
     pool.primitive_family(t).is_some() -- A callback predicate constrains calls but leaves a bare function
-         -- address copyable. A closure still has an environment.
+    -- address copyable. A closure still has an environment.
         or pool.function_core(pool.callback_base(t)).is_some();
 
 struct CachedWalk {
@@ -596,11 +596,10 @@ where
         -- of the enclosing type. Resolve it before inspecting either the
         -- field layout or its ownership evidence. Rigid slots keep their
         -- own identity and must still prove each capability explicitly.
-        while
-            has_reach_bound(self.search.unit.*.pool, subject.core)
-                or (self.search.unit.*.pool.tag_of(subject.core)
-                    matches .associated_type or .associated_type_call)
-        {
+        while has_reach_bound(self.search.unit.*.pool, subject.core)
+            or (self.search.unit.*.pool.tag_of(subject.core)
+                matches .associated_type
+                or .associated_type_call) {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
             if has_reach_bound(self.search.unit.*.pool, subject.core) {
@@ -1919,8 +1918,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, copy_trait),
                     ImplRequirement.satisfies(bound_t, copy_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let req_et_clone =
         builder
@@ -1929,8 +1927,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, clone_trait),
                     ImplRequirement.satisfies(bound_t, clone_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -2293,8 +2290,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
                 [
                     ImplRequirement.satisfies(b0, clone_trait),
                     ImplRequirement.unequal(id_of_b1, id_of_default),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic

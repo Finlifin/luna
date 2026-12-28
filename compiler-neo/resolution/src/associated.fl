@@ -173,13 +173,13 @@ where
     quote pa: lift *PA,
 {
     let tag = fcu.pool.tag_of(value.core);
-    return .selection_failed(.invalid_image(.InvalidRecord))
-        while not (tag matches .associated_type or .associated_type_call);
+    return .selection_failed(.invalid_image(.InvalidRecord)) while not (tag
+        matches .associated_type
+        or .associated_type_call);
     let size = fcu.pool.extra_slice(value.core).len_usize();
-    return .selection_failed(.invalid_image(.InvalidRecord))
-        while size < 4usize
-            or (tag == .associated_type
-                and fcu.pool.extra_word(value.core, 3usize).unwrap().as(usize) != size - 4usize);
+    return .selection_failed(.invalid_image(.InvalidRecord)) while size < 4usize
+        or (tag == .associated_type
+            and fcu.pool.extra_word(value.core, 3usize).unwrap().as(usize) != size - 4usize);
     var search = Search<
         OA,
         oa,

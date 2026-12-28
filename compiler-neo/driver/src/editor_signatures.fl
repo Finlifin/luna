@@ -144,13 +144,17 @@ impl Index {
         quote file: FileId,
     {
         let cached = if revision is edit? do {
-            if reused_hir and edit.reuse_index.* { edit.previous_calls.remove(file.index()) } else { null }
+            let key = file.index();
+            if reused_hir and edit.reuse_index.* { edit.previous_calls.get_ptr(key.ref) } else { null }
         } else {
             null
         }
         let calls = if cached is prior? do {
             revision.unwrap().reused_calls.* += 1usize;
-            prior
+            var saved = Calls {}
+            saved.ref.rows.extend_from_slice(prior.rows.as_slice());
+            saved.ref.args.extend_from_slice(prior.args.as_slice());
+            saved
         } else {
             Self.scan<map, file>(tree)
         }

@@ -8,6 +8,7 @@ use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_lex.decode_string_literal;
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use requirements.prove_case;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -395,15 +396,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             return sign while fits_integer(magnitude, negative, bits, sign);
             rejected = known;
         } else if fc.pool.tag_of(target) matches .bound or .bound_large or .rigid_type or .associated_type {
-            let all = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-                let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
-                let (bits, sign)? = int_info(fc, t) else { return false; }
-                if not fits_integer(magnitude, negative, bits, sign) {
-                    rejected = t;
-                    return false;
-                }
-                signed = signed and sign;
-                true
+            let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+            let all = cases.ref.prove_all()# {
+                prove_case(fact) =>
+                    fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                        let t? = unit.ptc.proven_constructor(fc.pool, target) else { return false; }
+                        let (bits, sign)? = int_info(fc, t) else { return false; }
+                        if not fits_integer(magnitude, negative, bits, sign) {
+                            rejected = t;
+                            return false;
+                        }
+                        signed = signed and sign;
+                        true
+                    },
             }
             return signed while all!;
         }
@@ -900,7 +905,8 @@ test custom_numeric_literal_suffix_dispatches_through_literal_into {
 
 test float_literals_keep_decimal_precision_until_machine_conversion {
     var code = 0u16;
-    let body = expr_tests.program("pure comptime fn n() -> Float { -9007199254740993.99 }", code.ref).unwrap();
+    let body =
+        expr_tests.program("pure comptime fn n() -> Float { -9007199254740993.99 }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_term));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.lit_f64));
     let machine = expr_tests.program("fn n() -> f64 { 1.25f64 }", code.ref).unwrap();

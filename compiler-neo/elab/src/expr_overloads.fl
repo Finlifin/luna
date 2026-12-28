@@ -75,8 +75,9 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 var t = self.operator_operand(base)!;
                 while true {
                     if self.trial_method(t, iface, arguments.as_slice(), false)!.is_some() {
-                        let op = Operation { protocol: "IndexMut", member: "index_mut", rhs: true }
-                        return self.invoke_operator(n, iface, op, base, index, arguments.as_slice());
+                        let key = fc.strings.lookup("index_mut").ok_or(ElabErr.InvalidCall)!;
+                        return self
+                            .invoke_operator(n, iface, key, false, base, index, arguments.as_slice());
                     }
                     let inner? = self.pointee(t) else { break; }
                     t = inner;
@@ -101,6 +102,8 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
         let arguments = self.operator_parameters(op, right)!;
+        let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
+        let comparison = op.comparison;
         let target = self.value_type(left);
         if op.comparison and op.rhs {
             let operand = right.ok_or(ElabErr.InvalidCall)!;
@@ -116,7 +119,7 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     and self.trial_method(target, iface, [target].as_slice(), false)!.is_some()
             {
                 let present = self.coerce(n, operand, target)!;
-                return self.invoke_operator(n, iface, op, left, present, [target].as_slice());
+                return self.invoke_operator(n, iface, key, comparison, left, present, [target].as_slice());
             }
 
             -- For T == ?T, widening the receiver requires T's own
@@ -130,10 +133,10 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     and self.trial_method(rhs, iface, [rhs].as_slice(), false)!.is_some()
             {
                 let present = self.coerce(n, left, rhs)!;
-                return self.invoke_operator(n, iface, op, present, operand, [rhs].as_slice());
+                return self.invoke_operator(n, iface, key, comparison, present, operand, [rhs].as_slice());
             }
         }
-        self.invoke_operator(n, iface, op, left, right, arguments.as_slice())
+        self.invoke_operator(n, iface, key, comparison, left, right, arguments.as_slice())
     }
 
     fn operator_parameters(*self, op: Operation, right: ?ExprId) -> !ElabErr Vec<TypeRef> {
@@ -152,11 +155,15 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         *self,
         n: HirNode,
         iface: DeclId,
-        op: Operation,
+        key: luna_base.SymId,
+        comparison: bool,
         left: ExprId,
         right: ?ExprId,
-        parameters: Slice<TypeRef>,
+        supplied: Slice<TypeRef>,
     ) -> !ElabErr ExprId {
+        var saved = Vec<TypeRef>.with_capacity(supplied.len());
+        saved.extend_from_slice(supplied);
+        let parameters = saved.as_slice();
         var subject = self.operator_operand(left)!;
         while self.pointee(subject) is inner? do {
             if self.trial_method(subject, iface, parameters, false)!.is_some() {
@@ -165,7 +172,6 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             subject = inner;
         }
-        let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
         var steps = Vec<ExprId>.new();
         var invocation =
             self.commit_method(n, subject, key, left, iface, parameters, .consume_positional = true)!;
@@ -220,8 +226,7 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let value = self.protocol_apply(n, evidence, call.callee, values.as_slice())!;
-        return error ElabErr.TypeMismatch while op.comparison
-            and self.value_type(value) != ty(TermId.ty_bool);
+        return error ElabErr.TypeMismatch while comparison and self.value_type(value) != ty(TermId.ty_bool);
         self.finish_steps(n, steps.as_slice(), value)
     }
 }

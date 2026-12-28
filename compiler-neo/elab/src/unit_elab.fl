@@ -15,7 +15,7 @@ pub spec fn fcu_elab_outcomes(fc: *Fcu) -> MemoryEffect =
     modify(fc) and kill(fc.decls, fc.pool) and io_effect();
 
 pub spec fn pt_elab_outcomes(pt: *PerThread<env_fc>, fc: *Fcu) -> MemoryEffect where quote env_fc: *Fcu {
-    modify(pt, fc) and kill(pt.scratch(), fc.decls, fc.pool) and io_effect()
+    modify(pt, fc) and kill(pt.scratch(), fc.body_cache_view(), fc.pool.intern_view()) and io_effect()
 }
 
 pub enum ElabErr {
@@ -44,7 +44,11 @@ impl ElabErr {
     pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag {
         let (code, message) = self match {
             .UnknownName => (luna_base.diag_codes.E2201, "unresolved declaration or pattern target"),
-            .LinearTransfer => (luna_base.diag_codes.E2237, "cannot pass a Linear value to an affine parameter requiring Once"),
+            .LinearTransfer =>
+                (
+                    luna_base.diag_codes.E2237,
+                    "cannot pass a Linear value to an affine parameter requiring Once",
+                ),
             .TypeMismatch => (luna_base.diag_codes.E2202, "expression does not satisfy the required type"),
             .InvalidCall => (luna_base.diag_codes.E2901, "arguments do not match the callable signature"),
             .InvalidPattern => (luna_base.diag_codes.E2202, "pattern does not match the scrutinee type"),
@@ -122,6 +126,15 @@ impl FieldAccess {
             and source.hir.strategy_pkg.* == self.package_id
             and (self.module_id.is_none() or self.module_id == here.template_module)
     }
+}
+
+-- Contract consumers need the checked body and its proof context.
+-- The work queue, pending continuations and inference arena stay local
+-- to this elaboration and are destroyed before returning to the driver.
+pub struct CheckedContract {
+    pub body: BodyIr,
+    pub ptc: PtcSolver,
+    pub used_spec_override: bool,
 }
 
 pub struct UnitElab
@@ -227,12 +240,12 @@ where
             self.ptc.state_view(),
             self.body.body.state_view(),
             self.overlay.state_view(),
-            self.slots.buffer(),
-            self.deferred_diags.buffer(),
-            self.field_access.buffer(),
-            self.uninitialized.buffer(),
-            self.const_cases.buffer(),
-            self.case_subst.buffer(),
+            self.slots.storage_view(),
+            self.deferred_diags.storage_view(),
+            self.field_access.storage_view(),
+            self.uninitialized.storage_view(),
+            self.const_cases.storage_view(),
+            self.case_subst.storage_view(),
             self.scheduler.state_view(),
             self.staged.state_view(),
         )
@@ -286,14 +299,14 @@ impl UnitElab {
     fn probe(
         *self,
         commit: bool,
-        lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] ?T,
+        lambda trial: %c fn() -> #[emit_diag, comptime_side_effect] &empty_view() ?T,
     ) -> !ElabErr CandidateOutcome<T> where T, c: Type.vars.Closure {
         return error ElabErr.BudgetExhausted while self.budgets.trials.* == 0u32;
         self.budgets.trials.* -= 1u32;
         let before = self.scheduler.pending();
         let tx = self.begin_trial();
         let pending = self.pending_effect;
-        let outcome = probe_candidate() do || -> #[emit_diag, comptime_side_effect] ?T {
+        let outcome = probe_candidate() do || -> #[emit_diag, comptime_side_effect] &empty_view() ?T {
             let result = trial()#;
             if pending.* is op? do {
                 let _ = comptime_side_effect(op)#! {

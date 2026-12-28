@@ -194,7 +194,15 @@ pub fn serve_stdio(
     .cache_dir: str = "",
     .sysroot: str = "",
     .ignore_resolve_errors: bool = false,
-) -> i32 {
+) -> i32
+where
+    outcomes
+        modify(engine)
+            and kill(engine.state)
+            and read(protocol, cache_dir, sysroot)
+            and io_effect()
+            and std.sync.thread.thread_id_effect(),
+{
     var session = Session {
         protocol: String.from_str(protocol),
         sysroot: String.from_str(sysroot),

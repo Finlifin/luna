@@ -266,13 +266,13 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         let result = self.signature_term(sig, 0usize)!;
         self.exposed_domain(result, hidden, 0u32)!;
         let out = fc.pool.try_instantiate(ty(result), inputs.as_slice()).unwrap();
-        var clauses = Clauses.new(self.input.*);
+        var clauses = Clauses.new(self.input.default_owner.*);
         self.call_parameters(member, null, clauses.ref)!;
 
         var args = Vec<Argument>.new();
         var items = Vec<HirNodeId>.new();
         args.push(Argument { source: self.child(head, 0usize)!, index: 0usize, value: receiver });
-        self.order_args(n, count, clauses.input, clauses.params.ref, args.ref, items.ref)!;
+        self.order_args(n, count, clauses.ref, args.ref, items.ref)!;
 
         var words = Vec<BodyOperand>.new();
         words.push(.decl(iface));
@@ -289,7 +289,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
             let formal = self.signature_term(sig, arg.index + 2usize)!;
             self.exposed_domain(formal, hidden, 0u32)!;
             let target = fc.pool.try_instantiate(ty(formal), inputs.as_slice()).unwrap();
-            let actual = self.check_argument(arg, target, clauses.input)!;
+            let actual = self.check_argument(arg, target, clauses.source(self.input.*))!;
             words.push(.word((arg.index - 1usize).as(u32) * 256u32 + arg.defaulted.select(4u32, 0u32)));
             words.push(.expr(actual));
         }

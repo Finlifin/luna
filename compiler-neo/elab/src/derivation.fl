@@ -46,11 +46,12 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
             if op == "and" {
                 prove<fc>(query, b.child(id, 0usize)!, depth + 1u32)!;
 
-                return prove<fc>(query, b.child(id, 1usize)!, depth + 1u32);
+                return prove<fc>(query, query.binder.*.child(id, 1usize)!, depth + 1u32);
             }
             if op == "or" {
                 prove<fc>(query, b.child(id, 0usize)!, depth + 1u32)! {
-                    .TypeMismatch => return prove<fc>(query, b.child(id, 1usize)!, depth + 1u32),
+                    .TypeMismatch =>
+                        return prove<fc>(query, query.binder.*.child(id, 1usize)!, depth + 1u32),
                     err => return error err,
                 }
 
@@ -72,7 +73,17 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
                 return error ElabErr.Unsupported;
             }
 
-            return error ElabErr.InvalidCall while file.hir.node(id).unwrap().children.len() != 2u32;
+            return error ElabErr.InvalidCall while query
+                .binder
+                .*
+                .input
+                .hir
+                .*
+                .node(id)
+                .unwrap()
+                .children
+                .len()
+                != 2u32;
             let arg = b.resolve(b.child(id, 1usize)!)!;
             let verdict = if axis < 16u32 {
                 luna_resolution.type_qualifier(fc.pool.tag_of(arg), axis)
@@ -92,36 +103,48 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
 -- cannot change selection. A chosen generated candidate can only be used
 -- after its own guards have been proved without the current assumption.
 struct Construction {
+    fc: *Fcu,
     file: UnitInput,
     active: Vec<DeclId> = Vec<DeclId>.new(),
     proved: Vec<DeclId> = Vec<DeclId>.new(),
 }
 
 impl Construction {
-    fn require_impl(*self, fc: *Fcu, d: DeclId) -> !ElabErr void {
+    fn require_impl(*self, d: DeclId) -> !ElabErr void
+    where
+        outcomes
+            unit_elab.fcu_elab_outcomes(self.fc.*)
+                and modify(self)
+                and kill(self.active.buffer(), self.proved.buffer()),
+    {
         return while self.proved.contains(d);
         return error ElabErr.TypeMismatch while self.active.contains(d);
         return error ElabErr.BudgetExhausted while self.active.len() >= 128usize;
-        let file? = self.file.*.for_decl(d) else { return; }
-        let row = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
         self.active.push(d);
-        let result = self.guards(fc, file, d, row.node);
+        let result = self.prove(d);
         let _ = self.active.pop();
         result!;
         self.proved.push(d);
     }
 
-    fn guards(*self, fc: *Fcu, file: UnitInput, owner: DeclId, root: HirNodeId) -> !ElabErr void {
-        for i in 0usize..file.hir.node(root).unwrap().children.len_usize() {
+    fn prove(*self, d: DeclId) -> !ElabErr void {
+        let file? = self.file.*.for_decl(d) else { return; }
+        let row = file.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
+        self.guards(d, row.node, file.hir.node(row.node).unwrap().children.len_usize())
+    }
+
+    fn guards(*self, owner: DeclId, root: HirNodeId, count: usize) -> !ElabErr void {
+        for i in 0usize..count {
+            let file = self.file.*.for_decl(owner).ok_or(ElabErr.InvalidDeclaration)!;
             let node = file.hir.child(root, i).unwrap();
             continue while not (file.hir.element(node) matches .clause(.derivation_guard)?);
-            condition(fc, file, owner, node, self)!;
+            condition(self.fc.*, file, owner, node, self)!;
         }
     }
 }
 
 fn check(fc: *Fcu, file: UnitInput, owner: DeclId, node: HirNodeId) -> !ElabErr void {
-    var walk = Construction { file: file }
+    var walk = Construction { fc: fc, file: file }
     walk.active.push(owner);
     condition(fc, file, owner, node, walk.ref)
 }
@@ -133,16 +156,15 @@ fn verify_marker_type(
     ty: TermId,
     visited: *Vec<TermId>,
     depth: u32,
-) -> !ElabErr void where quote fc: *Fcu {
+) -> !ElabErr void where quote fc: *Fcu, requires separated(visited, tq.construction'reach) {
     return while visited.contains(ty);
     return error ElabErr.BudgetExhausted while depth > 24u32;
     visited.push(ty);
 
-    let pool = fc.pool;
-    return while pool.sort(ty) != .ty;
+    return while fc.pool.sort(ty) != .ty;
     return error ElabErr.TypeMismatch while ty == TermId.ty_continuation;
 
-    let tag = pool.tag_of(ty);
+    let tag = fc.pool.tag_of(ty);
     tag match {
         .pointer or .contextual_closure => return error ElabErr.TypeMismatch,
         .primitive
@@ -155,38 +177,38 @@ fn verify_marker_type(
         or .comptime_function
         or .nf_function => return,
         .optional or .lift_op => {
-            let inner = TermId.from_raw(pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
+            let inner = TermId.from_raw(fc.pool.data_of(ty)).ok_or(ElabErr.InvalidType)!;
             return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
         },
         .effect_qualified or .refinement => {
             let inner =
                 TermId
-                    .from_raw(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .from_raw(fc.pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
                     .ok_or(ElabErr.InvalidType)!;
             return verify_marker_type<fc>(tq, target_trait, phase, inner, visited, depth + 1u32);
         },
         .error_qualified => {
             let result =
                 TermId
-                    .from_raw(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .from_raw(fc.pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
                     .ok_or(ElabErr.InvalidType)!;
             verify_marker_type<fc>(tq, target_trait, phase, result, visited, depth + 1u32)!;
-            for i in 2usize..pool.extra_slice(ty).len_usize() {
+            for i in 2usize..fc.pool.extra_slice(ty).len_usize() {
                 let err_ty =
                     TermId
-                        .from_raw(pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
+                        .from_raw(fc.pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
                         .ok_or(ElabErr.InvalidType)!;
-                return error ElabErr.TypeMismatch while pool.sort(err_ty) != .ty;
+                return error ElabErr.TypeMismatch while fc.pool.sort(err_ty) != .ty;
                 verify_marker_type<fc>(tq, target_trait, phase, err_ty, visited, depth + 1u32)!;
             }
             return;
         },
         .record => {
-            let count = pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
+            let count = fc.pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!.as(usize);
             for i in 0usize..count {
                 let fty =
                     TermId
-                        .from_raw(pool.extra_word(ty, 2usize * i + 2usize).ok_or(ElabErr.InvalidType)!)
+                        .from_raw(fc.pool.extra_word(ty, 2usize * i + 2usize).ok_or(ElabErr.InvalidType)!)
                         .ok_or(ElabErr.InvalidType)!;
                 verify_marker_type<fc>(tq, target_trait, phase, fty, visited, depth + 1u32)!;
             }
@@ -195,13 +217,13 @@ fn verify_marker_type(
         .closure_qualified or .closure_context_value => {
             if ty != TermId.val_empty_closure_ctx {
                 let first = (tag == RawTermTag.closure_qualified).select(2usize, 1usize);
-                let n = pool.extra_slice(ty).len_usize();
-                let count = pool.extra_word(ty, first - 1usize).ok_or(ElabErr.InvalidType)!;
+                let n = fc.pool.extra_slice(ty).len_usize();
+                let count = fc.pool.extra_word(ty, first - 1usize).ok_or(ElabErr.InvalidType)!;
                 return error ElabErr.InvalidType while n != first + count.as(usize);
                 for i in first..n {
                     let item =
                         TermId
-                            .from_raw(pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
+                            .from_raw(fc.pool.extra_word(ty, i).ok_or(ElabErr.InvalidType)!)
                             .ok_or(ElabErr.InvalidType)!;
                     verify_marker_type<fc>(tq, target_trait, phase, item, visited, depth + 1u32)!;
                 }
@@ -211,7 +233,7 @@ fn verify_marker_type(
         .normal_form_type => {
             let head =
                 DeclId
-                    .new(pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
+                    .new(fc.pool.extra_word(ty, 0usize).ok_or(ElabErr.InvalidType)!)
                     .ok_or(ElabErr.InvalidType)!;
             let meta = fc.metadata(head)! {
                 _ => return error ElabErr.InvalidType,
@@ -219,16 +241,16 @@ fn verify_marker_type(
             if meta.kind == .array {
                 let elem =
                     TermId
-                        .from_raw(pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
+                        .from_raw(fc.pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
                         .ok_or(ElabErr.InvalidType)!;
                 return verify_marker_type<fc>(tq, target_trait, phase, elem, visited, depth + 1u32);
             }
             if meta.kind == .product {
                 let items_term =
                     TermId
-                        .from_raw(pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
+                        .from_raw(fc.pool.extra_word(ty, 2usize).ok_or(ElabErr.InvalidType)!)
                         .ok_or(ElabErr.InvalidType)!;
-                let items = pool.product_items(items_term)! {
+                let items = fc.pool.product_items(items_term)! {
                     _ => return error ElabErr.InvalidType,
                 }
                 for i in 0usize..items.len() {
@@ -410,9 +432,7 @@ fn condition(
         inputs: Slice<TypeRef>.empty(),
         phase: phase,
     }
-    for i in 0usize..guard_node.children.len_usize() {
-        prove<fc>(q.ref, b.ref.child(node, i)!, 0u32)!;
-    }
+    q.ref.check_derivation(node, guard_node.children.len_usize())
 }
 
 test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_pointers {
@@ -456,7 +476,7 @@ test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_poin
         let owner = file.owners_slice()[i].*;
         continue while owner.item_tag != .impl_trait_def;
         let id = input.decl(i).unwrap();
-        var walk = Construction { file: input }
+        var walk = Construction { fc: fc.ref, file: input }
         walk.active.push(id);
         let res = check_structural_impl(fc.ref, input, id, owner.node, walk.ref);
         if checked == 0usize or checked == 2usize or checked == 4usize or checked == 6usize {

@@ -127,11 +127,7 @@ pub fn type_test(fc: *Fcu, t: TermId, code: u32) -> ?bool {
     let tag = fc.pool.tag_of(t);
     return null while overlay.abstract_head(tag);
     let axis = code % 0x80000000u32;
-    let yes = if axis < 16u32 {
-        type_qualifier(tag, axis)?
-    } else {
-        type_kind(fc, t, axis - 16u32)?
-    }
+    let yes = if axis < 16u32 { type_qualifier(tag, axis)? } else { type_kind(fc, t, axis - 16u32)? }
     yes != (code >= 0x80000000u32)
 }
 

@@ -9,7 +9,11 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use unit_elab.UnitElab;
 
-fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
+fn register(input: UnitInput, pt: *PerThread<fc>)
+where
+    quote fc: *Fcu,
+    requires separated(input'reach, union_view(fc.decls, fc.pool)),
+{
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
         let sig = elaborate_decl_sig(pt, input, id)# {
@@ -439,8 +443,7 @@ test trait_type_methods_project_the_selected_receiver_before_instantiation {
     let bad_sort =
         "trait C { pure comptime fn Out(name: str) -> Type; comptime fn make() -> Out(u32); } "
         "fn run() {}";
-    let bad_output =
-        "trait C { pure comptime fn Out() -> u32; comptime fn make() -> Out(); } fn run() {}";
+    let bad_output = "trait C { pure comptime fn Out() -> u32; comptime fn make() -> Out(); } fn run() {}";
     std.panic.assert(expr_tests.program(bad_arity, code.ref).is_err());
     std.panic.assert(expr_tests.program(bad_sort, code.ref).is_err());
     std.panic.assert(expr_tests.program(bad_output, code.ref).is_err());

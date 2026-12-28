@@ -1,3 +1,4 @@
+use requirements.prove_case;
 {-
     Only the resolution package selects a trait implementation. A method
     probe records no durable state until the unique trait wins. The first
@@ -188,14 +189,17 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     ) -> !ElabErr Vec<RuntimeDelivery> {
         for i in 0usize..args.len() {
             continue while not args[i].*.has_runtime_env();
-            let (_, env) = fc.pool.canonicalize_open_key(
-                iface,
-                args,
-                Slice<?TypeRef>.empty(),
-                t,
-                Slice<TypeRef>.empty(),
-                .local = self.pt.*.pool_local,
-            );
+            let (_, env) =
+                fc
+                    .pool
+                    .canonicalize_open_key(
+                        iface,
+                        args,
+                        Slice<?TypeRef>.empty(),
+                        t,
+                        Slice<TypeRef>.empty(),
+                        .local = self.pt.*.pool_local,
+                    );
             return self.env_delivery(env);
         }
         self.delivery(t)
@@ -222,7 +226,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             site: self.site.*,
             unit: u,
         }
-        let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
+        let trial = u
+            .probe(commit) do || -> #[emit_diag, comptime_side_effect] &empty_view() ?SelectOutcome {
             select_trait_impl_with_normalizer(
                 pt,
                 t,
@@ -541,9 +546,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         t: TypeRef,
         name: SymId,
         staged: bool,
-        chosen: *Vec<TypeRef>,
         .skip_blanket: bool = false,
-    ) -> !ElabErr ?DeclId {
+    ) -> !ElabErr ?Tuple<DeclId, Vec<TypeRef>> {
+        var chosen = Vec<TypeRef>.new();
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
         let candidates = self.trait_candidates(name);
@@ -605,22 +610,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 concrete = record.trait_decl;
             }
         }
-        selected
+        let found? = selected else { return null; }
+        (found, chosen)
     }
 
     fn trait_member(
         *self,
         t: TypeRef,
         name: SymId,
-        chosen: *Vec<TypeRef>,
         .skip_blanket: bool = false,
-    ) -> !ElabErr ?DeclId {
+    ) -> !ElabErr ?Tuple<DeclId, Vec<TypeRef>> {
         if self.phase() == .comptime_phase {
-            if self.trait_layer(t, name, true, chosen, .skip_blanket = skip_blanket)! is iface? do {
+            if self.trait_layer(t, name, true, .skip_blanket = skip_blanket)! is iface? do {
                 return iface;
             }
         }
-        self.trait_layer(t, name, false, chosen, .skip_blanket = skip_blanket)
+        self.trait_layer(t, name, false, .skip_blanket = skip_blanket)
     }
 
     fn unique_dependent_trait(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
@@ -761,9 +766,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         name: SymId,
         receiver: ?ExprId,
         iface: DeclId,
-        arguments: Slice<TypeRef>,
+        supplied: Slice<TypeRef>,
         .consume_positional: bool = false,
     ) -> !ElabErr Invocation {
+        -- A probe may grow the inference tables backing the supplied slice.
+        var saved = Vec<TypeRef>.with_capacity(supplied.len());
+        saved.extend_from_slice(supplied);
+        let arguments = saved.as_slice();
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
         let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
@@ -961,12 +970,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         t: TypeRef,
         entry: luna_fcu.ImplEntry,
         inputs: *Vec<TypeRef>,
-    ) -> !ElabErr void {
+    ) -> !ElabErr void where requires separated(inputs, self.unit.*.trial_state_view()) {
         return while self.frame_cases(t, entry, inputs)!;
         inputs.clear();
         let unit = self.unit.*;
-        let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            self.inherent_trial(t, entry, inputs)
+        let cases = requirements.by_cases<fc>(self.input.*, unit, 0u32)!;
+        let universal = cases.ref.prove_all()# {
+            prove_case(fact) =>
+                fact.begin<fc>(unit, self.input.*).check(unit) do || -> !ElabErr bool {
+                    self.inherent_trial(t, entry, inputs)
+                },
         }
         return error ElabErr.UnresolvedMandatoryObligation while not universal!;
     }
@@ -1042,14 +1055,6 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let unit = self.unit.*;
-        var norm = requirements.ElabNormalizer<fc> {
-            pt: self.pt.*,
-            input: self.input.*,
-            steps: unit.budgets.steps.*,
-            caller: self.source_owner(),
-            site: self.site.*,
-            unit: unit,
-        }
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = luna_fcu.impl_source_lane(k);
             let group = fc.inherent_bucket_for(lane, t.core)! {
@@ -1068,6 +1073,14 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
 
                     continue while not self.mounted_member_visible(id, row);
+                }
+                var norm = requirements.ElabNormalizer<fc> {
+                    pt: self.pt.*,
+                    input: self.input.*,
+                    steps: unit.budgets.steps.*,
+                    caller: self.source_owner(),
+                    site: self.site.*,
+                    unit: unit,
                 }
                 let result =
                     luna_resolution
@@ -1695,13 +1708,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        var inferred = Vec<TypeRef>.new();
-        if self.trait_member(t, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
+        if self.trait_member(t, name, .skip_blanket = skip_blanket)! is found? do {
+            let (iface, inferred) = found;
             return self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!;
         }
         if self.proven_concrete_type(t) is concrete? do {
-            inferred.clear();
-            if self.trait_member(concrete, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
+            if self.trait_member(concrete, name, .skip_blanket = skip_blanket)! is found? do {
+                let (iface, inferred) = found;
                 var inv = self.commit_method(n, concrete, name, receiver, iface, inferred.as_slice())!;
                 inv.narrowed_receiver = concrete;
                 return inv;
@@ -1709,7 +1722,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         let probing = self.checking_inline.* and (receiver.is_none() or self.pointee(t).is_none());
         if probing and not t.has_runtime_env() and (self.frame_dependent(t.core, 0u32)!) {
-            inferred.clear();
+            var inferred = Vec<TypeRef>.new();
             if self.unique_dependent_trait(t, name, inferred.ref)! is iface? do {
                 return self.dependent_trait_invocation(n, iface, t, name, receiver, inferred.as_slice())!;
             }
@@ -2294,14 +2307,20 @@ test direct_type_applications_refine_only_matching_inline_branches {
         "struct Delta { amount: i32, } "
         "pure comptime fn Project(T: Type) -> Type { T } "
         "fn read(p: *Project(T)) -> i32 where T { ";
-    let direct = std.fmt.format(
-        "{}inline if Project(T) == Delta {{ p.amount.* }} else {{ 0i32 }} }}",
-        head,
-    );
-    let reverse = std.fmt.format(
-        "{}inline if Delta != Project(T) {{ 0i32 }} else {{ p.amount.* }} }}",
-        head,
-    );
+    let direct =
+        std
+            .fmt
+            .format(
+                "{}inline if Project(T) == Delta {{ p.amount.* }} else {{ 0i32 }} }}",
+                head,
+            );
+    let reverse =
+        std
+            .fmt
+            .format(
+                "{}inline if Delta != Project(T) {{ 0i32 }} else {{ p.amount.* }} }}",
+                head,
+            );
     var code = 0u16;
     let _ = expr_tests.program(direct.as_str(), code.ref)! {
         err => std.panic.panic("direct type application failed {} {}", code, err'tag_name),
@@ -2309,10 +2328,13 @@ test direct_type_applications_refine_only_matching_inline_branches {
     let _ = expr_tests.program(reverse.as_str(), code.ref)! {
         err => std.panic.panic("reverse type application failed {} {}", code, err'tag_name),
     }
-    let leak = std.fmt.format(
-        "{}inline if Project(T) == Delta {{ let _ = p.amount.*; }} p.amount.* }}",
-        head,
-    );
+    let leak =
+        std
+            .fmt
+            .format(
+                "{}inline if Project(T) == Delta {{ let _ = p.amount.*; }} p.amount.* }}",
+                head,
+            );
     code = 0u16;
     std.panic.assert(expr_tests.program(leak.as_str(), code.ref).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);

@@ -184,11 +184,7 @@ fn validate_wire(fc: *Fcu, body: *BodyIr) -> !ElabErr void {
     return error ElabErr.FreezeFailed while audit.count != body.word_count();
 }
 
-fn close_region(unit: *UnitElab, .local: ?*PoolLocal = null) -> !ElabErr void
-where
-    quote fc: *Fcu,
-    requires separated(fc, unit.scheduler.state_view()),
-{
+fn close_region(unit: *UnitElab) -> !ElabErr void {
     return error ElabErr.FreezeFailed while unit.trial_depth.* != 0u32 or unit.ptc.scope_depth() != 0u32;
     unit.scheduler.drain()! {
         .BudgetExhausted => return error ElabErr.BudgetExhausted,
@@ -196,6 +192,9 @@ where
     }
     return error ElabErr.FreezeFailed while unit.scheduler.pending() != 0usize
         or unit.scheduler.active_slots() != 0usize;
+}
+
+fn freeze_solutions(unit: *UnitElab, local: ?*PoolLocal) -> !ElabErr void where quote fc: *Fcu {
     let scope = unit.body.body.locals_slice().len().as(u32);
     for i in 0usize..unit.inf.meta_count() {
         let meta = MetaId.new(i.as(u32)).unwrap();
@@ -224,15 +223,21 @@ fn freeze(
     root: ExprId,
     .source: ?UnitInput = null,
     .local: ?*PoolLocal = null,
+    .field_access: ?*Vec<unit_elab.FieldAccess> = null,
 ) -> !ElabErr Frozen where quote fc: *Fcu {
     return error ElabErr.FreezeFailed while not unit.deferred_diags.is_empty();
-    close_region<fc>(unit.ref, .local = local)!;
+    close_region(unit.ref)!;
+    freeze_solutions<fc>(unit.ref, local)!;
     validate_operands(fc, unit.ref, source)!;
     let keys = snapshot(unit.ref.staged);
     let body = unit.body.finish(root)! {
         _ => return error ElabErr.FreezeFailed,
     }
     validate_wire(fc, body.ref)!;
+    -- Only export accesses for bodies that have passed every freeze check.
+    if field_access is obligations? do {
+        obligations.append(unit.field_access.ref);
+    }
     Frozen { body: body, keys: keys }
 }
 
@@ -324,57 +329,86 @@ fn elaborate(
         }
         return error ElabErr.InvalidCall while next != values.len();
     }
-    let checked = exprs.elaborate_body(pt, input, unit.ref, .const_eval_depth = const_eval_depth)#;
-    infra_eval.flush_source_diags(unit.ref)#!;
-
-    let root = checked!;
-    if not owner.modifiers.is_comptime {
-        drop_evidence.collect(pt, input, unit.ref)! {
-            .Missing(subject, err, capability, reason) => {
-                let printer = type_display.TypePrinter {
-                    fc: fc,
-                    input: input,
-                    owner: decl,
-                    body: unit.ref.body.body,
-                }
-                let message =
-                    std
-                        .fmt
-                        .format(
-                            "cannot establish {} evidence for `{}` during implicit cleanup: {}",
-                            capability,
-                            printer.format(subject).as_str(),
-                            reason,
-                        );
-                diagnostic(input, owner.node, luna_base.diag_codes.E6007, message.as_str())#;
-                return error err;
-            },
-        }
-    }
-
-    -- The declared type can differ from the root expression (e.g. an
-    -- explicit return). Keep the reduced declaration with this instance
-    -- without replacing the generic signature in the shared FCU.
-    let result = unit.result;
-    if field_access is obligations? do {
-        obligations.extend_from_slice(unit.field_access.as_slice());
-    }
-    let frozen = freeze<fc>(unit, root, .source = input, .local = pt.pool_local)! {
-        err => {
-            let message = err match {
-                .UnresolvedMandatoryObligation => "unresolved inference variable or local dependency",
-                .BudgetExhausted => "local elaboration budget exhausted",
-                _ => "body contains invalid or transient semantic data",
-            }
-
-            diagnostic(input, owner.node, luna_base.diag_codes.E2901, message)#;
-            return error err;
-        },
+    var request = FreezeRequest<fc> { pt: pt, input: input }
+    let (frozen, result, fields) = request.ref.finish(unit, decl, owner, const_eval_depth)#!;
+    if field_access is output? do {
+        var collected = fields;
+        output.append(collected.ref);
     }
     if declared_result is out? do {
         out.* = result;
     }
     frozen
+}
+
+struct FreezeRequest where quote fc: *Fcu {
+    pt: *PerThread<fc>,
+    input: UnitInput,
+}
+
+impl FreezeRequest<fc> where quote fc: *Fcu {
+    fn finish(
+        *self,
+        pending: UnitElab,
+        decl: DeclId,
+        owner: luna_hir.HirOwnerRecord,
+        const_eval_depth: u32,
+    ) -> #emit_diag !ElabErr Tuple<Frozen, ?TypeRef, Vec<unit_elab.FieldAccess>> {
+        var unit = pending;
+        let checked =
+            exprs.elaborate_body(self.pt.*, self.input.*, unit.ref, .const_eval_depth = const_eval_depth)#;
+        infra_eval.flush_source_diags(unit.ref)#!;
+
+        let root = checked!;
+        if not owner.modifiers.is_comptime {
+            drop_evidence.collect(self.pt.*, self.input.*, unit.ref)! {
+                .Missing(subject, err, capability, reason) => {
+                    let printer = type_display.TypePrinter {
+                        fc: fc,
+                        input: self.input.*,
+                        owner: decl,
+                        body: unit.ref.body.body,
+                    }
+                    let message =
+                        std
+                            .fmt
+                            .format(
+                                "cannot establish {} evidence for `{}` during implicit cleanup: {}",
+                                capability,
+                                printer.format(subject).as_str(),
+                                reason,
+                            );
+                    diagnostic(self.input.*, owner.node, luna_base.diag_codes.E6007, message.as_str())#;
+                    return error err;
+                },
+            }
+        }
+
+        -- The declared type can differ from the root expression (e.g. an
+        -- explicit return). Keep the reduced declaration with this instance
+        -- without replacing the generic signature in the shared FCU.
+        let result = unit.result;
+        var collected = Vec<unit_elab.FieldAccess>.new();
+        let frozen = freeze<fc>(
+            unit,
+            root,
+            .source = self.input.*,
+            .local = self.pt.*.pool_local,
+            .field_access = collected.ref,
+        )! {
+            err => {
+                let message = err match {
+                    .UnresolvedMandatoryObligation => "unresolved inference variable or local dependency",
+                    .BudgetExhausted => "local elaboration budget exhausted",
+                    _ => "body contains invalid or transient semantic data",
+                }
+
+                diagnostic(self.input.*, owner.node, luna_base.diag_codes.E2901, message)#;
+                return error err;
+            },
+        }
+        return (frozen, result, collected);
+    }
 }
 
 -- Only a declaration that has passed ordinary normalization and
@@ -387,7 +421,11 @@ pub fn elaborate_verified_instance(
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
-) -> #emit_diag !ElabErr BodyIr where quote fc: *Fcu {
+) -> #emit_diag !ElabErr BodyIr
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell) and read(actuals, carriers'cell),
+{
     let (body, _) =
         elaborate_instance_with_result(
             pt,
@@ -409,7 +447,11 @@ pub fn elaborate_instance_with_access(
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
-) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef, Vec<unit_elab.FieldAccess>> where quote fc: *Fcu {
+) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef, Vec<unit_elab.FieldAccess>>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell) and read(actuals, carriers'cell),
+{
     var access = Vec<unit_elab.FieldAccess>.new();
     let (body, declared) =
         instance_result(
@@ -433,7 +475,11 @@ pub fn elaborate_instance_with_result(
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
-) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef> where quote fc: *Fcu {
+) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef>
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell) and read(actuals, carriers'cell),
+{
     instance_result(
         pt,
         input,
@@ -482,7 +528,11 @@ pub fn elaborate_fn_body(
     input: UnitInput,
     decl: DeclId,
     .actuals: ?Slice<TypeRef> = null,
-) -> #emit_diag !ElabErr BodyIr where quote fc: *Fcu {
+) -> #emit_diag !ElabErr BodyIr
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let frozen = elaborate(pt, input, decl, .actuals = actuals)#!;
     return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
     frozen.body
@@ -492,10 +542,15 @@ pub fn elaborate_and_publish_body(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+) -> #emit_diag !ElabErr void
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     let Frozen { body, keys } = elaborate(pt, input, decl)#!;
-    synth_methods.validate(fc, keys.as_slice(), input.span(owner.node))#!;
+    let span = input.span(owner.node);
+    synth_methods.validate(fc, keys.as_slice(), span)#!;
     fc
         .decls
         .publish_frozen_definitions(
@@ -512,7 +567,7 @@ pub fn elaborate_and_publish_body(
                 .OutOfMemory => "allocation failed while publishing function body",
                 .ArchiveFailed => "cannot archive function body within the resident budget",
             }
-            diagnostic(input, owner.node, luna_base.diag_codes.E2902, detail)#;
+            emit_diag(luna_base.CompilerDiag.new(luna_base.diag_codes.E2902, .error_sev, span, detail))#;
             return error ElabErr.FreezeFailed;
         },
     }

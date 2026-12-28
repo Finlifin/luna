@@ -387,7 +387,8 @@ test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
         continue while body.ops_slice()[k].* != luna_body_ir.RawOp.type_layout;
         let query = luna_body_ir.ExprId.from_index(k).unwrap();
         for i in 0usize..types.len() {
-            let args = [types[i].*];
+            var args = Vec<TermId>.new();
+            args.push(types[i].*);
             var cap = VmBudget.default_budget();
             let value =
                 host
@@ -396,7 +397,7 @@ test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
                         query,
                         events.ref,
                         cap.ref,
-                        .args = args.as_slice(),
+                        .args = args,
                     )
                     .unwrap();
             std.panic.assert_eq(fc.ref.pool.data_of(value), if i == 0usize { 1u32 } else { 4u32 });

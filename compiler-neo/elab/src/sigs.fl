@@ -924,6 +924,18 @@ fn normalize_associated(scope: *Binder, unit: *UnitElab, ty: TypeRef, depth: u32
     normalize_component(scope, unit, resolved, depth + 1u32)
 }
 
+-- Resolve the whole signature before publishing local slots. Inputs
+-- and hidden carrier types may borrow the current local tables.
+struct ParameterSlot {
+    meta: LocalMeta,
+    frozen: ?TypeRef = null,
+    environment: ?u16 = null,
+    by_pointer: bool = false,
+    visible: bool = true,
+}
+
+derive Clone, Copy for ParameterSlot;
+
 fn bind_parameters(
     input: UnitInput,
     unit: *UnitElab,
@@ -959,9 +971,28 @@ fn bind_parameters(
         }
     }
     ingest.register_protocols<fc>(input, unit);
-    infra_contracts.bind<fc>(unit, input, decl)!;
+    finish_parameters(binder.ref, unit, carriers)
+}
 
-    let saved = fc.signature(decl)! {
+fn finish_parameters(
+    binder: *Binder,
+    unit: *UnitElab,
+    carriers: ?Slice<TypeRef>,
+) -> !ElabErr void where requires separated(binder, unit) {
+    var delivery = Vec<TypeRef>.new();
+    if carriers is source? do {
+        delivery.extend_from_slice(source);
+    }
+    let fc = binder.fc.*;
+    infra_contracts.bind<fc>(unit, binder.input.*, binder.decl.*)!;
+    let decl = binder.decl.*;
+    let item = binder.owner.*;
+    let input = binder.input.*;
+    let hir = input.hir;
+    let root = hir.node(item.node).unwrap();
+    let child_count = root.children.len_usize();
+    let context = binder.fc.*;
+    let saved = context.signature(decl)! {
         _ => return error ElabErr.InvalidDeclaration,
     }
 
@@ -980,14 +1011,14 @@ fn bind_parameters(
         binder.function(item.node, item.modifiers, item.item_tag == .nf_head)!
     }
 
-    let core? = function_core(fc, sig) else { return error ElabErr.InvalidType; }
-    let ret = TermId.from_raw(fc.pool.extra_word(core, 0usize).unwrap()).unwrap();
+    let core? = function_core(context, sig) else { return error ElabErr.InvalidType; }
+    let ret = TermId.from_raw(context.pool.extra_word(core, 0usize).unwrap()).unwrap();
     unit.expected.* = ret;
 
     var at = 0usize;
     var atoms = Vec<RuntimeAtom>.new();
-    for i in 0usize..root.children.len_usize() {
-        let node = hir.node(hir.child(item.node, i).unwrap()).unwrap();
+    for i in 0usize..child_count {
+        let node = binder.input.*.hir.node(binder.input.*.hir.child(item.node, i).unwrap()).unwrap();
 
         if (node.element matches .clause(.clause_parameter)) and has(node.flags, 1u16) {
             atoms
@@ -1004,50 +1035,57 @@ fn bind_parameters(
     let env = if
         unit.normalized_instance.*
             and not unit.declared_runtime.*.is_empty()
-            and fc.pool.env_len(unit.declared_runtime.*) == atoms.len()
-    { unit.declared_runtime.* } else { fc.pool.intern_env(atoms.as_slice()) }
-    var position = infra_rows.frame_base(input, decl)!.as(usize);
+            and context.pool.env_len(unit.declared_runtime.*) == atoms.len()
+    { unit.declared_runtime.* } else { context.pool.intern_env(atoms.as_slice()) }
+    var position = infra_rows.frame_base(binder.input.*, decl)!.as(usize);
     if unit.body.body.impl_frame.* is frame? do {
         position += frame.prefix();
     }
     var pack = position;
     if unit.normalized_instance.* {
-        for i in 0usize..root.children.len_usize() {
-            let node = hir.node(hir.child(item.node, i).unwrap()).unwrap();
+        for i in 0usize..child_count {
+            let node = binder.input.*.hir.node(binder.input.*.hir.child(item.node, i).unwrap()).unwrap();
             if (node.element matches .clause(.parameter)) and has(node.flags, 2u16) {
                 pack += 1usize;
             }
         }
     }
+    var pending = Vec<ParameterSlot>.new();
     let explicit = pack > position;
     let raw_result =
         unit
             .body
             .body
-            .instance_type(fc.pool, TypeRef.with_env(ret, env), unit.subst.as_slice())
+            .instance_type(context.pool, TypeRef.with_env(ret, env), unit.subst.as_slice())
             .ok_or(ElabErr.InvalidCall)!;
     unit.result.* = if unit.subst.is_empty() {
         raw_result
     } else {
-        normalize_instance_type<fc>(input, unit, raw_result, 0u32, .local = local)!
+        normalize_instance_type<context>(
+            binder.input.*,
+            unit,
+            raw_result,
+            0u32,
+            .local = binder.pool_local.*,
+        )!
     }
-    for i in 0usize..root.children.len_usize() {
-        let id = hir.child(item.node, i).unwrap();
-        let node = hir.node(id).unwrap();
+    for i in 0usize..child_count {
+        let id = binder.input.*.hir.child(item.node, i).unwrap();
+        let node = binder.input.*.hir.node(id).unwrap();
         continue while not (node.element matches .clause(.parameter));
 
         let t =
             TermId
-                .from_raw(fc.pool.extra_word(core, at + 2usize).ok_or(ElabErr.InvalidDeclaration)!)
+                .from_raw(context.pool.extra_word(core, at + 2usize).ok_or(ElabErr.InvalidDeclaration)!)
                 .unwrap();
         let name = if node.name is key? do {
             key
         } else {
-            fc.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
+            context.strings.lookup("self").ok_or(ElabErr.InvalidDeclaration)!
         }
 
         let substituted = if
-            explicit and needs_carrier_actual(fc.pool, node.flags, t) and pack < unit.subst.len()
+            explicit and needs_carrier_actual(context.pool, node.flags, t) and pack < unit.subst.len()
         {
             let carrier = unit.subst.get(pack).ok_or(ElabErr.InvalidCall)!;
             pack += 1usize;
@@ -1056,36 +1094,36 @@ fn bind_parameters(
             unit
                 .body
                 .body
-                .instance_type(fc.pool, TypeRef.with_env(t, env), unit.subst.as_slice())
+                .instance_type(context.pool, TypeRef.with_env(t, env), unit.subst.as_slice())
                 .ok_or(ElabErr.InvalidCall)!
         }
         let original = if unit.subst.is_empty() {
             substituted
         } else {
-            normalize_instance_type<fc>(input, unit, substituted, 0u32, .local = local)!
+            normalize_instance_type<context>(
+                binder.input.*,
+                unit,
+                substituted,
+                0u32,
+                .local = binder.pool_local.*,
+            )!
         }
-        let ty = parameter_storage(fc, unit, original);
-        let local = unit
-            .body
-            .push_local(
-                LocalMeta {
-                    name: name,
-                    ty: ty,
-                    is_mutable: false,
-                    is_comptime: item.modifiers.is_comptime or has(node.flags, 2u16),
-                    is_param: true,
-                    is_env_param: false,
-                },
-            )! {
-            _ => return error ElabErr.InvalidDeclaration,
+        let ty = parameter_storage(context, unit, original);
+        var entry = ParameterSlot {
+            meta: LocalMeta {
+                name: name,
+                ty: ty,
+                is_mutable: false,
+                is_comptime: item.modifiers.is_comptime or has(node.flags, 2u16),
+                is_param: true,
+                is_env_param: false,
+            }
         }
-
         if explicit and has(node.flags, 2u16) {
-            let value = unit.subst.get(position).ok_or(ElabErr.InvalidCall)!;
-            unit.static_formals.push((local, value));
+            entry.frozen = unit.subst.get(position).ok_or(ElabErr.InvalidCall)!;
             position += 1usize;
         }
-        unit.slots.push(local);
+        pending.push(entry);
         at += 1usize;
     }
 
@@ -1093,50 +1131,41 @@ fn bind_parameters(
     -- before declared quotes. Give them real, unnamed locals so calls,
     -- verification and cleanup can all refer to the same delivery slots.
     var slot = 0u16;
-    if carriers is hidden? do {
+    if not delivery.is_empty() {
+        let hidden = delivery.as_slice();
         return error ElabErr.InvalidDeclaration while hidden.len() + atoms.len() > u16.MAX.as(usize);
         for i in 0usize..hidden.len() {
             let t = hidden[i].*;
-            let local = unit
-                .body
-                .push_local(
-                    LocalMeta {
-                        name: SymId.empty,
-                        ty: t,
-                        is_mutable: false,
-                        is_comptime: false,
-                        is_param: false,
-                        is_env_param: true,
-                    },
-                )! {
-                _ => return error ElabErr.InvalidDeclaration,
-            }
-            unit
-                .body
-                .push_env_param(
-                    RuntimeEnvParam {
-                        local: local,
-                        hole_index: slot,
-                        by_pointer: fc.pool.is_thin_pointer(t.core),
-                        ty: t.core,
-                    },
-                )! {
-                _ => return error ElabErr.InvalidDeclaration,
-            }
+            pending
+                .push(
+                    ParameterSlot {
+                        meta: LocalMeta {
+                            name: SymId.empty,
+                            ty: t,
+                            is_mutable: false,
+                            is_comptime: false,
+                            is_param: false,
+                            is_env_param: true,
+                        },
+                        environment: slot,
+                        by_pointer: context.pool.is_thin_pointer(t.core),
+                        visible: false,
+                    }
+                );
             slot += 1u16;
         }
     }
-    for i in 0usize..root.children.len_usize() {
-        let id = hir.child(item.node, i).unwrap();
-        let node = hir.node(id).unwrap();
+    for i in 0usize..child_count {
+        let id = binder.input.*.hir.child(item.node, i).unwrap();
+        let node = binder.input.*.hir.node(id).unwrap();
         continue while not (node.element matches .clause(.clause_parameter)) or not has(node.flags, 1u16);
 
-        var param_binder = Binder.open(fc, input, decl, .local = local)!;
+        var param_binder = Binder.open(context, binder.input.*, decl, .local = binder.pool_local.*)!;
         let formal = param_binder.parameter(id)!;
 
         -- Lift marks the quote boundary. A runtime read observes its carrier.
-        let ty = if fc.pool.tag_of(formal) == RawTermTag.lift_op {
-            TermId.from_raw(fc.pool.data_of(formal)).ok_or(ElabErr.InvalidType)!
+        let ty = if context.pool.tag_of(formal) == RawTermTag.lift_op {
+            TermId.from_raw(context.pool.data_of(formal)).ok_or(ElabErr.InvalidType)!
         } else {
             formal
         }
@@ -1145,43 +1174,62 @@ fn bind_parameters(
             unit
                 .body
                 .body
-                .instance_type(fc.pool, TypeRef.with_env(ty, env), unit.subst.as_slice())
+                .instance_type(context.pool, TypeRef.with_env(ty, env), unit.subst.as_slice())
                 .ok_or(ElabErr.InvalidCall)!;
         let carrier = if unit.subst.is_empty() {
             raw_carrier
         } else {
-            normalize_instance_type<fc>(input, unit, raw_carrier, 0u32, .local = local)!
+            normalize_instance_type<context>(
+                binder.input.*,
+                unit,
+                raw_carrier,
+                0u32,
+                .local = binder.pool_local.*,
+            )!
         }
-        let local = unit
-            .body
-            .push_local(
-                LocalMeta {
-                    name: node.name.unwrap_or(SymId.empty),
-                    ty: carrier,
-                    is_mutable: false,
-                    is_comptime: false,
-                    is_param: false,
-                    is_env_param: true,
-                },
-            )! {
-            _ => return error ElabErr.InvalidDeclaration,
-        }
-
-        unit.slots.push(local);
-        unit
-            .body
-            .push_env_param(
-                RuntimeEnvParam {
-                    local: local,
-                    hole_index: slot,
+        pending
+            .push(
+                ParameterSlot {
+                    meta: LocalMeta {
+                        name: node.name.unwrap_or(SymId.empty),
+                        ty: carrier,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: false,
+                        is_env_param: true,
+                    },
+                    environment: slot,
                     by_pointer: has(node.flags, 512u16),
-                    ty: carrier.core,
-                },
-            )! {
+                }
+            );
+        slot += 1u16;
+    }
+
+    for i in 0usize..pending.len() {
+        let row = pending.get(i).unwrap();
+        let local = unit.body.push_local(row.meta)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
-
-        slot += 1u16;
+        if row.frozen is value? do {
+            unit.static_formals.push((local, value));
+        }
+        if row.visible {
+            unit.slots.push(local);
+        }
+        if row.environment is index? do {
+            unit
+                .body
+                .push_env_param(
+                    RuntimeEnvParam {
+                        local: local,
+                        hole_index: index,
+                        by_pointer: row.by_pointer,
+                        ty: row.meta.ty.core,
+                    }
+                )! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+        }
     }
 }
 

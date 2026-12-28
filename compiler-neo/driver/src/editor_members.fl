@@ -399,8 +399,10 @@ impl Index {
         let previous? = edit.previous_receivers else { return false; }
         -- A checked index contains all files with receiver sites. A
         -- missing row in that index means this reused file had none.
-        if previous.remove(file) is prior? do {
-            let _ = self.receivers.insert(file, prior);
+        if previous.get_ptr(file.ref) is prior? do {
+            var sites = Receivers {}
+            sites.ref.sites.extend_from_slice(prior.sites.as_slice());
+            let _ = self.receivers.insert(file, sites);
             edit.reused_receivers.* += 1usize;
         }
         true

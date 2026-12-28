@@ -2134,7 +2134,11 @@ fn surgical_elaborate_leaf_subset(
     target_file_idx: usize,
     changed_ords: Vec<usize>,
     fuel: u64,
-) -> ?SurgicalElabResult {
+) -> ?SurgicalElabResult
+where
+    requires separated(proj, fc.pool),
+    requires separated(proj'reach, fc.pool),
+{
     var files = Vec<luna_hir.FileHir>.new();
     files.append(lowered.ref);
     let build_mode = proj.build_mode.*;
@@ -2173,8 +2177,11 @@ fn surgical_elaborate_leaf_subset(
 
     var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());
     var bindings = codegen.Bindings {}
+    let packages = luna_elab.NameColumn { values: names }
+    let modules = luna_elab.NameColumn { values: paths }
     var ok = true;
     do {
+        var target: ?UnitInput = null;
         var inputs = Vec<UnitInput>.with_capacity(files.len());
         for i in 0usize..files.len() {
             var input = UnitInput.new(files[i], ranges[i].*).unwrap();
@@ -2187,18 +2194,21 @@ fn surgical_elaborate_leaf_subset(
             input.sysroot_count = 0usize;
             input.builtin_root = null;
             input.attrs_root = null;
-            input.package_names = names.as_slice();
-            input.module_names = paths.as_slice();
-            input.package_name = names.get(files[i].pkg.*.index());
-            input.module_name = paths.get(files[i].module.*.index());
+            input.package_names = packages.ref;
+            input.module_names = modules.ref;
+            input.package_name = packages.values.get(files[i].pkg.*.index());
+            input.module_name = modules.values.get(files[i].module.*.index());
             if i == 0usize {
                 items = LanguageItems.collect(fc, input);
             }
             input.language_items = items.ref;
+            if i == target_file_idx {
+                target = input;
+            }
             inputs.push(input);
         }
 
-        let target_input = inputs[target_file_idx].*;
+        let target_input = target?;
         let target_mod = target_input.hir.module.*.index();
         var pt = PerThread<fc>.new(0u16);
         var checks = luna_verify.CallbackChecks.new();
@@ -2310,8 +2320,8 @@ fn surgical_elaborate_leaf_subset(
                 files,
                 ranges,
                 links,
-                names,
-                paths,
+                packages.values,
+                modules.values,
                 source_names,
                 items,
                 snapshot,
@@ -2647,7 +2657,7 @@ fn try_verified_leaf_patch(
 ) -> bool
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings),
+    requires separated(fc, union_view(bindings, req'reach)),
 {
     return false while not is_eligible_hotpatch_build(cmd, req, opts, proj)
         or isolated_project(proj)

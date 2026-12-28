@@ -672,7 +672,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return error err;
             },
         }
-        let answer = self.fold_term(entry, .failure = failure, .scope = types.as_slice());
+        let answer = self.fold_term(entry, .failure = failure, .scope = types);
         self.unit.*.body.rollback(mark);
         let value = answer!;
         (ty(value), expr_ty)
@@ -819,15 +819,19 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidType while variants.is_empty();
         return error ElabErr.InvalidDeclaration while paths.names.len() != variants.len();
 
-        var arms = Vec<luna_body_ir.MatchArm>.new();
+        var arities = Vec<usize>.with_capacity(variants.len());
         for i in 0usize..variants.len() {
             let key = variants.get(i).unwrap();
+            let payload = infra_headers.variant_payload_for(fc, file, decl, i, key)!;
+            arities.push(payload.children.len());
+        }
+        var arms = Vec<luna_body_ir.MatchArm>.new();
+        for i in 0usize..variants.len() {
             let full_name = paths.names.get_ref(i).ok_or(ElabErr.InvalidDeclaration)!;
             let symbol = fc.strings.intern(full_name.as_str())! {
                 _ => return error ElabErr.BudgetExhausted,
             }
-            let payload = infra_headers.variant_payload_for(fc, file, decl, i, key)!;
-            let arity = payload.children.len();
+            let arity = arities.get(i).unwrap();
 
             self.unit.*.budgets.spend(1u64 + arity.as(u64))!;
             var fields = Vec<luna_body_ir.PatId>.new();
@@ -897,7 +901,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn take_view(*self, n: HirNode) -> !ElabErr ExprId {
         let view = n.view.ok_or(ElabErr.InvalidExpression)!;
         if view.kind == .take_old {
-            return postconditions.old(self, n);
+            return self.old_value(n);
         }
 
         if view.kind == .take_attribute {

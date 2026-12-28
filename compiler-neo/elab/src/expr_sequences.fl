@@ -201,6 +201,9 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 or args[i].via_protocol.*;
         }
 
+        -- Keep only the HIR identities across recursive argument checks.
+        let left_id = args[1usize].source.*;
+        let right_id: ?HirNodeId = if length { null } else { args[2usize].source.* }
         let domain = self.check(args[0usize].source.*, ty(TermId.ty_type))!;
         let t = type_argument(self.unit.*.body.body, domain)!;
         let subst = [t];
@@ -208,7 +211,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return error ElabErr.InvalidType while self.list_element(seq) != t;
 
         let result = fc.pool.subst_term(self.signature_term(sig, 0usize)!, subst.as_slice());
-        let left = self.check(args[1usize].source.*, seq)!;
+        let left = self.check(left_id, seq)!;
         if length {
             return error ElabErr.InvalidType while result != ty(TermId.ty_integer);
 
@@ -217,7 +220,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let second = fc.pool.subst_term(self.signature_term(sig, 4usize)!, subst.as_slice());
         return error ElabErr.InvalidType while seq != result or seq != second;
 
-        let right = self.check(args[2usize].source.*, second)!;
+        let right = self.check(right_id.ok_or(ElabErr.InvalidCall)!, second)!;
         self.emit(n, RawOp.list_concat, pack2(left.raw_u32(), right.raw_u32()), result)
     }
 
@@ -249,9 +252,13 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if self.phase() == .runtime_phase {
             if ingest.builtin_trait(fc, self.input.*, "Index") is iface? do {
                 let arguments = [self.operator_operand(index)!];
-                if self.trial_method(self.operator_operand(base)!, iface, arguments.as_slice(), false)!.is_some() {
-                    let op = expr_overloads.Operation { protocol: "Index", member: "index", rhs: true }
-                    return self.invoke_operator(n, iface, op, base, index, arguments.as_slice());
+                if
+                    self
+                        .trial_method(self.operator_operand(base)!, iface, arguments.as_slice(), false)!
+                        .is_some()
+                {
+                    let key = fc.strings.lookup("index").ok_or(ElabErr.InvalidCall)!;
+                    return self.invoke_operator(n, iface, key, false, base, index, arguments.as_slice());
                 }
             }
         }

@@ -572,7 +572,7 @@ fn handle_workspace_symbol(
     json: *Json,
     params: ?usize,
 ) -> !RpcErr String {
-    let query = if params is p? do { json.text(p, "query").unwrap_or("") } else { "" }
+    let query = String.from_str(if params is p? do { json.text(p, "query").unwrap_or("") } else { "" });
     var roots = Vec<String>.new();
     for i in 0usize..session.documents.len() {
         let r = project_root(session.documents[i].file.as_str(), .vfs = engine.fs);
@@ -596,7 +596,7 @@ fn handle_workspace_symbol(
     for ri in 0usize..roots.len() {
         var req = SemanticRequest {
             path: roots[ri].as_str(),
-            entry: query,
+            entry: query.as_str(),
             recover_index: true,
             cache_dir: session.cache_dir.as_str(),
             sysroot: session.sysroot.as_str(),
@@ -1343,8 +1343,10 @@ where
         req.offset = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
     }
 
+    var replacement = String.new();
     if cmd == .rename_cmd {
-        req.replacement = json.text(p, "newName").ok_or(RpcErr.InvalidParams)!;
+        replacement.push_str(json.text(p, "newName").ok_or(RpcErr.InvalidParams)!);
+        req.replacement = replacement.as_str();
         return error RpcErr.InvalidParams while req.replacement.is_empty();
     }
 
@@ -1356,7 +1358,7 @@ where
         session.workspace.roots.len() > 1usize
             and (cmd == .rename_cmd or method == "textDocument/references")
     {
-        return lsp_locations.collect(session, engine, cmd, req, include);
+        return lsp_locations.collect(session, engine, cmd, req.ref, include);
     }
 
     let reply = engine.execute_semantic(cmd, req)! {

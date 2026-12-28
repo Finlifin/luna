@@ -234,10 +234,15 @@ impl:projections Binder {
         self.trait_projection(base, name, .lookup = lookup)
     }
 
-    fn trait_projection(*self, base: TermId, name: SymId, .lookup: Lookup = .associated) -> !ElabErr ?TermId {
-        let pool = self.fc.*.pool;
+    fn trait_projection(
+        *self,
+        base: TermId,
+        name: SymId,
+        .lookup: Lookup = .associated,
+    ) -> !ElabErr ?TermId {
         let iface = self.decl.*;
         let trait_type = self.nominal(iface)!;
+        let pool = self.fc.*.pool;
         var args = Vec<TermId>.new();
         let n = pool.extra_slice(trait_type).len_usize().saturating_sub(2usize);
         for i in 0usize..n {
@@ -252,8 +257,6 @@ impl:projections Binder {
     }
 
     fn associated(*self, base: TermId, name: SymId, .lookup: Lookup = .associated) -> !ElabErr TermId {
-        let input = self.input.*;
-        let h = input.hir;
         let item = self.owner.node.*;
         var found: ?TermId = null;
 
@@ -261,9 +264,9 @@ impl:projections Binder {
             found = self.trait_projection(base, name, .lookup = lookup)!;
         }
 
-        for i in 0usize..h.node(item).unwrap().children.len_usize() {
+        for i in 0usize..self.input.hir.*.node(item).unwrap().children.len_usize() {
             let child = self.child(item, i)!;
-            let row = h.node(child).unwrap();
+            let row = self.input.hir.*.node(child).unwrap();
 
             if row.element matches .clause(.clause_parameter) {
                 continue while not infra_binders.has(row.flags, 1024u16);
@@ -285,12 +288,12 @@ impl:projections Binder {
             continue while not (row.element matches .clause(.requires_clause));
             for j in 0usize..row.children.len_usize() {
                 let req = self.child(child, j)!;
-                let op? = h.node(req).unwrap().token else { continue; }
+                let op? = self.input.hir.*.node(req).unwrap().token else { continue; }
                 continue while self.fc.*.strings.get(op) != ":-";
 
                 let subject = self.child(req, 0usize)!;
-                let .expr(e) = h.element(subject).unwrap() else { continue; }
-                continue while not (h.expr_tag(e).unwrap()
+                let .expr(e) = self.input.hir.*.element(subject).unwrap() else { continue; }
+                continue while not (self.input.hir.*.expr_tag(e).unwrap()
                     matches .ty_self
                     or .resolved_clause_param
                     or .resolved_param
@@ -334,6 +337,8 @@ impl:projections Binder {
         let row = h.node(head).unwrap();
         let .expr(e) = row.element else { return null; }
         let tag? = h.expr_tag(e) else { return null; }
+        var actuals = Vec<TermId>.new();
+        actuals.extend_from_slice(args);
         let target = if projected is method? do {
             method
         } else {
@@ -370,10 +375,10 @@ impl:projections Binder {
                 let edge = binder.child(annotation, i)!;
                 let param = scope.node(edge).unwrap();
                 continue while not (param.element matches .clause(.parameter));
-                return error ElabErr.InvalidCall while count >= args.len();
+                return error ElabErr.InvalidCall while count >= actuals.len();
 
                 let domain = binder.domain_sort(edge, param);
-                let sort = pool.sort(args[count].*);
+                let sort = pool.sort(actuals.get(count).unwrap());
                 return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
                     or (domain == 1u32 and sort != .comptime_val);
                 count += 1usize;
@@ -395,18 +400,18 @@ impl:projections Binder {
                 TermId.from_raw(pool.extra_word(core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.InvalidType while output != TermId.ty_type;
             count = pool.extra_word(core, 1usize).unwrap().as(usize);
-            return error ElabErr.InvalidCall while count != args.len();
+            return error ElabErr.InvalidCall while count != actuals.len();
             for i in 0usize..count {
                 let param_ty =
                     TermId.from_raw(pool.extra_word(core, 2usize + i).unwrap()).ok_or(ElabErr.InvalidType)!;
                 let domain = if param_ty == TermId.ty_type { 0u32 } else { 1u32 }
-                let sort = pool.sort(args[i].*);
+                let sort = pool.sort(actuals.get(i).unwrap());
                 return error ElabErr.InvalidType while (domain == 0u32 and sort != .ty)
                     or (domain == 1u32 and sort != .comptime_val);
             }
         }
 
-        return error ElabErr.InvalidCall while count != args.len();
+        return error ElabErr.InvalidCall while count != actuals.len();
         var words = Vec<u32>.new();
         for i in 0usize..4usize {
             words.push(pool.extra_word(target, i).unwrap());
@@ -418,7 +423,7 @@ impl:projections Binder {
         }
 
         for i in 0usize..count {
-            words.push(args[i].*.raw_u32());
+            words.push(actuals.get(i).unwrap().raw_u32());
         }
         pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice())
     }

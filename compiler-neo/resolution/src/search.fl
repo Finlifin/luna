@@ -402,9 +402,7 @@ where
         self.fuel.* -= 1u32;
         for i in 0usize..repr.owned.len() {
             let capture = repr.owned.get(i).unwrap();
-            let prop = ptc
-                .PtcProp
-                .trait_sat {
+            let prop = ptc.PtcProp.trait_sat {
                 subject: capture,
                 trait_decl: trait_decl,
                 args: ExtraSlice.EMPTY,

@@ -83,7 +83,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var marks = Vec<FrameMark>.new();
         for i in 0usize..self.frames.len() {
             let f = self.frames.get_ref(i).unwrap();
-            marks.push(FrameMark { quotes: f.quotes.len(), captures: f.captures.len(), pending: f.pending.len() });
+            marks
+                .push(
+                    FrameMark {
+                        quotes: f.quotes.len(),
+                        captures: f.captures.len(),
+                        pending: f.pending.len(),
+                    },
+                );
         }
         marks
     }
@@ -121,8 +128,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 existing
             } else {
                 let local = self.declare(SymId.empty, t, false, false)!;
-                let index = frame.intern(local).as(usize);
-                frame.quotes.push(QuoteCapture { atom: atom, index: index, initial: current });
+                let active = self.frames.get_ref(i).unwrap();
+                let index = active.intern(local).as(usize);
+                active.quotes.push(QuoteCapture { atom: atom, index: index, initial: current });
                 index
             }
             current = self.emit(n, RawOp.capture_read, slot.as(u64), t);
@@ -191,6 +199,12 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         .plain: bool = false,
         .inputs: ?Slice<TypeRef> = null,
     ) -> !ElabErr ExprId {
+        -- Declaring the parameters can grow the caller's local table.
+        let has_context = inputs.is_some();
+        var domains = Vec<TypeRef>.new();
+        if inputs is given? do {
+            domains.extend_from_slice(given);
+        }
         let mark = self.unit.*.slots.len();
         let outer_result = self.returns.*;
         let outer_loop = self.loop_floor.*;
@@ -250,9 +264,9 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if signature is sig? do {
                 return error ElabErr.InvalidCall while i >= count;
                 kind = self.component(required_sig.unwrap(), self.signature_term(sig, i + 2usize)!);
-            } else if inputs is domains? do {
+            } else if has_context {
                 return error ElabErr.InvalidCall while i >= domains.len();
-                kind = domains[i].*;
+                kind = domains.get(i);
             }
 
             if param.children.len() != 0u32 {
@@ -269,7 +283,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         return error ElabErr.InvalidCall while signature.is_some() and count != locals.len();
-        if inputs is domains? do {
+        if has_context {
             return error ElabErr.InvalidCall while domains.len() != locals.len();
         }
         let outer_staging = self.staging.*;
@@ -297,15 +311,10 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         } else {
             self.value_operand(self.value_type(body)).ok_or(ElabErr.InvalidType)!
         }
+        var pending = Vec<Tuple<HirNodeId, TypeRef>>.new();
         for i in 0usize..frame.pending.len() {
-            let obligation = frame.pending.get_ref(i).unwrap();
-            self.accepts_row(output, obligation.row.*)! {
-                err => {
-                    self.site.* = obligation.site.*;
-                    return error self
-                        .propagate_failure(err, "inferred closure result does not cover this error");
-                },
-            }
+            let entry = frame.pending.get_ref(i).unwrap();
+            pending.push((entry.site.*, entry.row.*));
         }
 
         var packet = Vec<BodyOperand>.new();
@@ -324,6 +333,17 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             packet.push(.ty(t));
             packet.push(frame.initial(j));
             context.push(t);
+        }
+
+        for i in 0usize..pending.len() {
+            let (site, row) = pending.get(i).unwrap();
+            self.accepts_row(output, row)! {
+                err => {
+                    self.site.* = site;
+                    return error self
+                        .propagate_failure(err, "inferred closure result does not cover this error");
+                },
+            }
         }
 
         components.set(0usize, output);

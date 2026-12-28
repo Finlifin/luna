@@ -222,7 +222,10 @@ fn eval_refine_steps(
     root: usize,
     active: ActiveRefineDecls,
     depth: u32,
-) -> RefineOutcome {
+) -> RefineOutcome
+where
+    requires separated(steps'reach, fc.decls),
+{
     return RefineOutcome {} while depth >= 64u32 or root >= steps.len();
     steps[root].* match {
         .leaf(o) => o,
@@ -606,15 +609,23 @@ fn expand_mounted_refine_decl(
     eval_refine_steps(fc, steps.as_slice(), idx, active.pushed(decl), depth + 1u32)
 }
 
-fn expand_hir_refine(
+struct RefineSource {
     fc: *luna_fcu.Fcu,
     file: input.UnitInput,
+}
+
+derive Clone, Copy for RefineSource;
+
+fn expand_hir_refine(
+    source: RefineSource,
     owner: ?luna_hir.HirOwnerRecord,
     id: HirNodeId,
     target_slot: ?usize,
     active: ActiveRefineDecls,
     depth: u32,
 ) -> RefineOutcome {
+    let fc = source.fc;
+    let file = source.file;
     return RefineOutcome {} while depth >= 64u32;
     let h = file.hir;
     let row? = h.node(id) else { return RefineOutcome {} }
@@ -622,8 +633,7 @@ fn expand_hir_refine(
     let tag? = h.expr_tag(e) else { return RefineOutcome {} }
     if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
         return expand_hir_refine(
-            fc,
-            file,
+            source,
             owner,
             h.child(id, 0usize).unwrap(),
             target_slot,
@@ -634,28 +644,29 @@ fn expand_hir_refine(
     if tag == .binary {
         let op = infra_contracts.op<fc>(file, id);
         if op == "and" or op == "or" {
+            let conjunction = op == "and";
+            let left = h.child(id, 0usize).unwrap();
+            let right = h.child(id, 1usize).unwrap();
             let lhs =
                 expand_hir_refine(
-                    fc,
-                    file,
+                    source,
                     owner,
-                    h.child(id, 0usize).unwrap(),
+                    left,
                     target_slot,
                     active,
                     depth + 1u32,
                 );
             let rhs =
                 expand_hir_refine(
-                    fc,
-                    file,
+                    source,
                     owner,
-                    h.child(id, 1usize).unwrap(),
+                    right,
                     target_slot,
                     active,
                     depth + 1u32,
                 );
             return RefineOutcome {} while not lhs.recognized or not rhs.recognized;
-            let mask = if op == "and" {
+            let mask = if conjunction {
                 builtin.math.bit_or(lhs.cb_mask, rhs.cb_mask)
             } else {
                 builtin.math.bit_and(lhs.cb_mask, rhs.cb_mask)
@@ -692,22 +703,22 @@ fn expand_hir_refine(
         return RefineOutcome {}
     }
     if tag == .if_expr and row.children.len() == 3u32 {
+        let left = h.child(id, 1usize).unwrap();
+        let right = h.child(id, 2usize).unwrap();
         let lhs =
             expand_hir_refine(
-                fc,
-                file,
+                source,
                 owner,
-                h.child(id, 1usize).unwrap(),
+                left,
                 target_slot,
                 active,
                 depth + 1u32,
             );
         let rhs =
             expand_hir_refine(
-                fc,
-                file,
+                source,
                 owner,
-                h.child(id, 2usize).unwrap(),
+                right,
                 target_slot,
                 active,
                 depth + 1u32,
@@ -773,8 +784,7 @@ fn expand_hir_refine(
         return RefineOutcome {} while fc.pool.extra_word(core, 0usize) != TermId.ty_bool.raw_u32();
         let body? = target_owner.body else { return RefineOutcome {} }
         return expand_hir_refine(
-            fc,
-            target_file,
+            RefineSource { fc: fc, file: target_file },
             target_owner,
             body,
             next_slot,
@@ -864,9 +874,8 @@ impl:types Binder {
     fn refined(*self, base: TermId, proposition: HirNodeId, depth: u32) -> !ElabErr TermId {
         let fc = self.fc.*;
         let input = self.input.*;
-        let pool = fc.pool;
         return error ElabErr.BudgetExhausted while depth >= 128u32;
-        return error ElabErr.InvalidType while pool.sort(base) != .ty;
+        return error ElabErr.InvalidType while self.fc.*.pool.sort(base) != .ty;
 
         let current = input.hir.node(proposition).ok_or(ElabErr.InvalidType)!;
         let .expr(expr) = current.element else { return error ElabErr.InvalidType; }
@@ -879,11 +888,12 @@ impl:types Binder {
         }
 
         if infra_contracts.mentions_itself(input, proposition, 0u32) {
+            let source = RefineSource { fc: fc, file: input }
             let expanded =
-                expand_hir_refine(fc, input, null, proposition, null, ActiveRefineDecls.empty(), 0u32);
+                expand_hir_refine(source, null, proposition, null, ActiveRefineDecls.empty(), 0u32);
             return error ElabErr.Unsupported while not expanded.recognized;
             return error ElabErr.Unsupported while expanded.has_non_cb and not self.in_param_type.*;
-            return apply_callback_mask(pool, base, expanded.cb_mask, self.pool_local.*);
+            return apply_callback_mask(self.fc.*.pool, base, expanded.cb_mask, self.pool_local.*);
         }
 
         let bound = tag == .binary and op == ":-";
@@ -898,7 +908,11 @@ impl:types Binder {
             let iface = infra_impls.trait_head(self, self.child(proposition, 1usize)!, args.ref)!;
 
             if args.is_empty() {
-                pool.alloc_term(RawTermTag.nominal_nullary, iface.raw_u32(), .local = self.pool_local.*)
+                self
+                    .fc
+                    .*
+                    .pool
+                    .alloc_term(RawTermTag.nominal_nullary, iface.raw_u32(), .local = self.pool_local.*)
             } else {
                 var words = Vec<u32>.new();
                 words.push(iface.raw_u32());
@@ -908,17 +922,21 @@ impl:types Binder {
                     words.push(args.get(i).unwrap().raw_u32());
                 }
 
-                pool.intern(RawTermTag.nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
+                self
+                    .fc
+                    .*
+                    .pool
+                    .intern(RawTermTag.nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
             }
         } else {
             let .test_type(axis)? = type_members.resolve(self, self.child(proposition, 0usize)!)! else {
                 return error ElabErr.Unsupported;
             }
 
-            pool.alloc_term(RawTermTag.val_int, axis, .local = self.pool_local.*)
+            self.fc.*.pool.alloc_term(RawTermTag.val_int, axis, .local = self.pool_local.*)
         }
         let parts = [base.raw_u32(), requirement.raw_u32()];
-        pool.intern(RawTermTag.refinement, 0u32, parts.as_slice(), .local = self.pool_local.*)
+        self.fc.*.pool.intern(RawTermTag.refinement, 0u32, parts.as_slice(), .local = self.pool_local.*)
     }
 
     fn resolve_node(*self, id: HirNodeId) -> !ElabErr TermId {
@@ -941,13 +959,11 @@ impl:types Binder {
                 },
             _ => return error ElabErr.InvalidType,
         }
-        let fc = self.fc.*;
-        let pool = fc.pool;
 
         if self.runtime_scope.* is scope? do {
             if ty matches .resolved_local or .resolved_param or .path {
                 if node.name is key? do {
-                    if scope.origin(pool, key)! is hole? do {
+                    if scope.origin(self.fc.*.pool, key)! is hole? do {
                         return hole;
                     }
                 }
@@ -965,15 +981,15 @@ impl:types Binder {
         ty match {
             .refer => {
                 let base = self.child(id, 0usize)!;
-                let row = input.hir.node(base).unwrap();
+                let row = self.input.*.hir.node(base).unwrap();
                 let .expr(expr) = row.element else { return error ElabErr.InvalidType; }
-                let kind = input.hir.expr_tag(expr).unwrap();
+                let kind = self.input.*.hir.expr_tag(expr).unwrap();
 
                 if kind matches .resolved_local or .resolved_param or .path {
                     if self.runtime_scope.* is live? do {
                         let name = row.name.ok_or(ElabErr.InvalidType)!;
 
-                        if live.origin(pool, name, .address = true)! is hole? do {
+                        if live.origin(self.fc.*.pool, name, .address = true)! is hole? do {
                             return hole;
                         }
                     }
@@ -1004,7 +1020,10 @@ impl:types Binder {
 
                         let p = self.params.get(i).unwrap();
                         continue while p.name != name;
-                        return pool
+                        return self
+                            .fc
+                            .*
+                            .pool
                             .try_bound(
                                 self.frames.* - p.frame,
                                 p.index,
@@ -1022,7 +1041,10 @@ impl:types Binder {
                         return binding;
                     }
                 }
-                return pool
+                return self
+                    .fc
+                    .*
+                    .pool
                     .alloc_term(
                         RawTermTag.val_symbol,
                         name.raw_u32(),
@@ -1031,7 +1053,7 @@ impl:types Binder {
 
                 -- A resolved source declaration owns its identity even
                 -- when its spelling also names a primitive in the prelude.
-                if input.resolved(id) is decl? do {
+                if self.input.*.resolved(id) is decl? do {
                     if node.children.is_empty() {
                         if self.lexical_associate(name)! is projection? do {
                             return projection;
@@ -1044,19 +1066,21 @@ impl:types Binder {
                     return self.project(id, name);
                 }
 
-                if input.synth_bindings is bindings? do {
+                if self.input.*.synth_bindings is bindings? do {
                     for i in 0usize..bindings.len() {
                         let (sym, bound_ty) = bindings[i].*;
                         return bound_ty while sym == name;
                     }
                 }
 
-                let text = fc.strings.get(name).unwrap_or("");
+                let text = self.fc.*.strings.get(name).unwrap_or("");
                 if primitive(text) is prim? do {
                     return prim;
                 }
 
-                let decl? = reference(fc, input, id, name) else { return error ElabErr.UnknownName; }
+                let decl? = reference(self.fc.*, self.input.*, id, name) else {
+                    return error ElabErr.UnknownName;
+                }
                 self.named(decl)
             },
 
@@ -1070,7 +1094,7 @@ impl:types Binder {
                 let resolved = self.resolve(child);
                 self.defer_type_calls.* = previous;
                 let recipe = resolved!;
-                return error ElabErr.InvalidType while pool.sort(recipe) != .ty;
+                return error ElabErr.InvalidType while self.fc.*.pool.sort(recipe) != .ty;
                 recipe
             },
 
@@ -1084,7 +1108,10 @@ impl:types Binder {
                 let ctx = self.resolve(self.child(id, 0usize)!)!;
                 let sig = self.resolve(self.child(id, 1usize)!)!;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
-                pool
+                self
+                    .fc
+                    .*
+                    .pool
                     .intern(
                         RawTermTag.contextual_closure,
                         0u32,
@@ -1102,18 +1129,18 @@ impl:types Binder {
                     _ => RawTermTag.optional,
                 }
 
-                pool.alloc_term(tag, inner.raw_u32(), .local = self.pool_local.*)
+                self.fc.*.pool.alloc_term(tag, inner.raw_u32(), .local = self.pool_local.*)
             },
             .attributed => {
-                let pkg = infra_attrs.package_for(input).ok_or(ElabErr.InvalidType)!;
+                let pkg = infra_attrs.package_for(self.input.*).ok_or(ElabErr.InvalidType)!;
                 let n = node.children.len_usize();
                 return error ElabErr.InvalidType while n < 2usize;
 
                 let value = self.child(id, n - 1usize)!;
-                let raw = input.hir.node(value).unwrap();
+                let raw = self.input.*.hir.node(value).unwrap();
                 let .expr(fn_expr) = raw.element else { return error ElabErr.InvalidType; }
                 let modifiers = raw.flags'bitvec.as(FnModifiers);
-                return error ElabErr.InvalidType while input.hir.expr_tag(fn_expr) != .ty_fn
+                return error ElabErr.InvalidType while self.input.*.hir.expr_tag(fn_expr) != .ty_fn
                     or modifiers.is_comptime;
                 var attrs = infra_attrs.Attributes {}
 
@@ -1141,22 +1168,29 @@ impl:types Binder {
             .call => self.recipe(id, false, .deferred = self.defer_type_calls.*),
             .ty_dyn => {
                 let head = self.resolve(self.child(id, 0usize)!)!;
-                let tag = pool.tag_of(head);
+                let tag = self.fc.*.pool.tag_of(head);
 
-                return pool
+                return self
+                    .fc
+                    .*
+                    .pool
                     .alloc_term(
                         RawTermTag.trait_object_nullary,
-                        pool.data_of(head),
+                        self.fc.*.pool.data_of(head),
                         .local = self.pool_local.*,
                     ) while tag == RawTermTag.nominal_nullary;
                 return error ElabErr.InvalidType while tag != RawTermTag.nominal;
 
                 var words = Vec<u32>.new();
-                for j in 0usize..pool.extra_slice(head).len_usize() {
-                    words.push(pool.extra_word(head, j).unwrap());
+                for j in 0usize..self.fc.*.pool.extra_slice(head).len_usize() {
+                    words.push(self.fc.*.pool.extra_word(head, j).unwrap());
                 }
 
-                pool.intern(RawTermTag.trait_object, 0u32, words.as_slice(), .local = self.pool_local.*)
+                self
+                    .fc
+                    .*
+                    .pool
+                    .intern(RawTermTag.trait_object, 0u32, words.as_slice(), .local = self.pool_local.*)
             },
             .ty_refined => {
                 let param_top = self.in_param_type.*;
@@ -1170,16 +1204,19 @@ impl:types Binder {
                 let view? = node.view else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while view.kind != .builtin_sym;
 
-                let symbol = input.hir.node(self.child(id, 0usize)!).unwrap();
+                let symbol = self.input.*.hir.node(self.child(id, 0usize)!).unwrap();
                 self.intrinsic(symbol.name.ok_or(ElabErr.InvalidType)!)
             },
 
             .lit or .lit_conv => self.scalar(node, false),
             .str_concat =>
-                pool
+                self
+                    .fc
+                    .*
+                    .pool
                     .alloc_term(
                         RawTermTag.val_str,
-                        literals.joined_key(fc, input, node)!.raw_u32(),
+                        literals.joined_key(self.fc.*, self.input.*, node)!.raw_u32(),
                         .local = self.pool_local.*,
                     ),
             .list_expr => {
@@ -1187,9 +1224,9 @@ impl:types Binder {
                 for i in 0usize..node.children.len_usize() {
                     elems.push(self.resolve(self.child(id, i)!)!);
                 }
-                pool.list_concat(TermId.ty_any, elems.as_slice(), .local = self.pool_local.*)
+                self.fc.*.pool.list_concat(TermId.ty_any, elems.as_slice(), .local = self.pool_local.*)
             },
-            .binary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "++" => {
+            .binary if self.fc.*.strings.get(node.token.unwrap_or(SymId.empty)) == "++" => {
                 let lhs_id = self.child(id, 0usize)!;
                 let rhs_id = self.child(id, 1usize)!;
                 let lv = self.resolve(lhs_id)!;
@@ -1199,12 +1236,12 @@ impl:types Binder {
                     null => self.list_domain_of(rhs_id, rv)!.unwrap_or(self.default_type_list_domain()),
                 }
                 let pair = [lv, rv];
-                pool.list_concat(list_ty, pair.as_slice(), .local = self.pool_local.*)
+                self.fc.*.pool.list_concat(list_ty, pair.as_slice(), .local = self.pool_local.*)
             },
-            .unary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
-                let child = input.hir.node(self.child(id, 0usize)!).unwrap();
+            .unary if self.fc.*.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
+                let child = self.input.*.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
-                return error ElabErr.InvalidType while not (input.hir.expr_tag(arg).unwrap()
+                return error ElabErr.InvalidType while not (self.input.*.hir.expr_tag(arg).unwrap()
                     matches .lit
                     or .lit_conv);
                 self.scalar(child, true)
@@ -1515,9 +1552,9 @@ impl:types Binder {
         var words = Vec<u32>.new();
         words.push(id.raw_u32());
         words.push(0u32);
-        let hir = self.input.hir.*;
         let item = self.owner.node.*;
-        for i in 0usize..hir.node(item).unwrap().children.len_usize() {
+        for i in 0usize..self.input.hir.*.node(item).unwrap().children.len_usize() {
+            let hir = self.input.hir.*;
             let node = hir.node(hir.child(item, i).unwrap()).unwrap();
             continue while not (node.element matches .clause(.clause_parameter));
             let name? = node.name else { return error ElabErr.InvalidType; }
@@ -1677,11 +1714,11 @@ impl:types Binder {
 
     fn qualified(*self, id: HirNodeId, effects: bool) -> !ElabErr TermId {
         let fc = self.fc.*;
-        let input = self.input.*;
         let row = self.child(id, 0usize)!;
         let inner = self.resolve(self.child(id, 1usize)!)!;
         var fields = Vec<TermId>.new();
         var words = Vec<u32>.new();
+        let input = self.input.*;
         let .expr(e) = input.hir.element(row).unwrap() else { return error ElabErr.InvalidType; }
         let list = input.hir.expr_tag(e).unwrap() == .list_expr;
         let count = list.select(input.hir.node(row).unwrap().children.len_usize(), 1usize);
@@ -1693,11 +1730,12 @@ impl:types Binder {
         for i in 0usize..count {
             let current = if list { self.child(row, i)! } else { row }
             if effects {
-                let entry = input.hir.node(current).unwrap();
+                let scope = self.input.*;
+                let entry = scope.hir.node(current).unwrap();
                 let .expr(value) = entry.element else { return error ElabErr.InvalidType; }
-                let applied = input.hir.expr_tag(value).unwrap() == .nf_call;
+                let applied = scope.hir.expr_tag(value).unwrap() == .nf_call;
                 let head = if applied { self.child(current, 0usize)! } else { current }
-                let decl = effect_ops.operation_ref(fc, input, head).ok_or(ElabErr.UnknownName)!;
+                let decl = effect_ops.operation_ref(fc, scope, head).ok_or(ElabErr.UnknownName)!;
                 let n = if applied { entry.children.len() - 1u32 } else { 0u32 }
                 var args = Vec<u32>.new();
                 for j in 0usize..n.as(usize) {
@@ -1706,7 +1744,7 @@ impl:types Binder {
 
                 -- Expand a group in declaration order. The same flattened
                 -- row supplies both request slots and handler coverage.
-                if input.for_decl(decl) is file? do {
+                if self.input.*.for_decl(decl) is file? do {
                     let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
                     if owner.item_tag == .effect_group {
                         let members = file.hir.node(owner.node).unwrap().children;

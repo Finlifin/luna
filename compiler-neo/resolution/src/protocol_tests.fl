@@ -1261,14 +1261,15 @@ test blanket_once_excludes_linear_owners_but_keeps_pointer_and_stronger_bounds {
         std.panic.assert_eq(witness(ok), requires_once.impl_decl);
     }
     let mark = world.checkpoint();
-    world.push_assumption(
-        overlay.CallerAssumption {
-            assumption_id: 0u32,
-            trait_decl: linear,
-            subject: ty(rigid),
-            phase: phase,
-        },
-    );
+    world
+        .push_assumption(
+            overlay.CallerAssumption {
+                assumption_id: 0u32,
+                trait_decl: linear,
+                subject: ty(rigid),
+                phase: phase,
+            },
+        );
     for core in [token, optional, wrapper, rigid] {
         let miss = select_trait_impl(pt.ref, ty(core), once, args, phase, world.ref, inf.ref, ptc.ref);
         std.panic.assert_eq(miss, SelectOutcome.no_matching_impl);
@@ -1279,14 +1280,15 @@ test blanket_once_excludes_linear_owners_but_keeps_pointer_and_stronger_bounds {
         let traits = classify_resource_traits(pt.ref, ty(core), world.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.is_linear and not traits.is_once);
     }
-    world.push_assumption(
-        overlay.CallerAssumption {
-            assumption_id: 1u32,
-            trait_decl: once,
-            subject: ty(rigid),
-            phase: phase,
-        },
-    );
+    world
+        .push_assumption(
+            overlay.CallerAssumption {
+                assumption_id: 1u32,
+                trait_decl: once,
+                subject: ty(rigid),
+                phase: phase,
+            },
+        );
     let hit = select_trait_impl(pt.ref, ty(rigid), once, args, phase, world.ref, inf.ref, ptc.ref);
     let .selected(record) = hit else { std.panic.panic("missing explicit caller evidence"); }
     std.panic.assert(record.kind matches .caller_assumption(_));

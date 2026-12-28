@@ -62,7 +62,9 @@ fn unique(fc: *Fcu, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void 
     -- every leaf of the enum, including leaves in sibling groups.
     var paths = infra_headers.VariantPaths { strings: fc.strings }
     let sites = fields(input, decl, .paths = paths.ref)!;
-    var names = std.collections.HashMap<SymId, usize>.new();
+    -- Keep the duplicate index independent of the shared symbol pool.
+    var variants_by_name = std.collections.HashMap<String, usize>.new();
+    var fields_by_name = std.collections.HashMap<SymId, usize>.new();
     var encodings = std.collections.HashMap<TermId, usize>.new();
     var failed = false;
 
@@ -70,19 +72,18 @@ fn unique(fc: *Fcu, input: UnitInput, decl: DeclId) -> #emit_diag !ElabErr void 
         let id = sites.get(i).unwrap();
         let name = input.hir.node(id).unwrap().name;
         let value = if variants { explicit_encoding(fc, input, decl, id) } else { null }
-        let key: ?SymId = if variants {
-            fc.strings.intern(paths.names[i].as_str())! {
-                _ => return error ElabErr.BudgetExhausted,
-            }
-        } else {
-            name
-        }
         var prior_name = usize.MAX;
         var prior_value = usize.MAX;
-        if key is sym? do {
-            prior_name = names.get(sym).unwrap_or(usize.MAX);
+        if variants {
+            let key = String.from_str(paths.names[i].as_str());
+            prior_name = variants_by_name.get_ref(key.ref).unwrap_or(usize.MAX);
             if prior_name == usize.MAX {
-                let _ = names.insert(sym, i);
+                let _ = variants_by_name.insert(key, i);
+            }
+        } else if name is sym? do {
+            prior_name = fields_by_name.get(sym).unwrap_or(usize.MAX);
+            if prior_name == usize.MAX {
+                let _ = fields_by_name.insert(sym, i);
             }
         }
         if value is term? do {
@@ -229,7 +230,8 @@ fn unpublished_fields(
     let file = source.for_decl(decl)?;
     let owner = file.owner(decl)?;
     if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
-        return infra_headers.source_fields(fc, file, decl, .alignments = alignments, .minimum_alignment = minimum)! {
+        return infra_headers
+            .source_fields(fc, file, decl, .alignments = alignments, .minimum_alignment = minimum)! {
             _ => return null,
         }
     }
@@ -237,11 +239,20 @@ fn unpublished_fields(
 }
 
 fn load_definition(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) -> !ElabErr void {
-    load_one(fc, world, decl, input)!;
+    load_definitions(fc, world, decl, input.ref)
+}
+
+fn load_definitions(
+    fc: *Fcu,
+    world: *PoolLayoutWorld,
+    decl: DeclId,
+    source: *?UnitInput,
+) -> !ElabErr void {
+    load_one(fc, world, decl, source.*)!;
     -- Only a demanded missing definition can determine the diagnostic.
     -- A failed prefetch is retried normally if the layout reaches it.
     while world.next_missing_sibling() is sibling? do {
-        load_one(fc, world, sibling, input)! {
+        load_one(fc, world, sibling, source.*)! {
             _ => continue,
         }
     }
@@ -258,8 +269,15 @@ fn load_one(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) 
             var alignments = Vec<u32>.new();
             if unpublished_fields(fc, decl, source, minimum.ref, alignments.ref) is result? do {
                 let (terms, kind, encoding) = result;
-                world.register(decl, kind, terms.as_slice(), .encoding = encoding,
-                    .minimum_alignment = minimum, .field_alignments = alignments.as_slice());
+                world
+                    .register(
+                        decl,
+                        kind,
+                        terms.as_slice(),
+                        .encoding = encoding,
+                        .minimum_alignment = minimum,
+                        .field_alignments = alignments.as_slice(),
+                    );
                 return;
             }
         }
@@ -274,20 +292,45 @@ fn load_one(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?UnitInput) 
             requested.push(fc.field_alignment(decl, j).ok_or(ElabErr.InvalidType)!);
         }
     }
-    world.register(decl, md.kind, fields.as_slice(), .encoding = md.encoding,
-        .minimum_alignment = md.minimum_alignment, .field_alignments = requested.as_slice());
+    world
+        .register(
+            decl,
+            md.kind,
+            fields.as_slice(),
+            .encoding = md.encoding,
+            .minimum_alignment = md.minimum_alignment,
+            .field_alignments = requested.as_slice(),
+        );
 }
 
-fn layout_failure(fc: *Fcu, world: *PoolLayoutWorld, core: TermId) -> !ElabErr ?LayoutErr {
-    while true {
-        if world.layout_of(core) is error reason do {
-            let decl? = world.missing_definition() else { return reason; }
-            load_definition(fc, world, decl, null)!;
-        } else {
-            return null;
+struct LayoutValidation {
+    fc: *Fcu,
+    world: PoolLayoutWorld,
+}
+
+impl LayoutValidation {
+    fn failure(*self, core: TermId) -> !ElabErr ?LayoutErr {
+        while true {
+            if self.world.layout_of(core) is error reason do {
+                let decl? = self.world.missing_definition() else { return reason; }
+                load_definition(self.fc.*, self.world, decl, null)!;
+            } else {
+                return null;
+            }
         }
+        null
     }
-    null
+
+    -- The aggregate walk stops at the first invalid field. A later
+    -- field can require definitions not yet loaded into this same world.
+    fn unsized_field(*self, core: TermId) -> !ElabErr bool {
+        while true {
+            return true while self.world.try_bit_width(core) matches error LayoutErr.UnsizedType;
+            let decl? = self.world.missing_definition() else { return false; }
+            load_definition(self.fc.*, self.world, decl, null)!;
+        }
+        false
+    }
 }
 
 pub fn validate_layouts(
@@ -304,7 +347,10 @@ pub fn validate_layouts(
     }
 
     return while entries.is_empty();
-    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
+    var validation = LayoutValidation {
+        fc: fc,
+        world: PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32)),
+    }
     var failed = false;
 
     for i in 0usize..entries.len() {
@@ -316,7 +362,7 @@ pub fn validate_layouts(
         }
         let direct = input.span(item.node);
 
-        let failure = layout_failure(fc, world.ref, core)!;
+        let failure = validation.ref.failure(core)!;
         if failure is reason? do {
             if reason == LayoutErr.RecursiveByValueCycle {
                 var path = Chain { fc: fc, input: input, root: id }
@@ -335,20 +381,13 @@ pub fn validate_layouts(
 
                 for j in 0usize..sites.len() {
                     let t = fc.field_type(id, j).unwrap();
-                    -- The first invalid field stops the aggregate walk. A later
-                    -- label can require definitions the walk never encountered.
-                    while true {
-                        if world.try_bit_width(t) matches error LayoutErr.UnsizedType {
-                            diagnostics
-                                .label(
-                                    d.ref,
-                                    input.span(sites.get(j).unwrap()),
-                                    "this field has no fixed bit width",
-                                );
-                            break;
-                        }
-                        let decl? = world.missing_definition() else { break; }
-                        load_definition(fc, world.ref, decl, null)!;
+                    if (validation.ref.unsized_field(t)!) {
+                        diagnostics
+                            .label(
+                                d.ref,
+                                input.span(sites.get(j).unwrap()),
+                                "this field has no fixed bit width",
+                            );
                     }
                 }
 

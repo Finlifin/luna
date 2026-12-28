@@ -44,7 +44,10 @@ fn resume_bound(
     goal: Bound,
     wait: WaitKey,
     seen: u64,
-) -> #await_fact GoalStep where quote fc: *Fcu {
+) -> #await_fact GoalStep
+where
+    quote fc: *Fcu,
+{
     let .changed(_) = await_fact(wait, seen)# else { return .aborted; }
     let subject = u
         .inf
@@ -53,7 +56,8 @@ fn resume_bound(
     }
     var query = requirements.TraitQuery<fc> { pt: pt, u: u, input: input, caller: caller, site: site }
     query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
-        .TypeMismatch if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface => {
+        .TypeMismatch
+            if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface => {
             -- Simple bounds may resume before the call checker has frozen
             -- all inputs. Use the same transfer diagnostic on that path.
             let linear = luna_resolution.requires_exact_use(pt, subject, u.overlay, u.inf, u.ptc)! {
@@ -68,79 +72,18 @@ fn resume_bound(
 }
 
 impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
-    fn wait_for_bound(
-        *self,
-        b: *Binder,
-        metas: Slice<InferTermId>,
-        subject: TermId,
-        request: HirNodeId,
-    ) -> !ElabErr void {
-        let tag = fc.pool.tag_of(subject);
-        return while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
-        let (level, index, _) = fc.pool.bound_parts(subject);
-        return while level != 0u32 or index.as(usize) >= metas.len();
 
-        let open = metas[index.as(usize)].*;
-        let u = self.unit.*;
-        let .meta(m) = u.inf.term(open).unwrap() else { return; }
-        return while u.inf.solution(m).is_some();
-
-        -- Compound and parameterized predicates are discharged as a whole
-        -- once their complete substitution is available.
-        return while not b.input.hir.*.node(request).unwrap().children.is_empty();
-
-        var args = Vec<TermId>.new();
-        let iface = infra_impls.trait_head(b, request, args.ref)!;
-        let pt = self.pt.*;
-        let phase: StagePhase = if b.owner.modifiers.is_comptime.* {
-            .comptime_phase
-        } else {
-            .runtime_phase
-        }
-
-        let input = self.input.*;
-        let caller = self.source_owner();
-        let site = self.site.*;
-        let query = Bound { subject: open, iface: iface, phase: phase }
-        let answer =
-            select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
-        let .blocked { wait_key, observed_gen, ... } = answer else { return; }
-        u
-            .scheduler
-            .submit(
-                || -> #await_fact GoalStep {
-                    resume_bound(pt, u, input, caller, site, query, wait_key, observed_gen)#
-                },
-            )! {
-            e => return error failed(e),
-        }
-    }
-
-    fn schedule_bounds(*self, source: UnitInput, decl: DeclId, metas: *Vec<InferTermId>) -> !ElabErr void {
+    fn schedule_bounds(*self, source: UnitInput, decl: DeclId, metas: *Vec<InferTermId>) -> !ElabErr void
+    where
+        requires separated(metas, self.unit.*.scheduler.state_view()),
+    {
         return while metas.is_empty();
         let owner? = source.owner(decl) else { return; }
         return while not requirements.constrained(source, owner.node);
         var b = Binder.open(fc, source, decl)!;
         b.evidence = self.unit.*;
-        let hir = source.hir;
-        for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
-            let edge = b.child(owner.node, i)!;
-            let node = hir.node(edge).unwrap();
-            if node.element matches .clause(.clause_parameter) {
-                continue while not has(node.flags, 1024u16);
-                let subject =
-                    b.ref.binding(node.name.ok_or(ElabErr.InvalidType)!)!.ok_or(ElabErr.InvalidType)!;
-                self.wait_for_bound(b.ref, metas.as_slice(), subject, b.child(edge, 0usize)!)!;
-                continue;
-            }
-            continue while not (node.element matches .clause(.requires_clause));
-            for j in 0usize..node.children.len_usize() {
-                let id = b.child(edge, j)!;
-                continue while infra_contracts.op<fc>(source, id) != ":-";
-                let subject = b.resolve(b.child(id, 0usize)!)!;
-                self.wait_for_bound(b.ref, metas.as_slice(), subject, b.child(id, 1usize)!)!;
-            }
-        }
+        var schedule = BoundSchedule<fc, OwnerPhase> { state: self, binder: b.ref, metas: metas }
+        schedule.ref.submit()
     }
 
     -- The callable signature is an input to lambda checking. The capture
@@ -151,7 +94,10 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
         inputs: *Vec<TypeRef>,
-    ) -> ![luna_pool.FreezeErr, std.mem.AllocErr, ElabErr] ?TypeRef {
+    ) -> ![luna_pool.FreezeErr, std.mem.AllocErr, ElabErr] ?TypeRef
+    where
+        requires separated(inputs, self.unit.*.scheduler.state_view()),
+    {
         let subject = if fc.pool.tag_of(formal) == RawTermTag.contextual_closure {
             let raw = fc.pool.extra_word(formal, 1usize).ok_or(luna_pool.FreezeErr.InvalidReference)!;
             TermId.from_raw(raw).ok_or(luna_pool.FreezeErr.InvalidReference)!
@@ -167,6 +113,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if fc.pool.tag_of(subject) != RawTermTag.function {
                     return error luna_pool.FreezeErr.UnresolvedMeta(m);
                 }
+                var arguments = Vec<InferTermId>.new();
+                arguments.extend_from_slice(metas);
                 let count = fc.pool.extra_word(subject, 1usize).unwrap().as(usize);
                 for i in 0usize..count {
                     let raw = fc.pool.extra_word(subject, i + 2usize).unwrap();
@@ -179,7 +127,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         e => return error e,
                     }
                     let input = TypeRef.with_env(core, env);
-                    let frozen_input = arena.try_freeze_application(fc.pool, input, metas, limit)!;
+                    let frozen_input =
+                        self
+                            .unit
+                            .*
+                            .inf
+                            .try_freeze_application(fc.pool, input, arguments.as_slice(), limit)!;
                     inputs.push(self.reduce_type_call(frozen_input)!);
                 }
                 return null;
@@ -196,11 +149,15 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         fn_formal: TermId,
         signature: TypeRef,
-        metas: Slice<InferTermId>,
+        metas: *Vec<InferTermId>,
         env: RuntimeEnvId,
-        inputs: Slice<TypeRef>,
-    ) -> !ElabErr void {
-        if self.infer_argument(fn_formal, signature, metas, env) is _! do {
+        inputs: *Vec<TypeRef>,
+    ) -> !ElabErr void
+    where
+        requires separated(union_view(metas, inputs), self.unit.*.scheduler.state_view()),
+        requires separated(union_view(metas, inputs), self.input.*.meta_session'reach),
+    {
+        if self.infer_argument(fn_formal, signature, metas.as_slice(), env) is _! do {
             return;
         }
         return error ElabErr.TypeMismatch while inputs.is_empty()
@@ -232,18 +189,22 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let actual_ret = self.open_slot(TermId.from_raw(actual_ret_raw).unwrap(), 0u32)! {
             _ => return error ElabErr.TypeMismatch,
         }
-        self.infer_argument(formal_ret, self.component(signature, actual_ret), metas, env)
+        self.infer_argument(formal_ret, self.component(signature, actual_ret), metas.as_slice(), env)
     }
 
     fn closure_argument(
         *self,
         arg: Argument,
         formal: TermId,
-        metas: Slice<InferTermId>,
+        metas: *Vec<InferTermId>,
         env: RuntimeEnvId,
         target: ?TypeRef,
-        inputs: Slice<TypeRef>,
-    ) -> !ElabErr ExprId {
+        inputs: *Vec<TypeRef>,
+    ) -> !ElabErr ExprId
+    where
+        requires separated(union_view(metas, inputs), self.unit.*.scheduler.state_view()),
+        requires separated(union_view(metas, inputs), self.input.*.meta_session'reach),
+    {
         let contextual = fc.pool.tag_of(formal) == RawTermTag.contextual_closure;
         return self.check(arg.source, target) while not contextual and target.is_some();
         self.site.* = arg.source;
@@ -251,7 +212,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
         self.depth.* += 1usize;
         let result = if target.is_none() {
-            self.closure(self.node(arg.source), null, .inputs = inputs, .plain = not contextual)
+            self.closure(self.node(arg.source), null, .inputs = inputs.as_slice(), .plain = not contextual)
         } else {
             self.closure(self.node(arg.source), target, .infer_context = true)
         }
@@ -283,7 +244,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else {
             TypeRef.pure_core(TermId.val_empty_closure_ctx)
         }
-        self.infer_argument(self.signature_term(formal, 0usize)!, context, metas, env)!;
+        self.infer_argument(self.signature_term(formal, 0usize)!, context, metas.as_slice(), env)!;
         value
     }
 
@@ -292,12 +253,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         arg: Argument,
         position: usize,
         formal: TermId,
-        metas: Slice<InferTermId>,
+        metas: Vec<InferTermId>,
         env: RuntimeEnvId,
     ) -> #await_fact GoalStep {
         while true {
             var inputs = Vec<TypeRef>.new();
-            let target = self.closure_input(formal, metas, env, inputs.ref)! {
+            let target = self.closure_input(formal, metas.as_slice(), env, inputs.ref)! {
                 luna_pool.FreezeErr.UnresolvedMeta(m) => {
                     let key = WaitKey.meta_var(m);
                     let seen = self.unit.*.scheduler.generation(key);
@@ -307,7 +268,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 ElabErr.BudgetExhausted => return .rejected(.BudgetExhausted),
                 _ => return .rejected(.InvalidType),
             }
-            let checked = self.closure_argument(arg, formal, metas, env, target, inputs.as_slice())! {
+            let checked = self.closure_argument(arg, formal, metas.ref, env, target, inputs.ref)! {
                 e => return GoalStep.rejected(e),
             }
             return GoalStep.argument { index: position, value: checked }
@@ -350,6 +311,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let root = hir.node(owner.node).unwrap();
         let body = self.unit.*.body.body;
         let local_limit = body.locals_slice().len().as(u32);
+        -- Resolve every declaration against the same input, publishing its
+        -- bindings only once all domain lookups have succeeded.
+        var pending = Vec<DefaultParamBinding>.new();
         var param_idx = 0usize;
         var clause_idx = 0usize;
 
@@ -367,8 +331,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         or (not arg.static_input and not owner.modifiers.is_comptime);
                     if owner.modifiers.is_comptime and arg.semantic.is_none() {
                         let expr? = arg.value else { break; }
-                        self
-                            .default_params
+                        pending
                             .push(
                                 DefaultParamBinding {
                                     owner: decl,
@@ -400,8 +363,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     } else {
                         TypeRef.pure_core(TermId.ty_any)
                     }
-                    self
-                        .default_params
+                    pending
                         .push(
                             DefaultParamBinding {
                                 owner: decl,
@@ -433,8 +395,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     }
                     TypeRef.pure_core(dom)
                 }
-                self
-                    .default_params
+                pending
                     .push(
                         DefaultParamBinding {
                             owner: decl,
@@ -446,6 +407,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     );
             }
         }
+        self.default_params.append(pending.ref);
     }
 
     fn error_payload(*self, value: TypeRef) -> ?TypeRef {
@@ -465,18 +427,20 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         sig: TermId,
         metas: *Vec<InferTermId>,
         env: RuntimeEnvId,
-        source: UnitInput,
+        default_owner: ?DeclId,
         target: ?DeclId,
         args: *Vec<Argument>,
         delayed: ?calls.ResultHint,
-    ) -> !ElabErr void {
-        let u = self.unit.*;
-        let schedule = u.scheduler;
-        let first = schedule.answers.len();
+    ) -> !ElabErr void
+    where
+        requires separated(union_view(args, metas), self.unit.*.scheduler.state_view()),
+        requires separated(union_view(args, metas), self.input.*.meta_session'reach),
+    {
+        let first = self.unit.*.scheduler.answers.len();
 
-        let staged = self.comptime_callee(source, target);
+        let staged = self.comptime_callee(self.input.*.for_call(default_owner), target);
         if target is d? do {
-            self.schedule_bounds(source, d, metas)!;
+            self.schedule_bounds(self.input.*.for_call(default_owner), d, metas)!;
         }
 
         -- Keep packet order. Gather independent evidence before defaulting
@@ -519,7 +483,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let a = args.get(i).unwrap();
             continue while a.value.is_some() or a.via_protocol;
             if a.c_argument {
-                let v = self.check_argument(a, null, source)!;
+                let v = self.check_argument(a, null, self.input.*.for_call(default_owner))!;
                 let input = self.value_type(v).core;
                 let promoted = when {
                     input == TermId.ty_f32 => TermId.ty_f64,
@@ -531,7 +495,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     else => input,
                 }
 
-                args[i].value.* = if promoted == input {
+                let converted = if promoted == input {
                     v
                 } else {
                     self
@@ -542,6 +506,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             TypeRef.pure_core(promoted),
                         )
                 }
+                args[i].value.* = converted;
                 continue;
             }
 
@@ -590,10 +555,17 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 var inputs = Vec<TypeRef>.new();
                 let target = self.closure_input(formal, metas.as_slice(), env, inputs.ref)! {
                     luna_pool.FreezeErr.UnresolvedMeta(_) => {
-                        schedule
+                        -- The waiter can outlive the current call frame.
+                        -- Retain meta IDs, not the caller's vector address.
+                        var retained = Vec<InferTermId>.with_capacity(metas.len());
+                        retained.extend_from_slice(metas.as_slice());
+                        self
+                            .unit
+                            .*
+                            .scheduler
                             .submit(
                                 || -> #await_fact GoalStep {
-                                    self.resume_closure(a, i, formal, metas.as_slice(), env)#
+                                    self.resume_closure(a, i, formal, retained, env)#
                                 },
                             )! {
                             err => return error failed(err),
@@ -608,8 +580,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     open_results.push(i);
                     continue;
                 }
-                args[i].value.* =
-                    self.closure_argument(a, formal, metas.as_slice(), env, target, inputs.as_slice())!;
+                let value = self.closure_argument(a, formal, metas, env, target, inputs.ref)!;
+                args[i].value.* = value;
                 continue;
             }
 
@@ -623,6 +595,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             self.staging.* = previous or staged;
             let default_mark = self.default_params.len();
             if staged and a.defaulted {
+                let source = self.input.*.for_call(default_owner);
                 self.stage_default_inputs(source.ref, args, i)! {
                     err => {
                         self.staging.* = previous;
@@ -633,7 +606,14 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             if a.defaulted {
                 if target is d? do {
-                    self.bind_default_params(source, d, a.index, args.as_slice(), metas.as_slice())! {
+                    self
+                        .bind_default_params(
+                            self.input.*.for_call(default_owner),
+                            d,
+                            a.index,
+                            args.as_slice(),
+                            metas.as_slice(),
+                        )! {
                         err => {
                             self.default_params.truncate(default_mark);
                             self.staging.* = previous;
@@ -661,13 +641,13 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 self.staging.* = closed;
             }
-            let result = self.check_argument(a, expected, source);
+            let result = self.check_argument(a, expected, self.input.*.for_call(default_owner));
             self.default_params.truncate(default_mark);
             self.staging.* = previous;
             self.result_context.* = old;
             let value = result! {
                 err => {
-                    self.parameter_label(source.default_owner, a.index, expected, mark);
+                    self.parameter_label(default_owner, a.index, expected, mark);
 
                     return error err;
                 },
@@ -705,7 +685,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             return error ElabErr.TypeMismatch;
                         }
                         let target_ty = self.reduce_type_call(applied)!;
-                        args[i].value.* = self.coerce(self.node(a.source), value, target_ty)!;
+                        let coerced = self.coerce(self.node(a.source), value, target_ty)!;
+                        args[i].value.* = coerced;
                         continue;
                     },
                     err => return error err,
@@ -722,16 +703,16 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var published = false;
 
             for j in 0usize..metas.len() {
-                let .meta(m) = u.inf.term(metas.as_slice()[j].*).unwrap() else { continue; }
+                let .meta(m) = self.unit.*.inf.term(metas.as_slice()[j].*).unwrap() else { continue; }
                 let key = WaitKey.meta_var(m);
 
-                if u.inf.solution(m).is_none() {
+                if self.unit.*.inf.solution(m).is_none() {
                     pending = key;
                     continue;
                 }
 
-                continue while not schedule.waiting_for(key);
-                schedule.publish(key)! {
+                continue while not self.unit.*.scheduler.waiting_for(key);
+                self.unit.*.scheduler.publish(key)! {
                     err => return error failed(err),
                 }
 
@@ -739,18 +720,18 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             let key? = pending else { break; }
             continue while published;
-            schedule.producer_failed(key)! {
+            self.unit.*.scheduler.producer_failed(key)! {
                 err => return error failed(err),
             }
 
             return error ElabErr.UnresolvedMandatoryObligation;
         }
-        schedule.drain()! {
+        self.unit.*.scheduler.drain()! {
             err => return error failed(err),
         }
 
-        while schedule.answers.len() > first {
-            let result = schedule.answers.pop().unwrap();
+        while self.unit.*.scheduler.answers.len() > first {
+            let result = self.unit.*.scheduler.answers.pop().unwrap();
             args[result.index].value.* = result.value;
         }
     }
@@ -988,4 +969,94 @@ test call_arguments_and_results_normalize_associated_type_projections {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+struct BoundSchedule where quote fc: *Fcu, OwnerPhase: Type {
+    state: *Expressions<fc, OwnerPhase>,
+    binder: *Binder,
+    metas: *Vec<InferTermId>,
+}
+
+impl BoundSchedule<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn wait_for_bound(
+        *self,
+        subject: TermId,
+        request: HirNodeId,
+    ) -> !ElabErr void {
+        let tag = fc.pool.tag_of(subject);
+        return while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
+        let (level, index, _) = fc.pool.bound_parts(subject);
+        return while level != 0u32 or index.as(usize) >= self.metas.*.len();
+
+        let open = self.metas.*.get(index.as(usize)).unwrap();
+        let pending = self.state.*.unit.*;
+        let .meta(m) = pending.inf.term(open).unwrap() else { return; }
+        return while pending.inf.solution(m).is_some();
+
+        -- Compound and parameterized predicates are discharged as a whole
+        -- once their complete substitution is available.
+        return while not self.binder.*.input.hir.*.node(request).unwrap().children.is_empty();
+
+        var args = Vec<TermId>.new();
+        let iface = infra_impls.trait_head(self.binder.*, request, args.ref)!;
+        let u = self.state.*.unit.*;
+        let pt = self.state.*.pt.*;
+        let phase: StagePhase = if self.binder.*.owner.modifiers.is_comptime.* {
+            .comptime_phase
+        } else {
+            .runtime_phase
+        }
+
+        let query = Bound { subject: open, iface: iface, phase: phase }
+        let answer =
+            select_infer_impl(pt, open, iface, Slice<TypeRef>.empty(), phase, u.overlay, u.inf, u.ptc);
+        let .blocked { wait_key, observed_gen, ... } = answer else { return; }
+        let input = self.state.*.input.*;
+        let caller = self.state.*.source_owner();
+        let site = self.state.*.site.*;
+        u
+            .scheduler
+            .submit(
+                || -> #await_fact GoalStep {
+                    resume_bound(pt, u, input, caller, site, query, wait_key, observed_gen)#
+                },
+            )! {
+            e => return error failed(e),
+        }
+    }
+
+    fn submit(*self) -> !ElabErr void {
+        let owner = self.binder.*.owner.*;
+        let count = self.binder.*.input.hir.*.node(owner.node).unwrap().children.len_usize();
+        for i in 0usize..count {
+            let edge = self.binder.*.child(owner.node, i)!;
+            let node = self.binder.*.input.hir.*.node(edge).unwrap();
+            if node.element matches .clause(.clause_parameter) {
+                continue while not has(node.flags, 1024u16);
+                let subject =
+                    self
+                        .binder
+                        .*
+                        .binding(node.name.ok_or(ElabErr.InvalidType)!)!
+                        .ok_or(ElabErr.InvalidType)!;
+                self
+                    .wait_for_bound(
+                        subject,
+                        self.binder.*.child(edge, 0usize)!,
+                    )!;
+                continue;
+            }
+            continue while not (node.element matches .clause(.requires_clause));
+            for j in 0usize..node.children.len_usize() {
+                let id = self.binder.*.child(edge, j)!;
+                continue while infra_contracts.op<fc>(self.binder.*.input.*, id) != ":-";
+                let subject = self.binder.*.resolve(self.binder.*.child(id, 0usize)!)!;
+                self
+                    .wait_for_bound(
+                        subject,
+                        self.binder.*.child(id, 1usize)!,
+                    )!;
+            }
+        }
+    }
 }

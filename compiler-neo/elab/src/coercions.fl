@@ -101,13 +101,14 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
+        let delivery = Vec<ExprId>.new();
         let call =
             self
                 .emit_call(
                     n,
                     invoke,
                     args.as_slice(),
-                    Slice<ExprId>.empty(),
+                    delivery.ref,
                     out,
                     luna_pool.RuntimeEnvId.empty,
                 )!;
@@ -369,14 +370,17 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- Receiver adaptation may compare the original place with a
         -- specialized nominal containing the value of a nested call.
         -- Use ordinary reduction on both sides, preserving both envs.
-        let concrete = self.unit.*.normalized_instance.*
-            and not self.checking_inline.*
-            and not self.allow_open_defer.*
-            and self.quote_scope.*.is_none();
-        let reduce_actual = fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
-            or (concrete and (self.type_calls(actual.core, 0u32, true)!).is_some());
-        let reduce_target = fc.pool.tag_of(target.core) == RawTermTag.comptime_call
-            or (concrete and (self.type_calls(target.core, 0u32, true)!).is_some());
+        let concrete =
+            self.unit.*.normalized_instance.*
+                and not self.checking_inline.*
+                and not self.allow_open_defer.*
+                and self.quote_scope.*.is_none();
+        let reduce_actual =
+            fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
+                or (concrete and (self.type_calls(actual.core, 0u32, true)!).is_some());
+        let reduce_target =
+            fc.pool.tag_of(target.core) == RawTermTag.comptime_call
+                or (concrete and (self.type_calls(target.core, 0u32, true)!).is_some());
         if reduce_actual or reduce_target {
             let a_red = if reduce_actual {
                 self.reduce_type_call(actual)! {
@@ -595,12 +599,17 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return error self.reject(ElabErr.TypeMismatch, luna_base.diag_codes.E2202, msg.as_str());
             }
         }
-        if self.phase() == .runtime_phase and target == ty(TermId.ty_any) and (self.needs_transfer(actual)!) {
-            return error self.reject(
-                .InvalidType,
-                luna_base.diag_codes.E2237,
-                "cannot erase a Linear value into Any",
-            );
+        if
+            self.phase() == .runtime_phase
+                and target == ty(TermId.ty_any)
+                and (self.needs_transfer(actual)!)
+        {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2237,
+                    "cannot erase a Linear value into Any",
+                );
         }
         if
             self.phase() == .comptime_phase

@@ -7,13 +7,7 @@
 use input.UnitInput;
 use luna_base.DeclId;
 use luna_body_ir.{BodyIr, LocalIdx}
-use luna_comptime.{
-    ComptimeErr,
-    ComptimeMemo,
-    VmBudget,
-    comptime_host_observe,
-    comptime_side_effect,
-}
+use luna_comptime.{ComptimeMemo, VmBudget}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{
     RawTermTag,
@@ -374,12 +368,12 @@ fn value_core(pool: *SemanticPool, term: TermId) -> !SpecializationErr TermId {
 }
 
 fn invoke(
-    context: InstanceTypes,
+    context: *InstanceTypes,
     decl: DeclId,
     actuals: Slice<TypeRef>,
     where_count: usize,
-) -> !SpecializationErr ?TermId where quote fc: *Fcu {
-    let pool = fc.pool;
+) -> !SpecializationErr ?TermId {
+    let fc = context.fc.*;
     return null while not sigs.is_pure_comptime_decl(fc, decl);
     var atoms_map = Vec<RuntimeAtom>.new();
     var pure_args = Vec<TermId>.with_capacity(actuals.len());
@@ -394,10 +388,13 @@ fn invoke(
     var pt = PerThread<fc>.new(0u16);
     let saved? = sigs.load_owned_body(fc, decl) else { return null; }
     let owned = if saved.flags.has_inline_control {
-        let input? = context.input else { return null; }
+        let input? = context.input.* else { return null; }
         let source? = input.for_decl(decl) else { return null; }
         -- Specialize private inline choices without replacing the generic
         -- body or attaching this caller's diagnostics to another instance.
+        -- Collect observations locally. The FCU receives all diagnostics
+        -- in emission order, even when elaboration fails.
+        var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let replay = freeze
             .elaborate(
                 pt.ref,
@@ -407,7 +404,14 @@ fn invoke(
                 .normalized_instance = true,
                 .static_arguments = call_args,
             )# {
-            luna_base.emit_diag(d) => fc.report(d),
+            luna_base.emit_diag(d) => {
+                let kept = std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(d.try_clone());
+                diagnostics.push(kept);
+            },
+        }
+        diagnostics.reverse();
+        while diagnostics.pop() is diag? do {
+            fc.report(diag);
         }
         let frozen = replay! {
             _ => return null,
@@ -437,35 +441,32 @@ fn invoke(
         for i in 0usize..where_count {
             words.push(all_args[i].*.raw_u32());
         }
-        instance = pool.intern(RawTermTag.val_fn, 0u32, words.as_slice());
+        instance = context.fc.*.pool.intern(RawTermTag.val_fn, 0u32, words.as_slice());
     }
     var unit = unit_elab.UnitElab.new(decl);
     var budget = VmBudget.default_budget();
     var generated: ?luna_fcu.SynthDefinition = null;
     -- A where prefix removed from the VM parameter vector is absent
     -- from the ordinary memo key. Never share it across specializations.
-    let cache = if instance.is_none() { context.memo } else { null }
+    let cache = if instance.is_none() { context.memo.* } else { null }
     let body = owned.ref;
-    let outcome = host
-        .execute(
-            pt.ref,
-            body,
-            call_args,
-            budget.ref,
-            cache,
-            null,
-            generated.ref,
-            .instance = instance,
-        )# {
-        comptime_host_observe(req, _k) =>
-            resume host.observe<fc, pt.ref, unit.ref, body>(req, context.input),
-        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
-    }
+    let observer = host.FoldContext<fc> { pt: pt.ref, unit: unit.ref, body: body, input: context.input.* }
+    let outcome =
+        host
+            .evaluate_instance<fc, pt.ref, body>(
+                observer.ref,
+                pure_args,
+                where_count,
+                budget.ref,
+                cache,
+                generated.ref,
+                instance,
+            );
     let result = outcome! {
         _ => return null,
     }
     return null while generated.is_some()
-        or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(result));
+        or not expr_inline.closed_instance_type(context.fc.*.pool, TypeRef.pure_core(result));
     result
 }
 
@@ -498,7 +499,7 @@ impl InstanceTypes {
             actuals.push(component_ref(pool, parent, closed.core));
         }
 
-        invoke<fc>(self, decl, actuals.as_slice(), n_types)!.ok_or(SpecializationErr.PendingComptimeType)!
+        invoke(self.ref, decl, actuals.as_slice(), n_types)!.ok_or(SpecializationErr.PendingComptimeType)!
     }
 
     fn collect(

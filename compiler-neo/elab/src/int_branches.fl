@@ -103,12 +103,13 @@ fn split(
 ) -> ?Tuple<Interval, Interval> {
     return null while kind(b, id) != .binary;
     let h = b.input.hir.*;
+    let token = h.node(id)?.token?;
     let left = h.child(id, 0usize)?;
     let right = h.child(id, 1usize)?;
     let reversed = not parameter(b, left, subject, alias);
     return null while reversed and not parameter(b, right, subject, alias);
     let limit = literal(b, if reversed { left } else { right })?;
-    let op = b.fc.*.strings.get(h.node(id)?.token?)?;
+    let op = b.fc.*.strings.get(token)?;
     return null while not (op matches "<" or "<=" or ">" or ">=");
     let lower = (op matches "<" or "<=") != reversed;
     let inclusive = op matches "<=" or ">=";
@@ -119,10 +120,10 @@ fn split(
 }
 
 fn partition(b: *Binder, control: HirNode, subject: TermId, alias: ?luna_base.SymId) -> ?Vec<Interval> {
-    let h = b.input.hir.*;
     var result = Vec<Interval>.new();
     var remaining = Interval {}
     for i in 0usize..control.children.len_usize() {
+        let h = b.input.hir.*;
         let arm = h.node(h.edge(control.children, i)?)?;
         if arm.children.len() == 1u32 {
             return null while i + 1usize != control.children.len_usize();
@@ -169,7 +170,10 @@ fn function(b: *Binder, decl: DeclId, subject: TermId) -> ?Vec<Piece> {
     let pool = b.fc.*.pool;
     var def = b.nested(decl).ok()?;
     let args = [TypeRef.pure_core(subject)];
-    let body = infra_impls.pure_expression(def.ref, args.as_slice(), 0usize).ok()?;
+    let body =
+        infra_impls
+            .pure_expression(def.ref, infra_impls.argument_sorts(pool, args.as_slice()), 0usize)
+            .ok()?;
     def.alias_args = args.as_slice();
     return null while kind(def.ref, body) != .when_expr;
     let h = def.input.hir;
@@ -258,7 +262,7 @@ fn test_condition(b: *Binder, id: HirNodeId, arg: luna_base.SymId, depth: u32) -
             return false while not (word matches "or" or "and" or "<" or ">" or "<=" or ">=");
             return false while n.children.len() != 2u32;
             test_condition(b, h.child(id, 0usize).unwrap(), arg, depth + 1u32)
-                and test_condition(b, h.child(id, 1usize).unwrap(), arg, depth + 1u32)
+                and test_condition(b, b.input.hir.*.child(id, 1usize).unwrap(), arg, depth + 1u32)
         },
         _ => false,
     }
@@ -272,17 +276,17 @@ fn terminal_guard(b: *Binder, root: HirNodeId, arg: luna_base.SymId) -> bool {
     }
     return false while kind(b, id) != .if_expr or h.node(id).unwrap().children.len() != 2u32;
     return false while not test_condition(b, h.child(id, 0usize).unwrap(), arg, 0u32);
-    var body = h.child(id, 1usize).unwrap();
+    var body = b.input.hir.*.child(id, 1usize).unwrap();
     if kind(b, body) == .block_expr {
-        return false while h.node(body).unwrap().children.len() != 1u32;
-        body = h.child(body, 0usize).unwrap();
+        return false while b.input.hir.*.node(body).unwrap().children.len() != 1u32;
+        body = b.input.hir.*.child(body, 0usize).unwrap();
     }
     if kind(b, body) == .semi_stmt {
-        body = h.child(body, 0usize).unwrap();
+        body = b.input.hir.*.child(body, 0usize).unwrap();
     }
     return false while kind(b, body) != .call or not terminal(b, body);
-    for i in 1usize..h.node(body).unwrap().children.len_usize() {
-        return false while kind(b, h.child(body, i).unwrap()) != .lit;
+    for i in 1usize..b.input.hir.*.node(body).unwrap().children.len_usize() {
+        return false while kind(b, b.input.hir.*.child(body, i).unwrap()) != .lit;
     }
     true
 }
@@ -444,8 +448,8 @@ fn symbol_param_name(caller: *Binder, subject: TermId) -> !ElabErr ?SymId {
     let h = caller.input.hir.*;
     let root? = h.node(caller.owner.node.*) else { return null; }
     for i in 0usize..root.children.len_usize() {
-        let child? = h.child(caller.owner.node.*, i) else { continue; }
-        let row? = h.node(child) else { continue; }
+        let child? = caller.input.hir.*.child(caller.owner.node.*, i) else { continue; }
+        let row? = caller.input.hir.*.node(child) else { continue; }
         let name? = row.name else { continue; }
         if row.element matches .clause(.parameter) {
             let term = caller.formal(name)! {
@@ -591,11 +595,11 @@ fn symbol_equations(
                     expected
                 }
                 result.push(residual);
-                continue;
+                return result;
             }
             let actual? = else_ty else { return null; }
             result.push(actual);
-            continue;
+            return result;
         }
         return null while arm.children.len() != 2u32;
         let guard = h.child(arm_id, 0usize).unwrap();
@@ -671,6 +675,7 @@ fn equations(
     if level != 0u32 or sort != 1u32 {
         return symbol_equations(state, control, original);
     }
+    let formal = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     var caller = Binder.open(fc, state.input.*, state.source_owner())!;
     var decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
     var alias: ?luna_base.SymId = null;
@@ -681,7 +686,6 @@ fn equations(
     let arms? = partition(caller.ref, control, subject, alias) else {
         return symbol_equations(state, control, original);
     }
-    let formal = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let pieces? = function(caller.ref, decl, formal) else {
         return symbol_equations(state, control, original);
     }

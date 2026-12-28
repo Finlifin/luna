@@ -32,8 +32,11 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
         let .expr(lhs) = hir.element(left).unwrap() else { return null; }
         return null while hir.expr_tag(lhs) != .resolved_clause_param or b.resolve(left)! != ty;
         let right = b.child(fact, 1usize)!;
-        let .expr(rhs) = hir.element(right).unwrap() else { return null; }
-        return null while not (hir.expr_tag(rhs).unwrap() matches .nf_call or .resolved_def or .path);
+        let .expr(rhs) = b.input.hir.*.element(right).unwrap() else { return null; }
+        return null while not (b.input.hir.*.expr_tag(rhs).unwrap()
+            matches .nf_call
+            or .resolved_def
+            or .path);
 
         let known = b.resolve(right)!;
         return null while infra_reflect.head(fc, known).is_none();
@@ -46,9 +49,10 @@ fn from_fact(b: *Binder, fact: HirNodeId, ty: TermId, symbol: ?SymId) -> !ElabEr
     return null while axis != type_members.PRODUCT;
 
     let subject = b.child(fact, 1usize)!;
-    return null while symbol.is_some() and hir.node(subject).unwrap().name != symbol;
-    let .expr(argument) = hir.element(subject).unwrap() else { return null; }
-    return null while hir.expr_tag(argument) != .resolved_clause_param;
+    let current = b.input.hir.*;
+    return null while symbol.is_some() and current.node(subject).unwrap().name != symbol;
+    let .expr(argument) = current.element(subject).unwrap() else { return null; }
+    return null while current.expr_tag(argument) != .resolved_clause_param;
     return null while b.resolve(subject)! != ty;
     Evidence.category(.product)
 }
@@ -106,7 +110,7 @@ fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
     let item = b.owner.node.*;
     for i in 0usize..hir.node(item).unwrap().children.len_usize() {
         let edge = b.child(item, i)!;
-        let row = hir.node(edge).unwrap();
+        let row = b.input.hir.*.node(edge).unwrap();
         continue while not (row.element matches .clause(.requires_clause));
         for j in 0usize..row.children.len_usize() {
             if from_fact(b, b.child(edge, j)!, ty, symbol)! is known? do {
@@ -250,7 +254,7 @@ fn receiver_inputs(b: *Binder, t: luna_pool.TypeRef) -> !ElabErr Vec<luna_pool.T
 
     for j in 0usize..hir.node(row.node).unwrap().children.len_usize() {
         let node = b.child(row.node, j)!;
-        let item = hir.node(node).unwrap();
+        let item = b.input.hir.*.node(node).unwrap();
         continue while not (item.element matches .clause(.clause_parameter));
 
         let sort = b.domain_sort(node, item);

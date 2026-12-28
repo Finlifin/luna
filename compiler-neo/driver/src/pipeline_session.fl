@@ -104,7 +104,10 @@ fn callback_signature(
 
 -- Interface validation runs after the declaration and constant barriers,
 -- independently of whether this request will demand any concrete IIR.
-fn discover(fc: *Fcu, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Projection> {
+fn discover(fc: *Fcu, inputs: *Vec<luna_elab.UnitInput>) -> !DriverErr Vec<Projection>
+where
+    requires separated(fc, inputs.buffer()),
+{
     var plan = Vec<Projection>.new();
     var marked = std.collections.HashMap<DeclId, bool>.new();
     var pending = Vec<Tuple<DeclId, DeclId>>.new();
@@ -584,7 +587,11 @@ fn is_blanket_or_structural_subject(pool: *luna_pool.SemanticPool, subject: Term
     }
 }
 
-fn register_derived_links(hir: *luna_hir.FileHir, range: ExtraSlice, links: *Vec<?DeclId>) -> !DriverErr void {
+fn register_derived_links(
+    hir: *luna_hir.FileHir,
+    range: ExtraSlice,
+    links: *Vec<?DeclId>,
+) -> !DriverErr void {
     -- Source declarations occupy the prefix of this resolver session.
     -- A cached expansion's temporary IDs belonged to another session
     -- and may already denote unrelated downstream declarations.
@@ -952,8 +959,8 @@ struct Sources {
     files: Vec<luna_hir.FileHir>,
     ranges: Vec<ExtraSlice>,
     links: Vec<?DeclId>,
-    names: Vec<SymId>,
-    paths: Vec<SymId>,
+    names: luna_elab.NameColumn,
+    paths: luna_elab.NameColumn,
     index: luna_elab.SourceNames,
     items: luna_elab.LanguageItems,
     build: luna_elab.BuildInputs,
@@ -991,8 +998,8 @@ impl Sources {
             files: files,
             ranges: ranges,
             links: links,
-            names: names,
-            paths: paths,
+            names: luna_elab.NameColumn { values: names },
+            paths: luna_elab.NameColumn { values: paths },
             index: index,
             items: items,
             build: build,
@@ -1118,8 +1125,8 @@ impl Sources {
         source.files = self.files.as_slice();
         source.ranges = self.ranges.as_slice();
         source.links = self.links;
-        source.package_names = self.names.as_slice();
-        source.module_names = self.paths.as_slice();
+        source.package_names = self.names;
+        source.module_names = self.paths;
         source.source_names = self.index;
         source.language_items = self.items;
         source.build_inputs = self.build.*;
@@ -1215,9 +1222,13 @@ fn handle(fc: *Fcu, unit: *IirUnit, job: Projection, session: *MetaSession) -> T
 }
 
 fn snapshot(unit: *IirUnit, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
+    luna_iir.verify_iir_unit(unit, fc.pool)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
     var failed = false;
     var session =
-        prepare_pipeline_session(
+        prepare_verified(
             fc,
             unit,
             |t| {
@@ -1252,8 +1263,6 @@ where
     requires separated(union_view(fc, sources), union_view(unit, session)),
 {
     sources.ensure_hydrated(fc, job.callback)!;
-    var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
-    input.meta_session = session;
     var budget = VmBudget.default_budget();
     budget.max_steps = sources.fuel.*;
 
@@ -1266,6 +1275,8 @@ where
                 return error codegen
                     .failure(fc, job.callback, "pipeline projection", "callback body is unavailable"),
         }
+        var input = sources.input(job.callback).ok_or(DriverErr.CompilationFailed)!;
+        input.meta_session = session;
         luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
             luna_base.emit_diag(d) => frontend.record(diags.ref, d),
         }
@@ -1375,6 +1386,21 @@ where
     }
 }
 
+-- Consume the renderer before demanding any additional body or
+-- interning a label. Its captures may refer to the source FCU.
+fn render_types(
+    types: *Vec<TypeRef>,
+    result: TypeRef,
+    describe: %c fn(TypeRef) -> String,
+) -> Vec<String> where c: Type.vars.Closure, requires repeatable(describe) {
+    var labels = Vec<String>.new();
+    for i in 0usize..types.len() {
+        labels.push(describe(types.get(i).unwrap()));
+    }
+    labels.push(describe(result));
+    labels
+}
+
 pub fn prepare_pipeline_session(
     fc: *Fcu,
     unit: *IirUnit,
@@ -1383,6 +1409,7 @@ pub fn prepare_pipeline_session(
 where
     c: Type.vars.Closure,
     requires repeatable(describe),
+    requires separated(describe'reach, fc.pool),
     outcomes
         modify(fc)
             and read(unit)
@@ -1393,6 +1420,14 @@ where
         _ => return error DriverErr.CompilationFailed,
     }
 
+    prepare_verified(fc, unit, describe)
+}
+
+fn prepare_verified(
+    fc: *Fcu,
+    unit: *IirUnit,
+    describe: %c fn(TypeRef) -> String,
+) -> !DriverErr MetaSession where c: Type.vars.Closure, requires repeatable(describe) {
     let decl = unit.key.decl.*;
     let symbol = unit.symbol.*;
     return error DriverErr.CompilationFailed while symbol == SymId.empty
@@ -1420,20 +1455,21 @@ where
     let result = TypeRef.with_env(unit.return_ty.*.term(), unit.return_env.*);
     let body = luna_iir.dump_iir(unit, fc.pool);
 
-    var formals = Vec<Tuple<?SymId, TypeRef>>.new();
+    let labels = render_types(param_types.ref, result, describe);
+    var formals = Vec<?SymId>.new();
     for i in 0usize..param_locals.len() {
-        formals.push((local_name(fc, decl, param_locals.get(i).unwrap()), param_types.get(i).unwrap()));
+        formals.push(local_name(fc, decl, param_locals.get(i).unwrap()));
     }
     var parameters = Vec<IirParameter>.new();
 
     for i in 0usize..formals.len() {
-        let (source, t) = formals.get(i).unwrap();
+        let source = formals.get(i).unwrap();
         let name = if source is id? do { id } else { text(fc, std.fmt.format("arg{}", i).as_str())! }
-        let label = describe(t);
+        let label = labels.ref [i];
         parameters.push(IirParameter { name: name, type_name: text(fc, label.as_str())! });
     }
 
-    let ret = describe(result);
+    let ret = labels.ref [formals.len()];
     let snapshot = FrozenFunction {
         symbol: symbol,
         parameters: parameters,

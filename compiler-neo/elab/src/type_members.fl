@@ -79,14 +79,15 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
     let group = b.child(head, 0usize)!;
     let axis = predicate_axis(text);
 
-    if text == "has_field" or axis.is_some() {
+    let has_field = text == "has_field";
+    if has_field or axis.is_some() {
         let .expr(tag) = h.element(group).unwrap() else { return null; }
         return null while h.expr_tag(tag) != .projection;
 
         let key? = h.node(group).unwrap().name else { return null; }
         return null while fc.strings.get(key) != "predicates";
         return null while not type_receiver(b, b.child(group, 0usize)!)!;
-        return TypeMember.has_field while text == "has_field";
+        return TypeMember.has_field while has_field;
 
         return TypeMember.test_type(axis.unwrap());
     }

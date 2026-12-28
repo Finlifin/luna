@@ -60,8 +60,7 @@ impl SynthImplDraft {
                 and kill(fc.strings.buffer(), fc.strings.meta_view())
                 and io_effect(),
     {
-        var world = PoolTypeIdWorld.new(fc.pool);
-        infra_reflect.populate_type_id_world(fc, world.ref, header, null);
+        var world = infra_reflect.populate_type_id_world(fc, header, null);
         let digest = world.abi_type_id(TypeRef.pure_core(header))! {
             _ => return error ElabErr.InvalidType,
         }
@@ -379,15 +378,42 @@ fn parse_synth_method(
     hir
 }
 
+fn method_input(
+    fc: *Fcu,
+    input: UnitInput,
+    item: *DecodedSynthMethod,
+    target_ty: TermId,
+) -> !ElabErr UnitInput {
+    let d = item.decl.*;
+    let stored_hir = fc.decls.synth_hir_ptr(d).ok_or(ElabErr.FreezeFailed)!;
+    var synth_input = input;
+    synth_input.hir = stored_hir;
+    synth_input.range = ExtraSlice.new(d.raw_u32(), 1u32).ok_or(ElabErr.FreezeFailed)!;
+    synth_input.default_owner = null;
+    synth_input.synth_self = target_ty;
+    synth_input.synth_bindings = item.type_bindings.as_slice();
+    if input.files.is_none() {
+        synth_input.synth_parent_hir = input.hir;
+        synth_input.synth_parent_range = input.range;
+    }
+    synth_input.synth_decls = fc.decls;
+    synth_input
+}
+
 fn materialize_impls(
     pt: *PerThread<fc>,
     input: UnitInput,
-    entries: Slice<SynthDefinition>,
-    site_map: Slice<Tuple<u32, TermId>>,
+    entries: Vec<SynthDefinition>,
+    first: usize,
+    site_map: Vec<Tuple<u32, TermId>>,
     origin: DiagSpan,
-) -> #emit_diag !ElabErr void where quote fc: *Fcu {
-    let pool = fc.pool;
-    for i in 0usize..entries.len() {
+) -> #emit_diag !ElabErr void
+where
+    quote fc: *Fcu,
+    requires separated(input'reach, unit_elab.fcu_elab_view(fc)),
+{
+    for i in first..entries.len() {
+        let pool = fc.pool;
         let entry = entries[i].*;
         continue while entry.key.kind != .local_impl;
         let packet? = entry.packet else { continue; }
@@ -395,7 +421,7 @@ fn materialize_impls(
         return error ElabErr.FreezeFailed while tuple_count(pool, packet) != 2usize;
 
         let raw_target = tuple_item(pool, packet, 0usize).ok_or(ElabErr.FreezeFailed)!;
-        let target_ty = remap_staged(pool, raw_target, site_map, 0u32)!;
+        let target_ty = remap_staged(pool, raw_target, site_map.as_slice(), 0u32)!;
         let target_decl = infra_reflect.head(fc, target_ty).ok_or(ElabErr.FreezeFailed)!;
         return error ElabErr.FreezeFailed while fc.decls.local_index(target_decl).is_none();
         let target_meta = fc.metadata(target_decl)! {
@@ -425,9 +451,9 @@ fn materialize_impls(
             let is_unsafe = method.is_unsafe();
             let is_inline = method.is_inline();
             let is_variadic = method.is_variadic();
-            let ret_ty = remap_staged(pool, method.return_type, site_map, 0u32)!;
+            let ret_ty = remap_staged(pool, method.return_type, site_map.as_slice(), 0u32)!;
             let result_ty = if method.error_row is raw_err? do {
-                let err_ty = remap_staged(pool, raw_err, site_map, 0u32)!;
+                let err_ty = remap_staged(pool, raw_err, site_map.as_slice(), 0u32)!;
                 pool.error_result(ret_ty, [err_ty].as_slice())
             } else {
                 ret_ty
@@ -437,14 +463,14 @@ fn materialize_impls(
             var ptypes = Vec<TermId>.with_capacity(pcount);
             for p in 0usize..pcount {
                 let raw_pt = method.param_types.get(p).unwrap();
-                ptypes.push(remap_staged(pool, raw_pt, site_map, 0u32)!);
+                ptypes.push(remap_staged(pool, raw_pt, site_map.as_slice(), 0u32)!);
             }
             let tb_count = method.type_binding_names.len();
             var bindings = Vec<Tuple<SymId, TermId>>.with_capacity(tb_count);
             for b in 0usize..tb_count {
                 let bsym = method.type_binding_names.get(b).unwrap();
                 let raw_bt = method.type_binding_values.get(b).unwrap();
-                let bty = remap_staged(pool, raw_bt, site_map, 0u32)!;
+                let bty = remap_staged(pool, raw_bt, site_map.as_slice(), 0u32)!;
                 bindings.push((bsym, bty));
             }
             let pnames = method.param_names;
@@ -521,7 +547,8 @@ fn materialize_impls(
             let item = decoded.get_ref(m).unwrap();
             let body_sym? = item.body_source.* else { continue; }
             let body_text = fc.strings.get(body_sym).ok_or(ElabErr.FreezeFailed)!;
-            let m_name_str = fc.strings.get(item.name.*).unwrap_or("__synth");
+            let method_name = String.from_str(fc.strings.get(item.name.*).unwrap_or("__synth"));
+            let m_name_str = method_name.as_str();
             let flags = item.flags.*;
             let is_public = flags % 2u32 != 0u32;
             let is_comptime = flags / 2u32 % 2u32 != 0u32;
@@ -551,7 +578,7 @@ fn materialize_impls(
                 }
                 let pname = fc.strings.get(item.param_names[p].*).unwrap_or("_");
                 if p == 0usize and pname == "self" {
-                    if pool.tag_of(item.param_types[0usize].*) == RawTermTag.pointer {
+                    if fc.pool.tag_of(item.param_types[0usize].*) == RawTermTag.pointer {
                         src.push_str("*self");
                     } else {
                         src.push_str("self");
@@ -569,19 +596,8 @@ fn materialize_impls(
             let synth_owner = synth_hir.owners_slice()[0usize].*;
             let d = item.decl.*;
             return error ElabErr.FreezeFailed while not fc.decls.set_synth_hir(d, synth_hir);
-            let stored_hir = fc.decls.synth_hir_ptr(d).ok_or(ElabErr.FreezeFailed)!;
-            var synth_input = input;
-            synth_input.hir = stored_hir;
-            synth_input.range = ExtraSlice.new(d.raw_u32(), 1u32).ok_or(ElabErr.FreezeFailed)!;
-            synth_input.default_owner = null;
-            synth_input.synth_self = target_ty;
-            synth_input.synth_bindings = item.type_bindings.as_slice();
-            if input.files.is_none() {
-                synth_input.synth_parent_hir = input.hir;
-                synth_input.synth_parent_range = input.range;
-            }
-            synth_input.synth_decls = fc.decls;
-            literals.prepare_literals(fc, synth_input);
+            literals.prepare_literals(fc, method_input(fc, input, item, target_ty)!);
+            let synth_input = method_input(fc, input, item, target_ty)!;
 
             var unit = UnitElab.new(d);
             ingest.register_protocols<fc>(synth_input, unit.ref);
@@ -627,11 +643,12 @@ fn materialize_impls(
             infra_eval.flush_source_diags(unit.ref)#!;
             let root = checked!;
             if not is_comptime {
-                drop_evidence.collect(pt, synth_input, unit.ref)! {
+                let evidence_input = method_input(fc, input, item, target_ty)!;
+                drop_evidence.collect(pt, evidence_input, unit.ref)! {
                     .Missing(subject, err, capability, reason) => {
                         let printer = type_display.TypePrinter {
                             fc: fc,
-                            input: synth_input,
+                            input: evidence_input,
                             owner: d,
                             body: unit.ref.body.body,
                         }
@@ -650,7 +667,8 @@ fn materialize_impls(
                     },
                 }
             }
-            let frozen = freeze.freeze<fc>(unit, root, .source = synth_input)!;
+            let frozen_input = method_input(fc, input, item, target_ty)!;
+            let frozen = freeze.freeze<fc>(unit, root, .source = frozen_input)!;
             return error ElabErr.FreezeFailed while not fc
                 .decls
                 .set_frozen_definitions(d, frozen.body, frozen.keys.as_slice(), .transparent = is_inline);

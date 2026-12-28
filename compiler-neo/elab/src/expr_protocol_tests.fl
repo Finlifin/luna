@@ -164,3 +164,44 @@ test frozen_function_references_bind_static_operands_before_runtime_lowering {
         "fn run(n:i32) -> i32 { const f = add; f(n, 35i32) }";
     std.panic.assert(program(invalid, code.ref).is_err());
 }
+
+test collector_storage_lives_through_the_call_after_prior_arguments {
+    var code = 0u16;
+    let text =
+        "struct List where T {} pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; struct Bag {} trait VariadicCollector {} impl VariadicCollector for Bag { fn "
+        "variadic_init() -> u32 { 0u32 } fn variadic_collect(tmp: *u32, args: S) -> Bag where S { Bag {} "
+        "} } fn before() -> u32 { 3u32 } fn collect(a: u32, ...xs: Bag) -> u32 { a } "
+        "fn run() -> u32 { collect(before(), 1u32, 2u32) }";
+    let b = program(text, code.ref, .builtin_protocols = true).unwrap();
+    let body = b.ref;
+    let words = body.extra_slice();
+    var calls = 0usize;
+    var owners = 0usize;
+    for i in 0usize..body.expr_count() {
+        let id = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        if view matches .call(.simple { ... }) {
+            calls += 1usize;
+        }
+        let .control_flow(.block { statements, result: call?, ... }) = view else { continue; }
+        continue while statements.len() != 2u32;
+        let invocation = luna_body_ir.BodyExprView<.body = body> { id: call }
+        let .call(.simple { arguments, ... }) = invocation else { continue; }
+        let start = statements.start_usize();
+        let first = luna_body_ir.ExprId.new(words[start].*).unwrap();
+        let second = luna_body_ir.ExprId.new(words[start + 1usize].*).unwrap();
+        let left = luna_body_ir.BodyExprView<.body = body> { id: first }
+        let right = luna_body_ir.BodyExprView<.body = body> { id: second }
+        let .local_write(.bind { value: prior, ... }) = left else { continue; }
+        let .local_write(.bind { value: init, ... }) = right else { continue; }
+        std.panic.assert_eq(body.op_of(prior), RawOp.call_simple);
+        std.panic.assert_eq(body.op_of(init), RawOp.call_trait_witness);
+        std.panic.assert_eq(arguments.len(), 2u32);
+        let arg = luna_body_ir.ExprId.new(words[arguments.start_usize() + 1usize].*).unwrap();
+        std.panic.assert_eq(body.op_of(arg), RawOp.call_trait_witness);
+        owners += 1usize;
+    }
+    std.panic.assert_eq(calls, 2usize);
+    std.panic.assert_eq(owners, 1usize);
+}

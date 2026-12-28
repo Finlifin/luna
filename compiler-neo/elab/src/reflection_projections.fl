@@ -441,12 +441,17 @@ fn forwarding_projection(
     state: *Expressions<fc, Phase>,
     dest: *luna_body_ir.BodyIrBuilder,
     span: luna_base.ItemRelSpan,
-    file: UnitInput,
+    file: *UnitInput,
     decl: DeclId,
     caller_args: Slice<Argument>,
     out: TypeRef,
     mapped: *Vec<Argument>,
-) -> ?Projection where quote fc: *Fcu, Phase: Type {
+) -> ?Projection
+where
+    quote fc: *Fcu,
+    Phase: Type,
+    requires separated(union_view(file, mapped), fc.body_cache_view()),
+{
     var owned_caller_args = Vec<Argument>.new();
     owned_caller_args.extend_from_slice(caller_args);
     return null while sigs.is_comptime_decl(fc, decl);
@@ -455,7 +460,7 @@ fn forwarding_projection(
         and not (tag matches .pointer or .optional or .refinement)
         and not (owned_caller_args.len() == 2usize and (tag matches .nominal or .nominal_nullary))
         and fc.upstream(decl).is_none();
-    let owned = forwarder_body(state, file, decl)?;
+    let owned = forwarder_body(state, file.*, decl)?;
     let root? = expr_stage.query_root(owned.ref) else { return null; }
     let outer = BodyExprView<.body = owned.ref> { id: root }
     -- A deferred comparison must be discharged against the selected
@@ -467,15 +472,17 @@ fn forwarding_projection(
     }
     var callee_args = Vec<Tuple<usize, ExprId>>.new();
     let inner_decl = direct_call(owned.ref, inner, callee_args.ref)?;
-    let op? = resolve_binding(fc, file, inner_decl) else { return null; }
+    let op? = resolve_binding(fc, file.*, inner_decl) else { return null; }
     return null while not (op matches .record or .product or .variant or .variant_index or .construct_enum);
     return null while root != inner and (op matches .variant_index or .construct_enum);
     if op == .construct_enum {
         -- Constructor wrappers may forward one field pack and a frozen
         -- selector. No unused runtime expression may disappear.
         let locals = owned.ref.locals_slice();
-        return null while owned_caller_args.len() != 2usize or locals.len() != 2usize
-            or not locals[0usize].is_comptime.* or not locals[1usize].is_param.*
+        return null while owned_caller_args.len() != 2usize
+            or locals.len() != 2usize
+            or not locals[0usize].is_comptime.*
+            or not locals[1usize].is_param.*
             or locals[1usize].is_comptime.*;
     }
 
@@ -484,7 +491,8 @@ fn forwarding_projection(
         if (op matches .variant or .construct_enum) and param_idx == 0usize {
             continue;
         }
-        return null while op == .construct_enum and param_idx == 2usize
+        return null while op == .construct_enum
+            and param_idx == 2usize
             and not is_param_read(owned.ref, inner_expr, 1usize, false);
         let forwarded = forward_arg(fc, dest, span, owned.ref, inner_expr, owned_caller_args.as_slice())?;
         mapped.push(Argument { index: param_idx, source: state.site.*, value: forwarded });
@@ -505,8 +513,16 @@ fn replay_projection(
     flags: ?Slice<usize>,
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
-    var owned_ids = Vec<ExprId>.new();
-    owned_ids.extend_from_slice(ids);
+    var args = Vec<Argument>.new();
+    for i in 0usize..ids.len() {
+        let index = if flags is packed? do {
+            return null while packed[i].* % 256usize != 0usize;
+            packed[i].* / 256usize
+        } else {
+            i
+        }
+        args.push(Argument { index: index, source: state.site.*, value: ids[i].* });
+    }
     let result? = state.value_operand(out) else { return null; }
     let tagged = fc.pool.tag_of(result.core) == RawTermTag.optional;
     let nominal = state.nominal(result.core).is_some();
@@ -523,19 +539,11 @@ fn replay_projection(
         _ => return null,
     }
     let file = state.input.*.for_decl(decl).unwrap_or(state.input.*);
-    var args = Vec<Argument>.new();
-    for i in 0usize..owned_ids.len() {
-        let index = if flags is packed? do {
-            return null while packed[i].* % 256usize != 0usize;
-            packed[i].* / 256usize
-        } else {
-            i
-        }
-        args.push(Argument { index: index, source: state.site.*, value: owned_ids.as_slice()[i].* });
-    }
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
-    let op? = forwarding_projection(state, dest, span, file, decl, args.as_slice(), out, mapped.ref) else {
+    let forwarded =
+        forwarding_projection(state, dest, span, file.ref, decl, args.as_slice(), out, mapped.ref);
+    let op? = forwarded else {
         dest.rollback(mark);
         return null;
     }
@@ -554,9 +562,10 @@ fn replay_projection(
     }
     let ptr = argument(mapped.as_slice(), tagged.select(1usize, 0usize))!;
     -- No other runtime argument may be discarded by the replacement.
-    for i in 0usize..owned_ids.len() {
-        continue while owned_ids.as_slice()[i].* == ptr;
-        if constant_term(fc, dest.body, owned_ids.as_slice()[i].*).is_none() {
+    for i in 0usize..args.len() {
+        let value = args.as_slice()[i].value.*.ok_or(ElabErr.InvalidExpression)!;
+        continue while value == ptr;
+        if constant_term(fc, dest.body, value).is_none() {
             dest.rollback(mark);
             return null;
         }
@@ -633,39 +642,41 @@ fn variant_index(
     state.emit(n, RawOp.reflect_unary, data, result)
 }
 
-fn definition(
-    state: *Expressions<fc, Phase>,
-    n: HirNode,
-    symbol: str,
-    out: TypeRef,
-) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
-    let op = operation(symbol).ok_or(ElabErr.InvalidCall)!;
-    let file = state.input.*;
-    let item = file.owner(state.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
-    return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
-    if op == .append_product {
-        return reflection_products.definition(state, n, out);
+impl:project_definition_ops Expressions<fc, Phase> where quote fc: *Fcu, Phase: Type {
+    fn project_definition(
+        *self,
+        n: HirNode,
+        symbol: str,
+        out: TypeRef,
+    ) -> !ElabErr ExprId {
+        let op = operation(symbol).ok_or(ElabErr.InvalidCall)!;
+        let file = self.input.*;
+        let item = file.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
+        if op == .append_product {
+            return self.product_definition(n, out);
+        }
+        if op == .concat_product {
+            return self.concat_definition(n, out);
+        }
+        if op matches .construct_struct or .construct_enum {
+            let value = self.value_operand(out).ok_or(ElabErr.InvalidType)!;
+            return self.construct_definition(n, op == .construct_enum, value);
+        }
+        let pos = (op == .variant).select(2usize, 1usize);
+        let ptr = self.check(self.child(n, pos)!, null)!;
+        let owner = self.pointee(self.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
+        return variant_index(self, n, ptr, owner, out) while op == .variant_index;
+        var variant: ?ExprId = null;
+        if op == .variant {
+            let target = self.type_at(self.child(n, 1usize)!)!;
+            return error ElabErr.TypeMismatch while owner.core != target;
+            variant = self.check(self.child(n, 3usize)!, ty(TermId.ty_usize))!;
+        }
+        let domain = if op == .record { TermId.ty_symbol } else { TermId.ty_usize }
+        let selector = self.check(self.child(n, n.children.len_usize() - 1usize)!, ty(domain))!;
+        emit(self, n, ptr, selector, variant, out)
     }
-    if op == .concat_product {
-        return reflection_products.definition_concat(state, n, out);
-    }
-    if op matches .construct_struct or .construct_enum {
-        let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
-        return reflection_construction.definition(state, n, op == .construct_enum, value);
-    }
-    let pos = (op == .variant).select(2usize, 1usize);
-    let ptr = state.check(state.child(n, pos)!, null)!;
-    let owner = state.pointee(state.value_type(ptr)).ok_or(ElabErr.TypeMismatch)!;
-    return variant_index(state, n, ptr, owner, out) while op == .variant_index;
-    var variant: ?ExprId = null;
-    if op == .variant {
-        let target = state.type_at(state.child(n, 1usize)!)!;
-        return error ElabErr.TypeMismatch while owner.core != target;
-        variant = state.check(state.child(n, 3usize)!, ty(TermId.ty_usize))!;
-    }
-    let domain = if op == .record { TermId.ty_symbol } else { TermId.ty_usize }
-    let selector = state.check(state.child(n, n.children.len_usize() - 1usize)!, ty(domain))!;
-    emit(state, n, ptr, selector, variant, out)
 }
 
 fn argument(args: Slice<Argument>, index: usize) -> !ElabErr ExprId {
@@ -749,7 +760,8 @@ fn product_method(
     } else {
         var args = Vec<Tuple<usize, ExprId>>.new();
         let callee = direct_call(body, root, args.ref)?;
-        return null while args.len() != 2usize or resolve_binding(fc, file, callee) != Projection.concat_product;
+        return null while args.len() != 2usize
+            or resolve_binding(fc, file, callee) != Projection.concat_product;
         let (a, left) = args.get(0usize)?;
         let (b, right) = args.get(1usize)?;
         return null while a != 0usize or b != 1usize;
@@ -770,7 +782,11 @@ fn defer_tuple_method(
     n: HirNode,
     decl: luna_base.DeclId,
     args: Slice<Argument>,
-) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+) -> !ElabErr ?ExprId
+where
+    quote fc: *Fcu,
+    Phase: Type,
+{
     return null while args.len() != 2usize;
     let left = argument(args, 0usize)!;
     let right = argument(args, 1usize)!;
@@ -778,8 +794,7 @@ fn defer_tuple_method(
     let lhs_ty = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
     return null while lhs_ty.core != TermId.ty_any
         or (not deferred(body, left) and not state.checking_inline.*);
-    let file = state.input.*;
-    let owned? = forwarder_body(state, file, decl) else { return null; }
+    let owned? = forwarder_body(state, state.input.*, decl) else { return null; }
     let op? = product_method(fc, state.input.*, owned.ref) else { return null; }
     state.emit(n, op, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any))
 }
@@ -791,7 +806,11 @@ fn defer_inputs(
     decl: DeclId,
     args: Slice<Argument>,
     out: TypeRef,
-) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+) -> !ElabErr ?ExprId
+where
+    quote fc: *Fcu,
+    Phase: Type,
+{
     let op? = resolve_binding(fc, file, decl) else { return null; }
     let body = state.unit.*.body.body;
     let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
@@ -836,17 +855,17 @@ fn specialize(
     let dest = state.unit.*.body;
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
-    let op? = forwarding_projection(state, dest, n.span, file, decl, args, out, mapped.ref) else {
-        dest.rollback(mark);
+    let op? = forwarding_projection(state, dest, n.span, file.ref, decl, args, out, mapped.ref) else {
+        state.unit.*.body.rollback(mark);
         return null;
     }
     if op == .construct_enum and state.quote_scope.*.is_some() {
-        dest.rollback(mark);
+        state.unit.*.body.rollback(mark);
         return null;
     }
     let result = specialize_op(state, n, op, mapped.as_slice(), out)!;
     if result.is_none() {
-        dest.rollback(mark);
+        state.unit.*.body.rollback(mark);
     }
     result
 }
@@ -1148,14 +1167,16 @@ test local_forwarder_resolves_a_binding_in_its_own_file {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     var files = Vec<luna_hir.FileHir>.new();
     files.push(expr_tests.frontend("fn wrapper() -> usize { 0usize }", fc.ref.strings));
-    files.push(
-        expr_tests.frontend(
-            "pub fn project(comptime E: Type, p: *E, comptime v: usize, comptime f: usize) -> &p ?*u32 { "
-            ".enum_variant_field_ptr'builtin(E, p, v, f) } "
-            "pub fn ordinary(p: *u32) -> &p *u32 { p }",
-            fc.ref.strings,
-        ),
-    );
+    files
+        .push(
+            expr_tests
+                .frontend(
+                    "pub fn project(comptime E: Type, p: *E, comptime v: usize, comptime f: usize) -> &p ?*u32 { "
+                    ".enum_variant_field_ptr'builtin(E, p, v, f) } "
+                    "pub fn ordinary(p: *u32) -> &p *u32 { p }",
+                    fc.ref.strings,
+                ),
+        );
     var ranges = Vec<luna_base.ExtraSlice>.new();
     for i in 0usize..files.len() {
         ranges.push(ingest.ingest_file(fc.ref, files[i]));
